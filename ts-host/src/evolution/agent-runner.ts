@@ -12,7 +12,7 @@ import { checkProject } from '../compiler/node-project.js';
 import { natlangRuntime } from '../configured-runtime.js';
 import { namedModelEnvironment } from '../model/config.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
-import { openProjectKb } from '../memory/project-kb.js';
+import { openProjectKb, retrieveFromProjectKbEntries } from '../memory/project-kb.js';
 import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang } from '../runtime/callable.js';
@@ -274,16 +274,18 @@ args:
   mountedPackages: string[]
   candidateFiles: string[]
   traceSummary: string
+  previousRoundFeedback: string
 returns: { actionKind: "shared_package_edit" | "refactor" | "compile" | "retire"; decisionSummary: string }
 ---
-You are the Architect maintaining a living domain-expert NatLang codebase.
+You are the Architect maintaining a living domain-expert NatLang codebase for a small local executor.
 
-1. Read \`taskPrompt\`, the exact failure diagnostics in \`verifierOutput\`, the executor's actual \`executorActions\`, and \`traceSummary\` to pinpoint why the local executor failed.
-2. Use \`domainFs.listFiles()\`, \`domainFs.readFile(relPath)\`, \`domainFs.writeFile(relPath, content)\`, and \`domainFs.checkDomain()\` to make a concise, high-signal, reusable improvement inside the candidate domain codebase: keep \`SKILL.md\` short (~2-4 KB) with universal domain rules, and add focused \`.nl\` procedures for recurring multi-step workflows.
-3. For topic-specific or tool-specific lessons (e.g. a particular CLI flag, file format, or corner case), prefer \`kb.add({ scope, text, kind?, pkg? })\` (using \`pkg:<name>\` or \`domain:<name>\`) keeping each KB entry concise (~200-500 chars) and rich in exact topic/tool keywords so it is retrieved only when relevant instead of bloating \`SKILL.md\` or unrelated prompts; inspect existing lessons with \`kb.list(pkg?)\` first to avoid duplicates.
-4. Call \`domainFs.checkDomain()\` after editing any \`.nl\` file to ensure zero syntax or type errors before returning.
-5. Keep all guidance general, concise, and directly executable for a small local model (keep playbooks short and use self-contained patterns rather than undefined placeholder shell variables that a small model might execute verbatim).
-6. Return \`{ actionKind, decisionSummary }\` summarizing the edit.
+1. Pinpoint the exact root cause first: read \`verifierOutput\`, \`executorActions\`, \`traceSummary\`, and \`previousRoundFeedback\` (if non-empty), AND inspect the student's actual failed workspace using read-only \`await workspace.listFiles(dir?)\` / \`await workspace.readFile(path)\` so you see the exact broken script or missing output instead of guessing.
+2. Follow a strict minimal-blast-radius adaptation ladder:
+   - **Default (preferred for topic/tool/command failures):** Add ONE concise, keyword-rich scoped KB entry with \`kb.add({ scope: "pkg:<mounted>", text, kind: "repair" })\` (~200-650 chars, concrete working pattern/flags, NO task-specific filenames). Check the returned \`willRetrieveOnTask\` and \`similarityToTask\`: if \`willRetrieveOnTask\` is false, immediately replace it (\`action: "REPLACE", targetRecordId\`) with stronger topic/tool keywords until \`willRetrieveOnTask\` is true! Pure KB edits have zero blast radius on unrelated tasks and pass sanity instantly.
+   - **Only for recurring cross-task mechanics** (e.g. TypeScript/shell escaping, file API usage): make a minimal edit to \`SKILL.md\` (hard cap 4,500 chars) or a focused \`.nl\` procedure via \`domainFs.writeFile\`, and call \`domainFs.checkDomain()\` to confirm zero diagnostics. Never hardcode task-specific paths in \`SKILL.md\`.
+3. If \`previousRoundFeedback\` reports a sanity regression after editing \`SKILL.md\` or a \`.nl\` file, revert the shared file edit and keep only a targeted scoped \`kb.add\` lesson. If it reports a failed retry, inspect the student's latest workspace files with \`workspace\` and sharpen the exact missing detail in the KB lesson.
+4. Keep every lesson concrete, copy-ready, and directly executable for a small 1.2B model (no undefined placeholder shell variables).
+5. Return \`{ actionKind, decisionSummary }\` summarizing the exact improvement.
 `;
 
 /**
@@ -538,12 +540,13 @@ export function createNatlangDomainArchitect(
     mountedPackages: string[],
     candidateFiles: string[],
     traceSummary: string,
+    previousRoundFeedback: string,
   ) => Promise<{
     actionKind: 'shared_package_edit' | 'refactor' | 'compile' | 'retire';
     decisionSummary: string;
   }>;
 
-  return async ({ task, candidateDomainRoot, bundle, initialRun, initialVerification }) => {
+  return async ({ task, env, candidateDomainRoot, bundle, initialRun, initialVerification, previousRoundFeedback }) => {
     const traces: InvocationTrace[] = [];
     const capturedTurns: Record<string, unknown>[] = [];
     const safeResolve = (relPath: string): string => {
@@ -555,10 +558,21 @@ export function createNatlangDomainArchitect(
       return abs;
     };
 
+    const MAX_SKILL_CHARS = 4500;
+    const MAX_KB_ENTRY_CHARS = 750;
+
     const domainFs = {
       listFiles: () => listCandidateFiles(candidateDomainRoot),
       readFile: (relPath: string) => readFileSync(safeResolve(relPath), 'utf8'),
       writeFile: (relPath: string, content: string) => {
+        if (typeof content !== 'string') {
+          throw new TypeError(`domainFs.writeFile(path, content) requires a string (received ${typeof content}).`);
+        }
+        if (basename(relPath) === 'SKILL.md' && content.length > MAX_SKILL_CHARS) {
+          throw new Error(
+            `SKILL.md is ${content.length} chars (max ${MAX_SKILL_CHARS}); keep SKILL.md concise with universal rules and move topic-specific details into kb.add(...) instead.`,
+          );
+        }
         const abs = safeResolve(relPath);
         mkdirSync(dirname(abs), { recursive: true });
         writeFileSync(abs, content, 'utf8');
@@ -577,6 +591,25 @@ export function createNatlangDomainArchitect(
       },
     };
 
+    const rawWorkspace = env.asNatlangService();
+    const workspace = {
+      listFiles: (relDir?: string | { dir?: string; path?: string }) => rawWorkspace.listFiles(relDir),
+      readFile: async (relPath: string) => {
+        const text = String(await rawWorkspace.readFile(relPath));
+        return text.length > 6000 ? `${text.slice(0, 6000)}\n... [truncated ${text.length - 6000} chars]` : text;
+      },
+      exists: rawWorkspace.exists
+        ? (relPath: string) => rawWorkspace.exists!(relPath)
+        : async (relPath: string) => {
+            try {
+              await rawWorkspace.readFile(relPath);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+    };
+
     const kbTargetRoot = (pkg?: string): string => {
       if (!pkg) return candidateDomainRoot;
       const pkgDir = safeResolve(join('packages', pkg));
@@ -586,25 +619,73 @@ export function createNatlangDomainArchitect(
 
     const kb = {
       list: (pkg?: string) => openProjectKb(kbTargetRoot(pkg)).list(),
-      add: (req: { scope?: string; text: string; kind?: 'success' | 'repair' | 'doc' | 'guidance'; pkg?: string }) => {
+      remove: (recordId: string, pkg?: string) => openProjectKb(kbTargetRoot(pkg)).remove(recordId),
+      add: (req: {
+        scope?: string;
+        text: string;
+        kind?: 'success' | 'repair' | 'doc' | 'guidance';
+        pkg?: string;
+        action?: 'ADD_NEW' | 'REPLACE' | 'MERGE';
+        targetRecordId?: string;
+      }) => {
+        const text = String(req.text ?? '').trim();
+        if (text.length > MAX_KB_ENTRY_CHARS) {
+          throw new Error(
+            `KB entry is ${text.length} chars (max ${MAX_KB_ENTRY_CHARS}); keep each lesson concise (~250-550 chars) and dense with exact tool/topic keywords.`,
+          );
+        }
         const scopeRaw = req.scope ?? (req.pkg ? `pkg:${req.pkg}` : `domain:${task.domain}`);
         if (!isExperienceScope(scopeRaw)) {
           throw new Error(`Invalid KB scope "${scopeRaw}".`);
         }
-        return openProjectKb(kbTargetRoot(req.pkg)).curate({
-          action: 'ADD_NEW',
+        const store = openProjectKb(kbTargetRoot(req.pkg));
+        const res = store.curate({
+          action: req.action ?? 'ADD_NEW',
+          ...(req.targetRecordId ? { targetRecordId: req.targetRecordId } : {}),
           scope: scopeRaw as ExperienceScope,
           kind: req.kind ?? 'repair',
-          text: req.text,
+          text,
           taskIds: [task.id],
           ...(task.sourceGroup ? { sourceGroups: [task.sourceGroup] } : {}),
         });
+        // Immediately tell the Architect whether the newly added KB lesson will actually be retrieved
+        // for this task under the live broad-scope similarity gate (minSimilarity=0.14).
+        const saved = store.list().find((e) => e.recordId === res.recordId);
+        const hits = saved
+          ? retrieveFromProjectKbEntries([saved], {
+              query: task.prompt.slice(0, 1200),
+              domain: task.domain,
+              activePackages: bundle.mountedNames,
+              topK: 1,
+            })
+          : [];
+        const rawHits = saved
+          ? retrieveFromProjectKbEntries([saved], {
+              query: task.prompt.slice(0, 1200),
+              domain: task.domain,
+              activePackages: bundle.mountedNames,
+              topK: 1,
+              minSimilarity: 0,
+            })
+          : [];
+        const similarityToTask = rawHits[0]?.similarity ?? 0;
+        const willRetrieveOnTask = hits.length > 0;
+        return {
+          ...res,
+          similarityToTask,
+          willRetrieveOnTask,
+          ...(!willRetrieveOnTask
+            ? {
+                hint: `Similarity ${similarityToTask} is below the 0.14 retrieval gate for this task; call kb.add({ action: "REPLACE", targetRecordId: "${res.recordId}", scope: "${scopeRaw}", text: ... }) with exact tool/concept keywords from taskPrompt so the student actually receives this lesson on retry.`,
+              }
+            : {}),
+        };
       },
     };
 
     const acquired = await acquireRuntime(config, {
       programRoot: candidateDomainRoot,
-      services: { domainFs, kb },
+      services: { domainFs, kb, workspace },
       trace: (tr) => {
         traces.push(tr);
       },
@@ -620,7 +701,7 @@ export function createNatlangDomainArchitect(
       ]
         .filter(Boolean)
         .join('\n\n');
-      const executorActions = JSON.stringify((initialRun.actions ?? []).slice(0, 30), null, 2).slice(0, 2000);
+      const executorActions = JSON.stringify((initialRun.actions ?? []).slice(0, 30), null, 2).slice(0, 2400);
       let out:
         | { actionKind: 'shared_package_edit' | 'refactor' | 'compile' | 'retire'; decisionSummary: string }
         | undefined;
@@ -636,6 +717,7 @@ export function createNatlangDomainArchitect(
               bundle.mountedNames,
               files,
               initialRun.traceSummary ?? '',
+              previousRoundFeedback ?? '',
             ),
           signal ? { signal } : undefined,
         );

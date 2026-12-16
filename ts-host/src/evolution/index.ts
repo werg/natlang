@@ -30,6 +30,7 @@ export type {
   EvolutionStepResult,
   ExecutorRunOutput,
   PreflightTaskResult,
+  QuickSanityCheckContext,
 } from './loop.js';
 export {
   createNatlangDomainArchitect,

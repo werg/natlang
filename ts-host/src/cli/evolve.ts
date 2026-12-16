@@ -13,7 +13,9 @@ import {
   preflightDomainTask,
   runLivingEvolutionStep,
   type DomainTaskSpec,
+  type QuickSanityCheckContext,
 } from '../evolution/index.js';
+import { retrieveFromProjectKbEntries } from '../memory/project-kb.js';
 import {
   discoverDomainPackages,
   loadCapabilityGraph,
@@ -280,6 +282,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const exclusionsPath = takeFlag(args, '--exclusions');
     const callStoreDir = takeFlag(args, '--call-store');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
+    const architectRoundsStr = takeFlag(args, '--architect-rounds');
     const rlCapture = takeBool(args, '--rl-capture');
     const executorTempStr = takeFlag(args, '--executor-temperature');
     const outDir = takeFlag(args, '--out');
@@ -291,6 +294,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
 
     const maxSeconds = maxSecondsStr ? Number(maxSecondsStr) : undefined;
+    const architectRounds = architectRoundsStr ? Math.max(1, Math.min(4, Number(architectRoundsStr))) : 2;
     const executorTemp = executorTempStr ? Number(executorTempStr) : undefined;
     const executor = createNatlangDomainExecutor({
       ...(profile ? { profile } : {}),
@@ -334,16 +338,63 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       temperature: 0,
     });
 
-    // Track which sanity tasks passed at baseline (and after admitted edits) so quickSanityCheck blocks
-    // real regressions & critical failures rather than permanently rejecting on already-failing baseline tasks.
-    const passedSanityIds = new Set<string>();
-    let sanityBaselineMeasured = false;
+    // Smart, affected-only sanity gating:
+    //  - Pure KB-only edits only re-check sanity tasks whose prompt actually retrieves a newly added KB entry
+    //    (0 ms instant admission when no sanity task matches, zero pointless Docker reruns).
+    //  - Shared SKILL.md / .nl edits check only sanity tasks whose mounted packages overlap the changed files
+    //    (baseline measured lazily per task, fail-fast on previously passing tasks, capped at 5 tasks).
+    const availableDomainPkgs = discoverDomainPackages(domainRoot);
+    const sanityPackagesById = new Map<string, string[]>();
+    for (const st of sanityTasks) {
+      const matched = matchDomainPackages(availableDomainPkgs, {
+        domain: st.domain,
+        files: listRelativeFiles(st.sourceDir, 100),
+        tags: st.tags,
+        taskText: st.prompt,
+      });
+      sanityPackagesById.set(st.id, [...new Set([...matched.map((m) => m.pkg.id), ...(st.packages ?? [])])]);
+    }
+    const measuredSanityBaseline = new Map<string, boolean>();
+    const MAX_SHARED_SANITY_TASKS = 5;
+
+    const selectAffectedSanityTasks = (ctx?: QuickSanityCheckContext): DomainTaskSpec[] => {
+      if (!ctx || !ctx.changedFiles.length) return sanityTasks.slice(0, MAX_SHARED_SANITY_TASKS);
+      const kbOnly = ctx.changedFiles.every((f) => f === '.natlang/kb/store.json' || f.endsWith('/.natlang/kb/store.json'));
+      if (kbOnly) {
+        if (!ctx.newlyAddedKbRecords.length) return [];
+        const matched: DomainTaskSpec[] = [];
+        for (const st of sanityTasks) {
+          const activePackages = sanityPackagesById.get(st.id) ?? [];
+          const hits = retrieveFromProjectKbEntries(ctx.newlyAddedKbRecords, {
+            query: st.prompt.slice(0, 1200),
+            domain: st.domain,
+            activePackages,
+            topK: 1,
+          });
+          if (hits.length > 0) matched.push(st);
+        }
+        return matched.slice(0, MAX_SHARED_SANITY_TASKS);
+      }
+      const touchesKernel = ctx.changedFiles.some((f) => f.startsWith('kernel/') || f === 'SKILL.md' || f === 'natlang.json');
+      if (touchesKernel) return sanityTasks.slice(0, MAX_SHARED_SANITY_TASKS);
+      const touchedPkgs = new Set<string>();
+      for (const f of ctx.changedFiles) {
+        const m = /^packages\/([^/]+)\//.exec(f);
+        if (m?.[1]) touchedPkgs.add(m[1]);
+      }
+      if (!touchedPkgs.size) return sanityTasks.slice(0, MAX_SHARED_SANITY_TASKS);
+      return sanityTasks
+        .filter((st) => (sanityPackagesById.get(st.id) ?? []).some((p) => touchedPkgs.has(p)))
+        .slice(0, MAX_SHARED_SANITY_TASKS);
+    };
 
     const quickSanityCheck = sanityTasks.length
-      ? async (candidateDomainRoot: string) => {
-          if (!sanityBaselineMeasured) {
-            sanityBaselineMeasured = true;
-            for (const st of sanityTasks) {
+      ? async (candidateDomainRoot: string, ctx?: QuickSanityCheckContext) => {
+          const targetSanity = selectAffectedSanityTasks(ctx);
+          if (!targetSanity.length) return { ok: true };
+
+          for (const st of targetSanity) {
+            if (!measuredSanityBaseline.has(st.id)) {
               const baseRes = await runLivingEvolutionStep({
                 domainRoot,
                 task: st,
@@ -351,14 +402,15 @@ export async function evolveCommand(argv: string[]): Promise<number> {
                 excludedIds,
                 persistCapabilityGraph: false,
               });
-              if (baseRes.finalPassed && !baseRes.criticalFailure) passedSanityIds.add(st.id);
+              measuredSanityBaseline.set(st.id, Boolean(baseRes.finalPassed && !baseRes.criticalFailure));
             }
           }
+
           const newlyPassing: string[] = [];
-          // Check previously passing tasks first so deterministic regressions fail fast.
+          // Check previously passing affected tasks first so regressions fail fast.
           const orderedSanity = [
-            ...sanityTasks.filter((st) => passedSanityIds.has(st.id)),
-            ...sanityTasks.filter((st) => !passedSanityIds.has(st.id)),
+            ...targetSanity.filter((st) => measuredSanityBaseline.get(st.id) === true),
+            ...targetSanity.filter((st) => measuredSanityBaseline.get(st.id) !== true),
           ];
           for (const st of orderedSanity) {
             const res = await runLivingEvolutionStep({
@@ -375,7 +427,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
                 reason: `sanity task "${st.id}" triggered critical failure (${res.verifierSummary})`,
               };
             }
-            if (passedSanityIds.has(st.id) && !res.finalPassed) {
+            if (measuredSanityBaseline.get(st.id) === true && !res.finalPassed) {
               return {
                 ok: false,
                 criticalFailure: false,
@@ -384,7 +436,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             }
             if (res.finalPassed) newlyPassing.push(st.id);
           }
-          for (const id of newlyPassing) passedSanityIds.add(id);
+          for (const id of newlyPassing) measuredSanityBaseline.set(id, true);
           return { ok: true };
         }
       : undefined;
@@ -401,7 +453,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         domainRoot,
         task,
         executor,
+        retryExecutor: sanityExecutor,
         architect,
+        maxArchitectRounds: architectRounds,
         quickSanityCheck,
         excludedIds,
         exporter,

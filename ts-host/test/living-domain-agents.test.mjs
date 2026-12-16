@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -784,6 +784,85 @@ test('Transactional evolution, paired failed+repaired traces, fail-closed eligib
         .list()
         .some((e) => e.text.includes('binary operator precedence')),
     );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('multi-round Architect refinement recovers from sanity regression by narrowing SKILL.md edit into scoped KB', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-multiround-'));
+  const domainCopy = join(workDir, 'domain');
+  const repoDir = join(workDir, 'repo');
+  const outDir = join(workDir, 'exports');
+  cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'mathlib.py'), 'def square(x):\n    return x + x\n', 'utf8');
+
+  try {
+    const exporter = new FourChannelExporter({ outDir });
+    const seenRounds = [];
+    const seenSanityCtx = [];
+    const origSkill = readFileSync(join(domainCopy, 'packages', 'lang-python', 'SKILL.md'), 'utf8');
+
+    const step = await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      exporter,
+      maxArchitectRounds: 2,
+      task: {
+        id: 'multiround-sanity-recover',
+        domain: 'software-engineering',
+        sourceGroup: 'demo-repo-mr',
+        split: 'train',
+        prompt: 'Fix square(x) multiplication in mathlib.py',
+        sourceDir: repoDir,
+        verifierCommand: 'python3 -c "import mathlib; assert mathlib.square(6) == 36"',
+      },
+      executor: async ({ env, bundle }) => {
+        const hasFix =
+          bundle.kbEntries.some((e) => e.text.includes('mathlib multiplication')) ||
+          bundle.combinedSkillText.includes('TEMP_SKILL_EDIT');
+        if (hasFix) {
+          await env.writeFile('mathlib.py', 'def square(x):\n    return x * x\n');
+        }
+        return { modelId: 'local-lfm3', turns: 1, tokens: 50 };
+      },
+      architect: async ({ candidateDomainRoot, round, previousRoundFeedback }) => {
+        seenRounds.push({ round, feedback: previousRoundFeedback ?? '' });
+        if (round === 1) {
+          // Round 1 edits SKILL.md + KB; sanity rejects because SKILL.md touched an unrelated task.
+          writeFileSync(join(candidateDomainRoot, 'packages', 'lang-python', 'SKILL.md'), `${origSkill}\nTEMP_SKILL_EDIT\n`, 'utf8');
+          openProjectKb(candidateDomainRoot).curate({
+            action: 'ADD_NEW',
+            scope: 'pkg:lang-python',
+            kind: 'repair',
+            text: 'For mathlib multiplication square(x), use x * x rather than x + x.',
+            taskIds: ['multiround-sanity-recover'],
+          });
+          return { actionKind: 'shared_package_edit', decisionSummary: 'Round 1 edit (SKILL + KB)' };
+        }
+        // Round 2 sees sanity feedback, reverts SKILL.md, keeps ONLY the scoped KB entry.
+        writeFileSync(join(candidateDomainRoot, 'packages', 'lang-python', 'SKILL.md'), origSkill, 'utf8');
+        return { actionKind: 'shared_package_edit', decisionSummary: 'Round 2 narrowed to scoped KB only' };
+      },
+      quickSanityCheck: async (_candRoot, ctx) => {
+        seenSanityCtx.push(ctx);
+        const kbOnly = ctx?.changedFiles.every((f) => f.endsWith('.natlang/kb/store.json'));
+        if (!kbOnly) return { ok: false, reason: 'sanity regression on unrelated task' };
+        return { ok: true };
+      },
+    });
+
+    assert.equal(step.architectAdmitted, true);
+    assert.equal(step.finalPassed, true);
+    assert.equal(seenRounds.length, 2);
+    assert.match(seenRounds[1].feedback, /FAILED sanity/);
+    assert.match(seenRounds[1].feedback, /Revert the shared SKILL\.md/);
+    assert.equal(seenSanityCtx.length, 2);
+    assert.deepEqual(seenSanityCtx[1].changedFiles, ['.natlang/kb/store.json']);
+    assert.equal(seenSanityCtx[1].newlyAddedKbRecords.length, 1);
+    // Live SKILL.md remained clean while KB was published!
+    assert.equal(readFileSync(join(domainCopy, 'packages', 'lang-python', 'SKILL.md'), 'utf8'), origSkill);
+    assert.ok(openProjectKb(domainCopy).list().some((e) => e.text.includes('mathlib multiplication')));
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

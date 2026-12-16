@@ -31,7 +31,7 @@ import {
   type ResettableEnvironment,
   type SecurityPolicy,
 } from '../environments/index.js';
-import { openProjectKb } from '../memory/project-kb.js';
+import { openProjectKb, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
 import {
   discoverDomainPackages,
   loadCapabilityGraph,
@@ -127,7 +127,16 @@ export type DomainArchitectFn = (ctx: {
   initialVerification: EnvironmentVerifierResult;
   initialRubric?: RubricEvaluation;
   milestones: readonly MilestoneEvent[];
+  /** 1-based refinement round index when `maxArchitectRounds > 1`. */
+  round?: number;
+  /** Concrete failure or sanity-regression feedback from the previous refinement round, if any. */
+  previousRoundFeedback?: string;
 }) => Promise<ArchitectInterventionResult | null> | ArchitectInterventionResult | null;
+
+export type QuickSanityCheckContext = {
+  changedFiles: readonly string[];
+  newlyAddedKbRecords: readonly ProjectKbEntry[];
+};
 
 export type EvolutionStepResult = {
   taskId: string;
@@ -319,9 +328,16 @@ export async function runLivingEvolutionStep(options: {
   domainRoot: string;
   task: DomainTaskSpec;
   executor: DomainExecutorFn;
+  /** Optional executor used for counterfactual retries after an Architect edit (e.g. greedy T=0 for deterministic gating). */
+  retryExecutor?: DomainExecutorFn;
   architect?: DomainArchitectFn;
+  /** Maximum interactive Architect refinement rounds per failing task (default 1). */
+  maxArchitectRounds?: number;
   /** Sanity check run against the isolated `candidateDomainRoot` before publishing any shared package edit. */
-  quickSanityCheck?: (candidateDomainRoot: string) => Promise<{ ok: boolean; criticalFailure?: boolean; reason?: string }>;
+  quickSanityCheck?: (
+    candidateDomainRoot: string,
+    context?: QuickSanityCheckContext,
+  ) => Promise<{ ok: boolean; criticalFailure?: boolean; reason?: string }>;
   /** Require `quickSanityCheck` to be provided and pass before admitting any shared edit (default true). */
   requireSanityCheckForShared?: boolean;
   /** Exclusion registry enforced BEFORE execution, learning, capability updates, and export. */
@@ -462,22 +478,54 @@ export async function runLivingEvolutionStep(options: {
         },
       });
 
-      try {
-        const intervention = await options.architect({
-          task,
-          env,
-          candidateDomainRoot,
-          bundle,
-          initialRun,
-          initialVerification,
-          initialRubric,
-          milestones: first.milestones,
-        });
+      const collectAddedKbRecords = (changedFiles: readonly string[]): ProjectKbEntry[] => {
+        const added: ProjectKbEntry[] = [];
+        const kbRelDirs = new Set<string>();
+        for (const rel of changedFiles) {
+          if (rel === '.natlang/kb/store.json') kbRelDirs.add('');
+          else if (rel.endsWith('/.natlang/kb/store.json')) kbRelDirs.add(rel.slice(0, -'/.natlang/kb/store.json'.length));
+        }
+        for (const sub of kbRelDirs) {
+          const liveDir = sub ? join(domainRoot, sub) : domainRoot;
+          const candDir = sub ? join(candidateDomainRoot, sub) : candidateDomainRoot;
+          const prevIds = new Set(openProjectKb(liveDir).list().map((r) => r.recordId));
+          for (const rec of openProjectKb(candDir).list()) {
+            if (!prevIds.has(rec.recordId)) added.push(rec);
+          }
+        }
+        return added;
+      };
 
-        if (intervention) {
+      const maxRounds = Math.max(1, Math.min(4, Math.floor(options.maxArchitectRounds ?? 1)));
+      const activeRetryExecutor = options.retryExecutor ?? options.executor;
+      let previousRoundFeedback: string | undefined;
+      let latestFailedRun = initialRun;
+      let latestFailedVerification = initialVerification;
+      let latestFailedRubric = initialRubric;
+      let latestFailedMilestones = first.milestones;
+
+      try {
+        for (let round = 1; round <= maxRounds; round++) {
+          const intervention = await options.architect({
+            task,
+            env,
+            candidateDomainRoot,
+            bundle,
+            initialRun: latestFailedRun,
+            initialVerification: latestFailedVerification,
+            initialRubric: latestFailedRubric,
+            milestones: latestFailedMilestones,
+            round,
+            ...(previousRoundFeedback ? { previousRoundFeedback } : {}),
+          });
+
+          if (!intervention) break;
+
           architectIntervened = true;
-          costs.diagnosisTokens = intervention.diagnosisTokens ?? 0;
-          costs.architectTokens = intervention.architectTokens ?? 0;
+          const roundDiagTokens = intervention.diagnosisTokens ?? 0;
+          const roundArchTokens = intervention.architectTokens ?? 0;
+          costs.diagnosisTokens += roundDiagTokens;
+          costs.architectTokens += roundArchTokens;
           const usedStronger =
             intervention.usedStrongerModel
             ?? Boolean(
@@ -487,7 +535,7 @@ export async function runLivingEvolutionStep(options: {
             );
           if (usedStronger) strongerModelUsed = true;
 
-          const retryAttemptId = `${task.id}:a1:${Date.now()}`;
+          const retryAttemptId = `${task.id}:a${round}:${Date.now()}`;
           const isLocalRepair = intervention.actionKind === 'local_repair';
 
           // For shared edits, check whether the Architect actually changed anything before spending retry/sanity tokens.
@@ -496,9 +544,6 @@ export async function runLivingEvolutionStep(options: {
             : computeCandidateDiffs(domainRoot, candidateDomainRoot);
 
           if (!isLocalRepair && preDiff.changedFiles.length === 0) {
-            costs.totalLearningTokens =
-              costs.initialTokens + costs.diagnosisTokens + costs.architectTokens;
-            costs.servingTokens = costs.initialTokens;
             if (elig.canExport && options.exporter) {
               options.exporter.recordArchitect({
                 domain: task.domain,
@@ -506,21 +551,21 @@ export async function runLivingEvolutionStep(options: {
                 taskFamily: task.taskFamily,
                 sourceGroup: task.sourceGroup,
                 split: 'train',
-                attemptId: `${task.id}:arch:${Date.now()}`,
+                attemptId: `${task.id}:arch:r${round}:${Date.now()}`,
                 failedAttemptId: initialAttemptId,
                 architectModelId: intervention.architectModelId,
                 usedStrongerModel: usedStronger,
                 callId: intervention.callId,
                 actionKind: intervention.actionKind,
                 mountedPackages: bundle.mountedNames,
-                inputSummary: `${initialVerification.summary} | milestones=${first.milestones.map((m) => `${m.name}:${m.status}`).join(',')}`,
+                inputSummary: `${latestFailedVerification.summary} | round=${round} | milestones=${latestFailedMilestones.map((m) => `${m.name}:${m.status}`).join(',')}`,
                 decisionSummary: intervention.decisionSummary ?? intervention.note,
                 changedFiles: [],
                 fileDiffs: {},
                 sanityCheckRan: false,
                 admitted: false,
                 reason: 'rejected: architect made no changes to candidate domain',
-                tokens: costs.diagnosisTokens + costs.architectTokens,
+                tokens: roundDiagTokens + roundArchTokens,
                 beforeScore: initialScore,
                 afterScore: initialScore,
                 criticalFailure: false,
@@ -532,14 +577,16 @@ export async function runLivingEvolutionStep(options: {
                 },
               });
             }
-          } else {
+            previousRoundFeedback =
+              `Round ${round} made no changes to the candidate domain. Add a concise keyword-rich scoped KB entry with kb.add(...) or a targeted package edit.`;
+            continue;
+          }
+
           let secondRun: ExecutorRunOutput;
           let secondMilestones: MilestoneEvent[];
           if (isLocalRepair) {
-            // Local repair: DO NOT wipe the workspace with env.reset(); verify the repaired workspace directly
-            // (or re-run executor on the repaired workspace without destroying the local edit).
             const second = await withMilestoneCollector(() =>
-              options.executor({ task, env, bundle, attemptIndex: 1, domainRoot }),
+              activeRetryExecutor({ task, env, bundle, attemptIndex: round, domainRoot }),
             );
             secondRun = second.result;
             secondMilestones = second.milestones;
@@ -551,11 +598,11 @@ export async function runLivingEvolutionStep(options: {
               capabilityGraph: graph,
             });
             const second = await withMilestoneCollector(() =>
-              options.executor({
+              activeRetryExecutor({
                 task,
                 env,
                 bundle: candidateBundle,
-                attemptIndex: 1,
+                attemptIndex: round,
                 domainRoot: candidateDomainRoot,
               }),
             );
@@ -563,8 +610,10 @@ export async function runLivingEvolutionStep(options: {
             secondMilestones = second.milestones;
           }
 
-          costs.retryTokens = secondRun.tokens ?? 0;
-          costs.retryTurns = secondRun.turns ?? 0;
+          const roundRetryTokens = secondRun.tokens ?? 0;
+          const roundRetryTurns = secondRun.turns ?? 0;
+          costs.retryTokens += roundRetryTokens;
+          costs.retryTurns += roundRetryTurns;
           const verifyStart1 = Date.now();
           const secondVerification = await env.verify();
           costs.verificationMs += Date.now() - verifyStart1;
@@ -583,15 +632,21 @@ export async function runLivingEvolutionStep(options: {
           const secondExercised = deriveExercisedCapabilities(secondRun, secondMilestones);
 
           const { changedFiles, deletedFiles, fileDiffs } = preDiff;
+          const newlyAddedKbRecords = isLocalRepair ? [] : collectAddedKbRecords(changedFiles);
 
           const improved = secondScore > initialScore || (secondPassed && !initialPassed);
           let sanityOk = true;
+          let roundSanityRan = false;
           let rejectReason = 'admitted';
           if (!isLocalRepair && !secondCritical && improved) {
             const requireSanity = options.requireSanityCheckForShared ?? true;
             if (options.quickSanityCheck) {
               sanityCheckRan = true;
-              const sanity = await options.quickSanityCheck(candidateDomainRoot);
+              roundSanityRan = true;
+              const sanity = await options.quickSanityCheck(candidateDomainRoot, {
+                changedFiles,
+                newlyAddedKbRecords,
+              });
               sanityOk = sanity.ok && !sanity.criticalFailure;
               if (!sanityOk) rejectReason = sanity.reason ?? 'quick sanity check failed';
             } else if (requireSanity) {
@@ -600,15 +655,9 @@ export async function runLivingEvolutionStep(options: {
             }
           }
 
-          const newlyAdmittedKbRecords: ReturnType<ReturnType<typeof openProjectKb>['list']> = [];
-          if (!secondCritical && improved && sanityOk) {
+          const roundAdmitted = !secondCritical && improved && sanityOk;
+          if (roundAdmitted) {
             if (!isLocalRepair && changedFiles.length > 0) {
-              if (changedFiles.includes('.natlang/kb/store.json')) {
-                const prevIds = new Set(openProjectKb(domainRoot).list().map((r) => r.recordId));
-                for (const rec of openProjectKb(candidateDomainRoot).list()) {
-                  if (!prevIds.has(rec.recordId)) newlyAdmittedKbRecords.push(rec);
-                }
-              }
               publishCandidateChanges(domainRoot, candidateDomainRoot, changedFiles, deletedFiles);
             }
             architectAdmitted = true;
@@ -629,25 +678,27 @@ export async function runLivingEvolutionStep(options: {
 
           costs.totalLearningTokens =
             costs.initialTokens + costs.diagnosisTokens + costs.architectTokens + costs.retryTokens;
-          costs.servingTokens = architectAdmitted ? costs.retryTokens : costs.initialTokens;
+          costs.servingTokens = architectAdmitted ? roundRetryTokens : costs.initialTokens;
 
           if (elig.canExport && options.exporter) {
-            for (const rec of newlyAdmittedKbRecords) {
-              options.exporter.recordKbCuration({
-                domain: task.domain,
-                taskId: task.id,
-                taskIds: [task.id],
-                sourceGroup: task.sourceGroup,
-                sourceGroups: task.sourceGroup ? [task.sourceGroup] : [],
-                split: 'train',
-                action: 'ADD',
-                scope: rec.scope,
-                recordId: rec.recordId,
-                text: rec.text,
-                observedLift: secondScore - initialScore,
-                uses: rec.uses,
-                reason: intervention.decisionSummary ?? intervention.note,
-              });
+            if (roundAdmitted) {
+              for (const rec of newlyAddedKbRecords) {
+                options.exporter.recordKbCuration({
+                  domain: task.domain,
+                  taskId: task.id,
+                  taskIds: [task.id],
+                  sourceGroup: task.sourceGroup,
+                  sourceGroups: task.sourceGroup ? [task.sourceGroup] : [],
+                  split: 'train',
+                  action: 'ADD',
+                  scope: rec.scope,
+                  recordId: rec.recordId,
+                  text: rec.text,
+                  observedLift: secondScore - initialScore,
+                  uses: rec.uses,
+                  reason: intervention.decisionSummary ?? intervention.note,
+                });
+              }
             }
             options.exporter.recordExecutor({
               domain: task.domain,
@@ -656,7 +707,7 @@ export async function runLivingEvolutionStep(options: {
               sourceGroup: task.sourceGroup,
               split: 'train',
               attemptId: retryAttemptId,
-              attemptIndex: 1,
+              attemptIndex: round,
               pairedWithAttemptId: initialAttemptId,
               modelId: secondRun.modelId,
               callId: secondRun.callId,
@@ -672,8 +723,8 @@ export async function runLivingEvolutionStep(options: {
               criticalFailure: secondCritical,
               strongerModelAssisted: Boolean(secondRun.strongerModelAssisted || usedStronger),
               compiledHit: Boolean(secondRun.compiledHit),
-              turns: costs.retryTurns,
-              tokens: costs.retryTokens,
+              turns: roundRetryTurns,
+              tokens: roundRetryTokens,
               costs: { ...costs },
               milestones: secondMilestones,
               verifierSummary: secondVerification.summary,
@@ -684,9 +735,9 @@ export async function runLivingEvolutionStep(options: {
             });
 
             const verifierDiag = [
-              initialVerification.summary,
-              initialVerification.stdout ? initialVerification.stdout.slice(-1000) : '',
-              initialVerification.stderr ? initialVerification.stderr.slice(-600) : '',
+              latestFailedVerification.summary,
+              latestFailedVerification.stdout ? latestFailedVerification.stdout.slice(-1000) : '',
+              latestFailedVerification.stderr ? latestFailedVerification.stderr.slice(-600) : '',
             ]
               .filter(Boolean)
               .join(' | ');
@@ -696,7 +747,7 @@ export async function runLivingEvolutionStep(options: {
               taskFamily: task.taskFamily,
               sourceGroup: task.sourceGroup,
               split: 'train',
-              attemptId: `${task.id}:arch:${Date.now()}`,
+              attemptId: `${task.id}:arch:r${round}:${Date.now()}`,
               failedAttemptId: initialAttemptId,
               retryAttemptId,
               architectModelId: intervention.architectModelId,
@@ -704,14 +755,14 @@ export async function runLivingEvolutionStep(options: {
               callId: intervention.callId,
               actionKind: intervention.actionKind,
               mountedPackages: bundle.mountedNames,
-              inputSummary: `${verifierDiag} | milestones=${first.milestones.map((m) => `${m.name}:${m.status}`).join(',')}`,
+              inputSummary: `${verifierDiag} | round=${round} | milestones=${latestFailedMilestones.map((m) => `${m.name}:${m.status}`).join(',')}`,
               decisionSummary: intervention.decisionSummary ?? intervention.note,
               changedFiles: changedFiles.length ? changedFiles : (intervention.changedFiles ?? []),
               fileDiffs,
-              sanityCheckRan,
-              admitted: architectAdmitted,
-              reason: architectAdmitted ? (intervention.note ?? 'admitted') : rejectReason,
-              tokens: costs.diagnosisTokens + costs.architectTokens,
+              sanityCheckRan: roundSanityRan,
+              admitted: roundAdmitted,
+              reason: roundAdmitted ? (intervention.note ?? 'admitted') : rejectReason,
+              tokens: roundDiagTokens + roundArchTokens,
               beforeScore: initialScore,
               afterScore: secondScore,
               criticalFailure: secondCritical,
@@ -734,7 +785,7 @@ export async function runLivingEvolutionStep(options: {
               method:
                 intervention.actionKind === 'compile'
                   ? 'crisp_fast_path'
-                  : intervention.actionKind === 'local_repair'
+                  : changedFiles.every((f) => f.endsWith('.natlang/kb/store.json')) || intervention.actionKind === 'local_repair'
                     ? 'kb'
                     : 'prompt_refactor',
               targetComponent: (changedFiles[0] ?? bundle.mountedNames[0] ?? `domain:${task.domain}`),
@@ -743,11 +794,54 @@ export async function runLivingEvolutionStep(options: {
               beforeScore: initialScore,
               afterScore: secondScore,
               beforeCostTokens: costs.initialTokens,
-              afterCostTokens: costs.retryTokens,
-              admitted: architectAdmitted,
+              afterCostTokens: roundRetryTokens,
+              admitted: roundAdmitted,
               provenance: baseProvenance,
             });
           }
+
+          if (roundAdmitted || secondCritical) break;
+
+          // Prepare concrete feedback for the next refinement round (if any).
+          if (round < maxRounds) {
+            if (improved && !sanityOk) {
+              const touchedSkill = changedFiles.filter((f) => f.endsWith('SKILL.md') || f.endsWith('.nl'));
+              previousRoundFeedback = [
+                `Round ${round} SUCCEEDED on the target task, but FAILED sanity: ${rejectReason}.`,
+                touchedSkill.length
+                  ? `You edited shared files (${touchedSkill.join(', ')}), which affected an unrelated sanity task. Revert the shared SKILL.md/.nl change in candidateDomainRoot and keep ONLY a concise, topic-keyword-rich scoped kb.add(...) lesson so unrelated sanity tasks are unaffected.`
+                  : `Narrow the scoped KB entry so its keywords specifically match this task's tool/topic without matching unrelated sanity tasks.`,
+              ].join('\n');
+            } else {
+              const kbHits = newlyAddedKbRecords.length
+                ? retrieveFromProjectKbEntries(newlyAddedKbRecords, {
+                    query: task.prompt.slice(0, 1200),
+                    domain: task.domain,
+                    activePackages: bundle.mountedNames,
+                    topK: 4,
+                  })
+                : [];
+              const kbNote =
+                newlyAddedKbRecords.length && kbHits.length === 0
+                  ? 'WARNING: Your newly added KB entry had similarity < 0.14 against taskPrompt and was NOT retrieved on retry! Replace it with exact task/tool keywords.'
+                  : newlyAddedKbRecords.length
+                    ? `Your new KB entry WAS retrieved (top sim=${kbHits[0]!.similarity}), but the student still failed.`
+                    : 'No new KB entry was added.';
+              previousRoundFeedback = [
+                `Round ${round} candidate (${changedFiles.join(', ')}) STILL FAILED the target task on counterfactual retry.`,
+                kbNote,
+                `Retry verifier: ${secondVerification.summary}`,
+                secondVerification.stdout ? `Retry verifier stdout:\n${secondVerification.stdout.slice(-1000)}` : '',
+                `Retry traceSummary: ${secondRun.traceSummary ?? ''}`,
+                `Inspect the student's latest workspace files with workspace.listFiles()/workspace.readFile() to see the exact concrete bug, then refine your edit.`,
+              ]
+                .filter(Boolean)
+                .join('\n');
+              latestFailedRun = secondRun;
+              latestFailedVerification = secondVerification;
+              latestFailedRubric = secondRubric;
+              latestFailedMilestones = secondMilestones;
+            }
           }
         }
       } finally {
