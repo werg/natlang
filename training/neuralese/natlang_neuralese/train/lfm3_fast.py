@@ -27,6 +27,7 @@ The vendored HF sources are hash-pinned (`third_party/lfm3`), so everything here
 """
 from __future__ import annotations
 
+import functools as _functools
 import os as _os
 import time as _time
 
@@ -244,6 +245,26 @@ class CompileHealthTracker:
         return {**snap, 'compile_seconds': round(self.compile_seconds, 2)}
 
 
+def _tpu_base_tensor(value):
+    """Materialize view/non-contiguous TPU tensors before TorchTPU ``tt_jit`` execution.
+
+    TorchTPU's ``tt_jit`` passes the underlying storage buffer of view/slice tensors (e.g. ``x[s:e]``),
+    triggering ``RuntimeProgramInputMismatch`` when the slice size differs from storage size.
+    Zero-copy no-op on CPU/CUDA and on contiguous non-view TPU tensors.
+    """
+    if isinstance(value, torch.Tensor):
+        if value.device.type == 'tpu' and (value._is_view() or not value.is_contiguous()):
+            return value.clone()
+        return value
+    if isinstance(value, tuple):
+        return tuple(_tpu_base_tensor(v) for v in value)
+    if isinstance(value, list):
+        return [_tpu_base_tensor(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _tpu_base_tensor(v) for k, v in value.items()}
+    return value
+
+
 def _compile(function, *, device_type: str = 'cuda', **kwargs):
     dynamo_cfg = getattr(getattr(torch, '_dynamo', None), 'config', None)
     if dynamo_cfg is not None:
@@ -253,7 +274,16 @@ def _compile(function, *, device_type: str = 'cuda', **kwargs):
             dynamo_cfg.cache_size_limit = max(dynamo_cfg.cache_size_limit, RECOMPILE_LIMIT)
     if device_type == 'tpu':
         # Native TorchTPU compiles static-bucketed graphs without CUDA Inductor options or dynamic=True.
-        return torch.compile(function, fullgraph=bool(kwargs.get('fullgraph', False)))
+        compiled = torch.compile(function, fullgraph=bool(kwargs.get('fullgraph', False)))
+
+        @_functools.wraps(function)
+        def _tpu_wrapped(*args, **kw):
+            return compiled(
+                *(_tpu_base_tensor(a) for a in args),
+                **{k: _tpu_base_tensor(v) for k, v in kw.items()},
+            )
+
+        return _tpu_wrapped
     if device_type != 'cuda':
         return torch.compile(function, **kwargs)
     return torch.compile(function, dynamic=True, options=dict(COMPILE_OPTIONS) or None, **kwargs)
@@ -701,7 +731,7 @@ class _ChunkedFFN(torch.autograd.Function):
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
                 chunks.append(_ffn_core(
-                    x[s:e], ffn_norm, w1, w3, w2, post_ffn_norm, eps,
+                    _tpu_base_tensor(x[s:e]), ffn_norm, w1, w3, w2, post_ffn_norm, eps,
                     w1_a, w1_b, w1_s, w3_a, w3_b, w3_s, w2_a, w2_b, w2_s, fp8_base,
                 ))
         ctx.save_for_backward(x, ffn_norm, w1, w3, w2, post_ffn_norm, w1_a, w1_b, w3_a, w3_b, w2_a, w2_b)
@@ -724,7 +754,7 @@ class _ChunkedFFN(torch.autograd.Function):
         with torch.enable_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                xc = x[s:e].detach().requires_grad_(need[0])
+                xc = _tpu_base_tensor(x[s:e]).detach().requires_grad_(need[0])
                 p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
                 slot_map = {slot: tensor for slot, tensor in zip(param_slots, p_list)}
                 args = [slot_map.get(i, saved[i]) for i in range(1, 12)]
@@ -735,7 +765,7 @@ class _ChunkedFFN(torch.autograd.Function):
                 req_inputs = ([xc] if need[0] else []) + p_list
                 if not req_inputs:
                     continue
-                grads = torch.autograd.grad(yc, req_inputs, grad_out[s:e], allow_unused=True)
+                grads = torch.autograd.grad(yc, req_inputs, _tpu_base_tensor(grad_out[s:e]), allow_unused=True)
                 off = 0
                 if need[0]:
                     dx_chunks.append(grads[0])
@@ -812,7 +842,7 @@ class _ChunkedConvIn(torch.autograd.Function):
         with torch.no_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                bxc, cc = _conv_in_core(x[s:e], operator_norm, in_proj, eps, in_a, in_b, in_s, fp8_base)
+                bxc, cc = _conv_in_core(_tpu_base_tensor(x[s:e]), operator_norm, in_proj, eps, in_a, in_b, in_s, fp8_base)
                 bx_chunks.append(bxc)
                 c_chunks.append(cc)
         ctx.save_for_backward(x, operator_norm, in_proj, in_a, in_b)
@@ -833,7 +863,7 @@ class _ChunkedConvIn(torch.autograd.Function):
         with torch.enable_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                xc = x[s:e].detach().requires_grad_(need[0])
+                xc = _tpu_base_tensor(x[s:e]).detach().requires_grad_(need[0])
                 p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
                 slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
                 args = [slot_map.get(i, saved[i]) for i in range(1, 5)]
@@ -841,7 +871,7 @@ class _ChunkedConvIn(torch.autograd.Function):
                 req = ([xc] if need[0] else []) + p_list
                 if not req:
                     continue
-                grads = torch.autograd.grad((bxc, cc), req, (grad_bx[s:e], grad_c[s:e]), allow_unused=True)
+                grads = torch.autograd.grad((bxc, cc), req, (_tpu_base_tensor(grad_bx[s:e]), _tpu_base_tensor(grad_c[s:e])), allow_unused=True)
                 off = 0
                 if need[0]:
                     dx_chunks.append(grads[0])
@@ -892,7 +922,7 @@ class _ChunkedConvTapOut(torch.autograd.Function):
                 halo = min(s, taps - 1)
                 s0 = s - halo
                 y_chunks.append(_conv_tap_out_core(
-                    bx[s0:e], c[s:e], pos[s:e], conv_weight, out_proj, post_operator_norm,
+                    _tpu_base_tensor(bx[s0:e]), _tpu_base_tensor(c[s:e]), _tpu_base_tensor(pos[s:e]), conv_weight, out_proj, post_operator_norm,
                     eps, out_a, out_b, out_s, fp8_base, halo,
                 ))
         ctx.save_for_backward(bx, c, pos, conv_weight, out_proj, post_operator_norm, out_a, out_b)
@@ -917,13 +947,13 @@ class _ChunkedConvTapOut(torch.autograd.Function):
                 e = min(total, s + chunk_size)
                 halo = min(s, taps - 1)
                 s0 = s - halo
-                bxc = bx[s0:e].detach().requires_grad_(need[0])
-                cc = c[s:e].detach().requires_grad_(need[1])
+                bxc = _tpu_base_tensor(bx[s0:e]).detach().requires_grad_(need[0])
+                cc = _tpu_base_tensor(c[s:e]).detach().requires_grad_(need[1])
                 p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
                 slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
                 args = [slot_map.get(i, saved[i]) for i in range(3, 8)]
                 yc = _conv_tap_out_core(
-                    bxc, cc, pos[s:e], args[0], args[1], args[2],
+                    bxc, cc, _tpu_base_tensor(pos[s:e]), args[0], args[1], args[2],
                     eps, args[3], args[4], out_s, fp8_base, halo,
                 )
                 req = []
@@ -934,7 +964,7 @@ class _ChunkedConvTapOut(torch.autograd.Function):
                 req.extend(p_list)
                 if not req:
                     continue
-                grads = torch.autograd.grad(yc, req, grad_y[s:e], allow_unused=True)
+                grads = torch.autograd.grad(yc, req, _tpu_base_tensor(grad_y[s:e]), allow_unused=True)
                 off = 0
                 if need[0]:
                     gbx = grads[off]
@@ -1038,7 +1068,7 @@ class _ChunkedRMS(torch.autograd.Function):
         with torch.no_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                out_chunks.append(_rms(x[s:e], weight, eps))
+                out_chunks.append(_rms(_tpu_base_tensor(x[s:e]), weight, eps))
         ctx.save_for_backward(x, weight)
         ctx.meta = (float(eps), int(chunk_size))
         return torch.cat(out_chunks, dim=0)
@@ -1054,13 +1084,13 @@ class _ChunkedRMS(torch.autograd.Function):
         with torch.enable_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                xc = x[s:e].detach().requires_grad_(need_x)
+                xc = _tpu_base_tensor(x[s:e]).detach().requires_grad_(need_x)
                 wc = weight.detach().requires_grad_(need_w) if need_w else weight
                 yc = _rms(xc, wc, eps)
                 req = ([xc] if need_x else []) + ([wc] if need_w else [])
                 if not req:
                     continue
-                grads = torch.autograd.grad(yc, req, grad_out[s:e], allow_unused=True)
+                grads = torch.autograd.grad(yc, req, _tpu_base_tensor(grad_out[s:e]), allow_unused=True)
                 off = 0
                 if need_x:
                     dx_chunks.append(grads[0])
@@ -1175,7 +1205,7 @@ class _ChunkedAttnQKV(torch.autograd.Function):
         with torch.enable_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                xc = x[s:e].detach().requires_grad_(need[0])
+                xc = _tpu_base_tensor(x[s:e]).detach().requires_grad_(need[0])
                 p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
                 slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
                 args = [slot_map.get(i, saved[i]) for i in range(1, 13)]
@@ -1186,7 +1216,11 @@ class _ChunkedAttnQKV(torch.autograd.Function):
                 req = ([xc] if need[0] else []) + p_list
                 if not req:
                     continue
-                grads = torch.autograd.grad((qc, kc, vc), req, (grad_q[s:e], grad_k[s:e], grad_v[s:e]), allow_unused=True)
+                grads = torch.autograd.grad(
+                    (qc, kc, vc), req,
+                    (_tpu_base_tensor(grad_q[s:e]), _tpu_base_tensor(grad_k[s:e]), _tpu_base_tensor(grad_v[s:e])),
+                    allow_unused=True,
+                )
                 off = 0
                 if need[0]:
                     dx_chunks.append(grads[0])
@@ -1247,8 +1281,8 @@ class _ChunkedAttnOut(torch.autograd.Function):
         with torch.enable_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                xc = x[s:e].detach().requires_grad_(need[0])
-                oc = o[s:e].detach().requires_grad_(need[1])
+                xc = _tpu_base_tensor(x[s:e]).detach().requires_grad_(need[0])
+                oc = _tpu_base_tensor(o[s:e]).detach().requires_grad_(need[1])
                 p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
                 slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
                 args = [slot_map.get(i, saved[i]) for i in range(2, 10)]
@@ -1259,7 +1293,7 @@ class _ChunkedAttnOut(torch.autograd.Function):
                 req = ([xc] if need[0] else []) + ([oc] if need[1] else []) + p_list
                 if not req:
                     continue
-                grads = torch.autograd.grad(yc, req, grad_y[s:e], allow_unused=True)
+                grads = torch.autograd.grad(yc, req, _tpu_base_tensor(grad_y[s:e]), allow_unused=True)
                 off = 0
                 if need[0]:
                     dx_chunks.append(grads[off])

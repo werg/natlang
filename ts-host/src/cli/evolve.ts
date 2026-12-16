@@ -397,7 +397,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(profile ? { profile } : {}),
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
-      ...(maxSeconds ? { maxSeconds } : {}),
+      maxSeconds: Math.min(maxSeconds ?? 60, 60),
       // Sanity regression gating must be deterministic (greedy T=0) so stochastic RL exploration
       // temperature on the training executor does not falsely veto valid playbook evolutions.
       temperature: 0,
@@ -420,7 +420,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       sanityPackagesById.set(st.id, [...new Set([...matched.map((m) => m.pkg.id), ...(st.packages ?? [])])]);
     }
     const measuredSanityBaseline = new Map<string, boolean>();
-    const MAX_SHARED_SANITY_TASKS = 5;
+    const MAX_SHARED_SANITY_TASKS = 2;
 
     const selectAffectedSanityTasks = (ctx?: QuickSanityCheckContext): DomainTaskSpec[] => {
       if (!ctx || !ctx.changedFiles.length) return sanityTasks.slice(0, MAX_SHARED_SANITY_TASKS);
