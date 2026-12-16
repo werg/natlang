@@ -29,6 +29,7 @@ import {
   recordCapabilityObservation,
   resolveTaskEligibility,
   retrieveFromProjectKbEntries,
+  runArchitecturalConsolidation,
   runLivingEvolutionStep,
   saveCapabilityGraph,
   stressTestRubric,
@@ -863,6 +864,154 @@ test('multi-round Architect refinement recovers from sanity regression by narrow
     // Live SKILL.md remained clean while KB was published!
     assert.equal(readFileSync(join(domainCopy, 'packages', 'lang-python', 'SKILL.md'), 'utf8'), origSkill);
     assert.ok(openProjectKb(domainCopy).list().some((e) => e.text.includes('mathlib multiplication')));
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('loadMountedDomainProcedures loads crisp .ts helpers and callable folders via loadCallableFolder and exposes them in eval', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-crisp-ts-'));
+  const domainCopy = join(workDir, 'domain');
+  const repoDir = join(workDir, 'repo');
+  cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'Dockerfile'), 'FROM alpine\n', 'utf8');
+
+  try {
+    // Author a crisp TypeScript helper module + a callable folder inside platform-linux-docker
+    const pkgDir = join(domainCopy, 'packages', 'platform-linux-docker');
+    writeFileSync(
+      join(pkgDir, 'cronHelper.ts'),
+      `/** Format a 5-field crontab schedule line safely. */\nexport function formatCronLine(everyHours: number, cmd: string): string {\n  return \`0 */\${everyHours} * * * \${cmd}\`;\n}\n`,
+      'utf8',
+    );
+    mkdirSync(join(pkgDir, 'planCron'), { recursive: true });
+    writeFileSync(
+      join(pkgDir, 'planCron.nl'),
+      `---\ndescription: Plan a crontab entry using the child validator.\nargs:\n  hours: number\nreturns: string\n---\nReturn a crontab schedule string.\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(pkgDir, 'planCron', 'validate.ts'),
+      `export function isPositiveHours(h: number): boolean { return h > 0 && h <= 24; }\n`,
+      'utf8',
+    );
+
+    const bundle = mountDomainPackages(domainCopy, ['platform-linux-docker'], { domain: 'software-engineering' });
+    const loaded = loadMountedDomainProcedures(domainCopy, bundle);
+    assert.equal(loaded.warnings.length, 0, `unexpected warnings: ${loaded.warnings.join('; ')}`);
+    assert.ok(loaded.procedureNames.some((s) => s.includes('cronHelper.formatCronLine') && s.includes('[crisp TS]')));
+    assert.ok(loaded.procedureNames.some((s) => s.includes('planCron') && s.includes('[callable-folder children: validate]')));
+    assert.ok('cronHelper' in loaded.codebase);
+    assert.ok('planCron' in loaded.codebase);
+
+    // Verify the live Executor can actually invoke the crisp .ts helper inside eval!
+    const executor = createNatlangDomainExecutor({
+      modelId: 'mock-crisp-caller',
+      driver: async () => ({
+        calls: [
+          [
+            'eval',
+            {
+              code: `const line = cronHelper.formatCronLine(6, '/usr/bin/backup.sh');
+await env.writeFile('schedule.cron', line + '\\n');
+return { summary: line, editedFiles: ['schedule.cron'], capabilitiesUsed: ['cronHelper.formatCronLine'] };`,
+              finish: true,
+            },
+          ],
+        ],
+        prompt_tokens: 20,
+        completion_tokens: 15,
+      }),
+    });
+
+    const step = await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      task: {
+        id: 'crisp-ts-helper-call',
+        domain: 'software-engineering',
+        sourceGroup: 'demo-cron',
+        split: 'train',
+        prompt: 'Write a crontab line running /usr/bin/backup.sh every 6 hours into schedule.cron',
+        sourceDir: repoDir,
+        verifierCommand: 'grep -Fx "0 */6 * * * /usr/bin/backup.sh" schedule.cron',
+      },
+      executor,
+    });
+    assert.equal(step.finalPassed, true);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('runArchitecturalConsolidation refactors flat KB entries into a new sub-package + crisp helper and graduates retired notes', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-arch-cons-'));
+  const domainCopy = join(workDir, 'domain');
+  const outDir = join(workDir, 'exports');
+  cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+
+  try {
+    const kb = openProjectKb(domainCopy);
+    const e1 = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:platform-linux-docker',
+      kind: 'repair',
+      text: 'tar -C SOURCE . stores ./ names; exclude ./tmp rather than absolute paths.',
+      taskIds: ['t_tar1'],
+    });
+    const exporter = new FourChannelExporter({ outDir });
+    const report = await runArchitecturalConsolidation({
+      domainRoot: domainCopy,
+      domain: 'software-engineering',
+      exporter,
+      quickSanityCheck: async () => ({ ok: true }),
+      consolidator: async ({ candidateDomainRoot }) => {
+        const pkgDir = join(candidateDomainRoot, 'packages', 'sys-archives');
+        mkdirSync(pkgDir, { recursive: true });
+        writeFileSync(
+          join(pkgDir, 'natlang.json'),
+          JSON.stringify(
+            {
+              schema: 'natlang.package/v2',
+              name: 'swe-sys-archives',
+              version: '0.1.0',
+              description: 'Archive and tar helpers.',
+              include: ['SKILL.md', 'tarArgs.ts'],
+              domainPackage: {
+                domain: 'software-engineering',
+                provides: ['archive-ops'],
+                matches: { tags: ['tar', 'archive', 'gzip'] },
+                skill: 'SKILL.md',
+                priority: 10,
+              },
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        writeFileSync(join(pkgDir, 'SKILL.md'), '# Archive Helpers\nUse tarArgs.buildExcludeArg.\n', 'utf8');
+        writeFileSync(
+          join(pkgDir, 'tarArgs.ts'),
+          `export function buildExcludeArg(rel: string): string { return \`--exclude=./\${rel.replace(/^\\.\\//, '')}\`; }\n`,
+          'utf8',
+        );
+        openProjectKb(candidateDomainRoot).remove(e1.recordId);
+        return {
+          refactored: true,
+          summary: 'Extracted sys-archives package with crisp tarArgs.ts helper',
+          retiredRecordIds: [e1.recordId],
+          createdFiles: ['packages/sys-archives/natlang.json', 'packages/sys-archives/tarArgs.ts'],
+        };
+      },
+    });
+
+    assert.equal(report.admitted, true);
+    assert.equal(report.packageCountAfter, report.packageCountBefore + 1);
+    assert.deepEqual(report.retiredRecordIds, [e1.recordId]);
+    assert.ok(existsSync(join(domainCopy, 'packages', 'sys-archives', 'tarArgs.ts')));
+    assert.equal(openProjectKb(domainCopy).list().length, 0);
+    assert.equal(exporter.counts.kbCuration, 1);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

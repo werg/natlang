@@ -19,12 +19,16 @@ export {
   consolidateDomainWorkspace,
   createTaskEnvironment,
   preflightDomainTask,
+  runArchitecturalConsolidation,
   runLivingEvolutionStep,
 } from './loop.js';
 export type {
+  ArchitecturalConsolidationReport,
   ArchitectInterventionResult,
   ConsolidationReport,
   DomainArchitectFn,
+  DomainConsolidatorFn,
+  DomainConsolidatorResult,
   DomainExecutorFn,
   DomainTaskSpec,
   EvolutionStepResult,
@@ -34,6 +38,7 @@ export type {
 } from './loop.js';
 export {
   createNatlangDomainArchitect,
+  createNatlangDomainConsolidator,
   createNatlangDomainExecutor,
   loadMountedDomainProcedures,
 } from './agent-runner.js';

@@ -189,7 +189,8 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
     except Exception:
         pass
 
-    task_ids = [f'task_{i:05d}' for i in range(args.offset, args.offset + args.count)]
+    stride = max(1, int(getattr(args, 'stride', 1) or 1))
+    task_ids = [f'task_{args.offset + idx * stride:05d}' for idx in range(args.count)]
     patterns = [f'{tid}/instruction.md' for tid in task_ids]
     patterns += [f'{tid}/task.toml' for tid in task_ids]
     patterns += [f'{tid}/environment/task_file/**' for tid in task_ids]
@@ -333,6 +334,7 @@ def main() -> int:
     p_lego.add_argument('--domain', default='software-engineering')
     p_lego.add_argument('--image', default='natlang-swe-py312:latest')
     p_lego.add_argument('--offset', type=int, default=0)
+    p_lego.add_argument('--stride', type=int, default=1, help='Step between task indices to sample broadly across the 15k dataset')
     p_lego.add_argument('--count', type=int, default=6)
     p_lego.add_argument('--explicit-smoke-splits', action='store_true')
     p_lego.add_argument('--manifest', action='append', default=[])

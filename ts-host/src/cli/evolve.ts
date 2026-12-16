@@ -7,10 +7,12 @@ import { output, usageError } from './args.js';
 import {
   consolidateDomainWorkspace,
   createNatlangDomainArchitect,
+  createNatlangDomainConsolidator,
   createNatlangDomainExecutor,
   FourChannelExporter,
   loadExclusionIds,
   preflightDomainTask,
+  runArchitecturalConsolidation,
   runLivingEvolutionStep,
   type DomainTaskSpec,
   type QuickSanityCheckContext,
@@ -245,9 +247,41 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const exclusionsPath = takeFlag(args, '--exclusions');
     const outDir = takeFlag(args, '--out');
     const prune = takeBool(args, '--prune');
+    const useArchitect = takeBool(args, '--architect');
+    const architectProfile = takeFlag(args, '--architect-profile');
+    const architectProvider = takeFlag(args, '--architect-provider');
+    const architectModel = takeFlag(args, '--architect-model');
+    const maxSecondsStr = takeFlag(args, '--max-seconds');
     const domainRoot = resolve(args[0] ?? '.');
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
     const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
+
+    if (useArchitect || architectProfile || architectProvider || architectModel) {
+      const consolidator = createNatlangDomainConsolidator({
+        ...(architectProfile ? { profile: architectProfile } : {}),
+        ...(architectProvider ? { provider: architectProvider } : {}),
+        ...(architectModel ? { model: architectModel } : {}),
+        ...(maxSecondsStr ? { maxSeconds: Number(maxSecondsStr) } : {}),
+        isStrongerModel: true,
+      });
+      const report = await runArchitecturalConsolidation({
+        domainRoot,
+        consolidator,
+        exporter,
+      });
+      if (asJson) {
+        output(JSON.stringify(report, null, 2), false);
+        return report.admitted ? 0 : 1;
+      }
+      output(
+        `Architectural consolidation (${report.admitted ? 'ADMITTED' : `SKIPPED: ${report.reason}`}): ` +
+          `${report.packageCountBefore} -> ${report.packageCountAfter} packages, ` +
+          `${report.changedFiles.length} files changed, ${report.retiredRecordIds.length} KB notes graduated.\n${report.summary}`,
+        false,
+      );
+      return report.admitted ? 0 : 1;
+    }
+
     const report = consolidateDomainWorkspace(domainRoot, {
       ...(minUsesStr ? { minUses: Number(minUsesStr) } : {}),
       ...(minLiftStr ? { minLift: Number(minLiftStr) } : {}),
@@ -283,6 +317,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const callStoreDir = takeFlag(args, '--call-store');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
     const architectRoundsStr = takeFlag(args, '--architect-rounds');
+    const consolidateEveryStr = takeFlag(args, '--consolidate-every');
     const rlCapture = takeBool(args, '--rl-capture');
     const executorTempStr = takeFlag(args, '--executor-temperature');
     const outDir = takeFlag(args, '--out');
@@ -295,6 +330,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
 
     const maxSeconds = maxSecondsStr ? Number(maxSecondsStr) : undefined;
     const architectRounds = architectRoundsStr ? Math.max(1, Math.min(4, Number(architectRoundsStr))) : 2;
+    const consolidateEvery = consolidateEveryStr ? Math.max(0, Math.floor(Number(consolidateEveryStr))) : 6;
     const executorTemp = executorTempStr ? Number(executorTempStr) : undefined;
     const executor = createNatlangDomainExecutor({
       ...(profile ? { profile } : {}),
@@ -441,7 +477,21 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         }
       : undefined;
 
+    const consolidator =
+      useArchitect && consolidateEvery > 0
+        ? createNatlangDomainConsolidator({
+            ...(architectProfile ? { profile: architectProfile } : !hasDedicatedArchitect && profile ? { profile } : {}),
+            ...(architectProvider ? { provider: architectProvider } : !hasDedicatedArchitect && provider ? { provider } : {}),
+            ...(architectModel ? { model: architectModel } : !hasDedicatedArchitect && model ? { model } : {}),
+            ...(callStoreDir ? { callStoreDir } : {}),
+            ...(maxSeconds ? { maxSeconds: Math.max(maxSeconds, 120) } : {}),
+            isStrongerModel: hasDedicatedArchitect,
+          })
+        : undefined;
+
     const results = [];
+    let admissionsSinceConsolidation = 0;
+    const consolidations = [];
     for (const rawTask of rawTasks) {
       const task: DomainTaskSpec = {
         ...rawTask,
@@ -461,6 +511,20 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         exporter,
       });
       results.push(step);
+      if (step.architectAdmitted) {
+        admissionsSinceConsolidation++;
+        if (consolidator && admissionsSinceConsolidation >= consolidateEvery) {
+          admissionsSinceConsolidation = 0;
+          const consReport = await runArchitecturalConsolidation({
+            domainRoot,
+            domain: task.domain,
+            consolidator,
+            quickSanityCheck,
+            exporter,
+          });
+          consolidations.push(consReport);
+        }
+      }
     }
 
     const criticalFailures = results.filter((r) => r.criticalFailure).length;
@@ -470,6 +534,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       passed: results.filter((r) => r.finalPassed).length,
       criticalFailures,
       exported: exporter?.counts ?? null,
+      ...(consolidations.length ? { consolidations } : {}),
       results,
     };
     const exitCode = criticalFailures > 0 ? 1 : 0;

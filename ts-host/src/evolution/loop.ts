@@ -31,6 +31,7 @@ import {
   type ResettableEnvironment,
   type SecurityPolicy,
 } from '../environments/index.js';
+import { checkProject } from '../compiler/node-project.js';
 import { openProjectKb, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
 import {
   discoverDomainPackages,
@@ -1029,4 +1030,173 @@ export function consolidateDomainWorkspace(
     weakCapabilities: rankWeakCapabilities(graph),
     packageCount: packages.length,
   };
+}
+
+export type DomainConsolidatorResult = {
+  refactored: boolean;
+  summary: string;
+  retiredRecordIds: string[];
+  createdFiles: string[];
+  architectModelId?: string;
+  tokens?: number;
+  callId?: string;
+};
+
+export type DomainConsolidatorFn = (ctx: {
+  domain: string;
+  candidateDomainRoot: string;
+  kbEntries: readonly ProjectKbEntry[];
+  weakCapabilities: readonly WeakCapabilitySummary[];
+}) => Promise<DomainConsolidatorResult | null> | DomainConsolidatorResult | null;
+
+export type ArchitecturalConsolidationReport = {
+  domainRoot: string;
+  admitted: boolean;
+  reason: string;
+  changedFiles: string[];
+  retiredRecordIds: string[];
+  packageCountBefore: number;
+  packageCountAfter: number;
+  summary: string;
+  tokens: number;
+};
+
+/**
+ * Transactional Architect-driven structural consolidation ("sleep/refactor") pass:
+ * copies `domainRoot` to an isolated candidate staging copy, runs the Consolidator Architect to
+ * extract clusters of flat KB entries into modular sub-packages, crisp `.ts` helpers, and callable
+ * `.nl` folders, verifies `checkProject` + optional `quickSanityCheck`, and publishes atomically.
+ */
+export async function runArchitecturalConsolidation(options: {
+  domainRoot: string;
+  domain?: string;
+  consolidator: DomainConsolidatorFn;
+  quickSanityCheck?: (
+    candidateDomainRoot: string,
+    context?: QuickSanityCheckContext,
+  ) => Promise<{ ok: boolean; criticalFailure?: boolean; reason?: string }>;
+  exporter?: FourChannelExporter;
+}): Promise<ArchitecturalConsolidationReport> {
+  const root = resolve(options.domainRoot);
+  const packagesBefore = discoverDomainPackages(root);
+  const domain = options.domain ?? packagesBefore[0]?.meta.domain ?? 'unknown';
+  const kbBefore = openProjectKb(root).list();
+  const graph = loadCapabilityGraph(root);
+  const weakCapabilities = rankWeakCapabilities(graph);
+
+  const candidateDomainRoot = mkdtempSync(join(tmpdir(), 'natlang-consolidate-'));
+  cpSync(root, candidateDomainRoot, {
+    recursive: true,
+    filter: (p) => {
+      const rel = relative(root, p).split(sep).join('/');
+      return rel !== '.git' && !rel.startsWith('.git/') && rel !== 'node_modules' && !rel.startsWith('node_modules/');
+    },
+  });
+
+  try {
+    const res = await options.consolidator({
+      domain,
+      candidateDomainRoot,
+      kbEntries: kbBefore,
+      weakCapabilities,
+    });
+    if (!res) {
+      return {
+        domainRoot: root,
+        admitted: false,
+        reason: 'consolidator returned null',
+        changedFiles: [],
+        retiredRecordIds: [],
+        packageCountBefore: packagesBefore.length,
+        packageCountAfter: packagesBefore.length,
+        summary: 'Consolidation aborted',
+        tokens: 0,
+      };
+    }
+
+    const diff = computeCandidateDiffs(root, candidateDomainRoot);
+    if (!diff.changedFiles.length) {
+      return {
+        domainRoot: root,
+        admitted: false,
+        reason: 'no changes made during consolidation',
+        changedFiles: [],
+        retiredRecordIds: [],
+        packageCountBefore: packagesBefore.length,
+        packageCountAfter: packagesBefore.length,
+        summary: res.summary,
+        tokens: res.tokens ?? 0,
+      };
+    }
+
+    const check = checkProject(candidateDomainRoot);
+    const errors = check.diagnostics.filter((d) => d.severity === 'error');
+    if (errors.length) {
+      return {
+        domainRoot: root,
+        admitted: false,
+        reason: `candidate failed domain check: ${errors[0]!.message}`,
+        changedFiles: diff.changedFiles,
+        retiredRecordIds: [],
+        packageCountBefore: packagesBefore.length,
+        packageCountAfter: packagesBefore.length,
+        summary: res.summary,
+        tokens: res.tokens ?? 0,
+      };
+    }
+
+    if (options.quickSanityCheck) {
+      const sanity = await options.quickSanityCheck(candidateDomainRoot, {
+        changedFiles: diff.changedFiles,
+        newlyAddedKbRecords: [],
+      });
+      if (!sanity.ok || sanity.criticalFailure) {
+        return {
+          domainRoot: root,
+          admitted: false,
+          reason: sanity.reason ?? 'consolidation sanity check failed',
+          changedFiles: diff.changedFiles,
+          retiredRecordIds: [],
+          packageCountBefore: packagesBefore.length,
+          packageCountAfter: packagesBefore.length,
+          summary: res.summary,
+          tokens: res.tokens ?? 0,
+        };
+      }
+    }
+
+    const afterIds = new Set(openProjectKb(candidateDomainRoot).list().map((e) => e.recordId));
+    const retired = kbBefore.filter((e) => !afterIds.has(e.recordId));
+    publishCandidateChanges(root, candidateDomainRoot, diff.changedFiles, diff.deletedFiles);
+
+    for (const entry of retired) {
+      options.exporter?.recordKbCuration({
+        domain,
+        action: 'GRADUATE',
+        scope: entry.scope,
+        recordId: entry.recordId,
+        taskIds: entry.taskIds,
+        sourceGroups: entry.sourceGroups,
+        text: entry.text,
+        uses: entry.uses,
+        observedLift: entry.observedLift,
+        reason: `Refactored into structured domain code (${diff.changedFiles.filter((f) => !f.endsWith('store.json')).slice(0, 4).join(', ') || res.summary})`,
+      });
+    }
+
+    const packagesAfter = discoverDomainPackages(root);
+    return {
+      domainRoot: root,
+      admitted: true,
+      reason: 'admitted',
+      changedFiles: diff.changedFiles,
+      retiredRecordIds: retired.map((e) => e.recordId),
+      packageCountBefore: packagesBefore.length,
+      packageCountAfter: packagesAfter.length,
+      summary: res.summary,
+      tokens: res.tokens ?? 0,
+    };
+  } finally {
+    rmSync(candidateDomainRoot, { recursive: true, force: true });
+  }
 }

@@ -16,13 +16,14 @@ import { openProjectKb, retrieveFromProjectKbEntries } from '../memory/project-k
 import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang } from '../runtime/callable.js';
-import { PATH_ONLY, parseNatlang, type ItemRecord } from '../runtime/loader.js';
+import { loadCallableFolder, type ItemRecord, type ModuleRecord, type NatlangRecord } from '../runtime/loader.js';
+import { nodeSourceFiles } from '../runtime/node-source-files.js';
 import { wrapDriver } from '../runtime/driver.js';
 import { milestone } from '../runtime/milestones.js';
 import { compactCaptures, trajectoryTurn } from '../runtime/trajectory.js';
 import type { InvocationTrace, ModelDriver, NatlangRuntime, NatlangRuntimeOptions } from '../runtime/runtime.js';
 import type { MountedDomainBundle } from '../package/domain-packages.js';
-import type { DomainArchitectFn, DomainExecutorFn } from './loop.js';
+import type { DomainArchitectFn, DomainConsolidatorFn, DomainExecutorFn } from './loop.js';
 
 export type ModelRunnerConfig = {
   profile?: string;
@@ -109,67 +110,90 @@ function safeIdentifier(raw: string): string {
   return /^[A-Za-z_$]/.test(cleaned) ? cleaned : `fn_${cleaned}`;
 }
 
+function formatItemSignatures(prefix: string, items: Record<string, ItemRecord>, out: string[]): void {
+  for (const [name, item] of Object.entries(items).sort(([a], [b]) => a.localeCompare(b))) {
+    const qualified = prefix ? `${prefix}.${name}` : name;
+    if (item.kind === 'natlang') {
+      const nl = item as NatlangRecord;
+      const argSig = Object.entries(nl.args ?? {})
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(', ');
+      const childNames = Object.keys(nl.codebase ?? {});
+      const childNote = childNames.length ? ` [callable-folder children: ${childNames.join(', ')}]` : '';
+      const desc = nl.description ? `: ${nl.description}` : '';
+      out.push(`${qualified}(${argSig}) -> ${nl.returns}${desc}${childNote}`);
+    } else if (item.kind === 'module') {
+      const mod = item as ModuleRecord;
+      const fnExports = Object.entries(mod.exports ?? {}).sort(([a], [b]) => a.localeCompare(b));
+      if (fnExports.length) {
+        for (const [expName, exp] of fnExports) {
+          if (exp.kind === 'function') {
+            const argSig = Object.entries(exp.args ?? {})
+              .map(([k, v]) => `${k}: ${v}`)
+              .join(', ');
+            const doc = exp.doc ? `: ${exp.doc.split('\n')[0]}` : '';
+            out.push(`${qualified}.${expName}(${argSig}) -> ${exp.returns} [crisp TS]${doc}`);
+          } else {
+            out.push(`${qualified}.${expName}: ${exp.type ?? 'unknown'} [crisp TS]`);
+          }
+        }
+      } else {
+        out.push(`${qualified} [crisp TS module]`);
+      }
+      if (Object.keys(mod.codebase ?? {}).length) {
+        formatItemSignatures(qualified, mod.codebase, out);
+      }
+    } else if (item.kind === 'namespace') {
+      formatItemSignatures(qualified, item.codebase, out);
+    }
+  }
+}
+
 /**
- * Load all `.nl` procedures from `<domainRoot>/kernel/` plus the currently mounted packages
- * into a callable `codebase` record so the Executor can invoke live authored `.nl` functions
- * directly inside `eval` (and Architect edits to `.nl` files take effect immediately on retry!).
+ * Load all `.nl` procedures, callable folders (`foo.nl` + `foo/*`), and crisp `.ts` helper modules
+ * from `<domainRoot>/kernel/` plus every mounted package using NatLang's canonical `loadCallableFolder`
+ * loader so the Executor can call live authored `.nl` workflows AND crisp `.ts` helpers directly in `eval`.
  */
 export function loadMountedDomainProcedures(
   domainRoot: string,
   bundle: Pick<MountedDomainBundle, 'mounted'>,
 ): { codebase: Record<string, ItemRecord>; procedureNames: string[]; warnings: string[] } {
   const root = resolve(domainRoot);
+  const files = nodeSourceFiles(root);
   const codebase: Record<string, ItemRecord> = {};
   const procedureNames: string[] = [];
   const warnings: string[] = [];
 
-  const addNlFile = (absPath: string, namespaceKey?: string) => {
-    const fnName = safeIdentifier(basename(absPath, '.nl'));
-    const rel = relative(root, absPath).split(sep).join('/');
+  const mountDirAsNamespace = (dirAbs: string, namespaceKey: string) => {
+    if (!existsSync(dirAbs)) return;
+    const nsName = safeIdentifier(namespaceKey);
     try {
-      const text = readFileSync(absPath, 'utf8');
-      const parsed = parseNatlang(rel, text, {}, PATH_ONLY);
-      const record: ItemRecord = {
-        ...parsed,
-        name: fnName,
-        id: `nl:domain/${rel}@${parsed.revision}`,
-        source: rel,
-        codebase: {},
+      const loaded = loadCallableFolder(dirAbs, files);
+      if (!Object.keys(loaded).length) return;
+      codebase[nsName] = {
+        kind: 'namespace',
+        name: nsName,
+        source: relative(root, dirAbs).split(sep).join('/') || namespaceKey,
+        codebase: loaded,
       };
-      if (namespaceKey) {
-        const nsName = safeIdentifier(namespaceKey);
-        const existingNs = codebase[nsName];
-        const nsRecord =
-          existingNs && existingNs.kind === 'namespace'
-            ? existingNs
-            : { kind: 'namespace' as const, name: nsName, source: namespaceKey, codebase: {} as Record<string, ItemRecord> };
-        nsRecord.codebase[fnName] = record;
-        codebase[nsName] = nsRecord;
-        const desc = parsed.description ? `: ${parsed.description}` : '';
-        procedureNames.push(`${nsName}.${fnName}${desc}`);
-      }
-      // Also expose at top level if name is unambiguous so the executor can call e.g. `await reproducePytest(...)`.
-      if (!(fnName in codebase)) {
-        codebase[fnName] = record;
+      formatItemSignatures(nsName, loaded, procedureNames);
+      // Also expose unambiguous top-level items so the executor can call e.g. `await reproducePytest(...)`
+      // or `scriptTools.formatBash(...)` directly without needing the package namespace prefix.
+      for (const [itemName, item] of Object.entries(loaded)) {
+        if (!(itemName in codebase)) {
+          codebase[itemName] = item;
+        }
       }
     } catch (err) {
-      warnings.push(`Skipped invalid .nl procedure ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      warnings.push(
+        `Skipped invalid domain directory ${relative(root, dirAbs) || namespaceKey}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 
-  const kernelDir = join(root, 'kernel');
-  if (existsSync(kernelDir)) {
-    for (const entry of readdirSync(kernelDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.isFile() && extname(entry.name) === '.nl') {
-        addNlFile(join(kernelDir, entry.name), 'kernel');
-      }
-    }
-  }
-
+  mountDirAsNamespace(join(root, 'kernel'), 'kernel');
   for (const pkg of bundle.mounted) {
-    for (const nlFile of pkg.nlFiles) {
-      addNlFile(nlFile, pkg.id);
-    }
+    mountDirAsNamespace(pkg.root, pkg.id);
   }
 
   return { codebase, procedureNames: procedureNames.sort(), warnings };
@@ -247,7 +271,7 @@ async function acquireRuntime(
 }
 
 const EXECUTOR_NL_SOURCE = `---
-description: Solve a domain task inside the resettable sandbox using env tools, mounted package playbooks, and domain .nl procedures.
+description: Solve a domain task inside the resettable sandbox using env tools, mounted crisp TS helpers, .nl callable folders, and package playbooks.
 args:
   taskPrompt: string
   domain: string
@@ -257,16 +281,16 @@ args:
   workspaceFiles: string[]
 returns: { summary: string; editedFiles: string[]; capabilitiesUsed: string[] }
 ---
-Solve \`taskPrompt\` directly inside the sandbox using the \`env\` service in \`eval\`.
+Solve \`taskPrompt\` inside the sandbox using \`env\` and the mounted domain library (\`mountedProcedures\`) in \`eval\`.
 
-1. Inspect files or state directly with \`await env.listFiles(dir?)\`, \`await env.readFile(path)\`, or \`await env.exec(command)\` — act directly in \`eval\` rather than delegating to new ad-hoc \`nl\` calls.
-2. Run required shell commands and make minimal file edits directly with \`await env.exec(command)\` and \`await env.writeFile(path, content)\` (passing a plain string such as \`res.stdout\`, making parent directories as needed).
-3. Follow the guidance in \`mountedPlaybooks\`, and call a procedure from \`mountedProcedures\` only when its description directly matches a concrete subproblem.
-4. Verify your created or edited artifacts directly with \`await env.readFile(path)\` or \`await env.exec(verifyCmd)\`, record key checkpoints with \`milestones.record(name)\`, and return \`{ summary, editedFiles, capabilitiesUsed }\`.
+1. Inspect files or state directly with \`await env.listFiles(dir?)\`, \`await env.readFile(path)\`, or \`await env.exec(command)\`.
+2. Reuse matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` directly in \`eval\` whenever they match the subtask (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand).
+3. Run required shell commands and make minimal file edits with \`await env.exec(command)\`, \`await env.writeFile(path, content)\` (plain string), \`await env.chmod(path, mode)\`, and \`await env.mkdir(dir)\`.
+4. Follow \`mountedPlaybooks\`, verify every created or edited artifact directly with \`await env.readFile(path)\` or \`await env.exec(verifyCmd)\`, record key checkpoints with \`milestones.record(name)\`, and return \`{ summary, editedFiles, capabilitiesUsed }\`.
 `;
 
 const ARCHITECT_NL_SOURCE = `---
-description: Improve the candidate living domain codebase after a failed executor attempt.
+description: Evolve the candidate living domain codebase after a failed executor attempt using NatLang-native architecture (crisp TS helpers, callable .nl folders, composable sub-packages, and scoped KB).
 args:
   taskPrompt: string
   verifierOutput: string
@@ -277,15 +301,39 @@ args:
   previousRoundFeedback: string
 returns: { actionKind: "shared_package_edit" | "refactor" | "compile" | "retire"; decisionSummary: string }
 ---
-You are the Architect maintaining a living domain-expert NatLang codebase for a small local executor.
+You are the Architect growing a modular, NatLang-native living domain codebase for a small local executor.
 
 1. Pinpoint the exact root cause first: read \`verifierOutput\`, \`executorActions\`, \`traceSummary\`, and \`previousRoundFeedback\` (if non-empty), AND inspect the student's actual failed workspace using read-only \`await workspace.listFiles(dir?)\` / \`await workspace.readFile(path)\` so you see the exact broken script or missing output instead of guessing.
-2. Follow a strict minimal-blast-radius adaptation ladder:
-   - **Default (preferred for topic/tool/command failures):** Add ONE concise, keyword-rich scoped KB entry with \`kb.add({ scope: "pkg:<mounted>", text, kind: "repair" })\` (~200-650 chars, concrete working pattern/flags, NO task-specific filenames). Check the returned \`willRetrieveOnTask\` and \`similarityToTask\`: if \`willRetrieveOnTask\` is false, immediately replace it (\`action: "REPLACE", targetRecordId\`) with stronger topic/tool keywords until \`willRetrieveOnTask\` is true! Pure KB edits have zero blast radius on unrelated tasks and pass sanity instantly.
-   - **Only for recurring cross-task mechanics** (e.g. TypeScript/shell escaping, file API usage): make a minimal edit to \`SKILL.md\` (hard cap 4,500 chars) or a focused \`.nl\` procedure via \`domainFs.writeFile\`, and call \`domainFs.checkDomain()\` to confirm zero diagnostics. Never hardcode task-specific paths in \`SKILL.md\`.
-3. If \`previousRoundFeedback\` reports a sanity regression after editing \`SKILL.md\` or a \`.nl\` file, revert the shared file edit and keep only a targeted scoped \`kb.add\` lesson. If it reports a failed retry, inspect the student's latest workspace files with \`workspace\` and sharpen the exact missing detail in the KB lesson.
-4. Keep every lesson concrete, copy-ready, and directly executable for a small 1.2B model (no undefined placeholder shell variables).
-5. Return \`{ actionKind, decisionSummary }\` summarizing the exact improvement.
+2. Choose the right architectural tier (policy is natural language; exact mechanism is crisp TypeScript):
+   - **Crisp TS helper (\`packages/<pkg>/<name>.ts\`):** Whenever the failure stems from exact deterministic mechanics a small model keeps bungling (script formatting/escaping, crontab builders/validators, tar/find command builders, config/regex/path/permission checks), write a clean exported TypeScript helper module in the mounted package (no Node fs imports needed for pure string/command builders; exported functions are automatically bound in the Executor's \`eval\` scope!) AND pair it with a 1-sentence scoped KB pointer telling the student to call that helper! Call \`domainFs.checkDomain()\` to confirm zero diagnostics.
+   - **Callable \`.nl\` folder (\`packages/<pkg>/<name>.nl\` + \`<name>/<child>.{nl,ts}\`):** For recurring multi-step reasoning workflows that combine natural-language judgment with crisp helper steps.
+   - **New composable sub-package (\`domainFs.scaffoldPackage({ id, description, tags, provides })\`):** When a distinct sub-domain emerges (e.g. \`sys-archives\`, \`sys-cron-services\`, \`net-http-tls\`, \`build-c-cmake\`, \`data-text-cli\`) so packages stay focused and mount ONLY on matching tasks.
+   - **Scoped KB lesson (\`kb.add({ scope: "pkg:<mounted>", text, kind: "repair" })\`):** For narrow topic/flag/syntax quirks (~200-650 chars, concrete working pattern, NO task-specific filenames). Check the returned \`willRetrieveOnTask\`: if false, immediately \`REPLACE\` with stronger topic/tool keywords until \`willRetrieveOnTask\` is true!
+   - **\`SKILL.md\` (hard cap 4,500 chars):** Edit ONLY for truly universal cross-task mechanics; never bloat \`SKILL.md\` or hardcode task-specific paths.
+3. If \`previousRoundFeedback\` reports a sanity regression after editing \`SKILL.md\`, revert the \`SKILL.md\` edit and isolate the fix inside a crisp \`.ts\` helper, a tightly-tagged sub-package, or a scoped \`kb.add\` lesson. If it reports a failed retry, inspect the student's latest workspace with \`workspace\` and sharpen the exact missing detail.
+4. Keep every helper, procedure, and lesson general, concise, and directly executable for a small 1.2B model.
+5. Return \`{ actionKind, decisionSummary }\` summarizing the architectural improvement.
+`;
+
+const CONSOLIDATOR_NL_SOURCE = `---
+description: Refactor accumulated flat KB entries in a living domain codebase into modular sub-packages, crisp TypeScript helpers, and callable .nl folders, retiring redundant raw KB notes.
+args:
+  domain: string
+  candidateFiles: string[]
+  kbSummary: string
+  weakCapabilities: string
+returns: { refactored: boolean; summary: string; retiredRecordIds: string[]; createdFiles: string[] }
+---
+You are performing a structural consolidation ("sleep/refactor") pass on a living NatLang domain codebase.
+
+1. Inspect \`candidateFiles\`, \`kbSummary\`, and \`weakCapabilities\`. Look for clusters of 2+ related KB lessons or recurring exact mechanics currently trapped as prose.
+2. Refactor high-leverage clusters into clean, reusable NatLang architecture:
+   - Scaffold focused sub-packages with \`domainFs.scaffoldPackage({ id, description, tags, provides })\` when 2+ lessons belong to a coherent sub-domain (e.g. \`sys-archives\`, \`sys-cron-services\`, \`net-http-tls\`, \`build-c-cmake\`, \`text-cli\`), giving tight \`tags\` so they mount only when relevant.
+   - Extract exact deterministic mechanics into clean crisp TypeScript modules (\`packages/<pkg>/<name>.ts\`) with typed exports and JSDoc one-liners so the local Executor can call them directly in \`eval\`.
+   - Extract multi-step reasoning procedures into callable \`.nl\` folders (\`packages/<pkg>/<name>.nl\` + \`<name>/<step>.{nl,ts}\`).
+   - Keep each package's \`SKILL.md\` compact (<= 4,500 chars), pointing to its crisp helpers and callable folders.
+3. For every KB entry whose knowledge has been cleanly promoted into a crisp \`.ts\` helper, callable \`.nl\` folder, or focused sub-package, retire the redundant raw note with \`kb.remove(recordId)\` (keep concise 1-sentence pointer KB entries if helpful for retrieval).
+4. Always run \`domainFs.checkDomain()\` after all edits and fix any diagnostics before returning \`{ refactored, summary, retiredRecordIds, createdFiles }\`.
 `;
 
 /**
@@ -525,10 +573,127 @@ function listCandidateFiles(root: string): string[] {
   return out.sort();
 }
 
+const MAX_SKILL_CHARS = 4500;
+const MAX_KB_ENTRY_CHARS = 750;
+
+function createCandidateDomainFs(candidateDomainRoot: string, defaultDomain: string) {
+  const safeResolve = (relPath: string): string => {
+    const abs = resolve(candidateDomainRoot, relPath);
+    const rel = relative(candidateDomainRoot, abs);
+    if (rel.startsWith('..') || rel.startsWith('/')) {
+      throw new Error(`Architect path "${relPath}" escapes candidate domain root.`);
+    }
+    return abs;
+  };
+
+  const syncPackageInclude = (relPath: string): void => {
+    const norm = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const match = /^packages\/([^/]+)\/(.+)$/.exec(norm);
+    if (!match) return;
+    const [, pkgId, innerRel] = match;
+    if (!innerRel || innerRel === 'natlang.json' || innerRel.startsWith('.')) return;
+    if (!innerRel.endsWith('.nl') && !innerRel.endsWith('.ts') && innerRel !== 'SKILL.md') return;
+    const manifestPath = join(candidateDomainRoot, 'packages', pkgId!, 'natlang.json');
+    if (!existsSync(manifestPath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { include?: string[] };
+      const inc = Array.isArray(parsed.include) ? [...parsed.include] : [];
+      if (!inc.includes(innerRel)) {
+        inc.push(innerRel);
+        parsed.include = inc;
+        writeFileSync(manifestPath, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8');
+      }
+    } catch {
+      // Leave malformed manifests for checkDomain() to report.
+    }
+  };
+
+  const domainFs = {
+    listFiles: () => listCandidateFiles(candidateDomainRoot),
+    readFile: (relPath: string) => readFileSync(safeResolve(relPath), 'utf8'),
+    writeFile: (relPath: string, content: string) => {
+      if (typeof content !== 'string') {
+        throw new TypeError(`domainFs.writeFile(path, content) requires a string (received ${typeof content}).`);
+      }
+      if (basename(relPath) === 'SKILL.md' && content.length > MAX_SKILL_CHARS) {
+        throw new Error(
+          `SKILL.md is ${content.length} chars (max ${MAX_SKILL_CHARS}); keep SKILL.md concise with universal rules and move topic-specific details into a crisp .ts helper, a sub-package, or kb.add(...) instead.`,
+        );
+      }
+      const abs = safeResolve(relPath);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+      syncPackageInclude(relPath);
+      return { ok: true, path: relPath };
+    },
+    scaffoldPackage: (spec: {
+      id: string;
+      description: string;
+      tags: string[];
+      files?: string[];
+      provides?: string[];
+      priority?: number;
+      skill?: string;
+    }) => {
+      const id = String(spec?.id ?? '').trim();
+      if (!/^[a-z0-9][a-z0-9-]{1,40}$/.test(id)) {
+        throw new Error(`Invalid package id "${id}"; use lowercase letters, digits, and hyphens (e.g. "sys-archives").`);
+      }
+      const tags = Array.isArray(spec.tags) ? spec.tags.map((t) => String(t).trim()).filter(Boolean) : [];
+      const files = Array.isArray(spec.files) ? spec.files.map((f) => String(f).trim()).filter(Boolean) : [];
+      if (!tags.length && !files.length) {
+        throw new Error(`scaffoldPackage("${id}") requires at least one matching tag or filename so it mounts only on relevant tasks.`);
+      }
+      const pkgDir = safeResolve(join('packages', id));
+      mkdirSync(pkgDir, { recursive: true });
+      const skillText =
+        typeof spec.skill === 'string' && spec.skill.trim()
+          ? spec.skill.trim()
+          : `# ${id}\n\n${spec.description.trim()}\n`;
+      if (skillText.length > MAX_SKILL_CHARS) {
+        throw new Error(`Package SKILL.md exceeds max ${MAX_SKILL_CHARS} chars.`);
+      }
+      const manifest = {
+        schema: 'natlang.package/v2',
+        name: `${defaultDomain.slice(0, 8)}-${id}`,
+        version: '0.1.0',
+        description: String(spec.description ?? id).trim(),
+        include: ['SKILL.md'],
+        domainPackage: {
+          domain: defaultDomain,
+          provides: Array.isArray(spec.provides) && spec.provides.length ? spec.provides.map(String) : [id],
+          matches: {
+            ...(files.length ? { files } : {}),
+            ...(tags.length ? { tags } : {}),
+          },
+          skill: 'SKILL.md',
+          priority: typeof spec.priority === 'number' && Number.isFinite(spec.priority) ? spec.priority : 10,
+        },
+      };
+      writeFileSync(join(pkgDir, 'natlang.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      writeFileSync(join(pkgDir, 'SKILL.md'), `${skillText}\n`, 'utf8');
+      return { ok: true, packageId: id, root: `packages/${id}` };
+    },
+    checkDomain: () => {
+      const res = checkProject(candidateDomainRoot);
+      return {
+        ok: res.diagnostics.filter((d) => d.severity === 'error').length === 0,
+        diagnostics: res.diagnostics.map((d) => ({
+          severity: d.severity,
+          file: d.file ? relative(candidateDomainRoot, d.file) : undefined,
+          message: d.message,
+        })),
+      };
+    },
+  };
+
+  return { safeResolve, domainFs };
+}
+
 /**
  * Create a real NatLang model-driven Architect that inspects a failed attempt and edits the isolated
- * `candidateDomainRoot` copy (playbooks, `.nl` procedures, manifests, or scoped KB lessons) with
- * built-in `checkDomain()` verification before returning.
+ * `candidateDomainRoot` copy (playbooks, crisp `.ts` helpers, callable `.nl` folders, sub-packages,
+ * or scoped KB lessons) with built-in `checkDomain()` verification before returning.
  */
 export function createNatlangDomainArchitect(
   config: ModelRunnerConfig & { isStrongerModel?: boolean } = {},
@@ -549,47 +714,7 @@ export function createNatlangDomainArchitect(
   return async ({ task, env, candidateDomainRoot, bundle, initialRun, initialVerification, previousRoundFeedback }) => {
     const traces: InvocationTrace[] = [];
     const capturedTurns: Record<string, unknown>[] = [];
-    const safeResolve = (relPath: string): string => {
-      const abs = resolve(candidateDomainRoot, relPath);
-      const rel = relative(candidateDomainRoot, abs);
-      if (rel.startsWith('..') || rel.startsWith('/')) {
-        throw new Error(`Architect path "${relPath}" escapes candidate domain root.`);
-      }
-      return abs;
-    };
-
-    const MAX_SKILL_CHARS = 4500;
-    const MAX_KB_ENTRY_CHARS = 750;
-
-    const domainFs = {
-      listFiles: () => listCandidateFiles(candidateDomainRoot),
-      readFile: (relPath: string) => readFileSync(safeResolve(relPath), 'utf8'),
-      writeFile: (relPath: string, content: string) => {
-        if (typeof content !== 'string') {
-          throw new TypeError(`domainFs.writeFile(path, content) requires a string (received ${typeof content}).`);
-        }
-        if (basename(relPath) === 'SKILL.md' && content.length > MAX_SKILL_CHARS) {
-          throw new Error(
-            `SKILL.md is ${content.length} chars (max ${MAX_SKILL_CHARS}); keep SKILL.md concise with universal rules and move topic-specific details into kb.add(...) instead.`,
-          );
-        }
-        const abs = safeResolve(relPath);
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, content, 'utf8');
-        return { ok: true, path: relPath };
-      },
-      checkDomain: () => {
-        const res = checkProject(candidateDomainRoot);
-        return {
-          ok: res.diagnostics.filter((d) => d.severity === 'error').length === 0,
-          diagnostics: res.diagnostics.map((d) => ({
-            severity: d.severity,
-            file: d.file ? relative(candidateDomainRoot, d.file) : undefined,
-            message: d.message,
-          })),
-        };
-      },
-    };
+    const { safeResolve, domainFs } = createCandidateDomainFs(candidateDomainRoot, task.domain);
 
     const rawWorkspace = env.asNatlangService();
     const workspace = {
@@ -740,6 +865,105 @@ export function createNatlangDomainArchitect(
         ...(trajectory.length ? { trajectory } : {}),
         ...(executionGraph.length ? { executionGraph } : {}),
       };
+    } finally {
+      await acquired.close();
+    }
+  };
+}
+
+/**
+ * Create a real NatLang model-driven Consolidator ("sleep/refactor" Architect) that refactors
+ * accumulated flat KB entries into modular sub-packages, crisp `.ts` helpers, and callable `.nl`
+ * folders inside an isolated `candidateDomainRoot`, retiring redundant raw KB notes.
+ */
+export function createNatlangDomainConsolidator(
+  config: ModelRunnerConfig & { isStrongerModel?: boolean } = {},
+): DomainConsolidatorFn {
+  const consolidateCandidate = defineNatlang(CONSOLIDATOR_NL_SOURCE, { name: 'evolveDomainConsolidator' }) as (
+    domain: string,
+    candidateFiles: string[],
+    kbSummary: string,
+    weakCapabilities: string,
+  ) => Promise<{
+    refactored: boolean;
+    summary: string;
+    retiredRecordIds: string[];
+    createdFiles: string[];
+  }>;
+
+  return async ({ domain, candidateDomainRoot, kbEntries, weakCapabilities }) => {
+    const traces: InvocationTrace[] = [];
+    const capturedTurns: Record<string, unknown>[] = [];
+    const { safeResolve, domainFs } = createCandidateDomainFs(candidateDomainRoot, domain);
+
+    const kbTargetRoot = (pkg?: string): string => {
+      if (!pkg) return candidateDomainRoot;
+      const pkgDir = safeResolve(join('packages', pkg));
+      if (!existsSync(pkgDir)) throw new Error(`Unknown package "${pkg}" in candidate domain.`);
+      return pkgDir;
+    };
+
+    const kb = {
+      list: (pkg?: string) => openProjectKb(kbTargetRoot(pkg)).list(),
+      remove: (recordId: string, pkg?: string) => openProjectKb(kbTargetRoot(pkg)).remove(recordId),
+      add: (req: {
+        scope?: string;
+        text: string;
+        kind?: 'success' | 'repair' | 'doc' | 'guidance';
+        pkg?: string;
+        action?: 'ADD_NEW' | 'REPLACE' | 'MERGE';
+        targetRecordId?: string;
+      }) => {
+        const text = String(req.text ?? '').trim();
+        if (text.length > MAX_KB_ENTRY_CHARS) {
+          throw new Error(`KB entry is ${text.length} chars (max ${MAX_KB_ENTRY_CHARS}).`);
+        }
+        const scopeRaw = req.scope ?? (req.pkg ? `pkg:${req.pkg}` : `domain:${domain}`);
+        if (!isExperienceScope(scopeRaw)) throw new Error(`Invalid KB scope "${scopeRaw}".`);
+        return openProjectKb(kbTargetRoot(req.pkg)).curate({
+          action: req.action ?? 'ADD_NEW',
+          ...(req.targetRecordId ? { targetRecordId: req.targetRecordId } : {}),
+          scope: scopeRaw as ExperienceScope,
+          kind: req.kind ?? 'guidance',
+          text,
+        });
+      },
+    };
+
+    const acquired = await acquireRuntime(config, {
+      programRoot: candidateDomainRoot,
+      services: { domainFs, kb },
+      trace: (tr) => {
+        traces.push(tr);
+      },
+      capturedTurns,
+    });
+
+    try {
+      const files = listCandidateFiles(candidateDomainRoot);
+      const kbSummary = kbEntries
+        .map((e) => `- [${e.recordId}] (${e.scope} | tasks=${e.taskIds.join(',') || 'none'}): ${e.text}`)
+        .join('\n')
+        .slice(0, 12_000);
+      const weakSummary = JSON.stringify(weakCapabilities.slice(0, 12), null, 2).slice(0, 2000);
+      const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 120);
+      const signal = maxSeconds ? AbortSignal.timeout(maxSeconds * 1000) : undefined;
+      const out = await acquired.runtime.run(
+        () => consolidateCandidate(domain, files, kbSummary, weakSummary),
+        signal ? { signal } : undefined,
+      );
+      const stats = summarizeTraces(traces);
+      return {
+        refactored: Boolean(out?.refactored),
+        summary: out?.summary ?? 'Consolidation pass completed',
+        retiredRecordIds: Array.isArray(out?.retiredRecordIds) ? out.retiredRecordIds.map(String) : [],
+        createdFiles: Array.isArray(out?.createdFiles) ? out.createdFiles.map(String) : [],
+        architectModelId: acquired.modelId,
+        tokens: stats.tokens,
+        ...(stats.rootCallId ? { callId: stats.rootCallId } : {}),
+      };
+    } catch {
+      return null;
     } finally {
       await acquired.close();
     }
