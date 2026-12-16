@@ -564,6 +564,7 @@ class TinkerSamplingProxy:
         intercept_scoring_probes: bool = True,
         score_decisions: bool = True,
         score_prompt_logprobs: bool = False,
+        record_captures: bool = True,
     ) -> None:
         self._lock = threading.Lock()
         self._sampling_client = sampling_client
@@ -586,6 +587,7 @@ class TinkerSamplingProxy:
         self.intercept_scoring_probes = bool(intercept_scoring_probes)
         self.score_decisions = bool(score_decisions)
         self.score_prompt_logprobs = bool(score_prompt_logprobs)
+        self.record_captures = bool(record_captures)
         self._worker_http_fn = worker_http_fn or _http_post_json
         self._captures: dict[str, list[dict[str, Any]]] = {}
         self._worker_captures: dict[str, list[dict[str, Any]]] = {}
@@ -1051,10 +1053,11 @@ class TinkerSamplingProxy:
         decision_meta = extract_decision_turn_metadata(messages, tools, assistant_msg, scored=False)
         if decision_meta is not None:
             turn_rec['decision'] = decision_meta
-        with self._lock:
-            self._captures.setdefault(episode_key, []).append(turn_rec)
+        if self.record_captures:
+            with self._lock:
+                self._captures.setdefault(episode_key, []).append(turn_rec)
 
-        return {
+        response: dict[str, Any] = {
             'id': f'chatcmpl-tinker-{uuid.uuid4().hex[:12]}',
             'object': 'chat.completion',
             'created': int(time.time()),
@@ -1072,6 +1075,14 @@ class TinkerSamplingProxy:
                 'total_tokens': len(prompt_ids) + len(comp_tokens),
             },
         }
+        if body.get('exact_ids'):
+            response['x_natlang_rl_capture'] = {
+                'model': model_label,
+                'prompt_ids': prompt_ids,
+                'completion_ids': comp_tokens,
+                'sampling_logprobs': comp_logprobs,
+            }
+        return response
 
     def _proxy_native_state_request(
         self,
@@ -1120,7 +1131,7 @@ class TinkerSamplingProxy:
             err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_bad_gateway'}}).encode('utf-8')
             return 502, 'application/json', err
 
-    def start(self) -> int:
+    def start(self, *, host: str = '127.0.0.1', port: int = 0) -> int:
         proxy = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -1139,6 +1150,25 @@ class TinkerSamplingProxy:
 
             def do_GET(self) -> None:  # noqa: N802
                 try:
+                    path_only = self.path.split('?')[0].rstrip('/') or '/'
+                    if path_only in ('/health', '/v1/health'):
+                        _, label = proxy.get_sampling_client()
+                        payload = json.dumps({'status': 'ok', 'model': label, 'context_length': proxy.max_prompt_tokens}).encode('utf-8')
+                        self._send_raw(200, 'application/json', payload)
+                        return
+                    if path_only in ('/v1/models', '/models'):
+                        _, label = proxy.get_sampling_client()
+                        payload = json.dumps({
+                            'object': 'list',
+                            'data': [{
+                                'id': label,
+                                'object': 'model',
+                                'max_model_len': proxy.max_prompt_tokens,
+                                'context_length': proxy.max_prompt_tokens,
+                            }],
+                        }).encode('utf-8')
+                        self._send_raw(200, 'application/json', payload)
+                        return
                     fwd = _resolve_native_state_forward_path(self.path)
                     if fwd is None:
                         self._send_raw(404, 'application/json', json.dumps({'error': {'message': f'Not found: {self.path}'}}).encode('utf-8'))
@@ -1226,7 +1256,7 @@ class TinkerSamplingProxy:
                     err = json.dumps({'error': {'message': f'{type(exc).__name__}: {exc}', 'type': 'proxy_error'}}).encode('utf-8')
                     self._send_raw(500, 'application/json', err)
 
-        self._server = ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+        self._server = ThreadingHTTPServer((str(host), int(port)), _Handler)
         self._server.daemon_threads = True
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
