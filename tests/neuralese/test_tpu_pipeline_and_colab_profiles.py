@@ -161,6 +161,15 @@ def test_session_keeper_tpu_order_and_sibling_isolation(tmp_path: Path):
     assert [t[0] for t in decision.tiers] == ['V6E1', 'V5E1']
 
 
+def test_tpu_pipeline_proactive_rotation_schedule():
+    order = ('V6E1', 'V5E1')
+    assert tpu_pipeline.rotation_candidate_tiers(order, current_hw='V6E1', uptime_s=18.0 * 3600) == ()
+    assert tpu_pipeline.rotation_candidate_tiers(order, current_hw='V6E1', uptime_s=21.8 * 3600) == ('V6E1',)
+    assert tpu_pipeline.rotation_candidate_tiers(order, current_hw='V6E1', uptime_s=22.7 * 3600) == ('V6E1', 'V5E1')
+    assert tpu_pipeline.rotation_candidate_tiers(order, current_hw='V5E1', uptime_s=21.6 * 3600) == ('V6E1', 'V5E1')
+    assert tpu_pipeline.rotation_candidate_tiers(order, current_hw='V5E1', uptime_s=23.0 * 3600, rotate_after_hours=0) == ()
+
+
 def test_tpu_pipeline_arg_builders_and_ssh_alias(tmp_path: Path):
     cfg_file = tmp_path / 'ssh_config'
     assert tpu_pipeline.ensure_ssh_alias('colab-tpu', 'natlang-tpu', config_path=cfg_file) is True

@@ -402,6 +402,65 @@ def cmd_run_sft(args: argparse.Namespace) -> None:
     print(json.dumps({'event': 'colab_tpu_sft_complete', 'factors_dir': str(local_factors), 'merged': merged}, indent=2), flush=True)
 
 
+def rotation_candidate_tiers(
+    order: tuple[str, ...],
+    *,
+    current_hw: str,
+    uptime_s: float | None,
+    rotate_after_hours: float = 21.5,
+    fallback_grace_hours: float = 1.0,
+) -> tuple[str, ...]:
+    """Return replacement TPU tiers to probe before Colab's ~24h hard VM lifetime cap."""
+    if rotate_after_hours <= 0 or uptime_s is None or not order:
+        return ()
+    uptime_h = float(uptime_s) / 3600.0
+    if uptime_h < rotate_after_hours:
+        return ()
+    preferred = order[0].strip().upper()
+    if current_hw.strip().upper() == preferred and uptime_h < rotate_after_hours + fallback_grace_hours:
+        return (preferred,)
+    return tuple(t.strip().upper() for t in order if t.strip())
+
+
+def remote_vm_uptime_seconds(alias: str) -> float | None:
+    """Read Linux VM uptime seconds from `/proc/uptime` over SSH."""
+    out = pop_rl_actor.ssh_host(alias, 'cat /proc/uptime 2>/dev/null || true', check=False).strip()
+    if not out:
+        return None
+    try:
+        return float(out.split()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def cmd_check_rotation(args: argparse.Namespace) -> None:
+    """Inspect live Colab TPU VM uptime and report whether proactive pre-24h rotation is due."""
+    order = tuple(x.strip().upper() for x in args.order.split(',') if x.strip())
+    sessions = _list_colab_sessions()
+    existing = next((s for s in sessions if s['name'] == args.session), None)
+    if existing is None:
+        print(json.dumps({'event': 'tpu_rotation_check', 'session': args.session, 'action': 'offline'}), flush=True)
+        return
+    current_hw = existing['hardware'].strip().upper()
+    uptime_s = remote_vm_uptime_seconds(args.alias)
+    candidates = rotation_candidate_tiers(
+        order,
+        current_hw=current_hw,
+        uptime_s=uptime_s,
+        rotate_after_hours=float(args.rotate_after_hours),
+    )
+    print(json.dumps({
+        'event': 'tpu_rotation_check',
+        'session': args.session,
+        'alias': args.alias,
+        'hardware': current_hw,
+        'uptime_hours': None if uptime_s is None else round(uptime_s / 3600.0, 2),
+        'rotate_after_hours': float(args.rotate_after_hours),
+        'action': 'rotate' if candidates else 'hold',
+        'candidate_tiers': list(candidates),
+    }), flush=True)
+
+
 def cmd_stop(args: argparse.Namespace) -> None:
     session = args.session
     subprocess.run(['systemctl', '--user', 'stop', f'colab-{session}-tunnel.service'], capture_output=True, timeout=30)
@@ -459,6 +518,12 @@ def build_parser() -> argparse.ArgumentParser:
     sft.add_argument('--ambient-p-clean', type=float, default=0.75)
     sft.add_argument('--commit', default=None)
 
+    cr = sub.add_parser('check-rotation')
+    cr.add_argument('--session', default=DEFAULT_SESSION)
+    cr.add_argument('--alias', default=DEFAULT_ALIAS)
+    cr.add_argument('--order', default=','.join(DEFAULT_ORDER))
+    cr.add_argument('--rotate-after-hours', type=float, default=21.5)
+
     st = sub.add_parser('stop')
     st.add_argument('--session', default=DEFAULT_SESSION)
     return p
@@ -471,6 +536,7 @@ def main() -> None:
         'smoke': cmd_smoke,
         'start-rl-learner': cmd_start_rl_learner,
         'run-sft': cmd_run_sft,
+        'check-rotation': cmd_check_rotation,
         'stop': cmd_stop,
     }[args.command](args)
 

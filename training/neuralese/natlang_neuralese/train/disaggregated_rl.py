@@ -771,6 +771,7 @@ def execute_disaggregated_rl_step(
         t_pol = time.time()
         learner.zero_grad(set_to_none=True)
         total_loss_tokens = 0
+        verified_tpu_shapes: set[tuple[int, bool]] = set()
         for bi, batch_idx in enumerate(batches, 1):
             ids_t, pos_t, tgt_t, lengths, imports_d, meta, pos_np, orig_m, unpadded = _build_batch_tensors(
                 chains, batch_idx, device, passthrough=passthrough,
@@ -971,28 +972,33 @@ def execute_disaggregated_rl_step(
             if loss.requires_grad:
                 loss.backward()
             if device.type == 'tpu':
-                synchronize_device(device)
-                # Force a tiny host readback of BOTH forward loss AND one accumulated parameter
-                # gradient so TorchTPU's async MaterializationWorker surfaces any backward HBM OOM
-                # immediately on batch 1 instead of silently poisoning p.grad for the rest of the step.
-                report = bi <= 10 or (bi <= 50 and bi % 10 == 0) or bi % 50 == 0 or bi == n_batches
-                if report:
-                    _batch_loss_val = float(loss.detach().cpu().item())
-                if loss.requires_grad and (bi <= 15 or int(ids_t.shape[0]) > 32768 or bi % 25 == 0 or bi == n_batches):
-                    _probe_p = next((p for p in learner.trainable_parameters() if p.grad is not None), None)
-                    if _probe_p is not None:
-                        _ = float(_probe_p.grad.detach().reshape(-1)[0].cpu().item())
-                if report:
-                    print(json.dumps({
-                        'event': 'tpu_rl_phase',
-                        'step': int(packet.step),
-                        'phase': 'policy',
-                        'done': bi,
-                        'total': n_batches,
-                        'bucket': int(ids_t.shape[0]),
-                        'loss': round(_batch_loss_val, 4),
-                        'elapsed_s': round(time.time() - t_pol, 1),
-                    }), flush=True)
+                # Only synchronize & probe on the FIRST encounter of each (bucket_len, grad) shape,
+                # on XL (>32k) batches, and on periodic report checkpoints. This keeps steady-state
+                # TorchTPU async host->device pipelining full while still catching HBM OOMs immediately.
+                shape_key = (int(ids_t.shape[0]), bool(loss.requires_grad))
+                first_shape = shape_key not in verified_tpu_shapes
+                is_xl = int(ids_t.shape[0]) > 32768
+                report = bi <= 3 or bi % 25 == 0 or bi == n_batches
+                if first_shape or is_xl or report:
+                    synchronize_device(device)
+                    if report:
+                        _batch_loss_val = float(loss.detach().cpu().item())
+                    if loss.requires_grad and (first_shape or is_xl or bi == n_batches):
+                        _probe_p = next((p for p in learner.trainable_parameters() if p.grad is not None), None)
+                        if _probe_p is not None:
+                            _ = float(_probe_p.grad.detach().reshape(-1)[0].cpu().item())
+                    verified_tpu_shapes.add(shape_key)
+                    if report:
+                        print(json.dumps({
+                            'event': 'tpu_rl_phase',
+                            'step': int(packet.step),
+                            'phase': 'policy',
+                            'done': bi,
+                            'total': n_batches,
+                            'bucket': int(ids_t.shape[0]),
+                            'loss': round(_batch_loss_val, 4),
+                            'elapsed_s': round(time.time() - t_pol, 1),
+                        }), flush=True)
             bucket_len = int(ids_t.shape[0])
             forward_tokens += bucket_len
             padding_tokens += bucket_len - unpadded

@@ -1123,6 +1123,20 @@ def _attn_qkv_core(x, operator_norm, wq, wk, wv, q_norm, k_norm, eps: float, hea
     return q, k, v
 
 
+_TPU_CHUNK_CORES: dict[tuple[str, str], object] = {}
+
+
+def _tpu_chunk_core(name: str, device_type: str):
+    """Return a compiled fixed-chunk core on TPU (opt-out: NATLANG_COMPILE_TPU_CHUNKS=0)."""
+    base = _attn_qkv_core if name == 'qkv' else _attn_out_core
+    if device_type != 'tpu' or _os.environ.get('NATLANG_COMPILE_TPU_CHUNKS', '1') == '0':
+        return base
+    key = (name, device_type)
+    if key not in _TPU_CHUNK_CORES:
+        _TPU_CHUNK_CORES[key] = _compile(base, device_type=device_type, fullgraph=False)
+    return _TPU_CHUNK_CORES[key]
+
+
 class _ChunkedAttnQKV(torch.autograd.Function):
     """Exact token-chunked RMSNorm + QKV projections + QK-norm for long TPU sequences."""
 
@@ -1131,11 +1145,12 @@ class _ChunkedAttnQKV(torch.autograd.Function):
                 q_a, q_b, k_a, k_b, v_a, v_b,
                 eps: float, head_dim: int, q_s: float, k_s: float, v_s: float, fp8_base: str, chunk_size: int):
         total = int(x.shape[0])
+        qkv_fn = _tpu_chunk_core('qkv', x.device.type)
         q_chunks, k_chunks, v_chunks = [], [], []
         with torch.no_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                qc, kc, vc = _attn_qkv_core(
+                qc, kc, vc = qkv_fn(
                     x[s:e], operator_norm, wq, wk, wv, q_norm, k_norm, eps, head_dim,
                     q_a, q_b, q_s, k_a, k_b, k_s, v_a, v_b, v_s, fp8_base,
                 )
@@ -1153,6 +1168,7 @@ class _ChunkedAttnQKV(torch.autograd.Function):
         eps, head_dim, q_s, k_s, v_s, fp8_base, chunk_size = ctx.meta
         need = ctx.needs_input_grad[:13]
         total = int(x.shape[0])
+        qkv_fn = _tpu_chunk_core('qkv', x.device.type)
         param_slots = [i for i in range(1, 13) if need[i] and saved[i] is not None]
         param_grads: dict[int, torch.Tensor] = {}
         dx_chunks: list[torch.Tensor] | None = [] if need[0] else None
@@ -1163,7 +1179,7 @@ class _ChunkedAttnQKV(torch.autograd.Function):
                 p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
                 slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
                 args = [slot_map.get(i, saved[i]) for i in range(1, 13)]
-                qc, kc, vc = _attn_qkv_core(
+                qc, kc, vc = qkv_fn(
                     xc, args[0], args[1], args[2], args[3], args[4], args[5], eps, head_dim,
                     args[6], args[7], q_s, args[8], args[9], k_s, args[10], args[11], v_s, fp8_base,
                 )
@@ -1203,11 +1219,12 @@ class _ChunkedAttnOut(torch.autograd.Function):
                 g_a, g_b, o_a, o_b,
                 eps: float, g_s: float, o_s: float, fp8_base: str, chunk_size: int):
         total = int(x.shape[0])
+        out_fn = _tpu_chunk_core('out', x.device.type)
         y_chunks = []
         with torch.no_grad():
             for s in range(0, total, chunk_size):
                 e = min(total, s + chunk_size)
-                y_chunks.append(_attn_out_core(
+                y_chunks.append(out_fn(
                     x[s:e], o[s:e], operator_norm, wg, wo, post_operator_norm, eps,
                     g_a, g_b, g_s, o_a, o_b, o_s, fp8_base,
                 ))
@@ -1222,6 +1239,7 @@ class _ChunkedAttnOut(torch.autograd.Function):
         eps, g_s, o_s, fp8_base, chunk_size = ctx.meta
         need = ctx.needs_input_grad[:10]
         total = int(x.shape[0])
+        out_fn = _tpu_chunk_core('out', x.device.type)
         param_slots = [i for i in range(2, 10) if need[i] and saved[i] is not None]
         param_grads: dict[int, torch.Tensor] = {}
         dx_chunks: list[torch.Tensor] | None = [] if need[0] else None
@@ -1234,7 +1252,7 @@ class _ChunkedAttnOut(torch.autograd.Function):
                 p_list = [saved[i].detach().requires_grad_(True) for i in param_slots]
                 slot_map = {slot: t for slot, t in zip(param_slots, p_list)}
                 args = [slot_map.get(i, saved[i]) for i in range(2, 10)]
-                yc = _attn_out_core(
+                yc = out_fn(
                     xc, oc, args[0], args[1], args[2], args[3], eps,
                     args[4], args[5], g_s, args[6], args[7], o_s, fp8_base,
                 )
