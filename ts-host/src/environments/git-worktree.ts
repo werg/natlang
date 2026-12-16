@@ -321,6 +321,11 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     } else {
       targetPath = String(relPath ?? '');
     }
+    if (targetPath.includes('\n') || targetPath.length > 240) {
+      throw new TypeError(
+        'env.writeFile(path, content) received file content or a newline as the path argument; pass the short file path first and the content string second.',
+      );
+    }
     if (Array.isArray(rawContent) && rawContent.every((x) => typeof x === 'string')) {
       rawContent = rawContent.join('\n');
     }

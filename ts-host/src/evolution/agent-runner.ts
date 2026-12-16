@@ -489,7 +489,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           recordRepeat(`exec:${trimmedCmd}`, `failing env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`);
         } else {
           const firstToken = trimmedCmd.split(/\s+/)[0]?.replace(/^.*\//, '') ?? '';
-          const isReadOnlyInspect = /^(ls|cat|head|tail|stat|pwd|id|whoami|find|grep|egrep|fgrep|rg|wc|file|du|df|ps|env|printenv|which|type|test|\[)$/.test(
+          const isReadOnlyInspect = /^(ls|cat|head|tail|stat|pwd|id|whoami|find|grep|egrep|fgrep|rg|wc|file|du|df|ps|env|printenv|which|type|test|\[|mkdir)$/.test(
             firstToken,
           ) && !/[>|&;]/.test(trimmedCmd);
           if (isReadOnlyInspect) {

@@ -163,8 +163,47 @@ test('GitWorktreeEnvironment.writeFile accepts object/string[] forms and auto-ch
     assert.equal(await svc.readFile('notes.txt'), 'line1\nline2');
     // Plain non-shebang files do not get execute bits added.
     assert.equal(statSync(join(env.workspaceRoot, 'notes.txt')).mode & 0o111, 0);
+
+    // Reversed writeFile(content, path) with newlines or huge path teaches the exact fix instead of ENAMETOOLONG.
+    await assert.rejects(
+      () => svc.writeFile('#!/bin/bash\necho hi\n', 'run.sh'),
+      /pass the short file path first/,
+    );
   } finally {
     await env.dispose();
     rmSync(src, { recursive: true, force: true });
   }
+});
+
+test('checkEvalFields teaches qualified module helper call on bare export name or direct module invocation', () => {
+  const scope = {
+    types: {},
+    inputs: [],
+    locals: [],
+    captures: [],
+    imports: [
+      {
+        name: 'sudoGroup',
+        params: [],
+        returns: 'unknown',
+        async: false,
+        kind: 'module',
+        children: [
+          {
+            name: 'sudoGroupPlan',
+            params: [{ name: 'user', type: 'string' }],
+            returns: 'string',
+            async: false,
+            kind: 'TypeScript',
+            children: [],
+          },
+        ],
+      },
+    ],
+  };
+  const d1 = checkEvalFields('const cmd = sudoGroupPlan("alice");', scope);
+  assert.match(d1.find((d) => d.code === 'unbound-name')?.message ?? '', /call sudoGroup\.sudoGroupPlan\(\.\.\.\) instead/);
+
+  const d2 = checkEvalFields('const cmd = sudoGroup("alice");', scope);
+  assert.match(d2.find((d) => d.code === 'callable-scope')?.message ?? '', /sudoGroup is a helper module, not a function; call one of its exports instead: sudoGroup\.sudoGroupPlan\(\.\.\.\)/);
 });

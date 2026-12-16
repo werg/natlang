@@ -271,6 +271,19 @@ export function checkEvalFields(source: string, scope: EvalScopeDeclarations): N
   };
   const decisionCompare = (node: ts.Expression) => at(node, 'decision-compare',
     `${node.getText(snippet)} is the decision record that decide(...) returns, not its answer: compare ${node.getText(snippet)}.value.`);
+  const nestedExports = new Map<string, string[]>();
+  const indexImports = (items: readonly EvalImport[], prefixPath: string) => {
+    for (const item of items) {
+      const fullPath = prefixPath ? `${prefixPath}.${item.name}` : item.name;
+      if (prefixPath && item.kind !== 'module') {
+        const list = nestedExports.get(item.name) ?? [];
+        if (!list.includes(fullPath)) list.push(fullPath);
+        nestedExports.set(item.name, list);
+      }
+      if (item.children.length) indexImports(item.children, fullPath);
+    }
+  };
+  indexImports(scope.imports, '');
   const comparisons = new Set<ts.Node>();
   for (const diagnostic of program.getSemanticDiagnostics(snippet)) {
     if ([2304, 2552, 18004, 2662, 2663, 2693, 1361, 1362].includes(diagnostic.code) && diagnostic.start !== undefined) {
@@ -292,12 +305,33 @@ export function checkEvalFields(source: string, scope: EvalScopeDeclarations): N
               if (ts.isTemplateSpan(cur)) { insideTemplate = true; break; }
               if (ts.isFunctionLike(cur) || ts.isBlock(cur)) break;
             }
+            const qualifiedMatches = !insideTemplate ? nestedExports.get(node.text) : undefined;
+            const preferredMatch = qualifiedMatches?.slice().sort((a, b) => a.length - b.length)[0];
             at(node, 'unbound-name', insideTemplate
               ? `${node.text} is not bound in eval because \`\${${node.text}}\` inside a JS template literal (\`...\`) is evaluated as TypeScript; for literal shell/config text escape it as \`\\\${${node.text}}\` or join single-quoted lines with '\\n'.`
-              : `${node.text} is not bound in this call's eval scope. Use its admitted inputs, callables and services, or declare the value before using it.`);
+              : preferredMatch
+                ? `${node.text} is exported on a mounted helper module, not a bare global; call ${preferredMatch}(...) instead.`
+                : `${node.text} is not bound in this call's eval scope. Use its admitted inputs, callables and services, or declare the value before using it.`);
           }
         }
       }
+    }
+    if (diagnostic.code === 2349 && diagnostic.start !== undefined) {
+      let node: ts.Node | undefined = innermostNode(snippet, diagnostic.start);
+      while (node && !ts.isCallExpression(node)) node = node.parent;
+      if (node && ts.isCallExpression(node)) {
+        const calleeType = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+        const callableMembers = checker.getPropertiesOfType(calleeType)
+          .filter(prop => checker.getTypeOfSymbolAtLocation(prop, node.expression).getCallSignatures().length > 0)
+          .map(prop => prop.name);
+        if (callableMembers.length) {
+          const calleeText = node.expression.getText(snippet);
+          const examples = callableMembers.slice(0, 4).map(m => `${calleeText}.${m}(...)`).join(', ');
+          at(node.expression, 'callable-scope',
+            `${calleeText} is a helper module, not a function; call one of its exports instead: ${examples}.`);
+        }
+      }
+      continue;
     }
     if ((diagnostic.code === 2367 || diagnostic.code === 2678) && diagnostic.start !== undefined) {
       let node: ts.Node | undefined = innermostNode(snippet, diagnostic.start);
