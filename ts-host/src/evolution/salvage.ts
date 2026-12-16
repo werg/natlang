@@ -13,6 +13,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import vm from 'node:vm';
+import ts from 'typescript';
 import { checkProject } from '../compiler/node-project.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
 import { openProjectKb, type ProjectKbKind } from '../memory/project-kb.js';
@@ -255,17 +256,45 @@ export async function reconstructCandidateFromArchitectRecord(
     Error,
   });
 
-  // Replay every Architect eval turn that mutates domainFs or kb.
+  // Replay ALL Architect eval turns in order, transpiling TypeScript -> JS and persisting
+  // top-level declarations across turns on `sandboxCtx` (matching NatLang's persistent REPL).
   const turns = Array.isArray(record.trajectory) ? record.trajectory : [];
   for (const turn of turns) {
     const asst = (turn as { assistant?: { calls?: Array<{ tool?: string; arguments?: { code?: string } }> } }).assistant;
     const calls = Array.isArray(asst?.calls) ? asst.calls : [];
     for (const call of calls) {
       const code = call?.arguments?.code;
-      if (typeof code !== 'string') continue;
-      if (!/\b(domainFs\.(writeFile|deleteFile|scaffoldPackage)|kb\.(add|replace|remove))\b/.test(code)) continue;
+      if (typeof code !== 'string' || !code.trim()) continue;
+      // Rewrite top-level `const`/`let`/`var` into global assignments on `sandboxCtx` and hoist functions.
+      const transpiled = ts.transpileModule(code, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ESNext,
+          removeComments: false,
+        },
+      }).outputText;
+      const sf = ts.createSourceFile('turn.js', transpiled, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
+      const declared: string[] = [];
+      for (const stmt of sf.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name)) declared.push(decl.name.text);
+          }
+        } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+          declared.push(stmt.name.text);
+        }
+      }
+      const persistFooter = declared.length
+        ? `\n${declared.map((n) => `try { globalThis[${JSON.stringify(n)}] = ${n}; } catch {}`).join('\n')}`
+        : '';
+      // Strip top-level `return ...;` only if it's the final return of the Architect tool call
+      // (it is already valid inside `(async () => { ... })()`).
       try {
-        const fn = vm.runInContext(`(async () => {\n${code}\n})`, sandboxCtx, { timeout: 5_000 }) as () => Promise<unknown>;
+        const fn = vm.runInContext(
+          `(async () => {\n${transpiled}${persistFooter}\n})`,
+          sandboxCtx,
+          { timeout: 5_000 },
+        ) as () => Promise<unknown>;
         await fn();
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));

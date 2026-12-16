@@ -1224,7 +1224,21 @@ test('salvageRejectedArchitectRuns reconstructs rejected .ts helper from traject
               {
                 tool: 'eval',
                 arguments: {
-                  code: `await domainFs.writeFile('packages/lang-python/greetHelper.ts', 'export function greet(): string { return "saluted\\\\n"; }\\n');`,
+                  code: `const targetPath: string = 'packages/lang-python/greetHelper.ts';`,
+                },
+              },
+            ],
+          },
+          context: [],
+        },
+        {
+          phase: 'action',
+          assistant: {
+            calls: [
+              {
+                tool: 'eval',
+                arguments: {
+                  code: `const src: string = 'export function greet(): string { return "saluted\\\\n"; }\\n'; await domainFs.writeFile(targetPath, src);`,
                 },
               },
             ],

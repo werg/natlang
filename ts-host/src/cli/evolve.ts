@@ -589,7 +589,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const image = takeFlag(args, '--image');
     const refProfile = takeFlag(args, '--reference-profile');
     const refProvider = takeFlag(args, '--reference-provider') ?? 'openai-codex';
-    const refModel = takeFlag(args, '--reference-model') ?? 'gpt-6.1-terra';
+    const refModel = takeFlag(args, '--reference-model') ?? 'gpt-5.6-terra';
     const exclusionsPath = takeFlag(args, '--exclusions');
     const callStoreDir = takeFlag(args, '--call-store');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
