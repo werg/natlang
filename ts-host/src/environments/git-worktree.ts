@@ -6,7 +6,7 @@
  * counterfactual worlds for causal swaps, retries, and RL rollouts.
  */
 import { spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { untrusted, type Untrusted } from '../runtime/surface.js';
@@ -255,8 +255,54 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
   async readFile(relPath: string): Promise<Untrusted<string>> {
     this.assertActive();
     const { abs } = resolveWorkspacePath(this.workspaceRoot, relPath);
-    const content = readFileSync(abs, 'utf8');
-    return untrusted(content, `env:${this.id}:file:${relPath}`);
+    try {
+      const content = readFileSync(abs, 'utf8');
+      return untrusted(content, `env:${this.id}:file:${relPath}`);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new Error(
+          `File "${relPath}" does not exist yet; create it first or inspect existing paths with env.listFiles().`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  async chmod(relPath: string, mode: number | string): Promise<number> {
+    this.assertActive();
+    const { abs } = assertWritablePath(this.workspaceRoot, relPath, this.security);
+    if (!existsSync(abs)) {
+      throw new Error(`Cannot chmod "${relPath}": file does not exist yet; write it with env.writeFile() first.`);
+    }
+    let numericMode: number;
+    if (typeof mode === 'number' && Number.isFinite(mode)) {
+      numericMode = mode;
+    } else if (typeof mode === 'string') {
+      const trimmed = mode.trim();
+      if (/^[augo]*\+x$/i.test(trimmed)) {
+        numericMode = 0o755;
+      } else if (/^0?o?[0-7]{3,4}$/i.test(trimmed)) {
+        numericMode = parseInt(trimmed.replace(/^0?o/i, ''), 8);
+      } else {
+        throw new TypeError(`env.chmod(path, mode) expected an octal mode (e.g. 0o755 or "755") or "+x" (received ${JSON.stringify(mode)}).`);
+      }
+    } else {
+      throw new TypeError(`env.chmod(path, mode) expected a numeric or octal string mode (received ${typeof mode}).`);
+    }
+    chmodSync(abs, numericMode);
+    return numericMode;
+  }
+
+  async mkdir(relPath: string): Promise<void> {
+    this.assertActive();
+    const { abs } = assertWritablePath(this.workspaceRoot, relPath, this.security);
+    mkdirSync(abs, { recursive: true });
+  }
+
+  async exists(relPath: string): Promise<boolean> {
+    this.assertActive();
+    const { abs } = resolveWorkspacePath(this.workspaceRoot, relPath);
+    return existsSync(abs);
   }
 
   async writeFile(relPath: string, content: string): Promise<void> {
@@ -386,6 +432,15 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
         return { ok: true, path: relPath };
       },
       listFiles: (relDir) => this.listFiles(relDir),
+      chmod: async (relPath, mode) => {
+        const applied = await this.chmod(relPath, mode);
+        return { ok: true, path: relPath, mode: applied };
+      },
+      mkdir: async (relPath) => {
+        await this.mkdir(relPath);
+        return { ok: true, path: relPath };
+      },
+      exists: (relPath) => this.exists(relPath),
       exec: (command, options) => this.exec(command, options),
       snapshot: (label) => this.snapshot(label),
       restore: async (snapshotId) => {

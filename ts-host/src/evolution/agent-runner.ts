@@ -312,16 +312,61 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     ) => Promise<{ summary: string; editedFiles: string[]; capabilitiesUsed: string[] }>;
 
     const auditedEnvService = {
-      listFiles: async (relDir?: string) => {
+      listFiles: async (relDir?: string | { dir?: string; path?: string }) => {
         const res = await rawService.listFiles(relDir);
         actions.push({ tool: 'env.listFiles', args: { relDir }, ok: true });
         return res;
       },
       readFile: async (relPath: string) => {
-        const res = await rawService.readFile(relPath);
-        actions.push({ tool: 'env.readFile', args: { relPath }, ok: true });
-        return res;
+        try {
+          const res = await rawService.readFile(relPath);
+          actions.push({ tool: 'env.readFile', args: { relPath }, ok: true });
+          return res;
+        } catch (err) {
+          actions.push({
+            tool: 'env.readFile',
+            args: { relPath, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
+            ok: false,
+          });
+          throw err;
+        }
       },
+      ...(rawService.chmod
+        ? {
+            chmod: async (relPath: string, mode: number | string) => {
+              try {
+                const res = await rawService.chmod!(relPath, mode);
+                actions.push({ tool: 'env.chmod', args: { relPath, mode }, ok: true });
+                return res;
+              } catch (err) {
+                actions.push({
+                  tool: 'env.chmod',
+                  args: { relPath, mode, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
+                  ok: false,
+                });
+                throw err;
+              }
+            },
+          }
+        : {}),
+      ...(rawService.mkdir
+        ? {
+            mkdir: async (relPath: string) => {
+              const res = await rawService.mkdir!(relPath);
+              actions.push({ tool: 'env.mkdir', args: { relPath }, ok: true });
+              return res;
+            },
+          }
+        : {}),
+      ...(rawService.exists
+        ? {
+            exists: async (relPath: string) => {
+              const res = await rawService.exists!(relPath);
+              actions.push({ tool: 'env.exists', args: { relPath, exists: res }, ok: true });
+              return res;
+            },
+          }
+        : {}),
       writeFile: async (relPath: string, content: string) => {
         const bytes = typeof content === 'string' ? content.length : -1;
         try {
@@ -411,6 +456,28 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       const stats = summarizeTraces(traces);
       const trajectory = compactCaptures(capturedTurns) as Record<string, unknown>[];
       const executionGraph = extractExecutionGraph(traces);
+      // Surface concrete eval/tool diagnostics (e.g. unbound-name, typescript-syntax, TypeError)
+      // to the Architect so it never has to guess blindly when 0 env.* calls succeeded.
+      const seenEvalErrors = new Set<string>();
+      for (const turn of trajectory) {
+        const ctx = Array.isArray(turn.context) ? (turn.context as Array<{ role?: string; content?: unknown }>) : [];
+        const last = ctx[ctx.length - 1];
+        if (!last || last.role !== 'tool') continue;
+        const text = typeof last.content === 'string' ? last.content.trim() : '';
+        if (
+          /^(?:\d+:\d+\s+)?(?:unbound-name|typescript-syntax|invalid-binding|callable-scope|TypeError|ReferenceError|SyntaxError|Error):/m.test(
+            text,
+          ) ||
+          text.includes('does not exist yet')
+        ) {
+          const snippet = text.split('\n').slice(0, 3).join(' | ').slice(0, 260);
+          if (snippet && !seenEvalErrors.has(snippet) && seenEvalErrors.size < 4) {
+            seenEvalErrors.add(snippet);
+            actions.push({ tool: 'eval', args: { error: snippet }, ok: false });
+          }
+        }
+      }
+      const evalErrorDigest = seenEvalErrors.size ? ` | evalErrors: ${[...seenEvalErrors].join(' ; ')}` : '';
       const exercised = [
         ...new Set([
           ...(Array.isArray(output?.capabilitiesUsed) ? output.capabilitiesUsed.map(String) : []),
@@ -430,7 +497,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         actions,
         ...(trajectory.length ? { trajectory } : {}),
         ...(executionGraph.length ? { executionGraph } : {}),
-        traceSummary: output?.summary ?? (failureMode ? `executor error: ${failureMode}` : 'executor completed'),
+        traceSummary: `${output?.summary ?? (failureMode ? `executor error: ${failureMode}` : 'executor completed')}${evalErrorDigest}`,
         ...(failureMode ? { failureMode } : {}),
       };
     } finally {

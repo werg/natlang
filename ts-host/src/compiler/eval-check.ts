@@ -287,7 +287,14 @@ export function checkEvalFields(source: string, scope: EvalScopeDeclarations): N
               ? `${node.text} is a tool, not an eval function; call the ${node.text} tool directly or use await folder.file("...").readText() in eval.`
               : `${node.text} is a tool, not an eval function; call the ${node.text} tool directly.`);
           } else {
-            at(node, 'unbound-name', `${node.text} is not bound in this call's eval scope. Use its admitted inputs, callables and services, or declare the value before using it.`);
+            let insideTemplate = false;
+            for (let cur: ts.Node | undefined = node.parent; cur; cur = cur.parent) {
+              if (ts.isTemplateSpan(cur)) { insideTemplate = true; break; }
+              if (ts.isFunctionLike(cur) || ts.isBlock(cur)) break;
+            }
+            at(node, 'unbound-name', insideTemplate
+              ? `${node.text} is not bound in eval because \`\${${node.text}}\` inside a JS template literal (\`...\`) is evaluated as TypeScript; for literal shell/config text escape it as \`\\\${${node.text}}\` or join single-quoted lines with '\\n'.`
+              : `${node.text} is not bound in this call's eval scope. Use its admitted inputs, callables and services, or declare the value before using it.`);
           }
         }
       }

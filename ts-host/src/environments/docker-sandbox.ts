@@ -249,6 +249,18 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     return this.backing.listFiles(this.normalizeContainerPath(relDir));
   }
 
+  async chmod(relPath: string, mode: number | string): Promise<number> {
+    return this.backing.chmod(this.normalizeContainerPath(relPath), mode);
+  }
+
+  async mkdir(relPath: string): Promise<void> {
+    return this.backing.mkdir(this.normalizeContainerPath(relPath));
+  }
+
+  async exists(relPath: string): Promise<boolean> {
+    return this.backing.exists(this.normalizeContainerPath(relPath));
+  }
+
   private dockerArgs(
     command: string,
     options: { containerName: string; cwdRel?: string; includeVerifier: boolean; env?: Record<string, string> },
@@ -389,6 +401,15 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
         return { ok: true, path: relPath };
       },
       listFiles: (relDir) => this.listFiles(relDir),
+      chmod: async (relPath, mode) => {
+        const applied = await this.chmod(relPath, mode);
+        return { ok: true, path: relPath, mode: applied };
+      },
+      mkdir: async (relPath) => {
+        await this.mkdir(relPath);
+        return { ok: true, path: relPath };
+      },
+      exists: (relPath) => this.exists(relPath),
       exec: (command, options) => this.exec(command, options),
       snapshot: (label) => this.snapshot(label),
       restore: async (snapshotId) => {

@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { checkEvalFields } from '../dist/compiler/eval-check.js';
 import { DockerSandboxEnvironment, GitWorktreeEnvironment } from '../dist/environments/index.js';
 
 function hasDocker() {
@@ -98,4 +99,49 @@ test('DockerSandboxEnvironment force-removes named container on timeout and disa
     await env.dispose();
     rmSync(src, { recursive: true, force: true });
   }
+});
+
+test('GitWorktreeEnvironment supports chmod, mkdir, exists, and clean ENOENT teaching errors', async () => {
+  const src = mkdtempSync(join(tmpdir(), 'natlang-gw-fs-'));
+  writeFileSync(join(src, 'seed.txt'), 'ok\n', 'utf8');
+  const env = await GitWorktreeEnvironment.create({ sourceDir: src });
+  try {
+    const svc = env.asNatlangService();
+    assert.equal(await svc.exists('missing.sh'), false);
+    await assert.rejects(
+      () => svc.readFile('missing.sh'),
+      (err) => {
+        const msg = String(err instanceof Error ? err.message : err);
+        assert.match(msg, /does not exist yet/);
+        assert.doesNotMatch(msg, /natlang-env-/);
+        return true;
+      },
+    );
+    await svc.mkdir('nested/bin');
+    await svc.writeFile('nested/bin/run.sh', '#!/bin/sh\necho hi\n');
+    assert.equal(await svc.exists('nested/bin/run.sh'), true);
+    const r1 = await svc.chmod('nested/bin/run.sh', '+x');
+    assert.equal(r1.mode, 0o755);
+    assert.equal(statSync(join(env.workspaceRoot, 'nested/bin/run.sh')).mode & 0o777, 0o755);
+    const r2 = await svc.chmod('nested/bin/run.sh', '700');
+    assert.equal(r2.mode, 0o700);
+    assert.equal(statSync(join(env.workspaceRoot, 'nested/bin/run.sh')).mode & 0o777, 0o700);
+  } finally {
+    await env.dispose();
+    rmSync(src, { recursive: true, force: true });
+  }
+});
+
+test('checkEvalFields teaches template-literal escaping when bash/cmake ${var} triggers unbound-name', () => {
+  const diags = checkEvalFields('const script = `#!/bin/bash\\necho ${keep}\\n`;', {
+    types: {},
+    inputs: [],
+    locals: [],
+    captures: [],
+    imports: [],
+  });
+  const unbound = diags.find((d) => d.code === 'unbound-name');
+  assert.ok(unbound, 'expected unbound-name diagnostic for ${keep} in template literal');
+  assert.match(unbound.message, /template literal/);
+  assert.match(unbound.message, /\\\$\{keep\}/);
 });
