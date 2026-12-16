@@ -170,8 +170,9 @@ def cmd_acquire(args: argparse.Namespace) -> None:
     existing = next((s for s in sessions if s['name'] == session), None)
     assigned_hw = existing['hardware'] if existing else None
     if existing is None:
-        tier_timeout = int(getattr(args, 'tier_timeout', 120) or 120)
+        tier_timeout = int(getattr(args, 'tier_timeout', 300) or 300)
         for tier in order:
+            before_endpoints = {s['endpoint'] for s in _list_colab_sessions() if s.get('endpoint')}
             print(json.dumps({'event': 'requesting_colab_tpu', 'session': session, 'tier': tier}), flush=True)
             env = {**os.environ, 'COLAB_CLI_ASSIGN_RETRIES': str(args.retries)}
             try:
@@ -188,6 +189,12 @@ def cmd_acquire(args: argparse.Namespace) -> None:
                 break
             if got:
                 subprocess.run([COLAB, '--auth=adc', 'stop', '-s', session], capture_output=True, timeout=300)
+            # Clean up any newly allocated unnamed ([?]) endpoint left behind if colab new timed out mid-provision.
+            for s in sessions:
+                ep = s.get('endpoint')
+                if s.get('name') == '?' and ep and ep not in before_endpoints:
+                    print(json.dumps({'event': 'stopping_orphaned_colab_tpu', 'endpoint': ep, 'hardware': s.get('hardware')}), flush=True)
+                    subprocess.run([COLAB, '--auth=adc', 'stop', '-s', ep], capture_output=True, timeout=120)
         if not assigned_hw:
             raise SystemExit(f'Could not acquire any TPU tier from {order}')
 
@@ -415,7 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument('--remote-port', type=int, default=DEFAULT_REMOTE_PORT)
     a.add_argument('--commit', default=None)
     a.add_argument('--retries', type=int, default=2)
-    a.add_argument('--tier-timeout', type=int, default=120)
+    a.add_argument('--tier-timeout', type=int, default=300)
     a.add_argument('--rebootstrap', action='store_true')
 
     sm = sub.add_parser('smoke')
