@@ -10,7 +10,7 @@ import { APPLY_TO_FOLDER, Folder, FolderHandle } from '../native/scoped-fs.js';
 import { NatlangContextError, currentFrame, runInFrame, startedCalls, type Frame } from './context.js';
 import { invokeDefinition, narrowedDefinition, type CallableDefinition, type CaptureCell, type Instantiation } from './kernel.js';
 import { checkRepresentation, CRISP, type Representation } from '../native/representation.js';
-import { parseNatlang, PATH_ONLY, type ItemRecord, type ModuleRecord, type NatlangRecord } from './loader.js';
+import { parseNatlang, PATH_ONLY, primaryModuleCallable, type ItemRecord, type ModuleRecord, type NatlangRecord } from './loader.js';
 import { moduleInstance, moduleInstanceAsync, moduleRealmUsesAsync } from './modules.js';
 import { resolveBoundFrame, resolveFrame } from './runtime.js';
 import type { Platform } from './platform.js';
@@ -313,9 +313,9 @@ function moduleValue(record: ModuleRecord, level: Record<string, ItemRecord>, bo
     };
     return result instanceof Promise ? result.then(noteState) : noteState(result);
   });
-  const defaultExport = record.exports.default;
-  const node: object = defaultExport?.kind === 'function' ?
-    Object.defineProperty((...args: unknown[]) => invoke('default', args), 'name', { value: record.name }) :
+  const mainCallable = primaryModuleCallable(record);
+  const node: object = mainCallable ?
+    Object.defineProperty((...args: unknown[]) => invoke(mainCallable.exportName, args), 'name', { value: record.name }) :
     Object.create(null);
   if (typeof node === 'function') Object.defineProperty(node, 'iterateOn', { value: (initial: unknown, ...fixed: unknown[]) =>
     iterateOn(node as never, initial, ...fixed) });

@@ -26,7 +26,7 @@ import { INTRINSICS_FILE, NATLANG_COMPILE_VERSION, STD_MODULE_FILE, SURFACE_MODU
 import { createNatlangCompilerHost } from './host.js';
 import { loadNzSync, nzDeclaration, toBase64 } from '../native/nz-file.js';
 import { compileModule } from '../runtime/modules.js';
-import { findApplicationContext, loadCallableFolder, loadNamedFunction, NatlangSourceError, usesTargetsOf, findPackageRoot, resolveImportedSource,
+import { findApplicationContext, loadCallableFolder, loadNamedFunction, NatlangSourceError, primaryModuleCallable, usesTargetsOf, findPackageRoot, resolveImportedSource,
   type ItemRecord, type NatlangRecord } from '../runtime/loader.js';
 import type { SourceFiles } from '../runtime/loader.js';
 import { joinSourcePath as join, normalizeSourcePath as normalize } from '../runtime/source-path.js';
@@ -191,7 +191,7 @@ function itemType(record: ItemRecord, known: ReadonlySet<string>, references?: R
         `${spec.rest===raw?'...':''}${raw.replace(/\?$/, '')}${raw.endsWith('?') ? '?' : ''}: ${typeScriptText(type, known)}`).join(', ')}) => ` +
         `${spec.async ? `Promise<${typeScriptText(spec.returns, known)}>` : typeScriptText(spec.returns, known)}` :
         `readonly ${name}: ${spec.type ? typeScriptText(spec.type, known) : 'unknown'}`);
-    const main = record.exports.default;
+    const main = primaryModuleCallable(record)?.spec;
     const body = `{ ${[...exports, ...children].join('; ')} }`;
     if (main?.kind !== 'function') return body;
     const params = Object.entries(main.args).map(([raw, type]) => `${main.rest===raw?'...':''}${raw.replace(/\?$/, '')}${raw.endsWith('?') ? '?' : ''}: ${typeScriptText(type, known)}`);

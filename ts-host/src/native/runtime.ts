@@ -38,7 +38,7 @@ import { SAME_QUESTION_REFUSAL } from '../runtime/kernel.js';
 import { isNatlangCallable } from '../runtime/callable.js';
 import { withSelectedCaptureAccessors } from '../runtime/selected-captures.js';
 import { declareSelectedSurface } from './selected-surface.js';
-import { PATH_ONLY, isProtectedSource, parseModule, parseNatlang, treeProtectedSources, type ItemRecord } from '../runtime/loader.js';
+import { PATH_ONLY, isProtectedSource, parseModule, parseNatlang, primaryModuleCallable, treeProtectedSources, type ItemRecord } from '../runtime/loader.js';
 import { compileModule, stdModule } from '../runtime/modules.js';
 import { readNeuraleseForCurrentTask } from '../neuralese/combinators.js';
 import { undeclaredServiceType } from './introspection.js';
@@ -938,7 +938,7 @@ export function searchCodebase(
         const description = firstDocLine(item.description || item.instructions.split(/\r?\n/).find(line => line.trim()));
         entries.push({ name: fullName, kind: 'natlang', signature, ...(description ? { description } : {}), path: item.source, raw: item.instructions });
       } else if (item.kind === 'module') {
-        const def = item.exports.default;
+        const def = primaryModuleCallable(item)?.spec;
         if (def?.kind === 'function') {
           const signature = `(${formatArgList(def.args)}) => ${def.async ? `Promise<${def.returns}>` : def.returns}`;
           const description = firstDocLine(def.doc);
@@ -1036,7 +1036,7 @@ function returnTypeOf(codebase: Record<string, unknown>, name: string, caller: T
   if (record.kind === 'namespace') return;
   if (record.kind === 'natlang') return transferCallableType(record, record.returns, caller);
   const exportName = name.split('.').at(-1)!;
-  const spec = record.exports[exportName === record.name ? 'default' : exportName] ?? record.exports.default;
+  const spec = (exportName === record.name ? primaryModuleCallable(record)?.spec : record.exports[exportName]) ?? primaryModuleCallable(record)?.spec;
   return spec?.kind === 'function' ? transferCallableType(record, spec.returns, caller) : undefined;
 }
 

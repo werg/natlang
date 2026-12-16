@@ -6,7 +6,7 @@ import { guard } from './context.js';
 import { callableTree } from './callable.js';
 import { finite, finiteArrayIterator, finiteAsync, inline, type CaptureAccessors } from './lowered.js';
 import { iterateOn } from './iterate.js';
-import type { ItemRecord } from './loader.js';
+import { primaryModuleCallable, type ItemRecord } from './loader.js';
 
 export const kernelHooks: NativeRuntimeHooks = {
   callables: (codebase, session) => callableTree(codebase as Record<string, ItemRecord>, session.runtime.frame),
@@ -34,7 +34,7 @@ function importOf(name: string, record: ItemRecord, session: NativeSession): Eva
       .map(([key, spec]) => ({ name: key, params: Object.entries(spec.kind === 'function' ? spec.args : {}).map(([raw, type]) =>
         ({ name: raw.replace(/\?$/, ''), type: describe(type), optional: raw.endsWith('?'), ...(spec.kind==='function'&&spec.rest===raw?{rest:true}:{}) })), returns: spec.kind === 'function' ? describe(spec.returns) : 'null',
         async: spec.kind === 'function' && spec.async, kind: 'TypeScript' as const, children: [] }));
-    const main = record.exports.default;
+    const main = primaryModuleCallable(record)?.spec;
     if (main?.kind === 'function') return { name, params: Object.entries(main.args).map(([raw, type]) =>
       ({ name: raw.replace(/\?$/, ''), type: describe(type), optional: raw.endsWith('?'), ...(main.rest===raw?{rest:true}:{}) })), returns: describe(main.returns), async: main.async,
       kind: 'TypeScript', children: [...exports, ...children] };

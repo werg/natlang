@@ -5,6 +5,10 @@ import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkEvalFields } from '../dist/compiler/eval-check.js';
+import { natlangDeclaration } from '../dist/compiler/project.js';
+import { parseModule, parseNatlang, PATH_ONLY, primaryModuleCallable } from '../dist/runtime/loader.js';
+import { itemValue } from '../dist/runtime/callable.js';
+import { nodePlatform } from '../dist/platform/node.js';
 import { DockerSandboxEnvironment, GitWorktreeEnvironment } from '../dist/environments/index.js';
 
 function hasDocker() {
@@ -206,4 +210,54 @@ test('checkEvalFields teaches qualified module helper call on bare export name o
 
   const d2 = checkEvalFields('const cmd = sudoGroup("alice");', scope);
   assert.match(d2.find((d) => d.code === 'callable-scope')?.message ?? '', /sudoGroup is a helper module, not a function; call one of its exports instead: sudoGroup\.sudoGroupPlan\(\.\.\.\)/);
+});
+
+test('helper module with same-named function export is directly callable and preserves named property', () => {
+  const mod = parseModule(
+    'pythonScriptCommand.ts',
+    'export function pythonScriptCommand(path: string): string { return `python3 ${path}`; }\n',
+    {},
+    PATH_ONLY,
+  );
+  const primary = primaryModuleCallable(mod);
+  assert.equal(primary?.exportName, 'pythonScriptCommand');
+
+  const decl = natlangDeclaration({
+    ...parseNatlang('run.nl', '---\nargs: {}\nreturns: string\n---\nrun', {}, PATH_ONLY),
+    codebase: { pythonScriptCommand: mod },
+  }, '@natlang/runtime');
+  assert.match(decl, /readonly pythonScriptCommand: \(\(path: string\) => string\) & \{ readonly pythonScriptCommand: \(path: string\) => string \}/);
+
+  const scope = {
+    types: {},
+    inputs: [],
+    locals: [],
+    captures: [],
+    imports: [
+      {
+        name: 'pythonScriptCommand',
+        params: [{ name: 'path', type: 'string' }],
+        returns: 'string',
+        async: false,
+        kind: 'TypeScript',
+        children: [
+          {
+            name: 'pythonScriptCommand',
+            params: [{ name: 'path', type: 'string' }],
+            returns: 'string',
+            async: false,
+            kind: 'TypeScript',
+            children: [],
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(checkEvalFields('const a = pythonScriptCommand("run.py"); const b = pythonScriptCommand.pythonScriptCommand("run.py");', scope), []);
+
+  const platform = nodePlatform();
+  const value = itemValue(mod, { pythonScriptCommand: mod }, undefined, platform);
+  assert.equal(typeof value, 'function');
+  assert.equal(value('run.py'), 'python3 run.py');
+  assert.equal(value.pythonScriptCommand('run.py'), 'python3 run.py');
 });

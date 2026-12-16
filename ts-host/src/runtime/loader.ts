@@ -100,6 +100,18 @@ export type ModuleRecord = { programId?: string; kind: 'module'; id: string; nam
   /** TypeScript declarations of the module's classes (and method-bearing interfaces), for function listings. */
   declarations?: Record<string, string>;
   codebase: Record<string, ItemRecord> };
+export type FunctionExportRecord = Extract<ExportRecord, { kind: 'function' }>;
+/**
+ * Primary callable export of a TypeScript helper module: an explicit `default` function export,
+ * or a named function export matching the module's base name (e.g. `export function foo` in `foo.ts`),
+ * so callers can invoke `foo(...)` directly as well as `foo.foo(...)`.
+ */
+export function primaryModuleCallable(record: ModuleRecord): { exportName: string; spec: FunctionExportRecord } | undefined {
+  if (record.exports.default?.kind === 'function') return { exportName: 'default', spec: record.exports.default };
+  const sameNamed = record.exports[record.name];
+  if (sameNamed?.kind === 'function') return { exportName: record.name, spec: sameNamed };
+  return undefined;
+}
 export type NamespaceRecord = { kind: 'namespace'; name: string; source: string; codebase: Record<string, ItemRecord> };
 export type ItemRecord = NatlangRecord | ModuleRecord | NamespaceRecord;
 
