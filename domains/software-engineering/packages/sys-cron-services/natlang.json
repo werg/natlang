@@ -1,0 +1,30 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "software-sys-cron-services",
+  "version": "0.1.0",
+  "description": "Cron wrapper generation and evidence-grounded Linux service discovery.",
+  "include": [
+    "SKILL.md",
+    "cron.ts",
+    "discoverServices.nl",
+    "discoverServices"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "generate-cron-artifacts",
+      "discover-linux-services"
+    ],
+    "matches": {
+      "tags": [
+        "cron",
+        "crontab",
+        "systemd",
+        "sysvinit",
+        "service-discovery"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}
