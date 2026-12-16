@@ -176,7 +176,18 @@ export type NativeResult = { kind: string; text: string; value?: Value; codes?: 
   /** The full texts of outputs this result shows cut off (the learned compaction operator reads them; agent.ts). */
   cutOff?: string[] };
 export type NativeAgent = (session: NativeSession) => Promise<string | void> | string | void;
+/** An optional host-supplied native tool (e.g. sandboxed `bash`, `read_file`, `write_file`, `list_files`) offered alongside `eval`. */
+export type HostTool = {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Record<string, unknown>;
+  readonly required?: readonly string[];
+  readonly readOnly?: boolean;
+  readonly execute: (args: Record<string, unknown>) => Promise<unknown> | unknown;
+};
 export type NativeRuntimeOptions = { environment: EvalEnvironment; hooks: NativeRuntimeHooks; agent?: NativeAgent;
+  /** Optional host-supplied tools offered alongside `eval` (and skipped when a folder call already offers a tool of the same name). */
+  hostTools?: readonly HostTool[];
   /** Sees each service call this runtime wraps, with its exact arguments and result (a standalone run's call record). */
   observeEffect?: (event: EffectEvent) => void;
   maxActions?: number; maxToolCalls?: number;
@@ -1129,7 +1140,7 @@ export class NativeRuntime {
   readonly events: HostEvent[] = [];
   readonly nativeEffects: NativeEffectOwner;
   readonly trace: NativeTraceRecorder;
-  readonly options: { checkEvalBindings?: boolean; checkAwaitedFields?: boolean; maxActions?: number; maxToolCalls?: number; runId: string; runLabel?: string; seedId?: string; parentCallId?: string; returnErrorText?: ReturnErrorText };
+  readonly options: { checkEvalBindings?: boolean; checkAwaitedFields?: boolean; maxActions?: number; maxToolCalls?: number; runId: string; runLabel?: string; seedId?: string; parentCallId?: string; returnErrorText?: ReturnErrorText; hostTools?: readonly HostTool[] };
   readonly seedPolicy: { mode: 'derived' | 'backend'; root?: number };
   readonly environment: EvalEnvironment;
   readonly agent?: NativeAgent;
@@ -1159,7 +1170,8 @@ export class NativeRuntime {
     const run = runIdentity(options);
     this.options = { checkEvalBindings: options.checkEvalBindings, checkAwaitedFields: options.checkAwaitedFields, maxActions: options.maxActions, maxToolCalls: options.maxToolCalls, runId: run.runId,
       ...(run.runLabel !== undefined ? { runLabel: run.runLabel } : {}), seedId: options.seedId,
-      parentCallId: options.parentCallId, returnErrorText: options.returnErrorText };
+      parentCallId: options.parentCallId, returnErrorText: options.returnErrorText,
+      ...(options.hostTools?.length ? { hostTools: options.hostTools } : {}) };
     for (const [name, value] of Object.entries({ maxActions: this.options.maxActions, maxToolCalls: this.options.maxToolCalls }))
       if (value !== undefined && (!Number.isInteger(value) || value < 1)) throw new RangeError(`${name} must be a positive integer`);
     this.episodeBudget = options.sharedEpisodeBudget ?? { used: 0 };
@@ -1959,19 +1971,20 @@ export class NativeSession {
     const unbound = /\b(\w+) is not bound in this call's eval scope/.exec(allText)?.[1] ??
       /\b(\w+) is a tool, not an eval function/.exec(allText)?.[1];
     // A tool named in eval code: the tools are called as tools, next to eval, not from inside it.
+    const isKnownTool = (name: string) => NATIVE_TOOLS.includes(name) || !!this.hostTool(name);
     const tool = /\b(\w+) is not defined/.exec(message)?.[1] ??
-      (unbound && (NATIVE_TOOLS.includes(unbound) || unbound === this.lam.functionName) ? unbound : undefined);
+      (unbound && (isKnownTool(unbound) || unbound === this.lam.functionName) ? unbound : undefined);
     const alreadyExplainedTool = !!tool && allText.includes(`${tool} is a tool, not an eval function`);
     const hasFolder = !!this.lam.projectTransaction || Object.hasOwn(this.availableServices(), 'folder') ||
       Object.hasOwn(this.lam.args, 'folder') || Object.hasOwn(this.lam.let, 'folder');
-    const toolNote = tool && !alreadyExplainedTool && NATIVE_TOOLS.includes(tool) && tool !== 'return_result' ?
+    const toolNote = tool && !alreadyExplainedTool && isKnownTool(tool) && tool !== 'return_result' ?
       (hasFolder
         ? `\n${tool} is a tool, not an eval function; call the ${tool} tool directly or use await folder.file("...").readText() in eval.`
         : `\n${tool} is a tool, not an eval function; call the ${tool} tool directly.`) : '';
     // The call's own name is not a function in its scope: the model is executing it (it tries to call itself).
     const bindingNote = tool && tool === this.lam.functionName ?
       `\n${tool} is the call you are executing, not a function in its scope: ${SELF_CALL_ADVICE}` :
-      tool && !NATIVE_TOOLS.includes(tool) ?
+      tool && !isKnownTool(tool) ?
       `\n${tool} must be bound in this eval's scope before you use it. Mentioning it in instructions does not declare it.` +
       // Only an interpolated template can be the cause of the template advice.
       (code.includes('${') ? ' JavaScript template interpolation runs when the template is created: create an item-specific template inside the callback or loop that binds the item, ' +
@@ -2248,12 +2261,17 @@ export class NativeSession {
     }
   }
 
+  private hostTool(name: string): HostTool | undefined {
+    return this.runtime.options.hostTools?.find(tool => tool.name === name);
+  }
+
   /** Apply one tool call. */
   async applyAsync(name: string, args: Record<string, unknown>, toolCallId?: string): Promise<NativeResult> {
     this.runtime.checkInterruption();
     const record = (result: NativeResult) => this.record(name, args, result, toolCallId);
     if (this.completed) return record({ kind: 'error', text: 'the task has already finished' });
-    if (!NATIVE_TOOLS.includes(name))
+    const hostTool = this.hostTool(name);
+    if (!NATIVE_TOOLS.includes(name) && !hostTool)
       return record(rejected(new Reject([this.notATool(name, args)])));
     if (this.lam.withheldTools?.includes(name))
       return record(rejected(new Reject([{ path: name, code: 'withheld-tool', text:
@@ -2286,6 +2304,15 @@ export class NativeSession {
         return record(this.scopeTool(name, args));
       }
       if (CODE_TOOLS.includes(name)) return record(this.functionTool(name, args));
+      if (hostTool && !this.lam.projectTransaction) {
+        const value = await hostTool.execute(args);
+        const exitCode = value && typeof value === 'object' && 'exitCode' in value ? (value as { exitCode?: unknown }).exitCode : undefined;
+        const blocked = value && typeof value === 'object' && 'blocked' in value ? (value as { blocked?: unknown }).blocked === true : false;
+        const timedOut = value && typeof value === 'object' && 'timedOut' in value ? (value as { timedOut?: unknown }).timedOut === true : false;
+        const failed = (typeof exitCode === 'number' && exitCode !== 0) || blocked || timedOut;
+        const text = typeof value === 'string' ? value : (JSON.stringify(value) ?? 'null');
+        return record({ kind: failed ? 'error' : 'ok', text: this.show(text), value: value as Value });
+      }
       if (name === 'bash') {
         const folder = this.lam.projectTransaction?.folder;
         if (!folder) throw new Reject([{ path: name, code: 'bad-action', expected: 'a folder call' }]);
@@ -2791,7 +2818,7 @@ export class NativeSession {
       // of the very call it is executing, and of the values in its scope.
       const own = listCodebase(this.lam.codebase);
       const readable = own.length ? `a function of this program: ${own.join(', ')}` : 'a function of this program, and this program has none of its own';
-      const what = NATIVE_TOOLS.includes(requested) ? this.offeredToolDocs.has(requested) ?
+      const what = (NATIVE_TOOLS.includes(requested) || !!this.hostTool(requested)) ? this.offeredToolDocs.has(requested) ?
         `${requested} is one of your currently offered tools, not a function of this program; call it directly` :
         `${requested} is a native tool name but is not offered in this call` :
         requested === this.lam.functionName ? `${requested} is the call you are executing: the opening message has all of its ` +

@@ -1000,6 +1000,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     maxFailureRepairs: model.maxFailureRepairs, decisionReadout: model.decisionReadout, decisionGeneration: model.decisionGeneration,
     decisionSamples: model.decisionSamples, decisionOpening: model.decisionOpening, requireScoredDecision: !!frame.readout,
     guidance: model.guidance, structuredGrammar: model.structuredGrammar, promptRendering: model.promptRendering,
+    ...(task.runtime.options.hostTools?.length ? { hostTools: task.runtime.options.hostTools } : {}),
     ...(() => {
       const fromOpts = lookupSiteArtifact(compilerOpts?.compiledDecisions, definition);
       let fromManifest: import('../adaptation/weights/manifest.js').DecisionCalibration | undefined;
@@ -1034,6 +1035,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     seedId: task.definitionSeedId(descriptor?.key ?? (owner ?? '') + ':' + definition.id),
     sourceRevision: definition.revision, parentCallId: frame.parentCallId, signal: frame.signal ?? task.signal,
     frame: childFrame, services, declarations: task.serviceDeclarations, serviceScopes: task.serviceScopes,
+    ...(task.runtime.options.hostTools?.length ? { hostTools: task.runtime.options.hostTools } : {}),
     neuralese: budgetedNeuralese, returnErrorText: task.runtime.platform.returnErrorText,
     manifest: { definition_id: definition.id, definition_name: definition.name, task_id: task.id,
       sibling_ordinal:siblingOrdinal,

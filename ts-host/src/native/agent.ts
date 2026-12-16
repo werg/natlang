@@ -11,7 +11,7 @@ import { formatType, formatTypeScript, parseTypeCached } from './types.js';
 import type { Type, TypeEnv } from './types.js';
 import { MISSING, Reject, coerce, isLive, liveId, liveLabel, problems } from './values.js';
 import type { Value } from './values.js';
-import { COMPACTION_NOTE_CHARS, runSeedKey, type NativeResult, type NativeSession } from './runtime.js';
+import { COMPACTION_NOTE_CHARS, runSeedKey, type HostTool, type NativeResult, type NativeSession } from './runtime.js';
 import { undeclaredServiceType } from './introspection.js';
 import { DECISION_INPUT_RENDERING, type DecisionRequest, type DecisionScorer, type ModelTurn, type ModelTurnDelta, type ModelTurnOptions, type ModelTurnRequest, type ResponseFormatJsonSchema } from '../protocol/model.js';
 import { deriveSeed } from './trace.js';
@@ -842,6 +842,8 @@ export class NativeToolAgent {
       trainingGuidance?: TrainingGuidance;
       /** The file tools a directory reducer offers (prompt.ts FileToolSurface; default all). */
       fileTools?: FileToolSurface;
+      /** Optional host-supplied native tools (e.g. sandboxed `bash`, `read_file`, `write_file`, `list_files`). */
+      hostTools?: readonly HostTool[];
       /**
        * Checks `Is<T, P>` slots of the call's result before it is accepted (native/refinement.ts). A failure goes back
        * to the model as a tool error within the repair budget; past it the call fails with the refinement's code.
@@ -1778,6 +1780,14 @@ export class NativeToolAgent {
         .filter(name => name !== 'delegate' || canGenerateNl(session.runtime.frame));
       tools.splice(2, 0, ...fileTools.filter(item => offered.includes(item.function.name))
         .sort((a, b) => offered.indexOf(a.function.name) - offered.indexOf(b.function.name)));
+    }
+    if (this.options.hostTools?.length && !session.lam.projectTransaction) {
+      const existingNames = new Set(tools.map(item => item.function.name));
+      for (const ht of this.options.hostTools) {
+        if (existingNames.has(ht.name)) continue;
+        tools.push(tool(ht.name, ht.description, ht.parameters, [...(ht.required ?? [])]));
+        existingNames.add(ht.name);
+      }
     }
     // writeGuidance reads only its consumer/facts arguments and returns the guidance string: offering eval/read_code
     // caused small models to try executing the consumer's task functions instead of returning guidance.
@@ -3744,7 +3754,8 @@ export class NativeToolAgent {
       for (const [index, [name, args]] of calls.entries()) {
         if (timedOut()) return budgetStop('episode wall-clock budget exhausted');
         if (stoppedAt !== undefined) {
-          if (READ_ONLY_TOOLS.has(name)) results.push(await session.applyAsync(name, args,
+          const isReadOnlyHostTool = this.options.hostTools?.some(t => t.name === name && t.readOnly === true) ?? false;
+          if (READ_ONLY_TOOLS.has(name) || isReadOnlyHostTool) results.push(await session.applyAsync(name, args,
             typeof raw[index]!.id === 'string' ? raw[index]!.id as string : undefined));
           else results.push({ kind: 'rejected', text: UNRUN_CALL });
           continue;

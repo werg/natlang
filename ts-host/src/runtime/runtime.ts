@@ -230,6 +230,8 @@ export type NatlangRuntimeOptions = {
   agentDriver?: { decide?: DecisionScorer; model?: unknown; name?: string };
   /** Typed host services, available to callable-folder code via `natlang:services` and to eval as named bindings. */
   services?: Services;
+  /** Optional host-supplied native tools offered alongside `eval` (e.g. sandboxed `bash`, `read_file`, `write_file`, `list_files`). */
+  hostTools?: readonly import('../native/runtime.js').HostTool[];
   /**
    * What the model is shown of each service: TypeScript declarations of its members with doc comments (a `.d.ts`
    * body of `export` declarations, or a whole `declare namespace name { … }`). The model can read them with

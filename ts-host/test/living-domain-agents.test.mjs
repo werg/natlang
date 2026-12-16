@@ -1283,3 +1283,93 @@ test('salvageRejectedArchitectRuns reconstructs rejected .ts helper from traject
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('createNatlangDomainExecutor exposes direct bash, read_file, write_file, and list_files sandbox tools alongside eval', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-hosttools-'));
+  const domainCopy = join(workDir, 'domain');
+  const repoDir = join(workDir, 'repo');
+  cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'input.txt'), 'hello-direct-bash\n', 'utf8');
+
+  try {
+    let turn = 0;
+    let offeredNames = [];
+    const seenToolResults = [];
+    const executor = createNatlangDomainExecutor({
+      modelId: 'mock-direct-bash',
+      driver: async (request) => {
+        turn++;
+        if (turn === 1) {
+          offeredNames = (request.tools ?? []).map((t) => t?.function?.name).filter(Boolean);
+          return {
+            calls: [
+              ['list_files', { path: '.' }],
+              ['read_file', { path: 'input.txt' }],
+            ],
+            prompt_tokens: 20,
+            completion_tokens: 15,
+          };
+        }
+        const toolMsgs = (request.messages ?? []).filter((m) => m.role === 'tool').map((m) => String(m.content ?? ''));
+        seenToolResults.push(...toolMsgs);
+        if (turn === 2) {
+          // Write a bash script directly with zero JS escaping, then execute it directly with bash tool.
+          return {
+            calls: [
+              [
+                'write_file',
+                {
+                  path: 'run.sh',
+                  content: '#!/usr/bin/env bash\nset -euo pipefail\nSRC="${1:-input.txt}"\ntr "a-z" "A-Z" < "$SRC" > out.txt\n',
+                },
+              ],
+              ['bash', { command: './run.sh input.txt' }],
+            ],
+            prompt_tokens: 25,
+            completion_tokens: 20,
+          };
+        }
+        if (turn === 3) {
+          // Non-zero bash stops a subsequent write_file in the same turn, while still executing read_file (readOnly: true).
+          return {
+            calls: [
+              ['bash', { command: 'false' }],
+              ['write_file', { path: 'should-not-exist.txt', content: 'nope' }],
+              ['read_file', { path: 'out.txt' }],
+            ],
+            prompt_tokens: 20,
+            completion_tokens: 15,
+          };
+        }
+        return {
+          calls: [['return_result', { status: 'success', value: 'Created run.sh and verified out.txt' }]],
+          prompt_tokens: 15,
+          completion_tokens: 10,
+        };
+      },
+    });
+
+    const step = await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      task: {
+        id: 'direct-bash-tools-test',
+        domain: 'software-engineering',
+        sourceGroup: 'demo-bash-tools',
+        split: 'train',
+        prompt: 'Write run.sh to uppercase input.txt into out.txt and run it.',
+        sourceDir: repoDir,
+        verifierCommand: 'test "$(cat out.txt)" = "HELLO-DIRECT-BASH" && test ! -e should-not-exist.txt',
+      },
+      executor,
+    });
+
+    assert.equal(step.finalPassed, true);
+    for (const toolName of ['eval', 'bash', 'read_file', 'write_file', 'list_files']) {
+      assert.ok(offeredNames.includes(toolName), `expected ${toolName} to be offered; got ${offeredNames.join(', ')}`);
+    }
+    assert.ok(seenToolResults.some((t) => t.includes('HELLO-DIRECT-BASH')), 'read_file should still run after failing bash');
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

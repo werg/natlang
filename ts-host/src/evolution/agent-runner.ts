@@ -223,6 +223,7 @@ async function acquireRuntime(
   extra: {
     programRoot: string;
     services: Record<string, object>;
+    hostTools?: NatlangRuntimeOptions['hostTools'];
     compiler?: NatlangRuntimeOptions['compiler'];
     trace: (tr: InvocationTrace) => void;
     capturedTurns: Record<string, unknown>[];
@@ -252,6 +253,7 @@ async function acquireRuntime(
       },
       programRoot: extra.programRoot,
       services: extra.services,
+      ...(extra.hostTools?.length ? { hostTools: extra.hostTools } : {}),
       ...(extra.compiler ? { compiler: extra.compiler } : {}),
       calls: callsOption,
       trace: extra.trace,
@@ -276,6 +278,7 @@ async function acquireRuntime(
     wrapDriver: attachCapture,
     runtime: {
       services: extra.services,
+      ...(extra.hostTools?.length ? { hostTools: extra.hostTools } : {}),
       ...(extra.compiler ? { compiler: extra.compiler } : {}),
       calls: callsOption,
       trace: extra.trace,
@@ -300,12 +303,11 @@ args:
   workspaceFiles: string[]
 returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }
 ---
-Solve \`taskPrompt\` inside the sandbox using \`env\` and the mounted domain library (\`mountedProcedures\`) in \`eval\`.
+Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) and \`eval\` (which binds \`env\`, \`milestones\`, and the mounted domain library \`mountedProcedures\`).
 
-1. Inspect files or state directly with \`await env.listFiles('.')\`, \`await env.readFile('path/to/file')\`, or \`await env.exec('command')\`.
-2. Reuse matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` directly in \`eval\` whenever they match the subtask (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand).
-3. Write files safely with \`await env.writeFile('path/to/file', ['line 1', 'line 2'])\` (string or array of single-quoted lines — avoids JS template-literal \`\${...}\` quoting bugs; shebang scripts starting with \`#!\` are automatically made executable), \`await env.chmod('path', '755')\`, \`await env.mkdir('path')\`, and \`await env.exec('command')\`.
-4. Follow \`mountedPlaybooks\`, verify every created or edited artifact directly with \`await env.readFile('path')\` or \`await env.exec('verify command')\`, record key checkpoints with \`milestones.record('name')\`, and return a concise summary string (or \`{ summary }\`).
+1. For shell commands and files, call the direct tools \`bash({ command })\`, \`list_files({ path })\`, \`read_file({ path })\`, and \`write_file({ path, content })\` directly (shebang scripts starting with \`#!\` are automatically made executable).
+2. Use \`eval\` to call matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand) and to record checkpoints with \`milestones.record('name')\`.
+3. Follow \`mountedPlaybooks\`, verify every created or edited artifact directly with \`read_file\` or \`bash\`, and return a concise summary string (or \`{ summary }\`).
 `;
 
 const ARCHITECT_NL_SOURCE = `---
@@ -330,7 +332,7 @@ You are the Architect growing a modular, NatLang-native living domain codebase f
    - **Scoped KB lesson (\`kb.add({ scope: "pkg:<mounted>", text, kind: "repair" })\`):** For narrow topic/flag/syntax quirks (~200-650 chars, concrete working pattern, NO task-specific filenames). Check the returned \`willRetrieveOnTask\`: if false, immediately \`REPLACE\` with stronger topic/tool keywords until \`willRetrieveOnTask\` is true!
    - **\`SKILL.md\` (hard cap 4,500 chars):** Edit ONLY for truly universal cross-task mechanics; never bloat \`SKILL.md\` or hardcode task-specific paths.
 3. If \`previousRoundFeedback\` reports a sanity regression after editing \`SKILL.md\`, revert the \`SKILL.md\` edit and isolate the fix inside a crisp \`.ts\` helper, a tightly-tagged sub-package, or a scoped \`kb.add\` lesson. If it reports a failed retry, inspect the student's latest workspace with \`workspace\` and sharpen the exact missing detail.
-4. Keep every helper, procedure, and lesson general, concise, and directly executable for a small 1.2B model.
+4. Keep every helper, procedure, and lesson general, concise, and directly executable for a small 1.7B model.
 5. Return \`{ actionKind, decisionSummary }\` summarizing the architectural improvement.
 `;
 
@@ -539,9 +541,56 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
     };
 
+    const sandboxHostTools: NonNullable<NatlangRuntimeOptions['hostTools']> = [
+      {
+        name: 'bash',
+        description: 'Run a shell command inside the task sandbox. Returns { exitCode, stdout, stderr }.',
+        parameters: {
+          command: { type: 'string', description: 'Shell command to run in the sandbox.' },
+          timeout_ms: { type: 'integer', minimum: 1, description: 'Optional timeout in milliseconds.' },
+        },
+        required: ['command'],
+        execute: async (args) =>
+          auditedEnvService.exec(
+            String(args.command ?? ''),
+            typeof args.timeout_ms === 'number' ? { timeoutMs: args.timeout_ms } : undefined,
+          ),
+      },
+      {
+        name: 'list_files',
+        description: 'List files in the task sandbox (relative path, defaults to ".").',
+        parameters: {
+          path: { type: 'string', description: 'Optional relative directory path.' },
+        },
+        readOnly: true,
+        execute: async (args) => auditedEnvService.listFiles(typeof args.path === 'string' ? args.path : '.'),
+      },
+      {
+        name: 'read_file',
+        description: 'Read a text file from the task sandbox.',
+        parameters: {
+          path: { type: 'string', description: 'Relative or /app path of the file to read.' },
+        },
+        required: ['path'],
+        readOnly: true,
+        execute: async (args) => auditedEnvService.readFile(String(args.path ?? '')),
+      },
+      {
+        name: 'write_file',
+        description: 'Create or replace a file in the task sandbox (creates parent dirs; shebang scripts starting with #! are made executable).',
+        parameters: {
+          path: { type: 'string', description: 'Relative or /app path of the file to write.' },
+          content: { type: 'string', description: 'Full text content to write.' },
+        },
+        required: ['path', 'content'],
+        execute: async (args) => auditedEnvService.writeFile(String(args.path ?? ''), String(args.content ?? '')),
+      },
+    ];
+
     const acquired = await acquireRuntime(config, {
       programRoot: domainRoot,
       services: { env: auditedEnvService, milestones: milestonesService },
+      hostTools: sandboxHostTools,
       compiler: {
         ...(bundle.compiled.compiledDecisions.size ? { compiledDecisions: bundle.compiled.compiledDecisions } : {}),
         ...(bundle.compiled.crispFastPaths.size ? { crispFastPaths: bundle.compiled.crispFastPaths } : {}),
