@@ -58,6 +58,7 @@ natlang help COMMAND shows a command's options; natlang help advanced lists the 
 const ADVANCED: [string, string][] = [
   ['build [PROJECT] [--warm]', 'Compile a program and write its lock (natlang help build).'],
   ['ask INSTRUCTION...', 'Ask over stdin, local files, or the folder.'],
+  ['read [HANDLE]', 'Decode Neuralese handles into concrete text or JSON.'],
   ['apply REDUCER DIR', 'Apply a directory reducer to a folder.'],
   ['apps [DIRECTORY]', 'Find runnable applications (natlang.json).'],
   ['tune [PROGRAM]', 'Tune a program\'s weights on its examples.'],
@@ -307,12 +308,23 @@ ${EXIT_CODES}`,
 REDUCER is a name in the current natlang.d context or a .nl file. Successful
 changes are saved to DIR after the reducer completes.`,
   ask: `Answer an instruction:
-  natlang ask INSTRUCTION... [--returns TYPE] [--lines|--jsonl|--files GLOB] [--filter] [--jobs N]
+  natlang ask INSTRUCTION... [--returns TYPE] [--neuralese] [--lines|--jsonl|--files GLOB] [--filter] [--jobs N]
   natlang ask INSTRUCTION... [--trace DIR] [--profile NAME] [--provider ID] [--model ID]
 
 Without input, the instruction receives a read-only view of the current directory.
 Piped stdin is passed as a whole, or one line/JSON record at a time. --files calls
-once per matching file and prints path<TAB>result. --filter prints matching inputs.`,
+once per matching file and prints path<TAB>result. --filter prints matching inputs.
+--neuralese wraps the return type in Neuralese<...> (default Neuralese<string>); inside
+a folder bash session, returned handles (@nlref:<n>) pipe losslessly into natlang ask,
+natlang call, natlang read, and python3.`,
+  read: `Decode Neuralese handles into concrete text or JSON:
+  natlang read [HANDLE] [--lines|--jsonl|--json]
+  natlang read [HANDLE] [--trace DIR] [--profile NAME] [--provider ID] [--model ID]
+
+Decodes a session Neuralese handle (@nlref:<n>) passed as an argument or on stdin
+(or handles embedded inside --jsonl/--json records) into its concrete value, passing
+plain non-handle values through unchanged. Handles are scoped to the active runtime
+session (such as a folder bash/python session).`,
   traces: TRACES_HELP,
   profile: `Per-function call profile and next optimization recommendation:
   natlang profile [DIR] [--store PATH] [--policy crisp|nl|shadow] [--profile NAME] [--json]

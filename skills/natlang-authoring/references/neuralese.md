@@ -28,6 +28,74 @@ text payloads on every hop:
 - **Opacity:** never interpolate or inspect a `Neuralese<T>` value directly in code—pass it as a typed argument to the
   consuming `.nl` or `nl` function, or read it explicitly at the end.
 
+## Neuralese in Bash pipelines (`natlang ask`, `natlang call`, `natlang read`)
+
+Inside a folder shell (`bash` tool / `runFolderBash`), `natlang` carries soft values across Unix pipelines using
+session-scoped, shell-safe opaque handle tokens (`@nlref:<n>`):
+
+- **Produce soft values:** pass `--neuralese` to `natlang ask` (default `Neuralese<string>`, or combine with
+  `--returns "T"` for `Neuralese<T>`, or pass `--returns "Neuralese<T>"` directly). Returned `NeuraleseRef` values—at
+  the top level or nested inside JSON objects/arrays—are registered in the session handle table and emitted as
+  `@nlref:<n>` tokens.
+- **Pipe into downstream semantic stages:** `natlang ask` and `natlang call` automatically rehydrate handle tokens back
+  into live `NeuraleseRef`s (preserving type and provenance metadata):
+  - Single handle on stdin -> `Neuralese<T>` input.
+  - Multiple handle lines (e.g. `natlang ask --files ... --neuralese | cut -f2`) -> `Neuralese<T>[]` fan-in input.
+  - `--lines` / `--jsonl` -> each handle line or handle-valued JSON field is rehydrated into a live `NeuraleseRef`.
+- **Decode at the boundary:** `natlang read [HANDLE] [--lines|--jsonl|--json]` decodes handles (positional or piped,
+  including handles inside `--jsonl`/`--json` objects) via the runtime's typed readout and passes plain non-handle
+  values through unchanged.
+
+```sh
+# Pipe a single soft state into a downstream judgment
+cat doc.txt | natlang ask --neuralese "distill the key claims" | natlang ask "answer: is revenue up?" --returns boolean
+
+# Fan-out over files, fan-in as Neuralese<string>[], and decode at the end
+natlang ask --files "notes/*.md" --neuralese "summarize" | cut -f2 | natlang ask --neuralese "merge summaries" | natlang read
+
+# JSONL records carrying soft values through ask, call, and read
+cat rows.jsonl | natlang ask --jsonl --neuralese "encode record" | natlang call classify.nl --jsonl | natlang read --jsonl
+```
+
+Handles persist across separate `bash` and `python` tool calls in the same session (so saving a handle to a file or
+printing it to stdout lets a subsequent `bash` or `python` step consume it).
+
+## Neuralese and inline lambdas in Python (`from natlang import ...`)
+
+Python cells (`python` tool and `python3` inside `bash`) expose first-class inline lambdas, codebase calls, and
+lossless `NeuraleseRef` values over the exact same session handle table:
+
+```python
+from dataclasses import dataclass
+from natlang import nl, Neuralese, NeuraleseRef, read, from_handle, call, wait, iterate_on
+
+# Produce and compose Neuralese values without decoding intermediates
+summary = await nl[Neuralese[str]]("distill the key claims")(doc_text)
+verdict = await nl[bool]("is revenue up?")(summary)
+plain = await read(summary)
+
+# Fan-in a list of Neuralese handles
+parts = [await nl[Neuralese[str]]("summarize")(t) for t in chunks]
+merged = await nl[Neuralese[str]]("merge summaries")(parts)
+
+# Call a named .nl or helper function in the folder/codebase
+scored = await call("score.nl", merged)
+
+# Synchronous usage (e.g. inside pandas apply) via JSPI
+df["urgent"] = df["body"].apply(lambda text: wait(nl[bool]("Is this urgent?")(text)))
+
+# Bash <-> Python interop in the same session (str(ref) emits the exact @nlref:<n> token)
+import sys
+incoming = from_handle(sys.stdin.read())
+refined = await nl[Neuralese[str]]("tighten the summary")(incoming)
+print(refined)  # pipes directly into `natlang ask` or `natlang read`
+```
+
+- `type_text` supports `Neuralese`, `Neuralese[T]`, `list[Neuralese[T]]`, `dict[str, Neuralese[T]]`,
+  `Neuralese[MyDataclass]`, and unions (`Neuralese[str] | None`).
+- `NeuraleseRef` is immutable and opaque (`ref.handle`, `ref.type`, `str(ref)`). It round-trips losslessly through
+  `nl[...]`, `call(...)`, `read(...)`, `iterate_on(...)`, and cell return values.
+
 ## Profiling and improving a program from its own runs
 
 1. **Profile where time, tokens, and uncertainty go:**

@@ -50,3 +50,12 @@ Each invocation produces a trace (`trace` sink on the runtime or task): manifest
 Custom realm hosts declare their actual additional globals with `Realm.globalBindings`; the shared preflight uses those names without running lookup code. List only values already exposed by the realm's confinement. Node and browser evaluators supply their own names; this does not grant services or bypass disabled-network policy.
 
 Intersections preserve every declared constraint. For example, narrowing a review's journal union to `"matched"` and its nullable readback to a record accepts only that confirmed shape; a different journal or null readback is still rejected before the child model runs. An impossible intersection is `never`, and an empty finite decision domain fails before inference. Repair the declaration or caller evidence rather than casting away a required constraint.
+
+## Bash and Python Neuralese handle errors
+
+- `Unknown Neuralese handle "@nlref:…"`: the handle token is fabricated, mistyped, or from another session; produce a fresh handle with `natlang ask --neuralese` or `nl[Neuralese[T]]`, or pass a handle emitted earlier in the same session.
+- `--filter cannot be combined with --neuralese or a Neuralese return type`: `--filter` expects a boolean verdict to decide which inputs pass through; drop `--neuralese` (or `--filter`) depending on whether you want filtered lines or soft handles.
+- `a positional HANDLE cannot be combined with --lines or --jsonl`: pass either one handle argument (`natlang read @nlref:1`) or pipe lines/records on stdin with `--lines`/`--jsonl`, not both.
+- `Neuralese[Neuralese[...]] is not a valid natlang type` (Python `type_text`): soft values do not nest; use `Neuralese[T]` for a concrete element type `T`.
+- `NeuraleseRef is immutable and opaque` (Python): do not assign attributes on a `NeuraleseRef`; pass it to `nl[...]`, `call(...)`, `iterate_on(...)`, or `await read(ref)` to decode it.
+- `wait() requires WebAssembly JSPI in this runtime` (Python): synchronous `wait(...)` uses Pyodide JSPI; either use `await` directly (top-level `await` is supported in Python cells) or launch Node with `--experimental-wasm-jspi`.

@@ -5,7 +5,9 @@ import { Bash, InMemoryFs, MountableFs, defineCommand, getCommandNames,
 import { Folder } from './scoped-fs.js';
 import { folderContents, pathsChangedSince } from './folder-changes.js';
 import { runFolderPython, type PythonHost } from './folder-python.js';
-import { executeNatlangAsk, executeNatlangCall, parseAskArgs, type AskHost, type CallHost } from './natlang-command.js';
+import { executeNatlangAsk, executeNatlangCall, executeNatlangRead, parseAskArgs, parseReadArgs,
+  type AskHost, type CallHost, type ReadHost } from './natlang-command.js';
+import { dehydrateHandles, NeuraleseHandleTable } from './neuralese-handles.js';
 import { evalMemoryLimitMb, memoryLimitMessage } from './eval-memory.js';
 
 const ROOT = '/workspace';
@@ -257,8 +259,10 @@ function checkBashAst(tree: unknown): void {
 
 /** `changedPaths`: files the command created or rewrote; `removedPaths`: files it removed (a move's old path), when there are some. */
 export type FolderBashResult = { exitCode: number; stdout: string; stderr: string; changedPaths: string[]; removedPaths?: string[] };
-export type FolderBashOptions = { network?: boolean; python?: PythonHost; ask?: AskHost; call?: CallHost;
+export type FolderBashOptions = { network?: boolean; python?: PythonHost; ask?: AskHost; call?: CallHost; read?: ReadHost;
   apply?: (name: string, path: string) => Promise<unknown>;
+  /** Session-scoped Neuralese handle registry shared across bash, python, and repeated tool invocations. */
+  neuraleseHandles?: NeuraleseHandleTable;
   /** The directory the command starts in: absolute under /workspace, or relative to it (default /workspace). */
   cwd?: string;
   /** Environment variables for this command, over the shell's own. */
@@ -269,15 +273,37 @@ export type FolderBashOptions = { network?: boolean; python?: PythonHost; ask?: 
   args?: string[] };
 export async function runFolderBash(folder: Folder, command: string, options: FolderBashOptions = {}): Promise<FolderBashResult> {
   const before = folderContents(folder);
+  const handles = options.neuraleseHandles ?? options.python?.neuraleseHandles ?? new NeuraleseHandleTable();
   const changes = defineCommand('changes', async () => ({ stdout: JSON.stringify(folder.diffSync().changes.map(change =>
     ({ path: change.path, kind: change.kind })), null, 2) + '\n', stderr: '', exitCode: 0 }));
   const pythonCommand = (name: string) => defineCommand(name, async (args, ctx) => {
     try {
       let source: string;
-      if (args[0] === '-c') source = args[1] ?? '';
-      else if (args[0] === '-' || !args.length) source = decodeStdin(ctx.stdin);
-      else source = await folder.readText(args[0]!);
-      const result = await runFolderPython(folder, source, options.python, undefined, ctx.cwd);
+      let stdin = '';
+      let argv: string[] = [name];
+      if (args[0] === '-c') {
+        source = args[1] ?? '';
+        stdin = decodeStdin(ctx.stdin);
+        argv = ['-c', ...args.slice(2)];
+      } else if (args[0] === '-' || !args.length) {
+        source = decodeStdin(ctx.stdin);
+        argv = ['-', ...args.slice(1)];
+      } else {
+        const rawPath = args[0]!;
+        const relPath = rawPath.startsWith(`${ROOT}/`) ? rawPath.slice(ROOT.length + 1) :
+          ctx.cwd && ctx.cwd !== ROOT && ctx.cwd.startsWith(`${ROOT}/`) ? `${ctx.cwd.slice(ROOT.length + 1)}/${rawPath}` : rawPath;
+        source = await folder.readText(relPath);
+        stdin = decodeStdin(ctx.stdin);
+        argv = args;
+      }
+      const pythonHost: PythonHost = {
+        ...options.python,
+        read: options.python?.read ?? options.read,
+        neuraleseHandles: handles,
+        stdin,
+        argv,
+      };
+      const result = await runFolderPython(folder, source, pythonHost, undefined, ctx.cwd);
       return { stdout: result.stdout ? `${result.stdout}\n` : '', stderr: result.stderr, exitCode: 0 };
     } catch (error) { return { stdout: '', stderr: String(error), exitCode: 1 }; }
   });
@@ -324,7 +350,7 @@ export async function runFolderBash(folder: Folder, command: string, options: Fo
       if (args[0] === 'ask') {
         if (!options.ask) throw new Error('natlang calls are unavailable outside a natlang runtime');
         const parsed = parseAskArgs(args.slice(1));
-        return { stdout: await executeNatlangAsk(folder, parsed.instruction, decodeStdin(ctx.stdin), parsed.options, options.ask),
+        return { stdout: await executeNatlangAsk(folder, parsed.instruction, decodeStdin(ctx.stdin), parsed.options, options.ask, handles),
           stderr: '', exitCode: 0 };
       }
       if (args[0] === 'call') {
@@ -333,17 +359,23 @@ export async function runFolderBash(folder: Folder, command: string, options: Fo
         if (words.length !== 1) throw new Error('usage: natlang call NAME|FILE.nl [--lines|--jsonl]');
         const lines = args.includes('--lines'), jsonl = args.includes('--jsonl');
         if (lines && jsonl) throw new Error('--lines and --jsonl are mutually exclusive');
-        return { stdout: await executeNatlangCall(words[0]!, decodeStdin(ctx.stdin), lines ? 'line' : jsonl ? 'jsonl' : 'whole', options.call),
+        return { stdout: await executeNatlangCall(words[0]!, decodeStdin(ctx.stdin), lines ? 'line' : jsonl ? 'jsonl' : 'whole', options.call, { handles }),
+          stderr: '', exitCode: 0 };
+      }
+      if (args[0] === 'read') {
+        if (!options.read) throw new Error('natlang read is unavailable outside a natlang runtime');
+        const parsed = parseReadArgs(args.slice(1));
+        return { stdout: await executeNatlangRead(parsed.handle, decodeStdin(ctx.stdin), parsed.options, options.read, handles),
           stderr: '', exitCode: 0 };
       }
       if (args[0] === 'apply') {
         if (!options.apply) throw new Error('natlang reducers are unavailable outside a natlang runtime');
         if (args.length !== 3) throw new Error('usage: natlang apply REDUCER DIR');
-        const value = await options.apply(args[1]!, args[2]!);
+        const value = dehydrateHandles(await options.apply(args[1]!, args[2]!), handles);
         return { stdout: `${value === null || typeof value === 'object' ? JSON.stringify(value) : String(value)}\n`,
           stderr: '', exitCode: 0 };
       }
-      return { stdout: '', stderr: 'usage: natlang ask|call|apply ...', exitCode: 2 };
+      return { stdout: '', stderr: 'usage: natlang ask|call|read|apply ...', exitCode: 2 };
     } catch (error) { return { stdout: '', stderr: String(error), exitCode: 1 }; }
   });
   // The folder is the home directory too: `~`, `cd` and $HOME stay inside it.

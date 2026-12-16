@@ -34,7 +34,9 @@ import { createResolvedModelSession, loadModelConfiguration, describeLlamaRuntim
 import { namedModelEnvironment, profileEnvironment } from '../model/config.js';
 import type { AuthPrompt } from '@earendil-works/pi-ai';
 import { openFolder, saveFolder } from '../native/node-files.js';
-import { executeNatlangAsk, executeNatlangCall } from '../native/natlang-command.js';
+import { executeNatlangAsk, executeNatlangCall, executeNatlangRead } from '../native/natlang-command.js';
+import { isNeuraleseRef } from '../native/neuralese.js';
+import { readNeuraleseIfReference } from '../runtime/lowered.js';
 import { inferValueType } from '../native/runtime.js';
 import { formatDiagnostics } from '../compiler/project.js';
 import type { NatlangDiagnostic } from '../compiler/inline.js';
@@ -862,7 +864,7 @@ async function pipedStdin(waitForEnd = false): Promise<string> {
 }
 
 function commandInputArgs(input: unknown, params: { name: string }[]): unknown[] {
-  if (input && typeof input === 'object' && !Array.isArray(input))
+  if (input && typeof input === 'object' && !Array.isArray(input) && !isNeuraleseRef(input))
     return params.map(parameter => (input as Record<string, unknown>)[parameter.name]);
   if (params.length === 1) return [input];
   throw usageError('call input must be a JSON object keyed by parameter name');
@@ -973,7 +975,7 @@ async function applyCommand(parsed: Parsed, name: string, directory: string): Pr
 
 async function askCommand(parsed: Parsed, instruction: string): Promise<number> {
   if (parsed.options.has('--adaptation') || parsed.options.has('--no-adaptation')) throw usageError('ad hoc ask functions are not registered persistent adaptation components');
-  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--yes', '--lines', '--jsonl', '--filter', '--escalate',
+  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--yes', '--lines', '--jsonl', '--filter', '--neuralese', '--escalate',
     '--returns', '--files', '--jobs', '--compile-site-url', '--decision-head']); noTrailingArguments(parsed);
   const context = applicationContextRecords(process.cwd());
   const folder = openFolder(process.cwd());
@@ -982,14 +984,29 @@ async function askCommand(parsed: Parsed, instruction: string): Promise<number> 
   const result = await withModelRuntime(parsed, runtime => runtime.run(() => executeNatlangAsk(folder,
     instruction.trim(), stdin, {
       lines: parsed.options.has('--lines'), jsonl: parsed.options.has('--jsonl'),
-      filter: parsed.options.has('--filter'), files: option(parsed, '--files'),
-      returns: option(parsed, '--returns'), jobs,
+      filter: parsed.options.has('--filter'), neuralese: parsed.options.has('--neuralese'),
+      files: option(parsed, '--files'), returns: option(parsed, '--returns'), jobs,
     // model-call-kind: runtime-authored-call (natlang ask) -- training/model-call-kinds.json
     }, (instructions, returns, input) => invokeDefinition(resolveFrame(), {
       id: `natlang:ask:${instructions}`, name: 'ask', body: `${instructions}\n`,
       params: [{ name: inferValueType(input) === 'Folder' ? 'project' : 'input', type: inferValueType(input) }], returns,
       types: {}, codebase: context?.records ?? {}, subtype: 'function',
     }, [input]))));
+  process.stdout.write(result);
+  return 0;
+}
+
+async function readCommand(parsed: Parsed, words: string[]): Promise<number> {
+  acceptOptions(parsed, ['--progress', '--trace', '--profile', '--provider', '--model', '--yes', '--lines', '--jsonl', '--json', '--escalate']);
+  noTrailingArguments(parsed);
+  if (words.length > 1) throw usageError('usage: natlang read [HANDLE] [--lines|--jsonl|--json]');
+  const lines = parsed.options.has('--lines'), jsonl = parsed.options.has('--jsonl'), json = parsed.options.has('--json');
+  if (lines && jsonl) throw usageError('--lines and --jsonl are mutually exclusive');
+  if (words.length === 1 && (lines || jsonl))
+    throw usageError('a positional HANDLE cannot be combined with --lines or --jsonl; pass one handle or pipe lines on stdin');
+  const stdin = words.length === 1 ? '' : await pipedStdin(lines || jsonl);
+  const result = await withModelRuntime(parsed, runtime => runtime.run(() => executeNatlangRead(
+    words[0], stdin, { lines, jsonl, json }, value => readNeuraleseIfReference(value))));
   process.stdout.write(result);
   return 0;
 }
@@ -1273,6 +1290,7 @@ export async function runCommand(command: string, words: string[], parsed: Parse
   if (command === 'call') { if (!words.length) throw usageError('usage: natlang call NAME|FILE.nl [ARGUMENT...]'); return callCommand(parsed, words[0]!, words.slice(1)); }
   if (command === 'apply') { if (words.length !== 2) throw usageError('usage: natlang apply REDUCER DIR'); return applyCommand(parsed, words[0]!, words[1]!); }
   if (command === 'ask') { if (!words.length) throw usageError('usage: natlang ask INSTRUCTION...'); return askCommand(parsed, words.join(' ')); }
+  if (command === 'read') return readCommand(parsed, words);
   if (command === 'auth') return authCommand(parsed, words);
   if (command === 'models') { if (words.length > 1) throw usageError('usage: natlang models [PROVIDER]'); return modelsCommand(parsed, words[0]); }
   if (command === 'serve') { acceptOptions(parsed, ['--profile']); noTrailingArguments(parsed); return serveCommand(parsed); }

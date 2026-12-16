@@ -30,7 +30,7 @@ export const usageError = (message: string) => new CliError(message, EXIT.usage)
 
 export type Parsed = { words: string[]; options: Map<string, string | true>; rest: string[] };
 const BOOLEAN = new Set(['--idiom', '--idiom-strict', '--json', '--plain', '--no-color', '--help', '-h', '--version', '--yes', '--refresh', '--lines', '--jsonl',
-  '--filter', '--no-adaptation', '--no-weights', '--no-compiled', '--fusion', '--default', '--warm', '--open', '--cuda', '--no-cuda', '--claude', '--codex',
+  '--filter', '--neuralese', '--no-adaptation', '--no-weights', '--no-compiled', '--fusion', '--default', '--warm', '--open', '--cuda', '--no-cuda', '--claude', '--codex',
   '--manifest']);
 const VALUED = new Set(['--progress', '--target', '--export', '--profile', '--provider', '--model', '--escalate', '--workspace', '--state',
   '--traces', '--store', '--adaptation', '--inputs', '--trace', '--returns', '--files', '--jobs', '--out', '--fusion-planner', '--program',

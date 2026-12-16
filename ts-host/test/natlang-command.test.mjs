@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Folder } from '../dist/index.js';
-import { executeNatlangAsk, executeNatlangCall, parseAskArgs } from '../dist/native/natlang-command.js';
+import {
+  executeNatlangAsk,
+  executeNatlangCall,
+  executeNatlangRead,
+  parseAskArgs,
+  parseReadArgs,
+  resolveAskReturns,
+} from '../dist/native/natlang-command.js';
+import { neuraleseRef } from '../dist/native/neuralese.js';
+import { NeuraleseHandleTable } from '../dist/native/neuralese-handles.js';
 
 test('ask input modes preserve order, type JSONL, and filter original inputs', async () => {
   const folder = Folder.fromFiles({ 'notes/a.txt': 'alpha', 'notes/b.txt': 'beta' });
@@ -58,4 +67,51 @@ test('shell natlang call and apply use the runtime callbacks', async () => {
     { name: 'upper', input: 'a', mode: 'line' }, { name: 'upper', input: 'b', mode: 'line' },
     { name: 'tidy', path: 'reports' },
   ]);
+});
+
+test('parseAskArgs and resolveAskReturns handle --neuralese and reject --filter combinations', () => {
+  const plain = parseAskArgs(['--neuralese', 'distill', 'claims']);
+  assert.equal(plain.instruction, 'distill claims');
+  assert.equal(plain.options.neuralese, true);
+  assert.equal(resolveAskReturns(plain.options), 'Neuralese<string>');
+  assert.equal(resolveAskReturns({ neuralese: true, returns: 'number' }), 'Neuralese<number>');
+  assert.equal(resolveAskReturns({ neuralese: true, returns: 'Neuralese<string>' }), 'Neuralese<string>');
+  assert.equal(resolveAskReturns({ returns: 'Neuralese<boolean>' }), 'Neuralese<boolean>');
+  assert.throws(() => resolveAskReturns({ filter: true, neuralese: true }), /--filter cannot be combined with --neuralese/);
+  assert.throws(() => resolveAskReturns({ filter: true, returns: 'Neuralese<boolean>' }), /--filter cannot be combined/);
+});
+
+test('parseReadArgs and executeNatlangRead decode handles, JSONL/JSON structures, and pass plain values through', async () => {
+  const handles = new NeuraleseHandleTable();
+  const refA = neuraleseRef('Neuralese<string>', `nzs1_${'a'.repeat(52)}`);
+  const refB = neuraleseRef('Neuralese<number>', `nzs1_${'b'.repeat(52)}`);
+  const tokA = handles.register(refA);
+  const tokB = handles.register(refB);
+  const decoded = new Map([[refA.$neuralese.id, 'alpha decoded'], [refB.$neuralese.id, 42]]);
+  const read = async value => value?.$neuralese ? decoded.get(value.$neuralese.id) : value;
+
+  assert.deepEqual(parseReadArgs([tokA]), { handle: tokA, options: {} });
+  assert.deepEqual(parseReadArgs(['--jsonl']), { options: { jsonl: true } });
+  assert.throws(() => parseReadArgs(['--bogus']), /unknown natlang read option/);
+  assert.throws(() => parseReadArgs([tokA, tokB]), /usage: natlang read/);
+
+  assert.equal(await executeNatlangRead(tokA, '', {}, read, handles), 'alpha decoded\n');
+  assert.equal(await executeNatlangRead(tokA, '', { json: true }, read, handles), '"alpha decoded"\n');
+  assert.equal(await executeNatlangRead(undefined, `${tokA}\n`, {}, read, handles), 'alpha decoded\n');
+  assert.equal(await executeNatlangRead(undefined, `${tokA}\n${tokB}\n`, {}, read, handles), 'alpha decoded\n42\n');
+  assert.equal(await executeNatlangRead(undefined, `${tokA}\nplain\n`, { lines: true }, read, handles), 'alpha decoded\nplain\n');
+  assert.equal(
+    await executeNatlangRead(undefined, `{"a":"${tokA}","n":"${tokB}"}\n${tokB}\n`, { jsonl: true }, read, handles),
+    '{"a":"alpha decoded","n":42}\n42\n',
+  );
+  assert.equal(await executeNatlangRead(undefined, `{"a":"${tokA}"}\n`, { json: true }, read, handles), '{"a":"alpha decoded"}\n');
+  assert.equal(await executeNatlangRead('plain text', '', {}, read, handles), 'plain text\n');
+  await assert.rejects(
+    executeNatlangRead(tokA, '', { lines: true }, read, handles),
+    /positional HANDLE cannot be combined/,
+  );
+  await assert.rejects(
+    executeNatlangRead('@nlref:999', '', {}, read, handles),
+    /Unknown Neuralese handle "@nlref:999"/,
+  );
 });

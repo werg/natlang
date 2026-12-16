@@ -8,3 +8,4 @@
 export * from './index.js';
 export { runFolderBash } from '../native/folder-shell.js';
 export type { FolderBashOptions, FolderBashResult } from '../native/folder-shell.js';
+export { NeuraleseHandleTable, isNeuraleseHandleToken, dehydrateHandles, rehydrateHandles } from '../native/neuralese-handles.js';

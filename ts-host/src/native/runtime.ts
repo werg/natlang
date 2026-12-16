@@ -30,6 +30,7 @@ import { NEURALESE_TYPE_DOCUMENTATION } from '../compiler/intrinsics.js';
 import { desugarNlCalls } from '../compiler/nl-call.js';
 import { dialectBinding, isNeuraleseRef, isNoNeuraleseWriterFault, isTeacherTextNeuraleseId, neuraleseRef, neuraleseSentinel, nativeLiteralArguments, NeuraleseNoWriterError, NeuraleseUnsupportedError, sourceWithLiteralCalls,
   type NeuraleseRuntimeOptions } from './neuralese.js';
+import { dehydrateHandles, NeuraleseHandleTable } from './neuralese-handles.js';
 import { ImageRegistry, NatlangImage, asImageValue, imageFromBytes, imageMetadataDump, isImageValue } from './image.js';
 import { bindTraceScope, blockInput, FILE_CONTEXT, graphNode, invocationNodeId, producerScopeForTrace, valueInputs } from './graph.js';
 import { producingCall } from './operator-frames.js';
@@ -1796,6 +1797,8 @@ export class NativeSession {
   private callableCache?: { codebase: Record<string, unknown>; tree: Record<string, unknown> };
   /** Output cut off in this call's tool results, readable with read_page. */
   readonly pages = new PageStore();
+  /** Session-scoped Neuralese handle registry shared by bash, python, and repeated tool calls. */
+  readonly neuraleseHandles = new NeuraleseHandleTable();
   /** This call's tool calls with their full outputs, in order; evals see it through a TranscriptView. */
   readonly transcript: TranscriptEntry[] = [];
   /** The model turn the next recorded call belongs to (set by the agent). */
@@ -2320,7 +2323,8 @@ export class NativeSession {
         const { invokeDefinition } = await import('../runtime/kernel.js');
         const value = await runFolderBash(folder, String(args.command ?? ''),
           { network: this.runtime.environment.scopeCapabilities?.allowNetwork !== false,
-            python: await this.pythonHost(),
+            python: await this.pythonHost(folder),
+            neuraleseHandles: this.neuraleseHandles,
             // model-call-kind: runtime-authored-call (bash ask) -- training/model-call-kinds.json
             ask: (instructions, returns, input) => invokeDefinition(this.runtime.frame!, {
               id: `bash:ask:${instructions}`, name: 'natlang-ask', body: instructions,
@@ -2334,12 +2338,15 @@ export class NativeSession {
                 throw new TypeError(`${name} is not a callable function`);
               const params = meta.definition.params;
               if (mode === 'line' && params.length !== 1) throw new TypeError('--lines requires a function with one parameter');
-              const values = input && typeof input === 'object' && !Array.isArray(input) ?
+              const isScalarObject = isNeuraleseRef(input) || isImageValue(input) ||
+                input instanceof FileHandle || input instanceof Folder || input instanceof FolderHandle;
+              const values = input && typeof input === 'object' && !Array.isArray(input) && !isScalarObject ?
                 params.map(param => (input as Record<string, unknown>)[param.name]) :
                 params.length === 1 ? [input] : undefined;
               if (!values) throw new TypeError('call input must be a JSON object keyed by parameter name');
               return meta.invoke(values, this.runtime.frame!);
             },
+            read: value => runInFrame(this.runtime.frame, () => readNeuraleseIfReference(value)),
             apply: async (name, path) => {
               const { callableMeta } = await import('../runtime/callable.js');
               const callable = await this.folderCommandCallable(name, folder), meta = callableMeta(callable);
@@ -2360,8 +2367,9 @@ export class NativeSession {
         if (timeout !== undefined && (!Number.isSafeInteger(timeout) || timeout < 1))
           throw new Reject([{ path: 'timeout_ms', code: 'bad-action', expected: 'a positive timeout in milliseconds' }]);
         const runFolderPython = this.folderTool('runFolderPython', name);
-        const value = await runFolderPython(folder, String(args.code ?? ''), await this.pythonHost(), timeout);
-        return record({ kind: 'ok', text: this.show(JSON.stringify(value)), value: value as unknown as Value });
+        const value = await runFolderPython(folder, String(args.code ?? ''), await this.pythonHost(folder), timeout);
+        const shown = { ...value, value: dehydrateHandles(value.value, this.neuraleseHandles) };
+        return record({ kind: 'ok', text: this.show(JSON.stringify(shown)), value: value as unknown as Value });
       }
       if (name === 'delegate') {
         const folder = this.lam.projectTransaction?.folder;
@@ -2407,9 +2415,10 @@ export class NativeSession {
     if (!run) throw new Reject([{ path: name, code: 'bad-action', expected: `a tool this platform provides (${name} is not available on it)` }]);
     return run as NonNullable<Platform[K]>;
   }
-  private async pythonHost(): Promise<PythonHost> {
+  private async pythonHost(folder?: Folder): Promise<PythonHost> {
     const { invokeDefinition } = await import('../runtime/kernel.js');
     const { iterateOn } = await import('../runtime/iterate.js');
+    const { callableMeta } = await import('../runtime/callable.js');
     return {
       // model-call-kind: runtime-authored-call (nl@python) -- training/model-call-kinds.json
       nl: (instructions, returns) => (...inputs) => invokeDefinition(this.runtime.frame!, {
@@ -2417,6 +2426,39 @@ export class NativeSession {
         returns, types: this.lam.typesSrc, codebase: this.lam.codebase, subtype: 'function',
       }, inputs, { manifest: { inline: true, python: true } }),
       iterateOn: (step, initial, ...fixed) => iterateOn(step as never, initial, ...fixed).inFrame(this.runtime.frame),
+      read: value => runInFrame(this.runtime.frame, () => readNeuraleseIfReference(value)),
+      call: async (name, callArgs, kwargs) => {
+        const activeFolder = folder ?? this.lam.projectTransaction?.folder;
+        if (!activeFolder) throw new TypeError(`cannot resolve ${name} outside a folder call`);
+        const callable = await this.folderCommandCallable(name, activeFolder), meta = callableMeta(callable);
+        if (!meta) {
+          if (typeof callable === 'function') {
+            if (kwargs && Object.keys(kwargs).length)
+              throw new TypeError(`${name} is a crisp helper and does not accept keyword arguments; pass positional arguments instead`);
+            return await (callable as (...a: unknown[]) => unknown)(...callArgs);
+          }
+          throw new TypeError(`${name} is not a callable function`);
+        }
+        if (meta.definition.subtype === 'directory-reducer')
+          throw new TypeError(`${name} is a directory reducer, not a callable function`);
+        const params = meta.definition.params;
+        if (!kwargs || !Object.keys(kwargs).length) return meta.invoke(callArgs, this.runtime.frame!);
+        const paramNames = new Set(params.map(param => param.name));
+        for (const key of Object.keys(kwargs)) {
+          if (!paramNames.has(key))
+            throw new TypeError(`${name} has no parameter "${key}"; expected ${params.map(param => param.name).join(', ') || 'no parameters'}`);
+        }
+        const values = params.map((param, index) => {
+          if (index < callArgs.length) {
+            if (Object.hasOwn(kwargs, param.name))
+              throw new TypeError(`${name} received parameter "${param.name}" both positionally and by keyword`);
+            return callArgs[index];
+          }
+          return kwargs[param.name];
+        });
+        return meta.invoke(values, this.runtime.frame!);
+      },
+      neuraleseHandles: this.neuraleseHandles,
     };
   }
   private async editorTool(args: Record<string, unknown>): Promise<NativeResult> {

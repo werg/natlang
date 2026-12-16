@@ -90,6 +90,7 @@ export type { NeuraleseServerOptions } from '../model/neuralese-server.js';
 export { neuraleseServerInfo, checkNeuraleseReader, type NeuraleseServerInfo } from '../model/neuralese-info.js';
 export { supportsNeuralese, NeuraleseUnsupportedError, textToParts, hasNeuraleseSentinel, nativeStateConsumerFromInfo,
   type NativeStateConsumer } from '../native/neuralese.js';
+export { NeuraleseHandleTable, isNeuraleseHandleToken, dehydrateHandles, rehydrateHandles } from '../native/neuralese-handles.js';
 export { NatlangImage, imageFromBytes, isImageValue, asImageValue, ImageRegistry, defaultImageRegistry,
   imageSentinel, hasImageSentinel, imageSentinelIds, soleImageSentinel, imageDisplayText,
   inlineImagesEnabled, rawImageDisplayEnabled, sniffImageHeader, supportsImages, isImageUrlPart,

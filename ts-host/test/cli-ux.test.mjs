@@ -28,7 +28,7 @@ test('the version is the package version, and help covers every command it lists
   const shown = await run(['--version'], tmpdir());
   assert.equal(shown.out, `${version}\n`);
   const help = await run(['help'], tmpdir()), advanced = await run(['help', 'advanced'], tmpdir());
-  assert.match(help.out, /^Start:$/m); assert.match(help.out, /^Models:$/m); assert.match(help.out, /^Inspect:$/m);
+  assert.match(help.out, /^Start:$/m); assert.match(help.out, /^Models:$/m); assert.match(help.out, /^Inspect & Supervise:$/m);
   assert.match(help.out, /natlang help advanced/); assert.match(help.out, /Exit codes: 0 ok/);
   assert.doesNotMatch(help.out + advanced.out, /\bPi\b/, 'providers are named hosted model providers');
   const commands = [...`${help.out}\n${advanced.out}`.matchAll(/^ {2}natlang (\S+)/gm)].map(match => match[1]);

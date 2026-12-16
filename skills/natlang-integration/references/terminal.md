@@ -44,6 +44,6 @@ natlang package install app.nlpkg && natlang run @scope/app
 natlang setup && natlang doctor                             # managed local model runtime
 ```
 
-The launcher builds the package against its own runtime, so the application and launcher share one runtime instance. `natlang call FILE.nl ARG...` calls one named function, its arguments read like a target's (in parameter order, text as written, other types as JSON; `--inputs FILE` takes a JSON object instead, `--json` prints the result as JSON); `natlang test --json` reports each `examples.json` case with expected and received values; `natlang ask` answers an instruction over the working directory and the nearest `natlang.d/`.
+The launcher builds the package against its own runtime, so the application and launcher share one runtime instance. `natlang call FILE.nl ARG...` calls one named function, its arguments read like a target's (in parameter order, text as written, other types as JSON; `--inputs FILE` takes a JSON object instead, `--json` prints the result as JSON); `natlang test --json` reports each `examples.json` case with expected and received values; `natlang ask` answers an instruction over the working directory and the nearest `natlang.d/` (`--neuralese` requests a `Neuralese<...>` soft result); `natlang read` decodes session Neuralese handles (`@nlref:<n>`) back into concrete text or JSON.
 
 Anchors: `applications/{evidence,logs,notebook,terminal}/`, `ts-host/src/terminal/`, `ts-host/src/package/`, `ts-host/src/cli/main.ts`, `NATIVE_PACKAGES.md`.
