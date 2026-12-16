@@ -14,6 +14,7 @@ import {
   preflightDomainTask,
   runArchitecturalConsolidation,
   runLivingEvolutionStep,
+  salvageRejectedArchitectRuns,
   type DomainTaskSpec,
   type QuickSanityCheckContext,
 } from '../evolution/index.js';
@@ -312,6 +313,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const architectProfile = takeFlag(args, '--architect-profile');
     const architectProvider = takeFlag(args, '--architect-provider');
     const architectModel = takeFlag(args, '--architect-model');
+    const refProfile = takeFlag(args, '--reference-executor-profile');
+    const refProvider = takeFlag(args, '--reference-executor-provider');
+    const refModel = takeFlag(args, '--reference-executor-model');
+    const disableReferenceExecutor = takeBool(args, '--no-reference-executor');
     const enableArchitect = takeBool(args, '--architect');
     const exclusionsPath = takeFlag(args, '--exclusions');
     const callStoreDir = takeFlag(args, '--call-store');
@@ -363,6 +368,30 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         ...(sandbox ? { sandbox } : {}),
         ...(image ? { dockerImage: image } : {}),
       }));
+
+    const retryExecutor = createNatlangDomainExecutor({
+      ...(profile ? { profile } : {}),
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      ...(callStoreDir ? { callStoreDir } : {}),
+      ...(maxSeconds ? { maxSeconds } : {}),
+      ...(rlCapture ? { rlCapture: true } : {}),
+      // Mild non-zero temperature on retry prevents deterministic 4x identical syntax-error loops.
+      temperature: typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? Math.max(executorTemp, 0.35) : 0.35,
+    });
+
+    const hasExplicitReference = Boolean(refProfile || refProvider || refModel);
+    const referenceExecutor =
+      !disableReferenceExecutor && (hasExplicitReference || hasDedicatedArchitect)
+        ? createNatlangDomainExecutor({
+            ...(refProfile ? { profile: refProfile } : !hasExplicitReference && architectProfile ? { profile: architectProfile } : {}),
+            ...(refProvider ? { provider: refProvider } : !hasExplicitReference && architectProvider ? { provider: architectProvider } : {}),
+            ...(refModel ? { model: refModel } : !hasExplicitReference && architectModel ? { model: architectModel } : {}),
+            ...(callStoreDir ? { callStoreDir } : {}),
+            ...(maxSeconds ? { maxSeconds } : {}),
+            temperature: 0.2,
+          })
+        : undefined;
 
     const sanityExecutor = createNatlangDomainExecutor({
       ...(profile ? { profile } : {}),
@@ -503,7 +532,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         domainRoot,
         task,
         executor,
-        retryExecutor: sanityExecutor,
+        retryExecutor,
+        ...(referenceExecutor ? { referenceExecutor } : {}),
         architect,
         maxArchitectRounds: architectRounds,
         quickSanityCheck,
@@ -549,5 +579,68 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     return exitCode;
   }
 
-  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, or run`);
+  if (sub === 'salvage') {
+    const tasksPaths = takeMultiFlag(args, '--tasks');
+    const logPaths = takeMultiFlag(args, '--architect-log');
+    if (!tasksPaths.length || !logPaths.length) {
+      throw usageError('natlang evolve salvage requires --tasks FILE.json and --architect-log architect_trajectories.jsonl');
+    }
+    const sandbox = takeFlag(args, '--sandbox') as 'git' | 'docker' | undefined;
+    const image = takeFlag(args, '--image');
+    const refProfile = takeFlag(args, '--reference-profile');
+    const refProvider = takeFlag(args, '--reference-provider') ?? 'openai-codex';
+    const refModel = takeFlag(args, '--reference-model') ?? 'gpt-6.1-terra';
+    const exclusionsPath = takeFlag(args, '--exclusions');
+    const callStoreDir = takeFlag(args, '--call-store');
+    const maxSecondsStr = takeFlag(args, '--max-seconds');
+    const maxTasksStr = takeFlag(args, '--max-tasks');
+    const outDir = takeFlag(args, '--out');
+    const domainRoot = resolve(args[0] ?? '.');
+    const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
+    const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
+
+    const allTasks: DomainTaskSpec[] = [];
+    for (const tp of tasksPaths) {
+      const parsed = JSON.parse(readFileSync(resolve(tp), 'utf8')) as DomainTaskSpec[];
+      if (!Array.isArray(parsed)) throw usageError(`--tasks ${tp} must be a JSON array`);
+      for (const rawTask of parsed) {
+        allTasks.push({
+          ...rawTask,
+          sourceDir: resolve(rawTask.sourceDir),
+          ...(sandbox ? { sandbox } : {}),
+          ...(image ? { dockerImage: image } : {}),
+        });
+      }
+    }
+
+    const referenceExecutor = createNatlangDomainExecutor({
+      ...(refProfile ? { profile: refProfile } : { provider: refProvider, model: refModel }),
+      ...(callStoreDir ? { callStoreDir } : {}),
+      ...(maxSecondsStr ? { maxSeconds: Number(maxSecondsStr) } : { maxSeconds: 120 }),
+      temperature: 0.2,
+    });
+
+    const report = await salvageRejectedArchitectRuns({
+      domainRoot,
+      tasks: allTasks,
+      architectLogPaths: logPaths.map((p) => resolve(p)),
+      referenceExecutor,
+      excludedIds,
+      exporter,
+      ...(maxTasksStr ? { maxTasks: Number(maxTasksStr) } : {}),
+    });
+
+    if (asJson) {
+      output(JSON.stringify(report, null, 2), false);
+      return 0;
+    }
+    output(
+      `Salvage complete: ${report.salvaged}/${report.candidatesConsidered} rejected Architect codebases verified & promoted ` +
+        `(reconstructed=${report.reconstructed}, checkDomainOk=${report.domainCheckPassed}, failedVerif=${report.failedVerification})`,
+      false,
+    );
+    return 0;
+  }
+
+  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, run, or salvage`);
 }

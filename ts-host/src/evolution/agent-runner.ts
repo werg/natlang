@@ -126,7 +126,21 @@ function formatItemSignatures(prefix: string, items: Record<string, ItemRecord>,
       const mod = item as ModuleRecord;
       const fnExports = Object.entries(mod.exports ?? {}).sort(([a], [b]) => a.localeCompare(b));
       if (fnExports.length) {
+        const sameNamed = mod.exports?.[name];
+        const primary = mod.exports?.default?.kind === 'function'
+          ? mod.exports.default
+          : sameNamed?.kind === 'function'
+            ? sameNamed
+            : undefined;
+        if (primary) {
+          const argSig = Object.entries(primary.args ?? {})
+            .map(([k, v]) => `${k}: ${v}`)
+            .join(', ');
+          const doc = primary.doc ? `: ${primary.doc.split('\n')[0]}` : '';
+          out.push(`${qualified}(${argSig}) -> ${primary.returns} [crisp TS]${doc}`);
+        }
         for (const [expName, exp] of fnExports) {
+          if (expName === 'default' || (primary && expName === name)) continue;
           if (exp.kind === 'function') {
             const argSig = Object.entries(exp.args ?? {})
               .map(([k, v]) => `${k}: ${v}`)
@@ -179,10 +193,15 @@ export function loadMountedDomainProcedures(
       formatItemSignatures(nsName, loaded, procedureNames);
       // Also expose unambiguous top-level items so the executor can call e.g. `await reproducePytest(...)`
       // or `scriptTools.formatBash(...)` directly without needing the package namespace prefix.
+      const topLevelItems: Record<string, ItemRecord> = {};
       for (const [itemName, item] of Object.entries(loaded)) {
         if (!(itemName in codebase)) {
           codebase[itemName] = item;
+          topLevelItems[itemName] = item;
         }
+      }
+      if (Object.keys(topLevelItems).length) {
+        formatItemSignatures('', topLevelItems, procedureNames);
       }
     } catch (err) {
       warnings.push(
@@ -274,7 +293,7 @@ const EXECUTOR_NL_SOURCE = `---
 description: Solve a domain task inside the resettable sandbox using env tools, mounted crisp TS helpers, .nl callable folders, and package playbooks.
 args:
   taskPrompt: string
-  domain: string
+  domainId: string
   mountedPackages: string[]
   mountedProcedures: string[]
   mountedPlaybooks: string
@@ -283,10 +302,10 @@ returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: 
 ---
 Solve \`taskPrompt\` inside the sandbox using \`env\` and the mounted domain library (\`mountedProcedures\`) in \`eval\`.
 
-1. Inspect files or state directly with \`await env.listFiles(dir?)\`, \`await env.readFile(path)\`, or \`await env.exec(command)\`.
+1. Inspect files or state directly with \`await env.listFiles('.')\`, \`await env.readFile('path/to/file')\`, or \`await env.exec('command')\`.
 2. Reuse matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` directly in \`eval\` whenever they match the subtask (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand).
-3. Run required shell commands and make minimal file edits with \`await env.exec(command)\`, \`await env.writeFile(path, content)\` (string or array of lines; shebang scripts starting with \`#!\` are automatically made executable), \`await env.chmod(path, '755')\`, and \`await env.mkdir(dir)\`.
-4. Follow \`mountedPlaybooks\`, verify every created or edited artifact directly with \`await env.readFile(path)\` or \`await env.exec(verifyCmd)\`, record key checkpoints with \`milestones.record(name)\`, and return a concise summary string (or \`{ summary }\`).
+3. Write files safely with \`await env.writeFile('path/to/file', ['line 1', 'line 2'])\` (string or array of single-quoted lines — avoids JS template-literal \`\${...}\` quoting bugs; shebang scripts starting with \`#!\` are automatically made executable), \`await env.chmod('path', '755')\`, \`await env.mkdir('path')\`, and \`await env.exec('command')\`.
+4. Follow \`mountedPlaybooks\`, verify every created or edited artifact directly with \`await env.readFile('path')\` or \`await env.exec('verify command')\`, record key checkpoints with \`milestones.record('name')\`, and return a concise summary string (or \`{ summary }\`).
 `;
 
 const ARCHITECT_NL_SOURCE = `---

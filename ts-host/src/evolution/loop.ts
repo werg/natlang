@@ -152,6 +152,7 @@ export type EvolutionStepResult = {
   criticalFailure: boolean;
   architectIntervened: boolean;
   architectAdmitted: boolean;
+  admissionTier?: 'student_verified' | 'reference_verified';
   sanityCheckRan: boolean;
   costs: SeparatedLearningCosts;
   milestones: MilestoneEvent[];
@@ -329,8 +330,15 @@ export async function runLivingEvolutionStep(options: {
   domainRoot: string;
   task: DomainTaskSpec;
   executor: DomainExecutorFn;
-  /** Optional executor used for counterfactual retries after an Architect edit (e.g. greedy T=0 for deterministic gating). */
+  /** Optional executor used for counterfactual retries after an Architect edit (e.g. slightly higher T to avoid verbatim syntax loops). */
   retryExecutor?: DomainExecutorFn;
+  /**
+   * Optional stronger/reference executor (e.g. Terra or Inkling) used when the student fails on a
+   * candidate Architect codebase: if the reference executor passes the real verifier + sanity check,
+   * the Architect codebase is admitted (`reference_verified`) AND the reference execution trace is
+   * exported as a verified teacher demonstration for student distillation/RL!
+   */
+  referenceExecutor?: DomainExecutorFn;
   architect?: DomainArchitectFn;
   /** Maximum interactive Architect refinement rounds per failing task (default 1). */
   maxArchitectRounds?: number;
@@ -465,6 +473,7 @@ export async function runLivingEvolutionStep(options: {
     let finalExercised = exercisedFromInitial;
     let architectIntervened = false;
     let architectAdmitted = false;
+    let admissionTier: 'student_verified' | 'reference_verified' | undefined;
     let sanityCheckRan = false;
     let strongerModelUsed = Boolean(initialRun.strongerModelAssisted);
 
@@ -635,11 +644,106 @@ export async function runLivingEvolutionStep(options: {
           const { changedFiles, deletedFiles, fileDiffs } = preDiff;
           const newlyAddedKbRecords = isLocalRepair ? [] : collectAddedKbRecords(changedFiles);
 
-          const improved = secondScore > initialScore || (secondPassed && !initialPassed);
+          const studentImproved = secondScore > initialScore || (secondPassed && !initialPassed);
+          let referenceImproved = false;
+          let referenceCritical = false;
+          let referenceScore = secondScore;
+          let referencePassed = false;
+          let referenceAttemptId: string | undefined;
+          let referenceVerification: EnvironmentVerifierResult | undefined;
+          let referenceRun: ExecutorRunOutput | undefined;
+
+          // Two-tier verification: if the tiny local student still fails on a shared Architect edit,
+          // test the candidate codebase with the stronger reference executor (e.g. Terra/Inkling) so
+          // a sound Architect codebase isn't discarded for student syntax fumbling — and capture the
+          // reference executor's passing trace as verified teacher data to train the student!
+          if (!isLocalRepair && !secondCritical && !studentImproved && options.referenceExecutor) {
+            await env.reset();
+            const candidateBundle = mountDomainPackages(candidateDomainRoot, requestedPackages, {
+              domain: task.domain,
+              capabilityGraph: graph,
+            });
+            referenceAttemptId = `${task.id}:ref:r${round}:${Date.now()}`;
+            const refExec = await withMilestoneCollector(() =>
+              options.referenceExecutor!({
+                task,
+                env,
+                bundle: candidateBundle,
+                attemptIndex: round,
+                domainRoot: candidateDomainRoot,
+              }),
+            );
+            referenceRun = refExec.result;
+            const refTokens = referenceRun.tokens ?? 0;
+            const refTurns = referenceRun.turns ?? 0;
+            costs.retryTokens += refTokens;
+            costs.retryTurns += refTurns;
+            const verifyStartRef = Date.now();
+            referenceVerification = await env.verify();
+            costs.verificationMs += Date.now() - verifyStartRef;
+            const refRubric = task.rubric
+              ? await evaluateRubric(
+                  task.rubric,
+                  { output: referenceRun.output, workspaceRoot: env.workspaceRoot, milestones: refExec.milestones },
+                  { envResult: referenceVerification },
+                )
+              : undefined;
+            referencePassed = refRubric ? refRubric.passed : referenceVerification.passed;
+            referenceScore = refRubric ? refRubric.totalScore : referenceVerification.score;
+            referenceCritical = Boolean(referenceVerification.criticalFailure || refRubric?.criticalFailure);
+            referenceImproved = !referenceCritical && (referenceScore > initialScore || (referencePassed && !initialPassed));
+            if (elig.canExport && options.exporter) {
+              const refDiff = captureWorkspaceDiff(env.workspaceRoot);
+              const refExercised = deriveExercisedCapabilities(referenceRun, refExec.milestones);
+              options.exporter.recordExecutor({
+                domain: task.domain,
+                taskId: task.id,
+                taskFamily: task.taskFamily,
+                sourceGroup: task.sourceGroup,
+                split: 'train',
+                attemptId: referenceAttemptId,
+                attemptIndex: round,
+                pairedWithAttemptId: retryAttemptId,
+                modelId: referenceRun.modelId,
+                callId: referenceRun.callId,
+                mountedPackages: candidateBundle.mountedNames,
+                mountedCapabilities,
+                exercisedCapabilities: refExercised,
+                prompt: task.prompt,
+                output: referenceRun.output,
+                actions: referenceRun.actions,
+                workspaceDiff: refDiff,
+                passed: referencePassed,
+                reward: referenceScore,
+                criticalFailure: referenceCritical,
+                strongerModelAssisted: true,
+                teacherDemonstration: true,
+                compiledHit: Boolean(referenceRun.compiledHit),
+                turns: refTurns,
+                tokens: refTokens,
+                costs: { ...costs },
+                milestones: refExec.milestones,
+                verifierSummary: referenceVerification.summary,
+                traceSummary: referenceRun.traceSummary,
+                ...(referenceRun.trajectory?.length ? { trajectory: referenceRun.trajectory } : {}),
+                ...(referenceRun.executionGraph?.length ? { executionGraph: referenceRun.executionGraph } : {}),
+                provenance: { ...baseProvenance, ...(referenceRun.callStoreDir ? { callStoreDir: referenceRun.callStoreDir } : {}) },
+              });
+            }
+          }
+
+          const improved = studentImproved || referenceImproved;
+          const effectiveAfterScore = studentImproved ? secondScore : referenceImproved ? referenceScore : secondScore;
+          const effectiveCritical = secondCritical || referenceCritical;
+          const roundTier: 'student_verified' | 'reference_verified' | undefined = studentImproved
+            ? 'student_verified'
+            : referenceImproved
+              ? 'reference_verified'
+              : undefined;
           let sanityOk = true;
           let roundSanityRan = false;
           let rejectReason = 'admitted';
-          if (!isLocalRepair && !secondCritical && improved) {
+          if (!isLocalRepair && !effectiveCritical && improved) {
             const requireSanity = options.requireSanityCheckForShared ?? true;
             if (options.quickSanityCheck) {
               sanityCheckRan = true;
@@ -656,24 +760,29 @@ export async function runLivingEvolutionStep(options: {
             }
           }
 
-          const roundAdmitted = !secondCritical && improved && sanityOk;
+          const roundAdmitted = !effectiveCritical && improved && sanityOk;
           if (roundAdmitted) {
             if (!isLocalRepair && changedFiles.length > 0) {
               publishCandidateChanges(domainRoot, candidateDomainRoot, changedFiles, deletedFiles);
             }
             architectAdmitted = true;
-            finalPassed = secondPassed;
-            finalScore = secondScore;
-            finalCritical = secondCritical;
-            finalMilestones = secondMilestones;
-            finalSummary = secondVerification.summary;
-            finalRun = secondRun;
-            finalExercised = secondExercised;
+            admissionTier = roundTier;
+            if (studentImproved) {
+              finalPassed = secondPassed;
+              finalScore = secondScore;
+              finalCritical = secondCritical;
+              finalMilestones = secondMilestones;
+              finalSummary = secondVerification.summary;
+              finalRun = secondRun;
+              finalExercised = secondExercised;
+            }
           } else {
-            rejectReason = secondCritical
+            rejectReason = effectiveCritical
               ? 'blocked: introduced critical failure'
               : !improved
-                ? `rejected: no improvement (${initialScore} -> ${secondScore})`
+                ? options.referenceExecutor && !isLocalRepair
+                  ? `rejected: neither student nor reference executor passed (${initialScore} -> student:${secondScore}, ref:${referenceScore})`
+                  : `rejected: no improvement (${initialScore} -> ${secondScore})`
                 : rejectReason;
           }
 
@@ -762,11 +871,14 @@ export async function runLivingEvolutionStep(options: {
               fileDiffs,
               sanityCheckRan: roundSanityRan,
               admitted: roundAdmitted,
-              reason: roundAdmitted ? (intervention.note ?? 'admitted') : rejectReason,
+              ...(roundAdmitted && roundTier ? { admissionTier: roundTier } : {}),
+              reason: roundAdmitted
+                ? `${roundTier === 'reference_verified' ? '[reference_verified] ' : ''}${intervention.note ?? 'admitted'}`
+                : rejectReason,
               tokens: roundDiagTokens + roundArchTokens,
               beforeScore: initialScore,
-              afterScore: secondScore,
-              criticalFailure: secondCritical,
+              afterScore: effectiveAfterScore,
+              criticalFailure: effectiveCritical,
               ...(intervention.trajectory?.length ? { trajectory: intervention.trajectory } : {}),
               ...(intervention.executionGraph?.length ? { executionGraph: intervention.executionGraph } : {}),
               provenance: {
@@ -791,9 +903,9 @@ export async function runLivingEvolutionStep(options: {
                     : 'prompt_refactor',
               targetComponent: (changedFiles[0] ?? bundle.mountedNames[0] ?? `domain:${task.domain}`),
               beforePassed: initialPassed,
-              afterPassed: secondPassed,
+              afterPassed: studentImproved ? secondPassed : referencePassed,
               beforeScore: initialScore,
-              afterScore: secondScore,
+              afterScore: effectiveAfterScore,
               beforeCostTokens: costs.initialTokens,
               afterCostTokens: roundRetryTokens,
               admitted: roundAdmitted,
@@ -801,7 +913,7 @@ export async function runLivingEvolutionStep(options: {
             });
           }
 
-          if (roundAdmitted || secondCritical) break;
+          if (roundAdmitted || effectiveCritical) break;
 
           // Prepare concrete feedback for the next refinement round (if any).
           if (round < maxRounds) {
@@ -834,6 +946,8 @@ export async function runLivingEvolutionStep(options: {
                 `Retry verifier: ${secondVerification.summary}`,
                 secondVerification.stdout ? `Retry verifier stdout:\n${secondVerification.stdout.slice(-1000)}` : '',
                 `Retry traceSummary: ${secondRun.traceSummary ?? ''}`,
+                referenceVerification ? `Reference executor verifier: ${referenceVerification.summary}` : '',
+                referenceRun?.traceSummary ? `Reference executor traceSummary: ${referenceRun.traceSummary}` : '',
                 `Inspect the student's latest workspace files with workspace.listFiles()/workspace.readFile() to see the exact concrete bug, then refine your edit.`,
               ]
                 .filter(Boolean)
@@ -905,6 +1019,7 @@ export async function runLivingEvolutionStep(options: {
       criticalFailure: finalCritical,
       architectIntervened,
       architectAdmitted,
+      ...(admissionTier ? { admissionTier } : {}),
       sanityCheckRan,
       costs,
       milestones: finalMilestones,

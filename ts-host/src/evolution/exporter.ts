@@ -168,6 +168,7 @@ export type ArchitectTrajectoryRecord = {
   fileDiffs: Record<string, string>;
   sanityCheckRan: boolean;
   admitted: boolean;
+  admissionTier?: 'student_verified' | 'reference_verified';
   reason: string;
   tokens: number;
   beforeScore: number;
@@ -204,6 +205,7 @@ export type ExecutorTrajectoryRecord = {
   reward: number;
   criticalFailure: boolean;
   strongerModelAssisted: boolean;
+  teacherDemonstration?: boolean;
   compiledHit: boolean;
   turns: number;
   tokens: number;

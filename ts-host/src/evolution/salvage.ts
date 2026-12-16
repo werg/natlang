@@ -1,0 +1,610 @@
+/**
+ * Salvage & reference-verify rejected Architect runs from prior `natlang evolve` logs.
+ *
+ * When a tiny local student failed on retry (0 -> 0) due to syntax or capability gaps, the
+ * Architect's authored `.ts` helpers, `.nl` procedures, and scoped KB entries were preserved in
+ * `architect_trajectories.jsonl`. This module reconstructs each rejected candidate codebase into
+ * an isolated staging copy, validates it with `checkProject`, runs a capable reference executor
+ * (e.g. Terra or Inkling) inside the task's real resettable Docker sandbox + independent verifier,
+ * and—when verified passing with zero critical failures—promotes the codebase and exports both
+ * the verified Architect trace and the passing teacher execution trace for student distillation/RL.
+ */
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import vm from 'node:vm';
+import { checkProject } from '../compiler/node-project.js';
+import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
+import { openProjectKb, type ProjectKbKind } from '../memory/project-kb.js';
+import {
+  discoverDomainPackages,
+  loadCapabilityGraph,
+  matchDomainPackages,
+  mountDomainPackages,
+} from '../package/domain-packages.js';
+import { withMilestoneCollector } from '../runtime/milestones.js';
+import {
+  FourChannelExporter,
+  resolveTaskEligibility,
+  type ArchitectTrajectoryRecord,
+} from './exporter.js';
+import { createTaskEnvironment, type DomainExecutorFn, type DomainTaskSpec } from './loop.js';
+
+export type SalvageTaskResult = {
+  taskId: string;
+  changedFiles: string[];
+  reconstructed: boolean;
+  domainCheckOk: boolean;
+  referencePassed: boolean;
+  criticalFailure: boolean;
+  salvaged: boolean;
+  reason: string;
+};
+
+export type SalvageRunReport = {
+  domainRoot: string;
+  candidatesConsidered: number;
+  reconstructed: number;
+  domainCheckPassed: number;
+  salvaged: number;
+  failedVerification: number;
+  results: SalvageTaskResult[];
+};
+
+function readJsonl<T>(path: string): T[] {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as T);
+}
+
+function listFilesRel(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) out.push(relative(root, full).split(sep).join('/'));
+    }
+  };
+  walk(root);
+  return out.sort();
+}
+
+/**
+ * Reconstruct the Architect's candidate mutations from its saved untruncated `trajectory`
+ * (replaying `domainFs.*` and `kb.*` calls into `candidateDomainRoot`), falling back to
+ * untruncated new files in `fileDiffs` if needed.
+ */
+export async function reconstructCandidateFromArchitectRecord(
+  record: ArchitectTrajectoryRecord,
+  candidateDomainRoot: string,
+): Promise<{ appliedFiles: string[]; errors: string[] }> {
+  const applied = new Set<string>();
+  const errors: string[] = [];
+
+  const safePath = (rel: string): string => {
+    const clean = rel.replace(/^\/+/, '');
+    const full = resolve(candidateDomainRoot, clean);
+    const r = relative(candidateDomainRoot, full);
+    if (r.startsWith('..') || r.includes(`..${sep}`)) {
+      throw new Error(`Path escapes candidateDomainRoot: ${rel}`);
+    }
+    return full;
+  };
+
+  const kbStore = openProjectKb(candidateDomainRoot);
+  const syncPackageInclude = (relPath: string) => {
+    const clean = relPath.replace(/^\/+/, '');
+    const m = /^packages\/([^/]+)\/(.+)$/.exec(clean);
+    if (!m) return;
+    const [, pkgId, inner] = m;
+    if (!inner || inner === 'natlang.json') return;
+    const manifestPath = safePath(`packages/${pkgId}/natlang.json`);
+    if (!existsSync(manifestPath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { include?: string[] };
+      const inc = Array.isArray(parsed.include) ? [...parsed.include] : [];
+      if (!inc.includes(inner)) {
+        inc.push(inner);
+        parsed.include = inc;
+        writeFileSync(manifestPath, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8');
+        applied.add(`packages/${pkgId}/natlang.json`);
+      }
+    } catch {
+      // Ignore malformed manifest.
+    }
+  };
+  const domainFs = {
+    listFiles: async () => listFilesRel(candidateDomainRoot),
+    readFile: async (rel: string) => {
+      const full = safePath(rel);
+      return existsSync(full) ? readFileSync(full, 'utf8') : '';
+    },
+    writeFile: async (rel: string, content: string) => {
+      const full = safePath(rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, String(content), 'utf8');
+      const norm = relative(candidateDomainRoot, full).split(sep).join('/');
+      applied.add(norm);
+      syncPackageInclude(norm);
+      return { ok: true, path: rel, bytes: String(content).length };
+    },
+    deleteFile: async (rel: string) => {
+      const full = safePath(rel);
+      if (existsSync(full)) rmSync(full, { force: true });
+      return { ok: true, path: rel };
+    },
+    scaffoldPackage: async (spec: {
+      id: string;
+      description?: string;
+      tags?: string[];
+      files?: string[];
+      provides?: string[];
+      priority?: number;
+      skill?: string;
+      skillSummary?: string;
+    }) => {
+      const id = String(spec.id ?? '').replace(/[^a-zA-Z0-9_-]/g, '-');
+      if (!id) throw new Error('scaffoldPackage requires id');
+      const pkgDir = safePath(join('packages', id));
+      mkdirSync(pkgDir, { recursive: true });
+      const manifestPath = join(pkgDir, 'natlang.json');
+      if (!existsSync(manifestPath)) {
+        writeFileSync(
+          manifestPath,
+          `${JSON.stringify(
+            {
+              schema: 'natlang.package/v2',
+              name: `pkg-${id}`,
+              version: '0.1.0',
+              description: spec.description ?? `${id} domain sub-package`,
+              include: ['SKILL.md'],
+              domainPackage: {
+                domain: record.domain || 'software-engineering',
+                provides: Array.isArray(spec.provides) && spec.provides.length ? spec.provides : [id],
+                matches: {
+                  ...(Array.isArray(spec.files) && spec.files.length ? { files: spec.files } : {}),
+                  tags: Array.isArray(spec.tags) && spec.tags.length ? spec.tags : [id],
+                },
+                skill: 'SKILL.md',
+                priority: typeof spec.priority === 'number' ? spec.priority : 10,
+              },
+            },
+            null,
+            2,
+          )}\n`,
+          'utf8',
+        );
+        applied.add(`packages/${id}/natlang.json`);
+      }
+      const skillPath = join(pkgDir, 'SKILL.md');
+      if (!existsSync(skillPath)) {
+        writeFileSync(skillPath, `${spec.skill ?? `# ${id}\n\n${spec.skillSummary ?? spec.description ?? ''}`}\n`, 'utf8');
+        applied.add(`packages/${id}/SKILL.md`);
+      }
+      return { ok: true, id, packageId: id };
+    },
+    checkDomain: async () => {
+      const res = checkProject(candidateDomainRoot);
+      const errs = res.diagnostics.filter((d) => d.severity === 'error');
+      return { ok: errs.length === 0, diagnostics: res.diagnostics };
+    },
+  };
+
+  const kb = {
+    list: () => kbStore.list(),
+    add: (entry: { scope: string; text: string; kind?: string }) => {
+      const scope: ExperienceScope = isExperienceScope(entry.scope) ? entry.scope : 'natlang:global';
+      const curated = kbStore.curate({
+        action: 'ADD_NEW',
+        scope,
+        text: String(entry.text ?? ''),
+        kind: (entry.kind as ProjectKbKind | undefined) ?? 'repair',
+        taskIds: [record.taskId],
+      });
+      applied.add('.natlang/kb/store.json');
+      return { ok: true, recordId: curated.recordId ?? '', willRetrieveOnTask: true };
+    },
+    replace: (recordId: string, text: string) => {
+      const prev = kbStore.list().find((r) => r.recordId === recordId);
+      kbStore.curate({
+        action: 'REPLACE',
+        targetRecordId: recordId,
+        scope: prev?.scope ?? 'natlang:global',
+        text: String(text),
+        kind: prev?.kind ?? 'repair',
+        taskIds: [record.taskId],
+      });
+      applied.add('.natlang/kb/store.json');
+      return { ok: true, recordId, willRetrieveOnTask: true };
+    },
+    remove: (recordId: string) => {
+      kbStore.remove(recordId);
+      applied.add('.natlang/kb/store.json');
+      return { ok: true, recordId };
+    },
+  };
+
+  const workspace = {
+    listFiles: async () => [],
+    readFile: async () => '',
+    exists: async () => false,
+  };
+
+  const sandboxCtx = vm.createContext({
+    domainFs,
+    kb,
+    workspace,
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    JSON,
+    Math,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Map,
+    Set,
+    Promise,
+    Error,
+  });
+
+  // Replay every Architect eval turn that mutates domainFs or kb.
+  const turns = Array.isArray(record.trajectory) ? record.trajectory : [];
+  for (const turn of turns) {
+    const asst = (turn as { assistant?: { calls?: Array<{ tool?: string; arguments?: { code?: string } }> } }).assistant;
+    const calls = Array.isArray(asst?.calls) ? asst.calls : [];
+    for (const call of calls) {
+      const code = call?.arguments?.code;
+      if (typeof code !== 'string') continue;
+      if (!/\b(domainFs\.(writeFile|deleteFile|scaffoldPackage)|kb\.(add|replace|remove))\b/.test(code)) continue;
+      try {
+        const fn = vm.runInContext(`(async () => {\n${code}\n})`, sandboxCtx, { timeout: 5_000 }) as () => Promise<unknown>;
+        await fn();
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  // Fallback for any small untruncated new `.ts`/`.nl` files in fileDiffs that didn't replay cleanly.
+  const diffs = record.fileDiffs ?? {};
+  for (const [rel, preview] of Object.entries(diffs)) {
+    if (applied.has(rel) || rel.endsWith('store.json')) continue;
+    if (typeof preview !== 'string') continue;
+    const m = /^\+\+\+ [^\n]+ \(new file, (\d+) chars\)\n([\s\S]*)$/.exec(preview);
+    if (m && Number(m[1]) <= 1990) {
+      const full = safePath(rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, m[2]!, 'utf8');
+      applied.add(rel);
+    }
+  }
+
+  return { appliedFiles: [...applied].sort(), errors };
+}
+
+/** Merge verified salvaged files and KB entries cleanly into live `domainRoot` without clobbering existing helpers. */
+function mergeSalvagedIntoLiveDomain(
+  liveRoot: string,
+  candidateRoot: string,
+  appliedFiles: readonly string[],
+): string[] {
+  const merged: string[] = [];
+  for (const rel of appliedFiles) {
+    const src = join(candidateRoot, rel);
+    const dest = join(liveRoot, rel);
+    if (!existsSync(src)) continue;
+
+    if (rel === '.natlang/kb/store.json' || rel.endsWith('/.natlang/kb/store.json')) {
+      const sub = rel === '.natlang/kb/store.json' ? '' : rel.slice(0, -'/.natlang/kb/store.json'.length);
+      const liveKb = openProjectKb(sub ? join(liveRoot, sub) : liveRoot);
+      const candKb = openProjectKb(sub ? join(candidateRoot, sub) : candidateRoot);
+      const existingTexts = new Set(liveKb.list().map((r) => `${r.scope}::${r.text.trim()}`));
+      let addedAny = false;
+      for (const rec of candKb.list()) {
+        const key = `${rec.scope}::${rec.text.trim()}`;
+        if (!existingTexts.has(key)) {
+          liveKb.curate({ action: 'ADD_NEW', scope: rec.scope, text: rec.text, kind: rec.kind });
+          existingTexts.add(key);
+          addedAny = true;
+        }
+      }
+      if (addedAny) merged.push(rel);
+      continue;
+    }
+
+    if (rel.endsWith('/natlang.json') && existsSync(dest)) {
+      try {
+        const livePkg = JSON.parse(readFileSync(dest, 'utf8')) as Record<string, unknown>;
+        const candPkg = JSON.parse(readFileSync(src, 'utf8')) as Record<string, unknown>;
+        let changed = false;
+        if (Array.isArray(candPkg.include)) {
+          const liveInc = Array.isArray(livePkg.include) ? [...(livePkg.include as string[])] : [];
+          for (const item of candPkg.include as string[]) {
+            if (!liveInc.includes(item)) {
+              liveInc.push(item);
+              changed = true;
+            }
+          }
+          if (changed) livePkg.include = liveInc;
+        }
+        const liveExports = (livePkg.exports && typeof livePkg.exports === 'object' ? livePkg.exports : {}) as Record<string, unknown>;
+        const candExports = (candPkg.exports && typeof candPkg.exports === 'object' ? candPkg.exports : {}) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(candExports)) {
+          if (!(k in liveExports)) {
+            liveExports[k] = v;
+            changed = true;
+          }
+        }
+        if (Object.keys(liveExports).length) livePkg.exports = liveExports;
+        if (changed) {
+          writeFileSync(dest, `${JSON.stringify(livePkg, null, 2)}\n`, 'utf8');
+          merged.push(rel);
+        }
+      } catch {
+        // Leave existing live manifest untouched if unparseable.
+      }
+      continue;
+    }
+
+    // Do not overwrite an already-admitted helper file in live domainRoot with a different task's file.
+    if (existsSync(dest) && (rel.endsWith('.ts') || rel.endsWith('.nl') || rel.endsWith('SKILL.md'))) {
+      continue;
+    }
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, readFileSync(src));
+    merged.push(rel);
+  }
+  return merged;
+}
+
+export async function salvageRejectedArchitectRuns(options: {
+  domainRoot: string;
+  tasks: readonly DomainTaskSpec[];
+  architectLogPaths: readonly string[];
+  referenceExecutor: DomainExecutorFn;
+  excludedIds?: ReadonlySet<string> | readonly string[];
+  exporter?: FourChannelExporter;
+  maxTasks?: number;
+  /** Require at least one `.ts` or `.nl` file in the Architect edit (default true to prioritize real codebases). */
+  requireCodeFile?: boolean;
+}): Promise<SalvageRunReport> {
+  const domainRoot = resolve(options.domainRoot);
+  const taskById = new Map<string, DomainTaskSpec>(options.tasks.map((t) => [t.id, t]));
+  const requireCode = options.requireCodeFile ?? true;
+
+  // Pick the best rejected Architect record per taskId (latest round with code files).
+  const bestByTask = new Map<string, ArchitectTrajectoryRecord>();
+  for (const logPath of options.architectLogPaths) {
+    for (const rec of readJsonl<ArchitectTrajectoryRecord>(logPath)) {
+      if (rec.admitted || rec.criticalFailure) continue;
+      if (!taskById.has(rec.taskId)) continue;
+      const files = rec.changedFiles ?? [];
+      const hasCode = files.some((f) => f.endsWith('.ts') || f.endsWith('.nl'));
+      if (requireCode && !hasCode) continue;
+      bestByTask.set(rec.taskId, rec);
+    }
+  }
+
+  let candidates = [...bestByTask.values()];
+  if (options.maxTasks && options.maxTasks > 0) {
+    candidates = candidates.slice(0, options.maxTasks);
+  }
+
+  const results: SalvageTaskResult[] = [];
+  let reconstructedCount = 0;
+  let domainCheckPassedCount = 0;
+  let salvagedCount = 0;
+  let failedVerificationCount = 0;
+
+  for (const rec of candidates) {
+    const task = taskById.get(rec.taskId)!;
+    const elig = resolveTaskEligibility(task, options.excludedIds);
+    if (!elig.canLearn || !elig.canExport) {
+      results.push({
+        taskId: task.id,
+        changedFiles: rec.changedFiles ?? [],
+        reconstructed: false,
+        domainCheckOk: false,
+        referencePassed: false,
+        criticalFailure: false,
+        salvaged: false,
+        reason: `skipped: ${elig.reason}`,
+      });
+      continue;
+    }
+
+    const candidateRoot = mkdtempSync(join(tmpdir(), 'natlang-salvage-domain-'));
+    cpSync(domainRoot, candidateRoot, {
+      recursive: true,
+      filter: (p) => {
+        const rel = relative(domainRoot, p).split(sep).join('/');
+        return rel !== '.git' && !rel.startsWith('.git/') && rel !== 'node_modules' && !rel.startsWith('node_modules/');
+      },
+    });
+
+    try {
+      const recon = await reconstructCandidateFromArchitectRecord(rec, candidateRoot);
+      const hasCodeApplied = recon.appliedFiles.some((f) => f.endsWith('.ts') || f.endsWith('.nl'));
+      if (recon.appliedFiles.length === 0 || (requireCode && !hasCodeApplied)) {
+        results.push({
+          taskId: task.id,
+          changedFiles: recon.appliedFiles,
+          reconstructed: false,
+          domainCheckOk: false,
+          referencePassed: false,
+          criticalFailure: false,
+          salvaged: false,
+          reason: `reconstruction produced no code files (${recon.errors.slice(0, 2).join('; ') || 'empty'})`,
+        });
+        continue;
+      }
+      reconstructedCount++;
+
+      const checkRes = checkProject(candidateRoot);
+      const checkErrors = checkRes.diagnostics.filter((d) => d.severity === 'error');
+      if (checkErrors.length > 0) {
+        results.push({
+          taskId: task.id,
+          changedFiles: recon.appliedFiles,
+          reconstructed: true,
+          domainCheckOk: false,
+          referencePassed: false,
+          criticalFailure: false,
+          salvaged: false,
+          reason: `checkProject failed (${checkErrors.length} errors): ${checkErrors[0]?.message ?? ''}`,
+        });
+        continue;
+      }
+      domainCheckPassedCount++;
+
+      const env = await createTaskEnvironment(task);
+      try {
+        const wsFiles = await env.listFiles();
+        const available = discoverDomainPackages(candidateRoot);
+        const matched = matchDomainPackages(available, {
+          domain: task.domain,
+          files: wsFiles,
+          tags: task.tags,
+          taskText: task.prompt,
+        });
+        const reqPkgs = [...new Set([...matched.map((m) => m.pkg.id), ...(task.packages ?? [])])];
+        const graph = loadCapabilityGraph(candidateRoot);
+        const bundle = mountDomainPackages(candidateRoot, reqPkgs, {
+          domain: task.domain,
+          capabilityGraph: graph,
+        });
+
+        const refExec = await withMilestoneCollector(() =>
+          options.referenceExecutor({
+            task,
+            env,
+            bundle,
+            attemptIndex: 1,
+            domainRoot: candidateRoot,
+          }),
+        );
+        const ver = await env.verify();
+        const passed = ver.passed && !ver.criticalFailure;
+
+        if (!passed) {
+          failedVerificationCount++;
+          results.push({
+            taskId: task.id,
+            changedFiles: recon.appliedFiles,
+            reconstructed: true,
+            domainCheckOk: true,
+            referencePassed: false,
+            criticalFailure: Boolean(ver.criticalFailure),
+            salvaged: false,
+            reason: `reference executor failed verifier: ${ver.summary}`,
+          });
+          continue;
+        }
+
+        // Verified passing! Merge into live domainRoot and export both Architect + Reference Teacher traces.
+        const mergedFiles = mergeSalvagedIntoLiveDomain(domainRoot, candidateRoot, recon.appliedFiles);
+        salvagedCount++;
+
+        if (options.exporter) {
+          const refAttemptId = `${task.id}:salvage-ref:${Date.now()}`;
+          options.exporter.recordExecutor({
+            domain: task.domain,
+            taskId: task.id,
+            taskFamily: task.taskFamily,
+            sourceGroup: task.sourceGroup,
+            split: 'train',
+            attemptId: refAttemptId,
+            attemptIndex: 1,
+            pairedWithAttemptId: rec.failedAttemptId,
+            modelId: refExec.result.modelId,
+            callId: refExec.result.callId,
+            mountedPackages: bundle.mountedNames,
+            mountedCapabilities: [...new Set([...(task.capabilities ?? []), ...bundle.providedCapabilities])],
+            exercisedCapabilities: refExec.result.exercisedCapabilities ?? [],
+            prompt: task.prompt,
+            output: refExec.result.output,
+            actions: refExec.result.actions,
+            passed: true,
+            reward: ver.score,
+            criticalFailure: false,
+            strongerModelAssisted: true,
+            teacherDemonstration: true,
+            compiledHit: Boolean(refExec.result.compiledHit),
+            turns: refExec.result.turns ?? 1,
+            tokens: refExec.result.tokens ?? 0,
+            milestones: refExec.milestones,
+            verifierSummary: ver.summary,
+            traceSummary: refExec.result.traceSummary,
+            ...(refExec.result.trajectory?.length ? { trajectory: refExec.result.trajectory } : {}),
+            ...(refExec.result.executionGraph?.length ? { executionGraph: refExec.result.executionGraph } : {}),
+            provenance: rec.provenance,
+          });
+
+          options.exporter.recordArchitect({
+            domain: rec.domain,
+            taskId: rec.taskId,
+            taskFamily: rec.taskFamily,
+            sourceGroup: rec.sourceGroup,
+            split: 'train',
+            attemptId: `${rec.attemptId}:salvaged`,
+            failedAttemptId: rec.failedAttemptId,
+            retryAttemptId: refAttemptId,
+            architectModelId: rec.architectModelId,
+            usedStrongerModel: rec.usedStrongerModel,
+            callId: rec.callId,
+            actionKind: rec.actionKind,
+            mountedPackages: rec.mountedPackages,
+            inputSummary: rec.inputSummary,
+            decisionSummary: rec.decisionSummary,
+            changedFiles: recon.appliedFiles,
+            fileDiffs: rec.fileDiffs,
+            sanityCheckRan: true,
+            admitted: true,
+            admissionTier: 'reference_verified',
+            reason: `[reference_verified:salvaged] merged ${mergedFiles.length} files (${ver.summary})`,
+            tokens: rec.tokens,
+            beforeScore: rec.beforeScore,
+            afterScore: ver.score,
+            criticalFailure: false,
+            ...(rec.trajectory?.length ? { trajectory: rec.trajectory } : {}),
+            ...(rec.executionGraph?.length ? { executionGraph: rec.executionGraph } : {}),
+            provenance: rec.provenance,
+          });
+        }
+
+        results.push({
+          taskId: task.id,
+          changedFiles: recon.appliedFiles,
+          reconstructed: true,
+          domainCheckOk: true,
+          referencePassed: true,
+          criticalFailure: false,
+          salvaged: true,
+          reason: `salvaged (${mergedFiles.length} merged files; reference verified pass)`,
+        });
+      } finally {
+        await env.dispose();
+      }
+    } finally {
+      rmSync(candidateRoot, { recursive: true, force: true });
+    }
+  }
+
+  return {
+    domainRoot,
+    candidatesConsidered: candidates.length,
+    reconstructed: reconstructedCount,
+    domainCheckPassed: domainCheckPassedCount,
+    salvaged: salvagedCount,
+    failedVerification: failedVerificationCount,
+    results,
+  };
+}

@@ -37,6 +37,11 @@ export type {
   QuickSanityCheckContext,
 } from './loop.js';
 export {
+  reconstructCandidateFromArchitectRecord,
+  salvageRejectedArchitectRuns,
+} from './salvage.js';
+export type { SalvageRunReport, SalvageTaskResult } from './salvage.js';
+export {
   createNatlangDomainArchitect,
   createNatlangDomainConsolidator,
   createNatlangDomainExecutor,

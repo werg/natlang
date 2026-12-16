@@ -378,6 +378,43 @@ def convert_evolve_exports(
                 )
 
     # 3. Architect Segmented Distillation traces (`tinker_segmented_distill.py` native format)
+    #    + Teacher Executor demonstrations on verified Architect codebases (for LFM3 segmented RL/SFT!)
+    executor_teacher_distill: list[dict[str, Any]] = []
+    for row in exec_rows:
+        if _is_excluded(row, excluded):
+            continue
+        if not row.get('passed') or row.get('criticalFailure'):
+            continue
+        if not (row.get('teacherDemonstration') or row.get('strongerModelAssisted')):
+            continue
+        raw_turns = row.get('trajectory') or []
+        turns, exact_cnt = _build_rollout_turns(raw_turns, root_call_id=row.get('callId'))
+        if not turns:
+            continue
+        tools = list(turns[0].get('tools') or ())
+        executor_teacher_distill.append(
+            {
+                'schema': 'natlang.rollout/1',
+                'source_schema': row.get('schema', 'natlang.train.executor/v1'),
+                'episode_id': row['attemptId'],
+                'workflow_id': f"{row.get('domain', 'domain')}:{row.get('taskFamily') or row['taskId']}",
+                'task_id': row['taskId'],
+                'source_group': row.get('sourceGroup') or row['taskId'],
+                'split': 'train',
+                'passed': True,
+                'timed_out': False,
+                'episode_val_score': float(row.get('reward', 1.0)),
+                'teacher_model_id': row.get('modelId'),
+                'paired_with_attempt_id': row.get('pairedWithAttemptId'),
+                'mounted_packages': list(row.get('mountedPackages') or ()),
+                'tools': tools,
+                'turns': turns,
+                'execution_graph': list(row.get('executionGraph') or ()),
+                'exact_id_turns': exact_cnt,
+                'provenance': dict(row.get('provenance') or {}),
+            }
+        )
+
     architect_distill: list[dict[str, Any]] = []
     for row in arch_rows:
         if _is_excluded(row, excluded):
@@ -405,6 +442,7 @@ def convert_evolve_exports(
                 'before_score': float(row.get('beforeScore', 0.0)),
                 'after_score': float(row.get('afterScore', 1.0)),
                 'action_kind': row.get('actionKind'),
+                'admission_tier': row.get('admissionTier', 'student_verified'),
                 'changed_files': list(row.get('changedFiles') or ()),
                 'architect_model_id': row.get('architectModelId'),
                 'used_stronger_model': bool(row.get('usedStrongerModel', False)),
@@ -491,6 +529,7 @@ def convert_evolve_exports(
         )
 
     _write_jsonl('executor_rollouts.jsonl', executor_rollouts)
+    _write_jsonl('executor_teacher_distill_traces.jsonl', executor_teacher_distill)
     _write_jsonl('opsd_twins.jsonl', opsd_twins)
     _write_jsonl('architect_distill_traces.jsonl', architect_distill)
     _write_jsonl('kb_curation_rows.jsonl', kb_out)
@@ -505,6 +544,7 @@ def convert_evolve_exports(
         'dropped_excluded_or_non_train': dropped_excluded,
         'counts': {
             'executor_rollouts': len(executor_rollouts),
+            'executor_teacher_distill_traces': len(executor_teacher_distill),
             'executor_exact_id_turns': exact_id_turns_total,
             'opsd_twins': len(opsd_twins),
             'paired_verified_repairs': paired_repairs,

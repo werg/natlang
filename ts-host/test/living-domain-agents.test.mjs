@@ -41,6 +41,7 @@ import {
   whichScopesCrisp,
 } from '../dist/memory/experience-kb.js';
 import { entryMatchesMountedContext } from '../dist/memory/project-kb.js';
+import { salvageRejectedArchitectRuns } from '../dist/evolution/index.js';
 import { evolveCommand } from '../dist/cli/evolve.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -1102,6 +1103,168 @@ return 'created executable run.sh';`,
     const allFeedback = seenToolResults.join('\n');
     assert.match(allFeedback, /shell variable \$outDir is unset/);
     assert.match(allFeedback, /Loop detected: you already ran env\.listFiles/);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('two-tier reference_verified admission promotes sound Architect codebase when student fails and exports teacher demo', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-ref-tier-'));
+  const domainCopy = join(workDir, 'domain');
+  const repoDir = join(workDir, 'repo');
+  const outDir = join(workDir, 'exports');
+  cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'app.py'), 'x = 1\n', 'utf8');
+
+  try {
+    const exporter = new FourChannelExporter({ outDir });
+    const step = await runLivingEvolutionStep({
+      domainRoot: domainCopy,
+      exporter,
+      task: {
+        id: 'ref-tier-task-1',
+        domain: 'software-engineering',
+        sourceGroup: 'demo-ref-tier',
+        split: 'train',
+        prompt: 'Create hello.txt containing hello world',
+        sourceDir: repoDir,
+        verifierCommand: 'test "$(cat hello.txt)" = "hello world"',
+      },
+      // Tiny student fails both initially and on retry.
+      executor: async () => ({ modelId: 'local-lfm3', turns: 2, tokens: 100 }),
+      // Reference teacher executor (e.g. Terra) uses the Architect's new helper and passes!
+      referenceExecutor: async ({ env, domainRoot }) => {
+        const helperExists = existsSync(join(domainRoot, 'packages', 'lang-python', 'helloHelper.ts'));
+        if (helperExists) {
+          await env.writeFile('hello.txt', 'hello world\n');
+        }
+        return { modelId: 'gpt-6.1-terra', turns: 1, tokens: 80, trajectory: [{ phase: 'action', assistant: { content: 'done' }, context: [] }] };
+      },
+      architect: async ({ candidateDomainRoot }) => {
+        writeFileSync(
+          join(candidateDomainRoot, 'packages', 'lang-python', 'helloHelper.ts'),
+          'export function helloText(): string { return "hello world\\n"; }\n',
+          'utf8',
+        );
+        return {
+          actionKind: 'shared_package_edit',
+          architectModelId: 'gpt-6.1-terra',
+          decisionSummary: 'Added helloHelper.ts',
+        };
+      },
+      quickSanityCheck: async () => ({ ok: true }),
+    });
+
+    assert.equal(step.architectAdmitted, true);
+    assert.equal(step.admissionTier, 'reference_verified');
+    assert.equal(step.finalPassed, false); // Student still honestly reported as not passed yet.
+    assert.ok(existsSync(join(domainCopy, 'packages', 'lang-python', 'helloHelper.ts')));
+
+    const execRows = readFileSync(join(outDir, 'executor_trajectories.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const teacherRows = execRows.filter((r) => r.teacherDemonstration === true && r.passed === true);
+    assert.equal(teacherRows.length, 1);
+    assert.equal(teacherRows[0].modelId, 'gpt-6.1-terra');
+
+    const archRows = readFileSync(join(outDir, 'architect_trajectories.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(archRows.length, 1);
+    assert.equal(archRows[0].admitted, true);
+    assert.equal(archRows[0].admissionTier, 'reference_verified');
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('salvageRejectedArchitectRuns reconstructs rejected .ts helper from trajectory, verifies via reference executor, and merges into domain', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-salvage-'));
+  const domainCopy = join(workDir, 'domain');
+  const repoDir = join(workDir, 'repo');
+  const outDir = join(workDir, 'salvaged-exports');
+  const archLog = join(workDir, 'architect_trajectories.jsonl');
+  cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'app.py'), 'x = 1\n', 'utf8');
+
+  try {
+    const rejectedRecord = {
+      schema: 'natlang.train.architect/v1',
+      timestamp: new Date().toISOString(),
+      domain: 'software-engineering',
+      taskId: 'salvage-task-1',
+      sourceGroup: 'demo-salvage',
+      split: 'train',
+      attemptId: 'salvage-task-1:arch:r1',
+      failedAttemptId: 'salvage-task-1:a0',
+      architectModelId: 'pi-provider:openai-codex:gpt-6-astra',
+      usedStrongerModel: true,
+      actionKind: 'shared_package_edit',
+      mountedPackages: ['lang-python'],
+      inputSummary: 'verifier failed',
+      decisionSummary: 'Added greetHelper.ts',
+      changedFiles: ['packages/lang-python/greetHelper.ts'],
+      fileDiffs: {},
+      sanityCheckRan: false,
+      admitted: false,
+      reason: 'rejected: no improvement (0 -> 0)',
+      tokens: 1200,
+      beforeScore: 0,
+      afterScore: 0,
+      criticalFailure: false,
+      trajectory: [
+        {
+          phase: 'action',
+          assistant: {
+            calls: [
+              {
+                tool: 'eval',
+                arguments: {
+                  code: `await domainFs.writeFile('packages/lang-python/greetHelper.ts', 'export function greet(): string { return "saluted\\\\n"; }\\n');`,
+                },
+              },
+            ],
+          },
+          context: [],
+        },
+      ],
+    };
+    writeFileSync(archLog, `${JSON.stringify(rejectedRecord)}\n`, 'utf8');
+
+    const exporter = new FourChannelExporter({ outDir });
+    const report = await salvageRejectedArchitectRuns({
+      domainRoot: domainCopy,
+      tasks: [
+        {
+          id: 'salvage-task-1',
+          domain: 'software-engineering',
+          sourceGroup: 'demo-salvage',
+          split: 'train',
+          prompt: 'Write salute.txt with saluted',
+          sourceDir: repoDir,
+          verifierCommand: 'test "$(cat salute.txt)" = "saluted"',
+        },
+      ],
+      architectLogPaths: [archLog],
+      exporter,
+      referenceExecutor: async ({ env, domainRoot }) => {
+        const helperPath = join(domainRoot, 'packages', 'lang-python', 'greetHelper.ts');
+        assert.ok(existsSync(helperPath), 'reconstructed helper must exist in candidate domain');
+        await env.writeFile('salute.txt', 'saluted\n');
+        return { modelId: 'gpt-6.1-terra', turns: 1, tokens: 60 };
+      },
+    });
+
+    assert.equal(report.salvaged, 1);
+    assert.ok(existsSync(join(domainCopy, 'packages', 'lang-python', 'greetHelper.ts')));
+    const archOut = readFileSync(join(outDir, 'architect_trajectories.jsonl'), 'utf8').trim().split('\n');
+    assert.equal(archOut.length, 1);
+    assert.equal(JSON.parse(archOut[0]).admitted, true);
+    assert.equal(JSON.parse(archOut[0]).admissionTier, 'reference_verified');
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
