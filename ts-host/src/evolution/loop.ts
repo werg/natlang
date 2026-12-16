@@ -600,8 +600,15 @@ export async function runLivingEvolutionStep(options: {
             }
           }
 
+          const newlyAdmittedKbRecords: ReturnType<ReturnType<typeof openProjectKb>['list']> = [];
           if (!secondCritical && improved && sanityOk) {
             if (!isLocalRepair && changedFiles.length > 0) {
+              if (changedFiles.includes('.natlang/kb/store.json')) {
+                const prevIds = new Set(openProjectKb(domainRoot).list().map((r) => r.recordId));
+                for (const rec of openProjectKb(candidateDomainRoot).list()) {
+                  if (!prevIds.has(rec.recordId)) newlyAdmittedKbRecords.push(rec);
+                }
+              }
               publishCandidateChanges(domainRoot, candidateDomainRoot, changedFiles, deletedFiles);
             }
             architectAdmitted = true;
@@ -625,6 +632,23 @@ export async function runLivingEvolutionStep(options: {
           costs.servingTokens = architectAdmitted ? costs.retryTokens : costs.initialTokens;
 
           if (elig.canExport && options.exporter) {
+            for (const rec of newlyAdmittedKbRecords) {
+              options.exporter.recordKbCuration({
+                domain: task.domain,
+                taskId: task.id,
+                taskIds: [task.id],
+                sourceGroup: task.sourceGroup,
+                sourceGroups: task.sourceGroup ? [task.sourceGroup] : [],
+                split: 'train',
+                action: 'ADD',
+                scope: rec.scope,
+                recordId: rec.recordId,
+                text: rec.text,
+                observedLift: secondScore - initialScore,
+                uses: rec.uses,
+                reason: intervention.decisionSummary ?? intervention.note,
+              });
+            }
             options.exporter.recordExecutor({
               domain: task.domain,
               taskId: task.id,
