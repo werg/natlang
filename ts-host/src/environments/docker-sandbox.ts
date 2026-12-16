@@ -320,13 +320,22 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     for (const [k, v] of Object.entries(options.env ?? {})) {
       args.push('-e', `${k}=${v}`);
     }
-    args.push(this.image, 'sh', '-lc', command);
+    args.push(
+      this.image,
+      'sh',
+      '-c',
+      'if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -lc "$1"; fi',
+      'natlang-exec',
+      command,
+    );
     return args;
   }
 
   async exec(command: string, options: ExecOptions = {}): Promise<EnvironmentObservation> {
     const effectClass = options.effectClass ?? 'workspace_write';
-    const blockReason = checkCommandPolicy(command, effectClass, this.security);
+    const blockReason = checkCommandPolicy(command, effectClass, this.security, {
+      kernelNetworkIsolated: !this.security.allowNetwork,
+    });
     if (blockReason) {
       return {
         exitCode: 126,

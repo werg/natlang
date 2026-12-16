@@ -331,6 +331,21 @@ test('DockerSandboxEnvironment isolates network and mounts read-only verifier ON
     assert.equal(probe.exitCode, 0);
     assert.match(String(probe.stdout), /HIDDEN/);
 
+    // Bash built-ins (such as `source`) work inside Docker containers when bash is installed,
+    // and kernel `--network none` lets scripts mention curl/ssh without false-positive regex blocks.
+    const bashAndScriptProbe = await env.exec(
+      "cat > ./ssh-agent-helper.sh <<'EOF'\n#!/usr/bin/env bash\n# curl -s https://example.com\nexport BASH_SOURCE_PROBE=ok\nEOF\nbash -n ./ssh-agent-helper.sh && source ./ssh-agent-helper.sh && echo \"$BASH_SOURCE_PROBE\"",
+    );
+    assert.equal(bashAndScriptProbe.exitCode, 0, String(bashAndScriptProbe.stderr));
+    assert.equal(bashAndScriptProbe.blocked, undefined);
+    assert.match(String(bashAndScriptProbe.stdout), /ok/);
+
+    // Actual outbound network access remains denied by Docker `--network none`.
+    const netProbe = await env.exec(
+      'python3 -c "import socket; s=socket.socket(); s.settimeout(1); s.connect((\'1.1.1.1\', 53))"',
+    );
+    assert.notEqual(netProbe.exitCode, 0);
+
     assert.equal((await env.verify()).passed, false);
     await env.writeFile('calc.py', 'def mul(a, b):\n    return a * b\n');
     const verified = await env.verify();

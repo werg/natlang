@@ -87,16 +87,22 @@ export function assertEffectAllowed(effectClass: EffectClass, policy: SecurityPo
 
 const NETWORK_COMMAND_RE = /\b(?:curl|wget|nc|netcat|ssh|scp|rsync|ftp|sftp|telnet)\b/;
 
+export type CommandPolicyOptions = {
+  /** True when OS/container isolation (e.g. Docker `--network none`) enforces network denial at the kernel boundary. */
+  kernelNetworkIsolated?: boolean;
+};
+
 /** Inspect a shell command against policy before running it. Returns a block reason or `null` if allowed. */
 export function checkCommandPolicy(
   command: string,
   effectClass: EffectClass,
   policy: SecurityPolicy,
+  options: CommandPolicyOptions = {},
 ): string | null {
   if (!policy.allowedEffects.includes(effectClass)) {
     return `Effect class "${effectClass}" is disallowed by sandbox policy.`;
   }
-  if (!policy.allowNetwork && NETWORK_COMMAND_RE.test(command)) {
+  if (!policy.allowNetwork && !options.kernelNetworkIsolated && NETWORK_COMMAND_RE.test(command)) {
     return 'Network commands are blocked by sandbox policy (allowNetwork=false).';
   }
   for (const pattern of policy.blockedCommandPatterns) {

@@ -18,6 +18,7 @@ export {
   checkCommandPolicy,
   resolveWorkspacePath,
 } from './security.js';
+export type { CommandPolicyOptions } from './security.js';
 export { GitWorktreeEnvironment } from './git-worktree.js';
 export type { GitWorktreeEnvironmentOptions } from './git-worktree.js';
 export { DockerSandboxEnvironment } from './docker-sandbox.js';
