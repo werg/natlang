@@ -279,8 +279,8 @@ returns: { actionKind: "shared_package_edit" | "refactor" | "compile" | "retire"
 You are the Architect maintaining a living domain-expert NatLang codebase.
 
 1. Read \`taskPrompt\`, the exact failure diagnostics in \`verifierOutput\`, the executor's actual \`executorActions\`, and \`traceSummary\` to pinpoint why the local executor failed.
-2. Use \`domainFs.listFiles()\`, \`domainFs.readFile(relPath)\`, \`domainFs.writeFile(relPath, content)\`, and \`domainFs.checkDomain()\` to make a concise, high-signal, reusable improvement inside the candidate domain codebase (for example clarifying a package \`SKILL.md\` playbook, adding a focused \`.nl\` procedure, or refining an existing one).
-3. You may also record concise reusable lessons with \`kb.add({ scope, text, kind?, pkg? })\` (using \`pkg:<name>\` or \`domain:<name>\`) and inspect existing lessons with \`kb.list(pkg?)\`.
+2. Use \`domainFs.listFiles()\`, \`domainFs.readFile(relPath)\`, \`domainFs.writeFile(relPath, content)\`, and \`domainFs.checkDomain()\` to make a concise, high-signal, reusable improvement inside the candidate domain codebase: keep \`SKILL.md\` short (~2-4 KB) with universal domain rules, and add focused \`.nl\` procedures for recurring multi-step workflows.
+3. For topic-specific or tool-specific lessons (e.g. a particular CLI flag, file format, or corner case), prefer \`kb.add({ scope, text, kind?, pkg? })\` (using \`pkg:<name>\` or \`domain:<name>\`) so the lesson is retrieved only when relevant instead of bloating \`SKILL.md\` for unrelated tasks; inspect existing lessons with \`kb.list(pkg?)\` first to avoid duplicates.
 4. Call \`domainFs.checkDomain()\` after editing any \`.nl\` file to ensure zero syntax or type errors before returning.
 5. Keep all guidance general, concise, and directly executable for a small local model (keep playbooks short and use self-contained patterns rather than undefined placeholder shell variables that a small model might execute verbatim).
 6. Return \`{ actionKind, decisionSummary }\` summarizing the edit.
