@@ -278,23 +278,24 @@ def cmd_from_jsonl(args: argparse.Namespace) -> int:
     in_path = Path(args.input).resolve()
     excluded, _ = load_held_exclusions(args.manifest)
     tasks: list[dict[str, Any]] = []
-    for line in in_path.read_text(encoding='utf-8').splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        task_id = str(row['id'])
-        source_group = str(row.get('sourceGroup') or row.get('repo') or task_id)
-        explicit_split = row.get('split')
-        if task_id in excluded or source_group in excluded:
-            split = 'holdout'
-        elif explicit_split in ('train', 'sanity', 'holdout'):
-            split = explicit_split
-        else:
-            split = assign_group_split(source_group, task_id, excluded, args.sanity_ratio, args.holdout_ratio)
-        row['domain'] = row.get('domain') or args.domain
-        row['sourceGroup'] = source_group
-        row['split'] = split
-        tasks.append(row)
+    with in_path.open('r', encoding='utf-8', newline='\n') as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            task_id = str(row['id'])
+            source_group = str(row.get('sourceGroup') or row.get('repo') or task_id)
+            explicit_split = row.get('split')
+            if task_id in excluded or source_group in excluded:
+                split = 'holdout'
+            elif explicit_split in ('train', 'sanity', 'holdout'):
+                split = explicit_split
+            else:
+                split = assign_group_split(source_group, task_id, excluded, args.sanity_ratio, args.holdout_ratio)
+            row['domain'] = row.get('domain') or args.domain
+            row['sourceGroup'] = source_group
+            row['split'] = split
+            tasks.append(row)
 
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -80,10 +80,12 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding='utf-8').splitlines():
-        line = line.strip()
-        if line:
-            rows.append(json.loads(line))
+    # Split strictly on LF/CRLF; str.splitlines() splits on U+2028/U+2029 inside JSON strings.
+    with path.open('r', encoding='utf-8', newline='\n') as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
     return rows
 
 

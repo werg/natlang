@@ -251,3 +251,27 @@ def test_convert_evolve_streams_all_four_channels_and_fail_closed_exclusions(tmp
     assert len(segs) == 1
     assert segs[0].episode_val_score == 1.0
     assert segs[0].teacher_action['tool_calls'][0]['function']['name'] == 'eval'
+
+
+def test_read_jsonl_preserves_unicode_line_separators(tmp_path: Path):
+    in_dir = tmp_path / 'in'
+    out_dir = tmp_path / 'out'
+    in_dir.mkdir()
+    rec = {
+        'schema': 'natlang.train.executor/v1',
+        'taskId': 'task-u2028',
+        'sourceGroup': 'grp-u2028',
+        'split': 'train',
+        'attemptId': 'a0',
+        'attemptIndex': 0,
+        'passed': True,
+        'reward': 1.0,
+        'prompt': 'line1\u2028line2\u2029line3',
+        'actions': [],
+    }
+    # Write literal U+2028/U+2029 inside JSON string (as Node.js JSON.stringify emits).
+    (in_dir / 'executor_trajectories.jsonl').write_text(
+        json.dumps(rec, ensure_ascii=False) + '\n', encoding='utf-8'
+    )
+    summary = convert_evolve_exports(in_dir=in_dir, out_dir=out_dir)
+    assert summary['counts']['executor_rollouts'] == 1
