@@ -966,21 +966,21 @@ test('runArchitecturalConsolidation refactors flat KB entries into a new sub-pac
       exporter,
       quickSanityCheck: async () => ({ ok: true }),
       consolidator: async ({ candidateDomainRoot }) => {
-        const pkgDir = join(candidateDomainRoot, 'packages', 'sys-archives');
+        const pkgDir = join(candidateDomainRoot, 'packages', 'sys-test-demo-pkg');
         mkdirSync(pkgDir, { recursive: true });
         writeFileSync(
           join(pkgDir, 'natlang.json'),
           JSON.stringify(
             {
               schema: 'natlang.package/v2',
-              name: 'swe-sys-archives',
+              name: 'swe-sys-test-demo-pkg',
               version: '0.1.0',
-              description: 'Archive and tar helpers.',
+              description: 'Synthetic consolidation test helpers.',
               include: ['SKILL.md', 'tarArgs.ts'],
               domainPackage: {
                 domain: 'software-engineering',
-                provides: ['archive-ops'],
-                matches: { tags: ['tar', 'archive', 'gzip'] },
+                provides: ['test-demo-ops'],
+                matches: { tags: ['tar-demo', 'archive-demo'] },
                 skill: 'SKILL.md',
                 priority: 10,
               },
@@ -999,9 +999,9 @@ test('runArchitecturalConsolidation refactors flat KB entries into a new sub-pac
         openProjectKb(candidateDomainRoot).remove(e1.recordId);
         return {
           refactored: true,
-          summary: 'Extracted sys-archives package with crisp tarArgs.ts helper',
+          summary: 'Extracted sys-test-demo-pkg package with crisp tarArgs.ts helper',
           retiredRecordIds: [e1.recordId],
-          createdFiles: ['packages/sys-archives/natlang.json', 'packages/sys-archives/tarArgs.ts'],
+          createdFiles: ['packages/sys-test-demo-pkg/natlang.json', 'packages/sys-test-demo-pkg/tarArgs.ts'],
         };
       },
     });
@@ -1009,7 +1009,7 @@ test('runArchitecturalConsolidation refactors flat KB entries into a new sub-pac
     assert.equal(report.admitted, true);
     assert.equal(report.packageCountAfter, report.packageCountBefore + 1);
     assert.deepEqual(report.retiredRecordIds, [e1.recordId]);
-    assert.ok(existsSync(join(domainCopy, 'packages', 'sys-archives', 'tarArgs.ts')));
+    assert.ok(existsSync(join(domainCopy, 'packages', 'sys-test-demo-pkg', 'tarArgs.ts')));
     assert.equal(openProjectKb(domainCopy).list().length, 0);
     assert.equal(exporter.counts.kbCuration, 1);
   } finally {

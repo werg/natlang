@@ -1,0 +1,29 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "software-sys-archives",
+  "version": "0.1.0",
+  "description": "Exact tar.gz content layout, exclusions, and evidence-based archive verification.",
+  "include": [
+    "SKILL.md",
+    "tar.ts",
+    "createArchive.nl",
+    "createArchive"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "create-tar-gzip",
+      "verify-tar-layout"
+    ],
+    "matches": {
+      "tags": [
+        "tar",
+        "tar.gz",
+        "tgz",
+        "archive-exclusion"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}
