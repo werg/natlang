@@ -154,6 +154,29 @@ test('runLivingEvolutionStep credit-assigns applied KB records and consolidateDo
     assert.equal(afterSuccess.length, beforeCount + 1);
     assert.equal(successEntries[0].uses, 1);
     assert.equal(successEntries[0].observedLift, 0.5);
+
+    // Upstream 5xx / proxy_timeout with 0 tokens and 0 actions must NOT poison KB credit or call Architect.
+    const usesBeforeInfra = openProjectKb(root).list().find((e) => e.recordId === good.recordId).uses;
+    let architectCalled = false;
+    await runLivingEvolutionStep({
+      domainRoot: root,
+      task: makeTask('t-infra-504', false),
+      executor: async () => ({
+        output: null,
+        turns: 0,
+        tokens: 0,
+        actions: [],
+        appliedKbIds: [good.recordId],
+        traceSummary: 'executor error: model HTTP 504: {"error": {"type": "proxy_timeout"}}',
+      }),
+      architect: async () => {
+        architectCalled = true;
+        return { decision: 'noop', summary: 'should never run' };
+      },
+    });
+    const usesAfterInfra = openProjectKb(root).list().find((e) => e.recordId === good.recordId).uses;
+    assert.equal(usesAfterInfra, usesBeforeInfra, 'upstream 504 must not penalize KB credit');
+    assert.equal(architectCalled, false, 'upstream 504 must not burn Architect rounds');
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });

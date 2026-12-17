@@ -495,9 +495,18 @@ export async function runLivingEvolutionStep(options: {
     const exercisedFromInitial = deriveExercisedCapabilities(initialRun, first.milestones);
     const mountedCapabilities = [...new Set([...(task.capabilities ?? []), ...bundle.providedCapabilities])];
 
+    // Never poison KB credit, export 0-token junk, or burn Architect rounds on upstream transport/5xx outages.
+    const initialInfraFailure =
+      !initialPassed &&
+      (initialRun.tokens ?? 0) === 0 &&
+      (initialRun.actions?.length ?? 0) === 0 &&
+      /HTTP 5\d\d|proxy_timeout|ECONNREFUSED|ETIMEDOUT|aborted due to timeout/i.test(
+        initialRun.traceSummary ?? '',
+      );
+
     // Credit-assign Experience KB records actually injected into the initial attempt so
     // `uses` and `observedLift` accumulate across unseen tasks (enabling liftBoost, graduation & pruning).
-    if (elig.canLearn && initialRun.appliedKbIds?.length) {
+    if (elig.canLearn && !initialInfraFailure && initialRun.appliedKbIds?.length) {
       const initialKbLift = initialCritical ? -1.0 : initialPassed ? 0.5 : -0.25;
       recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, initialRun.appliedKbIds, initialKbLift);
     }
@@ -561,7 +570,7 @@ export async function runLivingEvolutionStep(options: {
     }
 
     // Export initial attempt (paired failure data is preserved even when a later repair succeeds!)
-    if (elig.canExport && options.exporter) {
+    if (elig.canExport && !initialInfraFailure && options.exporter) {
       options.exporter.recordExecutor({
         domain: task.domain,
         taskId: task.id,
@@ -621,7 +630,7 @@ export async function runLivingEvolutionStep(options: {
         initialTraceLower.includes('not available in the sandbox') ||
         initialTraceLower.includes('no sudo') ||
         initialTraceLower.includes('temporary failure in name resolution'));
-    if (!initialPassed && elig.canLearn && options.architect && !isEnvironmentBlocked) {
+    if (!initialPassed && elig.canLearn && options.architect && !isEnvironmentBlocked && !initialInfraFailure) {
       const candidateDomainRoot = mkdtempSync(join(tmpdir(), 'natlang-candidate-domain-'));
       cpSync(domainRoot, candidateDomainRoot, {
         recursive: true,
