@@ -351,14 +351,20 @@ def expand_captures(trajectory: list[Any]) -> list[Any]:
                 if base is None or segment["turn"] >= index or len(base["token_ids"]) < segment["keep"]:
                     raise ValueError(f"trajectory turn {index}: prompt delta refers to turn {segment['turn']}, "
                                      "which has no earlier captured token prompt")
-                rest = [False] * len(segment["token_ids"])
-                for position in segment["producing_at"]:
-                    rest[position] = True
-                segment = {"kind": "tokens", "token_ids": base["token_ids"][:segment["keep"]] + list(segment["token_ids"]),
-                           "producing": base["producing"][:segment["keep"]] + rest}
+                rebuilt_ids = base["token_ids"][:segment["keep"]] + list(segment["token_ids"])
+                if "producing_at" in segment and isinstance(base.get("producing"), list):
+                    rest = [False] * len(segment["token_ids"])
+                    for position in segment["producing_at"]:
+                        rest[position] = True
+                    segment = {"kind": "tokens", "token_ids": rebuilt_ids,
+                               "producing": base["producing"][:segment["keep"]] + rest}
+                else:
+                    segment = {"kind": "tokens", "token_ids": rebuilt_ids}
                 expanded = {**expanded, "prompt": [segment]}
             if segment.get("kind") == "tokens" and isinstance(segment.get("token_ids"), list):
                 full[index] = segment
+                if expanded.get("schema") == "natlang.tinker-rl-capture/v1" and "prompt_ids" not in expanded:
+                    expanded = {**expanded, "prompt_ids": list(segment["token_ids"])}
         if expanded is not sampling:
             step = {**step, "model_response": {**step["model_response"], "rl_sampling": expanded}}
         out.append(step)

@@ -88,7 +88,7 @@ function sampleColumns(samples: unknown, inputs: unknown): Record<string, unknow
  */
 export function compactCaptures(trajectory: unknown): unknown {
   if (!Array.isArray(trajectory)) return trajectory;
-  const latest = new Map<unknown, { turn: number; ids: number[]; producing: boolean[] }>();
+  const latest = new Map<unknown, { turn: number; ids: number[]; producing?: boolean[] }>();
   return trajectory.map((step, turn) => {
     const sampling = (step as { model_response?: { rl_sampling?: Record<string, unknown> } })?.model_response?.rl_sampling;
     if (!sampling || typeof sampling !== 'object') return step;
@@ -100,20 +100,45 @@ export function compactCaptures(trajectory: unknown): unknown {
     }
     const prompt = sampling.prompt as PromptSegment[] | undefined;
     const segment = Array.isArray(prompt) && prompt.length === 1 ? prompt[0] : undefined;
-    if (segment && segment.kind === 'tokens' && Array.isArray(segment.token_ids) && Array.isArray(segment.producing) &&
-        segment.producing.length === segment.token_ids.length && Object.keys(segment).length === 3) {
-      const ids = segment.token_ids, producing = segment.producing;
+    const hasProducing = Boolean(
+      segment && segment.kind === 'tokens' && Array.isArray(segment.token_ids) && Array.isArray(segment.producing) &&
+      segment.producing.length === segment.token_ids.length && Object.keys(segment).length === 3,
+    );
+    const tokenOnly = Boolean(
+      !hasProducing && segment && segment.kind === 'tokens' && Array.isArray(segment.token_ids) &&
+      Object.keys(segment).length === 2,
+    );
+    if (segment && (hasProducing || tokenOnly)) {
+      const ids = segment.token_ids!;
+      const producing = hasProducing ? segment.producing! : undefined;
       let best: { turn: number; keep: number } | undefined;
       for (const base of latest.values()) {
+        if (Boolean(base.producing) !== Boolean(producing)) continue;
         const limit = Math.min(base.ids.length, ids.length);
         let keep = 0;
-        while (keep < limit && base.ids[keep] === ids[keep] && base.producing[keep] === producing[keep]) keep++;
+        if (producing && base.producing) {
+          while (keep < limit && base.ids[keep] === ids[keep] && base.producing[keep] === producing[keep]) keep++;
+        } else {
+          while (keep < limit && base.ids[keep] === ids[keep]) keep++;
+        }
         if (!best || keep > best.keep) best = { turn: base.turn, keep };
       }
-      latest.set((step as { invocation_id?: unknown }).invocation_id ?? null, { turn, ids, producing });
-      if (best && best.keep >= PROMPT_DELTA_MIN) compact = { ...compact, prompt: [{ kind: 'tokens_delta', turn: best.turn,
-        keep: best.keep, token_ids: ids.slice(best.keep),
-        producing_at: producing.slice(best.keep).flatMap((flag, index) => (flag ? [index] : [])) }] };
+      latest.set((step as { invocation_id?: unknown }).invocation_id ?? null, { turn, ids, ...(producing ? { producing } : {}) });
+      if (tokenOnly && Array.isArray(compact.prompt_ids) && compact.prompt_ids.length === ids.length) {
+        // Redundant duplicate of prompt[0].token_ids emitted by natlang.tinker-rl-capture/v1; expand_captures restores it.
+        const { prompt_ids: _dup, ...rest } = compact;
+        compact = rest;
+      }
+      if (best && best.keep >= PROMPT_DELTA_MIN) {
+        const deltaSeg: Record<string, unknown> = {
+          kind: 'tokens_delta',
+          turn: best.turn,
+          keep: best.keep,
+          token_ids: ids.slice(best.keep),
+          ...(producing ? { producing_at: producing.slice(best.keep).flatMap((flag, index) => (flag ? [index] : [])) } : {}),
+        };
+        compact = { ...compact, prompt: [deltaSeg] };
+      }
     }
     if (compact === sampling) return step;
     const s = step as { model_response: Record<string, unknown> };

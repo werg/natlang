@@ -76,22 +76,20 @@ def _is_excluded(rec: Mapping[str, Any], excluded: set[str], *, allow_unassigned
     return False
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+def _iter_jsonl(path: Path):
     if not path.is_file():
-        return []
-    rows: list[dict[str, Any]] = []
+        return
     # Split strictly on LF/CRLF; str.splitlines() splits on U+2028/U+2029 inside JSON strings.
     with path.open('r', encoding='utf-8', newline='\n') as fh:
         for line in fh:
             line = line.strip()
             if line:
-                rows.append(json.loads(line))
-    return rows
+                yield json.loads(line)
 
 
 def _expand_rl_sampling_turns(raw_turns: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Expand compacted `rl_sampling` captures using the canonical `task_rollouts.expand_captures` when available."""
-    copied = [json.loads(json.dumps(dict(t))) for t in raw_turns]
+    copied = [dict(t) for t in raw_turns]
     try:
         from natlang_neuralese.rl.task_rollouts import expand_captures  # type: ignore
 
@@ -242,101 +240,127 @@ def convert_evolve_exports(
     excluded, excl_sources = load_held_exclusions(list(manifest_paths) if manifest_paths else None)
     excluded |= _load_extra_exclusions(exclusions_path)
 
-    exec_rows = _read_jsonl(in_dir / 'executor_trajectories.jsonl')
-    arch_rows = _read_jsonl(in_dir / 'architect_trajectories.jsonl')
-    adapt_rows = _read_jsonl(in_dir / 'adaptation_episodes.jsonl')
-    kb_rows = _read_jsonl(in_dir / 'kb_curation_episodes.jsonl')
+    exec_path = in_dir / 'executor_trajectories.jsonl'
+    arch_path = in_dir / 'architect_trajectories.jsonl'
+    adapt_path = in_dir / 'adaptation_episodes.jsonl'
+    kb_path = in_dir / 'kb_curation_episodes.jsonl'
 
     dropped_excluded = 0
     exact_id_turns_total = 0
 
-    # Index Architect decisions by failedAttemptId for non-answer diagnostic enrichment of OPSD twins.
-    arch_by_failed: dict[str, dict[str, Any]] = {}
-    for a in arch_rows:
-        if not _is_excluded(a, excluded) and a.get('failedAttemptId'):
-            arch_by_failed[str(a['failedAttemptId'])] = a
+    # Lightweight index of Architect diagnostics by failedAttemptId (keep only tiny fields, not trajectories).
+    arch_diag_by_failed: dict[str, str] = {}
+    for a in _iter_jsonl(arch_path):
+        if not _is_excluded(a, excluded) and a.get('failedAttemptId') and a.get('admitted') and not a.get('criticalFailure'):
+            dec = _sanitize_diagnostic_text(a.get('decisionSummary', ''))
+            if dec:
+                arch_diag_by_failed[str(a['failedAttemptId'])] = dec
 
-    # Index Executor rows by attemptId and paired retry relationships.
-    cleared_exec: list[dict[str, Any]] = []
+    # Pass 1 over executor_trajectories.jsonl: keep ONLY passing attemptIndex==1 rows paired with an initial attempt
+    # (typically a handful of rows) so we don't hold 300+ MB of trajectories in memory.
     retry_by_initial: dict[str, dict[str, Any]] = {}
-    for row in exec_rows:
+    for row in _iter_jsonl(exec_path):
         if _is_excluded(row, excluded):
-            dropped_excluded += 1
             continue
-        cleared_exec.append(row)
-        if row.get('attemptIndex') == 1 and row.get('pairedWithAttemptId'):
-            retry_by_initial[str(row['pairedWithAttemptId'])] = row
+        if (
+            row.get('attemptIndex') == 1
+            and row.get('pairedWithAttemptId')
+            and row.get('passed')
+            and not row.get('criticalFailure')
+        ):
+            retry_by_initial[str(row['pairedWithAttemptId'])] = {
+                'attemptId': row['attemptId'],
+                'callId': row.get('callId'),
+                'trajectory': row.get('trajectory') or [],
+            }
 
-    # 1. Executor whole-graph RL rollouts (`natlang.rollout/1`)
-    executor_rollouts: list[dict[str, Any]] = []
-    opsd_twins: list[dict[str, Any]] = []
-    paired_repairs = 0
+    counts = {
+        'executor_rollouts': 0,
+        'executor_teacher_distill_traces': 0,
+        'executor_exact_id_turns': 0,
+        'opsd_twins': 0,
+        'paired_verified_repairs': 0,
+        'architect_distill_traces': 0,
+        'kb_curation_rows': 0,
+        'adaptation_meta_rows': 0,
+    }
 
-    for row in cleared_exec:
-        prov = dict(row.get('provenance') or {})
-        raw_turns = row.get('trajectory') or []
-        turns, exact_cnt = _build_rollout_turns(raw_turns, root_call_id=row.get('callId'))
-        exact_id_turns_total += exact_cnt
-        cs_meta = _call_store_summary(prov.get('callStoreDir'), row.get('callId'))
-        rollout = {
-            'schema': 'natlang.rollout/1',
-            'source_schema': row.get('schema', 'natlang.train.executor/v1'),
-            'episode_id': row['attemptId'],
-            'task_id': row['taskId'],
-            'workflow_id': row.get('taskFamily') or row.get('domain') or 'living-domain',
-            'group': row['taskId'],
-            'source_group': row.get('sourceGroup') or row['taskId'],
-            'domain': row.get('domain'),
-            'split': 'train',
-            'attempt_index': int(row.get('attemptIndex', 0)),
-            'paired_with_attempt_id': row.get('pairedWithAttemptId'),
-            'passed': bool(row.get('passed')),
-            'reward': float(row.get('reward', 0.0)),
-            'episode_val_score': float(row.get('reward', 0.0)),
-            'critical_failure': bool(row.get('criticalFailure', False)),
-            'stronger_model_assisted': bool(row.get('strongerModelAssisted', False)),
-            'compiled_hit': bool(row.get('compiledHit', False)),
-            'model_id': row.get('modelId'),
-            'call_id': row.get('callId'),
-            'mounted_packages': list(row.get('mountedPackages') or ()),
-            'exercised_capabilities': list(row.get('exercisedCapabilities') or ()),
-            'turns': turns,
-            'execution_graph': list(row.get('executionGraph') or ()),
-            'exact_id_turns': exact_cnt,
-            'verifier_summary': row.get('verifierSummary', ''),
-            'workspace_diff': row.get('workspaceDiff', ''),
-            'milestones': list(row.get('milestones') or ()),
-            'provenance': prov,
-            **({'call_store_row': cs_meta} if cs_meta else {}),
-        }
-        executor_rollouts.append(rollout)
+    # Pass 2: stream executor_trajectories.jsonl one row at a time straight to disk.
+    with (
+        (out_dir / 'executor_rollouts.jsonl').open('w', encoding='utf-8', newline='\n') as fh_exec,
+        (out_dir / 'opsd_twins.jsonl').open('w', encoding='utf-8', newline='\n') as fh_opsd,
+        (out_dir / 'executor_teacher_distill_traces.jsonl').open('w', encoding='utf-8', newline='\n') as fh_teacher,
+    ):
+        for row in _iter_jsonl(exec_path):
+            if _is_excluded(row, excluded):
+                dropped_excluded += 1
+                continue
+            prov = dict(row.get('provenance') or {})
+            raw_turns = row.get('trajectory') or []
+            turns, exact_cnt = _build_rollout_turns(raw_turns, root_call_id=row.get('callId'))
+            exact_id_turns_total += exact_cnt
+            cs_meta = _call_store_summary(prov.get('callStoreDir'), row.get('callId'))
+            rollout = {
+                'schema': 'natlang.rollout/1',
+                'source_schema': row.get('schema', 'natlang.train.executor/v1'),
+                'episode_id': row['attemptId'],
+                'task_id': row['taskId'],
+                'workflow_id': row.get('taskFamily') or row.get('domain') or 'living-domain',
+                'group': row['taskId'],
+                'source_group': row.get('sourceGroup') or row['taskId'],
+                'domain': row.get('domain'),
+                'split': 'train',
+                'attempt_index': int(row.get('attemptIndex', 0)),
+                'paired_with_attempt_id': row.get('pairedWithAttemptId'),
+                'passed': bool(row.get('passed')),
+                'reward': float(row.get('reward', 0.0)),
+                'episode_val_score': float(row.get('reward', 0.0)),
+                'critical_failure': bool(row.get('criticalFailure', False)),
+                'stronger_model_assisted': bool(row.get('strongerModelAssisted', False)),
+                'compiled_hit': bool(row.get('compiledHit', False)),
+                'model_id': row.get('modelId'),
+                'call_id': row.get('callId'),
+                'mounted_packages': list(row.get('mountedPackages') or ()),
+                'exercised_capabilities': list(row.get('exercisedCapabilities') or ()),
+                'turns': turns,
+                'execution_graph': list(row.get('executionGraph') or ()),
+                'exact_id_turns': exact_cnt,
+                'verifier_summary': row.get('verifierSummary', ''),
+                'workspace_diff': row.get('workspaceDiff', ''),
+                'milestones': list(row.get('milestones') or ()),
+                'provenance': prov,
+                **({'call_store_row': cs_meta} if cs_meta else {}),
+            }
+            fh_exec.write(json.dumps(rollout, ensure_ascii=False) + '\n')
+            counts['executor_rollouts'] += 1
 
-        # 2. OPSD Verifier-Diff Twins for failed initial attempts (answers strictly withheld!)
-        if int(row.get('attemptIndex', 0)) == 0 and not bool(row.get('passed')):
-            facts: list[dict[str, str]] = []
-            vs = _sanitize_diagnostic_text(row.get('verifierSummary', ''))
-            if vs:
-                facts.append({'kind': 'attempt_feedback', 'text': f'Verifier failure on initial attempt: {vs}'})
-            ms = row.get('milestones') or []
-            if ms:
-                ms_txt = ', '.join(f"{m.get('name')}:{m.get('status')}" for m in ms if isinstance(m, Mapping))
-                if ms_txt:
-                    facts.append({'kind': 'attempt_feedback', 'text': f'Observed milestones before failure: {ms_txt}'})
-            arch = arch_by_failed.get(str(row['attemptId']))
-            if arch and arch.get('admitted') and not arch.get('criticalFailure'):
-                dec = _sanitize_diagnostic_text(arch.get('decisionSummary', ''))
+            # 2. OPSD Verifier-Diff Twins for failed initial attempts (answers strictly withheld!)
+            if int(row.get('attemptIndex', 0)) == 0 and not bool(row.get('passed')):
+                facts: list[dict[str, str]] = []
+                vs = _sanitize_diagnostic_text(row.get('verifierSummary', ''))
+                if vs:
+                    facts.append({'kind': 'attempt_feedback', 'text': f'Verifier failure on initial attempt: {vs}'})
+                ms = row.get('milestones') or []
+                if ms:
+                    ms_txt = ', '.join(f"{m.get('name')}:{m.get('status')}" for m in ms if isinstance(m, Mapping))
+                    if ms_txt:
+                        facts.append({'kind': 'attempt_feedback', 'text': f'Observed milestones before failure: {ms_txt}'})
+                dec = arch_diag_by_failed.get(str(row['attemptId']))
                 if dec:
                     facts.append({'kind': 'decisive', 'text': f'Structural domain diagnosis: {dec}'})
 
-            retry = retry_by_initial.get(str(row['attemptId']))
-            retry_verified = bool(retry and retry.get('passed') and not retry.get('criticalFailure'))
-            if retry_verified:
-                paired_repairs += 1
-            retry_turns = _build_rollout_turns(retry.get('trajectory') or [], root_call_id=retry.get('callId'))[0] if retry_verified and retry else []
+                retry = retry_by_initial.get(str(row['attemptId']))
+                retry_verified = retry is not None
+                if retry_verified:
+                    counts['paired_verified_repairs'] += 1
+                retry_turns = (
+                    _build_rollout_turns(retry['trajectory'], root_call_id=retry.get('callId'))[0]
+                    if retry_verified and retry
+                    else []
+                )
 
-            if facts and (turns or vs):
-                opsd_twins.append(
-                    {
+                if facts and (turns or vs):
+                    twin = {
                         'schema': 'natlang.opsd-evolve-twin/1',
                         'task_id': row['taskId'],
                         'source_group': row.get('sourceGroup') or row['taskId'],
@@ -375,60 +399,57 @@ def convert_evolve_exports(
                         ],
                         'provenance': prov,
                     }
-                )
+                    fh_opsd.write(json.dumps(twin, ensure_ascii=False) + '\n')
+                    counts['opsd_twins'] += 1
 
-    # 3. Architect Segmented Distillation traces (`tinker_segmented_distill.py` native format)
-    #    + Teacher Executor demonstrations on verified Architect codebases (for LFM3 segmented RL/SFT!)
-    executor_teacher_distill: list[dict[str, Any]] = []
-    for row in exec_rows:
-        if _is_excluded(row, excluded):
-            continue
-        if not row.get('passed') or row.get('criticalFailure'):
-            continue
-        if not (row.get('teacherDemonstration') or row.get('strongerModelAssisted')):
-            continue
-        raw_turns = row.get('trajectory') or []
-        turns, exact_cnt = _build_rollout_turns(raw_turns, root_call_id=row.get('callId'))
-        if not turns:
-            continue
-        tools = list(turns[0].get('tools') or ())
-        executor_teacher_distill.append(
-            {
-                'schema': 'natlang.rollout/1',
-                'source_schema': row.get('schema', 'natlang.train.executor/v1'),
-                'episode_id': row['attemptId'],
-                'workflow_id': f"{row.get('domain', 'domain')}:{row.get('taskFamily') or row['taskId']}",
-                'task_id': row['taskId'],
-                'source_group': row.get('sourceGroup') or row['taskId'],
-                'split': 'train',
-                'passed': True,
-                'timed_out': False,
-                'episode_val_score': float(row.get('reward', 1.0)),
-                'teacher_model_id': row.get('modelId'),
-                'paired_with_attempt_id': row.get('pairedWithAttemptId'),
-                'mounted_packages': list(row.get('mountedPackages') or ()),
-                'tools': tools,
-                'turns': turns,
-                'execution_graph': list(row.get('executionGraph') or ()),
-                'exact_id_turns': exact_cnt,
-                'provenance': dict(row.get('provenance') or {}),
-            }
-        )
+            # 3a. Teacher Executor demonstrations on verified Architect codebases (for LFM3/Inkling segmented distill)
+            if (
+                row.get('passed')
+                and not row.get('criticalFailure')
+                and (row.get('teacherDemonstration') or row.get('strongerModelAssisted'))
+                and turns
+            ):
+                tools = list(turns[0].get('tools') or ())
+                teacher_row = {
+                    'schema': 'natlang.rollout/1',
+                    'source_schema': row.get('schema', 'natlang.train.executor/v1'),
+                    'episode_id': row['attemptId'],
+                    'workflow_id': f"{row.get('domain', 'domain')}:{row.get('taskFamily') or row['taskId']}",
+                    'task_id': row['taskId'],
+                    'source_group': row.get('sourceGroup') or row['taskId'],
+                    'split': 'train',
+                    'passed': True,
+                    'timed_out': False,
+                    'episode_val_score': float(row.get('reward', 1.0)),
+                    'teacher_model_id': row.get('modelId'),
+                    'paired_with_attempt_id': row.get('pairedWithAttemptId'),
+                    'mounted_packages': list(row.get('mountedPackages') or ()),
+                    'tools': tools,
+                    'turns': turns,
+                    'execution_graph': list(row.get('executionGraph') or ()),
+                    'exact_id_turns': exact_cnt,
+                    'provenance': prov,
+                }
+                fh_teacher.write(json.dumps(teacher_row, ensure_ascii=False) + '\n')
+                counts['executor_teacher_distill_traces'] += 1
 
-    architect_distill: list[dict[str, Any]] = []
-    for row in arch_rows:
-        if _is_excluded(row, excluded):
-            dropped_excluded += 1
-            continue
-        if not row.get('admitted') or row.get('criticalFailure'):
-            continue
-        raw_turns = row.get('trajectory') or []
-        turns, exact_cnt = _build_rollout_turns(raw_turns, root_call_id=row.get('callId'))
-        if not turns:
-            continue
-        tools = list(turns[0].get('tools') or ())
-        architect_distill.append(
-            {
+    counts['executor_exact_id_turns'] = exact_id_turns_total
+    retry_by_initial.clear()
+
+    # 3b. Architect Segmented Distillation traces (`tinker_segmented_distill.py` native format)
+    with (out_dir / 'architect_distill_traces.jsonl').open('w', encoding='utf-8', newline='\n') as fh_arch:
+        for row in _iter_jsonl(arch_path):
+            if _is_excluded(row, excluded):
+                dropped_excluded += 1
+                continue
+            if not row.get('admitted') or row.get('criticalFailure'):
+                continue
+            raw_turns = row.get('trajectory') or []
+            turns, exact_cnt = _build_rollout_turns(raw_turns, root_call_id=row.get('callId'))
+            if not turns:
+                continue
+            tools = list(turns[0].get('tools') or ())
+            arch_out = {
                 'schema': 'natlang.rollout/1',
                 'source_schema': row.get('schema', 'natlang.train.architect/v1'),
                 'episode_id': row['attemptId'],
@@ -452,20 +473,20 @@ def convert_evolve_exports(
                 'exact_id_turns': exact_cnt,
                 'provenance': dict(row.get('provenance') or {}),
             }
-        )
+            fh_arch.write(json.dumps(arch_out, ensure_ascii=False) + '\n')
+            counts['architect_distill_traces'] += 1
 
     # 4a. Scoped KB curation rows (`hkb_bridge.py` scope-checked & exclusion-cleared)
-    kb_out: list[dict[str, Any]] = []
-    for row in kb_rows:
-        if _is_excluded(row, excluded, allow_unassigned_split=True):
-            dropped_excluded += 1
-            continue
-        scope = str(row.get('scope') or '')
-        if not SCOPE_RE.fullmatch(scope):
-            dropped_excluded += 1
-            continue
-        kb_out.append(
-            {
+    with (out_dir / 'kb_curation_rows.jsonl').open('w', encoding='utf-8', newline='\n') as fh_kb:
+        for row in _iter_jsonl(kb_path):
+            if _is_excluded(row, excluded, allow_unassigned_split=True):
+                dropped_excluded += 1
+                continue
+            scope = str(row.get('scope') or '')
+            if not SCOPE_RE.fullmatch(scope):
+                dropped_excluded += 1
+                continue
+            kb_item = {
                 'schema': 'natlang.hkb-curation-row/1',
                 'domain': row.get('domain'),
                 'action': row.get('action'),
@@ -488,20 +509,20 @@ def convert_evolve_exports(
                 'uses': row.get('uses'),
                 'reason': row.get('reason'),
             }
-        )
+            fh_kb.write(json.dumps(kb_item, ensure_ascii=False) + '\n')
+            counts['kb_curation_rows'] += 1
 
     # 4b. Adaptation meta-learner rows
-    adapt_out: list[dict[str, Any]] = []
-    for row in adapt_rows:
-        if _is_excluded(row, excluded):
-            dropped_excluded += 1
-            continue
-        before_s = float(row.get('beforeScore', 0.0) or 0.0)
-        after_s = float(row.get('afterScore', 0.0) or 0.0)
-        before_t = row.get('beforeCostTokens')
-        after_t = row.get('afterCostTokens')
-        adapt_out.append(
-            {
+    with (out_dir / 'adaptation_meta_rows.jsonl').open('w', encoding='utf-8', newline='\n') as fh_adapt:
+        for row in _iter_jsonl(adapt_path):
+            if _is_excluded(row, excluded):
+                dropped_excluded += 1
+                continue
+            before_s = float(row.get('beforeScore', 0.0) or 0.0)
+            after_s = float(row.get('afterScore', 0.0) or 0.0)
+            before_t = row.get('beforeCostTokens')
+            after_t = row.get('afterCostTokens')
+            adapt_item = {
                 'schema': 'natlang.adaptation-meta/1',
                 'domain': row.get('domain'),
                 'task_id': row.get('taskId'),
@@ -520,20 +541,8 @@ def convert_evolve_exports(
                 'admitted': bool(row.get('admitted')),
                 'provenance': dict(row.get('provenance') or {}),
             }
-        )
-
-    def _write_jsonl(name: str, items: Sequence[Mapping[str, Any]]) -> None:
-        (out_dir / name).write_text(
-            ''.join(json.dumps(item, ensure_ascii=False) + '\n' for item in items),
-            encoding='utf-8',
-        )
-
-    _write_jsonl('executor_rollouts.jsonl', executor_rollouts)
-    _write_jsonl('executor_teacher_distill_traces.jsonl', executor_teacher_distill)
-    _write_jsonl('opsd_twins.jsonl', opsd_twins)
-    _write_jsonl('architect_distill_traces.jsonl', architect_distill)
-    _write_jsonl('kb_curation_rows.jsonl', kb_out)
-    _write_jsonl('adaptation_meta_rows.jsonl', adapt_out)
+            fh_adapt.write(json.dumps(adapt_item, ensure_ascii=False) + '\n')
+            counts['adaptation_meta_rows'] += 1
 
     summary = {
         'schema': 'natlang.evolve-conversion-summary/1',
@@ -542,16 +551,7 @@ def convert_evolve_exports(
         'exclusion_sources': excl_sources,
         'exclusion_count': len(excluded),
         'dropped_excluded_or_non_train': dropped_excluded,
-        'counts': {
-            'executor_rollouts': len(executor_rollouts),
-            'executor_teacher_distill_traces': len(executor_teacher_distill),
-            'executor_exact_id_turns': exact_id_turns_total,
-            'opsd_twins': len(opsd_twins),
-            'paired_verified_repairs': paired_repairs,
-            'architect_distill_traces': len(architect_distill),
-            'kb_curation_rows': len(kb_out),
-            'adaptation_meta_rows': len(adapt_out),
-        },
+        'counts': counts,
     }
     (out_dir / 'conversion_summary.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
     return summary

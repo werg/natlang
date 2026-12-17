@@ -275,3 +275,70 @@ def test_read_jsonl_preserves_unicode_line_separators(tmp_path: Path):
     )
     summary = convert_evolve_exports(in_dir=in_dir, out_dir=out_dir)
     assert summary['counts']['executor_rollouts'] == 1
+
+
+def test_tinker_token_only_delta_compaction_roundtrip(tmp_path: Path):
+    from natlang_neuralese.rl.task_rollouts import expand_captures
+
+    base = list(range(10, 110))
+    compact_traj = [
+        {
+            'phase': 'action',
+            'invocation_id': 'inv-1',
+            'context': [{'role': 'user', 'content': 'step 0'}],
+            'tools_offered': [],
+            'assistant': {'content': 'a0', 'calls': []},
+            'model_response': {
+                'rl_sampling': {
+                    'schema': 'natlang.tinker-rl-capture/v1',
+                    'prompt': [{'kind': 'tokens', 'token_ids': [*base, 900]}],
+                    'samples': [{'token_id': 11, 'logprob': -0.2}],
+                }
+            },
+        },
+        {
+            'phase': 'action',
+            'invocation_id': 'inv-1',
+            'context': [{'role': 'user', 'content': 'step 1'}],
+            'tools_offered': [],
+            'assistant': {'content': 'a1', 'calls': []},
+            'model_response': {
+                'rl_sampling': {
+                    'schema': 'natlang.tinker-rl-capture/v1',
+                    'prompt': [{'kind': 'tokens_delta', 'turn': 0, 'keep': 101, 'token_ids': [11, 901]}],
+                    'samples': [{'token_id': 12, 'logprob': -0.3}],
+                }
+            },
+        },
+    ]
+    expanded = expand_captures(compact_traj)
+    assert expanded[0]['model_response']['rl_sampling']['prompt_ids'] == [*base, 900]
+    assert expanded[1]['model_response']['rl_sampling']['prompt'][0] == {
+        'kind': 'tokens',
+        'token_ids': [*base, 900, 11, 901],
+    }
+    assert expanded[1]['model_response']['rl_sampling']['prompt_ids'] == [*base, 900, 11, 901]
+
+    in_dir = tmp_path / 'in_delta'
+    out_dir = tmp_path / 'out_delta'
+    in_dir.mkdir()
+    (in_dir / 'executor_trajectories.jsonl').write_text(
+        json.dumps({
+            'schema': 'natlang.train.executor/v1',
+            'taskId': 'task-delta',
+            'sourceGroup': 'grp-delta',
+            'split': 'train',
+            'attemptId': 'a0',
+            'attemptIndex': 0,
+            'passed': True,
+            'reward': 1.0,
+            'prompt': 'hi',
+            'trajectory': compact_traj,
+        }) + '\n',
+        encoding='utf-8',
+    )
+    summary = convert_evolve_exports(in_dir=in_dir, out_dir=out_dir)
+    assert summary['counts']['executor_exact_id_turns'] == 2
+    row = json.loads((out_dir / 'executor_rollouts.jsonl').read_text(encoding='utf-8').splitlines()[0])
+    assert row['turns'][1]['prompt_token_ids'] == [*base, 900, 11, 901]
+    assert row['turns'][1]['completion_token_ids'] == [12]

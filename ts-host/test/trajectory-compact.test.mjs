@@ -27,3 +27,38 @@ test('compactCaptures stores prompt deltas against the longest earlier prefix an
   topK.model_response.rl_sampling.samples[0].top_k = { ids: 'AA==', logps: 'AA==' };
   assert.deepEqual(compactCaptures([topK])[0], topK, 'top-k receipts stay as recorded');
 });
+
+test('compactCaptures delta-compacts token-only Tinker RL captures and strips duplicate prompt_ids', () => {
+  const base = Array.from({ length: 100 }, (_, i) => i + 10);
+  const t0 = {
+    phase: 'action',
+    invocation_id: 'inv-1',
+    model_response: {
+      rl_sampling: {
+        schema: 'natlang.tinker-rl-capture/v1',
+        prompt: [{ kind: 'tokens', token_ids: [...base, 900] }],
+        prompt_ids: [...base, 900],
+        samples: [{ token_id: 11, logprob: -0.2 }],
+      },
+    },
+  };
+  const t1 = {
+    phase: 'action',
+    invocation_id: 'inv-1',
+    model_response: {
+      rl_sampling: {
+        schema: 'natlang.tinker-rl-capture/v1',
+        prompt: [{ kind: 'tokens', token_ids: [...base, 900, 11, 901] }],
+        prompt_ids: [...base, 900, 11, 901],
+        samples: [{ token_id: 12, logprob: -0.3 }],
+      },
+    },
+  };
+  const compact = compactCaptures([t0, t1]);
+  assert.equal(compact[0].model_response.rl_sampling.prompt_ids, undefined);
+  assert.deepEqual(compact[0].model_response.rl_sampling.prompt, [{ kind: 'tokens', token_ids: [...base, 900] }]);
+  assert.equal(compact[1].model_response.rl_sampling.prompt_ids, undefined);
+  assert.deepEqual(compact[1].model_response.rl_sampling.prompt, [
+    { kind: 'tokens_delta', turn: 0, keep: 101, token_ids: [11, 901] },
+  ]);
+});
