@@ -103,6 +103,84 @@ def render_oai_request_to_inkling(
     return mi, ids, parser
 
 
+def _parse_inkling_raw_text_fallback(text: str) -> dict[str, Any] | None:
+    """Fallback parser for Inkling channel blocks when ``tml_renderers`` rejects minor syntax drift.
+
+    Handles outputs like ``<|message_model|><|content_thinking|>...<|end_message|><|message_model|>return_result
+    <|content_invoke_tool_json|>{"name":"return_result","args":{...}}<|end_message|><|content_model_end_sampling|>``
+    where a tool-name prefix or ``"args"`` key causes strict renderer parsing to raise and otherwise leak raw
+    special tokens into ``content`` with zero ``tool_calls``.
+    """
+    if '<|message_model|>' not in text and '<|content_invoke_tool_json|>' not in text and '<|content_thinking|>' not in text:
+        return None
+    cleaned = text.replace('<|content_model_end_sampling|>', '')
+    raw_blocks = re.split(r'<\|message_model\|>', cleaned)
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+
+    for blk in raw_blocks:
+        seg = blk.split('<|end_message|>', 1)[0]
+        if not seg.strip():
+            continue
+        if '<|content_thinking|>' in seg:
+            body = seg.split('<|content_thinking|>', 1)[1].strip()
+            if body:
+                reasoning_parts.append(body)
+            continue
+        if '<|content_invoke_tool_json|>' in seg:
+            prefix, payload_raw = seg.split('<|content_invoke_tool_json|>', 1)
+            payload_str = payload_raw.strip()
+            try:
+                obj = json.loads(payload_str)
+            except Exception:
+                # Try balanced JSON object slice in case trailing garbage appeared.
+                start = payload_str.find('{')
+                end = payload_str.rfind('}')
+                if start >= 0 and end > start:
+                    try:
+                        obj = json.loads(payload_str[start:end + 1])
+                    except Exception:
+                        obj = None
+                else:
+                    obj = None
+            if isinstance(obj, dict):
+                name = str(obj.get('name') or prefix.strip() or '').strip()
+                if 'arguments' in obj:
+                    raw_args = obj['arguments']
+                elif 'args' in obj:
+                    raw_args = obj['args']
+                elif 'parameters' in obj:
+                    raw_args = obj['parameters']
+                else:
+                    raw_args = {k: v for k, v in obj.items() if k != 'name'}
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                if name:
+                    tool_calls.append({
+                        'id': f'call_inkling_fb_{len(tool_calls) + 1}',
+                        'type': 'function',
+                        'function': {'name': name, 'arguments': args_str},
+                    })
+                    continue
+        if '<|content_text|>' in seg:
+            body = seg.split('<|content_text|>', 1)[1].strip()
+            if body:
+                content_parts.append(body)
+            continue
+        stripped = re.sub(r'<\|[^|]+\|>', '', seg).strip()
+        if stripped:
+            content_parts.append(stripped)
+
+    if not reasoning_parts and not content_parts and not tool_calls:
+        return None
+    merged: dict[str, Any] = {'role': 'assistant', 'content': '\n'.join(content_parts) if content_parts else None}
+    if reasoning_parts:
+        merged['reasoning_content'] = '\n'.join(reasoning_parts)
+    if tool_calls:
+        merged['tool_calls'] = tool_calls
+    return merged
+
+
 def parse_inkling_tokens_to_oai_message(
     comp_tokens: Sequence[int],
     parser: Any,
@@ -133,10 +211,14 @@ def parse_inkling_tokens_to_oai_message(
                 merged['content'] = '\n'.join(content_parts)
             if tool_calls:
                 merged['tool_calls'] = tool_calls
-            return merged
+            if tool_calls or not any('<|content_invoke_tool_json|>' in p for p in content_parts):
+                return merged
     except Exception:
         pass
     text = tokenizer.decode([int(t) for t in comp_tokens]) if hasattr(tokenizer, 'decode') else ''
+    fb = _parse_inkling_raw_text_fallback(text)
+    if fb is not None:
+        return fb
     return {'role': 'assistant', 'content': text}
 
 

@@ -726,7 +726,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     api_key = load_tinker_api_key()
     model_id = str(args.model or TINKER_FREE_MODEL)
     sc = tinker.ServiceClient(api_key=api_key)
-    rc = tinker.RestClient(api_key=api_key) if hasattr(tinker, 'RestClient') else None
+    try:
+        rc = tinker.RestClient(api_key=api_key) if hasattr(tinker, 'RestClient') else None
+    except Exception:
+        rc = None
     if args.resume_state:
         tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
     else:

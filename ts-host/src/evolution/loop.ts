@@ -477,8 +477,17 @@ export async function runLivingEvolutionStep(options: {
     let sanityCheckRan = false;
     let strongerModelUsed = Boolean(initialRun.strongerModelAssisted);
 
-    // 2. Transactional Architect intervention (ONLY on cleared trainable tasks)
-    if (!initialPassed && elig.canLearn && options.architect) {
+    // 2. Transactional Architect intervention (ONLY on cleared trainable tasks; skip pure sandbox/OS blocks)
+    const initialTraceLower = (initialRun.traceSummary ?? '').toLowerCase();
+    const isEnvironmentBlocked =
+      initialTraceLower.includes('quiesced: blocked:') &&
+      (initialTraceLower.includes('not installed') ||
+        initialTraceLower.includes('cannot be installed') ||
+        initialTraceLower.includes('missing from the sandbox') ||
+        initialTraceLower.includes('not available in the sandbox') ||
+        initialTraceLower.includes('no sudo') ||
+        initialTraceLower.includes('temporary failure in name resolution'));
+    if (!initialPassed && elig.canLearn && options.architect && !isEnvironmentBlocked) {
       const candidateDomainRoot = mkdtempSync(join(tmpdir(), 'natlang-candidate-domain-'));
       cpSync(domainRoot, candidateDomainRoot, {
         recursive: true,

@@ -1775,3 +1775,29 @@ def test_authored_case_verifier_keeps_only_student_captures(tmp_path, monkeypatc
     task['student_train_cases'][0]['source_groups'] = ['held']
     with pytest.raises(ValueError, match='separate IDs'):
         run(task, 'return 1', tmp_path, proxy, 1, collect_student=True)
+
+
+def test_parse_inkling_tokens_fallback_handles_recipient_prefix_and_args():
+    raw = (
+        '<|message_model|><|content_thinking|>Already verified.<|end_message|>'
+        '<|message_model|>return_result<|content_invoke_tool_json|>'
+        '{"name":"return_result","args":{"status":"success","value":{"summary":"Done"}}}'
+        '<|end_message|><|content_model_end_sampling|>'
+    )
+
+    class BrokenParser:
+        def parse_tokens(self, _tokens):
+            raise ValueError('unexpected recipient prefix before content_invoke_tool_json')
+
+    class FakeTokenizer:
+        def decode(self, _tokens):
+            return raw
+
+    msg = trl.parse_inkling_tokens_to_oai_message([1, 2, 3], BrokenParser(), FakeTokenizer())
+    assert msg['role'] == 'assistant'
+    assert msg['reasoning_content'] == 'Already verified.'
+    assert msg['content'] is None
+    assert len(msg['tool_calls']) == 1
+    tc = msg['tool_calls'][0]
+    assert tc['function']['name'] == 'return_result'
+    assert json.loads(tc['function']['arguments']) == {'status': 'success', 'value': {'summary': 'Done'}}
