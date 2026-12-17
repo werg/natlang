@@ -552,12 +552,26 @@ def run_segmented_distill_loop(
     grad_clip_norm: float = 1.0,
     rl_loss_fn: str = 'gspo',
     save_every: int = 10,
+    rest_client: Any | None = None,
+    init_sampler_path: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run live Stage 2 segmented teacher-likelihood RL over ``segments`` with sampler refresh & telemetry."""
     if not segments:
         return []
     work_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = work_dir / 'segmented_distill_metrics.jsonl'
+    prev_sampler_path: str | None = init_sampler_path
+    prev_state_path: str | None = None
+
+    def _prune(old_path: str | None) -> None:
+        if not old_path or rest_client is None:
+            return
+        try:
+            fut = rest_client.delete_checkpoint_from_tinker_path(old_path)
+            if hasattr(fut, 'result'):
+                fut.result()
+        except Exception:
+            pass
     cur_sampler = sampling_client
     history: list[dict[str, Any]] = []
     cursor = 0
@@ -634,9 +648,15 @@ def run_segmented_distill_loop(
             sampler_path = (s_fut.result() if hasattr(s_fut, 'result') else s_fut).path
             c_fut = service_client.create_sampling_client(model_path=sampler_path)
             cur_sampler = c_fut.result() if hasattr(c_fut, 'result') else c_fut
-            if int(save_every) > 0 and step % int(save_every) == 0:
+            if prev_sampler_path and prev_sampler_path != sampler_path:
+                _prune(prev_sampler_path)
+            prev_sampler_path = sampler_path
+            if int(save_every) > 0 and (step % int(save_every) == 0 or step == int(steps)):
                 st_fut = training_client.save_state(f'seg-state-{step:06d}')
                 state_path = (st_fut.result() if hasattr(st_fut, 'result') else st_fut).path
+                if prev_state_path and prev_state_path != state_path:
+                    _prune(prev_state_path)
+                prev_state_path = state_path
 
         row = {
             'step': step,
@@ -706,6 +726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     api_key = load_tinker_api_key()
     model_id = str(args.model or TINKER_FREE_MODEL)
     sc = tinker.ServiceClient(api_key=api_key)
+    rc = tinker.RestClient(api_key=api_key) if hasattr(tinker, 'RestClient') else None
     if args.resume_state:
         tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
     else:
@@ -734,6 +755,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         lambda_echo=float(args.lambda_echo),
         lr=float(args.lr),
         save_every=int(args.save_every),
+        rest_client=rc,
+        init_sampler_path=init_sampler_path,
     )
     print(json.dumps({'audit': summary, 'steps_completed': len(hist), 'last': hist[-1] if hist else None}, indent=2, sort_keys=True))
     return 0
