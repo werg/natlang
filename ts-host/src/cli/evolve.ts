@@ -82,6 +82,13 @@ function takeBool(args: string[], flag: string): boolean {
   return true;
 }
 
+function assertNoUnknownFlags(args: string[], sub: string): void {
+  const unknown = args.find((arg) => arg.startsWith('-'));
+  if (!unknown) return;
+  const hint = unknown === '--executor-profile' ? '; use --profile for the executor profile' : '';
+  throw usageError(`unknown flag "${unknown}" for natlang evolve ${sub}${hint}`);
+}
+
 function resolveExclusions(domainRoot: string, explicitPath?: string): Set<string> {
   const out = new Set<string>();
   const defaultPath = join(domainRoot, '.natlang', 'exclusions.json');
@@ -103,6 +110,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
   const asJson = takeBool(args, '--json');
 
   if (sub === 'inspect') {
+    assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
     const packages = discoverDomainPackages(domainRoot);
     const graph = loadCapabilityGraph(domainRoot);
@@ -160,6 +168,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const domain = takeFlag(args, '--domain');
     const text = takeFlag(args, '--text');
     const tags = takeMultiFlag(args, '--tag');
+    assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
     const packages = discoverDomainPackages(domainRoot);
     const files = workspace ? listRelativeFiles(workspace) : [];
@@ -201,6 +210,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const sandbox = takeFlag(args, '--sandbox') as 'git' | 'docker' | undefined;
     const image = takeFlag(args, '--image');
     const exclusionsPath = takeFlag(args, '--exclusions');
+    assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
     const rawTasks = JSON.parse(readFileSync(resolve(tasksPath), 'utf8')) as DomainTaskSpec[];
@@ -253,6 +263,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const architectProvider = takeFlag(args, '--architect-provider');
     const architectModel = takeFlag(args, '--architect-model');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
+    assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
     const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
@@ -326,6 +337,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const rlCapture = takeBool(args, '--rl-capture');
     const executorTempStr = takeFlag(args, '--executor-temperature');
     const outDir = takeFlag(args, '--out');
+    assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
 
@@ -594,7 +606,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const callStoreDir = takeFlag(args, '--call-store');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
     const maxTasksStr = takeFlag(args, '--max-tasks');
+    const rlCapture = takeBool(args, '--rl-capture');
     const outDir = takeFlag(args, '--out');
+    assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
     const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
@@ -617,6 +631,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(refProfile ? { profile: refProfile } : { provider: refProvider, model: refModel }),
       ...(callStoreDir ? { callStoreDir } : {}),
       ...(maxSecondsStr ? { maxSeconds: Number(maxSecondsStr) } : { maxSeconds: 120 }),
+      ...(rlCapture ? { rlCapture: true } : {}),
       temperature: 0.2,
     });
 
