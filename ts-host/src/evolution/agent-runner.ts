@@ -69,11 +69,15 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
   compiledHit: boolean;
   rootCallId?: string;
   calledProcedures: string[];
+  retrievedKbIds: string[];
+  appliedKbIds: string[];
 } {
   let tokens = 0;
   let turns = 0;
   let compiledHit = false;
   const calledProcedures = new Set<string>();
+  const retrievedKbIds = new Set<string>();
+  const appliedKbIds = new Set<string>();
   for (const tr of traces) {
     if (
       tr.name
@@ -92,6 +96,13 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
         turns += 1;
       } else if (ev.kind === 'crisp_fast_path' || (ev.kind === 'decision_readout' && ev.fast_path === true)) {
         compiledHit = true;
+      } else if (ev.kind === 'experience_kb') {
+        if (Array.isArray(ev.retrieved_ids)) {
+          for (const id of ev.retrieved_ids) if (typeof id === 'string' && id) retrievedKbIds.add(id);
+        }
+        if (Array.isArray(ev.applied_ids)) {
+          for (const id of ev.applied_ids) if (typeof id === 'string' && id) appliedKbIds.add(id);
+        }
       }
     }
   }
@@ -102,6 +113,8 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
     compiledHit,
     ...(rootTrace?.callId ? { rootCallId: rootTrace.callId } : {}),
     calledProcedures: [...calledProcedures],
+    retrievedKbIds: [...retrievedKbIds],
+    appliedKbIds: [...appliedKbIds],
   };
 }
 
@@ -682,6 +695,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         tokens: stats.tokens,
         compiledHit: stats.compiledHit,
         exercisedCapabilities: exercised,
+        ...(stats.retrievedKbIds.length ? { retrievedKbIds: stats.retrievedKbIds } : {}),
+        ...(stats.appliedKbIds.length ? { appliedKbIds: stats.appliedKbIds } : {}),
         actions,
         ...(trajectory.length ? { trajectory } : {}),
         ...(executionGraph.length ? { executionGraph } : {}),
@@ -912,27 +927,30 @@ export function createNatlangDomainArchitect(
           ...(task.sourceGroup ? { sourceGroups: [task.sourceGroup] } : {}),
         });
         // Immediately tell the Architect whether the newly added KB lesson will actually be retrieved
-        // for this task under the live broad-scope similarity gate (minSimilarity=0.14).
-        const saved = store.list().find((e) => e.recordId === res.recordId);
+        // for this task under the live IDF-weighted broad-scope similarity gate (minSimilarity=0.14).
+        const allEntries = store.list();
+        const saved = allEntries.find((e) => e.recordId === res.recordId);
         const hits = saved
-          ? retrieveFromProjectKbEntries([saved], {
+          ? retrieveFromProjectKbEntries(allEntries, {
               query: task.prompt.slice(0, 1200),
               domain: task.domain,
               activePackages: bundle.mountedNames,
-              topK: 1,
+              topK: 8,
             })
           : [];
         const rawHits = saved
-          ? retrieveFromProjectKbEntries([saved], {
+          ? retrieveFromProjectKbEntries(allEntries, {
               query: task.prompt.slice(0, 1200),
               domain: task.domain,
               activePackages: bundle.mountedNames,
-              topK: 1,
+              topK: Math.max(8, allEntries.length),
               minSimilarity: 0,
             })
           : [];
-        const similarityToTask = rawHits[0]?.similarity ?? 0;
-        const willRetrieveOnTask = hits.length > 0;
+        const matchedHit = hits.find((h) => h.recordId === res.recordId);
+        const matchedRaw = rawHits.find((h) => h.recordId === res.recordId);
+        const similarityToTask = matchedRaw?.similarity ?? 0;
+        const willRetrieveOnTask = Boolean(matchedHit);
         return {
           ...res,
           similarityToTask,
@@ -970,6 +988,28 @@ export function createNatlangDomainArchitect(
         | undefined;
       const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
       const signal = maxSeconds ? AbortSignal.timeout(maxSeconds * 1000) : undefined;
+      const priorsPath = join(candidateDomainRoot, '.natlang', 'adaptation-priors.json');
+      let priorsBlock = '';
+      if (existsSync(priorsPath)) {
+        try {
+          const priors = JSON.parse(readFileSync(priorsPath, 'utf8')) as {
+            summary?: string;
+            methods?: Record<string, { admitted?: number; total?: number; admissionRate?: number; liftPer1kTokens?: number }>;
+          };
+          if (priors.summary) {
+            priorsBlock = `Empirical adaptation priors: ${priors.summary}`;
+          } else if (priors.methods) {
+            const parts = Object.entries(priors.methods).map(
+              ([m, s]) => `${m}: ${s.admitted ?? 0}/${s.total ?? 0} admitted (${Math.round((s.admissionRate ?? 0) * 100)}%)`,
+            );
+            if (parts.length) priorsBlock = `Empirical adaptation priors: ${parts.join(' | ')}`;
+          }
+        } catch { /* ignore malformed priors */ }
+      }
+      const appliedKbBlock = initialRun.appliedKbIds?.length
+        ? `KB records injected during failed attempt: ${initialRun.appliedKbIds.join(', ')} (inspect with kb.list() and REPLACE/MERGE if incomplete or misleading)`
+        : '';
+      const enrichedFeedback = [previousRoundFeedback ?? '', appliedKbBlock, priorsBlock].filter(Boolean).join('\n');
       try {
         out = await acquired.runtime.run(
           () =>
@@ -980,7 +1020,7 @@ export function createNatlangDomainArchitect(
               bundle.mountedNames,
               files,
               initialRun.traceSummary ?? '',
-              previousRoundFeedback ?? '',
+              enrichedFeedback,
             ),
           signal ? { signal } : undefined,
         );

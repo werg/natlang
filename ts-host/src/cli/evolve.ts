@@ -567,6 +567,26 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           consolidations.push(consReport);
         }
       }
+      if (consolidateEvery > 0 && results.length % consolidateEvery === 0) {
+        consolidateDomainWorkspace(domainRoot, {
+          minUses: 2,
+          minLift: 0.25,
+          prune: true,
+          maxLiftToPrune: -0.2,
+          exporter,
+          domain: task.domain,
+        });
+      }
+    }
+    if (results.length > 0 && useArchitect) {
+      consolidateDomainWorkspace(domainRoot, {
+        minUses: 2,
+        minLift: 0.25,
+        prune: true,
+        maxLiftToPrune: -0.2,
+        exporter,
+        domain: results[0]?.domain,
+      });
     }
 
     const criticalFailures = results.filter((r) => r.criticalFailure).length;

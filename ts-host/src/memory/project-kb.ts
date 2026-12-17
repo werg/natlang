@@ -101,7 +101,7 @@ export type GraduateSkillResult = {
   removedFromKb: boolean;
 };
 
-const MAX_HISTORY_SNAPSHOTS = 30;
+const MAX_HISTORY_SNAPSHOTS = 8;
 const DEFAULT_BROAD_SCOPE_MIN_SIMILARITY = 0.14;
 
 const STOP_WORDS = new Set([
@@ -123,22 +123,62 @@ function isBroadScope(scope: ExperienceScope): boolean {
 function tokenize(text: string): string[] {
   return String(text || '')
     .toLowerCase()
-    .split(/[^a-z0-9_]+/)
-    .filter((tok) => tok.length >= 2 && !STOP_WORDS.has(tok));
+    .split(/[^a-z0-9_.-]+/)
+    .flatMap((raw) => {
+      const cleaned = raw.replace(/^[._-]+|[._-]+$/g, '');
+      if (cleaned.length < 2) return [];
+      const parts = cleaned.split(/[._-]+/).filter((p) => p.length >= 2 && !STOP_WORDS.has(p));
+      if (parts.length > 1 && !STOP_WORDS.has(cleaned)) return [cleaned, ...parts];
+      return STOP_WORDS.has(cleaned) ? [] : [cleaned];
+    });
 }
 
-function lexicalSimilarity(query: string, doc: string): number {
+function buildIdfMap(entries: readonly ProjectKbEntry[]): Map<string, number> {
+  const df = new Map<string, number>();
+  const n = Math.max(1, entries.length);
+  for (const entry of entries) {
+    const uniq = new Set(tokenize(entry.text));
+    for (const tok of uniq) {
+      df.set(tok, (df.get(tok) ?? 0) + 1);
+    }
+  }
+  const idf = new Map<string, number>();
+  for (const [tok, count] of df.entries()) {
+    // Smooth BM25-style IDF: rare technical identifiers get ~2.5-4x the weight of generic domain terms.
+    idf.set(tok, 1 + Math.log((n + 1) / (count + 0.5)));
+  }
+  return idf;
+}
+
+function lexicalSimilarity(query: string, doc: string, idf?: ReadonlyMap<string, number>): number {
   const qTokens = tokenize(query);
   const dTokens = tokenize(doc);
   if (!qTokens.length || !dTokens.length) return 0;
   const qSet = new Set(qTokens);
   const dSet = new Set(dTokens);
-  let overlap = 0;
+  const weightOf = (tok: string): number => {
+    const base = idf?.get(tok) ?? 1;
+    // Technical tokens with underscores/hyphens/dots/digits (flags, filenames, config keys) carry extra specificity.
+    const techBoost = /[_.\-0-9]/.test(tok) ? 1.35 : 1;
+    return base * techBoost;
+  };
+  let overlapW = 0;
+  let qNormW = 0;
+  let dNormW = 0;
   for (const tok of qSet) {
-    if (dSet.has(tok)) overlap++;
+    const w = weightOf(tok);
+    qNormW += w * w;
+    if (dSet.has(tok)) overlapW += w * w;
   }
-  const denom = Math.sqrt(qSet.size * dSet.size);
-  return denom > 0 ? Math.min(1, overlap / denom) : 0;
+  for (const tok of dSet) {
+    const w = weightOf(tok);
+    dNormW += w * w;
+  }
+  if (overlapW <= 0 || qNormW <= 0 || dNormW <= 0) return 0;
+  const idfCosine = overlapW / Math.sqrt(qNormW * dNormW);
+  // Document-coverage blend prevents long 4-8 KB task prompts from drowning out short, laser-focused KB lessons.
+  const docCoverage = overlapW / dNormW;
+  return Math.min(1, Math.max(idfCosine, 0.55 * idfCosine + 0.45 * docCoverage));
 }
 
 function cloneEntries(entries: readonly ProjectKbEntry[]): ProjectKbEntry[] {
@@ -194,6 +234,7 @@ export function retrieveFromProjectKbEntries(
   const excludeGroups = new Set((options.excludeSourceGroups ?? []).map(String));
   const topK = Math.max(1, Math.min(32, Math.floor(options.topK ?? 6)));
 
+  const idf = entries.length > 1 ? buildIdfMap(entries) : undefined;
   const scored: RetrievedExperience[] = [];
   for (const entry of entries) {
     if (scopeSet) {
@@ -207,7 +248,7 @@ export function retrieveFromProjectKbEntries(
     if (excludeTasks.size && entry.taskIds.some((id) => excludeTasks.has(id))) continue;
     if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
 
-    const sim = lexicalSimilarity(options.query, entry.text);
+    const sim = lexicalSimilarity(options.query, entry.text, idf);
     const minSim =
       typeof options.minSimilarity === 'number' && Number.isFinite(options.minSimilarity)
         ? Math.max(0, options.minSimilarity)
@@ -523,14 +564,26 @@ export class ProjectKbStore {
   }
 
   recordOutcome(recordId: string, lift: number): boolean {
-    const entry = this.state.entries.find((e) => e.recordId === recordId);
-    if (!entry) return false;
-    const prevUses = entry.uses;
-    entry.uses = prevUses + 1;
-    entry.observedLift = (entry.observedLift * prevUses + lift) / entry.uses;
-    entry.updatedAt = new Date().toISOString();
-    this.save();
-    return true;
+    return this.recordOutcomesBatch([{ recordId, lift }]) > 0;
+  }
+
+  /** Atomically record usage & running-average observedLift for one or more KB records in a single save. */
+  recordOutcomesBatch(updates: ReadonlyArray<{ recordId: string; lift: number }>): number {
+    if (!updates.length) return 0;
+    let updated = 0;
+    const now = new Date().toISOString();
+    for (const item of updates) {
+      if (!Number.isFinite(item.lift)) continue;
+      const entry = this.state.entries.find((e) => e.recordId === item.recordId);
+      if (!entry) continue;
+      const prevUses = entry.uses;
+      entry.uses = prevUses + 1;
+      entry.observedLift = (entry.observedLift * prevUses + item.lift) / entry.uses;
+      entry.updatedAt = now;
+      updated += 1;
+    }
+    if (updated > 0) this.save();
+    return updated;
   }
 
   rollback(): { rolledBack: boolean; reason?: string; entryCount: number; digest: string } {

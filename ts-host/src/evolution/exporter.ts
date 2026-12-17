@@ -197,6 +197,9 @@ export type ExecutorTrajectoryRecord = {
   mountedPackages: string[];
   mountedCapabilities: string[];
   exercisedCapabilities: string[];
+  /** Experience KB record IDs retrieved and actually injected into the prompt during this attempt. */
+  retrievedKbIds?: string[];
+  appliedKbIds?: string[];
   prompt: string;
   output?: unknown;
   actions?: readonly unknown[];

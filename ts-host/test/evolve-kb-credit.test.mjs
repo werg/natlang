@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { openProjectKb } from '../dist/memory/project-kb.js';
+import { consolidateDomainWorkspace, runLivingEvolutionStep } from '../dist/evolution/loop.js';
+
+test('ProjectKbStore IDF retrieval finds narrow technical lesson inside a long noisy prompt and caps history', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'natlang-kb-idf-'));
+  try {
+    const kb = openProjectKb(dir);
+    for (let i = 0; i < 12; i++) {
+      kb.curate({
+        action: 'ADD_NEW',
+        scope: 'pkg:platform-linux-docker',
+        kind: 'repair',
+        text: `Generic python docker config script debugging check ${i}: inspect service file logs and restart server daemon.`,
+      });
+    }
+    const target = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:platform-linux-docker',
+      kind: 'repair',
+      text: 'Nginx worker_rlimit_nofile directive must live at top-level main context outside http block, then run nginx -t.',
+    });
+    assert.ok(kb.historyDepth() <= 8, `history should be capped at 8, got ${kb.historyDepth()}`);
+
+    const longNoisyPrompt =
+      'Please configure the Linux Docker container for our web application. ' +
+      'There are many python scripts, configuration files, logs, tests, and service directories in /app. '.repeat(25) +
+      'Specifically fix nginx so worker_rlimit_nofile is accepted by nginx -t without errors.';
+    const hits = kb.retrieve({
+      query: longNoisyPrompt,
+      domain: 'software-engineering',
+      activePackages: ['platform-linux-docker'],
+      topK: 3,
+    });
+    assert.ok(hits.length >= 1, 'should retrieve the narrow technical lesson despite long prompt');
+    assert.equal(hits[0].recordId, target.recordId);
+    assert.ok(hits[0].similarity >= 0.14);
+
+    // Batch credit assignment updates uses and observedLift in a single atomic save.
+    const updated = kb.recordOutcomesBatch([
+      { recordId: target.recordId, lift: 1.0 },
+      { recordId: target.recordId, lift: 0.5 },
+    ]);
+    assert.equal(updated, 2);
+    const saved = kb.list().find((e) => e.recordId === target.recordId);
+    assert.equal(saved.uses, 2);
+    assert.equal(saved.observedLift, 0.75);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runLivingEvolutionStep credit-assigns applied KB records and consolidateDomainWorkspace graduates/prunes cleanly', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'natlang-evolve-kb-credit-'));
+  const work = mkdtempSync(join(tmpdir(), 'natlang-evolve-work-'));
+  try {
+    writeFileSync(join(work, 'README.md'), '# test repo\n');
+    execFileSync('git', ['init'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: work, stdio: 'ignore' });
+    mkdirSync(join(root, 'packages', 'lang-python'), { recursive: true });
+    writeFileSync(
+      join(root, 'packages', 'lang-python', 'package.json'),
+      JSON.stringify({ id: 'lang-python', domain: 'software-engineering', tags: ['python'], provides: ['py-fix'] }),
+    );
+    writeFileSync(join(root, 'packages', 'lang-python', 'SKILL.md'), '# Python Package\n');
+
+    const kb = openProjectKb(root);
+    const good = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'Always run pytest -q before finishing python refactors.',
+    });
+    const bad = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'Bad misleading hint that causes failures.',
+    });
+    // Pre-seed bad entry with one negative use so one more failed task pushes it over minUses=2 for pruning.
+    kb.recordOutcome(bad.recordId, -0.5);
+
+    const makeTask = (id, pass) => ({
+      id,
+      domain: 'software-engineering',
+      split: 'train',
+      prompt: `Fix python task ${id}`,
+      sourceDir: work,
+      sandbox: 'git',
+      verifierFn: async () => ({ passed: pass, score: pass ? 1 : 0, exitCode: pass ? 0 : 1, stdout: '', stderr: '', summary: pass ? 'ok' : 'fail', durationMs: 1 }),
+    });
+
+    // Passing task applying `good` twice -> uses=2, observedLift=0.5
+    for (const id of ['t-good-1', 't-good-2']) {
+      await runLivingEvolutionStep({
+        domainRoot: root,
+        task: makeTask(id, true),
+        executor: async () => ({ output: 'ok', turns: 1, tokens: 50, appliedKbIds: [good.recordId] }),
+      });
+    }
+    // Failing task applying `bad` -> uses=2, observedLift=-0.375
+    await runLivingEvolutionStep({
+      domainRoot: root,
+      task: makeTask('t-bad-1', false),
+      executor: async () => ({ output: 'err', turns: 1, tokens: 50, appliedKbIds: [bad.recordId] }),
+    });
+
+    const afterStore = openProjectKb(root).list();
+    const goodRec = afterStore.find((e) => e.recordId === good.recordId);
+    const badRec = afterStore.find((e) => e.recordId === bad.recordId);
+    assert.equal(goodRec.uses, 2);
+    assert.ok(goodRec.observedLift > 0.25);
+    assert.equal(badRec.uses, 2);
+    assert.ok(badRec.observedLift <= -0.25);
+
+    const cons1 = consolidateDomainWorkspace(root, { minUses: 2, minLift: 0.25, prune: true, maxLiftToPrune: -0.2 });
+    assert.equal(cons1.graduated.length, 1);
+    assert.equal(cons1.pruned.length, 1);
+    assert.equal(openProjectKb(root).list().some((e) => e.recordId === bad.recordId), false, 'negative-lift KB entry pruned');
+
+    // Second consolidation must not duplicate the `## Graduated Experience` heading.
+    consolidateDomainWorkspace(root, { minUses: 2, minLift: 0.25, prune: true, maxLiftToPrune: -0.2 });
+    const skillText = readFileSync(join(root, 'SKILL.md'), 'utf8');
+    assert.equal(skillText.match(/## Graduated Experience/g)?.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  }
+});

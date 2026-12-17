@@ -1,0 +1,197 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(REPO_ROOT / 'training' / 'neuralese'), str(REPO_ROOT / 'scripts' / 'neuralese_data'), str(REPO_ROOT / 'scripts')):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from evolve_adaptation_pipeline import build_evolve_adaptation_artifacts
+from natlang_neuralese.compiler.hkb_bridge import ScopedExperienceKB
+from tinker_segmented_distill import extract_segments_from_trajectory
+
+
+def test_evolve_adaptation_pipeline_end_to_end(tmp_path: Path):
+    run_dir = tmp_path / 'run-01'
+    conv = run_dir / 'converted'
+    kb_dir = run_dir / 'domain' / '.natlang' / 'kb'
+    conv.mkdir(parents=True)
+    kb_dir.mkdir(parents=True)
+
+    excl = tmp_path / 'exclusions.json'
+    excl.write_text(json.dumps({'excludedIds': ['held_task_99', 'held_grp_99']}), encoding='utf-8')
+
+    # 1. OPSD twins (1 clean train + 1 held-out that must be dropped)
+    twins = [
+        {
+            'schema': 'natlang.opsd-evolve-twin/1',
+            'task_id': 'task_001',
+            'source_group': 'grp_001',
+            'domain': 'software-engineering',
+            'split': 'train',
+            'failed_attempt_id': 'task_001:a0',
+            'verified_retry_attempt_id': 'task_001:a1',
+            'answers_withheld': True,
+            'diagnostic_facts': [
+                {'kind': 'attempt_feedback', 'text': 'Verifier failed: missing --no-cache flag; expected_answer leaked check'},
+                {'kind': 'decisive', 'text': 'Use nginx -t before reload'},
+            ],
+            'student_turns': [
+                {
+                    'turn_index': 0,
+                    'verified': False,
+                    'prompt': [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'fix nginx'}],
+                    'target': {'role': 'assistant', 'content': 'wrong'},
+                    'prompt_token_ids': [1, 2, 3],
+                    'completion_token_ids': [4, 5],
+                }
+            ],
+            'verified_retry_turns': [
+                {
+                    'turn_index': 0,
+                    'verified': True,
+                    'prompt': [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'fix nginx'}],
+                    'target': {'role': 'assistant', 'content': 'fixed', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'bash', 'arguments': '{"command":"nginx -t"}'}}]},
+                    'prompt_token_ids': [1, 2, 3, 6],
+                    'completion_token_ids': [7, 8],
+                }
+            ],
+        },
+        {
+            'schema': 'natlang.opsd-evolve-twin/1',
+            'task_id': 'held_task_99',
+            'source_group': 'grp_ok',
+            'domain': 'software-engineering',
+            'split': 'train',
+            'failed_attempt_id': 'held_task_99:a0',
+            'answers_withheld': True,
+            'diagnostic_facts': [{'kind': 'attempt_feedback', 'text': 'held failure'}],
+            'student_turns': [{'turn_index': 0, 'verified': False, 'prompt_token_ids': [1], 'completion_token_ids': [2]}],
+            'verified_retry_turns': [],
+        },
+    ]
+    (conv / 'opsd_twins.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in twins), encoding='utf-8')
+
+    # 2. KB curation + live store.json (1 good positive-lift, 1 bad negative-lift skipped, 1 held-out skipped)
+    (conv / 'kb_curation_rows.jsonl').write_text(
+        json.dumps({
+            'schema': 'natlang.hkb-curation-row/1',
+            'domain': 'software-engineering',
+            'action': 'ADD',
+            'scope': 'pkg:net-nginx',
+            'record_id': 'kb_good1',
+            'text': 'Always run nginx -t after editing worker_rlimit_nofile.',
+            'task_ids': ['task_001'],
+            'source_groups': ['grp_001'],
+            'uses': 3,
+            'observed_lift': 0.8,
+            'reason': 'verified lift',
+        }) + '\n',
+        encoding='utf-8',
+    )
+    (kb_dir / 'store.json').write_text(
+        json.dumps({
+            'schema': 'natlang.project-kb/1',
+            'updatedAt': '2026-12-17T12:00:00Z',
+            'entries': [
+                {
+                    'recordId': 'kb_good1',
+                    'scope': 'pkg:net-nginx',
+                    'kind': 'repair',
+                    'text': 'Always run nginx -t after editing worker_rlimit_nofile.',
+                    'taskIds': ['task_001'],
+                    'sourceGroups': ['grp_001'],
+                    'weight': 1.0,
+                    'uses': 3,
+                    'observedLift': 0.8,
+                },
+                {
+                    'recordId': 'kb_bad1',
+                    'scope': 'pkg:net-nginx',
+                    'kind': 'repair',
+                    'text': 'Harmful noise that always fails.',
+                    'taskIds': ['task_002'],
+                    'sourceGroups': ['grp_002'],
+                    'weight': 1.0,
+                    'uses': 3,
+                    'observedLift': -0.5,
+                },
+                {
+                    'recordId': 'kb_held1',
+                    'scope': 'pkg:net-nginx',
+                    'kind': 'repair',
+                    'text': 'Heldout contaminated entry.',
+                    'taskIds': ['other'],
+                    'sourceGroups': ['held_grp_99'],
+                    'weight': 1.0,
+                    'uses': 2,
+                    'observedLift': 0.9,
+                },
+            ],
+            'history': [],
+        }),
+        encoding='utf-8',
+    )
+
+    # 3. Adaptation meta rows
+    adapt = [
+        {'split': 'train', 'task_id': 'task_001', 'source_group': 'grp_001', 'method': 'kb', 'admitted': True, 'pass_lift': 1, 'after_cost_tokens': 2000},
+        {'split': 'train', 'task_id': 'task_002', 'source_group': 'grp_002', 'method': 'prompt_refactor', 'admitted': False, 'pass_lift': 0, 'after_cost_tokens': 5000},
+    ]
+    (conv / 'adaptation_meta_rows.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in adapt), encoding='utf-8')
+
+    out_dir = tmp_path / 'out'
+    sync_dom = tmp_path / 'sync-domain'
+    summary = build_evolve_adaptation_artifacts(
+        run_dirs=[run_dir],
+        out_dir=out_dir,
+        exclusion_paths=[excl],
+        sync_priors_to=[sync_dom],
+    )
+
+    c = summary['counts']
+    assert c['opsd_failed_exact_calls'] == 1
+    assert c['opsd_verified_retry_exact_calls'] == 1
+    assert c['opsd_repair_episodes'] == 1
+    assert c['hkb_overlay_entries'] == 1
+    assert c['hkb_skipped_negative_lift'] == 1
+    assert c['librarian_sft_rows'] == 1
+    assert c['adaptation_meta_rows_used'] == 2
+    assert c['dropped_excluded'] >= 2
+
+    # Check OPSD exact-ID invariants + redaction
+    calls = [json.loads(l) for l in (out_dir / 'opsd_privileged_calls.jsonl').read_text().splitlines() if l.strip()]
+    assert [r['verified'] for r in calls] == [False, True]
+    assert '[redacted]' in calls[0]['diagnostic_facts'][0]
+
+    # Check OPSD repair rollout parses cleanly into tinker_segmented_distill segments!
+    ep = json.loads((out_dir / 'opsd_repair_segments.jsonl').read_text().splitlines()[0])
+    segs = extract_segments_from_trajectory(ep, min_val_score=0.5)
+    assert len(segs) == 1
+    assert 'Non-answer diagnostic feedback' in segs[0].history_messages[1]['content']
+
+    # Check HKB SQLite overlay actually contains the positive-lift lesson and excludes negative-lift / held-out!
+    from natlang_neuralese.compiler.hkb_bridge import HeldAdmission
+    from natlang_neuralese.compiler.kb_overlay import default_deterministic_text_encoder
+
+    enc = default_deterministic_text_encoder(key_dim=128, value_dim=256)
+    q_key, _, _ = enc('nginx -t worker_rlimit_nofile')
+    kb = ScopedExperienceKB(
+        out_dir / 'hkb_overlay.sqlite',
+        admission=HeldAdmission(known=frozenset({'task_001'}), excluded=frozenset({'held_task_99'})),
+        readonly=True,
+    )
+    try:
+        hits, _stats = kb.retrieve(q_key, scopes=['pkg:net-nginx'], threshold=0.0, top_k=8)
+        assert [h.record_id for h in hits] == ['kb_good1']
+    finally:
+        kb.close()
+
+    # Check adaptation-priors synced cleanly
+    priors = json.loads((sync_dom / '.natlang' / 'adaptation-priors.json').read_text())
+    assert priors['methods']['kb']['admissionRate'] == 1.0
+    assert priors['methods']['prompt_refactor']['admissionRate'] == 0.0
+    assert 'kb: 1/1 admitted' in priors['summary']

@@ -88,6 +88,9 @@ export type ExecutorRunOutput = {
   compiledHit?: boolean;
   /** Capabilities actually exercised during execution (supplemented by recorded milestones). */
   exercisedCapabilities?: string[];
+  /** Experience KB record IDs retrieved / injected into the prompt during execution. */
+  retrievedKbIds?: string[];
+  appliedKbIds?: string[];
   actions?: readonly unknown[];
   trajectory?: readonly Record<string, unknown>[];
   executionGraph?: readonly Record<string, unknown>[];
@@ -325,6 +328,29 @@ export async function preflightDomainTask(
   }
 }
 
+function recordKbOutcomesAcrossDomain(
+  domainRoot: string,
+  mountedPackageNames: readonly string[],
+  recordIds: readonly string[],
+  lift: number,
+): number {
+  const uniq = [...new Set(recordIds.filter(Boolean))];
+  if (!uniq.length || !Number.isFinite(lift)) return 0;
+  const targets = [
+    domainRoot,
+    ...mountedPackageNames.map((pkg) => join(domainRoot, 'packages', pkg)),
+  ];
+  let total = 0;
+  const updates = uniq.map((recordId) => ({ recordId, lift }));
+  for (const dir of targets) {
+    if (!existsSync(join(dir, '.natlang', 'kb', 'store.json'))) continue;
+    try {
+      total += openProjectKb(dir).recordOutcomesBatch(updates);
+    } catch { /* never fail a task on KB accounting */ }
+  }
+  return total;
+}
+
 /** Run one task end-to-end through the transactional living evolution loop inside a resettable sandbox. */
 export async function runLivingEvolutionStep(options: {
   domainRoot: string;
@@ -428,6 +454,13 @@ export async function runLivingEvolutionStep(options: {
     const exercisedFromInitial = deriveExercisedCapabilities(initialRun, first.milestones);
     const mountedCapabilities = [...new Set([...(task.capabilities ?? []), ...bundle.providedCapabilities])];
 
+    // Credit-assign Experience KB records actually injected into the initial attempt so
+    // `uses` and `observedLift` accumulate across unseen tasks (enabling liftBoost, graduation & pruning).
+    if (elig.canLearn && initialRun.appliedKbIds?.length) {
+      const initialKbLift = initialCritical ? -1.0 : initialPassed ? 0.5 : -0.25;
+      recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, initialRun.appliedKbIds, initialKbLift);
+    }
+
     // Export initial attempt (paired failure data is preserved even when a later repair succeeds!)
     if (elig.canExport && options.exporter) {
       options.exporter.recordExecutor({
@@ -443,6 +476,8 @@ export async function runLivingEvolutionStep(options: {
         mountedPackages: bundle.mountedNames,
         mountedCapabilities,
         exercisedCapabilities: exercisedFromInitial,
+        ...(initialRun.retrievedKbIds?.length ? { retrievedKbIds: initialRun.retrievedKbIds } : {}),
+        ...(initialRun.appliedKbIds?.length ? { appliedKbIds: initialRun.appliedKbIds } : {}),
         prompt: task.prompt,
         output: initialRun.output,
         actions: initialRun.actions,
@@ -774,6 +809,19 @@ export async function runLivingEvolutionStep(options: {
             if (!isLocalRepair && changedFiles.length > 0) {
               publishCandidateChanges(domainRoot, candidateDomainRoot, changedFiles, deletedFiles);
             }
+            // Credit-assign counterfactual lift directly onto newly admitted KB entries and any
+            // KB entries injected during the verified passing retry so `uses`/`observedLift` stay live.
+            const admittedLift = effectiveAfterScore - initialScore;
+            const retryApplied = studentImproved
+              ? (secondRun.appliedKbIds ?? [])
+              : (referenceRun?.appliedKbIds ?? []);
+            const creditedIds = [
+              ...newlyAddedKbRecords.map((r) => r.recordId),
+              ...retryApplied,
+            ];
+            if (creditedIds.length > 0 && admittedLift > 0) {
+              recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, creditedIds, admittedLift);
+            }
             architectAdmitted = true;
             admissionTier = roundTier;
             if (studentImproved) {
@@ -833,6 +881,8 @@ export async function runLivingEvolutionStep(options: {
               mountedPackages: bundle.mountedNames,
               mountedCapabilities,
               exercisedCapabilities: secondExercised,
+              ...(secondRun.retrievedKbIds?.length ? { retrievedKbIds: secondRun.retrievedKbIds } : {}),
+              ...(secondRun.appliedKbIds?.length ? { appliedKbIds: secondRun.appliedKbIds } : {}),
               prompt: task.prompt,
               output: secondRun.output,
               actions: secondRun.actions,
@@ -1100,8 +1150,11 @@ export function consolidateDomainWorkspace(
       const additions = toGraduate.map(
         (e) => `\n<!-- kb:${e.recordId} -->\n- **[${e.scope} | lift=${e.observedLift.toFixed(2)}]** ${e.text}\n`,
       );
+      const hasGraduatedHeader = existingSkill.includes('## Graduated Experience');
       const header = existingSkill.trim().length
-        ? `${existingSkill.trimEnd()}\n\n## Graduated Experience\n`
+        ? hasGraduatedHeader
+          ? `${existingSkill.trimEnd()}\n`
+          : `${existingSkill.trimEnd()}\n\n## Graduated Experience\n`
         : `# ${target.name} Playbook\n\n## Graduated Experience\n`;
       mkdirSync(dirname(target.skillPath), { recursive: true });
       writeFileSync(target.skillPath, `${header}${additions.join('')}`, 'utf8');
