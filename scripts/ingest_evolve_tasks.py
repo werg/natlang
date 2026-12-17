@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import sys
 import tomllib
@@ -109,6 +110,63 @@ def ensure_sanity_split(tasks: list[dict[str, Any]], sanity_ratio: float) -> Non
     train_tasks = [t for t in tasks if t.get('split') == 'train']
     if len(train_tasks) >= 5:
         train_tasks[0]['split'] = 'sanity'
+
+
+_LOCAL_OR_MOCK_NETWORK_RE = re.compile(
+    r'(?:HTTPServer|http\.server|socketserver|localhost|127\.0\.0\.1|Flask\(|unittest\.mock|'
+    r'monkeypatch|responses\.add|respx|pytest_httpserver)',
+    re.I,
+)
+_CONFIG_ONLY_NETWORK_RE = re.compile(
+    r'(?:\.htaccess|nginx\.conf|\.gitconfig|npm\s+config|pip\.conf|\.npmrc|'
+    r'content-security-policy|protocol-relative|mixed\s+content|url\s+shortener)',
+    re.I,
+)
+_LIVE_EXTERNAL_HOST_RE = re.compile(
+    r'https?://(?:www\.)?(?:'
+    r'httpbin\.org|'
+    r'(?:en\.)?wikipedia\.org|'
+    r'python\.org|'
+    r'raw\.githubusercontent\.com|'
+    r'api\.github\.com|'
+    r'jsonplaceholder\.typicode\.com|'
+    r'ifconfig\.me|'
+    r'api\.ipify\.org|'
+    r'icanhazip\.com|'
+    r'postman-echo\.com|'
+    r'google\.com/[^\s\'")`]+'
+    r')',
+    re.I,
+)
+_EXEC_NETWORK_CLIENT_RE = re.compile(
+    r'(?:subprocess\.(?:run|check_output|Popen)|urllib\.request|requests\.(?:get|post|head)|'
+    r'http\.client|curl\s+|wget\s+|https\.get\()',
+    re.I,
+)
+_ONLY_CONFIG_SUBPROCESS_RE = re.compile(
+    r'subprocess\.(?:run|check_output)\s*\(\s*\[\s*[\'"](?:npm|git)[\'"]\s*,\s*[\'"]config[\'"]',
+    re.I,
+)
+
+
+def detect_offline_network_requirement(instruction: str, test_code: str) -> str | None:
+    """Return a reason string when a task requires live external internet in an offline sandbox."""
+    if _LOCAL_OR_MOCK_NETWORK_RE.search(test_code) or _LOCAL_OR_MOCK_NETWORK_RE.search(instruction):
+        return None
+    if _CONFIG_ONLY_NETWORK_RE.search(instruction):
+        return None
+    if not _EXEC_NETWORK_CLIENT_RE.search(test_code):
+        return None
+    # If every subprocess call in the test is merely `npm config` / `git config`, it runs offline.
+    all_subprocs = re.findall(r'subprocess\.(?:run|check_output|Popen)\s*\([^)]{0,120}', test_code)
+    if all_subprocs and all(_ONLY_CONFIG_SUBPROCESS_RE.search(s) for s in all_subprocs):
+        return None
+    match = _LIVE_EXTERNAL_HOST_RE.search(test_code) or _LIVE_EXTERNAL_HOST_RE.search(instruction)
+    if match:
+        return f'live_external_host:{match.group(0)}'
+    if re.search(r'(?:scrape\s+websites|scraping\s+wikipedia|live\s+internet)', instruction, re.I):
+        return 'live_network_prompt'
+    return None
 
 
 def cmd_sync_exclusions(args: argparse.Namespace) -> int:
@@ -218,6 +276,8 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
     )
 
     tasks: list[dict[str, Any]] = []
+    skipped_network: list[str] = []
+    allow_external_network = bool(getattr(args, 'allow_external_network', False))
     for idx, tid in enumerate(task_ids):
         tdir = dl_dir / tid
         inst = tdir / 'instruction.md'
@@ -225,6 +285,14 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
         task_file_dir = tdir / 'environment' / 'task_file'
         if not inst.is_file() or not (tests_dir / 'test_outputs.py').is_file():
             continue
+
+        inst_text = inst.read_text(encoding='utf-8').strip()
+        test_text = (tests_dir / 'test_outputs.py').read_text(encoding='utf-8', errors='replace')
+        if not allow_external_network:
+            net_reason = detect_offline_network_requirement(inst_text, test_text)
+            if net_reason:
+                skipped_network.append(f'{tid} ({net_reason})')
+                continue
 
         meta: dict[str, Any] = {}
         toml_path = tdir / 'task.toml'
@@ -267,7 +335,7 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
                 'taskFamily': str(meta.get('category') or 'system-administration'),
                 'sourceGroup': source_group,
                 'split': split,
-                'prompt': inst.read_text(encoding='utf-8').strip(),
+                'prompt': inst_text,
                 'sourceDir': str(ws_root),
                 'verifierDir': str(ver_root),
                 'verifierCommand': 'pytest -q /verifier/test_outputs.py',
@@ -283,7 +351,10 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(tasks, indent=2) + '\n', encoding='utf-8')
     counts = {s: sum(1 for t in tasks if t['split'] == s) for s in ('train', 'sanity', 'holdout')}
-    print(f'Materialized {len(tasks)} tasks from {repo_id} into {out_path} ({counts})')
+    print(
+        f'Materialized {len(tasks)} tasks from {repo_id} into {out_path} ({counts})'
+        + (f' [skipped {len(skipped_network)} live-network tasks: {", ".join(skipped_network[:5])}]' if skipped_network else '')
+    )
     return 0
 
 
@@ -352,6 +423,11 @@ def main() -> int:
     p_lego.add_argument('--stride', type=int, default=1, help='Step between task indices to sample broadly across the 15k dataset')
     p_lego.add_argument('--count', type=int, default=6)
     p_lego.add_argument('--explicit-smoke-splits', action='store_true')
+    p_lego.add_argument(
+        '--allow-external-network',
+        action='store_true',
+        help='Include tasks whose tests appear to require live external internet access.',
+    )
     p_lego.add_argument('--manifest', action='append', default=[])
     p_lego.add_argument('--sanity-ratio', type=float, default=0.1)
     p_lego.add_argument('--holdout-ratio', type=float, default=0.15)
