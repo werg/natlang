@@ -32,6 +32,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import random
 import re
 import sys
 from typing import Any, Mapping, Sequence
@@ -443,6 +444,17 @@ def render_segment_prompt_and_action(
     return prompt_ids, action_ids, action_text
 
 
+def _await_result(fut: Any, timeout: float | None) -> Any:
+    if not hasattr(fut, 'result'):
+        return fut
+    if timeout is None or timeout <= 0:
+        return fut.result()
+    try:
+        return fut.result(timeout=timeout)
+    except TypeError:
+        return fut.result()
+
+
 def sample_and_score_segment(
     segment: SegmentedTurn,
     *,
@@ -452,6 +464,8 @@ def sample_and_score_segment(
     tokenizer: Any,
     k_samples: int = 4,
     max_thought_tokens: int = 768,
+    max_prompt_tokens: int = 16384,
+    rpc_timeout: float = 180.0,
     temperature: float = 1.0,
     top_p: float = 0.95,
     stop_sequences: Sequence[str] = ('</think>',),
@@ -463,6 +477,8 @@ def sample_and_score_segment(
         segment, renderer=renderer, tokenizer=tokenizer
     )
     if not prompt_ids or not action_ids:
+        return prompt_ids, action_ids, []
+    if max_prompt_tokens > 0 and len(prompt_ids) + len(action_ids) > max_prompt_tokens:
         return prompt_ids, action_ids, []
 
     end_token = int(tokenizer.encode_special('end_message')) if renderer is not None else None
@@ -483,12 +499,21 @@ def sample_and_score_segment(
             'stop': stops,
         }
     )
-    sample_fut = sampling_client.sample(
-        prompt=tinker_mod.ModelInput.from_ints(prompt_ids),
-        num_samples=max(2, int(k_samples)),
-        sampling_params=sampling_params,
-    )
-    sample_res = sample_fut.result() if hasattr(sample_fut, 'result') else sample_fut
+    try:
+        sample_fut = sampling_client.sample(
+            prompt=tinker_mod.ModelInput.from_ints(prompt_ids),
+            num_samples=max(2, int(k_samples)),
+            sampling_params=sampling_params,
+        )
+        sample_res = _await_result(sample_fut, rpc_timeout)
+    except Exception as exc:
+        print(
+            f"[tinker_segmented_distill] skipping segment {segment.episode_id}#t{segment.turn_index} "
+            f"(prompt_tokens={len(prompt_ids)}): sample RPC failed/timed out: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return prompt_ids, action_ids, []
     sequences = list(getattr(sample_res, 'sequences', None) or ())
 
     lp_futs: list[tuple[list[int], list[float], str, Any]] = []
@@ -507,7 +532,15 @@ def sample_and_score_segment(
     scored: list[ScoredThought] = []
     n_act = len(action_ids)
     for th_toks, th_lps, th_text, fut in lp_futs:
-        raw_lps = fut.result() if hasattr(fut, 'result') else fut
+        try:
+            raw_lps = _await_result(fut, rpc_timeout)
+        except Exception as exc:
+            print(
+                f"[tinker_segmented_distill] skipping logprob on {segment.episode_id}#t{segment.turn_index}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
         if raw_lps is None or len(raw_lps) != len(prompt_ids) + len(th_toks) + n_act:
             continue
         action_lps = [float(x) for x in raw_lps[-n_act:] if x is not None and math.isfinite(x)]
@@ -542,6 +575,9 @@ def run_segmented_distill_loop(
     batch_segments: int = 8,
     k_samples: int = 4,
     max_thought_tokens: int = 768,
+    max_prompt_tokens: int = 16384,
+    rpc_timeout: float = 180.0,
+    seed: int = 42,
     min_action_tokens: int = 8,
     min_spread: float = 0.03,
     top_k_em: int = 2,
@@ -574,13 +610,16 @@ def run_segmented_distill_loop(
             pass
     cur_sampler = sampling_client
     history: list[dict[str, Any]] = []
+    ordered_segments = list(segments)
+    if int(seed) >= 0 and len(ordered_segments) > 1:
+        random.Random(int(seed)).shuffle(ordered_segments)
     cursor = 0
-    n_seg = len(segments)
+    n_seg = len(ordered_segments)
 
     for step in range(1, int(steps) + 1):
         batch: list[SegmentedTurn] = []
         for _ in range(max(1, int(batch_segments))):
-            batch.append(segments[cursor % n_seg])
+            batch.append(ordered_segments[cursor % n_seg])
             cursor += 1
 
         all_gspo_specs: list[dict[str, Any]] = []
@@ -600,6 +639,8 @@ def run_segmented_distill_loop(
                 tokenizer=tokenizer,
                 k_samples=k_samples,
                 max_thought_tokens=max_thought_tokens,
+                max_prompt_tokens=max_prompt_tokens,
+                rpc_timeout=rpc_timeout,
                 lambda_len=lambda_len,
                 lambda_echo=lambda_echo,
             )
@@ -701,6 +742,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--batch-segments', type=int, default=8)
     parser.add_argument('--k-samples', type=int, default=4)
     parser.add_argument('--max-thought-tokens', type=int, default=768)
+    parser.add_argument('--max-prompt-tokens', type=int, default=16384)
+    parser.add_argument('--rpc-timeout', type=float, default=180.0)
+    parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--min-action-tokens', type=int, default=8)
     parser.add_argument('--min-spread', type=float, default=0.03)
     parser.add_argument('--action-nll-weight', type=float, default=0.35)
@@ -752,6 +796,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_segments=int(args.batch_segments),
         k_samples=int(args.k_samples),
         max_thought_tokens=int(args.max_thought_tokens),
+        max_prompt_tokens=int(args.max_prompt_tokens),
+        rpc_timeout=float(args.rpc_timeout),
+        seed=int(args.seed),
         min_action_tokens=int(args.min_action_tokens),
         min_spread=float(args.min_spread),
         action_nll_weight=float(args.action_nll_weight),
