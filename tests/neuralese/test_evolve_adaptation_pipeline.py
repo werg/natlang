@@ -162,10 +162,23 @@ def test_evolve_adaptation_pipeline_end_to_end(tmp_path: Path):
     assert c['adaptation_meta_rows_used'] == 2
     assert c['dropped_excluded'] >= 2
 
-    # Check OPSD exact-ID invariants + redaction
-    calls = [json.loads(l) for l in (out_dir / 'opsd_privileged_calls.jsonl').read_text().splitlines() if l.strip()]
+    # Check OPSD exact-ID invariants + redaction + native opsd_privileged._twin_rows() compatibility
+    from natlang_neuralese.rl.opsd_privileged import _twin_rows
+
+    calls = list(_twin_rows(out_dir / 'opsd_privileged_calls.jsonl'))
     assert [r['verified'] for r in calls] == [False, True]
-    assert '[redacted]' in calls[0]['diagnostic_facts'][0]
+    assert calls[0]['schema'] == 'natlang.opsd-call-twin/1'
+    assert calls[0]['prompt_ids'] == [1, 2, 3]
+    assert calls[0]['completion_ids'] == [4, 5]
+    assert isinstance(calls[0]['validation'], bool)
+    assert '[redacted]' in calls[0]['facts'][0]
+
+    # Check Librarian rollout parses cleanly into tinker_segmented_distill segments!
+    assert c['librarian_rollouts'] == 1
+    lib_ep = json.loads((out_dir / 'librarian_rollouts.jsonl').read_text().splitlines()[0])
+    lib_segs = extract_segments_from_trajectory(lib_ep, min_val_score=0.5)
+    assert len(lib_segs) == 1
+    assert '"action": "ADD"' in lib_segs[0].teacher_action['content']
 
     # Check OPSD repair rollout parses cleanly into tinker_segmented_distill segments!
     ep = json.loads((out_dir / 'opsd_repair_segments.jsonl').read_text().splitlines()[0])

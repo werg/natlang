@@ -678,11 +678,39 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           }
         }
       }
+      const crispHelperNames = new Set(
+        procedureNames
+          .filter((sig) => sig.includes('[crisp TS]'))
+          .map((sig) => sig.split('(')[0]?.split(':')[0]?.trim() ?? '')
+          .filter(Boolean),
+      );
+      const calledCrispHelpers = new Set<string>();
+      if (crispHelperNames.size > 0) {
+        for (const turn of trajectory) {
+          const calls = ((turn.assistant as { calls?: Array<{ tool?: string; arguments?: unknown }> } | undefined)?.calls) ?? [];
+          for (const c of calls) {
+            if (c?.tool !== 'eval') continue;
+            const code = typeof c.arguments === 'string'
+              ? c.arguments
+              : typeof (c.arguments as { code?: unknown } | undefined)?.code === 'string'
+                ? String((c.arguments as { code: string }).code)
+                : '';
+            if (!code) continue;
+            for (const helper of crispHelperNames) {
+              const tail = helper.includes('.') ? helper.split('.').pop()! : helper;
+              if (code.includes(`${helper}(`) || (tail.length >= 4 && code.includes(`${tail}(`))) {
+                calledCrispHelpers.add(helper);
+              }
+            }
+          }
+        }
+      }
       const evalErrorDigest = seenEvalErrors.size ? ` | evalErrors: ${[...seenEvalErrors].join(' ; ')}` : '';
       const exercised = [
         ...new Set([
           ...(Array.isArray(output?.capabilitiesUsed) ? output.capabilitiesUsed.map(String) : []),
           ...stats.calledProcedures,
+          ...calledCrispHelpers,
         ]),
       ];
 
@@ -693,7 +721,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ...(config.callStoreDir ? { callStoreDir: resolve(config.callStoreDir) } : {}),
         turns: stats.turns,
         tokens: stats.tokens,
-        compiledHit: stats.compiledHit,
+        compiledHit: stats.compiledHit || calledCrispHelpers.size > 0,
         exercisedCapabilities: exercised,
         ...(stats.retrievedKbIds.length ? { retrievedKbIds: stats.retrievedKbIds } : {}),
         ...(stats.appliedKbIds.length ? { appliedKbIds: stats.appliedKbIds } : {}),

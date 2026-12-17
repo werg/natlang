@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -116,6 +117,7 @@ def build_evolve_adaptation_artifacts(
         'hkb_overlay_entries': 0,
         'hkb_skipped_negative_lift': 0,
         'librarian_sft_rows': 0,
+        'librarian_rollouts': 0,
         'adaptation_meta_rows_used': 0,
         'dropped_excluded': 0,
     }
@@ -166,17 +168,24 @@ def build_evolve_adaptation_artifacts(
                         if dedup_key in seen_calls:
                             continue
                         seen_calls.add(dedup_key)
+                        # Deterministic ~5% source-group-disjoint validation flag for `opsd_privileged.train_t1`.
+                        sg_bucket = int(hashlib.blake2b(source_group.encode('utf-8'), digest_size=2).hexdigest(), 16) % 20
                         call_row = {
-                            'schema': 'natlang.opsd-evolve-call/1',
+                            'schema': 'natlang.opsd-call-twin/1',
+                            'source_schema': 'natlang.opsd-evolve-call/1',
                             'task_id': task_id,
                             'source_group': source_group,
                             'domain': twin.get('domain'),
                             'episode_id': ep_id,
                             'turn_index': tidx,
                             'verified': is_verified,
+                            'validation': sg_bucket == 0,
                             'answers_withheld': True,
                             'fact_kinds': sorted({f['kind'] for f in facts}),
+                            'facts': fact_texts,
                             'diagnostic_facts': fact_texts,
+                            'prompt_ids': p_ids,
+                            'completion_ids': c_ids,
                             'prompt_token_ids': p_ids,
                             'completion_token_ids': c_ids,
                         }
@@ -240,7 +249,10 @@ def build_evolve_adaptation_artifacts(
     # `HeldAdmission(known=..., excluded=...)` can fail-closed on every record's task provenance.
     best_entries: dict[tuple[str, str], dict[str, Any]] = {}
     seen_lib: set[tuple[str, str, str]] = set()
-    with (out_dir / 'librarian_curation_sft.jsonl').open('w', encoding='utf-8', newline='\n') as fh_lib:
+    with (
+        (out_dir / 'librarian_curation_sft.jsonl').open('w', encoding='utf-8', newline='\n') as fh_lib,
+        (out_dir / 'librarian_rollouts.jsonl').open('w', encoding='utf-8', newline='\n') as fh_lib_roll,
+    ):
         for rdir in run_dirs:
             rpath = Path(rdir)
             # 2a. Librarian curation rows
@@ -265,26 +277,68 @@ def build_evolve_adaptation_artifacts(
                 lkey = (action, scope, rid or text[:80])
                 if lkey not in seen_lib:
                     seen_lib.add(lkey)
-                    fh_lib.write(
-                        json.dumps(
-                            {
-                                'schema': 'natlang.librarian-sft/1',
-                                'domain': row.get('domain'),
-                                'action': action,
-                                'scope': scope,
-                                'record_id': rid,
-                                'text': text,
-                                'uses': row.get('uses'),
-                                'observed_lift': row.get('observed_lift'),
-                                'reason': row.get('reason'),
-                                'task_ids': tids,
-                                'source_groups': sgrps,
-                            },
-                            ensure_ascii=False,
-                        )
-                        + '\n'
-                    )
+                    lib_row = {
+                        'schema': 'natlang.librarian-sft/1',
+                        'domain': row.get('domain'),
+                        'action': action,
+                        'scope': scope,
+                        'record_id': rid,
+                        'text': text,
+                        'uses': row.get('uses'),
+                        'observed_lift': row.get('observed_lift'),
+                        'reason': row.get('reason'),
+                        'task_ids': tids,
+                        'source_groups': sgrps,
+                    }
+                    fh_lib.write(json.dumps(lib_row, ensure_ascii=False) + '\n')
                     counts['librarian_sft_rows'] += 1
+                    # Also emit a `natlang.rollout/1` segment directly consumable by `tinker_segmented_distill.py`.
+                    lift_val = row.get('observed_lift')
+                    uses_val = row.get('uses')
+                    reason_txt = str(row.get('reason') or '').strip()[:500]
+                    prompt_body = (
+                        f"Domain: {row.get('domain') or 'software-engineering'}\n"
+                        f"Candidate KB scope: {scope}\n"
+                        f"Observed uses={uses_val if uses_val is not None else 0}, "
+                        f"observedLift={lift_val if lift_val is not None else 0}\n"
+                        f"Evidence/reason: {reason_txt or 'verified counterfactual outcome'}\n"
+                        "Decide the KB curation action (ADD, GRADUATE, or RETIRE) and output concise JSON."
+                    )
+                    target_json = json.dumps(
+                        {'action': action, 'scope': scope, 'text': text[:600]},
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                    lib_rollout = {
+                        'schema': 'natlang.rollout/1',
+                        'source_schema': 'natlang.librarian-sft/1',
+                        'episode_id': f'librarian:{action}:{rid or counts["librarian_sft_rows"]}',
+                        'workflow_id': f"{row.get('domain') or 'domain'}:librarian:{scope}",
+                        'task_id': tids[0] if tids else f'lib_{counts["librarian_sft_rows"]}',
+                        'source_group': sgrps[0] if sgrps else (tids[0] if tids else 'librarian'),
+                        'split': 'train',
+                        'passed': True,
+                        'episode_val_score': 1.0,
+                        'turns': [
+                            {
+                                'turn_index': 0,
+                                'invocation_role': 'root',
+                                'is_decision_score': False,
+                                'truncated': False,
+                                'messages': [
+                                    {
+                                        'role': 'system',
+                                        'content': 'You are the NatLang Experience KB Librarian. Curate concise, generalizable, scoped lessons.',
+                                    },
+                                    {'role': 'user', 'content': prompt_body},
+                                ],
+                                'tools': [],
+                                'target': {'role': 'assistant', 'content': target_json},
+                            }
+                        ],
+                    }
+                    fh_lib_roll.write(json.dumps(lib_rollout, ensure_ascii=False) + '\n')
+                    counts['librarian_rollouts'] += 1
                 if action in ('ADD', 'GRADUATE') and rid:
                     best_entries[(scope, rid)] = {
                         'record_id': rid,

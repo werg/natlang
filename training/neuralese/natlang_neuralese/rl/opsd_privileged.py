@@ -349,8 +349,14 @@ def _twin_rows(path):
     import io
     import json
     import zstandard
-    with open(path, 'rb') as raw, zstandard.ZstdDecompressor().stream_reader(raw) as reader:
-        for line in io.TextIOWrapper(reader, encoding='utf-8'):
+    if str(path).endswith('.zst'):
+        with open(path, 'rb') as raw, zstandard.ZstdDecompressor().stream_reader(raw) as reader:
+            for line in io.TextIOWrapper(reader, encoding='utf-8'):
+                if line.strip():
+                    yield json.loads(line)
+        return
+    with open(path, 'r', encoding='utf-8', newline='\n') as fh:
+        for line in fh:
             if line.strip():
                 yield json.loads(line)
 

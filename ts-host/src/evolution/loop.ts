@@ -32,6 +32,7 @@ import {
   type SecurityPolicy,
 } from '../environments/index.js';
 import { checkProject } from '../compiler/node-project.js';
+import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
 import { openProjectKb, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
 import {
   discoverDomainPackages,
@@ -328,6 +329,46 @@ export async function preflightDomainTask(
   }
 }
 
+function extractSuccessKbLesson(options: {
+  task: DomainTaskSpec;
+  mountedPackages: readonly string[];
+  actions?: readonly unknown[];
+  summary?: string;
+}): { scope: ExperienceScope; text: string } | null {
+  const actions = Array.isArray(options.actions) ? options.actions : [];
+  const okCommands: string[] = [];
+  for (const raw of actions) {
+    if (!raw || typeof raw !== 'object') continue;
+    const rec = raw as { tool?: unknown; ok?: unknown; args?: unknown };
+    if (rec.ok !== true) continue;
+    if (rec.tool === 'env.exec' && rec.args && typeof rec.args === 'object') {
+      const cmd = String((rec.args as { command?: unknown }).command ?? '').trim().replace(/\s+/g, ' ');
+      if (cmd.length >= 6 && cmd.length <= 160 && !cmd.includes('\n')) {
+        // Strip transient paths/tokens that are overly task-specific.
+        const cleaned = cmd.replace(/\/tmp\/[^\s'"]+/g, '<tmp>');
+        if (!okCommands.includes(cleaned)) okCommands.push(cleaned);
+      }
+    }
+  }
+  const summary = String(options.summary ?? '').trim().replace(/\s+/g, ' ');
+  if (!okCommands.length && summary.length < 40) return null;
+
+  // Pick a concise topic title from the task prompt's first sentence (keywords for retrieval).
+  const firstLine = options.task.prompt
+    .split(/[\n.!?]/)
+    .map((s) => s.trim())
+    .find((s) => s.length >= 16);
+  const topic = (firstLine ?? options.task.taskFamily ?? options.task.domain).slice(0, 140);
+  const cmdPart = okCommands.length ? ` Working commands: ${okCommands.slice(0, 3).join(' ; ')}.` : '';
+  const summaryPart = summary ? ` Summary: ${summary.slice(0, 200)}` : '';
+  const text = `${topic}.${cmdPart}${summaryPart}`.trim().slice(0, 560);
+  if (text.length < 50) return null;
+
+  const primaryPkg = options.mountedPackages.find((p) => p !== 'platform-linux-docker') ?? options.mountedPackages[0];
+  const scope = (primaryPkg ? `pkg:${primaryPkg}` : `domain:${options.task.domain}`) as ExperienceScope;
+  return { scope, text };
+}
+
 function recordKbOutcomesAcrossDomain(
   domainRoot: string,
   mountedPackageNames: readonly string[],
@@ -459,6 +500,64 @@ export async function runLivingEvolutionStep(options: {
     if (elig.canLearn && initialRun.appliedKbIds?.length) {
       const initialKbLift = initialCritical ? -1.0 : initialPassed ? 0.5 : -0.25;
       recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, initialRun.appliedKbIds, initialKbLift);
+    }
+
+    // Zero-LLM-cost 'success' KB distillation on clean multi-step passes (with novelty guard so we never bloat).
+    if (elig.canLearn && initialPassed && !initialCritical && costs.initialTurns >= 2) {
+      const summaryText =
+        typeof initialRun.output === 'string'
+          ? initialRun.output
+          : initialRun.output && typeof initialRun.output === 'object'
+            ? String((initialRun.output as { summary?: unknown }).summary ?? '')
+            : initialRun.traceSummary ?? '';
+      const candidate = extractSuccessKbLesson({
+        task,
+        mountedPackages: bundle.mountedNames,
+        actions: initialRun.actions,
+        summary: summaryText,
+      });
+      if (candidate) {
+        try {
+          const kb = openProjectKb(domainRoot);
+          const nearDup = kb.retrieve({
+            query: candidate.text,
+            scopes: [candidate.scope],
+            topK: 1,
+            minSimilarity: 0.55,
+          });
+          if (nearDup.length === 0) {
+            const added = kb.curate({
+              action: 'ADD_NEW',
+              scope: candidate.scope,
+              kind: 'success',
+              text: candidate.text,
+              taskIds: [task.id],
+              ...(task.sourceGroup ? { sourceGroups: [task.sourceGroup] } : {}),
+              reason: `auto-distilled from clean pass on ${task.id}`,
+            });
+            if (added.recordId) {
+              kb.recordOutcome(added.recordId, 0.5);
+              if (elig.canExport && options.exporter) {
+                options.exporter.recordKbCuration({
+                  domain: task.domain,
+                  taskId: task.id,
+                  taskIds: [task.id],
+                  sourceGroup: task.sourceGroup,
+                  sourceGroups: task.sourceGroup ? [task.sourceGroup] : [],
+                  split: 'train',
+                  action: 'ADD',
+                  scope: candidate.scope,
+                  recordId: added.recordId,
+                  text: candidate.text,
+                  uses: 1,
+                  observedLift: 0.5,
+                  reason: `auto-distilled success pattern (${costs.initialTurns} turns)`,
+                });
+              }
+            }
+          }
+        } catch { /* never fail a passing task on KB distillation */ }
+      }
     }
 
     // Export initial attempt (paired failure data is preserved even when a later repair succeeds!)

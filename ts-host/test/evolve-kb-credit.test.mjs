@@ -130,6 +130,30 @@ test('runLivingEvolutionStep credit-assigns applied KB records and consolidateDo
     consolidateDomainWorkspace(root, { minUses: 2, minLift: 0.25, prune: true, maxLiftToPrune: -0.2 });
     const skillText = readFileSync(join(root, 'SKILL.md'), 'utf8');
     assert.equal(skillText.match(/## Graduated Experience/g)?.length, 1);
+
+    // Zero-LLM-cost 'success' KB distillation on clean multi-step passes (with novelty dedup).
+    const beforeCount = openProjectKb(root).list().length;
+    for (const id of ['t-succ-1', 't-succ-2']) {
+      await runLivingEvolutionStep({
+        domainRoot: root,
+        task: {
+          ...makeTask(id, true),
+          prompt: 'Configure sqlite3 WAL journal mode for concurrent python readers and verify pragma.',
+        },
+        executor: async () => ({
+          output: { summary: 'Enabled SQLite WAL mode with PRAGMA journal_mode=WAL and verified concurrent reads.' },
+          turns: 3,
+          tokens: 120,
+          actions: [{ tool: 'env.exec', args: { command: 'sqlite3 app.db "PRAGMA journal_mode=WAL;"' }, ok: true }],
+        }),
+      });
+    }
+    const afterSuccess = openProjectKb(root).list();
+    const successEntries = afterSuccess.filter((e) => e.kind === 'success');
+    assert.equal(successEntries.length, 1, 'should distill 1 novel success lesson and dedup the repeat');
+    assert.equal(afterSuccess.length, beforeCount + 1);
+    assert.equal(successEntries[0].uses, 1);
+    assert.equal(successEntries[0].observedLift, 0.5);
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });
