@@ -1801,3 +1801,30 @@ def test_parse_inkling_tokens_fallback_handles_recipient_prefix_and_args():
     tc = msg['tool_calls'][0]
     assert tc['function']['name'] == 'return_result'
     assert json.loads(tc['function']['arguments']) == {'status': 'success', 'value': {'summary': 'Done'}}
+
+
+def test_extract_bare_tool_calls_from_text_handles_missing_invoke_marker_without_false_positives():
+    # Exact live failure mode from Batch 16b: Inkling dropped <|content_invoke_tool_json|>
+    text = 'return_result{"name":"return_result","args":{"status":"success","value":{"summary":"Fixed nginx"}}}'
+    calls, rem = trl._extract_bare_tool_calls_from_text(text)
+    assert rem == ''
+    assert len(calls) == 1
+    assert calls[0]['function']['name'] == 'return_result'
+    assert json.loads(calls[0]['function']['arguments']) == {
+        'status': 'success',
+        'value': {'summary': 'Fixed nginx'},
+    }
+
+    # Normal prose JSON without args/arguments/parameters must NOT be misparsed as a tool call
+    prose = 'Config object is {"name": "demo", "port": 8080} in /etc/app.json.'
+    calls_p, rem_p = trl._extract_bare_tool_calls_from_text(prose)
+    assert calls_p == []
+    assert rem_p == prose
+
+    # ensure_sanity_split guarantees >=1 non-holdout sanity task when train >= 5
+    import ingest_evolve_tasks as iet
+
+    tasks = [{'id': f't{i}', 'split': 'train'} for i in range(6)] + [{'id': 'h0', 'split': 'holdout'}]
+    iet.ensure_sanity_split(tasks, 0.1)
+    assert sum(1 for t in tasks if t['split'] == 'sanity') == 1
+    assert tasks[-1]['split'] == 'holdout'

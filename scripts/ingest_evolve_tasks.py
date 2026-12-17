@@ -100,6 +100,17 @@ def assign_group_split(
     return 'train'
 
 
+def ensure_sanity_split(tasks: list[dict[str, Any]], sanity_ratio: float) -> None:
+    """Guarantee at least one non-holdout sanity task when a batch has enough train tasks."""
+    if sanity_ratio <= 0.0:
+        return
+    if any(t.get('split') == 'sanity' for t in tasks):
+        return
+    train_tasks = [t for t in tasks if t.get('split') == 'train']
+    if len(train_tasks) >= 5:
+        train_tasks[0]['split'] = 'sanity'
+
+
 def cmd_sync_exclusions(args: argparse.Namespace) -> int:
     domain_root = Path(args.domain).resolve()
     out_path = Path(args.out).resolve() if args.out else domain_root / '.natlang' / 'exclusions.json'
@@ -160,6 +171,7 @@ def cmd_from_harbor(args: argparse.Namespace) -> int:
             entry['verifierCommand'] = verifier_cmd
         tasks.append(entry)
 
+    ensure_sanity_split(tasks, args.sanity_ratio)
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(tasks, indent=2) + '\n', encoding='utf-8')
@@ -266,6 +278,7 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
             }
         )
 
+    ensure_sanity_split(tasks, args.sanity_ratio)
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(tasks, indent=2) + '\n', encoding='utf-8')
@@ -297,6 +310,7 @@ def cmd_from_jsonl(args: argparse.Namespace) -> int:
             row['split'] = split
             tasks.append(row)
 
+    ensure_sanity_split(tasks, args.sanity_ratio)
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(tasks, indent=2) + '\n', encoding='utf-8')

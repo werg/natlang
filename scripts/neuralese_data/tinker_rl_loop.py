@@ -103,6 +103,70 @@ def render_oai_request_to_inkling(
     return mi, ids, parser
 
 
+_BARE_TOOL_CALL_PREFIX_RE = re.compile(r'(?:^|\s)([A-Za-z_][A-Za-z0-9_.-]*)\s*(?=\{)')
+
+
+def _extract_bare_tool_calls_from_text(text: str) -> tuple[list[dict[str, Any]], str]:
+    """Extract bare ``tool_name{"name":"...","args":{...}}`` or ``{"name":"...","args":{...}}`` tool calls from text.
+
+    Inkling occasionally drops the ``<|content_invoke_tool_json|>`` channel marker and emits
+    ``return_result{"name":"return_result","args":{"status":"success",...}}`` in plain text.
+    Only extracts JSON objects that explicitly carry both ``"name"`` (valid tool identifier)
+    and one of ``"args"`` / ``"arguments"`` / ``"parameters"``, so normal prose is never misparsed.
+    """
+    if '{' not in text or '"name"' not in text:
+        return [], text
+    dec = json.JSONDecoder()
+    tool_calls: list[dict[str, Any]] = []
+    keep_spans: list[tuple[int, int]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        brace = text.find('{', pos)
+        if brace < 0:
+            keep_spans.append((pos, n))
+            break
+        try:
+            obj, end = dec.raw_decode(text, brace)
+        except Exception:
+            keep_spans.append((pos, brace + 1))
+            pos = brace + 1
+            continue
+        if (
+            isinstance(obj, dict)
+            and isinstance(obj.get('name'), str)
+            and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*', obj['name'].strip())
+            and any(k in obj for k in ('args', 'arguments', 'parameters'))
+        ):
+            name = obj['name'].strip()
+            raw_args = obj['arguments'] if 'arguments' in obj else (
+                obj['args'] if 'args' in obj else obj['parameters']
+            )
+            if isinstance(raw_args, (dict, str)):
+                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                # Strip an immediately preceding matching tool-name prefix like `return_result{...}`.
+                prefix_start = brace
+                prefix_chunk = text[pos:brace]
+                m_pref = re.search(r'(?:^|\s)([A-Za-z_][A-Za-z0-9_.-]*)\s*$', prefix_chunk)
+                if m_pref and m_pref.group(1) == name:
+                    prefix_start = pos + m_pref.start(1)
+                if prefix_start > pos:
+                    keep_spans.append((pos, prefix_start))
+                tool_calls.append({
+                    'id': f'call_inkling_bare_{len(tool_calls) + 1}',
+                    'type': 'function',
+                    'function': {'name': name, 'arguments': args_str},
+                })
+                pos = end
+                continue
+        keep_spans.append((pos, end))
+        pos = end
+    if not tool_calls:
+        return [], text
+    remaining = ''.join(text[a:b] for a, b in keep_spans).strip()
+    return tool_calls, remaining
+
+
 def _parse_inkling_raw_text_fallback(text: str) -> dict[str, Any] | None:
     """Fallback parser for Inkling channel blocks when ``tml_renderers`` rejects minor syntax drift.
 
@@ -211,6 +275,12 @@ def parse_inkling_tokens_to_oai_message(
                 merged['content'] = '\n'.join(content_parts)
             if tool_calls:
                 merged['tool_calls'] = tool_calls
+            elif merged.get('content'):
+                bare_calls, remaining = _extract_bare_tool_calls_from_text(str(merged['content']))
+                if bare_calls:
+                    merged['tool_calls'] = bare_calls
+                    merged['content'] = remaining or None
+                    tool_calls = bare_calls
             if tool_calls or not any('<|content_invoke_tool_json|>' in p for p in content_parts):
                 return merged
     except Exception:
@@ -218,7 +288,15 @@ def parse_inkling_tokens_to_oai_message(
     text = tokenizer.decode([int(t) for t in comp_tokens]) if hasattr(tokenizer, 'decode') else ''
     fb = _parse_inkling_raw_text_fallback(text)
     if fb is not None:
+        if not fb.get('tool_calls') and fb.get('content'):
+            bare_calls, remaining = _extract_bare_tool_calls_from_text(str(fb['content']))
+            if bare_calls:
+                fb['tool_calls'] = bare_calls
+                fb['content'] = remaining or None
         return fb
+    bare_calls, remaining = _extract_bare_tool_calls_from_text(text)
+    if bare_calls:
+        return {'role': 'assistant', 'content': remaining or None, 'tool_calls': bare_calls}
     return {'role': 'assistant', 'content': text}
 
 

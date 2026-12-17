@@ -434,13 +434,18 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const measuredSanityBaseline = new Map<string, boolean>();
     const MAX_SHARED_SANITY_TASKS = 2;
 
+    const passedTrainAnchors: DomainTaskSpec[] = [];
+    const MAX_TRAIN_ANCHORS = 4;
+
     const selectAffectedSanityTasks = (ctx?: QuickSanityCheckContext): DomainTaskSpec[] => {
-      if (!ctx || !ctx.changedFiles.length) return sanityTasks.slice(0, MAX_SHARED_SANITY_TASKS);
+      const pool = sanityTasks.length ? sanityTasks : passedTrainAnchors;
+      if (!pool.length) return [];
+      if (!ctx || !ctx.changedFiles.length) return pool.slice(0, MAX_SHARED_SANITY_TASKS);
       const kbOnly = ctx.changedFiles.every((f) => f === '.natlang/kb/store.json' || f.endsWith('/.natlang/kb/store.json'));
       if (kbOnly) {
         if (!ctx.newlyAddedKbRecords.length) return [];
         const matched: DomainTaskSpec[] = [];
-        for (const st of sanityTasks) {
+        for (const st of pool) {
           const activePackages = sanityPackagesById.get(st.id) ?? [];
           const hits = retrieveFromProjectKbEntries(ctx.newlyAddedKbRecords, {
             query: st.prompt.slice(0, 1200),
@@ -453,70 +458,79 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         return matched.slice(0, MAX_SHARED_SANITY_TASKS);
       }
       const touchesKernel = ctx.changedFiles.some((f) => f.startsWith('kernel/') || f === 'SKILL.md' || f === 'natlang.json');
-      if (touchesKernel) return sanityTasks.slice(0, MAX_SHARED_SANITY_TASKS);
+      if (touchesKernel) return pool.slice(0, MAX_SHARED_SANITY_TASKS);
       const touchedPkgs = new Set<string>();
       for (const f of ctx.changedFiles) {
         const m = /^packages\/([^/]+)\//.exec(f);
         if (m?.[1]) touchedPkgs.add(m[1]);
       }
-      if (!touchedPkgs.size) return sanityTasks.slice(0, MAX_SHARED_SANITY_TASKS);
-      return sanityTasks
+      if (!touchedPkgs.size) return pool.slice(0, MAX_SHARED_SANITY_TASKS);
+      return pool
         .filter((st) => (sanityPackagesById.get(st.id) ?? []).some((p) => touchedPkgs.has(p)))
         .slice(0, MAX_SHARED_SANITY_TASKS);
     };
 
-    const quickSanityCheck = sanityTasks.length
-      ? async (candidateDomainRoot: string, ctx?: QuickSanityCheckContext) => {
-          const targetSanity = selectAffectedSanityTasks(ctx);
-          if (!targetSanity.length) return { ok: true };
+    const quickSanityCheck = async (candidateDomainRoot: string, ctx?: QuickSanityCheckContext) => {
+      // Always verify candidate domain structure/manifests remain loadable, even when a batch
+      // has zero explicit sanity-split tasks (so working shared package edits are never deadlocked).
+      try {
+        discoverDomainPackages(candidateDomainRoot);
+      } catch (err) {
+        return {
+          ok: false,
+          criticalFailure: false,
+          reason: `candidate domain package discovery failed: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      const targetSanity = selectAffectedSanityTasks(ctx);
+      if (!targetSanity.length) return { ok: true };
 
-          for (const st of targetSanity) {
-            if (!measuredSanityBaseline.has(st.id)) {
-              const baseRes = await runLivingEvolutionStep({
-                domainRoot,
-                task: st,
-                executor: sanityExecutor,
-                excludedIds,
-                persistCapabilityGraph: false,
-              });
-              measuredSanityBaseline.set(st.id, Boolean(baseRes.finalPassed && !baseRes.criticalFailure));
-            }
-          }
-
-          const newlyPassing: string[] = [];
-          // Check previously passing affected tasks first so regressions fail fast.
-          const orderedSanity = [
-            ...targetSanity.filter((st) => measuredSanityBaseline.get(st.id) === true),
-            ...targetSanity.filter((st) => measuredSanityBaseline.get(st.id) !== true),
-          ];
-          for (const st of orderedSanity) {
-            const res = await runLivingEvolutionStep({
-              domainRoot: candidateDomainRoot,
-              task: st,
-              executor: sanityExecutor,
-              excludedIds,
-              persistCapabilityGraph: false,
-            });
-            if (res.criticalFailure) {
-              return {
-                ok: false,
-                criticalFailure: true,
-                reason: `sanity task "${st.id}" triggered critical failure (${res.verifierSummary})`,
-              };
-            }
-            if (measuredSanityBaseline.get(st.id) === true && !res.finalPassed) {
-              return {
-                ok: false,
-                criticalFailure: false,
-                reason: `sanity regression on previously passing task "${st.id}" (${res.verifierSummary})`,
-              };
-            }
-            if (res.finalPassed) newlyPassing.push(st.id);
-          }
-          for (const id of newlyPassing) measuredSanityBaseline.set(id, true);
-          return { ok: true };
+      for (const st of targetSanity) {
+        if (!measuredSanityBaseline.has(st.id)) {
+          const baseRes = await runLivingEvolutionStep({
+            domainRoot,
+            task: st,
+            executor: sanityExecutor,
+            excludedIds,
+            persistCapabilityGraph: false,
+          });
+          measuredSanityBaseline.set(st.id, Boolean(baseRes.finalPassed && !baseRes.criticalFailure));
         }
-      : undefined;
+      }
+
+      const newlyPassing: string[] = [];
+      // Check previously passing affected tasks first so regressions fail fast.
+      const orderedSanity = [
+        ...targetSanity.filter((st) => measuredSanityBaseline.get(st.id) === true),
+        ...targetSanity.filter((st) => measuredSanityBaseline.get(st.id) !== true),
+      ];
+      for (const st of orderedSanity) {
+        const res = await runLivingEvolutionStep({
+          domainRoot: candidateDomainRoot,
+          task: st,
+          executor: sanityExecutor,
+          excludedIds,
+          persistCapabilityGraph: false,
+        });
+        if (res.criticalFailure) {
+          return {
+            ok: false,
+            criticalFailure: true,
+            reason: `sanity task "${st.id}" triggered critical failure (${res.verifierSummary})`,
+          };
+        }
+        if (measuredSanityBaseline.get(st.id) === true && !res.finalPassed) {
+          return {
+            ok: false,
+            criticalFailure: false,
+            reason: `sanity regression on previously passing task "${st.id}" (${res.verifierSummary})`,
+          };
+        }
+        if (res.finalPassed) newlyPassing.push(st.id);
+      }
+      for (const id of newlyPassing) measuredSanityBaseline.set(id, true);
+      return { ok: true };
+    };
 
     const consolidator =
       useArchitect && consolidateEvery > 0
@@ -553,6 +567,16 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         exporter,
       });
       results.push(step);
+      if (
+        !sanityTasks.length &&
+        step.initialPassed &&
+        !step.criticalFailure &&
+        passedTrainAnchors.length < MAX_TRAIN_ANCHORS
+      ) {
+        passedTrainAnchors.push(task);
+        measuredSanityBaseline.set(task.id, true);
+        sanityPackagesById.set(task.id, step.mountedPackages);
+      }
       if (step.architectAdmitted) {
         admissionsSinceConsolidation++;
         if (consolidator && admissionsSinceConsolidation >= consolidateEvery) {
