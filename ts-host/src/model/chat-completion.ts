@@ -82,6 +82,8 @@ export type ChatCompletionOptions = {
    * request that names adapters instead of sending a field the server would ignore.
    */
   adapters?: boolean;
+  /** The transport accepts `x_natlang_rl_capture` (local/LAN SGLang & Tinker proxies) when `request.exact_ids` is set. */
+  rlCapture?: boolean;
   /**
    * The server continues a final assistant message (llama.cpp's assistant prefill, reasoning included) and, asked
    * without streaming, answers with the whole message parsed from what it was given and what it generated. A request
@@ -388,7 +390,7 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
       // A call whose reply is captured from its exact ids (a learned operator's) asks a native server for them.
       // Engines report them only for a sampled reply (a capture at temperature 0 is refused: native-rl-sampling-law),
       // and default top-k log-prob receipts are rejected when top_p < 1 unless x_natlang_rl_top_k: 0 opts out.
-      if (request.exact_ids && options.adapters && wireRequest.x_natlang_rl_capture === undefined &&
+      if (request.exact_ids && (options.adapters || options.rlCapture) && wireRequest.x_natlang_rl_capture === undefined &&
           typeof wireRequest.temperature === 'number' && wireRequest.temperature > 0) {
         wireRequest.x_natlang_rl_capture = true;
         if (wireRequest.x_natlang_rl_top_k === undefined) wireRequest.x_natlang_rl_top_k = 0;

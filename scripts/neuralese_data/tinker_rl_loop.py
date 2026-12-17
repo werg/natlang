@@ -1075,12 +1075,18 @@ class TinkerSamplingProxy:
                 'total_tokens': len(prompt_ids) + len(comp_tokens),
             },
         }
-        if body.get('exact_ids'):
+        if body.get('exact_ids') or body.get('x_natlang_rl_capture'):
             response['x_natlang_rl_capture'] = {
+                'schema': 'natlang.tinker-rl-capture/v1',
                 'model': model_label,
+                'prompt': [{'kind': 'tokens', 'token_ids': prompt_ids}],
                 'prompt_ids': prompt_ids,
                 'completion_ids': comp_tokens,
                 'sampling_logprobs': comp_logprobs,
+                'samples': [
+                    {'token_id': int(tok), 'logprob': float(lp)}
+                    for tok, lp in zip(comp_tokens, comp_logprobs)
+                ],
             }
         return response
 

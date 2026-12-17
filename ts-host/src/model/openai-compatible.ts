@@ -109,7 +109,8 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
     const states = withStates(body as { messages?: unknown }) as typeof body;
     return turns(tuned ? { ...states, ...tuned } : states, signal, meta);
   };
-  return Object.assign(chatCompletionModelTurn(tunedTurns, { toolAliases, request, onExchange, onRequestStart, continuesReplies }),
+  const localRlCapture = /^https?:\/\/(127\.0\.0\.1|localhost|100\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?\b/i.test(http.endpoint ?? '');
+  return Object.assign(chatCompletionModelTurn(tunedTurns, { toolAliases, request, onExchange, onRequestStart, continuesReplies, ...(localRlCapture ? { rlCapture: true } : {}) }),
     { model: http.model, decide, contextWindow: () => window ??= serverContextWindow(http), ...(continuesReplies ? { continuesReplies: true as const } : {}),
       ...(images !== false ? { images: true as const } : {}) });
 }
