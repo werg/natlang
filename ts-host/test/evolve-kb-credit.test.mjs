@@ -182,3 +182,69 @@ test('runLivingEvolutionStep credit-assigns applied KB records and consolidateDo
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test('ProjectKbStore.mergeFrom unions diverged stores, deduplicates, and honors exclusions', () => {
+  const dirA = mkdtempSync(join(tmpdir(), 'natlang-kb-merge-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'natlang-kb-merge-b-'));
+  try {
+    const kbA = openProjectKb(dirA);
+    const kbB = openProjectKb(dirB);
+    const shared = kbA.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:shell-git',
+      kind: 'repair',
+      text: 'Use git status --porcelain before modifying tracked files.',
+      taskIds: ['t-1'],
+      sourceGroups: ['g-1'],
+    });
+    kbB.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:shell-git',
+      kind: 'repair',
+      text: 'Use   git status --porcelain  before modifying tracked files.',
+      taskIds: ['t-2'],
+      sourceGroups: ['g-2'],
+    });
+    kbB.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:python-tooling',
+      kind: 'success',
+      text: 'Verify pytest exit code and parse structured stdout.',
+      taskIds: ['t-3'],
+      sourceGroups: ['g-3'],
+    });
+    kbB.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:python-tooling',
+      kind: 'repair',
+      text: 'Held-out leak candidate that must be filtered out.',
+      taskIds: ['held-task-99'],
+      sourceGroups: ['held-group-99'],
+    });
+
+    const res = kbA.mergeFrom(kbB.list(), {
+      excludeTasks: ['held-task-99'],
+      excludeSourceGroups: ['held-group-99'],
+      reason: 'test:merge',
+    });
+    assert.equal(res.added, 1, 'should add 1 novel non-excluded entry');
+    assert.equal(res.updated, 1, 'should merge duplicate text entry and union taskIds/sourceGroups');
+    assert.equal(res.skippedExcluded, 1, 'should filter excluded held-out entry');
+    assert.equal(res.entryCount, 2);
+
+    const merged = openProjectKb(dirA).list();
+    const sharedAfter = merged.find((e) => e.recordId === shared.recordId);
+    assert.ok(sharedAfter);
+    assert.deepEqual(new Set(sharedAfter.taskIds), new Set(['t-1', 't-2']));
+    assert.deepEqual(new Set(sharedAfter.sourceGroups), new Set(['g-1', 'g-2']));
+
+    // Re-merging is idempotent
+    const res2 = kbA.mergeFrom(kbB.list(), { excludeTasks: ['held-task-99'] });
+    assert.equal(res2.added, 0);
+    assert.equal(res2.updated, 0);
+    assert.equal(res2.entryCount, 2);
+  } finally {
+    rmSync(dirA, { recursive: true, force: true });
+    rmSync(dirB, { recursive: true, force: true });
+  }
+});

@@ -84,6 +84,20 @@ export type ProjectKbCurateResult = {
   digest: string;
 };
 
+export type ProjectKbMergeOptions = {
+  excludeTasks?: readonly string[];
+  excludeSourceGroups?: readonly string[];
+  reason?: string;
+};
+
+export type ProjectKbMergeResult = {
+  added: number;
+  updated: number;
+  skippedExcluded: number;
+  entryCount: number;
+  digest: string;
+};
+
 export type GraduateSkillOptions = {
   /** Target `.nl` file relative to project root (e.g., `route.nl` or `triage/classify.nl`). */
   functionFile: string;
@@ -584,6 +598,119 @@ export class ProjectKbStore {
     }
     if (updated > 0) this.save();
     return updated;
+  }
+
+  /**
+   * Merge entries from one or more external ProjectKb stores into this store atomically.
+   * Deduplicates by `recordId` or normalized `(scope, text)`, unions `taskIds`/`sourceGroups`,
+   * preserves held-out exclusion hygiene, and records a single rollback snapshot.
+   */
+  mergeFrom(entries: readonly ProjectKbEntry[], options: ProjectKbMergeOptions = {}): ProjectKbMergeResult {
+    const excludedTasks = new Set((options.excludeTasks ?? []).map(String).filter(Boolean));
+    const excludedGroups = new Set((options.excludeSourceGroups ?? []).map(String).filter(Boolean));
+    const normKey = (scope: string, text: string): string =>
+      `${scope}\u0000${String(text || '').replace(/\s+/g, ' ').trim().toLowerCase()}`;
+
+    const byId = new Map<string, number>();
+    const byNorm = new Map<string, number>();
+    this.state.entries.forEach((e, i) => {
+      byId.set(e.recordId, i);
+      byNorm.set(normKey(e.scope, e.text), i);
+    });
+
+    let added = 0;
+    let updated = 0;
+    let skippedExcluded = 0;
+    let snapshotTaken = false;
+    const ensureSnapshot = (): void => {
+      if (!snapshotTaken) {
+        this.pushHistory(options.reason ?? 'mergeFrom');
+        snapshotTaken = true;
+      }
+    };
+
+    for (const raw of entries) {
+      if (!raw || !isValidScope(raw.scope)) continue;
+      const text = String(raw.text ?? '').trim();
+      if (!text) continue;
+      const taskIds = [...new Set((raw.taskIds ?? []).map(String).filter(Boolean))];
+      const sourceGroups = [...new Set((raw.sourceGroups ?? []).map(String).filter(Boolean))];
+      if (
+        taskIds.some((id) => excludedTasks.has(id)) ||
+        sourceGroups.some((grp) => excludedGroups.has(grp))
+      ) {
+        skippedExcluded += 1;
+        continue;
+      }
+
+      const key = normKey(raw.scope, text);
+      const existingIdx = byId.get(raw.recordId) ?? byNorm.get(key);
+      if (existingIdx !== undefined) {
+        const prev = this.state.entries[existingIdx]!;
+        const mergedTasks = [...new Set([...prev.taskIds, ...taskIds])];
+        const mergedGroups = [...new Set([...prev.sourceGroups, ...sourceGroups])];
+        const nextWeight = Math.max(prev.weight, Number.isFinite(raw.weight) ? raw.weight : 1);
+        const nextUses = Math.max(prev.uses, Number.isFinite(raw.uses) ? raw.uses : 0);
+        const rawNewer = (raw.updatedAt ?? '') > (prev.updatedAt ?? '');
+        const nextLift = rawNewer && (raw.uses ?? 0) >= prev.uses
+          ? (Number.isFinite(raw.observedLift) ? raw.observedLift : prev.observedLift)
+          : prev.observedLift;
+        const nextText = text.length > prev.text.length && rawNewer ? text : prev.text;
+        const changed =
+          mergedTasks.length !== prev.taskIds.length ||
+          mergedGroups.length !== prev.sourceGroups.length ||
+          nextWeight !== prev.weight ||
+          nextUses !== prev.uses ||
+          nextLift !== prev.observedLift ||
+          nextText !== prev.text;
+        if (changed) {
+          ensureSnapshot();
+          this.state.entries[existingIdx] = {
+            ...prev,
+            text: nextText,
+            taskIds: mergedTasks,
+            sourceGroups: mergedGroups,
+            weight: nextWeight,
+            uses: nextUses,
+            observedLift: nextLift,
+            updatedAt: rawNewer ? raw.updatedAt : prev.updatedAt,
+          };
+          byNorm.set(normKey(prev.scope, nextText), existingIdx);
+          updated += 1;
+        }
+        continue;
+      }
+
+      ensureSnapshot();
+      const now = new Date().toISOString();
+      const idx = this.state.entries.length;
+      const entry: ProjectKbEntry = {
+        recordId: raw.recordId || `kb_${fingerprint({ scope: raw.scope, kind: raw.kind ?? 'repair', text, idx }).slice(0, 12)}`,
+        scope: raw.scope,
+        kind: raw.kind ?? 'repair',
+        text,
+        taskIds,
+        sourceGroups,
+        weight: Number.isFinite(raw.weight) ? raw.weight : 1,
+        uses: Number.isFinite(raw.uses) ? raw.uses : 0,
+        observedLift: Number.isFinite(raw.observedLift) ? raw.observedLift : 0,
+        createdAt: raw.createdAt || now,
+        updatedAt: raw.updatedAt || now,
+      };
+      this.state.entries.push(entry);
+      byId.set(entry.recordId, idx);
+      byNorm.set(key, idx);
+      added += 1;
+    }
+
+    if (added > 0 || updated > 0) this.save();
+    return {
+      added,
+      updated,
+      skippedExcluded,
+      entryCount: this.state.entries.length,
+      digest: this.digest(),
+    };
   }
 
   rollback(): { rolledBack: boolean; reason?: string; entryCount: number; digest: string } {

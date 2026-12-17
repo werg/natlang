@@ -63,7 +63,7 @@ Every project with `examples.json` works directly with zero extra suite boilerpl
 
 - `natlang profile .` — per-function latency, tokens, failures, silent failures (annotated `bad`/`fix`), active compiled artifacts/KB, and next recommended action.
 - `natlang diagnose [DIR|SUITE] [--profile STUDENT] [--teacher TEACHER] [--replicates N] [--dry-run] [--json]` — zero-teacher local consistency probing, plus bidirectional teacher/student causal attribution when `--teacher` is given.
-- `natlang kb [list|retrieve|add|curate|remove|rollback|graduate] [DIR]` — manage `.natlang/kb/store.json` (auto-loaded per active call site on normal runs; `graduate` promotes a proven lesson to `<fn>/skills/<name>/SKILL.md`).
+- `natlang kb [list|retrieve|add|curate|merge|remove|rollback|graduate] [DIR]` — manage `.natlang/kb/store.json` (auto-loaded per active call site on normal runs; `merge` unions diverged KB stores while filtering held-out exclusions; `graduate` promotes a proven lesson to `<fn>/skills/<name>/SKILL.md`).
 - `natlang compile [status|decisions|crisp|clear] [DIR]` — calibrate single-pass decisions (`.natlang/compiled/decisions/`) and verify 0-FP crisp fast paths (`.natlang/compiled/crisp/`) over disjoint `dev_fit`/`dev_canary` partitions; normal `natlang run`/`call`/`test` loads all verified artifacts automatically (`--no-compiled` opts out).
 - `natlang supervise [DIR|SUITE] [--supervisor PROFILE] [--campaign] [--dry-run] [--json]` — run the compact 5-verb Supervisor Workbench (with atomic rollback record on adoption) or `--campaign` for the full `adapt()` strategist.
 - `natlang eval|optimize|teach [DIR|SUITE]` — run independent splits, instruction search, or interactive lessons directly on a project directory or custom suite.

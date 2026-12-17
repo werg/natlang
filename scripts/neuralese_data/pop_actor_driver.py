@@ -148,17 +148,29 @@ def transport_args(job, transport, stage, checkpoint):
 
 
 def adapter_args(job):
-    """SGLang adapter slots: none for a plain checkpoint; one resident slot for a program fit served by default
-    (``job['adapter_release']``: a `tune.build` output on Pop, `serve_native_checkpoint.py --adapter-release`), so adapted
-    turns run on SGLang and never on the CPU front. The slot is the stack's packed rank (``slot_rank``, computed on the
-    DGX by `pop_rl_actor.send_adapter_release`; without it the server derives it, `serve_native_checkpoint.
-    adapter_slot_rank`): the fit's rank was passed before, and a rank-16 fit over every LFM3 family packs to 48 in
-    qkv_proj, so every adapted turn fell back to the native engine."""
+    """SGLang adapter slots: configurable resident slots (``job['adapter_slots']`` or ``NATLANG_POP_ADAPTER_SLOTS``,
+    default 0 for plain RL rollout actors and >=1 when dynamic or static adapters are served). When ``job['adapter_release']``
+    is set (a `tune.build` output on Pop, `serve_native_checkpoint.py --adapter-release`), at least 1 resident slot is
+    reserved at the stack's packed rank (``slot_rank``) so adapted turns run on SGLang and never on the CPU front."""
+    import os
     release = job.get('adapter_release')
+    req_slots = job.get('adapter_slots')
+    if req_slots is None:
+        env_slots = os.environ.get('NATLANG_POP_ADAPTER_SLOTS')
+        req_slots = int(env_slots) if env_slots and env_slots.strip() else (1 if release else 0)
+    slots = max(int(req_slots), 1 if release else 0)
     if not release:
-        return ['--sglang-adapter-slots', '0']
+        if slots <= 0:
+            return ['--sglang-adapter-slots', '0']
+        args = ['--sglang-adapter-slots', str(slots)]
+        if job.get('adapter_rank'):
+            args += ['--sglang-adapter-rank', str(job['adapter_rank'])]
+        if job.get('shared_basis'):
+            args += ['--sglang-shared-basis', str(job['shared_basis']),
+                     '--sglang-shared-basis-slots', str(job.get('shared_basis_slots', slots))]
+        return args
     return ['--adapter-release', release['path'], '--adapter-scale', str(release.get('scale', 1.0)),
-            '--sglang-adapter-slots', '1',
+            '--sglang-adapter-slots', str(slots),
             *(['--sglang-adapter-rank', str(release['slot_rank'])] if release.get('slot_rank') else [])]
 
 

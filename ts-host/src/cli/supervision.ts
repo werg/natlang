@@ -23,8 +23,9 @@ import { preflightEvaluation } from '../evaluation/runner.js';
 import { parseFusionSettings } from '../fusion/settings.js';
 import { createResolvedModelSession, executorIdentityForChoice, loadModelConfiguration, sessionDriver } from '../model/index.js';
 import { Folder } from '../native/scoped-fs.js';
+import { loadExclusionIds } from '../evolution/index.js';
 import type { ExperienceScope } from '../memory/experience-kb.js';
-import { openProjectKb, type ProjectKbKind } from '../memory/project-kb.js';
+import { openProjectKb, PROJECT_KB_RELATIVE_PATH, type ProjectKbEntry, type ProjectKbKind } from '../memory/project-kb.js';
 import { adapt } from '../optimization/campaign.js';
 import { diagnoseCausal, probeLocalWeaknesses } from '../optimization/causal.js';
 import { compileAndPersistDecisionArtifact, verifyAndPersistCrispFastPath } from '../optimization/hot-rebuild.js';
@@ -124,7 +125,7 @@ function stableJson(value: unknown): string {
 // --- `natlang kb` ---------------------------------------------------------------------------------------------------
 
 export async function kbCommand(argv: readonly string[]): Promise<number> {
-  const usage = 'natlang kb [list|retrieve|add|curate|remove|rollback|graduate] ...';
+  const usage = 'natlang kb [list|retrieve|add|curate|merge|remove|rollback|graduate] ...';
   const [rawAction, ...rest] = argv;
   const action = !rawAction || rawAction.startsWith('--') ? 'list' : rawAction;
   const actionArgs = !rawAction || rawAction.startsWith('--') ? argv : rest;
@@ -133,7 +134,7 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
     actionArgs,
     {
       flags: ['--remove'],
-      values: ['--dir', '--scope', '--site', '--kind', '--action', '--target', '--task', '--group', '--top-k', '--function', '--name', '--description'],
+      values: ['--dir', '--scope', '--site', '--kind', '--action', '--target', '--task', '--group', '--top-k', '--function', '--name', '--description', '--exclusions'],
     },
     usage,
   );
@@ -259,7 +260,46 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
     return 0;
   }
 
-  throw usageError(`unknown kb action "${action}"; use list, retrieve, add, curate, remove, rollback, or graduate`);
+  if (action === 'merge') {
+    if (!words.length) throw usageError('supply one or more source project dirs or store.json paths: natlang kb merge SRC... [--dir TARGET] [--exclusions FILE]');
+    const dir = resolve(values.get('--dir') ?? '.');
+    mkdirSync(dir, { recursive: true });
+    const kb = openProjectKb(dir);
+    const excluded = new Set<string>();
+    const defaultExcl = join(dir, '.natlang', 'exclusions.json');
+    if (existsSync(defaultExcl)) {
+      for (const id of loadExclusionIds(defaultExcl)) excluded.add(id);
+    }
+    const explicitExcl = values.get('--exclusions');
+    if (explicitExcl) {
+      for (const id of loadExclusionIds(resolve(explicitExcl))) excluded.add(id);
+    }
+    const collected: ProjectKbEntry[] = [];
+    let sourcesLoaded = 0;
+    for (const src of words) {
+      const abs = resolve(src);
+      const storePath = existsSync(abs) && statSync(abs).isFile() ? abs : join(abs, PROJECT_KB_RELATIVE_PATH);
+      if (!existsSync(storePath)) continue;
+      const parsed = JSON.parse(readFileSync(storePath, 'utf8')) as { entries?: ProjectKbEntry[] };
+      if (Array.isArray(parsed.entries)) {
+        collected.push(...parsed.entries);
+        sourcesLoaded += 1;
+      }
+    }
+    const excludedArr = [...excluded];
+    const result = kb.mergeFrom(collected, {
+      excludeTasks: excludedArr,
+      excludeSourceGroups: excludedArr,
+      reason: `cli:merge(${sourcesLoaded} sources)`,
+    });
+    const payload = { program: dir, path: kb.path, sourcesLoaded, ...result };
+    writeOut(payload, json, () =>
+      `merged ${sourcesLoaded} KB store(s) into ${kb.path}: +${result.added} added, ${result.updated} updated, ${result.skippedExcluded} excluded (${result.entryCount} total lessons)`,
+    );
+    return 0;
+  }
+
+  throw usageError(`unknown kb action "${action}"; use list, retrieve, add, curate, merge, remove, rollback, or graduate`);
 }
 
 // --- `natlang compile` ----------------------------------------------------------------------------------------------
