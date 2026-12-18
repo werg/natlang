@@ -214,6 +214,9 @@ _SUBPROC_BINARY_TO_PKG = {
     'mcs': 'mono-mcs',
     'rscript': 'r-base-core',
     'ruby': 'ruby',
+    'octave': 'octave',
+    'octave-cli': 'octave',
+    'sqlcmd': 'mssql-tools',
     'docker': 'docker.io',
     'systemctl': 'systemd',
 }
@@ -239,6 +242,8 @@ _MISSING_RUNTIME_PROMPT_PATTERNS = (
     ('mongodb', re.compile(r'(?:\b(?:mongod|mongosh|mongodb)\b)', re.I)),
     ('nginx', re.compile(r'(?:\bnginx\b)', re.I)),
     ('r-base-core', re.compile(r'(?:\b(?:rscript|r-base|CRAN|IRkernel)\b|\bUpgrade\s+R\s+to\b)', re.I)),
+    ('octave', re.compile(r'(?:\b(?:octave-cli|fminunc|fmincg)\b|\bin\s+(?:GNU\s+)?Octave\b|\bOctave/MATLAB\b)', re.I)),
+    ('cuda-toolkit', re.compile(r'(?:\b(?:CUDA\s+\d|cuDNN|nvidia-smi)\b|\bTensorFlow\s+GPU\b|\bNVIDIA\s+GPU\b)', re.I)),
     ('jupyter', re.compile(r'(?:\bjupyter(?:\s+(?:kernelspec|notebook|lab|nbconvert))?\b|\bipykernel\b)', re.I)),
     ('linux-headers', re.compile(r'(?:\bLinux\s+Kernel\s+Module\b|\b(?:insmod|rmmod|modprobe)\b)', re.I)),
     ('docker.io', re.compile(r'(?:\bdocker\s+(?:build|run|compose|exec|ps|pull)\b|\bDockerfile\b|\bDocker\s+Container\b)', re.I)),
@@ -249,6 +254,22 @@ _MISSING_PY_FRAMEWORK_PROMPT_PATTERNS = (
     ('fastapi', re.compile(r'(?:\bFastAPI\b|\bfrom\s+fastapi\s+import\b)', re.I)),
     ('sqlalchemy', re.compile(r'(?:\bSQLAlchemy\b|\bfrom\s+sqlalchemy\b)', re.I)),
     ('celery', re.compile(r'(?:\bCelery\s+(?:worker|task|beat|app)\b|\bfrom\s+celery\b)', re.I)),
+    ('tensorflow', re.compile(r'(?:\bfrom\s+(?:tensorflow|keras)\b|\bimport\s+(?:tensorflow|keras)\b|\btf\.(?:keras|Tensor|data|function|GradientTape|train\.Example)\b|\bImageDataGenerator\b|\bTFRecords?\b|\bTensorFlow\s+(?:tensors?|unit\s+tests?|Object\s+Detection|GPU|models?|graphs?|sessions?|datasets?)\b|\b(?:in|using|with)\s+TensorFlow\b|\bKeras\s+(?:Sequential|Models?|layers?|ImageDataGenerator|Defines|metrics?|loss|accuracy|callbacks?)\b|\b(?:in|using|with)\s+Keras\b)', re.I)),
+    ('torch', re.compile(r'(?:\bfrom\s+torch\b|\bimport\s+torch\b|\btorch\.(?:nn|cuda|optim|autograd)\b|\b(?:in|using|with)\s+PyTorch\b|\bPyTorch\s+(?:tensors?|models?|DataLoaders?|nn\.Module)\b)', re.I)),
+    ('opencv-python', re.compile(r'(?:\bimport\s+cv2\b|\bfrom\s+cv2\b|\bOpenCV\s+(?:image|video|cascade|filter|resize)\b|\b(?:in|using|with)\s+OpenCV\b)', re.I)),
+    ('pyspark', re.compile(r'(?:\bfrom\s+pyspark\b|\bimport\s+pyspark\b|\bSparkSession\b|\bPySpark\b)', re.I)),
+    ('xgboost', re.compile(r'(?:\bimport\s+xgboost\b|\bfrom\s+xgboost\b|\bXGB(?:Classifier|Regressor)\b)', re.I)),
+    ('lightgbm', re.compile(r'(?:\bimport\s+lightgbm\b|\bfrom\s+lightgbm\b|\bLGBM(?:Classifier|Regressor)\b)', re.I)),
+    ('transformers', re.compile(r'(?:\bfrom\s+transformers\s+import\b|\bAuto(?:Model|Tokenizer)\b)', re.I)),
+    ('spacy', re.compile(r'(?:\bimport\s+spacy\b|\bspacy\.load\b)', re.I)),
+    ('selenium', re.compile(r'(?:\bfrom\s+selenium\b|\bimport\s+selenium\b|\bwebdriver\.Chrome\b)', re.I)),
+    ('playwright', re.compile(r'(?:\bfrom\s+playwright\b|\bimport\s+playwright\b)', re.I)),
+    ('scrapy', re.compile(r'(?:\bimport\s+scrapy\b|\bfrom\s+scrapy\b)', re.I)),
+)
+_PURE_NUMPY_OVERRIDE_RE = re.compile(
+    r'(?:without\s+(?:using\s+)?(?:tensorflow|keras|pytorch|torch|external\s+deep\s+learning)|'
+    r'(?:pure|only)\s+numpy\b|from\s+scratch\s+(?:in|using)\s+(?:pure\s+)?(?:python|numpy)\b)',
+    re.I,
 )
 
 
@@ -396,8 +417,13 @@ def detect_offline_sandbox_incompatibility(
             ):
                 return f'missing_runtime:{req_pkg}'
     if py_pkgs:
+        pure_numpy_task = bool(_PURE_NUMPY_OVERRIDE_RE.search(instruction))
         for req_py, pat in _MISSING_PY_FRAMEWORK_PROMPT_PATTERNS:
-            if (pat.search(instruction) or pat.search(test_code)) and req_py not in py_pkgs:
+            if req_py in py_pkgs:
+                continue
+            if pat.search(test_code):
+                return f'missing_python_framework:{req_py}'
+            if pat.search(instruction) and not (pure_numpy_task and req_py in ('tensorflow', 'torch')):
                 return f'missing_python_framework:{req_py}'
     if pkgs and re.search(r'\bapt(?:-get)?\s+install\b', instruction, re.I):
         for pkg in _extract_apt_install_packages(instruction):

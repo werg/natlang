@@ -11,6 +11,7 @@ _MOD = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MOD)
 
 detect_offline_network_requirement = _MOD.detect_offline_network_requirement
+detect_offline_sandbox_incompatibility = _MOD.detect_offline_sandbox_incompatibility
 
 
 def test_flags_live_wikipedia_and_httpbin_scraping_tasks() -> None:
@@ -65,3 +66,74 @@ def test_allows_offline_config_and_localhost_mock_tasks() -> None:
         "    subprocess.run(['grep', 'RewriteRule', '/app/task_file/.htaccess'])\n"
     )
     assert detect_offline_network_requirement(htaccess_inst, htaccess_test) is None
+
+
+def test_flags_missing_ml_frameworks_cuda_and_octave() -> None:
+    base_pkgs = {'python3', 'bash', 'coreutils'}
+    base_py = {'numpy', 'pandas', 'scikit-learn', 'scipy', 'pytest'}
+
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Run TensorFlow Unit Tests Manually\nDemonstrate TensorFlow unit tests.",
+            "assert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        == 'missing_python_framework:tensorflow'
+    )
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Use Keras ImageDataGenerator.flow_from_directory",
+            "assert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        == 'missing_python_framework:tensorflow'
+    )
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Fix TensorFlow GPU Detection with CUDA 12 on Linux\nNVIDIA GPU (GeForce RTX 3050)",
+            "assert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        == 'missing_runtime:cuda-toolkit'
+    )
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Implement and Compare fminunc and fmincg for Logistic Regression in Octave",
+            "assert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        == 'missing_runtime:octave'
+    )
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Build an image resize pipeline using OpenCV and import cv2",
+            "assert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        == 'missing_python_framework:opencv-python'
+    )
+    # Pure NumPy from-scratch tasks mentioning TensorFlow/PyTorch by negation stay allowed.
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Implement Backpropagation from scratch in pure NumPy without TensorFlow or PyTorch",
+            "import numpy as np\nassert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        is None
+    )
+    # Standard scikit-learn tasks stay allowed.
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Implement a Custom Scikit-learn Transformer Demonstrating fit() vs transform()",
+            "import sklearn\nassert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        is None
+    )
