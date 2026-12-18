@@ -2006,6 +2006,29 @@ def _default_gcs_cp_prefix() -> list[str]:
     raise FileNotFoundError('neither `gcloud` nor `gsutil` is installed in PATH for --gcs-sync-uri')
 
 
+def _make_gcs_uploader(runner: Callable[[list[str]], Any] | None) -> Callable[[Path, str], None]:
+    """Return a ``(src, gs_dst) -> None`` uploader preferring ADC ``google.cloud.storage`` when available."""
+    if runner is not None:
+        cp_prefix = ['gcloud', 'storage', 'cp']
+        return lambda src, dst: runner([*cp_prefix, str(src), dst])
+    try:
+        from google.cloud import storage as gcs_storage  # type: ignore[import-not-found]
+    except ImportError:
+        cp_prefix = _default_gcs_cp_prefix()
+        return lambda src, dst: subprocess.run([*cp_prefix, str(src), dst], check=True, capture_output=True, text=True)
+
+    client = gcs_storage.Client()
+
+    def _upload_sdk(src: Path, dst: str) -> None:
+        remainder = dst[len('gs://'):]
+        bucket_name, _, blob_name = remainder.partition('/')
+        if not bucket_name or not blob_name:
+            raise ValueError(f'Invalid GCS destination URI: {dst!r}')
+        client.bucket(bucket_name).blob(blob_name).upload_from_filename(str(src))
+
+    return _upload_sdk
+
+
 def sync_step_to_gcs(
     gcs_uri: str,
     *,
@@ -2028,14 +2051,13 @@ def sync_step_to_gcs(
     if not uri.startswith('gs://') or len(uri) <= len('gs://'):
         raise ValueError(f'gcs_sync_uri must start with gs://, got {gcs_uri!r}')
 
-    cp_prefix = ['gcloud', 'storage', 'cp'] if runner is not None else _default_gcs_cp_prefix()
-    exec_fn = runner if runner is not None else (lambda argv: subprocess.run(argv, check=True, capture_output=True, text=True))
+    upload_one = _make_gcs_uploader(runner)
 
     def _upload_file(src: Path, dst: str) -> None:
         last_err: Exception | None = None
         for attempt in range(max(1, int(retries))):
             try:
-                exec_fn([*cp_prefix, str(src), dst])
+                upload_one(src, dst)
                 return
             except Exception as err:
                 last_err = err
