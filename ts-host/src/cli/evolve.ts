@@ -329,6 +329,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const refModel = takeFlag(args, '--reference-executor-model');
     const disableReferenceExecutor = takeBool(args, '--no-reference-executor');
     const enableArchitect = takeBool(args, '--architect');
+    const disableArchitect = takeBool(args, '--no-architect');
     const exclusionsPath = takeFlag(args, '--exclusions');
     const callStoreDir = takeFlag(args, '--call-store');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
@@ -359,7 +360,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? { temperature: executorTemp } : {}),
     });
 
-    const useArchitect = Boolean(enableArchitect || architectProfile || architectProvider || architectModel);
+    const useArchitect = !disableArchitect && Boolean(enableArchitect || architectProfile || architectProvider || architectModel);
     const hasDedicatedArchitect = Boolean(architectProfile || architectProvider || architectModel);
     const architect = useArchitect
       ? createNatlangDomainArchitect({

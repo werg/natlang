@@ -1,0 +1,627 @@
+"""Unit tests for live online Docker `evolve_swe` RL support in `scripts/neuralese_data/tinker_rl_loop.py`."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+import urllib.request
+
+import pytest
+import tinker
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO / 'scripts' / 'neuralese_data'
+for _p in (str(REPO / 'training' / 'neuralese'), str(REPO / 'scripts'), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
+    DEFAULT_RUBRIC_MIX,
+    TrajectoryRecorder,
+    classify_task_rubric,
+    parse_rubric_mix,
+    score_episode_by_rubric,
+    score_evolve_swe_rubric,
+)
+import tinker_natlang as tn  # noqa: E402
+import tinker_rl_loop as trl  # noqa: E402
+
+
+class _FakeFuture:
+    def __init__(self, value):
+        self._value = value
+
+    def result(self):
+        return self._value
+
+
+def _make_evolve_task(
+    tid: str,
+    tmp_path: Path,
+    *,
+    split: str = 'train',
+    source_group: str | None = None,
+    task_family: str = 'system-administration',
+) -> dict:
+    ws = tmp_path / 'ws' / tid
+    ver = tmp_path / 'ver' / tid
+    ws.mkdir(parents=True, exist_ok=True)
+    ver.mkdir(parents=True, exist_ok=True)
+    return {
+        'id': tid,
+        'domain': 'software-engineering',
+        'taskFamily': task_family,
+        'sourceGroup': source_group or f'src:{tid}',
+        'split': split,
+        'prompt': f'Fix task {tid} in /app/task_file.',
+        'sourceDir': str(ws),
+        'verifierDir': str(ver),
+        'verifierCommand': 'pytest -q /verifier/test_outputs.py',
+        'sandbox': 'docker',
+        'dockerImage': 'natlang-swe-py312:v4',
+        'containerWorkdir': '/app',
+        'tags': ['linux', 'shell'],
+    }
+
+
+def _make_fake_proxy(port: int = 43210, model_label: str = 'tinker://inkling-step-001'):
+    """Lightweight stub matching TinkerSamplingProxy's episode capture API without opening a socket."""
+
+    class _StubProxy:
+        def __init__(self):
+            self.port = port
+            self._model_label = model_label
+            self._captures: dict[str, list[dict]] = {}
+            self.configured: list[str] = []
+
+        def configure_episode(self, episode_key: str, *, delegate_children: bool = False) -> None:
+            self.configured.append(episode_key)
+            self._captures.setdefault(episode_key, [])
+
+        def get_sampling_client(self):
+            return object(), self._model_label
+
+        def episode_server_root(self, episode_key: str) -> str:
+            return f'http://127.0.0.1:{self.port}/ep/{episode_key}'
+
+        def episode_url(self, episode_key: str) -> str:
+            return f'http://127.0.0.1:{self.port}/ep/{episode_key}/v1/chat/completions'
+
+        def inject_capture(self, episode_key: str, turn: dict) -> None:
+            self._captures.setdefault(episode_key, []).append(turn)
+
+        def pop_episode_captures(self, episode_key: str):
+            return self._captures.pop(episode_key, []), []
+
+    return _StubProxy()
+
+
+def test_default_rubric_mix_parse_classify_score_and_partition(tmp_path: Path):
+    # Default mix keeps evolve_swe at weight 0.0 so existing runs are 100% unaffected.
+    assert DEFAULT_RUBRIC_MIX['evolve_swe'] == 0.0
+    assert DEFAULT_RUBRIC_MIX['natlang_grpo'] == 1.0
+    assert parse_rubric_mix(None) == {}
+    assert set(parse_rubric_mix('all').keys()) == {
+        'repo_swe', 'program_authoring', 'delegation_steering', 'counterfactual_lift',
+    }
+
+    # Explicit evolve_swe mix and aliases normalize cleanly.
+    mix = parse_rubric_mix('evolve_swe=0.5,natlang_grpo=0.3,repo_swe=0.2')
+    assert mix == pytest.approx({'evolve_swe': 0.5, 'natlang_grpo': 0.3, 'repo_swe': 0.2})
+    assert parse_rubric_mix('evolve=1,terminal_lego=1') == pytest.approx({'evolve_swe': 1.0})
+
+    # Classification detects DomainTaskSpec rows automatically.
+    raw_ev = _make_evolve_task('task_00001', tmp_path)
+    assert classify_task_rubric(raw_ev) == 'evolve_swe'
+    assert classify_task_rubric({'id': 't1', 'rubric_kind': 'evolve_swe'}) == 'evolve_swe'
+
+    # Rubric scoring invariants.
+    s_pass = score_evolve_swe_rubric(passed=True, raw_reward=1.0, model_calls=5, call_budget=20)
+    assert s_pass.family == 'evolve_swe' and s_pass.passed and not s_pass.timed_out
+    assert s_pass.reward == pytest.approx(1.0 + 0.05 * 0.75)
+
+    s_to = score_evolve_swe_rubric(passed=True, raw_reward=1.0, timed_out=True)
+    assert s_to.reward == 0.0 and not s_to.passed and s_to.timed_out
+
+    s_crit = score_evolve_swe_rubric(passed=True, raw_reward=1.0, critical_failure=True)
+    assert s_crit.reward == 0.0 and not s_crit.passed
+
+    s_part = score_evolve_swe_rubric(passed=False, raw_reward=0.85, reward_mode='bounded-graded', max_partial_credit=0.4)
+    assert not s_part.passed and s_part.reward == pytest.approx(0.4)
+
+    s_bin = score_evolve_swe_rubric(passed=False, raw_reward=0.85, reward_mode='binary')
+    assert not s_bin.passed and s_bin.reward == 0.0
+
+    _, dispatched = score_episode_by_rubric(
+        'evolve_swe',
+        scored_row={'outcome': 'task_success', 'reward': {'quality': 1.0, 'graded': 1.0}},
+        model_calls=10,
+        call_budget=20,
+    )
+    assert dispatched.family == 'evolve_swe' and dispatched.passed and dispatched.reward == pytest.approx(1.025)
+
+    # Partitioning keeps evolve_swe out of natlang_grpo so evolve specs never hit task_rollouts.
+    base_tasks = [{'id': 'grpo_1', 'family': 'math'}, {'id': 'swe_1', 'family': 'repo_swe_bugfix'}, raw_ev]
+    buckets = trl.partition_tasks_by_rubric(base_tasks, evolve_tasks=[{'id': 'ev_extra', 'rubric_kind': 'evolve_swe'}])
+    ev_ids = {r['id'] for r in buckets['evolve_swe']}
+    grpo_ids = {r['id'] for r in buckets['natlang_grpo']}
+    assert ev_ids == {'ev_extra', 'task_00001'}
+    assert 'task_00001' not in grpo_ids
+    assert 'ev_extra' not in grpo_ids
+    assert 'grpo_1' in grpo_ids
+
+
+def test_load_evolve_tasks_json_jsonl_and_held_v2_v3_v4_exclusions(tmp_path: Path):
+    # Write a tasks.json (Terminal-Lego format) + a cases.jsonl containing held-v2, held-v3, held-v4,
+    # domain-excluded, sanity, holdout, duplicate, and clean train tasks.
+    t_ok_1 = _make_evolve_task('task_clean_1', tmp_path, split='train', source_group='sg_clean_1')
+    t_held_v2 = _make_evolve_task('held_v2_task', tmp_path, split='train', source_group='sg_ok')
+    t_held_v3_sg = _make_evolve_task('task_v3_alias', tmp_path, split='train', source_group='held_v3_group')
+    t_held_v4_fam = _make_evolve_task('task_v4_fam', tmp_path, split='train', task_family='held_v4_family')
+    t_domain_excl = _make_evolve_task('task_dom_excl', tmp_path, split='train')
+    t_holdout_split = _make_evolve_task('task_holdout_split', tmp_path, split='holdout')
+    t_sanity_split = _make_evolve_task('task_sanity_split', tmp_path, split='sanity')
+
+    tasks_json = tmp_path / 'tasks.json'
+    tasks_json.write_text(
+        json.dumps([t_ok_1, t_held_v2, t_held_v3_sg, t_held_v4_fam, t_domain_excl, t_holdout_split, t_sanity_split]),
+        encoding='utf-8',
+    )
+
+    t_ok_2 = _make_evolve_task('task_clean_2', tmp_path, split='train', source_group='sg_clean_2')
+    t_dup = _make_evolve_task('task_clean_1', tmp_path, split='train', source_group='sg_clean_1')
+    t_test_split = _make_evolve_task('task_test_split', tmp_path, split='test')
+    cases_jsonl = tmp_path / 'cases.jsonl'
+    cases_jsonl.write_text(
+        '\n'.join(json.dumps(x) for x in [t_ok_2, t_dup, t_test_split]) + '\n',
+        encoding='utf-8',
+    )
+
+    excl_file = tmp_path / 'exclusions.json'
+    excl_file.write_text(json.dumps({'excludedIds': ['task_dom_excl']}), encoding='utf-8')
+
+    held_ids = frozenset({'held_v2_task', 'held_v3_group', 'held_v4_family'})
+    loaded = trl.load_evolve_tasks(
+        [tasks_json, cases_jsonl],
+        excluded=held_ids,
+        extra_exclusions_path=excl_file,
+        domain='domains/software-engineering',
+        image='natlang-swe-py312:v4',
+        seed=7,
+    )
+    assert {r['id'] for r in loaded} == {'task_clean_1', 'task_clean_2'}
+    for r in loaded:
+        assert r['rubric_kind'] == 'evolve_swe'
+        assert r['evolve_spec']['split'] == 'train'
+        assert r['evolve_spec']['dockerImage'] == 'natlang-swe-py312:v4'
+        assert r['id'] in r['source_groups']
+
+
+def test_scheduler_evolve_swe_alongside_other_rubrics_and_strict_max_epochs_resume(tmp_path: Path):
+    ev_tasks = [_make_evolve_task(f'ev_{i}', tmp_path) for i in range(3)]
+    for t in ev_tasks:
+        t['rubric_kind'] = 'evolve_swe'
+    grpo_tasks = [{'id': f'grpo_{i}', 'family': 'math'} for i in range(4)]
+    swe_tasks = [{'id': f'swe_{i}', 'family': 'repo_swe_fix', 'rubric_kind': 'repo_swe'} for i in range(4)]
+
+    buckets = trl.partition_tasks_by_rubric(grpo_tasks, swe_tasks=swe_tasks, evolve_tasks=ev_tasks)
+    mix = parse_rubric_mix('evolve_swe=0.5,natlang_grpo=0.25,repo_swe=0.25')
+    sched = trl.RubricBatchScheduler(
+        buckets,
+        mix,
+        seed=17,
+        cognitive_contrast_share=0.0,
+        bucket_max_epochs={'evolve_swe': 2},
+    )
+
+    # Run 12 steps of 4 tasks (48 total draws): evolve_swe MUST stop at strictly 3 tasks * 2 epochs = 6 draws,
+    # while natlang_grpo and repo_swe keep filling batches cleanly!
+    evolve_counts: dict[str, int] = {}
+    other_draws = 0
+    for _ in range(12):
+        batch = sched.next_batch(4)
+        assert len(batch) == 4
+        for kind, row in batch:
+            if kind == 'evolve_swe':
+                evolve_counts[row['id']] = evolve_counts.get(row['id'], 0) + 1
+            else:
+                other_draws += 1
+
+    assert sum(evolve_counts.values()) == 6
+    assert evolve_counts == {'ev_0': 2, 'ev_1': 2, 'ev_2': 2}
+    assert other_draws == 42
+    assert sched.bucket_exhausted('evolve_swe')
+    assert sched.remaining_draws('evolve_swe') == 0
+
+    # Pure evolve_swe mode + exact resume persistence across restart:
+    pure_sched = trl.RubricBatchScheduler(
+        {'evolve_swe': ev_tasks},
+        {'evolve_swe': 1.0},
+        seed=23,
+        bucket_max_epochs={'evolve_swe': 2},
+    )
+    b1 = pure_sched.next_batch(4)
+    assert len(b1) == 4
+    assert pure_sched.remaining_draws('evolve_swe') == 2
+    saved = pure_sched.state_dict(step=1)
+    assert saved['schema'] == 'natlang.tinker-scheduler-state/1'
+    assert saved['bucket_max_epochs'] == {'evolve_swe': 2}
+    assert sum(saved['task_visits']['evolve_swe'].values()) == 4
+
+    # Restart into a brand-new scheduler and load saved state -> MUST draw only 2 more, then []!
+    resumed = trl.RubricBatchScheduler(
+        {'evolve_swe': ev_tasks},
+        {'evolve_swe': 1.0},
+        seed=23,
+        bucket_max_epochs={'evolve_swe': 2},
+    )
+    assert resumed.load_state_dict(saved) == 1
+    assert resumed.remaining_draws('evolve_swe') == 2
+    b2 = resumed.next_batch(4)
+    assert len(b2) == 2
+    assert resumed.bucket_exhausted('evolve_swe')
+    assert resumed.next_batch(4) == []
+    # Every task seen strictly twice across b1 + b2.
+    seen = {}
+    for _, row in b1 + b2:
+        seen[row['id']] = seen.get(row['id'], 0) + 1
+    assert seen == {'ev_0': 2, 'ev_1': 2, 'ev_2': 2}
+
+
+def test_run_evolve_swe_group_exact_ids_grpo_datums_zero_spread_and_opsd_twins(tmp_path: Path):
+    domain_dir = tmp_path / 'domains' / 'software-engineering'
+    (domain_dir / '.natlang').mkdir(parents=True, exist_ok=True)
+    (domain_dir / 'SKILL.md').write_text('# SWE skill\n', encoding='utf-8')
+    (domain_dir / '.natlang' / 'exclusions.json').write_text(
+        json.dumps({'excludedIds': ['domain_secret_held']}), encoding='utf-8',
+    )
+
+    task_raw = _make_evolve_task('task_lego_001', tmp_path, split='train', source_group='sg_lego_001')
+    task_row = {
+        **task_raw,
+        'rubric_kind': 'evolve_swe',
+        'family': task_raw['taskFamily'],
+        'source_groups': ['sg_lego_001', 'task_lego_001'],
+        'evolve_spec': task_raw,
+    }
+    proxy = _make_fake_proxy(port=45555, model_label='tinker://inkling-step-010')
+    invoked_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _make_mock_runner(attempt_outcomes: dict[str, tuple[bool, float, str]]):
+        def _fake_run(cmd, *, cwd=None, env=None, capture_output=True, text=True, timeout=None):
+            invoked_calls.append((list(cmd), dict(env or {})))
+            out_dir = Path(cmd[cmd.index('--out') + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            ekey = out_dir.parent.name  # e.g. evolve-s00
+            passed, reward, vsummary = attempt_outcomes[ekey]
+            # Turn 0 full prompt + Turn 1 tokens_delta prompt compaction (matching ts-host compactCaptures!)
+            turn0 = {
+                'invocation_id': f'call_{ekey}',
+                'phase': 'action',
+                'context': [{'role': 'user', 'content': 'Fix script permissions.'}],
+                'tools_offered': [{'type': 'function', 'function': {'name': 'bash'}}],
+                'assistant': {'content': '', 'calls': [{'tool': 'bash', 'arguments': {'command': 'chmod +x run.sh'}}]},
+                'model_response': {
+                    'finish_reason': 'tool_calls',
+                    'rl_sampling': {
+                        'schema': 'natlang.tinker-rl-capture/v1',
+                        'prompt': [{'kind': 'tokens', 'token_ids': [10, 11, 12, 13]}],
+                        'completion_ids': [20, 21, 22],
+                        'sampling_logprobs': [-0.3, -0.4, -0.2],
+                        'samples': [
+                            {'token_id': 20, 'logprob': -0.3},
+                            {'token_id': 21, 'logprob': -0.4},
+                            {'token_id': 22, 'logprob': -0.2},
+                        ],
+                    },
+                },
+            }
+            turn1 = {
+                'invocation_id': f'call_{ekey}',
+                'phase': 'action',
+                'context': [
+                    {'role': 'user', 'content': 'Fix script permissions.'},
+                    {'role': 'assistant', 'content': 'ran chmod'},
+                ],
+                'tools_offered': [],
+                'assistant': {'content': 'Done.'},
+                'model_response': {
+                    'finish_reason': 'stop',
+                    'rl_sampling': {
+                        'schema': 'natlang.tinker-rl-capture/v1',
+                        'prompt': [{'kind': 'tokens_delta', 'turn': 0, 'keep': 3, 'token_ids': [14, 15]}],
+                        'completion_ids': [30, 31],
+                        'sampling_logprobs': [-0.15, -0.25],
+                    },
+                },
+            }
+            rec = {
+                'schema': 'natlang.train.executor/v1',
+                'domain': 'software-engineering',
+                'taskId': 'task_lego_001',
+                'taskFamily': 'system-administration',
+                'sourceGroup': 'sg_lego_001',
+                'split': 'train',
+                'attemptId': f'task_lego_001:a0:{ekey}',
+                'attemptIndex': 0,
+                'callId': f'call_{ekey}',
+                'passed': passed,
+                'reward': reward,
+                'criticalFailure': False,
+                'turns': 2,
+                'tokens': 50,
+                'milestones': [{'name': 'edited_script', 'status': 'reached'}],
+                'verifierSummary': vsummary,
+                'workspaceDiff': 'diff --git a/run.sh b/run.sh',
+                'trajectory': [turn0, turn1],
+                'executionGraph': [],
+                'provenance': {'dockerImage': 'natlang-swe-py312:v4'},
+            }
+            (out_dir / 'executor_trajectories.jsonl').write_text(json.dumps(rec) + '\n', encoding='utf-8')
+            return SimpleNamespace(returncode=0, stdout=json.dumps({'passed': int(passed), 'total': 1}), stderr='')
+        return _fake_run
+
+    # 1. Mixed group: 2 passing + 2 failing -> positive & negative GRPO advantages + OPSD twins!
+    work_dir = tmp_path / 'work_mixed'
+    grpo_turns, episodes = trl.run_evolve_swe_group(
+        task_row,
+        group_id='s0001-t00',
+        group_size=4,
+        work_dir=work_dir,
+        proxy=proxy,
+        evolve_domain=domain_dir,
+        evolve_image='natlang-swe-py312:v4',
+        evolve_max_seconds=240,
+        excluded=frozenset({'held_global_1'}),
+        temperature=0.8,
+        max_workers=2,
+        reward_mode='bounded-graded',
+        concise_pass_bonus=0.05,
+        evolve_cli_path=tmp_path / 'main.js',
+        subprocess_run_fn=_make_mock_runner({
+            'evolve-s00': (True, 1.0, '2 passed in 0.1s'),
+            'evolve-s01': (True, 1.0, '2 passed in 0.1s'),
+            'evolve-s02': (False, 0.25, 'FAILED test_perm: expected_answer mismatch'),
+            'evolve-s03': (False, 0.0, 'FAILED test_exit: rc=1'),
+        }),
+    )
+
+    # Verify subprocess CLI flags, isolated dirs, and proxy env wiring.
+    assert len(invoked_calls) == 4
+    seen_domains = set()
+    seen_servers = set()
+    for cmd, env in invoked_calls:
+        assert cmd[0] == 'node'
+        assert cmd[2:4] == ['evolve', 'run']
+        assert '--rl-capture' in cmd
+        assert '--architect' not in cmd
+        assert '--no-reference-executor' in cmd
+        assert '--consolidate-every' in cmd and cmd[cmd.index('--consolidate-every') + 1] == '0'
+        assert cmd[cmd.index('--sandbox') + 1] == 'docker'
+        assert cmd[cmd.index('--image') + 1] == 'natlang-swe-py312:v4'
+        assert cmd[cmd.index('--max-seconds') + 1] == '240'
+        assert '--exclusions' in cmd
+        excl_loaded = json.loads(Path(cmd[cmd.index('--exclusions') + 1]).read_text(encoding='utf-8'))
+        assert 'held_global_1' in excl_loaded['excludedIds']
+        assert 'domain_secret_held' in excl_loaded['excludedIds']
+        seen_domains.add(cmd[4])
+        seen_servers.add(env['NATLANG_SERVER'])
+        assert env['NATLANG_MODEL'] == 'tinker://inkling-step-010'
+        assert Path(env['NATLANG_CONFIG_HOME']).is_dir()
+    assert len(seen_domains) == 4  # Fresh isolated domain copy per attempt!
+    assert len(seen_servers) == 4  # Isolated /ep/<ep_key> endpoint per attempt!
+
+    # Verify delta-expanded exact prompt IDs on turn 1 ([10, 11, 12] + [14, 15]).
+    assert len(episodes) == 4
+    assert len(grpo_turns) == 8  # 4 attempts * 2 exact-ID turns
+    turn1_prompts = [t['prompt_ids'] for t in grpo_turns if len(t['completion_ids']) == 2]
+    assert all(p == [10, 11, 12, 14, 15] for p in turn1_prompts)
+
+    # Feed straight into build_grpo_datums (GSPO) and verify advantages!
+    datums, stats = tn.build_grpo_datums(
+        grpo_turns,
+        excluded=frozenset({'held_global_1'}),
+        loss_fn='gspo',
+        rl_think_weight=1.0,
+        tinker_mod=tinker,
+    )
+    assert stats['groups_with_spread'] == 1
+    assert len(datums) == 8
+    advs = [float(d.loss_fn_inputs['advantages'].tolist()[-1]) for d in datums]
+    # First 4 turns (2 passing episodes) > 0, last 4 turns (2 failing episodes) < 0!
+    assert all(a > 0.0 for a in advs[:4])
+    assert all(a < 0.0 for a in advs[4:])
+
+    # Archive both natlang.rollout/1 and natlang.opsd-evolve-twin/1!
+    rec_path = work_dir / 'recorded-rollouts.jsonl'
+    recorder = TrajectoryRecorder(rec_path, excluded_ids=frozenset({'held_global_1'}))
+    for ep in episodes:
+        assert recorder.record_episode(
+            task_id=ep['task_id'],
+            turns=ep['turns'],
+            score=ep['rubric_score'],
+            step=1,
+            checkpoint_path='tinker://inkling-step-010',
+            source_groups=ep['source_groups'],
+        )
+    assert recorder.written == 4
+    rec_rows = [json.loads(line) for line in rec_path.read_text(encoding='utf-8').splitlines()]
+    assert all(r['schema'] == 'natlang.rollout/1' and r['rubric_kind'] == 'evolve_swe' for r in rec_rows)
+
+    twins_path = work_dir / 'evolve-opsd-twins.jsonl'
+    n_twins = trl.archive_evolve_opsd_twins(
+        episodes,
+        twins_path,
+        excluded=frozenset({'held_global_1'}),
+        step=1,
+        checkpoint_path='tinker://inkling-step-010',
+    )
+    assert n_twins == 2  # One twin per failing attempt paired with the best verified passing sibling!
+    twins = [json.loads(line) for line in twins_path.read_text(encoding='utf-8').splitlines()]
+    for tw in twins:
+        assert tw['schema'] == 'natlang.opsd-evolve-twin/1'
+        assert tw['answers_withheld'] is True
+        assert tw['split'] == 'train'
+        assert all(t['verified'] is False for t in tw['student_turns'])
+        assert all(t['verified'] is True for t in tw['verified_retry_turns'])
+        assert len(tw['student_turns']) == 2 and len(tw['verified_retry_turns']) == 2
+        # Verify answer-leak marker was sanitized out of verifier summary!
+        for fact in tw['diagnostic_facts']:
+            assert 'expected_answer' not in fact['text']
+
+    # Fail-closed check: excluded task emits 0 twins.
+    assert trl.archive_evolve_opsd_twins(
+        episodes,
+        tmp_path / 'blocked-twins.jsonl',
+        excluded=frozenset({'task_lego_001'}),
+        step=1,
+    ) == 0
+
+    # 2. Zero-spread all-pass group -> 0 GRPO datums and 0 OPSD twins!
+    all_pass_turns, all_pass_eps = trl.run_evolve_swe_group(
+        task_row,
+        group_id='s0002-t00',
+        group_size=2,
+        work_dir=tmp_path / 'work_all_pass',
+        proxy=proxy,
+        evolve_domain=domain_dir,
+        evolve_cli_path=tmp_path / 'main.js',
+        subprocess_run_fn=_make_mock_runner({
+            'evolve-s00': (True, 1.0, '2 passed'),
+            'evolve-s01': (True, 1.0, '2 passed'),
+        }),
+    )
+    ap_datums, ap_stats = tn.build_grpo_datums(
+        all_pass_turns, excluded=frozenset(), loss_fn='gspo', rl_think_weight=1.0, tinker_mod=tinker,
+    )
+    assert ap_datums == [] and ap_stats['groups_with_spread'] == 0
+    assert trl.archive_evolve_opsd_twins(all_pass_eps, tmp_path / 'ap-twins.jsonl') == 0
+
+    # 3. Zero-spread all-fail group -> 0 GRPO datums and 0 OPSD twins!
+    all_fail_turns, all_fail_eps = trl.run_evolve_swe_group(
+        task_row,
+        group_id='s0003-t00',
+        group_size=2,
+        work_dir=tmp_path / 'work_all_fail',
+        proxy=proxy,
+        evolve_domain=domain_dir,
+        evolve_cli_path=tmp_path / 'main.js',
+        subprocess_run_fn=_make_mock_runner({
+            'evolve-s00': (False, 0.0, 'fail'),
+            'evolve-s01': (False, 0.0, 'fail'),
+        }),
+    )
+    af_datums, af_stats = tn.build_grpo_datums(
+        all_fail_turns, excluded=frozenset(), loss_fn='gspo', rl_think_weight=1.0, tinker_mod=tinker,
+    )
+    assert af_datums == [] and af_stats['groups_with_spread'] == 0
+    assert trl.archive_evolve_opsd_twins(all_fail_eps, tmp_path / 'af-twins.jsonl') == 0
+
+
+def test_evolve_swe_timeout_recovers_proxy_captures_and_proxy_ep_models_route(tmp_path: Path):
+    task_raw = _make_evolve_task('task_to_01', tmp_path)
+    task_row = {**task_raw, 'rubric_kind': 'evolve_swe', 'source_groups': ['task_to_01'], 'evolve_spec': task_raw}
+    proxy = _make_fake_proxy(port=45556)
+
+    def _run_with_timeout(cmd, *, cwd=None, env=None, capture_output=True, text=True, timeout=None):
+        out_dir = Path(cmd[cmd.index('--out') + 1])
+        ekey = out_dir.parent.name
+        ep_key = f's0004-t00_{ekey}'
+        # Simulate live proxy capture during the attempt before timeout!
+        proxy.inject_capture(ep_key, {
+            'turn_index': 0,
+            'actor_role': 'inkling',
+            'invocation_role': 'root',
+            'prompt_ids': [1, 2, 3],
+            'completion_ids': [4, 5],
+            'sampling_logprobs': [-0.2, -0.3],
+            'messages': [{'role': 'user', 'content': 'solve'}],
+            'assistant_message': {'role': 'assistant', 'content': 'trying'},
+            'truncated': False,
+        })
+        if ekey == 'evolve-s00':
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10, output=b'', stderr=b'timeout')
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rec = {
+            'schema': 'natlang.train.executor/v1',
+            'taskId': 'task_to_01',
+            'split': 'train',
+            'attemptId': 'pass_01',
+            'attemptIndex': 0,
+            'passed': True,
+            'reward': 1.0,
+            'criticalFailure': False,
+            'verifierSummary': '1 passed',
+            'trajectory': [],  # Also tests fallback to proxy captures when trajectory has no rl_sampling!
+        }
+        (out_dir / 'executor_trajectories.jsonl').write_text(json.dumps(rec) + '\n', encoding='utf-8')
+        return SimpleNamespace(returncode=0, stdout='{"passed":1,"total":1}', stderr='')
+
+    grpo_turns, episodes = trl.run_evolve_swe_group(
+        task_row,
+        group_id='s0004-t00',
+        group_size=2,
+        work_dir=tmp_path / 'work_to',
+        proxy=proxy,
+        evolve_domain=tmp_path / 'nonexistent_domain',
+        evolve_cli_path=tmp_path / 'main.js',
+        subprocess_run_fn=_run_with_timeout,
+    )
+    assert len(episodes) == 2
+    ep_to, ep_ok = episodes[0], episodes[1]
+    assert ep_to['timed_out'] is True and ep_to['reward'] == 0.0 and not ep_to['passed']
+    assert ep_ok['timed_out'] is False and ep_ok['passed'] is True and ep_ok['reward'] >= 1.0
+    assert len(grpo_turns) == 2  # Both timed-out and passing turns recovered from proxy!
+
+    datums, stats = tn.build_grpo_datums(
+        grpo_turns, excluded=frozenset(), loss_fn='gspo', rl_think_weight=1.0, tinker_mod=tinker,
+    )
+    assert stats['groups_with_spread'] == 1 and stats['scored_timed_out_zero'] == 1
+    assert len(datums) == 2
+    assert float(datums[0].loss_fn_inputs['advantages'].tolist()[-1]) < 0.0
+    assert float(datums[1].loss_fn_inputs['advantages'].tolist()[-1]) > 0.0
+
+    # Verify real TinkerSamplingProxy serves GET /ep/<ep_key>/v1/models and /ep/<ep_key>/health cleanly!
+    real_proxy = trl.TinkerSamplingProxy(object(), object(), object(), model_label='tinker://test-ep-models')
+    real_proxy.start()
+    try:
+        ep_root = real_proxy.episode_server_root('ep_abc')
+        with urllib.request.urlopen(f'{ep_root}/v1/models', timeout=5) as resp:
+            models_body = json.loads(resp.read().decode('utf-8'))
+        assert models_body['data'][0]['id'] == 'tinker://test-ep-models'
+        with urllib.request.urlopen(f'{ep_root}/health', timeout=5) as resp:
+            health_body = json.loads(resp.read().decode('utf-8'))
+        assert health_body['status'] == 'ok'
+    finally:
+        real_proxy.stop()
+
+
+def test_parse_args_evolve_flags_and_defaults():
+    args = trl.parse_args(['--work', '/tmp/w'])
+    assert args.evolve_tasks is None
+    assert args.evolve_domain == 'domains/software-engineering'
+    assert args.evolve_image == 'natlang-swe-py312:v4'
+    assert args.evolve_max_seconds == 240
+    assert args.max_epochs == 2
+
+    args2 = trl.parse_args([
+        '--work', '/tmp/w',
+        '--evolve-tasks', 'a.json', 'b.jsonl',
+        '--evolve-domain', 'domains/custom',
+        '--evolve-image', 'natlang-swe-py312:v5',
+        '--evolve-max-seconds', '180',
+        '--max-epochs', '3',
+        '--rubric-mix', 'evolve_swe=0.6,natlang_grpo=0.4',
+    ])
+    assert args2.evolve_tasks == ['a.json', 'b.jsonl']
+    assert args2.evolve_domain == 'domains/custom'
+    assert args2.evolve_image == 'natlang-swe-py312:v5'
+    assert args2.evolve_max_seconds == 180
+    assert args2.max_epochs == 3
+
+    with pytest.raises(SystemExit):
+        trl.parse_args(['--work', '/tmp/w', '--max-epochs', '-1'])
+    with pytest.raises(SystemExit):
+        trl.parse_args(['--work', '/tmp/w', '--evolve-max-seconds', '0'])

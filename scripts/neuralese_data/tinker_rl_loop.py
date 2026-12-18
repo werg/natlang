@@ -53,6 +53,7 @@ from natlang_neuralese.data.decision_graph import (  # noqa: E402
     is_scoring_probe_request,
 )
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
+    DEFAULT_RUBRIC_MIX,
     RubricScore,
     TrajectoryRecorder,
     apply_tinker_reward_shaping,
@@ -82,6 +83,12 @@ from tinker_natlang import (  # noqa: E402
     load_held_exclusions,
     row_is_held,
 )
+
+
+DEFAULT_EVOLVE_DOMAIN = 'domains/software-engineering'
+DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
+DEFAULT_EVOLVE_MAX_SECONDS = 240
+DEFAULT_EVOLVE_MAX_EPOCHS = 2
 
 
 # --------------------------------------------------------------------------- Local OpenAI -> Tinker Sampling Proxy
@@ -1317,12 +1324,17 @@ class TinkerSamplingProxy:
             def do_GET(self) -> None:  # noqa: N802
                 try:
                     path_only = self.path.split('?')[0].rstrip('/') or '/'
-                    if path_only in ('/health', '/v1/health'):
+                    ep_stripped = path_only
+                    if ep_stripped.startswith('/ep/'):
+                        ep_parts = ep_stripped.split('/', 3)
+                        if len(ep_parts) == 4:
+                            ep_stripped = '/' + ep_parts[3]
+                    if ep_stripped in ('/health', '/v1/health'):
                         _, label = proxy.get_sampling_client()
                         payload = json.dumps({'status': 'ok', 'model': label, 'context_length': proxy.max_prompt_tokens}).encode('utf-8')
                         self._send_raw(200, 'application/json', payload)
                         return
-                    if path_only in ('/v1/models', '/models'):
+                    if ep_stripped in ('/v1/models', '/models'):
                         _, label = proxy.get_sampling_client()
                         payload = json.dumps({
                             'object': 'list',
@@ -1438,6 +1450,9 @@ class TinkerSamplingProxy:
     def episode_url(self, episode_key: str) -> str:
         return f'http://127.0.0.1:{self.port}/ep/{episode_key}/v1/chat/completions'
 
+    def episode_server_root(self, episode_key: str) -> str:
+        return f'http://127.0.0.1:{self.port}/ep/{episode_key}'
+
 
 # --------------------------------------------------------------------------- Task Loading & Rubric Mix Scheduler
 
@@ -1530,6 +1545,172 @@ def load_rl_task_queue(
     return tasks, excluded
 
 
+def _evolve_row_is_held(row: Mapping[str, Any], excluded: frozenset[str]) -> bool:
+    """Fail-closed held exclusion check for ``evolve_swe`` task specs across all ID/group/family keys."""
+    if not excluded:
+        return False
+    if _row_or_nested_is_held(row, excluded):
+        return True
+    for key in ('id', 'task_id', 'taskId', 'case_id', 'sourceGroup', 'source_group', 'taskFamily', 'task_family', 'family'):
+        val = row.get(key)
+        if val is not None and str(val) in excluded:
+            return True
+    for list_key in ('source_groups', 'sourceGroups', 'source_ids', 'sourceIds', 'taskIds', 'task_ids'):
+        vals = row.get(list_key)
+        if isinstance(vals, (list, tuple, set)) and any(str(v) in excluded for v in vals if v):
+            return True
+    return False
+
+
+def load_evolve_held_exclusions(
+    *,
+    base_excluded: frozenset[str] = frozenset(),
+    held_manifest: str | os.PathLike[str] | None = None,
+    extra_exclusions_path: str | os.PathLike[str] | None = None,
+    include_repo_held_manifests: bool = True,
+) -> frozenset[str]:
+    """Fail-closed union of held-v2/v3/v4 manifests, source-split reservations, and domain exclusions.json."""
+    scripts_dir = str(REPO / 'scripts')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import convert_evolve_streams as ces
+    import ingest_evolve_tasks as iet
+
+    merged: set[str] = set(str(x) for x in base_excluded if x)
+    if held_manifest is not None:
+        m_ids, _ = iet.load_held_exclusions([str(held_manifest)])
+        merged.update(m_ids)
+    if include_repo_held_manifests:
+        repo_ids, _ = iet.load_held_exclusions(None)
+        merged.update(repo_ids)
+    if extra_exclusions_path is not None:
+        merged.update(ces._load_extra_exclusions(Path(extra_exclusions_path)))
+    return frozenset(merged)
+
+
+def _iter_evolve_task_records(paths: Sequence[str | os.PathLike[str]]) -> list[tuple[Path, dict[str, Any]]]:
+    """Read ``DomainTaskSpec`` rows from ``tasks.json`` arrays/objects or ``cases.jsonl``/``.jsonl.zst`` files."""
+    out: list[tuple[Path, dict[str, Any]]] = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        if not path.is_file():
+            raise FileNotFoundError(f'Evolve tasks file not found: {path}')
+        if path.suffix.lower() == '.json':
+            parsed = json.loads(path.read_text(encoding='utf-8'))
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, Mapping):
+                        out.append((path, dict(item)))
+            elif isinstance(parsed, Mapping):
+                tasks_list = parsed.get('tasks')
+                if isinstance(tasks_list, list):
+                    for item in tasks_list:
+                        if isinstance(item, Mapping):
+                            out.append((path, dict(item)))
+                else:
+                    out.append((path, dict(parsed)))
+            else:
+                raise ValueError(f'Expected JSON list or object in {path}, got {type(parsed).__name__}')
+        else:
+            for item in iter_jsonl_rows([path]):
+                if isinstance(item, Mapping):
+                    out.append((path, dict(item)))
+    return out
+
+
+def _resolve_evolve_path_field(raw_val: Any, base_dir: Path) -> str | None:
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        return None
+    p = Path(raw_val.strip())
+    if p.is_absolute():
+        return str(p)
+    cand = (base_dir / p).resolve()
+    if cand.exists():
+        return str(cand)
+    return str((REPO / p).resolve())
+
+
+def load_evolve_tasks(
+    paths: Sequence[str | os.PathLike[str]] | None,
+    *,
+    excluded: frozenset[str],
+    extra_exclusions_path: str | os.PathLike[str] | None = None,
+    domain: str = DEFAULT_EVOLVE_DOMAIN,
+    image: str = DEFAULT_EVOLVE_IMAGE,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Load ``evolve_swe`` tasks from ``tasks.json`` / ``cases.jsonl`` with fail-closed held-v2/v3/v4 filtering."""
+    if not paths:
+        return []
+    import convert_evolve_streams as ces
+
+    eff_excluded = set(str(x) for x in excluded if x)
+    if extra_exclusions_path is not None:
+        eff_excluded.update(ces._load_extra_exclusions(Path(extra_exclusions_path)))
+    eff_excluded_frozen = frozenset(eff_excluded)
+    default_domain_name = Path(str(domain)).name or 'software-engineering'
+
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for src_path, raw in _iter_evolve_task_records(paths):
+        # Fail-closed split check: any explicitly non-train split (holdout, sanity, test, eval, val, etc.) is dropped.
+        split_val = raw.get('split')
+        if split_val is not None and str(split_val).strip().lower() != 'train':
+            continue
+        if _evolve_row_is_held(raw, eff_excluded_frozen):
+            continue
+        tid = str(raw.get('id') or raw.get('taskId') or raw.get('task_id') or '').strip()
+        if not tid:
+            tid = f'evolve_swe:{len(rows)}'
+        if tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+
+        src_group = str(raw.get('sourceGroup') or raw.get('source_group') or tid)
+        task_family = str(raw.get('taskFamily') or raw.get('task_family') or raw.get('family') or 'evolve_swe')
+        spec: dict[str, Any] = {
+            k: v
+            for k, v in raw.items()
+            if k not in ('rubric_kind', 'rubric_family', 'evolve_spec', 'source_groups')
+        }
+        spec['id'] = tid
+        spec['domain'] = str(raw.get('domain') or default_domain_name)
+        spec['taskFamily'] = task_family
+        spec['sourceGroup'] = src_group
+        spec['split'] = 'train'
+        spec.setdefault('sandbox', 'docker')
+        spec.setdefault('dockerImage', str(image))
+        src_dir = _resolve_evolve_path_field(spec.get('sourceDir'), src_path.parent)
+        if src_dir is not None:
+            spec['sourceDir'] = src_dir
+        ver_dir = _resolve_evolve_path_field(spec.get('verifierDir'), src_path.parent)
+        if ver_dir is not None:
+            spec['verifierDir'] = ver_dir
+
+        sg_list = sorted({
+            str(g)
+            for g in (
+                *(raw.get('source_groups') or ()),
+                *(raw.get('sourceGroups') or ()),
+                src_group,
+                tid,
+            )
+            if g
+        })
+        item = {
+            **spec,
+            'id': tid,
+            'rubric_kind': 'evolve_swe',
+            'family': task_family,
+            'source_groups': sg_list,
+            'evolve_spec': spec,
+        }
+        rows.append(item)
+
+    random.Random(int(seed)).shuffle(rows)
+    return rows
+
+
 def partition_tasks_by_rubric(
     base_tasks: Sequence[dict[str, Any]],
     *,
@@ -1538,6 +1719,7 @@ def partition_tasks_by_rubric(
     delegation_tasks: Sequence[dict[str, Any]] = (),
     librarian_tasks: Sequence[dict[str, Any]] = (),
     cognitive_tasks: Sequence[dict[str, Any]] = (),
+    evolve_tasks: Sequence[dict[str, Any]] = (),
     rubric_mix: Mapping[str, float] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Partition ``base_tasks`` into canonical rubric buckets, prepending any explicit rubric-specific pools."""
@@ -1547,6 +1729,7 @@ def partition_tasks_by_rubric(
         'program_authoring': list(authoring_tasks),
         'delegation_steering': list(delegation_tasks),
         'counterfactual_lift': list(librarian_tasks),
+        'evolve_swe': list(evolve_tasks),
     }
     if cognitive_tasks:
         buckets['cognitive_contrasts'] = list(cognitive_tasks)
@@ -1561,8 +1744,8 @@ def partition_tasks_by_rubric(
             buckets[kind].append(row)
             if tid:
                 seen_ids[kind].add(tid)
-        # Keep every base task available in natlang_grpo as well for mixed pools.
-        if kind != 'natlang_grpo' and (not tid or tid not in seen_ids['natlang_grpo']):
+        # Keep every non-evolve base task available in natlang_grpo as well for mixed pools.
+        if kind not in ('natlang_grpo', 'evolve_swe') and (not tid or tid not in seen_ids['natlang_grpo']):
             buckets['natlang_grpo'].append(row)
             if tid:
                 seen_ids['natlang_grpo'].add(tid)
@@ -1578,8 +1761,9 @@ class RubricBatchScheduler:
     """Deterministic weighted scheduler picking ``(rubric_kind, task_row)`` batches for each RL step.
 
     Co-schedules both sides of any cognitive contrast pair inside the same step batch as separate
-    per-prompt GSPO groups (never mixing advantages across different prompts) and persists pending
-    partners in ``state_dict()`` / ``load_state_dict()`` for exact resume parity.
+    per-prompt GSPO groups (never mixing advantages across different prompts), enforces optional
+    per-bucket ``bucket_max_epochs`` hard caps (e.g. ``max_epochs=2`` on ``evolve_swe``), and persists
+    cursors, per-task visit counts, pending partners, and RNG state in ``state_dict()`` / ``load_state_dict()``.
     """
 
     def __init__(
@@ -1589,12 +1773,18 @@ class RubricBatchScheduler:
         *,
         seed: int = 101,
         cognitive_contrast_share: float = 0.15,
+        bucket_max_epochs: Mapping[str, int | None] | None = None,
     ) -> None:
         from natlang_neuralese.rl.cognitive_contrasts import extract_contrast_meta
 
         self.rng = random.Random(int(seed))
         self.buckets: dict[str, list[dict[str, Any]]] = {k: list(v) for k, v in buckets.items()}
         self.cursors: dict[str, int] = {k: 0 for k in self.buckets}
+        self.bucket_max_epochs: dict[str, int] = {}
+        for k, cap in (bucket_max_epochs or {}).items():
+            if cap is not None and int(cap) > 0:
+                self.bucket_max_epochs[str(k)] = int(cap)
+        self.task_visits: dict[str, dict[str, int]] = {k: {} for k in self.buckets}
         self.cognitive_contrast_share = max(0.0, min(1.0, float(cognitive_contrast_share)))
         self.pending_contrast_partners: list[tuple[str, str]] = []  # [(rubric_kind, partner_task_id)]
 
@@ -1638,9 +1828,55 @@ class RubricBatchScheduler:
                 f'bucket sizes={{k: len(v) for k, v in buckets.items()}}'
             )
 
+    @staticmethod
+    def _task_key(kind: str, idx: int, row: Mapping[str, Any]) -> str:
+        return str(row.get('id') or row.get('task_id') or f'{kind}:{idx}')
+
+    def bucket_exhausted(self, kind: str) -> bool:
+        pool = self.buckets.get(kind) or []
+        if not pool:
+            return True
+        cap = self.bucket_max_epochs.get(kind)
+        if cap is None:
+            return False
+        visits = self.task_visits.get(kind) or {}
+        return all(visits.get(self._task_key(kind, idx, row), 0) >= cap for idx, row in enumerate(pool))
+
+    def exhausted_buckets(self) -> set[str]:
+        return {k for k in self.active_mix if self.bucket_exhausted(k)}
+
+    def remaining_draws(self, kind: str) -> int | None:
+        cap = self.bucket_max_epochs.get(kind)
+        if cap is None:
+            return None
+        pool = self.buckets.get(kind) or []
+        visits = self.task_visits.get(kind) or {}
+        return sum(max(0, cap - visits.get(self._task_key(kind, idx, row), 0)) for idx, row in enumerate(pool))
+
+    def _draw_from_bucket(self, kind: str) -> dict[str, Any] | None:
+        pool = self.buckets.get(kind) or []
+        if not pool:
+            return None
+        n = len(pool)
+        start = self.cursors[kind] % n
+        cap = self.bucket_max_epochs.get(kind)
+        if cap is None:
+            chosen = pool[start]
+            self.cursors[kind] = (start + 1) % n
+            return chosen
+        visits = self.task_visits.setdefault(kind, {})
+        for offset in range(n):
+            idx = (start + offset) % n
+            row = pool[idx]
+            tkey = self._task_key(kind, idx, row)
+            if visits.get(tkey, 0) < cap:
+                visits[tkey] = visits.get(tkey, 0) + 1
+                self.cursors[kind] = (idx + 1) % n
+                return row
+        return None
+
     def next_batch(self, count: int) -> list[tuple[str, dict[str, Any]]]:
-        kinds = sorted(self.active_mix.keys())
-        weights = [self.active_mix[k] for k in kinds]
+        all_kinds = sorted(self.active_mix.keys())
         cog_pool = self.buckets.get('cognitive_contrasts') or []
         batch: list[tuple[str, dict[str, Any]]] = []
         while len(batch) < int(count):
@@ -1650,7 +1886,11 @@ class RubricBatchScheduler:
                 if prow is not None:
                     batch.append((pkind, prow))
                     continue
-            kind = kinds[0] if len(kinds) == 1 else self.rng.choices(kinds, weights=weights, k=1)[0]
+            elig_kinds = [k for k in all_kinds if not self.bucket_exhausted(k)]
+            if not elig_kinds:
+                break
+            elig_weights = [self.active_mix[k] for k in elig_kinds]
+            kind = elig_kinds[0] if len(elig_kinds) == 1 else self.rng.choices(elig_kinds, weights=elig_weights, k=1)[0]
             if (
                 kind == 'natlang_grpo'
                 and cog_pool
@@ -1673,10 +1913,10 @@ class RubricBatchScheduler:
                 chosen = cog_pool[idx]
                 eff_kind = 'natlang_grpo'
             else:
-                pool = self.buckets[kind]
-                idx = self.cursors[kind] % len(pool)
-                self.cursors[kind] = (idx + 1) % len(pool)
-                chosen = pool[idx]
+                drawn = self._draw_from_bucket(kind)
+                if drawn is None:
+                    continue
+                chosen = drawn
                 eff_kind = kind
             batch.append((eff_kind, chosen))
             if self.cognitive_contrast_share > 0.0:
@@ -1691,25 +1931,34 @@ class RubricBatchScheduler:
             self.next_batch(int(count))
 
     def state_dict(self, *, step: int = 0) -> dict[str, Any]:
-        """Serialize cursors + exact Python ``random.Random`` state for seamless resume."""
+        """Serialize cursors, epoch visit counts, and exact Python ``random.Random`` state for seamless resume."""
         ver, internal, gauss = self.rng.getstate()
         return {
             'schema': 'natlang.tinker-scheduler-state/1',
             'step': int(step),
             'cursors': {k: int(v) for k, v in self.cursors.items()},
             'active_mix': dict(self.active_mix),
+            'bucket_max_epochs': {k: int(v) for k, v in self.bucket_max_epochs.items()},
+            'task_visits': {k: {str(tk): int(cnt) for tk, cnt in v.items()} for k, v in self.task_visits.items() if v},
+            'exhausted_buckets': sorted(self.exhausted_buckets()),
             'pending_contrast_partners': [[k, pid] for k, pid in self.pending_contrast_partners],
             'rng_state': [int(ver), [int(x) for x in internal], gauss],
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> int:
-        """Restore cursors and exact RNG state saved by ``state_dict()``."""
+        """Restore cursors, per-task epoch visit counts, and exact RNG state saved by ``state_dict()``."""
         if state.get('schema') != 'natlang.tinker-scheduler-state/1':
             raise ValueError(f'Unexpected scheduler state schema: {state.get("schema")!r}')
         saved_cursors = state.get('cursors') or {}
         for k in self.cursors:
             if k in saved_cursors and self.buckets.get(k):
                 self.cursors[k] = int(saved_cursors[k]) % len(self.buckets[k])
+        saved_visits = state.get('task_visits')
+        if isinstance(saved_visits, Mapping):
+            for k in self.buckets:
+                raw_v = saved_visits.get(k)
+                if isinstance(raw_v, Mapping):
+                    self.task_visits[k] = {str(tk): max(0, int(cnt)) for tk, cnt in raw_v.items()}
         saved_partners = state.get('pending_contrast_partners')
         if isinstance(saved_partners, list):
             self.pending_contrast_partners = [
@@ -2531,6 +2780,732 @@ def select_joint_selfplay_mode(
     return bucket < ratio
 
 
+def _extract_sampling_ids_and_logprobs(
+    sampling: Any,
+) -> tuple[list[int] | None, list[int] | None, list[float] | None]:
+    """Extract ``(prompt_ids, completion_ids, sampling_logprobs)`` from an expanded ``rl_sampling`` receipt."""
+    if not isinstance(sampling, Mapping):
+        return None, None, None
+
+    prompt_ids: list[int] = []
+    if isinstance(sampling.get('prompt_ids'), list) and sampling['prompt_ids']:
+        prompt_ids = [int(t) for t in sampling['prompt_ids']]
+    else:
+        for seg in sampling.get('prompt') or ():
+            if isinstance(seg, Mapping) and isinstance(seg.get('token_ids'), list):
+                prompt_ids.extend(int(t) for t in seg['token_ids'])
+        if not prompt_ids and isinstance(sampling.get('prompt_token_ids'), list):
+            prompt_ids = [int(t) for t in sampling['prompt_token_ids']]
+
+    completion_ids: list[int] = []
+    samples = sampling.get('samples')
+    cols = sampling.get('samples_columns')
+    if isinstance(sampling.get('completion_ids'), list) and sampling['completion_ids']:
+        completion_ids = [int(t) for t in sampling['completion_ids']]
+    elif isinstance(samples, list) and samples:
+        completion_ids = [int(s['token_id']) for s in samples if isinstance(s, Mapping) and 'token_id' in s]
+    elif isinstance(cols, Mapping) and isinstance(cols.get('token_id'), list):
+        completion_ids = [int(t) for t in cols['token_id']]
+    elif isinstance(sampling.get('reply_token_ids'), list):
+        completion_ids = [int(t) for t in sampling['reply_token_ids']]
+
+    logprobs: list[float] = []
+    if isinstance(sampling.get('sampling_logprobs'), list) and sampling['sampling_logprobs']:
+        logprobs = [float(lp) for lp in sampling['sampling_logprobs']]
+    elif isinstance(samples, list) and samples:
+        for s in samples:
+            if not isinstance(s, Mapping):
+                continue
+            if 'logprob' in s and s['logprob'] is not None:
+                logprobs.append(float(s['logprob']))
+            elif 'logp' in s and s['logp'] is not None:
+                logprobs.append(float(s['logp']))
+    elif isinstance(cols, Mapping):
+        raw_lps = cols.get('logprob') if isinstance(cols.get('logprob'), list) else cols.get('logp')
+        if isinstance(raw_lps, list):
+            logprobs = [float(lp) for lp in raw_lps]
+
+    if not prompt_ids or not completion_ids or len(logprobs) != len(completion_ids):
+        return (prompt_ids or None), (completion_ids or None), None
+    if any(not math.isfinite(lp) for lp in logprobs):
+        return (prompt_ids or None), (completion_ids or None), None
+    return prompt_ids, completion_ids, logprobs
+
+
+def _expand_evolve_trajectory(raw_turns: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Expand compacted ``rl_sampling`` delta/column receipts from an ``evolve run`` trajectory."""
+    copied = [dict(t) for t in raw_turns]
+    try:
+        from natlang_neuralese.rl.task_rollouts import expand_captures
+
+        expanded = expand_captures(copied)
+        if isinstance(expanded, list):
+            return expanded
+    except Exception:
+        pass
+    # Clean fallback for delta-compacted prompt segments if expand_captures is unavailable.
+    full_prompts: dict[int, list[int]] = {}
+    out: list[dict[str, Any]] = []
+    for idx, step in enumerate(copied):
+        mr = step.get('model_response')
+        sampling = mr.get('rl_sampling') if isinstance(mr, Mapping) else None
+        if not isinstance(sampling, Mapping):
+            out.append(step)
+            continue
+        exp = dict(sampling)
+        prompt = exp.get('prompt')
+        if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], Mapping):
+            seg = prompt[0]
+            if seg.get('kind') == 'tokens_delta':
+                base = full_prompts.get(int(seg.get('turn', -1)))
+                keep = int(seg.get('keep', 0))
+                if base is not None and len(base) >= keep:
+                    rebuilt = list(base[:keep]) + [int(t) for t in (seg.get('token_ids') or ())]
+                    exp['prompt'] = [{'kind': 'tokens', 'token_ids': rebuilt}]
+                    exp.setdefault('prompt_ids', rebuilt)
+                    full_prompts[idx] = rebuilt
+            elif seg.get('kind') == 'tokens' and isinstance(seg.get('token_ids'), list):
+                ids = [int(t) for t in seg['token_ids']]
+                full_prompts[idx] = ids
+                exp.setdefault('prompt_ids', ids)
+        out.append({**step, 'model_response': {**dict(mr), 'rl_sampling': exp}})
+    return out
+
+
+def extract_evolve_exact_id_turns(
+    exec_row: Mapping[str, Any] | None,
+    proxy_turns: Sequence[Mapping[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract exact-ID RL turns and ``natlang.rollout/1`` recorded turns from an ``evolve run`` attempt.
+
+    Reads compacted ``rl_sampling`` receipts from ``executor_trajectories.jsonl`` first and falls back to
+    live ``TinkerSamplingProxy`` captures when an attempt aborted/timed out before flushing its export.
+    Returns ``(exact_id_turns, recorded_turns)``.
+    """
+    import convert_evolve_streams as ces
+
+    exact_turns: list[dict[str, Any]] = []
+    rec_turns: list[dict[str, Any]] = []
+
+    raw_traj = (exec_row or {}).get('trajectory') if isinstance(exec_row, Mapping) else None
+    root_call_id = (exec_row or {}).get('callId') if isinstance(exec_row, Mapping) else None
+    if isinstance(raw_traj, Sequence) and not isinstance(raw_traj, (str, bytes)) and raw_traj:
+        expanded = _expand_evolve_trajectory(raw_traj)
+        for idx, t in enumerate(expanded):
+            inv_id = str(t.get('invocation_id') or root_call_id or f'inv_{idx}')
+            inv_role = 'root' if (not root_call_id or inv_id == root_call_id) else 'child'
+            model_resp = t.get('model_response') if isinstance(t.get('model_response'), Mapping) else {}
+            sampling = model_resp.get('rl_sampling')
+            p_ids, c_ids, lps = _extract_sampling_ids_and_logprobs(sampling)
+            prompt_msgs = list(t.get('context') or ())
+            tools = list(t.get('tools_offered') or ())
+            target = ces._assistant_to_target(t)
+            truncated = str(model_resp.get('finish_reason') or '') == 'length'
+            p_toks = len(p_ids) if p_ids else int((model_resp.get('usage') or {}).get('prompt_tokens') or 0)
+            c_toks = len(c_ids) if c_ids else int((model_resp.get('usage') or {}).get('completion_tokens') or 0)
+            rec_item: dict[str, Any] = {
+                'turn_index': idx,
+                'invocation_id': inv_id,
+                'invocation_role': inv_role,
+                'messages': prompt_msgs,
+                'prompt': prompt_msgs,
+                'tools': tools,
+                'target': target,
+                'prompt_tokens': p_toks,
+                'completion_tokens': c_toks,
+                'actor_role': 'inkling',
+                'truncated': truncated,
+            }
+            if p_ids:
+                rec_item['prompt_token_ids'] = p_ids
+            if c_ids:
+                rec_item['completion_token_ids'] = c_ids
+            rec_turns.append(rec_item)
+            if p_ids and c_ids and lps is not None:
+                exact_turns.append({
+                    'turn_index': idx,
+                    'invocation_id': inv_id,
+                    'invocation_role': inv_role,
+                    'prompt_ids': p_ids,
+                    'completion_ids': c_ids,
+                    'sampling_logprobs': lps,
+                    'truncated': truncated,
+                })
+
+    if not exact_turns and proxy_turns:
+        for idx, pt in enumerate(proxy_turns):
+            if pt.get('is_decision_score'):
+                continue
+            p_ids = pt.get('prompt_ids')
+            c_ids = pt.get('completion_ids')
+            lps = pt.get('sampling_logprobs')
+            if (
+                isinstance(p_ids, list) and p_ids
+                and isinstance(c_ids, list) and c_ids
+                and isinstance(lps, list) and len(lps) == len(c_ids)
+                and all(math.isfinite(float(x)) for x in lps)
+            ):
+                exact_turns.append({
+                    'turn_index': int(pt.get('turn_index', idx)),
+                    'invocation_id': str(pt.get('invocation_id') or f'proxy_{idx}'),
+                    'invocation_role': str(pt.get('invocation_role') or 'root'),
+                    'prompt_ids': [int(x) for x in p_ids],
+                    'completion_ids': [int(x) for x in c_ids],
+                    'sampling_logprobs': [float(x) for x in lps],
+                    'truncated': bool(pt.get('truncated')),
+                })
+
+    if not rec_turns and proxy_turns:
+        for idx, pt in enumerate(proxy_turns):
+            p_ids = pt.get('prompt_ids') or []
+            c_ids = pt.get('completion_ids') or []
+            rec_item = {
+                'turn_index': int(pt.get('turn_index', idx)),
+                'invocation_id': str(pt.get('invocation_id') or f'proxy_{idx}'),
+                'invocation_role': str(pt.get('invocation_role') or 'root'),
+                'messages': list(pt.get('messages') or ()),
+                'prompt': list(pt.get('messages') or ()),
+                'tools': list(pt.get('tools') or ()),
+                'target': dict(pt.get('assistant_message') or {'role': 'assistant', 'content': ''}),
+                'prompt_tokens': int(pt.get('prompt_tokens') or len(p_ids)),
+                'completion_tokens': int(pt.get('completion_tokens') or len(c_ids)),
+                'actor_role': str(pt.get('actor_role') or 'inkling'),
+                'truncated': bool(pt.get('truncated')),
+            }
+            if p_ids:
+                rec_item['prompt_token_ids'] = [int(x) for x in p_ids]
+            if c_ids:
+                rec_item['completion_token_ids'] = [int(x) for x in c_ids]
+            rec_turns.append(rec_item)
+
+    return exact_turns, rec_turns
+
+
+def _copy_isolated_evolve_domain(domain_src: Path, dst_dir: Path) -> Path:
+    """Create a fresh per-attempt copy of the domain directory so concurrent rollouts never race on ``.natlang/``."""
+    if not domain_src.is_dir():
+        return domain_src
+    shutil.copytree(
+        domain_src,
+        dst_dir,
+        ignore=shutil.ignore_patterns('.git', 'node_modules', 'dist'),
+    )
+    return dst_dir
+
+
+def _read_evolve_executor_row(export_dir: Path, task_id: str) -> dict[str, Any] | None:
+    exec_path = export_dir / 'executor_trajectories.jsonl'
+    if not exec_path.is_file():
+        return None
+    matched: list[dict[str, Any]] = []
+    with exec_path.open('r', encoding='utf-8', newline='\n') as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if isinstance(row, dict) and (not task_id or str(row.get('taskId') or '') == task_id):
+                matched.append(row)
+    if not matched:
+        return None
+    for row in matched:
+        if int(row.get('attemptIndex', 0)) == 0:
+            return row
+    return matched[-1]
+
+
+def _parse_evolve_json_stdout(stdout_text: str) -> dict[str, Any] | None:
+    text = str(stdout_text or '').strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    start = text.find('{')
+    end = text.rfind('}')
+    if start >= 0 and end > start:
+        try:
+            parsed = json.loads(text[start:end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+def run_evolve_swe_group(
+    task_row: Mapping[str, Any],
+    *,
+    group_id: str,
+    group_size: int,
+    work_dir: Path,
+    proxy: TinkerSamplingProxy,
+    evolve_domain: str | os.PathLike[str] = DEFAULT_EVOLVE_DOMAIN,
+    evolve_image: str = DEFAULT_EVOLVE_IMAGE,
+    evolve_max_seconds: int = DEFAULT_EVOLVE_MAX_SECONDS,
+    evolve_exclusions: str | os.PathLike[str] | None = None,
+    excluded: frozenset[str] = frozenset(),
+    temperature: float = 1.0,
+    max_workers: int = 4,
+    reward_mode: str = 'bounded-graded',
+    max_partial_credit: float = 0.4,
+    concise_pass_bonus: float = 0.0,
+    idiomatic_bonus: float = 0.0,
+    concise_all_pass: bool = False,
+    budget_exhaustion_penalty: float = 0.10,
+    max_model_requests: int = 30,
+    node_bin: str = 'node',
+    evolve_cli_path: str | os.PathLike[str] | None = None,
+    subprocess_run_fn: Callable[..., Any] = subprocess.run,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run ``group_size`` live on-policy Docker ``natlang evolve run`` rollouts against ``proxy``.
+
+    Each attempt executes in its own isolated working directory, isolated ``NATLANG_CONFIG_HOME``,
+    and isolated domain copy with ``--rl-capture --no-reference-executor --consolidate-every 0``
+    (fast executor-only mode, Architect off) and strict held-v2/v3/v4 exclusions.
+    Returns ``(grpo_turn_rows, scored_episode_records)``.
+    """
+    import convert_evolve_streams as ces
+
+    gdir = work_dir / 'groups' / group_id
+    if gdir.exists():
+        shutil.rmtree(gdir)
+    gdir.mkdir(parents=True, exist_ok=True)
+
+    domain_src = Path(evolve_domain)
+    if not domain_src.is_absolute():
+        domain_src = (REPO / domain_src).resolve()
+    cli_js = Path(evolve_cli_path) if evolve_cli_path is not None else (REPO / 'ts-host' / 'dist' / 'cli' / 'main.js')
+
+    # Merge held-v2/v3/v4 exclusions with domain exclusions.json into one group exclusions file.
+    merged_excl = set(str(x) for x in excluded if x)
+    default_domain_excl = domain_src / '.natlang' / 'exclusions.json'
+    excl_src = Path(evolve_exclusions) if evolve_exclusions is not None else default_domain_excl
+    if not excl_src.is_absolute():
+        excl_src = (REPO / excl_src).resolve()
+    if excl_src.is_file():
+        merged_excl.update(ces._load_extra_exclusions(excl_src))
+    merged_excl_path = gdir / 'exclusions.json'
+    merged_excl_path.write_text(
+        json.dumps({'excludedIds': sorted(merged_excl)}, indent=2) + '\n',
+        encoding='utf-8',
+    )
+
+    task_id = str(task_row.get('id') or task_row.get('taskId') or task_row.get('task_id') or '')
+    source_groups = task_row.get('source_groups')
+    raw_spec = task_row.get('evolve_spec') if isinstance(task_row.get('evolve_spec'), Mapping) else task_row
+    task_spec: dict[str, Any] = {
+        k: v
+        for k, v in dict(raw_spec).items()
+        if k not in ('rubric_kind', 'rubric_family', 'evolve_spec', 'source_groups')
+    }
+    task_spec['id'] = task_id
+    task_spec['domain'] = str(task_spec.get('domain') or domain_src.name or 'software-engineering')
+    task_spec['split'] = 'train'
+    task_spec.setdefault('sandbox', 'docker')
+    task_spec['dockerImage'] = str(evolve_image)
+    if not task_spec.get('sourceGroup'):
+        task_spec['sourceGroup'] = str(
+            (source_groups[0] if isinstance(source_groups, Sequence) and not isinstance(source_groups, (str, bytes)) and source_groups else None)
+            or task_id
+        )
+
+    eff_temp = max(0.05, float(temperature))
+
+    def _run_attempt(sample_idx: int) -> dict[str, Any]:
+        ekey = f'evolve-s{sample_idx:02d}'
+        ep_key = f'{group_id}_{ekey}'
+        attempt_dir = gdir / ekey
+        attempt_out = attempt_dir / 'export'
+        attempt_cfg = attempt_dir / 'natlang-config'
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        attempt_out.mkdir(parents=True, exist_ok=True)
+        attempt_cfg.mkdir(parents=True, exist_ok=True)
+        attempt_domain = _copy_isolated_evolve_domain(domain_src, attempt_dir / 'domain')
+        task_json_path = attempt_dir / 'task.json'
+        task_json_path.write_text(json.dumps([task_spec], indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+
+        proxy.configure_episode(ep_key, delegate_children=False)
+        _, model_label = proxy.get_sampling_client()
+        sub_env = dict(os.environ)
+        for strip_key in (
+            'NATLANG_PROFILE',
+            'NATLANG_PROVIDER',
+            'NATLANG_LOCAL',
+            'NATLANG_MODEL_PATH',
+            'NATLANG_TEMPLATE',
+            'NATLANG_DECISION_MODEL',
+            'NATLANG_MODEL_CONTEXT_TOKENS',
+        ):
+            sub_env.pop(strip_key, None)
+        sub_env.update({
+            'NATLANG_SERVER': proxy.episode_server_root(ep_key),
+            'NATLANG_MODEL': str(model_label),
+            'NATLANG_API_KEY': 'tinker-proxy',
+            'NATLANG_CONFIG_HOME': str(attempt_cfg),
+            'NATLANG_COMPILE_SITE': '0',
+            'NATLANG_DECISION_HEAD': '0',
+            'NATLANG_ESCALATION_EXAMPLES': 'off',
+        })
+        cmd = [
+            str(node_bin),
+            str(cli_js),
+            'evolve',
+            'run',
+            str(attempt_domain),
+            '--tasks', str(task_json_path),
+            '--rl-capture',
+            '--no-reference-executor',
+            '--consolidate-every', '0',
+            '--sandbox', str(task_spec.get('sandbox') or 'docker'),
+            '--image', str(evolve_image),
+            '--max-seconds', str(int(evolve_max_seconds)),
+            '--executor-temperature', f'{eff_temp:.4f}',
+            '--exclusions', str(merged_excl_path),
+            '--out', str(attempt_out),
+            '--json',
+        ]
+        log_path = attempt_dir / 'evolve.log'
+        proc_timed_out = False
+        stdout_text = ''
+        stderr_text = ''
+        returncode: int | None = None
+        try:
+            proc = subprocess_run_fn(
+                cmd,
+                cwd=str(REPO),
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=int(evolve_max_seconds) + 120,
+            )
+            returncode = int(getattr(proc, 'returncode', 0))
+            stdout_text = str(getattr(proc, 'stdout', '') or '')
+            stderr_text = str(getattr(proc, 'stderr', '') or '')
+        except subprocess.TimeoutExpired as exc:
+            proc_timed_out = True
+            stdout_text = (exc.stdout.decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else str(exc.stdout or ''))
+            stderr_text = (exc.stderr.decode('utf-8', errors='replace') if isinstance(exc.stderr, bytes) else str(exc.stderr or ''))
+        finally:
+            proxy_turns, _ = proxy.pop_episode_captures(ep_key)
+
+        log_path.write_text(
+            f'cmd={cmd!r}\nreturncode={returncode}\ntimed_out={proc_timed_out}\n'
+            f'--- stdout ---\n{stdout_text}\n--- stderr ---\n{stderr_text}\n',
+            encoding='utf-8',
+        )
+        exec_row = _read_evolve_executor_row(attempt_out, task_id)
+        stdout_summary = _parse_evolve_json_stdout(stdout_text)
+        return {
+            'sample_idx': sample_idx,
+            'ekey': ekey,
+            'ep_key': ep_key,
+            'proc_timed_out': proc_timed_out,
+            'returncode': returncode,
+            'exec_row': exec_row,
+            'stdout_summary': stdout_summary,
+            'proxy_turns': proxy_turns,
+        }
+
+    results_by_idx: dict[int, dict[str, Any]] = {}
+    n_samples = max(1, int(group_size))
+    with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), n_samples))) as pool:
+        futs = [pool.submit(_run_attempt, s_idx) for s_idx in range(n_samples)]
+        for fut in as_completed(futs):
+            res = fut.result()
+            results_by_idx[int(res['sample_idx'])] = res
+
+    grpo_turns: list[dict[str, Any]] = []
+    episodes_out: list[dict[str, Any]] = []
+
+    for sample_idx in range(n_samples):
+        res = results_by_idx[sample_idx]
+        ekey = str(res['ekey'])
+        ep_key = str(res['ep_key'])
+        exec_row = res['exec_row']
+        stdout_summary = res['stdout_summary']
+        proxy_turns = res['proxy_turns']
+        proc_timed_out = bool(res['proc_timed_out'])
+
+        exact_turns, rec_turns = extract_evolve_exact_id_turns(exec_row, proxy_turns)
+        any_trunc = any(bool(t.get('truncated')) for t in exact_turns) or any(bool(t.get('truncated')) for t in rec_turns)
+
+        step_res = None
+        if isinstance(stdout_summary, Mapping):
+            s_results = stdout_summary.get('results')
+            if isinstance(s_results, list) and s_results and isinstance(s_results[0], Mapping):
+                step_res = s_results[0]
+
+        if isinstance(exec_row, Mapping):
+            raw_passed = bool(exec_row.get('passed', False))
+            raw_reward = float(exec_row.get('reward', 1.0 if raw_passed else 0.0))
+            critical_failure = bool(exec_row.get('criticalFailure', False))
+            trace_summary = str(exec_row.get('traceSummary') or '')
+            verifier_summary = str(exec_row.get('verifierSummary') or '')
+            workspace_diff = str(exec_row.get('workspaceDiff') or '')
+            milestones = list(exec_row.get('milestones') or ())
+            execution_graph = list(exec_row.get('executionGraph') or ())
+            attempt_id = str(exec_row.get('attemptId') or ep_key)
+            call_id = exec_row.get('callId')
+            provenance = dict(exec_row.get('provenance') or {})
+        elif isinstance(step_res, Mapping):
+            raw_passed = bool(step_res.get('finalPassed', step_res.get('initialPassed', False)))
+            raw_reward = float(step_res.get('finalScore', step_res.get('initialScore', 1.0 if raw_passed else 0.0)))
+            critical_failure = bool(step_res.get('criticalFailure', False))
+            trace_summary = str(step_res.get('traceSummary') or '')
+            verifier_summary = str(step_res.get('verifierSummary') or '')
+            workspace_diff = ''
+            milestones = []
+            execution_graph = []
+            attempt_id = ep_key
+            call_id = None
+            provenance = {}
+        else:
+            raw_passed = False
+            raw_reward = 0.0
+            critical_failure = False
+            trace_summary = 'evolve_run_no_export'
+            verifier_summary = ''
+            workspace_diff = ''
+            milestones = []
+            execution_graph = []
+            attempt_id = ep_key
+            call_id = None
+            provenance = {}
+
+        timed_out_ep = bool(
+            proc_timed_out
+            or any_trunc
+            or (exec_row is None and step_res is None)
+            or (not raw_passed and bool(re.search(r'aborted due to timeout|timed out|TimeoutError', trace_summary, re.I)))
+        )
+        outcome_label = (
+            'timeout' if timed_out_ep
+            else ('critical_failure' if critical_failure else ('task_success' if raw_passed else 'task_failure'))
+        )
+        scored_stub = {
+            'outcome': outcome_label,
+            'reward': {'quality': 1.0 if (raw_passed and not timed_out_ep and not critical_failure) else 0.0, 'graded': raw_reward},
+            'timed_out': timed_out_ep,
+            'critical_failure': critical_failure,
+            'execution_graph': execution_graph,
+        }
+        outcome, rubric_score = score_episode_by_rubric(
+            'evolve_swe',
+            scored_row=scored_stub,
+            any_truncated=any_trunc,
+            reward_mode=reward_mode,
+            max_partial_credit=max_partial_credit,
+            model_calls=len(rec_turns),
+            call_budget=int(max_model_requests),
+        )
+        idiomatic_sig = extract_idiomatic_signals(rec_turns, scored_row=scored_stub)
+        p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ())) for t in rec_turns)
+        c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ())) for t in rec_turns)
+
+        ep_record: dict[str, Any] = {
+            'task_id': task_id,
+            'task_family': str(task_row.get('family') or task_spec.get('taskFamily') or 'evolve_swe'),
+            'rubric_kind': 'evolve_swe',
+            'rubric_score': rubric_score,
+            'source_groups': source_groups,
+            'group_id': group_id,
+            'episode_key': ekey,
+            'full_episode_key': ep_key,
+            'attempt_id': attempt_id,
+            'call_id': call_id,
+            'outcome': outcome,
+            'reward': float(rubric_score.reward),
+            'passed': bool(rubric_score.passed),
+            'timed_out': bool(rubric_score.timed_out),
+            'critical_failure': critical_failure,
+            'model_calls': len(rec_turns),
+            'inkling_calls': len(rec_turns),
+            'worker_calls': 0,
+            'worker_calls_total': 0,
+            'worker_calls_succeeded': 0,
+            'worker_endpoint_active': False,
+            'prompt_tokens': p_toks,
+            'completion_tokens': c_toks,
+            'inkling_completion_tokens': c_toks,
+            'worker_completion_tokens': 0,
+            'total_tokens': p_toks + c_toks,
+            'repeated_actions': int(idiomatic_sig.repeated_actions),
+            'idiomatic_signals': idiomatic_sig.to_dict(),
+            'exact_id_turns': len(exact_turns),
+            'verifier_summary': verifier_summary,
+            'workspace_diff': workspace_diff,
+            'milestones': milestones,
+            'execution_graph': execution_graph,
+            'evolve_domain': str(task_spec['domain']),
+            'evolve_image': str(evolve_image),
+            'provenance': provenance,
+            'turns': rec_turns,
+        }
+        episodes_out.append(ep_record)
+
+        for et in exact_turns:
+            grpo_turns.append({
+                'task_id': task_id,
+                'source_groups': source_groups,
+                'group_id': group_id,
+                'episode_id': ep_key,
+                'rubric_kind': 'evolve_swe',
+                'prompt_ids': et['prompt_ids'],
+                'completion_ids': et['completion_ids'],
+                'sampling_logprobs': et['sampling_logprobs'],
+                'reward': float(rubric_score.reward),
+                'passed': bool(rubric_score.passed),
+                'timed_out': bool(rubric_score.timed_out),
+                'truncated': bool(any_trunc or et.get('truncated')),
+            })
+
+    apply_tinker_reward_shaping(
+        episodes_out,
+        concise_pass_bonus=float(concise_pass_bonus),
+        idiomatic_bonus=float(idiomatic_bonus),
+        concise_all_pass=bool(concise_all_pass),
+        budget_exhaustion_penalty=float(budget_exhaustion_penalty),
+    )
+    reward_by_ep = {ep['full_episode_key']: float(ep['reward']) for ep in episodes_out}
+    for gt in grpo_turns:
+        eid = gt['episode_id']
+        if eid in reward_by_ep:
+            gt['reward'] = reward_by_ep[eid]
+
+    return grpo_turns, episodes_out
+
+
+def archive_evolve_opsd_twins(
+    episodes: Sequence[Mapping[str, Any]],
+    out_path: str | os.PathLike[str],
+    *,
+    excluded: frozenset[str] = frozenset(),
+    step: int = 0,
+    checkpoint_path: str | None = None,
+) -> int:
+    """Archive ``natlang.opsd-evolve-twin/1`` pairs whenever an ``evolve_swe`` group has BOTH passing & failing attempts.
+
+    Fail-closed against ``excluded``. Answers are strictly withheld; failed student attempts always carry
+    ``verified=False`` and verified passing sibling attempts carry ``verified=True`` so ``LFM3-1.7B`` can
+    distill from them safely.
+    """
+    import convert_evolve_streams as ces
+
+    by_group: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for ep in episodes:
+        if str(ep.get('rubric_kind') or '') != 'evolve_swe':
+            continue
+        tid = str(ep.get('task_id') or '')
+        if not tid or tid in excluded:
+            continue
+        sgs = ep.get('source_groups') or ()
+        if any(str(g) in excluded for g in sgs if g):
+            continue
+        gid = str(ep.get('group_id') or '0')
+        by_group.setdefault((tid, gid), []).append(ep)
+
+    twins_to_write: list[dict[str, Any]] = []
+    for (tid, gid), grp in sorted(by_group.items()):
+        passing = [
+            ep for ep in grp
+            if bool(ep.get('passed'))
+            and not bool(ep.get('timed_out'))
+            and not bool(ep.get('critical_failure'))
+            and bool(ep.get('turns'))
+        ]
+        failing = [ep for ep in grp if not bool(ep.get('passed'))]
+        if not passing or not failing:
+            continue
+        best_pass = max(
+            passing,
+            key=lambda e: (
+                float(e.get('reward') or 0.0),
+                -int(e.get('completion_tokens') or 0),
+                -int(e.get('model_calls') or 0),
+            ),
+        )
+        retry_turns = [
+            {
+                'turn_index': int(t.get('turn_index', idx)),
+                'invocation_id': str(t.get('invocation_id') or f'inv_{idx}'),
+                'verified': True,
+                'prompt': list(t.get('prompt') or t.get('messages') or ()),
+                'target': dict(t.get('target') or {}),
+                **({'prompt_token_ids': list(t['prompt_token_ids'])} if t.get('prompt_token_ids') else {}),
+                **({'completion_token_ids': list(t['completion_token_ids'])} if t.get('completion_token_ids') else {}),
+            }
+            for idx, t in enumerate(best_pass.get('turns') or ())
+        ]
+        for fail_ep in failing:
+            facts: list[dict[str, str]] = []
+            vs = ces._sanitize_diagnostic_text(str(fail_ep.get('verifier_summary') or ''))
+            if vs:
+                facts.append({'kind': 'attempt_feedback', 'text': f'Verifier failure on initial attempt: {vs}'})
+            ms = fail_ep.get('milestones') or ()
+            if ms:
+                ms_txt = ', '.join(
+                    f"{m.get('name')}:{m.get('status')}"
+                    for m in ms
+                    if isinstance(m, Mapping) and m.get('name')
+                )
+                if ms_txt:
+                    facts.append({'kind': 'attempt_feedback', 'text': f'Observed milestones before failure: {ms_txt}'})
+            if not facts:
+                out_lbl = str(fail_ep.get('outcome') or 'task_failure')
+                facts.append({'kind': 'attempt_feedback', 'text': f'Initial attempt failed verification ({out_lbl}).'})
+
+            fail_turns = [
+                {
+                    'turn_index': int(t.get('turn_index', idx)),
+                    'invocation_id': str(t.get('invocation_id') or f'inv_{idx}'),
+                    'verified': False,
+                    'prompt': list(t.get('prompt') or t.get('messages') or ()),
+                    'target': dict(t.get('target') or {}),
+                    **({'prompt_token_ids': list(t['prompt_token_ids'])} if t.get('prompt_token_ids') else {}),
+                    **({'completion_token_ids': list(t['completion_token_ids'])} if t.get('completion_token_ids') else {}),
+                }
+                for idx, t in enumerate(fail_ep.get('turns') or ())
+            ]
+            sgs = fail_ep.get('source_groups') or ()
+            src_group = str(sgs[0]) if isinstance(sgs, Sequence) and not isinstance(sgs, (str, bytes)) and sgs else tid
+            prov = dict(fail_ep.get('provenance') or {})
+            prov.update({
+                'source': 'tinker_online_evolve_rl',
+                'group_id': gid,
+                'training_step': int(step),
+                'checkpoint_path': checkpoint_path,
+                'evolve_image': fail_ep.get('evolve_image'),
+            })
+            twins_to_write.append({
+                'schema': 'natlang.opsd-evolve-twin/1',
+                'task_id': tid,
+                'source_group': src_group,
+                'domain': fail_ep.get('evolve_domain') or 'software-engineering',
+                'split': 'train',
+                'failed_attempt_id': str(fail_ep.get('attempt_id') or fail_ep.get('full_episode_key') or ''),
+                'verified_retry_attempt_id': str(best_pass.get('attempt_id') or best_pass.get('full_episode_key') or ''),
+                'answers_withheld': True,
+                'fact_kinds': sorted({f['kind'] for f in facts}),
+                'diagnostic_facts': facts,
+                'student_turns': fail_turns,
+                'verified_retry_turns': retry_turns,
+                'provenance': prov,
+            })
+
+    if not twins_to_write:
+        return 0
+    dest = Path(out_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open('a', encoding='utf-8', newline='\n') as fh:
+        for twin in twins_to_write:
+            fh.write(json.dumps(twin, ensure_ascii=False) + '\n')
+    return len(twins_to_write)
+
+
 def run_task_group(
     task_row: Mapping[str, Any],
     *,
@@ -2561,11 +3536,43 @@ def run_task_group(
     confirmation_eval_fn: Callable[..., dict[str, Any]] | None = None,
     kb_lift_eval_fn: Callable[..., dict[str, Any]] | None = None,
     joint_selfplay_ratio: float = 0.0,
+    evolve_domain: str | os.PathLike[str] = DEFAULT_EVOLVE_DOMAIN,
+    evolve_image: str = DEFAULT_EVOLVE_IMAGE,
+    evolve_max_seconds: int = DEFAULT_EVOLVE_MAX_SECONDS,
+    evolve_exclusions: str | os.PathLike[str] | None = None,
+    excluded: frozenset[str] = frozenset(),
+    evolve_cli_path: str | os.PathLike[str] | None = None,
+    evolve_subprocess_fn: Callable[..., Any] = subprocess.run,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Run ``group_size`` real Natlang episodes for one task, dispatch its rubric, and apply pass-only shaping.
 
     Returns ``(grpo_turn_rows, scored_episode_records)``.
     """
+    if rubric_kind == 'evolve_swe':
+        return run_evolve_swe_group(
+            task_row,
+            group_id=group_id,
+            group_size=group_size,
+            work_dir=work_dir,
+            proxy=proxy,
+            evolve_domain=evolve_domain,
+            evolve_image=evolve_image,
+            evolve_max_seconds=evolve_max_seconds,
+            evolve_exclusions=evolve_exclusions,
+            excluded=excluded,
+            temperature=temperature,
+            max_workers=max_workers,
+            reward_mode=reward_mode,
+            max_partial_credit=max_partial_credit,
+            concise_pass_bonus=concise_pass_bonus,
+            idiomatic_bonus=idiomatic_bonus,
+            concise_all_pass=concise_all_pass,
+            budget_exhaustion_penalty=budget_exhaustion_penalty,
+            max_model_requests=max_model_requests,
+            evolve_cli_path=evolve_cli_path,
+            subprocess_run_fn=evolve_subprocess_fn,
+        )
+
     if rubric_kind == 'counterfactual_lift' and is_librarian_kb_task(task_row):
         return run_librarian_kb_group(
             task_row,
@@ -2986,10 +3993,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--no-budget-exhaustion-penalty', action='store_true', default=False,
                    help='Explicit opt-out switch forcing budget-exhaustion-penalty to 0.0')
 
-    # 4-rubric mix & specialized task pools (default-safe: unset = legacy natlang_grpo)
+    # Rubric mix & specialized task pools (default-safe: unset = legacy natlang_grpo; evolve_swe weight 0.0 by default)
     p.add_argument('--rubric-mix', default=None,
                    help='Comma-separated rubric weights, e.g. repo_swe=0.35,program_authoring=0.25,'
-                        'delegation_steering=0.25,counterfactual_lift=0.15 or "all" (default: unset/natlang_grpo)')
+                        'delegation_steering=0.25,counterfactual_lift=0.15,evolve_swe=0.25 or "all" '
+                        '(default: unset/natlang_grpo)')
     p.add_argument('--swe-tasks', nargs='+', default=None,
                    help='Optional JSONL/ZST task file(s) for repo_swe call-tree rubric')
     p.add_argument('--authoring-tasks', nargs='+', default=None,
@@ -3000,6 +4008,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Optional JSONL/ZST task file(s) for Librarian/memetic counterfactual_lift rubric')
     p.add_argument('--cognitive-tasks', nargs='+', default=None,
                    help='Optional JSONL/ZST paired cognitive-contrast task file(s) co-scheduled as separate per-prompt groups')
+    p.add_argument('--evolve-tasks', nargs='+', default=None,
+                   help='Optional tasks.json / cases.jsonl file(s) (e.g. from ingest_evolve_tasks.py from-hf-terminal-lego) '
+                        'for live online Docker evolve_swe RL')
+    p.add_argument('--evolve-domain', default=DEFAULT_EVOLVE_DOMAIN,
+                   help=f'Living domain directory for evolve_swe rollouts (default {DEFAULT_EVOLVE_DOMAIN})')
+    p.add_argument('--evolve-image', default=DEFAULT_EVOLVE_IMAGE,
+                   help=f'Docker image for evolve_swe rollouts (default {DEFAULT_EVOLVE_IMAGE})')
+    p.add_argument('--evolve-max-seconds', type=int, default=DEFAULT_EVOLVE_MAX_SECONDS,
+                   help=f'Per-attempt wall-clock cap in seconds for evolve_swe rollouts (default {DEFAULT_EVOLVE_MAX_SECONDS})')
+    p.add_argument('--evolve-exclusions', default=None,
+                   help='Optional extra exclusions.json for evolve_swe (defaults to <evolve-domain>/.natlang/exclusions.json '
+                        'merged with held-v2/v3/v4 manifests)')
+    p.add_argument('--max-epochs', type=int, default=DEFAULT_EVOLVE_MAX_EPOCHS,
+                   help=f'Hard epoch cap across the evolve_swe task queue, persisted in scheduler state '
+                        f'(default {DEFAULT_EVOLVE_MAX_EPOCHS}; 0 disables)')
     p.add_argument('--cognitive-contrast-share', type=float, default=0.15,
                    help='Share of natlang_grpo draws sourced from --cognitive-tasks when provided (default 0.15; 0.0 opts out)')
     p.add_argument('--include-memetic-tasks', action='store_true', default=False,
@@ -3065,6 +4088,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--joint-selfplay-ratio must be in [0, 1]')
     if not (0.05 <= float(args.joint_supervisor_grad_share) <= 0.95):
         p.error('--joint-supervisor-grad-share must be in [0.05, 0.95]')
+    if int(args.evolve_max_seconds) <= 0:
+        p.error('--evolve-max-seconds must be > 0')
+    if int(args.max_epochs) < 0:
+        p.error('--max-epochs must be >= 0')
     try:
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
     except ValueError as exc:
@@ -3178,17 +4205,51 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     )
 
     rubric_mix = parse_rubric_mix(args.rubric_mix)
+    if not rubric_mix and args.evolve_tasks:
+        rubric_mix = {'evolve_swe': 1.0}
     validate_memetic_native_state_args(args, rubric_mix)
-    tasks, excluded = load_rl_task_queue(
-        student_rates_path=args.student_rates,
-        held_manifest=args.held_manifest,
-        seed=int(args.seed),
-    )
+    needs_base_pool = (not rubric_mix) or any(k != 'evolve_swe' and float(w) > 0.0 for k, w in rubric_mix.items())
+    if needs_base_pool:
+        tasks, excluded = load_rl_task_queue(
+            student_rates_path=args.student_rates,
+            held_manifest=args.held_manifest,
+            seed=int(args.seed),
+        )
+    else:
+        tasks = []
+        excluded = load_held_exclusions(args.held_manifest, allow_unverified=False)
+
+    evolve_excl_path: Path | None = None
+    if args.evolve_exclusions:
+        evolve_excl_path = Path(args.evolve_exclusions)
+    else:
+        dom_path = Path(args.evolve_domain)
+        if not dom_path.is_absolute():
+            dom_path = (REPO / dom_path).resolve()
+        cand_excl = dom_path / '.natlang' / 'exclusions.json'
+        if cand_excl.is_file():
+            evolve_excl_path = cand_excl
+
+    if args.evolve_tasks or rubric_mix.get('evolve_swe', 0.0) > 0.0:
+        excluded = load_evolve_held_exclusions(
+            base_excluded=excluded,
+            held_manifest=args.held_manifest,
+            extra_exclusions_path=evolve_excl_path,
+        )
+
     swe_extra = load_extra_rubric_tasks(args.swe_tasks, excluded=excluded, rubric_kind='repo_swe', seed=int(args.seed) + 1)
     auth_extra = load_extra_rubric_tasks(args.authoring_tasks, excluded=excluded, rubric_kind='program_authoring', seed=int(args.seed) + 2)
     deleg_extra = load_extra_rubric_tasks(args.delegation_tasks, excluded=excluded, rubric_kind='delegation_steering', seed=int(args.seed) + 3)
     lib_extra = load_extra_rubric_tasks(args.librarian_tasks, excluded=excluded, rubric_kind='counterfactual_lift', seed=int(args.seed) + 4)
     cog_extra = load_extra_rubric_tasks(args.cognitive_tasks, excluded=excluded, rubric_kind='natlang_grpo', seed=int(args.seed) + 6)
+    evolve_extra = load_evolve_tasks(
+        args.evolve_tasks,
+        excluded=excluded,
+        extra_exclusions_path=evolve_excl_path,
+        domain=args.evolve_domain,
+        image=args.evolve_image,
+        seed=int(args.seed) + 7,
+    )
 
     if rubric_mix.get('counterfactual_lift', 0.0) > 0.0 and args.include_memetic_tasks:
         import grpo as grpo_mod
@@ -3206,13 +4267,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         delegation_tasks=deleg_extra,
         librarian_tasks=lib_extra,
         cognitive_tasks=cog_extra,
+        evolve_tasks=evolve_extra,
         rubric_mix=rubric_mix,
     )
+    bucket_max_epochs = {'evolve_swe': int(args.max_epochs)} if int(args.max_epochs) > 0 else {}
     scheduler = RubricBatchScheduler(
         buckets,
         rubric_mix,
         seed=int(args.seed),
         cognitive_contrast_share=float(getattr(args, 'cognitive_contrast_share', 0.15)),
+        bucket_max_epochs=bucket_max_epochs,
     )
     explicit_sched = Path(args.scheduler_state) if getattr(args, 'scheduler_state', None) else None
     step_sched_path = work / f'scheduler-state-{int(args.start_step):06d}.json'
@@ -3346,6 +4410,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             provider='tinker',
         )
 
+        evolve_opsd_twins_path = work / 'evolve-opsd-twins.jsonl'
+        evolve_opsd_twins_total = 0
+
         step = int(args.start_step)
         last_updated_step = step
         last_state_step = step
@@ -3382,6 +4449,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 ),
                 'oai_base_url': TINKER_OAI_BASE_URL,
                 'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
+                'evolve_opsd_twins': str(evolve_opsd_twins_path),
+                'evolve_opsd_twins_total': int(evolve_opsd_twins_total),
+                'evolve_remaining_draws': scheduler.remaining_draws('evolve_swe'),
                 'commit': _git_commit(),
             }, rc, saved_samplers, saved_states, args.keep_checkpoints,
                 milestone_samplers=saved_milestone_samplers, keep_samplers=1)
@@ -3390,6 +4460,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             step += 1
             st0 = time.monotonic()
             step_items = scheduler.next_batch(int(args.tasks_per_step))
+            if not step_items:
+                exhaust_rec = {
+                    'event': 'tinker_rl_max_epochs_exhausted',
+                    'step': step - 1,
+                    'max_epochs': int(args.max_epochs),
+                    'exhausted_buckets': sorted(scheduler.exhausted_buckets()),
+                }
+                with log_path.open('a', encoding='utf-8') as fh:
+                    fh.write(json.dumps(exhaust_rec, sort_keys=True) + '\n')
+                write_json_durable(work / 'scheduler-state.json', scheduler.state_dict(step=step - 1))
+                step -= 1
+                publish_recovery()
+                print(json.dumps(exhaust_rec, sort_keys=True), flush=True)
+                break
 
             all_turns: list[dict[str, Any]] = []
             all_eps: list[dict[str, Any]] = []
@@ -3424,6 +4508,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     kb_consumer_endpoint=args.kb_consumer_endpoint or effective_native_state_endpoint,
                     kb_consumer_model_id=args.kb_consumer_model_id,
                     joint_selfplay_ratio=float(args.joint_selfplay_ratio),
+                    evolve_domain=args.evolve_domain,
+                    evolve_image=args.evolve_image,
+                    evolve_max_seconds=int(args.evolve_max_seconds),
+                    evolve_exclusions=evolve_excl_path,
+                    excluded=excluded,
                 )
 
             task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
@@ -3447,7 +4536,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 proxy.set_sampling_client(refreshed, model_label=cur_sampler_path)
 
             if not all_turns:
-                sample_logs = sorted((work / 'groups').glob(f's{step:04d}-*/*.log'))
+                sample_logs = sorted((work / 'groups').glob(f's{step:04d}-*/*.log')) + sorted(
+                    (work / 'groups').glob(f's{step:04d}-*/*/*.log')
+                )
                 preview = sample_logs[0].read_text(encoding='utf-8', errors='replace')[:400] if sample_logs else ''
                 raise RuntimeError(f'Zero model turns captured at step {step}; check episode log:\n{preview}')
 
@@ -3487,6 +4578,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     meta['counterfactual_details'] = ep['counterfactual_details']
                 if ep.get('librarian_action') is not None:
                     meta['librarian_action'] = ep['librarian_action']
+                if ep.get('rubric_kind') == 'evolve_swe':
+                    meta['evolve_domain'] = ep.get('evolve_domain')
+                    meta['evolve_image'] = ep.get('evolve_image')
+                    meta['attempt_id'] = ep.get('attempt_id')
+                    meta['exact_id_turns'] = int(ep.get('exact_id_turns') or 0)
+                    if ep.get('verifier_summary'):
+                        meta['verifier_summary'] = ep['verifier_summary']
+                    if ep.get('milestones'):
+                        meta['milestones'] = ep['milestones']
+                    if ep.get('workspace_diff'):
+                        meta['workspace_diff'] = ep['workspace_diff']
                 recorder.record_episode(
                     task_id=ep['task_id'],
                     turns=ep['turns'],
@@ -3498,6 +4600,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     usage=usage_rec,
                     idiomatic_signals=ep.get('idiomatic_signals'),
                 )
+
+            step_evolve_twins = archive_evolve_opsd_twins(
+                all_eps,
+                evolve_opsd_twins_path,
+                excluded=excluded,
+                step=step,
+                checkpoint_path=cur_sampler_path,
+            )
+            evolve_opsd_twins_total += step_evolve_twins
 
             datums, stats = build_grpo_datums(
                 all_turns,
@@ -3582,6 +4693,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'turns_trained': len(datums),
                 'groups_with_spread': stats.get('groups_with_spread', 0),
                 'recorded_total': recorder.written,
+                'evolve_opsd_twins_step': step_evolve_twins,
+                'evolve_opsd_twins_total': evolve_opsd_twins_total,
                 'sampler_path': cur_sampler_path,
                 'state_path': cur_state_path,
                 'external_path': cur_external_path,
@@ -3614,6 +4727,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         'steps': step,
         'rubric_mix': scheduler.active_mix,
         'recorded_episodes': recorder.written,
+        'evolve_opsd_twins': evolve_opsd_twins_total,
         'sampler_path': cur_sampler_path,
         'state_path': cur_state_path,
         'state_step': last_state_step,

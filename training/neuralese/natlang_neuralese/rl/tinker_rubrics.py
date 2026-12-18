@@ -27,6 +27,7 @@ RUBRIC_FAMILIES = (
     'program_authoring',
     'delegation_steering',
     'counterfactual_lift',
+    'evolve_swe',
 )
 ADVANCED_RUBRIC_FAMILIES = (
     'repo_swe',
@@ -34,6 +35,14 @@ ADVANCED_RUBRIC_FAMILIES = (
     'delegation_steering',
     'counterfactual_lift',
 )
+DEFAULT_RUBRIC_MIX: dict[str, float] = {
+    'natlang_grpo': 1.0,
+    'repo_swe': 0.0,
+    'program_authoring': 0.0,
+    'delegation_steering': 0.0,
+    'counterfactual_lift': 0.0,
+    'evolve_swe': 0.0,
+}
 
 _NL_CALL_RE = re.compile(r'\bnl(?:\.with)?\s*(?:<|`|\()')
 _PARALLEL_RE = re.compile(r'\bPromise\.(?:all|allSettled)\s*\(')
@@ -54,6 +63,9 @@ _RUBRIC_ALIASES = {
     'memetic': 'counterfactual_lift',
     'counterfactual': 'counterfactual_lift',
     'counterfactual_lift': 'counterfactual_lift',
+    'evolve': 'evolve_swe',
+    'evolve_swe': 'evolve_swe',
+    'terminal_lego': 'evolve_swe',
 }
 
 
@@ -167,6 +179,21 @@ def classify_task_rubric(task_row: Mapping[str, Any]) -> str:
     tid = str(task_row.get('id') or task_row.get('task_id') or '').lower()
     src = str(task_row.get('source') or '').lower()
     hay = f'{fam} {tid} {src}'
+
+    # 0. Live Docker evolve SWE tasks (`natlang evolve run` DomainTaskSpec rows).
+    if (
+        task_row.get('evolve_spec')
+        or (
+            not sem
+            and task_row.get('sourceDir')
+            and (
+                task_row.get('verifierCommand')
+                or task_row.get('verifierDir')
+                or str(task_row.get('sandbox') or '').lower() in ('docker', 'git')
+            )
+        )
+    ):
+        return 'evolve_swe'
 
     # 1. Counterfactual lift: memetic workspaces or explicit Librarian KB counterfactual rows.
     if (
@@ -896,6 +923,67 @@ def score_counterfactual_lift_rubric(
     )
 
 
+# --------------------------------------------------------------------------- Rubric 5: Live Docker Evolve SWE
+
+
+def score_evolve_swe_rubric(
+    *,
+    passed: bool,
+    raw_reward: float = 0.0,
+    timed_out: bool = False,
+    truncated: bool = False,
+    critical_failure: bool = False,
+    reward_mode: str = 'bounded-graded',
+    max_partial_credit: float = 0.4,
+    model_calls: int | None = None,
+    call_budget: int | None = None,
+    efficiency_bonus_cap: float = 0.05,
+) -> RubricScore:
+    """Rubric 5: Live online Docker ``natlang evolve`` SWE tasks (e.g. Terminal-Lego).
+
+    Enforces identical reward-hygiene invariants:
+      - Timed-out, truncated, or critical-failure attempts score ``0.0``.
+      - Verified exact pass scores ``1.0 + pass-only efficiency bonus (<= 0.05)`` (stripped on all-pass groups).
+      - Bounded-graded partial credit (``<= max_partial_credit``) applies only on non-critical, non-timed-out failures.
+    """
+    is_to = bool(timed_out or truncated)
+    is_crit = bool(critical_failure)
+    if is_to or is_crit:
+        return RubricScore(
+            family='evolve_swe',
+            reward=0.0,
+            passed=False,
+            timed_out=is_to,
+            components={
+                'base': 0.0,
+                'partial': 0.0,
+                'efficiency': 0.0,
+                'critical_failure': 1.0 if is_crit else 0.0,
+            },
+        )
+    if passed:
+        eff = _efficiency_bonus(model_calls, call_budget, efficiency_bonus_cap)
+        return RubricScore(
+            family='evolve_swe',
+            reward=1.0 + eff,
+            passed=True,
+            timed_out=False,
+            components={'base': 1.0, 'partial': 0.0, 'efficiency': eff, 'critical_failure': 0.0},
+        )
+    partial = (
+        min(float(max_partial_credit), max(0.0, float(raw_reward)))
+        if reward_mode == 'bounded-graded'
+        else 0.0
+    )
+    return RubricScore(
+        family='evolve_swe',
+        reward=partial,
+        passed=False,
+        timed_out=False,
+        components={'base': 0.0, 'partial': partial, 'efficiency': 0.0, 'critical_failure': 0.0},
+    )
+
+
 # --------------------------------------------------------------------------- Unified Rubric Dispatch
 
 
@@ -954,6 +1042,21 @@ def score_episode_by_rubric(
     """Dispatch episode scoring to the requested canonical Tinker rubric and return ``(outcome, RubricScore)``."""
     canon = _RUBRIC_ALIASES.get(str(rubric_kind or 'natlang_grpo').strip().lower(), 'natlang_grpo')
     outcome, _quality, graded, passed, is_to = _extract_outcome_fields(scored_row, any_truncated=any_truncated)
+
+    if canon == 'evolve_swe':
+        crit = bool((scored_row or {}).get('critical_failure') or (scored_row or {}).get('criticalFailure'))
+        score = score_evolve_swe_rubric(
+            passed=passed,
+            raw_reward=graded,
+            timed_out=is_to,
+            truncated=any_truncated,
+            critical_failure=crit,
+            reward_mode=reward_mode,
+            max_partial_credit=max_partial_credit,
+            model_calls=model_calls,
+            call_budget=call_budget,
+        )
+        return outcome, score
 
     if canon == 'repo_swe':
         # Extract test counts when provided by verifier/detail metadata, else infer from graded score.
