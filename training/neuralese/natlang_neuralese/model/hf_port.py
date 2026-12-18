@@ -15,8 +15,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .lfm2_port import (AttentionState, ConvState, DeltaState, ControlTokens, PortBackbone, PortCache, _left_pad_mask,
-                        append_kv, attention_query, gate_attention_output, short_convolution)
+from .lfm2_port import (AttentionState, ConvState, DeltaState, ControlTokens, PortBackbone, PortCache,
+                        _attend_static_kv, _left_pad_mask, append_kv, attention_query, gate_attention_output,
+                        short_convolution)
 from .layer_staging import staged_layers
 from ..common.profiling import scope as profile_scope
 
@@ -207,14 +208,26 @@ class QwenPortBackbone(PortBackbone):
             raise ValueError("left_pad disagrees with the cache")
         if pad is not None and padding is not None:
             raise ValueError("left and right padding cannot be combined")
+        fixed_kv = getattr(self, 'fixed_capacity_kv', None)
+        kv_buckets = getattr(self, 'static_kv_buckets', None)
+        use_static_pos = bool(fixed_kv) if fixed_kv is not None else (h.device.type == 'tpu')
         if positions is None:
-            positions = torch.arange(start, start + steps, device=h.device).unsqueeze(0).expand(batch, -1)
+            if use_static_pos:
+                positions = (torch.arange(steps, device=h.device) + torch.tensor(
+                    start, dtype=torch.long, device=h.device
+                )).unsqueeze(0).expand(batch, -1)
+            else:
+                positions = torch.arange(start, start + steps, device=h.device).unsqueeze(0).expand(batch, -1)
             if pad is not None:
                 positions = (positions - pad[:, None]).clamp(min=0)
         chunk_real = None
         if pad is not None:
             # [B, T]: 1 where this chunk's position is a real (non-pad) token (masks short-convolution inputs).
-            chunk_real = torch.arange(start, start + steps, device=h.device)[None] >= pad[:, None]
+            if use_static_pos:
+                phys = torch.arange(steps, device=h.device) + torch.tensor(start, dtype=torch.long, device=h.device)
+                chunk_real = phys[None] >= pad[:, None]
+            else:
+                chunk_real = torch.arange(start, start + steps, device=h.device)[None] >= pad[:, None]
         cos, sin = self._rope(h, positions)
         for i in layers:
             layer = self.layers[i]
@@ -272,15 +285,19 @@ class QwenPortBackbone(PortBackbone):
                 q, k = self._apply_rope(i, q, k, cos, sin)
             prev = states[i]
             if self.fast:
-                state = append_kv(prev, k, v, static=not torch.is_grad_enabled())
+                state = append_kv(prev, k, v, static=not torch.is_grad_enabled(),
+                                  fixed_capacity=fixed_kv, static_kv_buckets=kv_buckets)
             else:
                 state = AttentionState(k, v) if prev is None else AttentionState(
                     torch.cat([prev.k, k], 2), torch.cat([prev.v, v], 2))
             window = self.window(i)
-            total = state.k.shape[2]
+            total = state.length
             sdpa_scope = profile_scope("attention.sdpa")
             sdpa_scope.__enter__()
-            if window is not None and total > window and pad is None and padding is None:
+            if state.is_fixed_capacity:
+                out = _attend_static_kv(attn, q, state.static_k, state.static_v, steps, total,
+                                        window=window, padding=padding, pad=pad)
+            elif window is not None and total > window and pad is None and padding is None:
                 out = _attend_window(attn, q, state.k, state.v, steps, window)
             elif window is not None and total > window:
                 mask = _window_mask(steps, total, window, h.device)[None, None].expand(batch, 1, steps, total)

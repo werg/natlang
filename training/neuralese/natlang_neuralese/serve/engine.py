@@ -312,6 +312,9 @@ class Engine:
         # Optional exact prompt-prefix reuse (serve/prefix_cache.py); None keeps single-chunk prefill.
         self.prefix_cache = None
         self.dialect, self.max_block, self.model_name, self.device = dialect, max_block, model_name, device
+        # On TPU, automatically enable bucketed fixed-capacity KV buffers so decode never recompiles per token.
+        if getattr(self.backbone, 'fixed_capacity_kv', None) is None and torch.device(device).type == 'tpu':
+            self.backbone.fixed_capacity_kv = True
         self.prompt_rendering = prompt_rendering
         self.width = backbone.config.hidden_size
         config = getattr(getattr(backbone, "hf", None), "config", None) or backbone.config
@@ -379,6 +382,22 @@ class Engine:
         self._incoming.put(None)
         if self._thread:
             self._thread.join(timeout=10)
+
+    def release_inference_caches(self) -> dict:
+        """Flush prefix caches and drop idle KV/accelerator caches (e.g. before a shared-device training step)."""
+        import gc
+        from ..devices import empty_cache
+        cleared_prefix = 0
+        if self.prefix_cache is not None:
+            cleared_prefix = self.prefix_cache.clear()
+        for seq in list(self._active):
+            if seq.future.done() or seq.phase == 'done':
+                seq.cache = None
+                seq.logits = None
+                seq.native_spec = []
+        gc.collect()
+        empty_cache(torch.device(self.device))
+        return {'cleared_prefix_entries': cleared_prefix}
 
     def submit(self, request: GenerationRequest) -> Future:
         future: Future = Future()

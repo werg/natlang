@@ -29,7 +29,11 @@ import json
 import math
 import os
 import pickle
+import shlex
 import shutil
+import signal
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -37,10 +41,12 @@ import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 from ..common.decision_objective import decision_forward_key, option_sequence_scores
 from ..common.hashing import sha256_file_hex
@@ -1244,12 +1250,16 @@ class DisaggregatedHTTPServer:
         base_checkpoint_sha256: str = '',
         device_label: str = 'unknown',
         state_dir: Path | None = None,
+        on_batch_submitted: Callable[[int], None] | None = None,
+        status_provider: Callable[[], dict[str, Any]] | None = None,
     ):
         self.exchange = exchange
         self.base_checkpoint_sha256 = base_checkpoint_sha256
         self.device_label = device_label
         self._lock = threading.Lock()
         self.last_completed_step = 0
+        self._on_batch_submitted = on_batch_submitted
+        self._status_provider = status_provider
 
         parent = self
 
@@ -1267,14 +1277,20 @@ class DisaggregatedHTTPServer:
 
             def do_GET(self):  # noqa: N802
                 if self.path == '/health':
-                    self._send_json(200, {
+                    payload = {
                         'ok': True,
                         'device': parent.device_label,
                         'base_checkpoint_sha256': parent.base_checkpoint_sha256,
                         'last_completed_step': max(parent.exchange.list_result_steps(), default=parent.last_completed_step),
                         'recovery_state': state_dir is not None,
                         'pending_steps': parent.exchange.list_pending_steps(),
-                    })
+                    }
+                    if parent._status_provider is not None:
+                        try:
+                            payload.update(parent._status_provider())
+                        except Exception:
+                            pass
+                    self._send_json(200, payload)
                     return
                 if state_dir is not None and self.path.startswith('/v1/rl/state/'):
                     name = self.path[len('/v1/rl/state/'):]
@@ -1343,6 +1359,11 @@ class DisaggregatedHTTPServer:
                         return
                     with parent._lock:
                         manifest = parent.exchange.submit_batch(packet)
+                    if parent._on_batch_submitted is not None:
+                        try:
+                            parent._on_batch_submitted(int(packet.step))
+                        except Exception:
+                            pass
                     self._send_json(200, {'ok': True, 'manifest': manifest})
                 except Exception as exc:
                     self._send_json(400, {'error': str(exc)})
@@ -1521,15 +1542,569 @@ class DisaggregatedHTTPClient:
             raise
 
 
+# ---------------------------------------------------------------------------
+# Idle-triggered shared-weight TPU inference actor, collector supervision, and GCS sync
+# ---------------------------------------------------------------------------
+
+
+class _LiveLoRALinear(nn.Module):
+    """Zero-copy wrapper over a frozen base ``nn.Linear`` adding a live ``Lfm3Learner`` LoRA factor leaf.
+
+    Shares ``original.weight`` in place (zero base-weight duplication) and reads ``leaf.a`` / ``leaf.b``
+    directly during idle inference. Removed cleanly before every training step so ``lfm3_fast`` sees
+    the exact original ``nn.Linear`` modules.
+    """
+
+    def __init__(self, original: nn.Linear, leaf):
+        super().__init__()
+        object.__setattr__(self, 'original', original)
+        self.register_parameter('weight', original.weight)
+        self.register_parameter('bias', original.bias)
+        self.in_features = original.in_features
+        self.out_features = original.out_features
+        self._leaf = leaf
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = F.linear(x, self.original.weight, self.original.bias)
+        leaf = self._leaf
+        if leaf is None:
+            return out
+        a = leaf.a.detach()
+        b = leaf.b.detach()
+        scale = float(leaf.scale)
+        if x.dtype == torch.float32:
+            low = F.linear(F.linear(x, a), b)
+            return out + scale * low
+        low = F.linear(F.linear(x, a.to(x.dtype)), b.to(x.dtype))
+        return (out.float() + scale * low.float()).to(x.dtype)
+
+
+class IdleActorGate:
+    """Thread-safe reader-writer preemption gate between TPU training and idle inference.
+
+    - While paused for training (``accepting=False``), ``try_enter()`` returns ``None`` immediately
+      so HTTP handlers reject inference requests with HTTP 503 ``{"busy": "training"}``.
+    - On ``preempt_gate()``, closes admission atomically, cancels every in-flight ``GenerationRequest``,
+      and waits until ``active_requests == 0`` so zero inference threads touch the shared model or HBM.
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        self._accepting = False
+        self._next_token = 1
+        self._active: dict[int, Any] = {}
+        self._step = 0
+        self._effective_policy_sha256 = ''
+        self._activations = 0
+        self._preemptions = 0
+
+    @property
+    def is_active(self) -> bool:
+        with self._cond:
+            return self._accepting
+
+    def try_enter(self) -> int | None:
+        with self._cond:
+            if not self._accepting:
+                return None
+            token = self._next_token
+            self._next_token += 1
+            self._active[token] = None
+            return token
+
+    def register_request(self, token: int, request: Any) -> None:
+        with self._cond:
+            if token in self._active:
+                self._active[token] = request
+                if not self._accepting:
+                    request.cancelled = True
+
+    def leave(self, token: int) -> None:
+        with self._cond:
+            self._active.pop(token, None)
+            if not self._active:
+                self._cond.notify_all()
+
+    def activate_gate(self, *, step: int, effective_policy_sha256: str) -> None:
+        with self._cond:
+            self._step = int(step)
+            self._effective_policy_sha256 = str(effective_policy_sha256)
+            self._accepting = True
+            self._activations += 1
+            self._cond.notify_all()
+
+    def preempt_gate(self, *, timeout_s: float = 30.0) -> dict[str, Any]:
+        with self._cond:
+            was_active = self._accepting
+            self._accepting = False
+            in_flight = len(self._active)
+            for req in self._active.values():
+                if req is not None:
+                    req.cancelled = True
+            deadline = time.monotonic() + max(0.1, float(timeout_s))
+            while self._active:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=min(0.25, remaining))
+            if was_active:
+                self._preemptions += 1
+            return {
+                'was_active': was_active,
+                'cancelled_in_flight': in_flight,
+                'remaining_active': len(self._active),
+            }
+
+    def health_payload(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                'status': 'ok',
+                'ready': self._accepting,
+                'state': 'idle_ready' if self._accepting else 'training',
+                'busy': None if self._accepting else 'training',
+                'active_requests': len(self._active),
+                'learner_step': self._step,
+                'effective_policy_sha256': self._effective_policy_sha256,
+                'activations': self._activations,
+                'preemptions': self._preemptions,
+            }
+
+
+class SharedWeightLearnerActor:
+    """Preemptible OpenAI/NatLang HTTP actor sharing ``Lfm3Learner``'s live in-memory weights.
+
+    Zero copy of the frozen BF16 base weights: wraps ``learner.model`` directly in ``Lfm3PortBackbone`` +
+    ``SharedStateModel`` + ``serve.engine.Engine``, applying ``learner.bundles`` via ``_LiveLoRALinear``
+    and syncing ``learner.trainable_rows`` in place whenever the learner enters idle mode.
+
+    Starts paused (HTTP 503 ``{"busy": "training"}``) until ``activate()`` is called, and strictly
+    flushes all KV/prefix caches + uninstalls wrappers + frees device cache on ``preempt_for_training()``.
+    """
+
+    def __init__(
+        self,
+        learner: Lfm3Learner,
+        tokenizer,
+        *,
+        base_checkpoint_sha256: str,
+        host: str = '127.0.0.1',
+        port: int = 8781,
+        store_dir: str | Path | None = None,
+        prefix_cache_gb: float = 0.0,
+        fixed_capacity_kv: bool | None = None,
+        static_kv_buckets: tuple[int, ...] | None = None,
+        model_name: str = 'natlang-rl',
+    ):
+        from ..data.text_corpus import tokenizer_fingerprint
+        from ..model.lfm2_port import ControlTokens
+        from ..model.lfm3_port import Lfm3PortBackbone
+        from ..model.native_model import native_tensor_identity
+        from ..model.shared_state import RoleTokens, SharedStateModel, provision_role_tokenizer
+        from ..serve import configure_native_prefix_cache
+        from ..serve.engine import Engine
+        from ..serve.http import serve as serve_http
+        from ..serve.store import TensorStore
+
+        self.learner = learner
+        self.tokenizer = tokenizer
+        self.base_checkpoint_sha256 = str(base_checkpoint_sha256)
+        self.gate = IdleActorGate()
+        self._lifecycle_lock = threading.Lock()
+        self._installed_wrappers: list[tuple[nn.Module, str, nn.Module]] = []
+
+        # Resolve role markers & token overrides from the learner without resizing or duplicating base weights.
+        state_cfg = (learner.state or {}).get('model_config') or {}
+        if learner.trainable_rows is not None and len(learner.trainable_rows.marker_ids) == 4:
+            marker_ids = tuple(int(i) for i in learner.trainable_rows.marker_ids)
+        elif len(state_cfg.get('marker_ids') or ()) == 4:
+            marker_ids = tuple(int(i) for i in state_cfg['marker_ids'])
+        else:
+            marker_ids = provision_role_tokenizer(tokenizer)
+        roles = RoleTokens(*marker_ids)
+
+        if learner.trainable_rows is not None and learner.trainable_rows.override_ids:
+            override_ids = tuple(int(i) for i in learner.trainable_rows.override_ids)
+        else:
+            override_ids = tuple(int(i) for i in (state_cfg.get('token_override_ids') or ()))
+
+        # Wrap learner.model directly — ZERO copy of base BF16 weights!
+        port_backbone = Lfm3PortBackbone(
+            learner.model,
+            ControlTokens(roles.produce_open, roles.produce_close),
+            fast=True,
+            markers=False,
+        )
+        if fixed_capacity_kv is not None:
+            port_backbone.fixed_capacity_kv = bool(fixed_capacity_kv)
+        elif learner.device.type == 'tpu':
+            port_backbone.fixed_capacity_kv = True
+        if static_kv_buckets is not None:
+            port_backbone.static_kv_buckets = tuple(int(b) for b in static_kv_buckets)
+
+        embed_dtype = learner.model.model.embed_tokens.weight.dtype
+        shared_model = SharedStateModel(
+            port_backbone,
+            marker_ids=roles.ids,
+            rank=int(state_cfg.get('rank') or 4),
+            token_override_ids=override_ids,
+            token_override_dtype=embed_dtype,
+            sparse_row_dtype=embed_dtype,
+            adapter_dtype=embed_dtype,
+        )
+        shared_model.eval()
+        for p in shared_model.parameters():
+            p.requires_grad_(False)
+
+        model_config = {
+            **state_cfg,
+            'architecture': str(getattr(port_backbone.config, 'model_type', 'lfm3')),
+            'tokenizer_fingerprint': state_cfg.get('tokenizer_fingerprint') or tokenizer_fingerprint(tokenizer),
+            'marker_ids': list(roles.ids),
+            'sparse_row_dtype': str(shared_model.input_rows.dtype),
+            **({'token_override_ids': list(override_ids), 'token_override_dtype': str(shared_model.extra_input_rows.dtype)}
+               if override_ids else {}),
+        }
+        # Strip precision-profile keys that belong to saved checkpoints rather than the live learner view.
+        for drop_key in ('native_ordinary_precision', 'native_norm_execution', 'native_shared_execution',
+                         'native_linear_precision', 'native_attention_precision'):
+            model_config.pop(drop_key, None)
+
+        identity = native_tensor_identity(shared_model, model_config, checkpoint_sha256=self.base_checkpoint_sha256)
+        store = TensorStore(Path(store_dir)) if store_dir is not None else TensorStore()
+        engine = Engine(
+            port_backbone,
+            tokenizer,
+            store,
+            f"native-state/{model_config['architecture']}",
+            model_name=model_name,
+            device=str(learner.device),
+            shared_model=shared_model,
+            role_tokens=roles,
+            model_config=model_config,
+            checkpoint_sha256=identity['checkpoint_sha256'],
+            embedding_weight_sha256=identity['embedding_weight_sha256'],
+        )
+        engine.native_identity = identity
+        engine.rl_policy_binding = {
+            'schema': 'natlang.rl-policy-binding/2',
+            'checkpoint_sha256': self.base_checkpoint_sha256,
+            'effective_policy_sha256': learner.effective_policy_sha256(self.base_checkpoint_sha256),
+            'policy_version': 0,
+            'communication': 'native-state',
+            'native_identity': dict(identity),
+            'shared_weight_idle_actor': True,
+        }
+        if prefix_cache_gb and float(prefix_cache_gb) > 0:
+            configure_native_prefix_cache(engine, budget_gb=float(prefix_cache_gb))
+        engine.start()
+
+        self.port = port_backbone
+        self.shared_model = shared_model
+        self.engine = engine
+        self.httpd = serve_http(engine, host=host, port=int(port), request_gate=self.gate)
+        self._http_thread: threading.Thread | None = None
+
+    @property
+    def url(self) -> str:
+        host, port = self.httpd.server_address
+        return f'http://{host}:{port}'
+
+    @property
+    def is_active(self) -> bool:
+        return self.gate.is_active
+
+    def start(self) -> str:
+        self._http_thread = threading.Thread(
+            target=self.httpd.serve_forever, name='tpu-idle-actor-http', daemon=True
+        )
+        self._http_thread.start()
+        return self.url
+
+    def _install_lora_wrappers(self) -> int:
+        installed = 0
+        for param_name, (layer_idx, _kind, short_name) in sorted(self.learner.target_map.items()):
+            leaf = getattr(self.learner.bundles[layer_idx], short_name, None)
+            module_path = param_name[:-len('.weight')] if param_name.endswith('.weight') else param_name
+            parent_name, _, child_name = module_path.rpartition('.')
+            parent = self.learner.model.get_submodule(parent_name) if parent_name else self.learner.model
+            current = parent._modules[child_name]
+            if isinstance(current, _LiveLoRALinear):
+                current._leaf = leaf
+            else:
+                self._installed_wrappers.append((parent, child_name, current))
+                parent._modules[child_name] = _LiveLoRALinear(current, leaf)
+            installed += 1
+        return installed
+
+    def _uninstall_lora_wrappers(self) -> int:
+        count = len(self._installed_wrappers)
+        for parent, child_name, original in reversed(self._installed_wrappers):
+            parent._modules[child_name] = original
+        self._installed_wrappers.clear()
+        return count
+
+    @torch.no_grad()
+    def sync_live_weights(self, *, step: int | None = None, effective_policy_sha256: str | None = None) -> dict[str, Any]:
+        """Sync live ``Lfm3Learner`` trainable rows & LoRA factor references into the shared inference view."""
+        if self.learner.trainable_rows is not None:
+            tr = self.learner.trainable_rows
+            id_to_idx = {int(tid): i for i, tid in enumerate(tr.token_ids.tolist())}
+            rows_data = tr.rows.detach()
+            for slot, mid in enumerate(self.shared_model.marker_ids):
+                idx = id_to_idx.get(int(mid))
+                if idx is not None:
+                    self.shared_model.input_rows.data[slot].copy_(
+                        rows_data[idx].to(device=self.shared_model.input_rows.device,
+                                          dtype=self.shared_model.input_rows.dtype)
+                    )
+            if self.shared_model.token_override_ids:
+                for slot, oid in enumerate(self.shared_model.token_override_ids):
+                    idx = id_to_idx.get(int(oid))
+                    if idx is not None:
+                        self.shared_model.extra_input_rows.data[slot].copy_(
+                            rows_data[idx].to(device=self.shared_model.extra_input_rows.device,
+                                              dtype=self.shared_model.extra_input_rows.dtype)
+                        )
+        wrapped = self._install_lora_wrappers()
+        self.learner.model.eval()
+        self.shared_model.eval()
+        sha = effective_policy_sha256 or self.learner.effective_policy_sha256(self.base_checkpoint_sha256)
+        if self.engine.prefix_cache is not None:
+            self.engine.prefix_cache.clear()
+        if isinstance(getattr(self.engine, 'rl_policy_binding', None), dict):
+            self.engine.rl_policy_binding['effective_policy_sha256'] = sha
+            if step is not None:
+                self.engine.rl_policy_binding['policy_version'] = int(step)
+        return {'wrapped_projections': wrapped, 'effective_policy_sha256': sha}
+
+    def activate(self, *, step: int, effective_policy_sha256: str | None = None) -> dict[str, Any]:
+        """Sync live learner weights in place and open the idle actor HTTP gate."""
+        with self._lifecycle_lock:
+            sync_info = self.sync_live_weights(step=step, effective_policy_sha256=effective_policy_sha256)
+            self.gate.activate_gate(step=step, effective_policy_sha256=sync_info['effective_policy_sha256'])
+            return {'url': self.url, 'step': int(step), **sync_info}
+
+    def preempt_for_training(self, *, drain_timeout_s: float = 30.0) -> dict[str, Any]:
+        """Pause HTTP inference, drain in-flight requests, flush all KV/prefix caches, and unwrap LoRA modules."""
+        with self._lifecycle_lock:
+            gate_info = self.gate.preempt_gate(timeout_s=drain_timeout_s)
+            # Ensure the engine scheduler thread has exited any in-progress forward round.
+            deadline = time.monotonic() + max(0.5, float(drain_timeout_s))
+            while (self.engine._active or self.engine._waiting) and time.monotonic() < deadline:
+                for seq in list(self.engine._active) + list(self.engine._waiting):
+                    seq.request.cancelled = True
+                time.sleep(0.01)
+            with self.engine.native_execution_lock:
+                cache_info = self.engine.release_inference_caches()
+                unwrapped = self._uninstall_lora_wrappers()
+            gc.collect()
+            empty_cache(self.learner.device)
+            synchronize_device(self.learner.device)
+            return {**gate_info, **cache_info, 'wrappers_removed': unwrapped}
+
+    def status(self) -> dict[str, Any]:
+        return {'url': self.url, **self.gate.health_payload()}
+
+    def stop(self) -> None:
+        try:
+            self.preempt_for_training(drain_timeout_s=10.0)
+        finally:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.engine.stop()
+
+
+class StandaloneCollectorSupervisor:
+    """Supervises an optional local rollout collector subprocess launched when the TPU learner goes idle."""
+
+    def __init__(self, cmd: str, *, log_path: Path, restart_backoff_s: float = 5.0):
+        self.cmd = str(cmd)
+        self.log_path = Path(log_path)
+        self.restart_backoff_s = float(restart_backoff_s)
+        self._proc: subprocess.Popen | None = None
+        self._log_handle = None
+        self._last_start = 0.0
+        self._restarts = 0
+        self._last_exit_code: int | None = None
+
+    def is_running(self) -> bool:
+        if self._proc is None:
+            return False
+        rc = self._proc.poll()
+        if rc is not None:
+            self._last_exit_code = int(rc)
+            self._proc = None
+            if self._log_handle is not None:
+                try:
+                    self._log_handle.close()
+                except OSError:
+                    pass
+                self._log_handle = None
+            return False
+        return True
+
+    def ensure_running(self) -> bool:
+        if self.is_running():
+            return False
+        now = time.monotonic()
+        if self._last_start > 0 and (now - self._last_start) < self.restart_backoff_s:
+            return False
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_handle = self.log_path.open('a')
+        self._proc = subprocess.Popen(
+            ['bash', '-lc', self.cmd],
+            stdout=self._log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        if self._last_start > 0:
+            self._restarts += 1
+        self._last_start = now
+        return True
+
+    def status(self) -> dict[str, Any]:
+        running = self.is_running()
+        return {
+            'running': running,
+            'pid': int(self._proc.pid) if running and self._proc is not None else None,
+            'restarts': self._restarts,
+            'last_exit_code': self._last_exit_code,
+            'log_path': str(self.log_path),
+        }
+
+    def stop(self, *, timeout_s: float = 10.0) -> None:
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+        if self._log_handle is not None:
+            try:
+                self._log_handle.close()
+            except OSError:
+                pass
+            self._log_handle = None
+
+
+def _default_gcs_cp_prefix() -> list[str]:
+    if shutil.which('gcloud'):
+        return ['gcloud', 'storage', 'cp']
+    if shutil.which('gsutil'):
+        return ['gsutil', 'cp']
+    raise FileNotFoundError('neither `gcloud` nor `gsutil` is installed in PATH for --gcs-sync-uri')
+
+
+def sync_step_to_gcs(
+    gcs_uri: str,
+    *,
+    state_dir: Path,
+    factors_dir: Path,
+    step: int,
+    effective_policy_sha256: str,
+    retries: int = 3,
+    runner: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically mirror ``learner-state`` and latest adapter factors to GCS (manifests & receipt last).
+
+    Upload order ensures readers never observe a partial step:
+    1. Binary state files -> ``{gcs_uri}/learner-state/step-{step:06d}/`` and ``.../latest/``
+    2. ``learner_manifest.json`` last in both destinations
+    3. ``adapter_factors_fp32.safetensors`` then ``policy_manifest.json`` -> ``{gcs_uri}/factors/step-{step:06d}/``
+    4. Atomic receipt ``{gcs_uri}/latest_step.json`` last.
+    """
+    uri = str(gcs_uri).rstrip('/')
+    if not uri.startswith('gs://') or len(uri) <= len('gs://'):
+        raise ValueError(f'gcs_sync_uri must start with gs://, got {gcs_uri!r}')
+
+    cp_prefix = ['gcloud', 'storage', 'cp'] if runner is not None else _default_gcs_cp_prefix()
+    exec_fn = runner if runner is not None else (lambda argv: subprocess.run(argv, check=True, capture_output=True, text=True))
+
+    def _upload_file(src: Path, dst: str) -> None:
+        last_err: Exception | None = None
+        for attempt in range(max(1, int(retries))):
+            try:
+                exec_fn([*cp_prefix, str(src), dst])
+                return
+            except Exception as err:
+                last_err = err
+                if attempt + 1 < retries:
+                    time.sleep(min(5.0, 0.5 * (2 ** attempt)))
+        assert last_err is not None
+        raise last_err
+
+    state_root = Path(state_dir)
+    factors_root = Path(factors_dir)
+    step_tag = f'step-{int(step):06d}'
+    state_step_uri = f'{uri}/learner-state/{step_tag}'
+    state_latest_uri = f'{uri}/learner-state/latest'
+    factors_step_uri = f'{uri}/factors/{step_tag}'
+
+    uploaded: list[str] = []
+    # Upload non-manifest state files first, learner_manifest.json last (commit marker).
+    state_files = sorted(p for p in state_root.iterdir() if p.is_file() and p.name != 'learner_manifest.json')
+    manifest_file = state_root / 'learner_manifest.json'
+    if manifest_file.is_file():
+        state_files.append(manifest_file)
+    for dest_base in (state_step_uri, state_latest_uri):
+        for src in state_files:
+            dst = f'{dest_base}/{src.name}'
+            _upload_file(src, dst)
+            uploaded.append(dst)
+
+    # Upload factor safetensors first, policy_manifest.json last.
+    if factors_root.is_dir():
+        factor_files = sorted(p for p in factors_root.iterdir() if p.is_file() and p.name != 'policy_manifest.json')
+        f_manifest = factors_root / 'policy_manifest.json'
+        if f_manifest.is_file():
+            factor_files.append(f_manifest)
+        for src in factor_files:
+            dst = f'{factors_step_uri}/{src.name}'
+            _upload_file(src, dst)
+            uploaded.append(dst)
+
+    receipt = {
+        'schema': 'natlang.tpu-rl-gcs-sync/1',
+        'step': int(step),
+        'effective_policy_sha256': str(effective_policy_sha256),
+        'state_uri': state_step_uri,
+        'state_latest_uri': state_latest_uri,
+        'factors_uri': factors_step_uri,
+        'synced_at': time.time(),
+    }
+    receipt_uri = f'{uri}/latest_step.json'
+    with tempfile.TemporaryDirectory(prefix='natlang-gcs-receipt-') as tmpd:
+        receipt_path = Path(tmpd) / 'latest_step.json'
+        receipt_path.write_text(json.dumps(receipt, indent=2) + '\n')
+        _upload_file(receipt_path, receipt_uri)
+        uploaded.append(receipt_uri)
+    return {**receipt, 'receipt_uri': receipt_uri, 'uploaded_count': len(uploaded)}
+
+
 __all__ = [
     'BATCH_SCHEMA',
     'RESULT_SCHEMA',
     'DisaggregatedExchange',
     'DisaggregatedHTTPClient',
     'DisaggregatedHTTPServer',
+    'IdleActorGate',
     'LearnerStepResult',
     'RolloutBatchPacket',
+    'SharedWeightLearnerActor',
+    'StandaloneCollectorSupervisor',
     'deserialize_batch_bytes',
     'execute_disaggregated_rl_step',
     'serialize_batch_bytes',
+    'sync_step_to_gcs',
 ]

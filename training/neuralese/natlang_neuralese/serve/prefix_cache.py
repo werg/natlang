@@ -120,6 +120,15 @@ class PrefixCache:
                         self.bytes -= held[0]
                         del self.refs[ref]
 
+    def clear(self) -> int:
+        """Drop every cached prefix entry and release its tensor storage references."""
+        with self.lock:
+            removed = len(self.entries)
+            self.entries.clear()
+            self.refs.clear()
+            self.bytes = 0
+            return removed
+
     def metrics(self):
         with self.lock:
             return {'natlang_prefix_cache_bytes': self.bytes, 'natlang_prefix_cache_entries': len(self.entries),

@@ -22,9 +22,11 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -35,13 +37,16 @@ REPO = HERE.parents[1]
 sys.path[:0] = [str(REPO / 'training/neuralese'), str(REPO), str(HERE)]
 
 from natlang_neuralese.common.hashing import sha256_file_hex_cached  # noqa: E402
-from natlang_neuralese.devices import resolve_device  # noqa: E402
+from natlang_neuralese.devices import empty_cache, resolve_device  # noqa: E402
 from natlang_neuralese.train.disaggregated_rl import (  # noqa: E402
     DisaggregatedExchange,
-    validate_remote_state,
     DisaggregatedHTTPServer,
+    SharedWeightLearnerActor,
+    StandaloneCollectorSupervisor,
     deserialize_batch_bytes,
     execute_disaggregated_rl_step,
+    sync_step_to_gcs,
+    validate_remote_state,
 )
 from natlang_neuralese.train.learner_state import (  # noqa: E402
     export_adapter_factors,
@@ -94,6 +99,167 @@ def _init_learner(args: argparse.Namespace):
     return learner, optimizer, ref_bundles, ref_rows, source_sha, device
 
 
+def _parse_host_port(spec: str) -> tuple[str, int]:
+    host, _, port_s = spec.rpartition(':')
+    return (host or '127.0.0.1'), int(port_s)
+
+
+def _emit_event(log_handle, payload: dict) -> None:
+    line = json.dumps(payload)
+    print(line, flush=True)
+    if log_handle is not None:
+        log_handle.write(line + '\n')
+        log_handle.flush()
+
+
+def run_learner_serve_loop(
+    *,
+    exchange: DisaggregatedExchange,
+    learner: Lfm3Learner,
+    optimizer: torch.optim.Optimizer,
+    ref_bundles: tuple,
+    ref_rows,
+    source_sha: str,
+    state_dir: Path,
+    log_path: Path,
+    oom_plan: OOMRetryPlan,
+    last_step: int = 0,
+    checkpoint_id: str = '',
+    static_buckets: bool | None = None,
+    keep_exchange_steps: int = 3,
+    poll_seconds: float = 0.5,
+    max_steps: int = 0,
+    http_server: DisaggregatedHTTPServer | None = None,
+    idle_actor: SharedWeightLearnerActor | None = None,
+    idle_grace_s: float = 30.0,
+    collector_supervisor: StandaloneCollectorSupervisor | None = None,
+    gcs_sync_uri: str | None = None,
+    gcs_runner=None,
+    wake_event: threading.Event | None = None,
+    stop_flag: dict | None = None,
+) -> int:
+    """Core serve loop shared by CLI and unit tests: preempts idle actor before training,
+    activates shared-weight inference after ``idle_grace_s`` with empty queue, and mirrors
+    completed steps to GCS when ``gcs_sync_uri`` is configured."""
+    wake = wake_event or threading.Event()
+    stop = stop_flag if stop_flag is not None else {'stop': False}
+    steps_executed = 0
+    idle_since: float | None = None
+    grace = max(0.0, float(idle_grace_s))
+
+    with log_path.open('a') as log_handle:
+        while not stop['stop'] and not exchange.stop_requested():
+            pending = [s for s in exchange.list_pending_steps() if s > last_step]
+            if not pending:
+                if max_steps and steps_executed >= max_steps:
+                    break
+                if idle_actor is not None:
+                    now = time.monotonic()
+                    if idle_since is None:
+                        idle_since = now
+                    if not idle_actor.is_active and (now - idle_since) >= grace:
+                        act = idle_actor.activate(
+                            step=last_step,
+                            effective_policy_sha256=learner.effective_policy_sha256(source_sha),
+                        )
+                        _emit_event(log_handle, {
+                            'event': 'tpu_rl_idle_actor_activated',
+                            'step': last_step,
+                            'idle_grace_s': grace,
+                            **act,
+                        })
+                    if idle_actor.is_active and collector_supervisor is not None:
+                        if collector_supervisor.ensure_running():
+                            _emit_event(log_handle, {
+                                'event': 'tpu_rl_standalone_collector_started',
+                                'step': last_step,
+                                **collector_supervisor.status(),
+                            })
+                wake.wait(timeout=poll_seconds)
+                wake.clear()
+                continue
+
+            # Strict preemption & HBM safety invariant: training owns 100% of the TPU.
+            idle_since = None
+            if idle_actor is not None:
+                preempt = idle_actor.preempt_for_training()
+                if preempt.get('was_active') or preempt.get('cleared_prefix_entries'):
+                    _emit_event(log_handle, {
+                        'event': 'tpu_rl_idle_actor_preempted',
+                        'pending_step': pending[0],
+                        **preempt,
+                    })
+            else:
+                gc.collect()
+                empty_cache(learner.device)
+
+            step = pending[0]
+            if step != last_step + 1:
+                raise RuntimeError(f'Restore learner step {step - 1} before processing step {step}.')
+            packet = exchange.load_batch(step, expected_base_sha=source_sha)
+            updated, metrics = execute_disaggregated_rl_step(
+                learner,
+                optimizer,
+                packet,
+                ref_bundles=ref_bundles,
+                ref_rows=ref_rows,
+                oom_plan=oom_plan,
+                static_buckets=static_buckets,
+            )
+            # The durable state is the commit point. Rebuild a missing receipt on restart.
+            save_learner_state(
+                state_dir, learner, optimizer=optimizer, learner_step=step,
+                source_checkpoint_id=str(checkpoint_id), base_weights_sha256=source_sha,
+                objective_version='natlang_grpo_disaggregated_v1',
+                trainer_state={'oom_plan': oom_plan.to_dict(), 'metrics': metrics, 'updated': updated},
+                ref_bundles=ref_bundles, ref_rows=ref_rows,
+            )
+            result = exchange.publish_result(
+                step, learner, base_checkpoint_sha256=source_sha, metrics=metrics,
+                skipped_nonfinite=not updated, source_checkpoint_id=str(checkpoint_id),
+            )
+            gcs_info = None
+            if gcs_sync_uri:
+                try:
+                    gcs_info = sync_step_to_gcs(
+                        gcs_sync_uri,
+                        state_dir=state_dir,
+                        factors_dir=exchange.factors_dir(step),
+                        step=step,
+                        effective_policy_sha256=result.effective_policy_sha256,
+                        runner=gcs_runner,
+                    )
+                    _emit_event(log_handle, {'event': 'tpu_rl_gcs_sync', **gcs_info})
+                except Exception as exc:
+                    gcs_info = {'error': f'{type(exc).__name__}: {exc}'}
+                    _emit_event(log_handle, {
+                        'event': 'tpu_rl_gcs_sync_error',
+                        'step': step,
+                        'gcs_sync_uri': gcs_sync_uri,
+                        'error': gcs_info['error'],
+                    })
+
+            last_step = step
+            steps_executed += 1
+            if http_server is not None:
+                http_server.last_completed_step = last_step
+            if keep_exchange_steps > 0:
+                exchange.prune_old(keep=keep_exchange_steps)
+            record = {
+                'event': 'tpu_rl_learner_step',
+                'step': step,
+                'updated': updated,
+                'effective_policy_sha256': result.effective_policy_sha256,
+                'adapter_factors_sha256': result.adapter_factors_sha256,
+                'metrics': metrics,
+                **({'gcs_sync': gcs_info} if gcs_info is not None else {}),
+            }
+            _emit_event(log_handle, record)
+            if max_steps and steps_executed >= max_steps:
+                break
+    return last_step
+
+
 def cmd_serve(args: argparse.Namespace) -> None:
     exchange = DisaggregatedExchange(args.exchange_dir)
     state_dir = Path(args.state_dir) if args.state_dir else Path(args.exchange_dir) / 'learner-state'
@@ -140,16 +306,59 @@ def cmd_serve(args: argparse.Namespace) -> None:
             last_step, learner, base_checkpoint_sha256=source_sha, metrics=t_state['metrics'],
             skipped_nonfinite=not t_state['updated'], source_checkpoint_id=str(args.checkpoint),
         )
+
+    wake_event = threading.Event()
+    idle_actor: SharedWeightLearnerActor | None = None
+    collector_sup: StandaloneCollectorSupervisor | None = None
+    if args.idle_actor_listen:
+        from transformers import AutoTokenizer
+        idle_host, idle_port = _parse_host_port(args.idle_actor_listen)
+        tokenizer = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
+        idle_actor = SharedWeightLearnerActor(
+            learner,
+            tokenizer,
+            base_checkpoint_sha256=source_sha,
+            host=idle_host,
+            port=idle_port,
+            store_dir=Path(args.exchange_dir) / 'idle-actor-store',
+            prefix_cache_gb=float(args.idle_prefix_cache_gb),
+            fixed_capacity_kv=True if device.type == 'tpu' else None,
+        )
+        idle_url = idle_actor.start()
+        print(json.dumps({
+            'event': 'tpu_rl_idle_actor_listening',
+            'url': idle_url,
+            'idle_grace_s': float(args.idle_grace_s),
+            'device': str(device),
+        }), flush=True)
+    if args.idle_standalone_cmd:
+        collector_sup = StandaloneCollectorSupervisor(
+            args.idle_standalone_cmd,
+            log_path=Path(args.exchange_dir) / 'standalone-collector.log',
+        )
+
+    def _status_extra() -> dict:
+        out = {}
+        if idle_actor is not None:
+            out['idle_actor'] = idle_actor.status()
+        if collector_sup is not None:
+            out['standalone_collector'] = collector_sup.status()
+        if args.gcs_sync_uri:
+            out['gcs_sync_uri'] = args.gcs_sync_uri
+        return out
+
     http_server = None
     if args.listen:
-        host, _, port_s = args.listen.rpartition(':')
-        host = host or '127.0.0.1'
+        host, port = _parse_host_port(args.listen)
         http_server = DisaggregatedHTTPServer(
             exchange,
             host=host,
-            port=int(port_s),
+            port=port,
             base_checkpoint_sha256=source_sha,
-            device_label=str(device), state_dir=state_dir,
+            device_label=str(device),
+            state_dir=state_dir,
+            on_batch_submitted=lambda _step: wake_event.set(),
+            status_provider=_status_extra,
         )
         http_server.last_completed_step = last_step
         url = http_server.start()
@@ -173,66 +382,41 @@ def cmd_serve(args: argparse.Namespace) -> None:
 
     def _handle_signal(_sig, _frame):
         stop_flag['stop'] = True
+        wake_event.set()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    steps_executed = 0
     try:
-        with log_path.open('a') as log_handle:
-            while not stop_flag['stop'] and not exchange.stop_requested():
-                pending = [s for s in exchange.list_pending_steps() if s > last_step]
-                if not pending:
-                    if args.max_steps and steps_executed >= args.max_steps:
-                        break
-                    time.sleep(args.poll_seconds)
-                    continue
-                step = pending[0]
-                if step != last_step + 1:
-                    raise RuntimeError(f'Restore learner step {step - 1} before processing step {step}.')
-                packet = exchange.load_batch(step, expected_base_sha=source_sha)
-                updated, metrics = execute_disaggregated_rl_step(
-                    learner,
-                    optimizer,
-                    packet,
-                    ref_bundles=ref_bundles,
-                    ref_rows=ref_rows,
-                    oom_plan=oom_plan,
-                    static_buckets=args.static_buckets,
-                )
-                # The durable state is the commit point. Rebuild a missing receipt on restart.
-                save_learner_state(
-                    state_dir, learner, optimizer=optimizer, learner_step=step,
-                    source_checkpoint_id=str(args.checkpoint), base_weights_sha256=source_sha,
-                    objective_version='natlang_grpo_disaggregated_v1',
-                    trainer_state={'oom_plan': oom_plan.to_dict(), 'metrics': metrics, 'updated': updated},
-                    ref_bundles=ref_bundles, ref_rows=ref_rows,
-                )
-                result = exchange.publish_result(
-                    step, learner, base_checkpoint_sha256=source_sha, metrics=metrics,
-                    skipped_nonfinite=not updated, source_checkpoint_id=str(args.checkpoint),
-                )
-                last_step = step
-                steps_executed += 1
-                if http_server is not None:
-                    http_server.last_completed_step = last_step
-                if args.keep_exchange_steps > 0:
-                    exchange.prune_old(keep=args.keep_exchange_steps)
-                record = {
-                    'event': 'tpu_rl_learner_step',
-                    'step': step,
-                    'updated': updated,
-                    'effective_policy_sha256': result.effective_policy_sha256,
-                    'adapter_factors_sha256': result.adapter_factors_sha256,
-                    'metrics': metrics,
-                }
-                line = json.dumps(record)
-                print(line, flush=True)
-                log_handle.write(line + '\n')
-                log_handle.flush()
-                if args.max_steps and steps_executed >= args.max_steps:
-                    break
+        run_learner_serve_loop(
+            exchange=exchange,
+            learner=learner,
+            optimizer=optimizer,
+            ref_bundles=ref_bundles,
+            ref_rows=ref_rows,
+            source_sha=source_sha,
+            state_dir=state_dir,
+            log_path=log_path,
+            oom_plan=oom_plan,
+            last_step=last_step,
+            checkpoint_id=str(args.checkpoint),
+            static_buckets=args.static_buckets,
+            keep_exchange_steps=args.keep_exchange_steps,
+            poll_seconds=args.poll_seconds,
+            max_steps=args.max_steps,
+            http_server=http_server,
+            idle_actor=idle_actor,
+            idle_grace_s=float(args.idle_grace_s),
+            collector_supervisor=collector_sup,
+            gcs_sync_uri=args.gcs_sync_uri,
+            wake_event=wake_event,
+            stop_flag=stop_flag,
+        )
     finally:
+        if collector_sup is not None:
+            collector_sup.stop()
+        if idle_actor is not None:
+            idle_actor.stop()
         if http_server is not None:
             http_server.stop()
 
@@ -298,6 +482,16 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.choices['serve']
     s.add_argument('--exchange-dir', required=True)
     s.add_argument('--listen', default=None, help='optional HOST:PORT to expose HTTP transport bridge')
+    s.add_argument('--idle-actor-listen', default=None,
+                   help='optional HOST:PORT to expose shared-weight idle OpenAI/NatLang inference actor')
+    s.add_argument('--idle-grace-s', type=float, default=30.0,
+                   help='seconds pending_steps must stay empty before activating the idle inference actor')
+    s.add_argument('--idle-standalone-cmd', default=None,
+                   help='optional local rollout collector command launched while the idle actor is active')
+    s.add_argument('--idle-prefix-cache-gb', type=float, default=0.0,
+                   help='optional prefix-cache budget in GiB for the idle actor (default 0.0 for HBM safety)')
+    s.add_argument('--gcs-sync-uri', default=None,
+                   help='optional gs://bucket/prefix URI to mirror learner-state and latest factors after each step')
     s.add_argument('--state-dir', default=None)
     s.add_argument('--resume', action='store_true')
     s.add_argument('--state-every', type=int, choices=[1], default=1)

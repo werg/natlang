@@ -1241,7 +1241,7 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None):
     ``embeddings`` ([1, tokens, width]) replaces ``model.embed(ids)``, as in the
     graph forward: learned operator rows substitute their token positions.
     """
-    from .lfm2_port import PortCache, ConvState, DeltaState, append_kv
+    from .lfm2_port import PortCache, ConvState, DeltaState, _attend_static_kv, append_kv
     port = model.port
     if ids.ndim != 2 or ids.shape[0] != 1:
         raise ValueError('native_step requires one token sequence')
@@ -1249,7 +1249,15 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None):
     if cache.pad is not None or len(set(cache.lengths)) != 1:
         raise ValueError('native state requires an unpadded cache with aligned layer positions')
     start = cache.lengths[0]
-    positions = torch.arange(start, start+ids.shape[1], device=ids.device)
+    fixed_kv = getattr(port, 'fixed_capacity_kv', None)
+    kv_buckets = getattr(port, 'static_kv_buckets', None)
+    use_static_pos = bool(fixed_kv) if fixed_kv is not None else (ids.device.type == 'tpu')
+    if use_static_pos and ids.shape[1] > 0:
+        positions = torch.arange(ids.shape[1], device=ids.device) + torch.tensor(
+            start, dtype=torch.long, device=ids.device
+        )
+    else:
+        positions = torch.arange(start, start+ids.shape[1], device=ids.device)
     raw = model.embed(ids) if embeddings is None else embeddings
     if embeddings is not None and tuple(embeddings.shape[:2]) != tuple(ids.shape):
         raise ValueError('native_step embeddings must cover exactly its token IDs')
@@ -1312,13 +1320,18 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None):
             value_slots = v.to(q.dtype)
             if _fp32_kv_cotangents(port, q):
                 rotated_k, value_slots = rotated_k.float(), value_slots.float()
-            state = append_kv(previous, rotated_k, value_slots, static=not torch.is_grad_enabled())
+            state = append_kv(previous, rotated_k, value_slots, static=not torch.is_grad_enabled(),
+                              fixed_capacity=fixed_kv, static_kv_buckets=kv_buckets)
             window = port.window(i) if hasattr(port, 'window') else None
-            if window not in masks:
-                masks[window] = graph_block_mask(layout, ids.device, window) if ids.is_cuda else layout.attention_mask(ids.device, window)
-            out = graph_attention(q, state.k, state.v, layout, window, layer.self_attn.scaling,
-                                  prepared_mask=masks[window],
-                                  precision=getattr(port, 'native_attention_precision', 'ieee'))
+            if state.is_fixed_capacity:
+                out = _attend_static_kv(layer.self_attn, q, state.static_k, state.static_v,
+                                        ids.shape[1], state.length, window=window)
+            else:
+                if window not in masks:
+                    masks[window] = graph_block_mask(layout, ids.device, window) if ids.is_cuda else layout.attention_mask(ids.device, window)
+                out = graph_attention(q, state.k, state.v, layout, window, layer.self_attn.scaling,
+                                      prepared_mask=masks[window],
+                                      precision=getattr(port, 'native_attention_precision', 'ieee'))
             out = _gate_heads(port, out, gate, layer.self_attn.head_dim)
 
         else:
@@ -1357,7 +1370,10 @@ def truncate_step_cache(base, output, keep):
         if isinstance(state, AttentionState):
             if state.prefix_k is not None:
                 return None
-            states.append(AttentionState(state.tail_k[:, :, :end], state.tail_v[:, :, :end], state.buffer))
+            if state.is_fixed_capacity:
+                states.append(AttentionState(state.tail_k, state.tail_v, state.buffer, valid_len=end))
+            else:
+                states.append(AttentionState(state.tail_k[:, :, :end], state.tail_v[:, :, :end], state.buffer))
         elif isinstance(state, ConvState):
             previous = None if base is None else base.states[index]
             gated = capture['gated_inputs'][:keep].transpose(0, 1).unsqueeze(0)
@@ -1441,7 +1457,9 @@ def splice_block(model, cache, block, *, checkpoint_sha256, tokenizer_fingerprin
             rotated_k = _rotate(port, raw_k, positions, i)
             if _fp32_kv_cotangents(port, raw_k):
                 rotated_k, v = rotated_k.float(), v.float()
-            state = append_kv(previous, rotated_k, v, static=not torch.is_grad_enabled())
+            state = append_kv(previous, rotated_k, v, static=not torch.is_grad_enabled(),
+                              fixed_capacity=getattr(port, 'fixed_capacity_kv', None),
+                              static_kv_buckets=getattr(port, 'static_kv_buckets', None))
         elif _is_gated_delta(port, i):
             from .native_gated_delta import replay
             module = port.layers[i].linear_attn
