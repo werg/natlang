@@ -387,6 +387,9 @@ def cmd_from_harbor(args: argparse.Namespace) -> int:
     return 0
 
 
+_DIFFICULTY_RANK = {'easy': 0, 'medium': 1, 'hard': 2}
+
+
 def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
     from huggingface_hub import hf_hub_download, snapshot_download
 
@@ -409,7 +412,42 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
         pass
 
     stride = max(1, int(getattr(args, 'stride', 1) or 1))
-    task_ids = [f'task_{args.offset + idx * stride:05d}' for idx in range(args.count)]
+    min_diff = str(getattr(args, 'min_difficulty', 'easy') or 'easy').lower()
+    min_rank = _DIFFICULTY_RANK.get(min_diff, 0)
+    if min_rank > 0:
+        scan_count = max(args.count, int(getattr(args, 'scan_count', 0) or args.count * 4))
+        cand_ids = [f'task_{args.offset + idx * stride:05d}' for idx in range(scan_count)]
+        toml_dir = Path(
+            snapshot_download(
+                repo_id=repo_id,
+                repo_type='dataset',
+                allow_patterns=[f'{tid}/task.toml' for tid in cand_ids],
+                local_dir=str(staging_root / '_hf_cache'),
+            )
+        )
+        task_ids = []
+        skipped_easy = 0
+        for tid in cand_ids:
+            tp = toml_dir / tid / 'task.toml'
+            if not tp.is_file():
+                continue
+            try:
+                diff = str(tomllib.loads(tp.read_text(encoding='utf-8')).get('metadata', {}).get('difficulty') or 'easy').lower()
+            except Exception:
+                diff = 'easy'
+            if _DIFFICULTY_RANK.get(diff, 0) >= min_rank:
+                task_ids.append(tid)
+                if len(task_ids) >= args.count:
+                    break
+            else:
+                skipped_easy += 1
+        print(
+            f'Difficulty filter (min={min_diff}): selected {len(task_ids)}/{len(cand_ids)} candidates '
+            f'(skipped {skipped_easy} below {min_diff})',
+            flush=True,
+        )
+    else:
+        task_ids = [f'task_{args.offset + idx * stride:05d}' for idx in range(args.count)]
     patterns = [f'{tid}/instruction.md' for tid in task_ids]
     patterns += [f'{tid}/task.toml' for tid in task_ids]
     patterns += [f'{tid}/environment/task_file/**' for tid in task_ids]
@@ -579,6 +617,18 @@ def main() -> int:
     p_lego.add_argument('--offset', type=int, default=0)
     p_lego.add_argument('--stride', type=int, default=1, help='Step between task indices to sample broadly across the 15k dataset')
     p_lego.add_argument('--count', type=int, default=6)
+    p_lego.add_argument(
+        '--min-difficulty',
+        choices=['easy', 'medium', 'hard'],
+        default='easy',
+        help='Filter Terminal-Lego tasks to at least this task.toml difficulty tier (breaks easy-task saturation).',
+    )
+    p_lego.add_argument(
+        '--scan-count',
+        type=int,
+        default=0,
+        help='Number of candidate task.toml indices to scan when --min-difficulty > easy (default: 4x --count).',
+    )
     p_lego.add_argument('--explicit-smoke-splits', action='store_true')
     p_lego.add_argument(
         '--allow-external-network',
