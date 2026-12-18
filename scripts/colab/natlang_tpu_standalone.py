@@ -55,6 +55,7 @@ MINIMAL_REPO_PATHS: tuple[str, ...] = (
     'training/neuralese/natlang_neuralese',
     'ts-host/dist',
     'ts-host/package.json',
+    'ts-host/package-lock.json',
     'spec',
     'skills',
 )
@@ -519,7 +520,10 @@ def deploy_to_colab(cfg: StandaloneConfig, *, repo_root: Path = REPO, dry_run: b
                 'ssh', cfg.host,
                 f'tar -xzf {shlex.quote(remote_bundle)} -C {shlex.quote(remote_root)} '
                 f'&& chmod +x {shlex.quote(plan["launch_script_path"])} '
-                f'&& rm -f {shlex.quote(remote_bundle)}',
+                f'&& rm -f {shlex.quote(remote_bundle)} '
+                f'&& (test -d {shlex.quote(cfg.resolved_repo_dir + "/ts-host/node_modules")} '
+                f'|| (cd {shlex.quote(cfg.resolved_repo_dir + "/ts-host")} '
+                '&& PATH=/tools/node/bin:$PATH npm ci --no-audit --no-fund --silent))',
             ],
             check=True,
         )
