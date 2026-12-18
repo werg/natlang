@@ -224,7 +224,7 @@ _EXTERNAL_INSTALLER_RE = re.compile(
 _MISSING_RUNTIME_PROMPT_PATTERNS = (
     ('dotnet-sdk', re.compile(r'(?:\bdotnet\s+(?:build|run|test|restore|new)\b|\.csproj\b|\bASP\.NET\b|\bT4\s+template\b|\.tt\b)', re.I)),
     ('powershell', re.compile(r'(?:\bpwsh\b|\bpowershell\b|\.ps1\b)', re.I)),
-    ('default-jdk', re.compile(r'(?:\b(?:javac|mvn|maven|gradle|gradlew|logback|grails|kotlin)\b|\bpom\.xml\b|\bbuild\.gradle\b|\.(?:java|kt)\b|\bAndroid\s+(?:app|application|Studio|debug|SDK|Gradle|configuration|AsyncTask)\b|\bSpring\s+Boot\b)', re.I)),
+    ('default-jdk', re.compile(r'(?:\b(?:javac|mvn|maven|gradle|gradlew|logback|grails|kotlin)\b|\bpom\.xml\b|\bbuild\.gradle\b|\.(?:java|kt)\b|\bAndroid\s+(?:app|application|Studio|debug|SDK|Gradle|configuration|AsyncTask)\b|\bSpring\s+Boot\b|\bJava\s+(?:Docker|container|application|project|JVM|heap|memory)\b)', re.I)),
     ('groovy', re.compile(r'(?:\bgroovy\b|\.groovy\b)', re.I)),
     ('ghc', re.compile(r'(?:\b(?:ghc|ghci|cabal|stack\s+build)\b|\.hs\b|\bHaskell\b)', re.I)),
     ('rustc', re.compile(r'(?:\b(?:rustc|cargo\s+(?:build|test|run))\b|\bCargo\.toml\b)', re.I)),
@@ -236,7 +236,17 @@ _MISSING_RUNTIME_PROMPT_PATTERNS = (
     ('mysql-server', re.compile(r'(?:\b(?:mysql|mysqld|mysqladmin|mariadb)\b)', re.I)),
     ('redis-server', re.compile(r'(?:\b(?:redis-server|redis-cli|sidekiq)\b|\bRedis\s+(?:CLI|server|cluster|replication|eviction|caching|OOM|Out-of-Memory)\b)', re.I)),
     ('mongodb', re.compile(r'(?:\b(?:mongod|mongosh|mongodb)\b)', re.I)),
+    ('nginx', re.compile(r'(?:\bnginx\b)', re.I)),
+    ('r-base-core', re.compile(r'(?:\b(?:rscript|r-base|CRAN)\b|\bUpgrade\s+R\s+to\b)', re.I)),
+    ('linux-headers', re.compile(r'(?:\bLinux\s+Kernel\s+Module\b|\b(?:insmod|rmmod|modprobe)\b)', re.I)),
+    ('docker.io', re.compile(r'(?:\bdocker\s+(?:build|run|compose|exec|ps|pull)\b|\bDockerfile\b|\bDocker\s+Container\b)', re.I)),
     ('grunt', re.compile(r'(?:\bgrunt(?:\s+task|\s+cli|file\.js)?\b)', re.I)),
+)
+_MISSING_PY_FRAMEWORK_PROMPT_PATTERNS = (
+    ('flask', re.compile(r'(?:\bFlask\s+(?:app|application|server|reverse\s+proxy|route|blueprint|API)\b|\bfrom\s+flask\s+import\b|\bimport\s+flask\b)', re.I)),
+    ('fastapi', re.compile(r'(?:\bFastAPI\b|\bfrom\s+fastapi\s+import\b)', re.I)),
+    ('sqlalchemy', re.compile(r'(?:\bSQLAlchemy\b|\bfrom\s+sqlalchemy\b)', re.I)),
+    ('celery', re.compile(r'(?:\bCelery\s+(?:worker|task|beat|app)\b|\bfrom\s+celery\b)', re.I)),
 )
 
 
@@ -383,6 +393,10 @@ def detect_offline_sandbox_incompatibility(
                 p == req_pkg or p.startswith(f'{req_pkg}-') for p in pkgs
             ):
                 return f'missing_runtime:{req_pkg}'
+    if py_pkgs:
+        for req_py, pat in _MISSING_PY_FRAMEWORK_PROMPT_PATTERNS:
+            if (pat.search(instruction) or pat.search(test_code)) and req_py not in py_pkgs:
+                return f'missing_python_framework:{req_py}'
     if pkgs and re.search(r'\bapt(?:-get)?\s+install\b', instruction, re.I):
         for pkg in _extract_apt_install_packages(instruction):
             if pkg in _APT_BOOTSTRAP_ALLOWLIST:
