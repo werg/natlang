@@ -561,6 +561,37 @@ def sample_and_score_segment(
     return prompt_ids, action_ids, scored
 
 
+def segment_key(seg: SegmentedTurn) -> str:
+    """Stable unique identity for cross-run segment visit / epoch accounting."""
+    return f'{seg.episode_id}#t{seg.turn_index}'
+
+
+def load_visit_ledger(path: Path | None) -> dict[str, int]:
+    """Load persistent ``segment_key -> visit_count`` ledger (empty if missing)."""
+    if path is None or not path.is_file():
+        return {}
+    raw = json.loads(path.read_text(encoding='utf-8'))
+    counts = raw.get('visits', raw) if isinstance(raw, dict) else {}
+    return {str(k): max(0, int(v)) for k, v in counts.items()}
+
+
+def save_visit_ledger(path: Path | None, visits: Mapping[str, int], *, max_epochs: int) -> None:
+    """Atomically persist ``segment_key -> visit_count`` ledger."""
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    payload = {
+        'schema': 'natlang.tinker-segmented-distill-visits/1',
+        'max_epochs': int(max_epochs),
+        'total_segments_seen': len(visits),
+        'max_visits': max(visits.values(), default=0),
+        'visits': dict(sorted(visits.items())),
+    }
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    tmp.replace(path)
+
+
 def run_segmented_distill_loop(
     segments: Sequence[SegmentedTurn],
     *,
@@ -590,12 +621,18 @@ def run_segmented_distill_loop(
     save_every: int = 10,
     rest_client: Any | None = None,
     init_sampler_path: str | None = None,
+    max_epochs: int = 2,
+    visit_ledger_path: Path | None = None,
+    max_consecutive_zero_updates: int = 5,
 ) -> list[dict[str, Any]]:
-    """Run live Stage 2 segmented teacher-likelihood RL over ``segments`` with sampler refresh & telemetry."""
+    """Run live Stage 2 segmented teacher-likelihood RL over ``segments`` with strict epoch & collapse caps."""
     if not segments:
         return []
+    epoch_cap = max(1, int(max_epochs))
     work_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = work_dir / 'segmented_distill_metrics.jsonl'
+    ledger_path = visit_ledger_path if visit_ledger_path is not None else (work_dir / 'segment_visit_ledger.json')
+    visits = load_visit_ledger(ledger_path)
     prev_sampler_path: str | None = init_sampler_path
     prev_state_path: str | None = None
 
@@ -610,17 +647,55 @@ def run_segmented_distill_loop(
             pass
     cur_sampler = sampling_client
     history: list[dict[str, Any]] = []
-    ordered_segments = list(segments)
-    if int(seed) >= 0 and len(ordered_segments) > 1:
-        random.Random(int(seed)).shuffle(ordered_segments)
-    cursor = 0
-    n_seg = len(ordered_segments)
+    # Deduplicate by segment_key so duplicate rows in a merged JSONL never bypass max_epochs.
+    deduped: list[SegmentedTurn] = []
+    seen_keys: set[str] = set()
+    for seg in segments:
+        k = segment_key(seg)
+        if k not in seen_keys:
+            seen_keys.add(k)
+            deduped.append(seg)
+    rng = random.Random(int(seed)) if int(seed) >= 0 else random.Random()
+    consecutive_zero_updates = 0
+
+    def _select_batch() -> list[SegmentedTurn]:
+        eligible = [s for s in deduped if visits.get(segment_key(s), 0) < epoch_cap]
+        if not eligible:
+            return []
+        # Always train lowest-visit-count segments first (epoch 1 before epoch 2, fresh traces first).
+        by_tier: dict[int, list[SegmentedTurn]] = {}
+        for s in eligible:
+            by_tier.setdefault(visits.get(segment_key(s), 0), []).append(s)
+        picked: list[SegmentedTurn] = []
+        want = max(1, int(batch_segments))
+        for tier in sorted(by_tier):
+            pool = by_tier[tier]
+            if len(pool) > 1:
+                rng.shuffle(pool)
+            need = want - len(picked)
+            picked.extend(pool[:need])
+            if len(picked) >= want:
+                break
+        return picked
 
     for step in range(1, int(steps) + 1):
-        batch: list[SegmentedTurn] = []
-        for _ in range(max(1, int(batch_segments))):
-            batch.append(ordered_segments[cursor % n_seg])
-            cursor += 1
+        batch = _select_batch()
+        if not batch:
+            stop_row = {
+                'event': 'max_epochs_exhausted',
+                'step': step,
+                'max_epochs': epoch_cap,
+                'segments_total': len(deduped),
+                'updated': False,
+            }
+            with metrics_path.open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps(stop_row, sort_keys=True) + '\n')
+            break
+
+        for seg in batch:
+            k = segment_key(seg)
+            visits[k] = visits.get(k, 0) + 1
+        save_visit_ledger(ledger_path, visits, max_epochs=epoch_cap)
 
         all_gspo_specs: list[dict[str, Any]] = []
         all_ce_specs: list[dict[str, Any]] = []
@@ -710,12 +785,28 @@ def run_segmented_distill_loop(
             'mean_reward': (sum(rewards_all) / len(rewards_all)) if rewards_all else 0.0,
             'mean_action_logprob': (sum(act_lps_all) / len(act_lps_all)) if act_lps_all else 0.0,
             'mean_echo_overlap': (sum(echo_all) / len(echo_all)) if echo_all else 0.0,
+            'max_segment_visits': max(visits.values(), default=0),
+            'remaining_eligible_segments': sum(1 for s in deduped if visits.get(segment_key(s), 0) < epoch_cap),
             'sampler_path': sampler_path,
             'state_path': state_path,
         }
         with metrics_path.open('a', encoding='utf-8') as fh:
             fh.write(json.dumps(row, sort_keys=True) + '\n')
         history.append(row)
+        if step_res['updated']:
+            consecutive_zero_updates = 0
+        else:
+            consecutive_zero_updates += 1
+            if int(max_consecutive_zero_updates) > 0 and consecutive_zero_updates >= int(max_consecutive_zero_updates):
+                stop_row = {
+                    'event': 'consecutive_zero_updates_stop',
+                    'step': step,
+                    'consecutive_zero_updates': consecutive_zero_updates,
+                    'updated': False,
+                }
+                with metrics_path.open('a', encoding='utf-8') as fh:
+                    fh.write(json.dumps(stop_row, sort_keys=True) + '\n')
+                break
     return history
 
 
@@ -751,6 +842,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--lambda-echo', type=float, default=1.5)
     parser.add_argument('--lr', type=float, default=5e-5)
     parser.add_argument('--save-every', type=int, default=10)
+    parser.add_argument('--max-epochs', type=int, default=2,
+                        help='Hard maximum visits per segment across runs (default: 2; never wrap past cap)')
+    parser.add_argument('--visit-ledger', type=Path, default=None,
+                        help='Persistent JSON path tracking per-segment visits across resumed runs')
+    parser.add_argument('--max-consecutive-zero-updates', type=int, default=5,
+                        help='Stop cleanly if this many consecutive steps produce zero kept segments (default: 5)')
     args = parser.parse_args(argv)
 
     segs = load_segments_from_jsonl(args.traces, min_val_score=args.min_val_score)
@@ -807,6 +904,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         save_every=int(args.save_every),
         rest_client=rc,
         init_sampler_path=init_sampler_path,
+        max_epochs=int(args.max_epochs),
+        visit_ledger_path=args.visit_ledger,
+        max_consecutive_zero_updates=int(args.max_consecutive_zero_updates),
     )
     print(json.dumps({'audit': summary, 'steps_completed': len(hist), 'last': hist[-1] if hist else None}, indent=2, sort_keys=True))
     return 0
