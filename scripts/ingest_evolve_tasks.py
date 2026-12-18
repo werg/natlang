@@ -22,6 +22,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -169,6 +170,126 @@ def detect_offline_network_requirement(instruction: str, test_code: str) -> str 
     return None
 
 
+_APT_BOOTSTRAP_ALLOWLIST = frozenset({
+    'curl', 'ca-certificates', 'gnupg', 'gnupg2', 'wget', 'apt-transport-https',
+    'python3', 'python3-pip', 'python3-venv', 'python3-pytest', 'pytest',
+})
+_UNSUPPORTED_DAEMON_PKGS = frozenset({
+    'docker.io', 'docker-ce', 'docker-ce-cli', 'containerd.io', 'systemd', 'snapd',
+})
+_APT_INSTALL_LINE_RE = re.compile(
+    r'apt(?:-get)?\s+install\b([^\n;&|]*)',
+    re.I,
+)
+_SUBPROC_BINARY_TO_PKG = {
+    'nginx': 'nginx',
+    'apache2': 'apache2',
+    'apachectl': 'apache2',
+    'node': 'nodejs',
+    'npm': 'npm',
+    'php': 'php',
+    'snmpget': 'snmp',
+    'snmpwalk': 'snmp',
+    'grabc': 'grabc',
+    'psql': 'postgresql-client',
+    'mysql': 'default-mysql-client',
+    'redis-cli': 'redis-tools',
+    'javac': 'default-jdk',
+    'go': 'golang-go',
+    'rustc': 'rustc',
+    'cargo': 'cargo',
+    'docker': 'docker.io',
+    'systemctl': 'systemd',
+}
+
+
+def query_docker_image_packages(image: str) -> set[str]:
+    """Return the set of installed Debian package names inside `image` (empty set on failure)."""
+    if not image:
+        return set()
+    try:
+        proc = subprocess.run(
+            ['docker', 'run', '--rm', '--entrypoint', 'dpkg-query', image, '-W', '-f=${Package}\n'],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return {line.strip().lower() for line in proc.stdout.splitlines() if line.strip()}
+    except Exception:
+        pass
+    return set()
+
+
+def _extract_apt_install_packages(script_text: str) -> list[str]:
+    """Extract package names passed to `apt-get install` in a shell script (joining backslash lines)."""
+    joined = re.sub(r'\\\s*\n', ' ', script_text)
+    pkgs: list[str] = []
+    for match in _APT_INSTALL_LINE_RE.finditer(joined):
+        tail = match.group(1)
+        # Strip shell redirections like `>/dev/null` or `2>&1`
+        tail = re.sub(r'\d*>&?\s*\S+', ' ', tail)
+        for tok in tail.split():
+            tok = tok.strip('\'"(),')
+            if not tok or tok.startswith('-') or '=' in tok or '$' in tok or '/' in tok:
+                continue
+            low = tok.lower()
+            if low in ('xxx', 'package', 'pkg'):
+                continue
+            if re.fullmatch(r'[a-z0-9][a-z0-9+._-]*', low):
+                pkgs.append(low)
+    return pkgs
+
+
+def detect_offline_sandbox_incompatibility(
+    instruction: str,
+    test_code: str,
+    test_sh: str = '',
+    installed_packages: set[str] | None = None,
+) -> str | None:
+    """Return a reason string if a task cannot run or verify cleanly in an offline Docker sandbox."""
+    net_reason = detect_offline_network_requirement(instruction, test_code)
+    if net_reason:
+        return net_reason
+
+    pkgs = installed_packages or set()
+    # 1. Check extra apt-get packages requested by tests/test.sh (beyond curl/uv bootstrap).
+    for pkg in _extract_apt_install_packages(test_sh):
+        if pkg in _APT_BOOTSTRAP_ALLOWLIST:
+            continue
+        if pkg in _UNSUPPORTED_DAEMON_PKGS:
+            return f'unsupported_daemon_pkg:{pkg}'
+        if pkgs and pkg not in pkgs:
+            # Allow virtual/versioned matches like `nginx-core` for `nginx` or `python3-*`
+            if not any(p == pkg or p.startswith(f'{pkg}-') for p in pkgs):
+                return f'missing_image_pkg:{pkg}'
+
+    # 2. Check binaries directly executed by test_outputs.py when dpkg list is available.
+    if pkgs:
+        for binary, pkg in _SUBPROC_BINARY_TO_PKG.items():
+            if re.search(
+                rf'(?:subprocess\.(?:run|check_output|Popen)\s*\(\s*\[?\s*[\'"]{re.escape(binary)}\b|shutil\.which\s*\(\s*[\'"]{re.escape(binary)}[\'"])',
+                test_code,
+            ):
+                if pkg in _UNSUPPORTED_DAEMON_PKGS:
+                    return f'unsupported_daemon_cmd:{binary}'
+                if pkg not in pkgs and not any(p.startswith(f'{pkg}-') for p in pkgs):
+                    return f'missing_test_binary:{binary}'
+
+    # 3. Reject prompts that explicitly require installing unavailable OS packages via apt-get.
+    if pkgs and re.search(r'\bapt(?:-get)?\s+install\b', instruction, re.I):
+        for pkg in _extract_apt_install_packages(instruction):
+            if pkg in _APT_BOOTSTRAP_ALLOWLIST:
+                continue
+            if pkg in _UNSUPPORTED_DAEMON_PKGS:
+                return f'unsupported_prompt_pkg:{pkg}'
+            if pkg not in pkgs and not any(p == pkg or p.startswith(f'{pkg}-') for p in pkgs):
+                return f'missing_prompt_pkg:{pkg}'
+
+    return None
+
+
 def cmd_sync_exclusions(args: argparse.Namespace) -> int:
     domain_root = Path(args.domain).resolve()
     out_path = Path(args.out).resolve() if args.out else domain_root / '.natlang' / 'exclusions.json'
@@ -278,6 +399,7 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
     tasks: list[dict[str, Any]] = []
     skipped_network: list[str] = []
     allow_external_network = bool(getattr(args, 'allow_external_network', False))
+    installed_packages = set() if allow_external_network else query_docker_image_packages(args.image)
     for idx, tid in enumerate(task_ids):
         tdir = dl_dir / tid
         inst = tdir / 'instruction.md'
@@ -288,8 +410,15 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
 
         inst_text = inst.read_text(encoding='utf-8').strip()
         test_text = (tests_dir / 'test_outputs.py').read_text(encoding='utf-8', errors='replace')
+        test_sh_path = tests_dir / 'test.sh'
+        test_sh_text = test_sh_path.read_text(encoding='utf-8', errors='replace') if test_sh_path.is_file() else ''
         if not allow_external_network:
-            net_reason = detect_offline_network_requirement(inst_text, test_text)
+            net_reason = detect_offline_sandbox_incompatibility(
+                inst_text,
+                test_text,
+                test_sh_text,
+                installed_packages=installed_packages,
+            )
             if net_reason:
                 skipped_network.append(f'{tid} ({net_reason})')
                 continue

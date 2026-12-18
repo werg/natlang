@@ -3218,18 +3218,35 @@ export class NativeToolAgent {
     let retryProtocolWriteTemplate = false;
     // A model that repeats the same action and gets the same failure back is stuck (greedy decoding reproduces it for
     // ever): the fourth identical failure in a row ends the call instead of running silently without end.
+    // A model that varies arguments (e.g. flags or filenames) while hitting the exact same tool error on every turn
+    // is also stuck (e.g. missing binary / uid error): the sixth identical tool-error in a row ends the call cleanly.
     let repeatedFailure = '', repeatedFailures = 0;
+    let repeatedError = '', repeatedErrors = 0;
     const failureSignature = (callList: readonly [string, Record<string, unknown>][], failureText: string): string => {
       if (failureText.includes('No tool output was cut off') && callList.some(([name]) => name === 'read_page'))
         return `read_page:no-cutoff\n${failureText}`;
       return `${JSON.stringify(callList)}\n${failureText}`;
     };
+    const errorOnlySignature = (signature: string): string => {
+      const nl = signature.indexOf('\n');
+      const errPart = (nl >= 0 ? signature.slice(nl + 1) : signature).trim().replace(/\s+/g, ' ').slice(0, 240);
+      return errPart;
+    };
     const stuck = (signature: string): string | undefined => {
       repeatedFailures = signature === repeatedFailure ? repeatedFailures + 1 : 0; repeatedFailure = signature;
-      if (repeatedFailures < 3) return;
-      session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
-        reason: 'repeated_failed_action', evidence: 'four_identical_actions_with_identical_failures' });
-      return `model_incomplete: repeated_failed_action (the same action failed the same way 4 times in a row: ${signature.slice(signature.indexOf('\n') + 1, signature.indexOf('\n') + 241)})`;
+      const errSig = errorOnlySignature(signature);
+      repeatedErrors = errSig && errSig === repeatedError ? repeatedErrors + 1 : 0; repeatedError = errSig;
+      if (repeatedFailures >= 3) {
+        session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
+          reason: 'repeated_failed_action', evidence: 'four_identical_actions_with_identical_failures' });
+        return `model_incomplete: repeated_failed_action (the same action failed the same way 4 times in a row: ${signature.slice(signature.indexOf('\n') + 1, signature.indexOf('\n') + 241)})`;
+      }
+      if (repeatedErrors >= 5) {
+        session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
+          reason: 'repeated_failed_action', evidence: 'six_consecutive_identical_failures' });
+        return `model_incomplete: repeated_failed_action (6 consecutive tool calls failed with the same error: ${errSig})`;
+      }
+      return undefined;
     };
     const handoffStuck = (evidence: string): string | undefined => {
       if (fallbackIndex >= (this.options.fallbacks?.length ?? 0)) return evidence;
@@ -3238,7 +3255,7 @@ export class NativeToolAgent {
         remaining_subproblem: 'Complete the current invocation without repeating failed actions or completed effects.' };
       const failure = switchModel(report);
       if (failure) return failure;
-      repeatedFailure = ''; repeatedFailures = 0;
+      repeatedFailure = ''; repeatedFailures = 0; repeatedError = ''; repeatedErrors = 0;
       messages.push({ role: 'user', content: `The previous actor made no progress. Continue this invocation from its existing scope and transcript. ${JSON.stringify(report)}` });
       return undefined;
     };
@@ -3739,7 +3756,7 @@ export class NativeToolAgent {
         messages.push({ role: 'assistant', content: replyText(response), tool_calls: raw.slice(0, 1), ...thought(response.reasoning) },
           { role: 'tool', tool_call_id: String(raw[0]!.id), content: action.text });
         if (action.kind !== 'ok') return action.text;
-        repeatedFailure = ''; repeatedFailures = 0;
+        repeatedFailure = ''; repeatedFailures = 0; repeatedError = ''; repeatedErrors = 0;
         continue;
       }
       const results: NativeResult[] = [];
@@ -3839,7 +3856,7 @@ export class NativeToolAgent {
       }
       if (!session.failureDebug && results.some((result, index) => calls[index]?.[0] === 'eval' && result.kind === 'ok'))
         failureRepairs = 0;
-      if (!results.some(result => ['error', 'rejected', 'refused'].includes(result.kind))) { repeatedFailure = ''; repeatedFailures = 0; }
+      if (!results.some(result => ['error', 'rejected', 'refused'].includes(result.kind))) { repeatedFailure = ''; repeatedFailures = 0; repeatedError = ''; repeatedErrors = 0; }
       // A rejected or errored tool call is reported back to the model like a failed eval, within the same repair budget.
       const failed = results.find(result => ['error', 'rejected', 'refused'].includes(result.kind));
       if (failed) {
