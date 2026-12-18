@@ -147,6 +147,8 @@ def build_collector_command(cfg: StandaloneConfig) -> list[str]:
         '--max-groups', str(int(cfg.max_groups)),
         '--max-sequence-tokens', str(int(cfg.max_sequence_tokens)),
         '--sd-max-own-tokens', str(int(cfg.sd_max_own_tokens)),
+        '--lora-rank', str(int(cfg.lora_rank)),
+        '--lr', str(float(cfg.lr)),
         '--unpinned',
         '--skip-base-held',
         '--held-every-hours', '999',
