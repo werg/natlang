@@ -961,3 +961,72 @@ def test_chunk_datums_for_fb_respects_datum_and_token_caps():
     ])
     assert merged['loss'] == pytest.approx(3.0)
     assert merged['num_tokens'] == pytest.approx(200.0)
+
+
+def test_build_grpo_datums_merges_exact_prefix_chains_and_respects_opt_out():
+    # Episode A (pass): 3 turns where turn 0 -> turn 1 -> turn 2 extend prefix bit-for-bit,
+    # plus turn 3 (separate child/architect call) with a different prefix.
+    # Episode B (fail): 1 turn so the group has spread.
+    rows = [
+        {
+            'task_id': 't_merge', 'group_id': 'g1', 'episode_id': 'ep_a',
+            'reward': 1.0, 'passed': True,
+            'prompt_ids': [1, 2, 3],
+            'completion_ids': [10, 11],
+            'sampling_logprobs': [-0.1, -0.2],
+        },
+        {
+            'task_id': 't_merge', 'group_id': 'g1', 'episode_id': 'ep_a',
+            'reward': 1.0, 'passed': True,
+            'prompt_ids': [1, 2, 3, 10, 11, 99, 98],  # exact prefix + 2-token tool gap
+            'completion_ids': [12, 13],
+            'sampling_logprobs': [-0.3, -0.4],
+        },
+        {
+            'task_id': 't_merge', 'group_id': 'g1', 'episode_id': 'ep_a',
+            'reward': 1.0, 'passed': True,
+            'prompt_ids': [1, 2, 3, 10, 11, 99, 98, 12, 13, 97],  # exact prefix + 1-token gap
+            'completion_ids': [14],
+            'sampling_logprobs': [-0.5],
+        },
+        {
+            'task_id': 't_merge', 'group_id': 'g1', 'episode_id': 'ep_a',
+            'reward': 1.0, 'passed': True,
+            'prompt_ids': [50, 51],  # non-prefix separate invocation -> stays its own datum
+            'completion_ids': [52],
+            'sampling_logprobs': [-0.25],
+        },
+        {
+            'task_id': 't_merge', 'group_id': 'g1', 'episode_id': 'ep_b',
+            'reward': 0.0, 'passed': False,
+            'prompt_ids': [1, 2, 3],
+            'completion_ids': [20, 21],
+            'sampling_logprobs': [-0.6, -0.7],
+        },
+    ]
+
+    datums_m, stats_m = tn.build_grpo_datums(rows, loss_fn='gspo', merge_prefix_chains=True)
+    assert stats_m['datums_before_merge'] == 5
+    assert stats_m['turns_merged'] == 2
+    assert stats_m['datums_built'] == 3  # merged ep_a chain + separate ep_a call + ep_b
+    assert len(datums_m) == 3
+
+    d0 = datums_m[0]
+    targets = list(d0.loss_fn_inputs['target_tokens'].data)
+    lps = list(d0.loss_fn_inputs['logprobs'].data)
+    advs = list(d0.loss_fn_inputs['advantages'].data)
+    mask = list(d0.loss_fn_inputs['sequence_ratio_mask'].data)
+    assert targets == [2, 3, 10, 11, 99, 98, 12, 13, 97, 14]
+    assert mask == [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0]
+    # Gap tokens (99, 98, 97) carry strictly 0.0 logprob and 0.0 advantage.
+    assert lps[4] == 0.0 and lps[5] == 0.0 and lps[8] == 0.0
+    assert advs[4] == 0.0 and advs[5] == 0.0 and advs[8] == 0.0
+    assert lps[2] == pytest.approx(-0.1)
+    assert lps[6] == pytest.approx(-0.3)
+    assert lps[9] == pytest.approx(-0.5)
+    assert advs[2] > 0.0 and advs[6] == pytest.approx(advs[2]) and advs[9] == pytest.approx(advs[2])
+
+    # Opt-out preserves unmerged 1-datum-per-turn behavior.
+    datums_raw, stats_raw = tn.build_grpo_datums(rows, loss_fn='gspo', merge_prefix_chains=False)
+    assert stats_raw['turns_merged'] == 0
+    assert len(datums_raw) == 5

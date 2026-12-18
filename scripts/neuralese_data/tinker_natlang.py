@@ -586,6 +586,7 @@ def build_grpo_datums(
     rl_think_weight: float = RL_THINK_WEIGHT_DEFAULT,
     tokenizer: Any | None = None,
     think_close_id: int | None = None,
+    merge_prefix_chains: bool = True,
     tinker_mod: Any | None = None,
 ) -> tuple[list[Any], dict[str, int | float]]:
     """Group rollouts by ``(task_id, group_id)``, compute group-normalized advantages, and emit Tinker RL ``Datum``s.
@@ -624,6 +625,8 @@ def build_grpo_datums(
         'skipped_all_pass_small_spread': 0,
         'groups_total': 0,
         'groups_with_spread': 0,
+        'datums_before_merge': 0,
+        'turns_merged': 0,
         'datums_built': 0,
         'reward_mean': 0.0,
         'min_std': eff_min_std,
@@ -779,6 +782,7 @@ def build_grpo_datums(
             from natlang_neuralese.rl.workflow_rubric import compute_split_joint_credit_weights
             for key, (sup, exe) in role_mass.items():
                 role_weights[key] = compute_split_joint_credit_weights([sup], [exe], target_supervisor_share=joint_supervisor_share)
+        pending_chains: list[dict[str, Any]] = []
         for ekey, x, tmask in zip(item_keys, items, item_masks):
             is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
             if is_exec_case:
@@ -791,11 +795,6 @@ def build_grpo_datums(
                 adv = (x['reward'] - ep_mean) / ep_denom
             if x['joint_role'] in roles and ekey in role_weights:
                 adv *= role_weights[ekey][roles[x['joint_role']]]
-            full_ids = x['prompt_ids'] + x['completion_ids']
-            input_ids = full_ids[:-1]
-            target_ids = full_ids[1:]
-            pad_len = len(x['prompt_ids']) - 1
-            logprobs = [0.0] * pad_len + x['sampling_logprobs']
             if w_think < 1.0 and tmask is not None and ekey in ep_renorm:
                 renorm = ep_renorm[ekey]
                 comp_adv = [
@@ -804,16 +803,59 @@ def build_grpo_datums(
                 ]
             else:
                 comp_adv = [float(adv)] * len(x['completion_ids'])
-            advantages = [0.0] * pad_len + comp_adv
+            stats['datums_before_merge'] = int(stats['datums_before_merge']) + 1
+
+            p_ids = x['prompt_ids']
+            c_ids = x['completion_ids']
+            c_lps = x['sampling_logprobs']
+            merged_into_prev = False
+            if merge_prefix_chains and pending_chains:
+                # Exact causal prefix-chain merge: if a prior turn from the same episode is a bit-for-bit
+                # prefix of this turn's prompt_ids and the combined sequence fits within max_seq_len,
+                # append the unmasked gap (tool/user tokens with adv=0, mask=0) + this completion.
+                for prev in reversed(pending_chains):
+                    if prev['ekey'] != ekey:
+                        continue
+                    prev_full = prev['full_ids']
+                    n_prev = len(prev_full)
+                    if (
+                        len(p_ids) >= n_prev
+                        and (len(p_ids) + len(c_ids)) <= int(max_seq_len)
+                        and p_ids[:n_prev] == prev_full
+                    ):
+                        gap = p_ids[n_prev:]
+                        prev['full_ids'] = p_ids + c_ids
+                        prev['logprobs'].extend([0.0] * len(gap))
+                        prev['logprobs'].extend(c_lps)
+                        prev['advantages'].extend([0.0] * len(gap))
+                        prev['advantages'].extend(comp_adv)
+                        prev['seq_mask'].extend([0.0] * len(gap))
+                        prev['seq_mask'].extend([1.0] * len(c_ids))
+                        stats['turns_merged'] = int(stats['turns_merged']) + 1
+                        merged_into_prev = True
+                        break
+            if not merged_into_prev:
+                pad_len = len(p_ids) - 1
+                pending_chains.append({
+                    'ekey': ekey,
+                    'full_ids': p_ids + c_ids,
+                    'logprobs': [0.0] * pad_len + list(c_lps),
+                    'advantages': [0.0] * pad_len + list(comp_adv),
+                    'seq_mask': [0.0] * pad_len + [1.0] * len(c_ids),
+                })
+
+        for chain in pending_chains:
+            full_ids = chain['full_ids']
+            input_ids = full_ids[:-1]
+            target_ids = full_ids[1:]
             lf_inputs: dict[str, Any] = {
                 'target_tokens': tinker_mod.TensorData.from_torch(torch.tensor(target_ids, dtype=torch.long)),
-                'logprobs': tinker_mod.TensorData.from_torch(torch.tensor(logprobs, dtype=torch.float32)),
-                'advantages': tinker_mod.TensorData.from_torch(torch.tensor(advantages, dtype=torch.float32)),
+                'logprobs': tinker_mod.TensorData.from_torch(torch.tensor(chain['logprobs'], dtype=torch.float32)),
+                'advantages': tinker_mod.TensorData.from_torch(torch.tensor(chain['advantages'], dtype=torch.float32)),
             }
             if str(loss_fn) == 'gspo':
-                seq_mask = [0.0] * pad_len + [1.0] * len(x['completion_ids'])
                 lf_inputs['sequence_ratio_mask'] = tinker_mod.TensorData.from_torch(
-                    torch.tensor(seq_mask, dtype=torch.float32)
+                    torch.tensor(chain['seq_mask'], dtype=torch.float32)
                 )
             datum = tinker_mod.Datum(
                 model_input=tinker_mod.ModelInput.from_ints(input_ids),

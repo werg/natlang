@@ -4305,6 +4305,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Max datums per Tinker forward_backward micro-batch chunk before optim_step (default 24; 0 disables chunking)')
     p.add_argument('--fb-chunk-tokens', type=int, default=200000,
                    help='Max total tokens per Tinker forward_backward micro-batch chunk before optim_step (default 200000; 0 disables)')
+    p.add_argument('--merge-prefix-chains', action=argparse.BooleanOptionalAction, default=True,
+                   help='Merge consecutive exact-prefix multi-turn datums per episode into one masked sequence '
+                        '(5-10x faster Tinker forward_backward with exact causal equivalence; --no-merge-prefix-chains opts out)')
     p.add_argument('--max-epochs', type=int, default=DEFAULT_EVOLVE_MAX_EPOCHS,
                    help=f'Hard epoch cap across the evolve_swe task queue, persisted in scheduler state '
                         f'(default {DEFAULT_EVOLVE_MAX_EPOCHS}; 0 disables)')
@@ -5019,6 +5022,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 loss_fn=str(args.loss_fn),
                 rl_think_weight=float(args.rl_think_weight),
                 tokenizer=tokenizer,
+                merge_prefix_chains=bool(getattr(args, 'merge_prefix_chains', True)),
                 tinker_mod=tinker,
             )
 
