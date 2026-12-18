@@ -933,3 +933,31 @@ def test_partition_and_scheduler_evolve_architect_max_epochs():
         drawn.extend(batch)
     assert len(drawn) == 6
     assert sched.exhausted_buckets() == {'evolve_swe', 'evolve_architect'}
+    # Staggered rotation ensures evolve_architect and evolve_swe do not start on identical task_id.
+    assert buckets['evolve_architect'][0]['id'] != buckets['evolve_swe'][0]['id']
+
+
+def test_chunk_datums_for_fb_respects_datum_and_token_caps():
+    class _FakeInput:
+        def __init__(self, n: int) -> None:
+            self.length = n
+
+    class _FakeDatum:
+        def __init__(self, n: int) -> None:
+            self.model_input = _FakeInput(n)
+
+    datums = [_FakeDatum(60_000) for _ in range(7)]
+    chunks = trl._chunk_datums_for_fb(datums, max_datums=24, max_tokens=150_000)
+    # Each 60K datum pairs up to 120K <= 150K (2 per chunk), then 1 remainder -> 4 chunks.
+    assert [len(c) for c in chunks] == [2, 2, 2, 1]
+    assert sum(len(c) for c in chunks) == 7
+
+    chunks_by_count = trl._chunk_datums_for_fb(datums, max_datums=3, max_tokens=0)
+    assert [len(c) for c in chunks_by_count] == [3, 3, 1]
+
+    merged = trl._merge_fb_metrics([
+        {'loss': 2.0, 'num_tokens': 100},
+        {'loss': 4.0, 'num_tokens': 100},
+    ])
+    assert merged['loss'] == pytest.approx(3.0)
+    assert merged['num_tokens'] == pytest.approx(200.0)

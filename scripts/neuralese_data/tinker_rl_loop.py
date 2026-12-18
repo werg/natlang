@@ -727,7 +727,7 @@ class TinkerSamplingProxy:
         worker_http_fn: Callable[[str, Mapping[str, Any], float], dict[str, Any]] | None = None,
         native_state_endpoint: str | None = None,
         native_state_timeout_s: float = 300.0,
-        sample_timeout_s: float = 90.0,
+        sample_timeout_s: float = 180.0,
         intercept_scoring_probes: bool = True,
         score_decisions: bool = True,
         score_prompt_logprobs: bool = False,
@@ -1727,9 +1727,12 @@ def partition_tasks_by_rubric(
     mix = dict(rubric_mix or {})
     arch_pool = list(evolve_architect_tasks)
     if not arch_pool and mix.get('evolve_architect', 0.0) > 0.0 and evolve_tasks:
+        n_ev = len(evolve_tasks)
+        offset = n_ev // 2 if n_ev > 1 else 0
+        rotated = list(evolve_tasks[offset:]) + list(evolve_tasks[:offset])
         arch_pool = [
             {**dict(row), 'rubric_kind': 'evolve_architect'}
-            for row in evolve_tasks
+            for row in rotated
         ]
     buckets: dict[str, list[dict[str, Any]]] = {
         'natlang_grpo': [],
@@ -4298,6 +4301,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Optional program weights / LoRA / soft-state directory passed via --weights to evolve run')
     p.add_argument('--evolve-compile-site-url', default=None,
                    help='Optional Mode-P T3 live compile-site JIT endpoint URL passed via --compile-site-url to evolve run')
+    p.add_argument('--fb-chunk-datums', type=int, default=24,
+                   help='Max datums per Tinker forward_backward micro-batch chunk before optim_step (default 24; 0 disables chunking)')
+    p.add_argument('--fb-chunk-tokens', type=int, default=200000,
+                   help='Max total tokens per Tinker forward_backward micro-batch chunk before optim_step (default 200000; 0 disables)')
     p.add_argument('--max-epochs', type=int, default=DEFAULT_EVOLVE_MAX_EPOCHS,
                    help=f'Hard epoch cap across the evolve_swe task queue, persisted in scheduler state '
                         f'(default {DEFAULT_EVOLVE_MAX_EPOCHS}; 0 disables)')
@@ -4342,7 +4349,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Reference Inkling token budget for delegation_steering efficiency bonus')
     p.add_argument('--authoring-char-budget', type=int, default=4000,
                    help='Reference authored program character budget for program_authoring compactness bonus')
-    p.add_argument('--sample-timeout-s', type=float, default=90.0,
+    p.add_argument('--sample-timeout-s', type=float, default=180.0,
                    help='Per-turn Tinker sample() timeout in seconds; returns HTTP 504 cleanly without deprecated cancel/resubmit thrash (0 disables)')
     p.add_argument('--no-retry-empty-step', action='store_true', default=False,
                    help='Opt-out of refreshing SamplingClient and retrying once if a step captures zero model turns')
@@ -4382,6 +4389,85 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('Do not combine --native-state-endpoint with --memetic-llama-model or --memetic-student-checkpoint')
     _ = parsed_mix
     return args
+
+
+def _datum_token_count(datum: Any) -> int:
+    """Estimate sequence token length of a Tinker Datum for micro-batch chunking."""
+    mi = getattr(datum, 'model_input', None)
+    length = getattr(mi, 'length', None)
+    if isinstance(length, (int, float)) and length > 0:
+        return int(length)
+    lfi = getattr(datum, 'loss_fn_inputs', None)
+    if isinstance(lfi, Mapping):
+        tt = lfi.get('target_tokens')
+        data = getattr(tt, 'data', None)
+        if data is not None:
+            try:
+                return len(data)
+            except Exception:
+                pass
+    if mi is not None and hasattr(mi, 'to_ints'):
+        try:
+            return len(mi.to_ints())
+        except Exception:
+            pass
+    return 1
+
+
+def _chunk_datums_for_fb(
+    datums: Sequence[Any],
+    *,
+    max_datums: int = 24,
+    max_tokens: int = 200000,
+) -> list[list[Any]]:
+    """Partition datums into gradient-accumulation micro-batches respecting datum and token caps."""
+    items = list(datums)
+    if not items:
+        return []
+    cap_d = int(max_datums)
+    cap_t = int(max_tokens)
+    if cap_d <= 0 and cap_t <= 0:
+        return [items]
+    chunks: list[list[Any]] = []
+    cur: list[Any] = []
+    cur_toks = 0
+    for d in items:
+        dt = _datum_token_count(d)
+        would_exceed_d = cap_d > 0 and len(cur) >= cap_d
+        would_exceed_t = cap_t > 0 and cur and (cur_toks + dt > cap_t)
+        if cur and (would_exceed_d or would_exceed_t):
+            chunks.append(cur)
+            cur = []
+            cur_toks = 0
+        cur.append(d)
+        cur_toks += dt
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def _merge_fb_metrics(chunks_metrics: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate numeric metrics across chunked forward_backward calls (sum counts, mean scalars)."""
+    if not chunks_metrics:
+        return {}
+    if len(chunks_metrics) == 1:
+        return dict(chunks_metrics[0])
+    sum_keys = ('num_tokens', 'tokens', 'n_tokens', 'num_datums', 'count')
+    buckets: dict[str, list[float]] = {}
+    other: dict[str, Any] = {}
+    for cm in chunks_metrics:
+        for k, v in cm.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                buckets.setdefault(str(k), []).append(float(v))
+            else:
+                other[str(k)] = v
+    out: dict[str, Any] = dict(other)
+    for k, vals in buckets.items():
+        if any(sk in k.lower() for sk in sum_keys):
+            out[k] = float(sum(vals))
+        else:
+            out[k] = float(sum(vals) / len(vals))
+    return out
 
 
 def resolve_auto_resume(
@@ -4939,13 +5025,31 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             fb_metrics: dict[str, Any] = {}
             updated = False
             if datums:
-                fb_fut = tc.forward_backward(datums, loss_fn=args.loss_fn)
-                opt_fut = tc.optim_step(
-                    tinker.AdamParams(learning_rate=float(args.lr), grad_clip_norm=float(args.grad_clip_norm))
+                chunks = _chunk_datums_for_fb(
+                    datums,
+                    max_datums=int(getattr(args, 'fb_chunk_datums', 24)),
+                    max_tokens=int(getattr(args, 'fb_chunk_tokens', 200000)),
                 )
-                fb = fb_fut.result()
-                opt_fut.result()
-                fb_metrics = dict(getattr(fb, 'metrics', None) or {})
+                chunk_metrics_list: list[dict[str, Any]] = []
+                for c_idx, chunk in enumerate(chunks, 1):
+                    c_toks = sum(_datum_token_count(d) for d in chunk)
+                    fb_chunk = tc.forward_backward(chunk, loss_fn=args.loss_fn).result()
+                    cm = dict(getattr(fb_chunk, 'metrics', None) or {})
+                    chunk_metrics_list.append(cm)
+                    if len(chunks) > 1:
+                        print(json.dumps({
+                            'event': 'tinker_fb_chunk',
+                            'step': step,
+                            'chunk': c_idx,
+                            'chunks': len(chunks),
+                            'chunk_datums': len(chunk),
+                            'chunk_tokens': c_toks,
+                        }, sort_keys=True), flush=True)
+                tc.optim_step(
+                    tinker.AdamParams(learning_rate=float(args.lr), grad_clip_norm=float(args.grad_clip_norm))
+                ).result()
+                fb_metrics = _merge_fb_metrics(chunk_metrics_list)
+                fb_metrics['fb_chunks'] = len(chunks)
                 updated = True
                 last_updated_step = step
                 last_updated_sched_state = scheduler.state_dict(step=step)
