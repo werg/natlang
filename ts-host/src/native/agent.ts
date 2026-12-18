@@ -3885,13 +3885,31 @@ export class NativeToolAgent {
             .slice(0, 400);
         const okSig = `${JSON.stringify(calls)}\n${results.map(r => normalizeOkText(r.text)).join('\n')}`;
         recentTurnSigs.push(okSig);
-        if (recentTurnSigs.length > 16) recentTurnSigs.shift();
+        if (recentTurnSigs.length > 24) recentTurnSigs.shift();
         let hits = 0;
         for (const sig of recentTurnSigs) if (sig === okSig) hits++;
-        if (hits >= 5) {
+        let cyclePeriod = 0;
+        const n = recentTurnSigs.length;
+        for (let p = 2; p <= 8; p++) {
+          if (n < p * 3) break;
+          let matched = true;
+          for (let k = 0; k < p; k++) {
+            const cur = recentTurnSigs[n - 1 - k];
+            if (cur !== recentTurnSigs[n - 1 - k - p] || cur !== recentTurnSigs[n - 1 - k - 2 * p]) {
+              matched = false;
+              break;
+            }
+          }
+          if (matched) { cyclePeriod = p; break; }
+        }
+        if (hits >= 5 || cyclePeriod > 0) {
+          const evidence = cyclePeriod > 0 ? `periodic_${cyclePeriod}_turn_tool_cycle` : 'five_identical_tool_calls_in_recent_window';
           session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
-            reason: 'repeated_failed_action', evidence: 'five_identical_tool_calls_in_recent_window' });
-          const msg = `model_incomplete: repeated_failed_action (the exact same tool call returned the exact same output ${hits} times within the last ${recentTurnSigs.length} turns: ${okSig.slice(0, 200)})`;
+            reason: 'repeated_failed_action', evidence });
+          const detail = cyclePeriod > 0
+            ? `the exact same ${cyclePeriod}-turn tool cycle repeated 3 times in a row`
+            : `the exact same tool call returned the exact same output ${hits} times within the last ${n} turns`;
+          const msg = `model_incomplete: repeated_failed_action (${detail}: ${okSig.slice(0, 200)})`;
           const failure = handoffStuck(msg);
           if (failure) return failure;
           continue;
