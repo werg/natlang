@@ -3869,7 +3869,9 @@ export class NativeToolAgent {
       }
       if (results.at(-1)?.kind === 'completed') return;
       if (calls.length > 0 && results.every(result => result.kind === 'ok')) {
-        const okSig = `${JSON.stringify(calls)}\n${results.map(r => r.text.slice(0, 400)).join('\n')}`;
+        const normalizeOkText = (text: string) =>
+          text.replace(/"durationMs"\s*:\s*\d+/g, '"durationMs":0').slice(0, 400);
+        const okSig = `${JSON.stringify(calls)}\n${results.map(r => normalizeOkText(r.text)).join('\n')}`;
         repeatedOks = okSig === repeatedOk ? repeatedOks + 1 : 0; repeatedOk = okSig;
         if (repeatedOks >= 4) {
           session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
