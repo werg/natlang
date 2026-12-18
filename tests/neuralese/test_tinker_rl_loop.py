@@ -1828,3 +1828,42 @@ def test_extract_bare_tool_calls_from_text_handles_missing_invoke_marker_without
     iet.ensure_sanity_split(tasks, 0.1)
     assert sum(1 for t in tasks if t['split'] == 'sanity') == 1
     assert tasks[-1]['split'] == 'holdout'
+
+
+def test_extract_bare_and_fallback_tool_calls_repair_missing_trailing_brace():
+    # Exact live failure mode from Tinker online evolve RL Step 10 (s0010-t01):
+    # 3-deep nested return_result dropped its single final closing `}`.
+    missing_one = (
+        'return_result{"name":"return_result","args":{"status":"success","value":'
+        '{"editedFiles":["/app/task_file/oob_analysis.py"],"summary":"All checks passed."}}'
+    )
+    calls, rem = trl._extract_bare_tool_calls_from_text(missing_one)
+    assert rem == ''
+    assert len(calls) == 1
+    assert calls[0]['function']['name'] == 'return_result'
+    assert json.loads(calls[0]['function']['arguments']) == {
+        'status': 'success',
+        'value': {
+            'editedFiles': ['/app/task_file/oob_analysis.py'],
+            'summary': 'All checks passed.',
+        },
+    }
+
+    # Same missing closing brace inside <|content_invoke_tool_json|> channel block.
+    channel_missing = (
+        '<|message_model|><|content_thinking|>Done.<|end_message|>'
+        '<|message_model|>return_result<|content_invoke_tool_json|>'
+        '{"name":"return_result","args":{"status":"success","value":{"summary":"ok"}}'
+        '<|end_message|><|content_model_end_sampling|>'
+    )
+    fb = trl._parse_inkling_raw_text_fallback(channel_missing)
+    assert fb is not None
+    assert len(fb['tool_calls']) == 1
+    assert fb['tool_calls'][0]['function']['name'] == 'return_result'
+    assert json.loads(fb['tool_calls'][0]['function']['arguments'])['value']['summary'] == 'ok'
+
+    # Mid-string truncated JSON (unclosed quote) must NOT be falsely repaired.
+    mid_string_trunc = 'return_result{"name":"return_result","args":{"status":"succ'
+    calls_t, rem_t = trl._extract_bare_tool_calls_from_text(mid_string_trunc)
+    assert calls_t == []
+    assert rem_t == mid_string_trunc

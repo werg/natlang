@@ -113,6 +113,59 @@ def render_oai_request_to_inkling(
 _BARE_TOOL_CALL_PREFIX_RE = re.compile(r'(?:^|\s)([A-Za-z_][A-Za-z0-9_.-]*)\s*(?=\{)')
 
 
+def _try_decode_tool_json_with_missing_braces(
+    text: str,
+    start: int,
+    max_missing_braces: int = 2,
+) -> tuple[dict[str, Any], int] | None:
+    """Repair a tool-call JSON object truncated at EOF by 1-2 missing closing ``}`` braces.
+
+    Inkling occasionally drops the final closing ``}`` on 3-deep nested ``return_result`` calls
+    (e.g. ``return_result{"name":"return_result","args":{"status":"success","value":{...}}``),
+    which otherwise causes ``ts-host`` to see zero tool calls and loop 4 turns into ``model_incomplete``.
+    Only repairs when quotes and ``[]`` brackets are balanced and the missing braces are strictly at EOF.
+    """
+    tail = text[start:].rstrip()
+    if not tail.startswith('{') or '"name"' not in tail:
+        return None
+    in_str = False
+    escaped = False
+    brace_depth = 0
+    bracket_depth = 0
+    for ch in tail:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == '{':
+            brace_depth += 1
+        elif ch == '}':
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+        elif ch == '[':
+            bracket_depth += 1
+        elif ch == ']':
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                return None
+    if in_str or bracket_depth != 0 or not (1 <= brace_depth <= max_missing_braces):
+        return None
+    try:
+        obj = json.loads(tail + ('}' * brace_depth))
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return obj, len(text)
+
+
 def _extract_bare_tool_calls_from_text(text: str) -> tuple[list[dict[str, Any]], str]:
     """Extract bare ``tool_name{"name":"...","args":{...}}`` or ``{"name":"...","args":{...}}`` tool calls from text.
 
@@ -136,9 +189,12 @@ def _extract_bare_tool_calls_from_text(text: str) -> tuple[list[dict[str, Any]],
         try:
             obj, end = dec.raw_decode(text, brace)
         except Exception:
-            keep_spans.append((pos, brace + 1))
-            pos = brace + 1
-            continue
+            repaired = _try_decode_tool_json_with_missing_braces(text, brace)
+            if repaired is None:
+                keep_spans.append((pos, brace + 1))
+                pos = brace + 1
+                continue
+            obj, end = repaired
         if (
             isinstance(obj, dict)
             and isinstance(obj.get('name'), str)
@@ -205,16 +261,17 @@ def _parse_inkling_raw_text_fallback(text: str) -> dict[str, Any] | None:
             try:
                 obj = json.loads(payload_str)
             except Exception:
-                # Try balanced JSON object slice in case trailing garbage appeared.
+                # Try balanced JSON object slice in case trailing garbage appeared, then missing-brace repair.
                 start = payload_str.find('{')
                 end = payload_str.rfind('}')
+                obj = None
                 if start >= 0 and end > start:
                     try:
                         obj = json.loads(payload_str[start:end + 1])
                     except Exception:
-                        obj = None
-                else:
-                    obj = None
+                        repaired = _try_decode_tool_json_with_missing_braces(payload_str, start)
+                        if repaired is not None:
+                            obj = repaired[0]
             if isinstance(obj, dict):
                 name = str(obj.get('name') or prefix.strip() or '').strip()
                 if 'arguments' in obj:
