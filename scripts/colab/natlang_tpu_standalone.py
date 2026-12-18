@@ -83,6 +83,8 @@ class StandaloneConfig:
     activation_gb: float = 22.0
     lora_rank: int = 32
     lr: float = 1e-4
+    max_sequence_tokens: int = 32768
+    sd_max_own_tokens: int = 32768
     heartbeat_s: float = DEFAULT_HEARTBEAT_S
     extra_learner_args: tuple[str, ...] = field(default_factory=tuple)
     extra_collector_args: tuple[str, ...] = field(default_factory=tuple)
@@ -141,6 +143,8 @@ def build_collector_command(cfg: StandaloneConfig) -> list[str]:
         '--group', str(int(cfg.group_size)),
         '--min-groups', str(int(cfg.min_groups)),
         '--max-groups', str(int(cfg.max_groups)),
+        '--max-sequence-tokens', str(int(cfg.max_sequence_tokens)),
+        '--sd-max-own-tokens', str(int(cfg.sd_max_own_tokens)),
         '--no-actor-sync',
         '--no-actor-release',
         '--no-publication-sentinel',
@@ -523,6 +527,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--activation-gb', type=float, default=22.0)
     p.add_argument('--lora-rank', type=int, default=32)
     p.add_argument('--lr', type=float, default=1e-4)
+    p.add_argument('--max-sequence-tokens', type=int, default=32768,
+                   help='cap rollout sequence length sent to the TPU learner (default: 32768)')
+    p.add_argument('--sd-max-own-tokens', type=int, default=32768,
+                   help='cap self-distillation own-trajectory token length (default: 32768)')
     p.add_argument('--heartbeat-s', type=float, default=DEFAULT_HEARTBEAT_S)
     p.add_argument('--busy-kernel-keepalive', action='store_true',
                    help='emit a pure-Python Colab Jupyter keepalive cell (zero torch imports)')
@@ -555,6 +563,8 @@ def config_from_args(args: argparse.Namespace) -> StandaloneConfig:
         activation_gb=args.activation_gb,
         lora_rank=args.lora_rank,
         lr=args.lr,
+        max_sequence_tokens=args.max_sequence_tokens,
+        sd_max_own_tokens=args.sd_max_own_tokens,
         heartbeat_s=args.heartbeat_s,
     )
 

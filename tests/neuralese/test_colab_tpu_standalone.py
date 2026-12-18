@@ -34,6 +34,8 @@ def test_learner_and_collector_command_wiring():
     assert '--slots' in collector and collector[collector.index('--slots') + 1] == '6'
     assert '--actor' in collector and collector[collector.index('--actor') + 1] == 'http://127.0.0.1:8781'
     assert '--disaggregated-url' in collector and collector[collector.index('--disaggregated-url') + 1] == 'http://127.0.0.1:8780'
+    assert '--max-sequence-tokens' in collector and collector[collector.index('--max-sequence-tokens') + 1] == '32768'
+    assert '--sd-max-own-tokens' in collector and collector[collector.index('--sd-max-own-tokens') + 1] == '32768'
     assert '--no-actor-sync' in collector
     assert '--no-actor-release' in collector
     assert '--no-publication-sentinel' in collector
