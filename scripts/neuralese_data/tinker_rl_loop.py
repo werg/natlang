@@ -1720,9 +1720,17 @@ def partition_tasks_by_rubric(
     librarian_tasks: Sequence[dict[str, Any]] = (),
     cognitive_tasks: Sequence[dict[str, Any]] = (),
     evolve_tasks: Sequence[dict[str, Any]] = (),
+    evolve_architect_tasks: Sequence[dict[str, Any]] = (),
     rubric_mix: Mapping[str, float] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Partition ``base_tasks`` into canonical rubric buckets, prepending any explicit rubric-specific pools."""
+    mix = dict(rubric_mix or {})
+    arch_pool = list(evolve_architect_tasks)
+    if not arch_pool and mix.get('evolve_architect', 0.0) > 0.0 and evolve_tasks:
+        arch_pool = [
+            {**dict(row), 'rubric_kind': 'evolve_architect'}
+            for row in evolve_tasks
+        ]
     buckets: dict[str, list[dict[str, Any]]] = {
         'natlang_grpo': [],
         'repo_swe': list(swe_tasks),
@@ -1730,6 +1738,7 @@ def partition_tasks_by_rubric(
         'delegation_steering': list(delegation_tasks),
         'counterfactual_lift': list(librarian_tasks),
         'evolve_swe': list(evolve_tasks),
+        'evolve_architect': arch_pool,
     }
     if cognitive_tasks:
         buckets['cognitive_contrasts'] = list(cognitive_tasks)
@@ -1745,13 +1754,12 @@ def partition_tasks_by_rubric(
             if tid:
                 seen_ids[kind].add(tid)
         # Keep every non-evolve base task available in natlang_grpo as well for mixed pools.
-        if kind not in ('natlang_grpo', 'evolve_swe') and (not tid or tid not in seen_ids['natlang_grpo']):
+        if kind not in ('natlang_grpo', 'evolve_swe', 'evolve_architect') and (not tid or tid not in seen_ids['natlang_grpo']):
             buckets['natlang_grpo'].append(row)
             if tid:
                 seen_ids['natlang_grpo'].add(tid)
 
     # Any multi-call task can exercise delegation_steering if no dedicated composed tasks were present.
-    mix = dict(rubric_mix or {})
     if mix.get('delegation_steering', 0.0) > 0.0 and not buckets['delegation_steering'] and base_tasks:
         buckets['delegation_steering'] = list(base_tasks)
     return buckets
@@ -2993,25 +3001,122 @@ def _copy_isolated_evolve_domain(domain_src: Path, dst_dir: Path) -> Path:
     return dst_dir
 
 
-def _read_evolve_executor_row(export_dir: Path, task_id: str) -> dict[str, Any] | None:
-    exec_path = export_dir / 'executor_trajectories.jsonl'
-    if not exec_path.is_file():
-        return None
+def _read_evolve_jsonl_rows(export_dir: Path, filename: str, task_id: str | None = None) -> list[dict[str, Any]]:
+    path = export_dir / filename
+    if not path.is_file():
+        return []
     matched: list[dict[str, Any]] = []
-    with exec_path.open('r', encoding='utf-8', newline='\n') as fh:
+    with path.open('r', encoding='utf-8', newline='\n') as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
             if isinstance(row, dict) and (not task_id or str(row.get('taskId') or '') == task_id):
                 matched.append(row)
+    return matched
+
+
+def _read_evolve_executor_row(export_dir: Path, task_id: str) -> dict[str, Any] | None:
+    matched = _read_evolve_jsonl_rows(export_dir, 'executor_trajectories.jsonl', task_id)
     if not matched:
         return None
     for row in matched:
         if int(row.get('attemptIndex', 0)) == 0:
             return row
     return matched[-1]
+
+
+def _select_evolve_transfer_partner(
+    task_row: Mapping[str, Any],
+    pool: Sequence[Mapping[str, Any]] | None,
+    *,
+    seed: int = 0,
+) -> dict[str, Any] | None:
+    """Pick a distinct-id, distinct-sourceGroup sibling task from the same tag/domain cluster for transfer testing."""
+    if not pool:
+        return None
+    tid = str(task_row.get('id') or task_row.get('taskId') or '')
+    sgs = {str(g) for g in (task_row.get('source_groups') or ()) if g}
+    if task_row.get('sourceGroup'):
+        sgs.add(str(task_row['sourceGroup']))
+    if tid:
+        sgs.add(tid)
+    raw_spec = task_row.get('evolve_spec') if isinstance(task_row.get('evolve_spec'), Mapping) else task_row
+    tags = {str(t).lower() for t in (raw_spec.get('tags') or ()) if t}
+    fam = str(task_row.get('family') or raw_spec.get('taskFamily') or '').lower()
+
+    scored: list[tuple[int, str, Mapping[str, Any]]] = []
+    for cand in pool:
+        cid = str(cand.get('id') or cand.get('taskId') or '')
+        if not cid or cid == tid:
+            continue
+        csgs = {str(g) for g in (cand.get('source_groups') or ()) if g}
+        if cand.get('sourceGroup'):
+            csgs.add(str(cand['sourceGroup']))
+        csgs.add(cid)
+        if sgs & csgs:
+            continue
+        cspec = cand.get('evolve_spec') if isinstance(cand.get('evolve_spec'), Mapping) else cand
+        ctags = {str(t).lower() for t in (cspec.get('tags') or ()) if t}
+        overlap = len(tags & ctags)
+        cfam = str(cand.get('family') or cspec.get('taskFamily') or '').lower()
+        score = overlap * 4 + (2 if (fam and cfam == fam) else 0)
+        scored.append((score, cid, cand))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    top_score = scored[0][0]
+    top_band = [c for s, _, c in scored if s == top_score][:8]
+    rng = random.Random(int(seed) ^ hash(tid))
+    return dict(rng.choice(top_band))
+
+
+def _append_verified_evolve_kb(
+    kb_rows: Sequence[Mapping[str, Any]],
+    out_path: Path,
+    *,
+    excluded: frozenset[str],
+    step: int,
+    checkpoint_path: str | None = None,
+) -> int:
+    """Persist verified positive-lift KB entries discovered during online RL (fail-closed against excluded IDs)."""
+    written = 0
+    to_write: list[dict[str, Any]] = []
+    for row in kb_rows:
+        action = str(row.get('action') or '').upper()
+        if action not in ('ADD', 'MERGE', 'REPLACE'):
+            continue
+        lift = float(row.get('observedLift') or 0.0)
+        if lift <= 0.0:
+            continue
+        text = str(row.get('text') or '').strip()
+        if not text:
+            continue
+        tids = [str(x) for x in (row.get('taskIds') or ()) if x]
+        if row.get('taskId'):
+            tids.append(str(row['taskId']))
+        sgs = [str(x) for x in (row.get('sourceGroups') or ()) if x]
+        if row.get('sourceGroup'):
+            sgs.append(str(row['sourceGroup']))
+        if any(x in excluded for x in (*tids, *sgs)):
+            continue
+        to_write.append({
+            **dict(row),
+            'rl_step': int(step),
+            'checkpoint_path': checkpoint_path,
+        })
+    if not to_write:
+        return 0
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open('a', encoding='utf-8', newline='\n') as fh:
+        for item in to_write:
+            fh.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + '\n')
+            written += 1
+    return written
 
 
 def _parse_evolve_json_stdout(stdout_text: str) -> dict[str, Any] | None:
@@ -3043,10 +3148,18 @@ def run_evolve_swe_group(
     group_size: int,
     work_dir: Path,
     proxy: TinkerSamplingProxy,
+    rubric_kind: str = 'evolve_swe',
+    enable_architect: bool = False,
+    architect_rounds: int = 1,
+    transfer_task_row: Mapping[str, Any] | None = None,
     evolve_domain: str | os.PathLike[str] = DEFAULT_EVOLVE_DOMAIN,
     evolve_image: str = DEFAULT_EVOLVE_IMAGE,
     evolve_max_seconds: int = DEFAULT_EVOLVE_MAX_SECONDS,
     evolve_exclusions: str | os.PathLike[str] | None = None,
+    evolve_weights: str | os.PathLike[str] | None = None,
+    evolve_compile_site_url: str | None = None,
+    verified_kb_out: Path | None = None,
+    step: int = 0,
     excluded: frozenset[str] = frozenset(),
     temperature: float = 1.0,
     max_workers: int = 4,
@@ -3063,12 +3176,20 @@ def run_evolve_swe_group(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Run ``group_size`` live on-policy Docker ``natlang evolve run`` rollouts against ``proxy``.
 
-    Each attempt executes in its own isolated working directory, isolated ``NATLANG_CONFIG_HOME``,
-    and isolated domain copy with ``--rl-capture --no-reference-executor --consolidate-every 0``
-    (fast executor-only mode, Architect off) and strict held-v2/v3/v4 exclusions.
+    Supports BOTH:
+      - ``evolve_swe``: Executor-focused Docker SWE rollouts with KB retrieval, nested ``.nl``/crisp-helper
+        telemetry, optional worker child delegation, local weights/JIT compile-site binding, and optional
+        sequential transfer partner task.
+      - ``evolve_architect`` (``enable_architect=True``): True end-to-end ``natlang evolve run --architect``
+        loop capturing exact token IDs + sampling logprobs across initial Executor, Architect KB/codebase
+        curation, retry Executor, and optional transfer task, scored by counterfactual lift + admission +
+        cross-task transfer minus sanity regression.
     Returns ``(grpo_turn_rows, scored_episode_records)``.
     """
     import convert_evolve_streams as ces
+
+    eff_rubric = 'evolve_architect' if (rubric_kind == 'evolve_architect' or enable_architect) else 'evolve_swe'
+    use_architect = bool(enable_architect or eff_rubric == 'evolve_architect')
 
     gdir = work_dir / 'groups' / group_id
     if gdir.exists():
@@ -3094,24 +3215,36 @@ def run_evolve_swe_group(
         encoding='utf-8',
     )
 
-    task_id = str(task_row.get('id') or task_row.get('taskId') or task_row.get('task_id') or '')
+    def _normalize_task_spec(row: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+        tid_val = str(row.get('id') or row.get('taskId') or row.get('task_id') or '')
+        sgs_val = row.get('source_groups')
+        raw_sp = row.get('evolve_spec') if isinstance(row.get('evolve_spec'), Mapping) else row
+        sp: dict[str, Any] = {
+            k: v
+            for k, v in dict(raw_sp).items()
+            if k not in ('rubric_kind', 'rubric_family', 'evolve_spec', 'source_groups')
+        }
+        sp['id'] = tid_val
+        sp['domain'] = str(sp.get('domain') or domain_src.name or 'software-engineering')
+        sp['split'] = 'train'
+        sp.setdefault('sandbox', 'docker')
+        sp['dockerImage'] = str(evolve_image)
+        if not sp.get('sourceGroup'):
+            sp['sourceGroup'] = str(
+                (sgs_val[0] if isinstance(sgs_val, Sequence) and not isinstance(sgs_val, (str, bytes)) and sgs_val else None)
+                or tid_val
+            )
+        return tid_val, sp
+
+    task_id, task_spec = _normalize_task_spec(task_row)
     source_groups = task_row.get('source_groups')
-    raw_spec = task_row.get('evolve_spec') if isinstance(task_row.get('evolve_spec'), Mapping) else task_row
-    task_spec: dict[str, Any] = {
-        k: v
-        for k, v in dict(raw_spec).items()
-        if k not in ('rubric_kind', 'rubric_family', 'evolve_spec', 'source_groups')
-    }
-    task_spec['id'] = task_id
-    task_spec['domain'] = str(task_spec.get('domain') or domain_src.name or 'software-engineering')
-    task_spec['split'] = 'train'
-    task_spec.setdefault('sandbox', 'docker')
-    task_spec['dockerImage'] = str(evolve_image)
-    if not task_spec.get('sourceGroup'):
-        task_spec['sourceGroup'] = str(
-            (source_groups[0] if isinstance(source_groups, Sequence) and not isinstance(source_groups, (str, bytes)) and source_groups else None)
-            or task_id
-        )
+    transfer_task_id: str | None = None
+    task_specs_list: list[dict[str, Any]] = [task_spec]
+    if transfer_task_row is not None:
+        t_tid, t_spec = _normalize_task_spec(transfer_task_row)
+        if t_tid and t_tid != task_id and t_tid not in merged_excl:
+            transfer_task_id = t_tid
+            task_specs_list.append(t_spec)
 
     eff_temp = max(0.05, float(temperature))
 
@@ -3126,9 +3259,9 @@ def run_evolve_swe_group(
         attempt_cfg.mkdir(parents=True, exist_ok=True)
         attempt_domain = _copy_isolated_evolve_domain(domain_src, attempt_dir / 'domain')
         task_json_path = attempt_dir / 'task.json'
-        task_json_path.write_text(json.dumps([task_spec], indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        task_json_path.write_text(json.dumps(task_specs_list, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
 
-        proxy.configure_episode(ep_key, delegate_children=False)
+        proxy.configure_episode(ep_key, delegate_children=bool(getattr(proxy, 'worker_endpoint', None)))
         _, model_label = proxy.get_sampling_client()
         sub_env = dict(os.environ)
         for strip_key in (
@@ -3146,7 +3279,7 @@ def run_evolve_swe_group(
             'NATLANG_MODEL': str(model_label),
             'NATLANG_API_KEY': 'tinker-proxy',
             'NATLANG_CONFIG_HOME': str(attempt_cfg),
-            'NATLANG_COMPILE_SITE': '0',
+            'NATLANG_COMPILE_SITE': '1' if evolve_compile_site_url else '0',
             'NATLANG_DECISION_HEAD': '0',
             'NATLANG_ESCALATION_EXAMPLES': 'off',
         })
@@ -3168,6 +3301,19 @@ def run_evolve_swe_group(
             '--out', str(attempt_out),
             '--json',
         ]
+        if use_architect:
+            cmd.extend([
+                '--architect',
+                '--architect-rounds', str(max(1, int(architect_rounds))),
+                '--architect-temperature', f'{eff_temp:.4f}',
+            ])
+        if evolve_weights:
+            cmd.extend(['--weights', str(evolve_weights)])
+        if evolve_compile_site_url:
+            cmd.extend(['--compile-site-url', str(evolve_compile_site_url)])
+
+        timeout_mult = (2 if use_architect else 1) + (1 if transfer_task_id else 0)
+        sub_timeout_s = int(evolve_max_seconds) * timeout_mult + 120
         log_path = attempt_dir / 'evolve.log'
         proc_timed_out = False
         stdout_text = ''
@@ -3180,7 +3326,7 @@ def run_evolve_swe_group(
                 env=sub_env,
                 capture_output=True,
                 text=True,
-                timeout=int(evolve_max_seconds) + 120,
+                timeout=sub_timeout_s,
             )
             returncode = int(getattr(proc, 'returncode', 0))
             stdout_text = str(getattr(proc, 'stdout', '') or '')
@@ -3197,7 +3343,10 @@ def run_evolve_swe_group(
             f'--- stdout ---\n{stdout_text}\n--- stderr ---\n{stderr_text}\n',
             encoding='utf-8',
         )
+        exec_rows = _read_evolve_jsonl_rows(attempt_out, 'executor_trajectories.jsonl', task_id)
         exec_row = _read_evolve_executor_row(attempt_out, task_id)
+        arch_rows = _read_evolve_jsonl_rows(attempt_out, 'architect_trajectories.jsonl', task_id)
+        kb_rows = _read_evolve_jsonl_rows(attempt_out, 'kb_curation_episodes.jsonl', None)
         stdout_summary = _parse_evolve_json_stdout(stdout_text)
         return {
             'sample_idx': sample_idx,
@@ -3206,8 +3355,12 @@ def run_evolve_swe_group(
             'proc_timed_out': proc_timed_out,
             'returncode': returncode,
             'exec_row': exec_row,
+            'exec_rows': exec_rows,
+            'arch_rows': arch_rows,
+            'kb_rows': kb_rows,
             'stdout_summary': stdout_summary,
             'proxy_turns': proxy_turns,
+            'model_label': str(model_label),
         }
 
     results_by_idx: dict[int, dict[str, Any]] = {}
@@ -3226,23 +3379,98 @@ def run_evolve_swe_group(
         ekey = str(res['ekey'])
         ep_key = str(res['ep_key'])
         exec_row = res['exec_row']
+        exec_rows: list[dict[str, Any]] = list(res.get('exec_rows') or ())
+        arch_rows: list[dict[str, Any]] = list(res.get('arch_rows') or ())
+        kb_rows: list[dict[str, Any]] = list(res.get('kb_rows') or ())
         stdout_summary = res['stdout_summary']
         proxy_turns = res['proxy_turns']
         proc_timed_out = bool(res['proc_timed_out'])
 
-        exact_turns, rec_turns = extract_evolve_exact_id_turns(exec_row, proxy_turns)
+        # In multi-turn end-to-end architect/transfer runs, proxy_turns captures EVERY on-policy turn
+        # (initial executor, architect KB/codebase curation, retry executor, transfer task) with exact IDs.
+        if (use_architect or transfer_task_id) and proxy_turns:
+            exact_turns, rec_turns = extract_evolve_exact_id_turns(None, proxy_turns)
+            if not exact_turns and exec_row is not None:
+                exact_turns, rec_turns = extract_evolve_exact_id_turns(exec_row, proxy_turns)
+        else:
+            exact_turns, rec_turns = extract_evolve_exact_id_turns(exec_row, proxy_turns)
         any_trunc = any(bool(t.get('truncated')) for t in exact_turns) or any(bool(t.get('truncated')) for t in rec_turns)
 
         step_res = None
+        transfer_step_res = None
         if isinstance(stdout_summary, Mapping):
             s_results = stdout_summary.get('results')
-            if isinstance(s_results, list) and s_results and isinstance(s_results[0], Mapping):
-                step_res = s_results[0]
+            if isinstance(s_results, list) and s_results:
+                if isinstance(s_results[0], Mapping):
+                    step_res = s_results[0]
+                if transfer_task_id and len(s_results) > 1 and isinstance(s_results[1], Mapping):
+                    transfer_step_res = s_results[1]
 
-        if isinstance(exec_row, Mapping):
+        # Aggregate telemetry across all executor attempts in this episode (initial + retry).
+        all_exec_rows = exec_rows if exec_rows else ([exec_row] if isinstance(exec_row, dict) else [])
+        last_exec_row = all_exec_rows[-1] if all_exec_rows else None
+        called_procs: list[str] = sorted({
+            str(p)
+            for er in all_exec_rows
+            for p in (er.get('calledProcedures') or ())
+            if p
+        })
+        nested_child_calls = sum(int(er.get('nestedChildCalls') or 0) for er in all_exec_rows)
+        applied_kb_ids: list[str] = sorted({
+            str(k)
+            for er in all_exec_rows
+            for k in (er.get('appliedKbIds') or ())
+            if k
+        })
+        active_adapters: list[str] = sorted({
+            str(a)
+            for er in all_exec_rows
+            for a in (er.get('activeWeightAdapters') or ())
+            if a
+        })
+        active_soft_states: list[str] = sorted({
+            str(s)
+            for er in all_exec_rows
+            for s in (er.get('activeSoftStates') or ())
+            if s
+        })
+        changed_files: list[str] = sorted({
+            str(f)
+            for ar in arch_rows
+            for f in (ar.get('changedFiles') or ())
+            if f
+        })
+        sanity_regressed = any(
+            ('sanity regression' in str(ar.get('reason') or '').lower())
+            or (bool(ar.get('sanityCheckRan')) and not bool(ar.get('admitted')) and 'sanity' in str(ar.get('reason') or '').lower())
+            for ar in arch_rows
+        )
+
+        if isinstance(step_res, Mapping) and (use_architect or exec_row is None):
+            initial_passed = bool(step_res.get('initialPassed', False))
+            raw_passed = bool(step_res.get('finalPassed', initial_passed))
+            initial_score = float(step_res.get('initialScore', 1.0 if initial_passed else 0.0) or 0.0)
+            raw_reward = float(step_res.get('finalScore', 1.0 if raw_passed else initial_score) or 0.0)
+            critical_failure = bool(step_res.get('criticalFailure', False))
+            architect_intervened = bool(step_res.get('architectIntervened', bool(arch_rows)))
+            architect_admitted = bool(step_res.get('architectAdmitted', any(bool(ar.get('admitted')) for ar in arch_rows)))
+            src_row = last_exec_row if isinstance(last_exec_row, Mapping) else {}
+            trace_summary = str(src_row.get('traceSummary') or step_res.get('traceSummary') or '')
+            verifier_summary = str(step_res.get('verifierSummary') or src_row.get('verifierSummary') or '')
+            workspace_diff = str(src_row.get('workspaceDiff') or '')
+            milestones = list(src_row.get('milestones') or step_res.get('milestones') or ())
+            execution_graph = list(src_row.get('executionGraph') or ())
+            attempt_id = str(src_row.get('attemptId') or ep_key)
+            call_id = src_row.get('callId')
+            provenance = dict(src_row.get('provenance') or {})
+        elif isinstance(exec_row, Mapping):
             raw_passed = bool(exec_row.get('passed', False))
+            initial_passed = raw_passed
             raw_reward = float(exec_row.get('reward', 1.0 if raw_passed else 0.0))
+            initial_score = raw_reward
             critical_failure = bool(exec_row.get('criticalFailure', False))
+            architect_intervened = bool(arch_rows)
+            architect_admitted = any(bool(ar.get('admitted')) for ar in arch_rows)
             trace_summary = str(exec_row.get('traceSummary') or '')
             verifier_summary = str(exec_row.get('verifierSummary') or '')
             workspace_diff = str(exec_row.get('workspaceDiff') or '')
@@ -3251,22 +3479,14 @@ def run_evolve_swe_group(
             attempt_id = str(exec_row.get('attemptId') or ep_key)
             call_id = exec_row.get('callId')
             provenance = dict(exec_row.get('provenance') or {})
-        elif isinstance(step_res, Mapping):
-            raw_passed = bool(step_res.get('finalPassed', step_res.get('initialPassed', False)))
-            raw_reward = float(step_res.get('finalScore', step_res.get('initialScore', 1.0 if raw_passed else 0.0)))
-            critical_failure = bool(step_res.get('criticalFailure', False))
-            trace_summary = str(step_res.get('traceSummary') or '')
-            verifier_summary = str(step_res.get('verifierSummary') or '')
-            workspace_diff = ''
-            milestones = []
-            execution_graph = []
-            attempt_id = ep_key
-            call_id = None
-            provenance = {}
         else:
+            initial_passed = False
             raw_passed = False
+            initial_score = 0.0
             raw_reward = 0.0
             critical_failure = False
+            architect_intervened = False
+            architect_admitted = False
             trace_summary = 'evolve_run_no_export'
             verifier_summary = ''
             workspace_diff = ''
@@ -3275,6 +3495,19 @@ def run_evolve_swe_group(
             attempt_id = ep_key
             call_id = None
             provenance = {}
+
+        transfer_passed: bool | None = None
+        if transfer_step_res is not None:
+            transfer_passed = bool(transfer_step_res.get('finalPassed', transfer_step_res.get('initialPassed', False)))
+
+        if verified_kb_out is not None and kb_rows and (architect_admitted or raw_passed):
+            _append_verified_evolve_kb(
+                kb_rows,
+                verified_kb_out,
+                excluded=frozenset(merged_excl),
+                step=int(step),
+                checkpoint_path=res.get('model_label'),
+            )
 
         timed_out_ep = bool(
             proc_timed_out
@@ -3292,9 +3525,20 @@ def run_evolve_swe_group(
             'timed_out': timed_out_ep,
             'critical_failure': critical_failure,
             'execution_graph': execution_graph,
+            'initial_passed': initial_passed,
+            'initial_score': initial_score,
+            'final_score': raw_reward,
+            'architect_intervened': architect_intervened,
+            'architect_admitted': architect_admitted,
+            'changed_files': changed_files,
+            'sanity_regressed': sanity_regressed,
+            'called_procedures_count': len(called_procs),
+            'nested_child_calls': nested_child_calls,
+            'applied_kb_count': len(applied_kb_ids),
+            'transfer_passed': transfer_passed,
         }
         outcome, rubric_score = score_episode_by_rubric(
-            'evolve_swe',
+            eff_rubric,
             scored_row=scored_stub,
             any_truncated=any_trunc,
             reward_mode=reward_mode,
@@ -3308,8 +3552,8 @@ def run_evolve_swe_group(
 
         ep_record: dict[str, Any] = {
             'task_id': task_id,
-            'task_family': str(task_row.get('family') or task_spec.get('taskFamily') or 'evolve_swe'),
-            'rubric_kind': 'evolve_swe',
+            'task_family': str(task_row.get('family') or task_spec.get('taskFamily') or eff_rubric),
+            'rubric_kind': eff_rubric,
             'rubric_score': rubric_score,
             'source_groups': source_groups,
             'group_id': group_id,
@@ -3320,6 +3564,18 @@ def run_evolve_swe_group(
             'outcome': outcome,
             'reward': float(rubric_score.reward),
             'passed': bool(rubric_score.passed),
+            'initial_passed': initial_passed,
+            'architect_intervened': architect_intervened,
+            'architect_admitted': architect_admitted,
+            'changed_files': changed_files,
+            'sanity_regressed': sanity_regressed,
+            'transfer_task_id': transfer_task_id,
+            'transfer_passed': transfer_passed,
+            'called_procedures': called_procs,
+            'nested_child_calls': nested_child_calls,
+            'applied_kb_ids': applied_kb_ids,
+            'active_weight_adapters': active_adapters,
+            'active_soft_states': active_soft_states,
             'timed_out': bool(rubric_score.timed_out),
             'critical_failure': critical_failure,
             'model_calls': len(rec_turns),
@@ -3327,7 +3583,7 @@ def run_evolve_swe_group(
             'worker_calls': 0,
             'worker_calls_total': 0,
             'worker_calls_succeeded': 0,
-            'worker_endpoint_active': False,
+            'worker_endpoint_active': bool(getattr(proxy, 'worker_endpoint', None)),
             'prompt_tokens': p_toks,
             'completion_tokens': c_toks,
             'inkling_completion_tokens': c_toks,
@@ -3353,7 +3609,7 @@ def run_evolve_swe_group(
                 'source_groups': source_groups,
                 'group_id': group_id,
                 'episode_id': ep_key,
-                'rubric_kind': 'evolve_swe',
+                'rubric_kind': eff_rubric,
                 'prompt_ids': et['prompt_ids'],
                 'completion_ids': et['completion_ids'],
                 'sampling_logprobs': et['sampling_logprobs'],
@@ -3397,7 +3653,7 @@ def archive_evolve_opsd_twins(
 
     by_group: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for ep in episodes:
-        if str(ep.get('rubric_kind') or '') != 'evolve_swe':
+        if str(ep.get('rubric_kind') or '') not in ('evolve_swe', 'evolve_architect'):
             continue
         tid = str(ep.get('task_id') or '')
         if not tid or tid in excluded:
@@ -3540,6 +3796,11 @@ def run_task_group(
     evolve_image: str = DEFAULT_EVOLVE_IMAGE,
     evolve_max_seconds: int = DEFAULT_EVOLVE_MAX_SECONDS,
     evolve_exclusions: str | os.PathLike[str] | None = None,
+    evolve_architect_rounds: int = 1,
+    evolve_transfer_task: Mapping[str, Any] | None = None,
+    evolve_weights: str | os.PathLike[str] | None = None,
+    evolve_compile_site_url: str | None = None,
+    verified_kb_out: Path | None = None,
     excluded: frozenset[str] = frozenset(),
     evolve_cli_path: str | os.PathLike[str] | None = None,
     evolve_subprocess_fn: Callable[..., Any] = subprocess.run,
@@ -3548,17 +3809,25 @@ def run_task_group(
 
     Returns ``(grpo_turn_rows, scored_episode_records)``.
     """
-    if rubric_kind == 'evolve_swe':
+    if rubric_kind in ('evolve_swe', 'evolve_architect'):
         return run_evolve_swe_group(
             task_row,
             group_id=group_id,
             group_size=group_size,
             work_dir=work_dir,
             proxy=proxy,
+            rubric_kind=rubric_kind,
+            enable_architect=(rubric_kind == 'evolve_architect'),
+            architect_rounds=evolve_architect_rounds,
+            transfer_task_row=evolve_transfer_task,
             evolve_domain=evolve_domain,
             evolve_image=evolve_image,
             evolve_max_seconds=evolve_max_seconds,
             evolve_exclusions=evolve_exclusions,
+            evolve_weights=evolve_weights,
+            evolve_compile_site_url=evolve_compile_site_url,
+            verified_kb_out=verified_kb_out,
+            step=step,
             excluded=excluded,
             temperature=temperature,
             max_workers=max_workers,
@@ -4020,6 +4289,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--evolve-exclusions', default=None,
                    help='Optional extra exclusions.json for evolve_swe (defaults to <evolve-domain>/.natlang/exclusions.json '
                         'merged with held-v2/v3/v4 manifests)')
+    p.add_argument('--evolve-architect-rounds', type=int, default=1,
+                   help='Architect rounds per attempt in evolve_architect end-to-end RL (default 1)')
+    p.add_argument('--evolve-transfer-pairs', action='store_true', default=False,
+                   help='Pair each evolve_architect (or evolve_swe) task with a same-tag sibling task in the same '
+                        'isolated domain copy to measure and reward cross-task KB/codebase transfer')
+    p.add_argument('--evolve-weights', default=None,
+                   help='Optional program weights / LoRA / soft-state directory passed via --weights to evolve run')
+    p.add_argument('--evolve-compile-site-url', default=None,
+                   help='Optional Mode-P T3 live compile-site JIT endpoint URL passed via --compile-site-url to evolve run')
     p.add_argument('--max-epochs', type=int, default=DEFAULT_EVOLVE_MAX_EPOCHS,
                    help=f'Hard epoch cap across the evolve_swe task queue, persisted in scheduler state '
                         f'(default {DEFAULT_EVOLVE_MAX_EPOCHS}; 0 disables)')
@@ -4270,7 +4548,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         evolve_tasks=evolve_extra,
         rubric_mix=rubric_mix,
     )
-    bucket_max_epochs = {'evolve_swe': int(args.max_epochs)} if int(args.max_epochs) > 0 else {}
+    bucket_max_epochs = (
+        {'evolve_swe': int(args.max_epochs), 'evolve_architect': int(args.max_epochs)}
+        if int(args.max_epochs) > 0
+        else {}
+    )
     scheduler = RubricBatchScheduler(
         buckets,
         rubric_mix,
@@ -4512,6 +4794,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     evolve_image=args.evolve_image,
                     evolve_max_seconds=int(args.evolve_max_seconds),
                     evolve_exclusions=evolve_excl_path,
+                    evolve_architect_rounds=int(getattr(args, 'evolve_architect_rounds', 1)),
+                    evolve_transfer_task=(
+                        _select_evolve_transfer_partner(
+                            trow,
+                            evolve_extra,
+                            seed=int(args.seed) + step * 31 + idx,
+                        )
+                        if (bool(getattr(args, 'evolve_transfer_pairs', False)) and r_kind in ('evolve_swe', 'evolve_architect'))
+                        else None
+                    ),
+                    evolve_weights=getattr(args, 'evolve_weights', None),
+                    evolve_compile_site_url=getattr(args, 'evolve_compile_site_url', None),
+                    verified_kb_out=(work / 'evolved-kb' / 'verified_admitted_kb.jsonl'),
                     excluded=excluded,
                 )
 
@@ -4578,11 +4873,30 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     meta['counterfactual_details'] = ep['counterfactual_details']
                 if ep.get('librarian_action') is not None:
                     meta['librarian_action'] = ep['librarian_action']
-                if ep.get('rubric_kind') == 'evolve_swe':
+                if ep.get('rubric_kind') in ('evolve_swe', 'evolve_architect'):
                     meta['evolve_domain'] = ep.get('evolve_domain')
                     meta['evolve_image'] = ep.get('evolve_image')
                     meta['attempt_id'] = ep.get('attempt_id')
                     meta['exact_id_turns'] = int(ep.get('exact_id_turns') or 0)
+                    if ep.get('called_procedures'):
+                        meta['called_procedures'] = ep['called_procedures']
+                    if ep.get('nested_child_calls'):
+                        meta['nested_child_calls'] = int(ep['nested_child_calls'])
+                    if ep.get('applied_kb_ids'):
+                        meta['applied_kb_ids'] = ep['applied_kb_ids']
+                    if ep.get('active_weight_adapters'):
+                        meta['active_weight_adapters'] = ep['active_weight_adapters']
+                    if ep.get('active_soft_states'):
+                        meta['active_soft_states'] = ep['active_soft_states']
+                    if ep.get('rubric_kind') == 'evolve_architect':
+                        meta['initial_passed'] = bool(ep.get('initial_passed'))
+                        meta['architect_intervened'] = bool(ep.get('architect_intervened'))
+                        meta['architect_admitted'] = bool(ep.get('architect_admitted'))
+                        meta['changed_files'] = list(ep.get('changed_files') or ())
+                        meta['sanity_regressed'] = bool(ep.get('sanity_regressed'))
+                    if ep.get('transfer_task_id'):
+                        meta['transfer_task_id'] = ep['transfer_task_id']
+                        meta['transfer_passed'] = ep.get('transfer_passed')
                     if ep.get('verifier_summary'):
                         meta['verifier_summary'] = ep['verifier_summary']
                     if ep.get('milestones'):

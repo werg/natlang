@@ -337,6 +337,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const consolidateEveryStr = takeFlag(args, '--consolidate-every');
     const rlCapture = takeBool(args, '--rl-capture');
     const executorTempStr = takeFlag(args, '--executor-temperature');
+    const architectTempStr = takeFlag(args, '--architect-temperature');
+    const weightsPath = takeFlag(args, '--weights');
+    const compileSiteUrl = takeFlag(args, '--compile-site-url');
+    const decisionHead = takeFlag(args, '--decision-head');
     const outDir = takeFlag(args, '--out');
     assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
@@ -350,6 +354,14 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const architectRounds = architectRoundsStr ? Math.max(1, Math.min(4, Number(architectRoundsStr))) : 2;
     const consolidateEvery = consolidateEveryStr ? Math.max(0, Math.floor(Number(consolidateEveryStr))) : 6;
     const executorTemp = executorTempStr ? Number(executorTempStr) : undefined;
+    const architectTemp = architectTempStr
+      ? Number(architectTempStr)
+      : (rlCapture && typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? executorTemp : undefined);
+    const localAdaptOpts = {
+      ...(weightsPath ? { weightsPath } : {}),
+      ...(compileSiteUrl ? { compileSiteUrl } : {}),
+      ...(decisionHead ? { decisionHead } : {}),
+    };
     const executor = createNatlangDomainExecutor({
       ...(profile ? { profile } : {}),
       ...(provider ? { provider } : {}),
@@ -358,6 +370,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(maxSeconds ? { maxSeconds } : {}),
       ...(rlCapture ? { rlCapture: true } : {}),
       ...(typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? { temperature: executorTemp } : {}),
+      ...localAdaptOpts,
     });
 
     const useArchitect = !disableArchitect && Boolean(enableArchitect || architectProfile || architectProvider || architectModel);
@@ -369,6 +382,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           ...(architectModel ? { model: architectModel } : !hasDedicatedArchitect && model ? { model } : {}),
           ...(callStoreDir ? { callStoreDir } : {}),
           ...(maxSeconds ? { maxSeconds } : {}),
+          ...(rlCapture ? { rlCapture: true } : {}),
+          ...(typeof architectTemp === 'number' && Number.isFinite(architectTemp) ? { temperature: architectTemp } : {}),
           isStrongerModel: hasDedicatedArchitect,
         })
       : undefined;
@@ -391,6 +406,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(rlCapture ? { rlCapture: true } : {}),
       // Mild non-zero temperature on retry prevents deterministic 4x identical syntax-error loops.
       temperature: typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? Math.max(executorTemp, 0.35) : 0.35,
+      ...localAdaptOpts,
     });
 
     const hasExplicitReference = Boolean(refProfile || refProvider || refModel);
@@ -414,6 +430,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       // Sanity regression gating must be deterministic (greedy T=0) so stochastic RL exploration
       // temperature on the training executor does not falsely veto valid playbook evolutions.
       temperature: 0,
+      ...localAdaptOpts,
     });
 
     // Smart, affected-only sanity gating:
@@ -541,6 +558,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             ...(architectModel ? { model: architectModel } : !hasDedicatedArchitect && model ? { model } : {}),
             ...(callStoreDir ? { callStoreDir } : {}),
             ...(maxSeconds ? { maxSeconds: Math.max(maxSeconds, 120) } : {}),
+            ...(rlCapture ? { rlCapture: true } : {}),
+            ...(typeof architectTemp === 'number' && Number.isFinite(architectTemp) ? { temperature: architectTemp } : {}),
             isStrongerModel: hasDedicatedArchitect,
           })
         : undefined;

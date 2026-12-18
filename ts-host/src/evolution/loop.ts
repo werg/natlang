@@ -89,6 +89,14 @@ export type ExecutorRunOutput = {
   compiledHit?: boolean;
   /** Capabilities actually exercised during execution (supplemented by recorded milestones). */
   exercisedCapabilities?: string[];
+  /** Mounted `.nl` procedures and crisp TS helpers actually invoked during execution. */
+  calledProcedures?: string[];
+  /** Count of nested NatLang child invocations (`parentCallId !== null`). */
+  nestedChildCalls?: number;
+  /** Local weight adapters / JIT adapters active during execution. */
+  activeWeightAdapters?: string[];
+  /** Native soft-prompt states active during execution. */
+  activeSoftStates?: string[];
   /** Experience KB record IDs retrieved / injected into the prompt during execution. */
   retrievedKbIds?: string[];
   appliedKbIds?: string[];
@@ -584,6 +592,10 @@ export async function runLivingEvolutionStep(options: {
         mountedPackages: bundle.mountedNames,
         mountedCapabilities,
         exercisedCapabilities: exercisedFromInitial,
+        ...(initialRun.calledProcedures?.length ? { calledProcedures: initialRun.calledProcedures } : {}),
+        ...(typeof initialRun.nestedChildCalls === 'number' && initialRun.nestedChildCalls > 0 ? { nestedChildCalls: initialRun.nestedChildCalls } : {}),
+        ...(initialRun.activeWeightAdapters?.length ? { activeWeightAdapters: initialRun.activeWeightAdapters } : {}),
+        ...(initialRun.activeSoftStates?.length ? { activeSoftStates: initialRun.activeSoftStates } : {}),
         ...(initialRun.retrievedKbIds?.length ? { retrievedKbIds: initialRun.retrievedKbIds } : {}),
         ...(initialRun.appliedKbIds?.length ? { appliedKbIds: initialRun.appliedKbIds } : {}),
         prompt: task.prompt,
@@ -861,6 +873,12 @@ export async function runLivingEvolutionStep(options: {
                 mountedPackages: candidateBundle.mountedNames,
                 mountedCapabilities,
                 exercisedCapabilities: refExercised,
+                ...(referenceRun.calledProcedures?.length ? { calledProcedures: referenceRun.calledProcedures } : {}),
+                ...(typeof referenceRun.nestedChildCalls === 'number' && referenceRun.nestedChildCalls > 0 ? { nestedChildCalls: referenceRun.nestedChildCalls } : {}),
+                ...(referenceRun.activeWeightAdapters?.length ? { activeWeightAdapters: referenceRun.activeWeightAdapters } : {}),
+                ...(referenceRun.activeSoftStates?.length ? { activeSoftStates: referenceRun.activeSoftStates } : {}),
+                ...(referenceRun.retrievedKbIds?.length ? { retrievedKbIds: referenceRun.retrievedKbIds } : {}),
+                ...(referenceRun.appliedKbIds?.length ? { appliedKbIds: referenceRun.appliedKbIds } : {}),
                 prompt: task.prompt,
                 output: referenceRun.output,
                 actions: referenceRun.actions,
@@ -989,6 +1007,10 @@ export async function runLivingEvolutionStep(options: {
               mountedPackages: bundle.mountedNames,
               mountedCapabilities,
               exercisedCapabilities: secondExercised,
+              ...(secondRun.calledProcedures?.length ? { calledProcedures: secondRun.calledProcedures } : {}),
+              ...(typeof secondRun.nestedChildCalls === 'number' && secondRun.nestedChildCalls > 0 ? { nestedChildCalls: secondRun.nestedChildCalls } : {}),
+              ...(secondRun.activeWeightAdapters?.length ? { activeWeightAdapters: secondRun.activeWeightAdapters } : {}),
+              ...(secondRun.activeSoftStates?.length ? { activeSoftStates: secondRun.activeSoftStates } : {}),
               ...(secondRun.retrievedKbIds?.length ? { retrievedKbIds: secondRun.retrievedKbIds } : {}),
               ...(secondRun.appliedKbIds?.length ? { appliedKbIds: secondRun.appliedKbIds } : {}),
               prompt: task.prompt,

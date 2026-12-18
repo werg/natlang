@@ -17,6 +17,7 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO / 'scripts'), str(SCRI
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import natlang_neuralese.rl.tinker_rubrics as tr  # noqa: E402
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
     DEFAULT_RUBRIC_MIX,
     TrajectoryRecorder,
@@ -625,3 +626,310 @@ def test_parse_args_evolve_flags_and_defaults():
         trl.parse_args(['--work', '/tmp/w', '--max-epochs', '-1'])
     with pytest.raises(SystemExit):
         trl.parse_args(['--work', '/tmp/w', '--evolve-max-seconds', '0'])
+
+
+def test_score_evolve_architect_and_nested_kb_bonuses():
+    # Timeout, critical failure, and sanity regression all strictly score 0.0.
+    for kw in (
+        {'timed_out': True},
+        {'truncated': True},
+        {'critical_failure': True},
+        {'sanity_regressed': True},
+    ):
+        sc = tr.score_evolve_architect_rubric(
+            initial_passed=False,
+            final_passed=True,
+            initial_score=0.0,
+            final_score=1.0,
+            architect_intervened=True,
+            architect_admitted=True,
+            changed_files=['packages/sys-archives/tar.ts'],
+            applied_kb_count=2,
+            transfer_passed=True,
+            **kw,
+        )
+        assert sc.reward == 0.0
+        assert sc.passed is False
+
+    # End-to-end Architect repair + admission + modular .ts helper + applied KB + transfer lift.
+    sc_lift = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=True,
+        initial_score=0.0,
+        final_score=1.0,
+        architect_intervened=True,
+        architect_admitted=True,
+        changed_files=['packages/sys-archives/tar.ts', '.natlang/kb/store.json'],
+        applied_kb_count=2,
+        transfer_passed=True,
+        model_calls=6,
+        call_budget=30,
+    )
+    assert sc_lift.passed is True
+    assert sc_lift.components['retry_lift'] == pytest.approx(1.0)
+    assert sc_lift.components['admitted'] == pytest.approx(0.25)
+    assert sc_lift.components['transfer'] == pytest.approx(0.35)
+    assert sc_lift.components['architecture'] == pytest.approx(0.15)
+    assert sc_lift.reward > 1.75
+
+    # Nested procedure + KB + transfer bonuses in evolve_swe are strictly pass-only.
+    sc_pass = tr.score_evolve_swe_rubric(
+        passed=True,
+        called_procedures=1,
+        nested_child_calls=2,
+        applied_kb_count=3,
+        transfer_passed=True,
+    )
+    assert sc_pass.components['nested_proc'] == pytest.approx(0.04)
+    assert sc_pass.components['kb_used'] == pytest.approx(0.02)
+    assert sc_pass.components['transfer'] == pytest.approx(0.15)
+    sc_fail = tr.score_evolve_swe_rubric(
+        passed=False,
+        raw_reward=0.2,
+        called_procedures=3,
+        nested_child_calls=4,
+        applied_kb_count=5,
+        transfer_passed=True,
+    )
+    assert sc_fail.components['nested_proc'] == 0.0
+    assert sc_fail.components['kb_used'] == 0.0
+    assert sc_fail.components['transfer'] == 0.0
+
+
+def test_run_evolve_architect_end_to_end_transfer_and_verified_kb(tmp_path: Path):
+    domain_dir = tmp_path / 'domain'
+    (domain_dir / '.natlang').mkdir(parents=True)
+    (domain_dir / '.natlang' / 'exclusions.json').write_text(
+        json.dumps({'excludedIds': ['held_secret']}),
+        encoding='utf-8',
+    )
+
+    task_a = {
+        'id': 'task_arch_001',
+        'rubric_kind': 'evolve_architect',
+        'family': 'sys-archives',
+        'source_groups': ['sg_arch_001'],
+        'evolve_spec': {
+            'id': 'task_arch_001',
+            'domain': 'software-engineering',
+            'taskFamily': 'sys-archives',
+            'sourceGroup': 'sg_arch_001',
+            'split': 'train',
+            'tags': ['tar', 'bash'],
+            'prompt': 'Build reproducible archive.',
+            'sourceDir': str(tmp_path / 'src_a'),
+        },
+    }
+    task_b = {
+        'id': 'task_arch_002',
+        'rubric_kind': 'evolve_swe',
+        'family': 'sys-archives',
+        'source_groups': ['sg_arch_002'],
+        'evolve_spec': {
+            'id': 'task_arch_002',
+            'domain': 'software-engineering',
+            'taskFamily': 'sys-archives',
+            'sourceGroup': 'sg_arch_002',
+            'split': 'train',
+            'tags': ['tar', 'gzip'],
+            'prompt': 'Verify gzipped tar archive.',
+            'sourceDir': str(tmp_path / 'src_b'),
+        },
+    }
+
+    partner = trl._select_evolve_transfer_partner(task_a, [task_a, task_b], seed=7)
+    assert partner is not None and partner['id'] == 'task_arch_002'
+
+    class _Proxy:
+        worker_endpoint = 'http://127.0.0.1:18531'
+
+        def __init__(self) -> None:
+            self.delegation: dict[str, bool] = {}
+
+        def configure_episode(self, ep_key: str, *, delegate_children: bool = False) -> None:
+            self.delegation[ep_key] = delegate_children
+
+        def get_sampling_client(self):
+            return object(), 'tinker://inkling-e2e'
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f'http://127.0.0.1:19999/ep/{ep_key}'
+
+        def pop_episode_captures(self, ep_key: str):
+            return [
+                {
+                    'turn_index': 0,
+                    'invocation_id': f'exec_{ep_key}',
+                    'prompt_ids': [1, 2, 3],
+                    'completion_ids': [4, 5],
+                    'sampling_logprobs': [-0.2, -0.3],
+                    'truncated': False,
+                },
+                {
+                    'turn_index': 1,
+                    'invocation_id': f'arch_{ep_key}',
+                    'prompt_ids': [1, 2, 3, 6],
+                    'completion_ids': [7, 8, 9],
+                    'sampling_logprobs': [-0.1, -0.2, -0.15],
+                    'truncated': False,
+                },
+            ], {}
+
+    proxy = _Proxy()
+    seen_cmds: list[list[str]] = []
+    seen_task_counts: list[int] = []
+    verified_kb_out = tmp_path / 'work' / 'evolved-kb' / 'verified_admitted_kb.jsonl'
+
+    def _fake_sub(cmd, *, cwd, env, capture_output, text, timeout):
+        seen_cmds.append(list(cmd))
+        tasks_payload = json.loads(Path(cmd[cmd.index('--tasks') + 1]).read_text(encoding='utf-8'))
+        seen_task_counts.append(len(tasks_payload))
+        out_dir = Path(cmd[cmd.index('--out') + 1])
+        ekey = out_dir.parent.name
+        admitted = ekey == 'evolve-s00'
+        (out_dir / 'executor_trajectories.jsonl').write_text(
+            json.dumps({
+                'taskId': 'task_arch_001',
+                'attemptIndex': 1 if admitted else 0,
+                'passed': admitted,
+                'reward': 1.0 if admitted else 0.0,
+                'calledProcedures': ['sys_archives.createArchive'] if admitted else [],
+                'nestedChildCalls': 1 if admitted else 0,
+                'appliedKbIds': ['kb_tar_01'] if admitted else [],
+                'activeWeightAdapters': ['domain_swe_lora_v1'],
+                'activeSoftStates': ['soft_skill_tar'],
+                'verifierSummary': 'ok' if admitted else 'failed',
+            }) + '\n',
+            encoding='utf-8',
+        )
+        (out_dir / 'architect_trajectories.jsonl').write_text(
+            json.dumps({
+                'taskId': 'task_arch_001',
+                'admitted': admitted,
+                'sanityCheckRan': True,
+                'changedFiles': ['packages/sys-archives/tar.ts', '.natlang/kb/store.json'] if admitted else ['SKILL.md'],
+                'reason': 'admitted' if admitted else 'sanity regression on task_s0',
+            }) + '\n',
+            encoding='utf-8',
+        )
+        (out_dir / 'kb_curation_episodes.jsonl').write_text(
+            '\n'.join([
+                json.dumps({
+                    'action': 'ADD',
+                    'scope': 'pkg:sys-archives',
+                    'recordId': 'kb_tar_01',
+                    'text': 'Use --sort=name and --mtime=@0 for reproducible tar archives.',
+                    'observedLift': 1.0,
+                    'taskIds': ['task_arch_001'],
+                    'sourceGroups': ['sg_arch_001'],
+                }),
+                json.dumps({
+                    'action': 'ADD',
+                    'scope': 'pkg:sys-archives',
+                    'recordId': 'kb_blocked',
+                    'text': 'Should be blocked by held exclusion.',
+                    'observedLift': 1.0,
+                    'taskIds': ['held_secret'],
+                    'sourceGroups': ['held_secret'],
+                }),
+            ]) + '\n',
+            encoding='utf-8',
+        )
+        stdout_json = {
+            'results': [
+                {
+                    'taskId': 'task_arch_001',
+                    'initialPassed': False,
+                    'finalPassed': admitted,
+                    'initialScore': 0.0,
+                    'finalScore': 1.0 if admitted else 0.0,
+                    'architectIntervened': True,
+                    'architectAdmitted': admitted,
+                    'criticalFailure': False,
+                    'verifierSummary': 'ok' if admitted else 'sanity regression',
+                },
+                {
+                    'taskId': 'task_arch_002',
+                    'initialPassed': admitted,
+                    'finalPassed': admitted,
+                    'initialScore': 1.0 if admitted else 0.0,
+                    'finalScore': 1.0 if admitted else 0.0,
+                },
+            ],
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps(stdout_json), stderr='')
+
+    turns, eps = trl.run_evolve_swe_group(
+        task_a,
+        group_id='s0001-t00',
+        group_size=2,
+        work_dir=tmp_path / 'work',
+        proxy=proxy,
+        rubric_kind='evolve_architect',
+        enable_architect=True,
+        architect_rounds=1,
+        transfer_task_row=task_b,
+        evolve_domain=domain_dir,
+        evolve_weights='/tmp/mock-weights',
+        evolve_compile_site_url='http://127.0.0.1:18777',
+        verified_kb_out=verified_kb_out,
+        step=3,
+        temperature=0.7,
+        max_workers=2,
+        evolve_cli_path=tmp_path / 'main.js',
+        subprocess_run_fn=_fake_sub,
+    )
+
+    assert len(seen_cmds) == 2
+    assert seen_task_counts == [2, 2]
+    assert all(proxy.delegation.values())
+    for cmd in seen_cmds:
+        assert '--architect' in cmd
+        assert '--architect-rounds' in cmd
+        assert '--architect-temperature' in cmd
+        assert '--weights' in cmd and '/tmp/mock-weights' in cmd
+        assert '--compile-site-url' in cmd and 'http://127.0.0.1:18777' in cmd
+
+    assert len(turns) == 4  # 2 episodes * (executor + architect turns from proxy)
+    assert len(eps) == 2
+    ep_ok, ep_reg = eps[0], eps[1]
+    assert ep_ok['rubric_kind'] == 'evolve_architect'
+    assert ep_ok['architect_admitted'] is True
+    assert ep_ok['transfer_passed'] is True
+    assert ep_ok['called_procedures'] == ['sys_archives.createArchive']
+    assert ep_ok['nested_child_calls'] == 1
+    assert ep_ok['active_weight_adapters'] == ['domain_swe_lora_v1']
+    assert ep_ok['active_soft_states'] == ['soft_skill_tar']
+    assert ep_ok['reward'] > 1.7
+    assert ep_reg['sanity_regressed'] is True
+    assert ep_reg['reward'] == 0.0
+
+    # Verified KB persisted cleanly, while held_secret entry was blocked fail-closed!
+    kb_lines = [json.loads(l) for l in verified_kb_out.read_text(encoding='utf-8').splitlines() if l.strip()]
+    assert [r['recordId'] for r in kb_lines] == ['kb_tar_01']
+    assert kb_lines[0]['rl_step'] == 3
+
+
+def test_partition_and_scheduler_evolve_architect_max_epochs():
+    evolve_tasks = [
+        {'id': f'e{i}', 'rubric_kind': 'evolve_swe', 'source_groups': [f'sg{i}']}
+        for i in range(3)
+    ]
+    mix = tr.parse_rubric_mix('evolve_architect=0.5,evolve_swe=0.5')
+    buckets = trl.partition_tasks_by_rubric([], evolve_tasks=evolve_tasks, rubric_mix=mix)
+    assert len(buckets['evolve_architect']) == 3
+    assert len(buckets['evolve_swe']) == 3
+    sched = trl.RubricBatchScheduler(
+        buckets,
+        mix,
+        seed=1,
+        bucket_max_epochs={'evolve_swe': 1, 'evolve_architect': 1},
+    )
+    drawn = []
+    for _ in range(10):
+        batch = sched.next_batch(2)
+        if not batch:
+            break
+        drawn.extend(batch)
+    assert len(drawn) == 6
+    assert sched.exhausted_buckets() == {'evolve_swe', 'evolve_architect'}

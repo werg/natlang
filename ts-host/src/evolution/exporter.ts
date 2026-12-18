@@ -197,6 +197,14 @@ export type ExecutorTrajectoryRecord = {
   mountedPackages: string[];
   mountedCapabilities: string[];
   exercisedCapabilities: string[];
+  /** Mounted `.nl` procedures and crisp TS helpers actually invoked during execution. */
+  calledProcedures?: string[];
+  /** Count of nested NatLang child invocations (`parentCallId !== null`, e.g. `nl(...)` or `.nl` subcalls). */
+  nestedChildCalls?: number;
+  /** Local weight adapters / JIT adapters active during execution. */
+  activeWeightAdapters?: string[];
+  /** Native soft-prompt states active during execution. */
+  activeSoftStates?: string[];
   /** Experience KB record IDs retrieved and actually injected into the prompt during this attempt. */
   retrievedKbIds?: string[];
   appliedKbIds?: string[];

@@ -28,6 +28,7 @@ RUBRIC_FAMILIES = (
     'delegation_steering',
     'counterfactual_lift',
     'evolve_swe',
+    'evolve_architect',
 )
 ADVANCED_RUBRIC_FAMILIES = (
     'repo_swe',
@@ -42,6 +43,7 @@ DEFAULT_RUBRIC_MIX: dict[str, float] = {
     'delegation_steering': 0.0,
     'counterfactual_lift': 0.0,
     'evolve_swe': 0.0,
+    'evolve_architect': 0.0,
 }
 
 _NL_CALL_RE = re.compile(r'\bnl(?:\.with)?\s*(?:<|`|\()')
@@ -66,6 +68,9 @@ _RUBRIC_ALIASES = {
     'evolve': 'evolve_swe',
     'evolve_swe': 'evolve_swe',
     'terminal_lego': 'evolve_swe',
+    'evolve_architect': 'evolve_architect',
+    'evolve_e2e': 'evolve_architect',
+    'architect': 'evolve_architect',
 }
 
 
@@ -938,12 +943,16 @@ def score_evolve_swe_rubric(
     model_calls: int | None = None,
     call_budget: int | None = None,
     efficiency_bonus_cap: float = 0.05,
+    nested_child_calls: int = 0,
+    called_procedures: int = 0,
+    applied_kb_count: int = 0,
+    transfer_passed: bool | None = None,
 ) -> RubricScore:
     """Rubric 5: Live online Docker ``natlang evolve`` SWE tasks (e.g. Terminal-Lego).
 
     Enforces identical reward-hygiene invariants:
       - Timed-out, truncated, or critical-failure attempts score ``0.0``.
-      - Verified exact pass scores ``1.0 + pass-only efficiency bonus (<= 0.05)`` (stripped on all-pass groups).
+      - Verified exact pass scores ``1.0 + pass-only efficiency/nested/KB/transfer bonuses``.
       - Bounded-graded partial credit (``<= max_partial_credit``) applies only on non-critical, non-timed-out failures.
     """
     is_to = bool(timed_out or truncated)
@@ -958,17 +967,31 @@ def score_evolve_swe_rubric(
                 'base': 0.0,
                 'partial': 0.0,
                 'efficiency': 0.0,
+                'nested_proc': 0.0,
+                'kb_used': 0.0,
+                'transfer': 0.0,
                 'critical_failure': 1.0 if is_crit else 0.0,
             },
         )
     if passed:
         eff = _efficiency_bonus(model_calls, call_budget, efficiency_bonus_cap)
+        nested_bonus = 0.04 if (int(called_procedures) > 0 or int(nested_child_calls) > 0) else 0.0
+        kb_bonus = 0.02 if int(applied_kb_count) > 0 else 0.0
+        transfer_bonus = 0.15 if transfer_passed is True else 0.0
         return RubricScore(
             family='evolve_swe',
-            reward=1.0 + eff,
+            reward=1.0 + eff + nested_bonus + kb_bonus + transfer_bonus,
             passed=True,
             timed_out=False,
-            components={'base': 1.0, 'partial': 0.0, 'efficiency': eff, 'critical_failure': 0.0},
+            components={
+                'base': 1.0,
+                'partial': 0.0,
+                'efficiency': eff,
+                'nested_proc': nested_bonus,
+                'kb_used': kb_bonus,
+                'transfer': transfer_bonus,
+                'critical_failure': 0.0,
+            },
         )
     partial = (
         min(float(max_partial_credit), max(0.0, float(raw_reward)))
@@ -980,7 +1003,125 @@ def score_evolve_swe_rubric(
         reward=partial,
         passed=False,
         timed_out=False,
-        components={'base': 0.0, 'partial': partial, 'efficiency': 0.0, 'critical_failure': 0.0},
+        components={
+            'base': 0.0,
+            'partial': partial,
+            'efficiency': 0.0,
+            'nested_proc': 0.0,
+            'kb_used': 0.0,
+            'transfer': 0.0,
+            'critical_failure': 0.0,
+        },
+    )
+
+
+# --------------------------------------------------------------------------- Rubric 6: End-to-End Evolve Architect + KB
+
+
+def score_evolve_architect_rubric(
+    *,
+    initial_passed: bool,
+    final_passed: bool,
+    initial_score: float = 0.0,
+    final_score: float = 0.0,
+    architect_intervened: bool = False,
+    architect_admitted: bool = False,
+    changed_files: Sequence[str] = (),
+    applied_kb_count: int = 0,
+    nested_child_calls: int = 0,
+    called_procedures: int = 0,
+    sanity_regressed: bool = False,
+    transfer_passed: bool | None = None,
+    timed_out: bool = False,
+    truncated: bool = False,
+    critical_failure: bool = False,
+    model_calls: int | None = None,
+    call_budget: int | None = None,
+    efficiency_bonus_cap: float = 0.05,
+) -> RubricScore:
+    """Rubric 6: True end-to-end ``natlang evolve run --architect`` counterfactual-lift rubric.
+
+    Trains a single unified policy across the entire living-domain loop:
+      - Solve directly on attempt 0 -> ``1.0`` + pass-only efficiency/nested/KB/transfer bonuses.
+      - Fail attempt 0 -> Architect edits KB / crisp ``.ts`` helper / callable ``.nl`` folder -> retry + sanity + transfer:
+        * Timeout, truncation, critical failure, or sanity regression -> ``0.0`` (strictly penalized in GRPO).
+        * Counterfactual lift ``max(0, final_score - initial_score)`` (up to ``1.0`` when retry passes),
+          plus ``+0.25`` when admitted past sanity gate, ``+0.35`` when a paired sibling transfer task passes
+          on the evolved domain, and up to ``+0.15`` architecture bonus for crisp ``.ts``/``.nl`` structure
+          or retrieved KB lessons that actually fired on retry/transfer.
+    """
+    is_to = bool(timed_out or truncated)
+    is_crit = bool(critical_failure)
+    if is_to or is_crit or bool(sanity_regressed):
+        return RubricScore(
+            family='evolve_architect',
+            reward=0.0,
+            passed=False,
+            timed_out=is_to,
+            components={
+                'base': 0.0,
+                'retry_lift': 0.0,
+                'admitted': 0.0,
+                'transfer': 0.0,
+                'architecture': 0.0,
+                'sanity_regressed': 1.0 if sanity_regressed else 0.0,
+                'critical_failure': 1.0 if is_crit else 0.0,
+            },
+        )
+
+    eff = _efficiency_bonus(model_calls, call_budget, efficiency_bonus_cap)
+    nested_bonus = 0.04 if (int(called_procedures) > 0 or int(nested_child_calls) > 0) else 0.0
+    transfer_bonus = 0.35 if transfer_passed is True else 0.0
+
+    if initial_passed and final_passed:
+        kb_bonus = 0.02 if int(applied_kb_count) > 0 else 0.0
+        return RubricScore(
+            family='evolve_architect',
+            reward=1.0 + eff + nested_bonus + kb_bonus + transfer_bonus,
+            passed=True,
+            timed_out=False,
+            components={
+                'base': 1.0,
+                'retry_lift': 0.0,
+                'admitted': 0.0,
+                'transfer': transfer_bonus,
+                'architecture': nested_bonus + kb_bonus,
+                'efficiency': eff,
+            },
+        )
+
+    lift = max(0.0, float(final_score) - float(initial_score))
+    if final_passed and not initial_passed:
+        lift = max(lift, 1.0)
+    admitted_bonus = 0.25 if (architect_admitted and final_passed) else 0.0
+
+    arch_bonus = 0.0
+    if final_passed or lift > 0.0:
+        has_modular_code = any(
+            str(f).endswith('.ts') or str(f).endswith('.nl')
+            for f in (changed_files or ())
+        )
+        if has_modular_code or int(called_procedures) > 0 or int(nested_child_calls) > 0:
+            arch_bonus += 0.08
+        if int(applied_kb_count) > 0:
+            arch_bonus += 0.07
+
+    base_reward = lift + admitted_bonus + (transfer_bonus if (final_passed or architect_admitted) else 0.0) + arch_bonus
+    if base_reward <= 0.0 and architect_intervened and not changed_files:
+        base_reward = 0.02
+    return RubricScore(
+        family='evolve_architect',
+        reward=base_reward + (eff if final_passed else 0.0),
+        passed=bool(final_passed),
+        timed_out=False,
+        components={
+            'base': 0.0,
+            'retry_lift': lift,
+            'admitted': admitted_bonus,
+            'transfer': transfer_bonus if (final_passed or architect_admitted) else 0.0,
+            'architecture': arch_bonus,
+            'efficiency': eff if final_passed else 0.0,
+        },
     )
 
 
@@ -1044,7 +1185,8 @@ def score_episode_by_rubric(
     outcome, _quality, graded, passed, is_to = _extract_outcome_fields(scored_row, any_truncated=any_truncated)
 
     if canon == 'evolve_swe':
-        crit = bool((scored_row or {}).get('critical_failure') or (scored_row or {}).get('criticalFailure'))
+        sc = scored_row or {}
+        crit = bool(sc.get('critical_failure') or sc.get('criticalFailure'))
         score = score_evolve_swe_rubric(
             passed=passed,
             raw_reward=graded,
@@ -1053,6 +1195,34 @@ def score_episode_by_rubric(
             critical_failure=crit,
             reward_mode=reward_mode,
             max_partial_credit=max_partial_credit,
+            model_calls=model_calls,
+            call_budget=call_budget,
+            nested_child_calls=int(sc.get('nested_child_calls') or sc.get('nestedChildCalls') or 0),
+            called_procedures=int(sc.get('called_procedures_count') or len(sc.get('calledProcedures') or ())),
+            applied_kb_count=int(sc.get('applied_kb_count') or len(sc.get('appliedKbIds') or ())),
+            transfer_passed=sc.get('transfer_passed'),
+        )
+        return outcome, score
+
+    if canon == 'evolve_architect':
+        sc = scored_row or {}
+        crit = bool(sc.get('critical_failure') or sc.get('criticalFailure'))
+        score = score_evolve_architect_rubric(
+            initial_passed=bool(sc.get('initial_passed', sc.get('initialPassed', False))),
+            final_passed=bool(passed),
+            initial_score=float(sc.get('initial_score', sc.get('initialScore', 0.0)) or 0.0),
+            final_score=float(sc.get('final_score', sc.get('finalScore', graded)) or 0.0),
+            architect_intervened=bool(sc.get('architect_intervened', sc.get('architectIntervened', False))),
+            architect_admitted=bool(sc.get('architect_admitted', sc.get('architectAdmitted', False))),
+            changed_files=tuple(sc.get('changed_files') or sc.get('changedFiles') or ()),
+            applied_kb_count=int(sc.get('applied_kb_count') or len(sc.get('appliedKbIds') or ())),
+            nested_child_calls=int(sc.get('nested_child_calls') or sc.get('nestedChildCalls') or 0),
+            called_procedures=int(sc.get('called_procedures_count') or len(sc.get('calledProcedures') or ())),
+            sanity_regressed=bool(sc.get('sanity_regressed', False)),
+            transfer_passed=sc.get('transfer_passed'),
+            timed_out=is_to,
+            truncated=any_truncated,
+            critical_failure=crit,
             model_calls=model_calls,
             call_budget=call_budget,
         )

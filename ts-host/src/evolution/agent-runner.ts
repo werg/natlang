@@ -41,6 +41,12 @@ export type ModelRunnerConfig = {
   rlCapture?: boolean;
   /** Optional sampling temperature override (e.g. >0 for RL exploration / exact token-ID capture). */
   temperature?: number;
+  /** Optional path to program weights / LoRA adapter / soft-state bundle (auto-discovered from `<domainRoot>/.natlang/weights` on native servers). */
+  weightsPath?: string;
+  /** Optional Mode-P T3 live compile-site JIT endpoint URL for local adapter / soft-prompt adaptation. */
+  compileSiteUrl?: string;
+  /** Optional calibrated System-1 Decision Head path/URL. */
+  decisionHead?: string;
 };
 
 const GRAPH_EVENT_KINDS = new Set(['model_turn', 'block_write', 'block_read']);
@@ -69,16 +75,25 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
   compiledHit: boolean;
   rootCallId?: string;
   calledProcedures: string[];
+  nestedChildCalls: number;
   retrievedKbIds: string[];
   appliedKbIds: string[];
+  activeWeightAdapters: string[];
+  activeSoftStates: string[];
 } {
   let tokens = 0;
   let turns = 0;
   let compiledHit = false;
+  let nestedChildCalls = 0;
   const calledProcedures = new Set<string>();
   const retrievedKbIds = new Set<string>();
   const appliedKbIds = new Set<string>();
+  const activeWeightAdapters = new Set<string>();
+  const activeSoftStates = new Set<string>();
   for (const tr of traces) {
+    if (tr.parentCallId !== null && tr.parentCallId !== undefined) {
+      nestedChildCalls += 1;
+    }
     if (
       tr.name
       && tr.name !== 'evolveDomainExecutor'
@@ -103,6 +118,14 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
         if (Array.isArray(ev.applied_ids)) {
           for (const id of ev.applied_ids) if (typeof id === 'string' && id) appliedKbIds.add(id);
         }
+      } else if (ev.kind === 'jit_compile' || ev.kind === 'weight_binding') {
+        const aid = typeof ev.adapter_id === 'string' ? ev.adapter_id : '';
+        if (aid) activeWeightAdapters.add(aid);
+        const nid = typeof ev.native_state_id === 'string' ? ev.native_state_id : '';
+        if (nid) activeSoftStates.add(nid);
+      } else if (ev.kind === 'soft_state_text') {
+        const bid = typeof ev.binding === 'string' ? ev.binding : '';
+        if (bid) activeSoftStates.add(bid);
       }
     }
   }
@@ -113,8 +136,11 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
     compiledHit,
     ...(rootTrace?.callId ? { rootCallId: rootTrace.callId } : {}),
     calledProcedures: [...calledProcedures],
+    nestedChildCalls,
     retrievedKbIds: [...retrievedKbIds],
     appliedKbIds: [...appliedKbIds],
+    activeWeightAdapters: [...activeWeightAdapters],
+    activeSoftStates: [...activeSoftStates],
   };
 }
 
@@ -281,23 +307,49 @@ async function acquireRuntime(
   }
 
   const hasExplicitSelector = Boolean(config.profile || config.provider || config.model);
-  const configured = await natlangRuntime({
-    profile: config.profile,
-    provider: config.provider,
-    model: config.model,
-    ...(hasExplicitSelector ? { environment: namedModelEnvironment(process.env) } : {}),
-    programRoot: extra.programRoot,
-    compiled: false, // Domain bundle supplies exact mounted compiled artifacts & scoped KB.
-    wrapDriver: attachCapture,
-    runtime: {
-      services: extra.services,
-      ...(extra.hostTools?.length ? { hostTools: extra.hostTools } : {}),
-      ...(extra.compiler ? { compiler: extra.compiler } : {}),
-      calls: callsOption,
-      trace: extra.trace,
-    },
-  });
-  await configured.prepare();
+  const autoWeightsDir = join(extra.programRoot, '.natlang', 'weights');
+  const hasAutoWeights =
+    !config.weightsPath
+    && (existsSync(join(autoWeightsDir, 'manifest.json')) || existsSync(join(autoWeightsDir, 'result.json')));
+  const buildRuntime = async (envOverride: Record<string, string | undefined>) => {
+    const rt = await natlangRuntime({
+      profile: config.profile,
+      provider: config.provider,
+      model: config.model,
+      environment: envOverride,
+      programRoot: extra.programRoot,
+      ...(config.compileSiteUrl ? { compileSiteUrl: config.compileSiteUrl } : {}),
+      ...(config.decisionHead ? { decisionHead: config.decisionHead } : {}),
+      compiled: false, // Domain bundle supplies exact mounted compiled artifacts & scoped KB.
+      wrapDriver: attachCapture,
+      runtime: {
+        services: extra.services,
+        ...(extra.hostTools?.length ? { hostTools: extra.hostTools } : {}),
+        ...(extra.compiler ? { compiler: extra.compiler } : {}),
+        calls: callsOption,
+        trace: extra.trace,
+      },
+    });
+    await rt.prepare();
+    return rt;
+  };
+  const baseEnv: Record<string, string | undefined> = hasExplicitSelector
+    ? { ...namedModelEnvironment(process.env) }
+    : { ...process.env };
+  let configured: Awaited<ReturnType<typeof natlangRuntime>>;
+  if (config.weightsPath) {
+    configured = await buildRuntime({ ...baseEnv, NATLANG_PROGRAM_WEIGHTS: resolve(config.weightsPath) });
+  } else if (hasAutoWeights && !baseEnv.NATLANG_PROGRAM_WEIGHTS) {
+    try {
+      configured = await buildRuntime({ ...baseEnv, NATLANG_PROGRAM_WEIGHTS: autoWeightsDir });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/program weights require a native model identity/i.test(msg)) throw err;
+      configured = await buildRuntime(baseEnv);
+    }
+  } else {
+    configured = await buildRuntime(baseEnv);
+  }
   return {
     runtime: configured.runtime,
     modelId: configured.executorIdentity.id,
@@ -319,8 +371,8 @@ returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: 
 Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) and \`eval\` (which binds \`env\`, \`milestones\`, and the mounted domain library \`mountedProcedures\`).
 
 1. For shell commands and files, call the direct tools \`bash({ command })\`, \`list_files({ path })\`, \`read_file({ path })\`, and \`write_file({ path, content })\` directly (shebang scripts starting with \`#!\` are automatically made executable).
-2. Use \`eval\` to call matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand) and to record checkpoints with \`milestones.record('name')\`.
-3. Follow \`mountedPlaybooks\`, verify every created or edited artifact directly with \`read_file\` or \`bash\`, and return a concise summary string (or \`{ summary }\`).
+2. Use \`eval\` to call matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand), decompose tricky multi-file diagnosis or planning with nested \`await nl<Result>(...)\` sub-calls when helpful, and record checkpoints with \`milestones.record('name')\`.
+3. Follow \`mountedPlaybooks\` and any injected Experience KB lessons, verify every created or edited artifact directly with \`read_file\` or \`bash\`, and return a concise summary string (or \`{ summary }\`).
 `;
 
 const ARCHITECT_NL_SOURCE = `---
@@ -714,6 +766,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ]),
       ];
 
+      const allCalledProcedures = [...new Set([...stats.calledProcedures, ...calledCrispHelpers])];
       return {
         output: output ?? null,
         modelId: acquired.modelId,
@@ -723,6 +776,10 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         tokens: stats.tokens,
         compiledHit: stats.compiledHit || calledCrispHelpers.size > 0,
         exercisedCapabilities: exercised,
+        ...(allCalledProcedures.length ? { calledProcedures: allCalledProcedures } : {}),
+        ...(stats.nestedChildCalls > 0 ? { nestedChildCalls: stats.nestedChildCalls } : {}),
+        ...(stats.activeWeightAdapters.length ? { activeWeightAdapters: stats.activeWeightAdapters } : {}),
+        ...(stats.activeSoftStates.length ? { activeSoftStates: stats.activeSoftStates } : {}),
         ...(stats.retrievedKbIds.length ? { retrievedKbIds: stats.retrievedKbIds } : {}),
         ...(stats.appliedKbIds.length ? { appliedKbIds: stats.appliedKbIds } : {}),
         actions,
