@@ -216,6 +216,13 @@ _EXTERNAL_INSTALLER_RE = re.compile(
 _MISSING_RUNTIME_PROMPT_PATTERNS = (
     ('dotnet-sdk', re.compile(r'(?:\bdotnet\s+(?:build|run|test|restore|new)\b|\.csproj\b|\bASP\.NET\b|\bT4\s+template\b|\.tt\b)', re.I)),
     ('powershell', re.compile(r'(?:\bpwsh\b|\bpowershell\b|\.ps1\b)', re.I)),
+    ('default-jdk', re.compile(r'(?:\b(?:javac|mvn|maven|gradle|gradlew)\b|\bpom\.xml\b|\bbuild\.gradle\b|\.java\b|\bAndroid\s+(?:Studio|debug|SDK|Gradle)\b)', re.I)),
+    ('groovy', re.compile(r'(?:\bgroovy\b|\.groovy\b)', re.I)),
+    ('ghc', re.compile(r'(?:\b(?:ghc|ghci|cabal|stack\s+build)\b|\.hs\b|\bHaskell\b)', re.I)),
+    ('rustc', re.compile(r'(?:\b(?:rustc|cargo\s+(?:build|test|run))\b|\bCargo\.toml\b)', re.I)),
+    ('golang-go', re.compile(r'(?:\bgo\s+(?:build|test|run|mod)\b|\bgo\.mod\b)', re.I)),
+    ('ruby', re.compile(r'(?:\b(?:ruby|bundle\s+exec|rspec|gem\s+install)\b|\bGemfile\b|\.rb\b)', re.I)),
+    ('php', re.compile(r'(?:\b(?:php\s+|phpunit|composer\s+install)\b|\bcomposer\.json\b|\.php\b)', re.I)),
 )
 
 
