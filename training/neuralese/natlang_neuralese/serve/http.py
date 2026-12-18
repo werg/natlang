@@ -76,10 +76,23 @@ def _grad_request(run):
         raise RequestError('neuralese-native-grad-invalid', str(error)) from error
 
 
-def make_handler(engine: Engine, *, compile_site_service=None, decision_head: dict | None = None):
+def make_handler(engine: Engine, *, compile_site_service=None, decision_head: dict | None = None,
+                 request_gate=None):
     import threading
 
     grad_lock = threading.Lock()
+    _GATED_POST_PATHS = frozenset({
+        "/v1/chat/completions",
+        "/v1/neuralese/decide",
+        "/v1/natlang/score",
+        "/v1/neuralese/decide_many",
+        "/v1/neuralese/native-states/write-text",
+        "/v1/neuralese/native-states/capture",
+        "/v1/neuralese/native-states/init-body",
+        "/v1/neuralese/view",
+        "/v1/neuralese/grad",
+        "/v1/neuralese/optim",
+    })
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -167,6 +180,8 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 body = ''.join(f'{name} {value}\n' for name, value in engine.progress_metrics().items())
                 return self._send(200, body.encode(), "text/plain; version=0.0.4")
             if self.path in ("/health", "/v1/health"):
+                if request_gate is not None:
+                    return self._json(200, request_gate.health_payload())
                 return self._json(200, {"status": "ok"})
             if self.path == "/v1/natlang/compile-site/health":
                 if compile_site_service is None:
@@ -352,6 +367,31 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             return self._json(201, stored.meta())
 
         def do_POST(self):
+            gate_token = None
+            if request_gate is not None and self.path in _GATED_POST_PATHS:
+                gate_token = request_gate.try_enter()
+                if gate_token is None:
+                    payload = json.dumps({
+                        "busy": "training",
+                        "error": {
+                            "code": "busy-training",
+                            "message": "TPU learner is actively training; retry after step completes",
+                        },
+                    }).encode()
+                    self.send_response(503)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("retry-after", "5")
+                    self.send_header("content-length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+            try:
+                self._do_post_body(gate_token)
+            finally:
+                if gate_token is not None:
+                    request_gate.leave(gate_token)
+
+        def _do_post_body(self, gate_token=None):
             try:
                 if self.path == "/v1/neuralese/native-states/write-text":
                     body = self._object()
@@ -371,7 +411,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                         body.get("placeholder"), body.get("text"), value_type=body.get("type"),
                         placeholder_occurrence=body.get("placeholder_occurrence"), adapters=body.get('adapters'), native_state_modes=body.get('native_state_modes')))
                 if self.path == "/v1/chat/completions":
-                    return self._chat(self._object())
+                    return self._chat(self._object(), gate_token=gate_token)
                 if self.path == "/v1/neuralese/rebind-policy":
                     if not hasattr(engine, "rebind_in_place"):
                         return self._error(400, "unsupported", "only the SGLang actor takes in-place policy updates")
@@ -600,7 +640,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 )
             return image_parts
 
-        def _chat(self, body: dict):
+        def _chat(self, body: dict, *, gate_token=None):
             retired_fields = {'x_natlang_forced', 'neuralese_temperature', 'neuralese_max_length',
                               'neuralese_length', 'neuralese_passes'}
             supplied = retired_fields.intersection(body)
@@ -696,6 +736,8 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 adapters=body.get('x_natlang_adapters'),
                 guidance=Settings.of(body.get("guidance", getattr(engine, "default_guidance", None)), body.get("tools"),
                                      body.get("tool_choice"), getattr(engine, "tool_call_format", None)))
+            if request_gate is not None and gate_token is not None:
+                request_gate.register_request(gate_token, request)
             if body.get("stream"):
                 return self._stream(request)
             try:
@@ -871,8 +913,10 @@ class _Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def serve(engine: Engine, host: str = "127.0.0.1", port: int = 0, *, compile_site_service=None, decision_head: dict | None = None) -> ThreadingHTTPServer:
+def serve(engine: Engine, host: str = "127.0.0.1", port: int = 0, *, compile_site_service=None,
+          decision_head: dict | None = None, request_gate=None) -> ThreadingHTTPServer:
     # two sockets per stream (the client's and, on the SGLang front, its backend request): not the unit's soft 1024
     from ..common.open_files import raise_open_files_limit
     raise_open_files_limit()
-    return _Server((host, port), make_handler(engine, compile_site_service=compile_site_service, decision_head=decision_head))
+    return _Server((host, port), make_handler(engine, compile_site_service=compile_site_service,
+                                              decision_head=decision_head, request_gate=request_gate))

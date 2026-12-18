@@ -36,6 +36,21 @@ CLOSE_NAME = "<|/neuralese|>"
 _logger = logging.getLogger(__name__)
 
 
+DEFAULT_STATIC_KV_BUCKETS: tuple[int, ...] = (1024, 2048, 4096, 8192, 16384, 32768, 65536)
+
+
+def static_kv_capacity(end: int, buckets: tuple[int, ...] = DEFAULT_STATIC_KV_BUCKETS) -> int:
+    """Smallest static KV capacity bucket >= ``end`` (power-of-two growth above the largest named bucket)."""
+    n = max(1, int(end))
+    for bucket in buckets:
+        if n <= bucket:
+            return int(bucket)
+    cap = max(1, int(buckets[-1])) if buckets else 1024
+    while cap < n:
+        cap *= 2
+    return cap
+
+
 class KVBuffer:
     """Preallocated key/value storage shared by the attention states of one decoding chain.
 
@@ -57,22 +72,49 @@ class KVBuffer:
 
 @dataclass(frozen=True)
 class AttentionState:
-    tail_k: torch.Tensor  # [B, Hkv, T, hd], rotary already applied
+    tail_k: torch.Tensor  # [B, Hkv, T or capacity, hd], rotary already applied
     tail_v: torch.Tensor
     buffer: KVBuffer | None = None
     prefix_k: torch.Tensor | None = None
     prefix_v: torch.Tensor | None = None
+    # When set, `tail_k`/`tail_v` are full fixed-capacity `[B, Hkv, capacity, hd]` buffers
+    # and only positions `[0, valid_len)` hold populated keys/values (zero-recompile TPU decode).
+    valid_len: int | None = None
+
+    @property
+    def is_fixed_capacity(self) -> bool:
+        return self.valid_len is not None
+
+    @property
+    def capacity(self) -> int:
+        return self.tail_k.shape[2]
+
+    @property
+    def static_k(self) -> torch.Tensor:
+        """Full fixed-capacity key buffer `[B, Hkv, capacity, hd]` without slicing."""
+        return self.tail_k
+
+    @property
+    def static_v(self) -> torch.Tensor:
+        """Full fixed-capacity value buffer `[B, Hkv, capacity, hd]` without slicing."""
+        return self.tail_v
 
     @property
     def k(self):
+        if self.valid_len is not None:
+            return self.tail_k[:, :, :self.valid_len]
         return self.tail_k if self.prefix_k is None else torch.cat([self.prefix_k, self.tail_k], 2)
 
     @property
     def v(self):
+        if self.valid_len is not None:
+            return self.tail_v[:, :, :self.valid_len]
         return self.tail_v if self.prefix_v is None else torch.cat([self.prefix_v, self.tail_v], 2)
 
     @property
     def length(self) -> int:
+        if self.valid_len is not None:
+            return int(self.valid_len)
         return self.tail_k.shape[2] + (self.prefix_k.shape[2] if self.prefix_k is not None else 0)
 
     def fields(self):
@@ -92,15 +134,27 @@ class AttentionState:
     def select(self, rows):
         return AttentionState(self.tail_k[rows], self.tail_v[rows],
                               prefix_k=None if self.prefix_k is None else self.prefix_k[rows],
-                              prefix_v=None if self.prefix_v is None else self.prefix_v[rows])
+                              prefix_v=None if self.prefix_v is None else self.prefix_v[rows],
+                              valid_len=self.valid_len)
 
-    def append(self, k_new: torch.Tensor, v_new: torch.Tensor, static: bool) -> "AttentionState":
-        return append_kv(self, k_new, v_new, static)
+    def append(self, k_new: torch.Tensor, v_new: torch.Tensor, static: bool, *,
+               fixed_capacity: bool | None = None,
+               static_kv_buckets: tuple[int, ...] | None = None) -> "AttentionState":
+        return append_kv(self, k_new, v_new, static,
+                         fixed_capacity=fixed_capacity, static_kv_buckets=static_kv_buckets)
 
 
 def append_kv(prev: AttentionState | None, k_new: torch.Tensor, v_new: torch.Tensor, static: bool,
-              headroom: int = 256) -> AttentionState:
-    """Grow a layer's keys and values. `static` uses preallocated storage (no autograd)."""
+              headroom: int = 256, *, fixed_capacity: bool | None = None,
+              static_kv_buckets: tuple[int, ...] | None = None) -> AttentionState:
+    """Grow a layer's keys and values. `static` uses preallocated storage (no autograd).
+
+    When `fixed_capacity=True` (or automatically on `tpu` devices when `fixed_capacity is None`),
+    keys and values are stored in bucketed power-of-two capacity buffers and updated in place via
+    tensor-indexed `index_copy_`, returning an `AttentionState` whose `static_k`/`static_v` keep a
+    constant `[B, Hkv, capacity, hd]` shape across decode steps while `length`/`valid_len` tracks
+    the logical sequence end.
+    """
     if not static:
         if prev is None:
             return AttentionState(k_new, v_new)
@@ -113,8 +167,41 @@ def append_kv(prev: AttentionState | None, k_new: torch.Tensor, v_new: torch.Ten
         return AttentionState(torch.cat([prev.tail_k, k_new], 2), torch.cat([prev.tail_v, v_new], 2),
                               prefix_k=prev.prefix_k, prefix_v=prev.prefix_v)
     length = 0 if prev is None else prev.length
-    end = length + k_new.shape[2]
+    steps = int(k_new.shape[2])
+    end = length + steps
+    use_fixed = (bool(fixed_capacity) if fixed_capacity is not None
+                 else (k_new.device.type == 'tpu' or (prev is not None and prev.is_fixed_capacity)))
     buffer = None if prev is None else prev.buffer
+    if use_fixed:
+        buckets = tuple(static_kv_buckets) if static_kv_buckets is not None else DEFAULT_STATIC_KV_BUCKETS
+        needs_fresh = (
+            buffer is None
+            or buffer.frontier != length
+            or buffer.capacity < max(1, end)
+            or buffer.k.shape[0] != k_new.shape[0]
+            or (prev is not None and not prev.is_fixed_capacity)
+        )
+        if needs_fresh:
+            capacity = static_kv_capacity(max(1, end), buckets)
+            shape = (k_new.shape[0], k_new.shape[1], capacity, k_new.shape[3])
+            # Zero-initialized storage ensures masked-out padding slots never hold NaN/Inf.
+            fresh = KVBuffer(k_new.new_zeros(shape), v_new.new_zeros(shape), length)
+            if length:
+                copy_idx = torch.arange(length, dtype=torch.long, device=k_new.device)
+                fresh.k.index_copy_(2, copy_idx, prev.k)
+                fresh.v.index_copy_(2, copy_idx, prev.v)
+            buffer = fresh
+        if steps > 0:
+            if steps == 1:
+                write_idx = torch.tensor([length], dtype=torch.long, device=k_new.device)
+            else:
+                write_idx = torch.arange(steps, dtype=torch.long, device=k_new.device) + torch.tensor(
+                    length, dtype=torch.long, device=k_new.device
+                )
+            buffer.k.index_copy_(2, write_idx, k_new)
+            buffer.v.index_copy_(2, write_idx, v_new)
+            buffer.frontier = end
+        return AttentionState(buffer.k, buffer.v, buffer, valid_len=end)
     if buffer is None or buffer.frontier != length or buffer.capacity < end or buffer.k.shape[0] != k_new.shape[0]:
         capacity = max(2 * end, end + headroom)
         shape = (k_new.shape[0], k_new.shape[1], capacity, k_new.shape[3])
@@ -127,6 +214,68 @@ def append_kv(prev: AttentionState | None, k_new: torch.Tensor, v_new: torch.Ten
     buffer.v[:, :, length:end] = v_new
     buffer.frontier = end
     return AttentionState(buffer.k[:, :, :end], buffer.v[:, :, :end], buffer)
+
+
+def _static_kv_mask(
+    batch: int,
+    steps: int,
+    valid_len: int,
+    capacity: int,
+    device: torch.device,
+    *,
+    window: int | None = None,
+    padding: torch.Tensor | None = None,
+    pad: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Static-shape `[1 or B, 1, steps, capacity]` boolean attention mask for fixed-capacity KV buffers.
+
+    All offsets (`valid_len`, `start = valid_len - steps`) are passed as scalar device tensors rather
+    than baked into Python-slice shapes so XLA compiles one graph per `(batch, steps, capacity)` bucket.
+    """
+    key_index = torch.arange(capacity, dtype=torch.long, device=device)
+    start_t = torch.tensor(valid_len - steps, dtype=torch.long, device=device)
+    end_t = torch.tensor(valid_len, dtype=torch.long, device=device)
+    query_index = torch.arange(steps, dtype=torch.long, device=device) + start_t
+    mask = (key_index[None, :] <= query_index[:, None]) & (key_index[None, :] < end_t)
+    if window is not None:
+        mask = mask & ((query_index[:, None] - key_index[None, :]) < int(window))
+    if pad is None and padding is None:
+        return mask[None, None]
+    if pad is not None:
+        key_valid = key_index[None, :] >= pad[:, None]
+        full = mask[None, :, :] & key_valid[:, None, :]
+        own = key_index[None, :] == query_index[:, None]
+        is_pad_query = query_index[None, :] < pad[:, None]
+        full = full | (own[None, :, :] & is_pad_query[:, :, None])
+        return full[:, None, :, :]
+    # Right padding on the current chunk (`padding`: [B, steps], 1 = real token).
+    key_valid = torch.ones((batch, capacity), dtype=torch.bool, device=device)
+    key_valid.index_copy_(1, query_index, padding.to(device=device, dtype=torch.bool))
+    full = mask[None, :, :] & key_valid[:, None, :]
+    own = key_index[None, :] == query_index[:, None]
+    return (full | own[None, :, :])[:, None, :, :]
+
+
+def _attend_static_kv(
+    attn,
+    q: torch.Tensor,
+    static_k: torch.Tensor,
+    static_v: torch.Tensor,
+    steps: int,
+    valid_len: int,
+    *,
+    window: int | None = None,
+    padding: torch.Tensor | None = None,
+    pad: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """SDPA over a full fixed-capacity `[B, Hkv, capacity, hd]` KV buffer with an explicit static mask."""
+    mask = _static_kv_mask(
+        q.shape[0], steps, valid_len, static_k.shape[2], q.device,
+        window=window, padding=padding, pad=pad,
+    )
+    return F.scaled_dot_product_attention(
+        q, static_k, static_v, attn_mask=mask, scale=attn.scaling, enable_gqa=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -214,7 +363,8 @@ class PortCache:
                 return None
             if isinstance(state, AttentionState):
                 return AttentionState(repeat(state.tail_k), repeat(state.tail_v),
-                                      prefix_k=repeat(state.prefix_k), prefix_v=repeat(state.prefix_v))
+                                      prefix_k=repeat(state.prefix_k), prefix_v=repeat(state.prefix_v),
+                                      valid_len=state.valid_len)
             if isinstance(state, DeltaState):
                 return DeltaState(repeat(state.conv), repeat(state.recurrent))
             return ConvState(repeat(state.window))
@@ -720,14 +870,26 @@ class PortBackbone(nn.Module):
             raise ValueError("left_pad disagrees with the cache")
         if pad is not None and padding is not None:
             raise ValueError("left and right padding cannot be combined")
+        fixed_kv = getattr(self, 'fixed_capacity_kv', None)
+        kv_buckets = getattr(self, 'static_kv_buckets', None)
+        use_static_pos = bool(fixed_kv) if fixed_kv is not None else (h.device.type == 'tpu')
         if positions is None:
-            positions = torch.arange(start, start + steps, device=h.device).unsqueeze(0).expand(batch, -1)
+            if use_static_pos:
+                positions = (torch.arange(steps, device=h.device) + torch.tensor(
+                    start, dtype=torch.long, device=h.device
+                )).unsqueeze(0).expand(batch, -1)
+            else:
+                positions = torch.arange(start, start + steps, device=h.device).unsqueeze(0).expand(batch, -1)
             if pad is not None:
                 positions = (positions - pad[:, None]).clamp(min=0)
         chunk_real = None
         if pad is not None:
             # [B, T]: 1 where this chunk's position is a real (non-pad) token.
-            chunk_real = (torch.arange(start, start + steps, device=h.device)[None] >= pad[:, None])
+            if use_static_pos:
+                phys = torch.arange(steps, device=h.device) + torch.tensor(start, dtype=torch.long, device=h.device)
+                chunk_real = (phys[None] >= pad[:, None])
+            else:
+                chunk_real = (torch.arange(start, start + steps, device=h.device)[None] >= pad[:, None])
         cos, sin = self._rope(h, positions)
         for i in layers:
             layer = self.layers[i]
@@ -741,8 +903,13 @@ class PortBackbone(nn.Module):
                 q, k = apply_rotary_pos_emb(q, k, cos, sin)
                 prev = states[i]
                 if self.fast:
-                    state = append_kv(prev, k, v, static=not torch.is_grad_enabled())
-                    out = self._attend_fast(attn, q, state.k, state.v, steps, prev is None, padding, pad, pad_offsets)
+                    state = append_kv(prev, k, v, static=not torch.is_grad_enabled(),
+                                      fixed_capacity=fixed_kv, static_kv_buckets=kv_buckets)
+                    if state.is_fixed_capacity:
+                        out = _attend_static_kv(attn, q, state.static_k, state.static_v, steps, state.length,
+                                                padding=padding, pad=pad)
+                    else:
+                        out = self._attend_fast(attn, q, state.k, state.v, steps, prev is None, padding, pad, pad_offsets)
                     states[i] = state
                     h = h + attn.out_proj(out.transpose(1, 2).reshape(batch, steps, -1))
                     h = feed_forward_residual(layer, h, getattr(self, 'ffn_chunk_tokens', 0))

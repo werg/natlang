@@ -8,7 +8,7 @@ differentiable for comparison with independently cached executions.
 from __future__ import annotations
 import torch
 from . import shared_state as shared
-from .lfm2_port import PortCache, ConvState, DeltaState, append_kv
+from .lfm2_port import PortCache, ConvState, DeltaState, _attend_static_kv, append_kv
 
 
 def validate_decode_cache(port, cache):
@@ -62,13 +62,18 @@ def native_step_batch(model, ids, caches, *, producing=None):
                 query,rotated=shared._rotate_pair(port,q_lane,k_lane.to(q.dtype),positions[lane],layer_index,tables=rotary[key])
                 value=v_lane.to(q.dtype)
                 if shared._fp32_kv_cotangents(port,q_lane):rotated,value=rotated.float(),value.float()
-                state=append_kv(cache.states[layer_index],rotated,value,static=not torch.is_grad_enabled())
+                state=append_kv(cache.states[layer_index],rotated,value,static=not torch.is_grad_enabled(),
+                    fixed_capacity=getattr(port,'fixed_capacity_kv',None),
+                    static_kv_buckets=getattr(port,'static_kv_buckets',None))
                 window=port.window(layer_index)if hasattr(port,'window')else None
-                key=(starts[lane],window)
-                if key not in masks:
-                    masks[key]=shared.graph_block_mask(layouts[lane],ids.device,window)if ids.is_cuda else layouts[lane].attention_mask(ids.device,window)
-                out=shared.graph_attention(query,state.k,state.v,layouts[lane],window,layer.self_attn.scaling,
-                    prepared_mask=masks[key],precision=getattr(port,'native_attention_precision','ieee'))
+                if state.is_fixed_capacity:
+                    out=_attend_static_kv(layer.self_attn,query,state.static_k,state.static_v,1,state.length,window=window)
+                else:
+                    key=(starts[lane],window)
+                    if key not in masks:
+                        masks[key]=shared.graph_block_mask(layouts[lane],ids.device,window)if ids.is_cuda else layouts[lane].attention_mask(ids.device,window)
+                    out=shared.graph_attention(query,state.k,state.v,layouts[lane],window,layer.self_attn.scaling,
+                        prepared_mask=masks[key],precision=getattr(port,'native_attention_precision','ieee'))
                 if gates:
                     out=shared._gate_heads(port,out,gates[0][:,lane:lane+1],layer.self_attn.head_dim)
                 outputs.append(out);states[lane].append(state)
