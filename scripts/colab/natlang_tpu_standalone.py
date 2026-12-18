@@ -147,6 +147,10 @@ def build_collector_command(cfg: StandaloneConfig) -> list[str]:
         '--max-groups', str(int(cfg.max_groups)),
         '--max-sequence-tokens', str(int(cfg.max_sequence_tokens)),
         '--sd-max-own-tokens', str(int(cfg.sd_max_own_tokens)),
+        '--unpinned',
+        '--skip-base-held',
+        '--held-every-hours', '999',
+        '--behaviour-probe', '-',
         '--no-actor-sync',
         '--no-actor-release',
         '--no-publication-sentinel',
@@ -188,7 +192,11 @@ def build_learner_command(cfg: StandaloneConfig, *, include_standalone_cmd: bool
     if cfg.gcs_sync_uri:
         cmd.extend(['--gcs-sync-uri', cfg.gcs_sync_uri])
     if include_standalone_cmd:
-        collector_sh = f'source {shlex.quote(cfg.remote_root.rstrip("/") + "/natlang-env.sh")} && {shlex.join(build_collector_command(cfg))}'
+        collector_sh = (
+            f'source {shlex.quote(cfg.remote_root.rstrip("/") + "/natlang-env.sh")} '
+            '&& unset PJRT_DEVICE TPU_NAME COLAB_TPU_ADDR TPU_ACCELERATOR_TYPE XRT_TPU_CONFIG '
+            f'&& {shlex.join(build_collector_command(cfg))}'
+        )
         cmd.extend(['--idle-standalone-cmd', collector_sh])
     cmd.extend(cfg.extra_learner_args)
     return cmd
