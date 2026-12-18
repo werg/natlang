@@ -127,6 +127,24 @@ def test_flags_missing_ml_frameworks_cuda_and_octave() -> None:
         )
         is None
     )
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Implement Immutable Queue in Clojure with deps.edn and immutable_queue.clj",
+            "assert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        == 'missing_runtime:clojure'
+    )
+    assert (
+        detect_offline_sandbox_incompatibility(
+            "# Task: Fix Scala build.sbt compilation error in App.scala",
+            "assert True",
+            installed_packages=base_pkgs,
+            installed_python_packages=base_py,
+        )
+        == 'missing_runtime:scala'
+    )
     # Standard scikit-learn tasks stay allowed.
     assert (
         detect_offline_sandbox_incompatibility(
