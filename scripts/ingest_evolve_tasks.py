@@ -238,6 +238,52 @@ def query_docker_image_packages(image: str) -> set[str]:
     return set()
 
 
+def query_docker_python_packages(image: str) -> set[str]:
+    """Return installed normalized Python distribution names inside `image` (empty set on failure)."""
+    if not image:
+        return set()
+    try:
+        proc = subprocess.run(
+            [
+                'docker', 'run', '--rm', '--entrypoint', 'python3', image, '-c',
+                'import importlib.metadata as m; print("\\n".join(sorted({d.metadata["Name"].lower().replace("_","-") for d in m.distributions() if d.metadata and d.metadata.get("Name")})))',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return {line.strip().lower() for line in proc.stdout.splitlines() if line.strip()}
+    except Exception:
+        pass
+    return set()
+
+
+_PY_BOOTSTRAP_ALLOWLIST = frozenset({'pytest', 'pytest-json-ctrf', 'uv', 'pip', 'setuptools', 'wheel'})
+_UVX_WITH_RE = re.compile(r'(?:--with|-w)\s+([a-zA-Z0-9_.-]+)')
+_PIP_INSTALL_LINE_RE = re.compile(r'pip3?\s+install\b([^\n;&|]*)', re.I)
+
+
+def _extract_python_test_packages(script_text: str) -> list[str]:
+    """Extract Python packages requested by `uvx -w/--with` or `pip install` in tests/test.sh."""
+    pkgs: list[str] = []
+    for match in _UVX_WITH_RE.finditer(script_text):
+        pkg = re.split(r'[<>=!~\[]', match.group(1), maxsplit=1)[0].strip().lower().replace('_', '-')
+        if pkg:
+            pkgs.append(pkg)
+    for match in _PIP_INSTALL_LINE_RE.finditer(script_text):
+        tail = re.sub(r'\d*>&?\s*\S+', ' ', match.group(1))
+        for tok in tail.split():
+            tok = tok.strip('\'"(),')
+            if not tok or tok.startswith('-') or '/' in tok or '$' in tok:
+                continue
+            pkg = re.split(r'[<>=!~\[]', tok, maxsplit=1)[0].strip().lower().replace('_', '-')
+            if pkg and re.fullmatch(r'[a-z0-9][a-z0-9.-]*', pkg):
+                pkgs.append(pkg)
+    return pkgs
+
+
 def _extract_apt_install_packages(script_text: str) -> list[str]:
     """Extract package names passed to `apt-get install` in a shell script (joining backslash lines)."""
     joined = re.sub(r'\\\s*\n', ' ', script_text)
@@ -263,6 +309,7 @@ def detect_offline_sandbox_incompatibility(
     test_code: str,
     test_sh: str = '',
     installed_packages: set[str] | None = None,
+    installed_python_packages: set[str] | None = None,
 ) -> str | None:
     """Return a reason string if a task cannot run or verify cleanly in an offline Docker sandbox."""
     net_reason = detect_offline_network_requirement(instruction, test_code)
@@ -270,10 +317,19 @@ def detect_offline_sandbox_incompatibility(
         return net_reason
 
     pkgs = installed_packages or set()
+    py_pkgs = installed_python_packages or set()
     # 0. Check for non-uv external runtime/SDK installers in tests/test.sh (e.g. dotnet-install.sh).
     ext_inst = _EXTERNAL_INSTALLER_RE.search(test_sh)
     if ext_inst:
         return f'external_test_installer:{ext_inst.group(0).lower()}'
+
+    # 0b. Check for Python packages requested via `uvx -w` / `pip install` in tests/test.sh absent from image.
+    if py_pkgs:
+        for pypkg in _extract_python_test_packages(test_sh):
+            if pypkg in _PY_BOOTSTRAP_ALLOWLIST:
+                continue
+            if pypkg not in py_pkgs:
+                return f'missing_python_pkg:{pypkg}'
 
     # 1. Check extra apt-get packages requested by tests/test.sh (beyond curl/uv bootstrap).
     for pkg in _extract_apt_install_packages(test_sh):
@@ -466,6 +522,7 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
     skipped_network: list[str] = []
     allow_external_network = bool(getattr(args, 'allow_external_network', False))
     installed_packages = set() if allow_external_network else query_docker_image_packages(args.image)
+    installed_python_packages = set() if allow_external_network else query_docker_python_packages(args.image)
     for idx, tid in enumerate(task_ids):
         tdir = dl_dir / tid
         inst = tdir / 'instruction.md'
@@ -484,6 +541,7 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
                 test_text,
                 test_sh_text,
                 installed_packages=installed_packages,
+                installed_python_packages=installed_python_packages,
             )
             if net_reason:
                 skipped_network.append(f'{tid} ({net_reason})')
