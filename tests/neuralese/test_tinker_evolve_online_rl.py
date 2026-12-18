@@ -1055,3 +1055,88 @@ def test_score_evolve_architect_credits_verified_task2_transfer_repair():
         transfer_architect_admitted=False,
     )
     assert sc_unadmitted.reward == 0.0
+
+
+def test_evolve_swe_transfer_pair_truncation_does_not_erase_verified_task1_pass(tmp_path: Path):
+    domain_dir = tmp_path / 'domain'
+    (domain_dir / '.natlang').mkdir(parents=True)
+    task1 = {
+        'id': 'task_pass_t1',
+        'rubric_kind': 'evolve_swe',
+        'family': 'lang-python',
+        'source_groups': ['sg_t1'],
+        'evolve_spec': {
+            'id': 'task_pass_t1', 'domain': 'software-engineering',
+            'split': 'train', 'prompt': 'Solve task 1', 'sourceDir': str(tmp_path / 's1'),
+        },
+    }
+    task2 = {
+        'id': 'task_trunc_t2',
+        'rubric_kind': 'evolve_swe',
+        'family': 'lang-python',
+        'source_groups': ['sg_t2'],
+        'evolve_spec': {
+            'id': 'task_trunc_t2', 'domain': 'software-engineering',
+            'split': 'train', 'prompt': 'Solve task 2', 'sourceDir': str(tmp_path / 's2'),
+        },
+    }
+
+    class _TruncProxy:
+        def configure_episode(self, ep_key: str, *, delegate_children: bool = False) -> None:
+            pass
+
+        def get_sampling_client(self):
+            return object(), 'tinker://inkling-trunc-test'
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f'http://127.0.0.1:19998/ep/{ep_key}'
+
+        def pop_episode_captures(self, ep_key: str):
+            # Turn 0 (Task 1) clean; Turn 1 (Task 2) hit max_tokens truncated=True!
+            return [
+                {'turn_index': 0, 'prompt_ids': [1, 2], 'completion_ids': [3, 4], 'sampling_logprobs': [-0.1, -0.2], 'truncated': False},
+                {'turn_index': 1, 'prompt_ids': [5, 6], 'completion_ids': [7, 8], 'sampling_logprobs': [-0.2, -0.3], 'truncated': True},
+            ], {}
+
+    def _fake_sub(cmd, *, cwd, env, capture_output, text, timeout):
+        out_dir = Path(cmd[cmd.index('--out') + 1])
+        ekey = out_dir.parent.name
+        t1_pass = ekey == 'evolve-s00'
+        (out_dir / 'executor_trajectories.jsonl').write_text(
+            json.dumps({
+                'taskId': 'task_pass_t1', 'attemptIndex': 0,
+                'passed': t1_pass, 'reward': 1.0 if t1_pass else 0.3,
+                'verifierSummary': 'Independent Docker verifier passed.' if t1_pass else 'failed',
+            }) + '\n',
+            encoding='utf-8',
+        )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({'results': [
+                {'taskId': 'task_pass_t1', 'initialPassed': t1_pass, 'finalPassed': t1_pass, 'initialScore': 1.0 if t1_pass else 0.3, 'finalScore': 1.0 if t1_pass else 0.3},
+                {'taskId': 'task_trunc_t2', 'initialPassed': False, 'finalPassed': False},
+            ]}),
+            stderr='',
+        )
+
+    turns, eps = trl.run_evolve_swe_group(
+        task1,
+        group_id='s0005-t02',
+        group_size=2,
+        work_dir=tmp_path / 'work',
+        proxy=_TruncProxy(),
+        transfer_task_row=task2,
+        evolve_domain=domain_dir,
+        evolve_cli_path=tmp_path / 'main.js',
+        subprocess_run_fn=_fake_sub,
+    )
+    # Verified Task-1 pass survives Task-2 truncation; truncated Task-1 failure still strictly scores 0.0!
+    assert eps[0]['passed'] is True
+    assert eps[0]['timed_out'] is False
+    assert eps[0]['reward'] >= 1.0
+    assert eps[1]['passed'] is False
+    assert eps[1]['timed_out'] is True
+    assert eps[1]['reward'] == 0.0
+    datums, stats = tn.build_grpo_datums(turns, loss_fn='gspo')
+    assert stats['groups_with_spread'] == 1
+    assert len(datums) > 0

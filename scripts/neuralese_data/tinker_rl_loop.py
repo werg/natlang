@@ -3519,9 +3519,16 @@ def run_evolve_swe_group(
                 checkpoint_path=res.get('model_label'),
             )
 
+        # Task-1 truncation vs Task-2/recovered truncation hygiene:
+        #   - If Task 1 independently PASSED the Docker verifier (and the subprocess did not time out
+        #     and had no critical failure), a truncation inside the paired Task 2 transfer run or a
+        #     recovered intermediate length-hit must NEVER erase Task 1's verified Docker pass.
+        #   - If Task 1 FAILED and hit truncation, keep effective_trunc=True so truncated failures
+        #     strictly score 0.0 (zero partial credit).
+        effective_trunc = bool(any_trunc and not (raw_passed and not proc_timed_out and not critical_failure))
         timed_out_ep = bool(
             proc_timed_out
-            or any_trunc
+            or effective_trunc
             or (exec_row is None and step_res is None)
             or (not raw_passed and bool(re.search(r'aborted due to timeout|timed out|TimeoutError', trace_summary, re.I)))
         )
@@ -3551,7 +3558,7 @@ def run_evolve_swe_group(
         outcome, rubric_score = score_episode_by_rubric(
             eff_rubric,
             scored_row=scored_stub,
-            any_truncated=any_trunc,
+            any_truncated=effective_trunc,
             reward_mode=reward_mode,
             max_partial_credit=max_partial_credit,
             model_calls=len(rec_turns),
@@ -3627,7 +3634,7 @@ def run_evolve_swe_group(
                 'reward': float(rubric_score.reward),
                 'passed': bool(rubric_score.passed),
                 'timed_out': bool(rubric_score.timed_out),
-                'truncated': bool(any_trunc or et.get('truncated')),
+                'truncated': bool(effective_trunc or (et.get('truncated') and not rubric_score.passed)),
             })
 
     apply_tinker_reward_shaping(
