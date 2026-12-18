@@ -1032,6 +1032,7 @@ def score_evolve_architect_rubric(
     called_procedures: int = 0,
     sanity_regressed: bool = False,
     transfer_passed: bool | None = None,
+    transfer_architect_admitted: bool = False,
     timed_out: bool = False,
     truncated: bool = False,
     critical_failure: bool = False,
@@ -1107,7 +1108,11 @@ def score_evolve_architect_rubric(
             arch_bonus += 0.07
 
     base_reward = lift + admitted_bonus + (transfer_bonus if (final_passed or architect_admitted) else 0.0) + arch_bonus
-    if base_reward <= 0.0 and architect_intervened and not changed_files:
+    if base_reward <= 0.0 and transfer_passed is True and transfer_architect_admitted:
+        # Verified 0->1 Architect repair admitted on the paired Task 2 inside a sequential episode:
+        # earn partial end-to-end credit (0.625) strictly below solving Task 1 (>= 1.0) and above 0.0.
+        base_reward = 0.625
+    elif base_reward <= 0.0 and architect_intervened and not changed_files:
         base_reward = 0.02
     return RubricScore(
         family='evolve_architect',
@@ -1220,6 +1225,7 @@ def score_episode_by_rubric(
             called_procedures=int(sc.get('called_procedures_count') or len(sc.get('calledProcedures') or ())),
             sanity_regressed=bool(sc.get('sanity_regressed', False)),
             transfer_passed=sc.get('transfer_passed'),
+            transfer_architect_admitted=bool(sc.get('transfer_architect_admitted', False)),
             timed_out=is_to,
             truncated=any_truncated,
             critical_failure=crit,

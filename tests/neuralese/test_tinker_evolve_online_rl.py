@@ -1030,3 +1030,28 @@ def test_build_grpo_datums_merges_exact_prefix_chains_and_respects_opt_out():
     datums_raw, stats_raw = tn.build_grpo_datums(rows, loss_fn='gspo', merge_prefix_chains=False)
     assert stats_raw['turns_merged'] == 0
     assert len(datums_raw) == 5
+
+
+def test_score_evolve_architect_credits_verified_task2_transfer_repair():
+    # Task 1 failed, Task 2 had a verified admitted Architect repair -> partial end-to-end credit (0.625).
+    sc_t2 = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=False,
+        architect_intervened=True,
+        architect_admitted=False,
+        transfer_passed=True,
+        transfer_architect_admitted=True,
+    )
+    assert sc_t2.reward == pytest.approx(0.625)
+    assert sc_t2.passed is False
+
+    # Task 1 failed, Task 2 passed WITHOUT any admitted Architect repair -> still 0.0 (no free credit).
+    sc_unadmitted = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=False,
+        architect_intervened=False,
+        architect_admitted=False,
+        transfer_passed=True,
+        transfer_architect_admitted=False,
+    )
+    assert sc_unadmitted.reward == 0.0

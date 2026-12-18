@@ -3348,7 +3348,7 @@ def run_evolve_swe_group(
         )
         exec_rows = _read_evolve_jsonl_rows(attempt_out, 'executor_trajectories.jsonl', task_id)
         exec_row = _read_evolve_executor_row(attempt_out, task_id)
-        arch_rows = _read_evolve_jsonl_rows(attempt_out, 'architect_trajectories.jsonl', task_id)
+        arch_rows = _read_evolve_jsonl_rows(attempt_out, 'architect_trajectories.jsonl', None)
         kb_rows = _read_evolve_jsonl_rows(attempt_out, 'kb_curation_episodes.jsonl', None)
         stdout_summary = _parse_evolve_json_stdout(stdout_text)
         return {
@@ -3500,10 +3500,17 @@ def run_evolve_swe_group(
             provenance = {}
 
         transfer_passed: bool | None = None
+        transfer_architect_admitted = False
         if transfer_step_res is not None:
             transfer_passed = bool(transfer_step_res.get('finalPassed', transfer_step_res.get('initialPassed', False)))
+            transfer_architect_admitted = bool(transfer_step_res.get('architectAdmitted', False))
+        if not transfer_architect_admitted and transfer_task_id:
+            transfer_architect_admitted = any(
+                bool(ar.get('admitted')) and str(ar.get('taskId') or '') == transfer_task_id
+                for ar in arch_rows
+            )
 
-        if verified_kb_out is not None and kb_rows and (architect_admitted or raw_passed):
+        if verified_kb_out is not None and kb_rows and (architect_admitted or transfer_architect_admitted or raw_passed):
             _append_verified_evolve_kb(
                 kb_rows,
                 verified_kb_out,
@@ -3539,6 +3546,7 @@ def run_evolve_swe_group(
             'nested_child_calls': nested_child_calls,
             'applied_kb_count': len(applied_kb_ids),
             'transfer_passed': transfer_passed,
+            'transfer_architect_admitted': transfer_architect_admitted,
         }
         outcome, rubric_score = score_episode_by_rubric(
             eff_rubric,
