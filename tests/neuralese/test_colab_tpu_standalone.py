@@ -152,3 +152,16 @@ def test_cli_dry_run_and_keepalive_output(tmp_path: Path, capsys):
     cell_text = out_cell.read_text()
     assert 'import torch' not in cell_text
     ast.parse(cell_text)
+
+
+def test_gcs_project_resolution_from_adc_json(tmp_path: Path, monkeypatch):
+    from natlang_neuralese.train import disaggregated_rl as drl
+
+    for key in ('GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT', 'CLOUDSDK_CORE_PROJECT', 'GOOGLE_APPLICATION_CREDENTIALS'):
+        monkeypatch.delenv(key, raising=False)
+    adc = tmp_path / 'adc.json'
+    adc.write_text(json.dumps({'type': 'authorized_user', 'quota_project_id': 'demo-proj-123'}))
+    monkeypatch.setenv('GOOGLE_APPLICATION_CREDENTIALS', str(adc))
+    assert drl._resolve_gcs_project() == 'demo-proj-123'
+    monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'override-proj-456')
+    assert drl._resolve_gcs_project() == 'override-proj-456'

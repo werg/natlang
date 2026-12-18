@@ -2006,6 +2006,24 @@ def _default_gcs_cp_prefix() -> list[str]:
     raise FileNotFoundError('neither `gcloud` nor `gsutil` is installed in PATH for --gcs-sync-uri')
 
 
+def _resolve_gcs_project() -> str | None:
+    for env_key in ('GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT', 'CLOUDSDK_CORE_PROJECT'):
+        val = (os.environ.get(env_key) or '').strip()
+        if val:
+            return val
+    adc_path = (os.environ.get('GOOGLE_APPLICATION_CREDENTIALS') or '').strip()
+    if adc_path and Path(adc_path).is_file():
+        try:
+            payload = json.loads(Path(adc_path).read_text())
+            for key in ('quota_project_id', 'project_id'):
+                val = str(payload.get(key) or '').strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+    return None
+
+
 def _make_gcs_uploader(runner: Callable[[list[str]], Any] | None) -> Callable[[Path, str], None]:
     """Return a ``(src, gs_dst) -> None`` uploader preferring ADC ``google.cloud.storage`` when available."""
     if runner is not None:
@@ -2017,7 +2035,8 @@ def _make_gcs_uploader(runner: Callable[[list[str]], Any] | None) -> Callable[[P
         cp_prefix = _default_gcs_cp_prefix()
         return lambda src, dst: subprocess.run([*cp_prefix, str(src), dst], check=True, capture_output=True, text=True)
 
-    client = gcs_storage.Client()
+    project = _resolve_gcs_project()
+    client = gcs_storage.Client(project=project) if project else gcs_storage.Client()
 
     def _upload_sdk(src: Path, dst: str) -> None:
         remainder = dst[len('gs://'):]

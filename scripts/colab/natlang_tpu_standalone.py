@@ -67,8 +67,10 @@ class StandaloneConfig:
     host: str = DEFAULT_HOST
     remote_root: str = DEFAULT_REMOTE_ROOT
     checkpoint: str = '/content/natlang-work/checkpoints/start.pt'
+    checkpoint_sha256: str | None = None
     base: str = '/content/natlang-work/base-lfm3'
     exchange_dir: str | None = None
+    state_dir: str | None = None
     work_dir: str | None = None
     learner_listen: str = DEFAULT_LEARNER_LISTEN
     idle_actor_listen: str = DEFAULT_IDLE_ACTOR_LISTEN
@@ -179,6 +181,10 @@ def build_learner_command(cfg: StandaloneConfig, *, include_standalone_cmd: bool
         '--lr', str(float(cfg.lr)),
         '--resume',
     ]
+    if cfg.checkpoint_sha256:
+        cmd.extend(['--checkpoint-sha256', cfg.checkpoint_sha256])
+    if cfg.state_dir:
+        cmd.extend(['--state-dir', cfg.state_dir])
     if cfg.gcs_sync_uri:
         cmd.extend(['--gcs-sync-uri', cfg.gcs_sync_uri])
     if include_standalone_cmd:
@@ -192,11 +198,15 @@ def build_launch_script(cfg: StandaloneConfig) -> str:
     """Generate the VM shell script that starts ``tpu_rl_learner.py serve`` under ``natlang-env.sh``."""
     env_file = f'{cfg.remote_root.rstrip("/")}/natlang-env.sh'
     learner_cmd = shlex.join(build_learner_command(cfg, include_standalone_cmd=True))
+    mkdir_dirs = [cfg.resolved_exchange_dir, cfg.resolved_work_dir]
+    if cfg.state_dir:
+        mkdir_dirs.append(cfg.state_dir)
+    mkdir_args = ' '.join(shlex.quote(d) for d in mkdir_dirs)
     return (
         '#!/usr/bin/env bash\n'
         'set -euo pipefail\n'
         f'source {shlex.quote(env_file)}\n'
-        f'mkdir -p {shlex.quote(cfg.resolved_exchange_dir)} {shlex.quote(cfg.resolved_work_dir)}\n'
+        f'mkdir -p {mkdir_args}\n'
         f'exec {learner_cmd}\n'
     )
 
@@ -511,8 +521,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--host', default=DEFAULT_HOST, help=f'SSH alias of the Colab TPU VM (default: {DEFAULT_HOST})')
     p.add_argument('--remote-root', default=DEFAULT_REMOTE_ROOT)
     p.add_argument('--checkpoint', default='/content/natlang-work/checkpoints/start.pt')
+    p.add_argument('--checkpoint-sha256', default=None)
     p.add_argument('--base', default='/content/natlang-work/base-lfm3')
     p.add_argument('--exchange-dir', default=None)
+    p.add_argument('--state-dir', default=None)
     p.add_argument('--work-dir', default=None)
     p.add_argument('--learner-listen', default=DEFAULT_LEARNER_LISTEN)
     p.add_argument('--idle-actor-listen', default=DEFAULT_IDLE_ACTOR_LISTEN)
@@ -547,8 +559,10 @@ def config_from_args(args: argparse.Namespace) -> StandaloneConfig:
         host=args.host,
         remote_root=args.remote_root,
         checkpoint=args.checkpoint,
+        checkpoint_sha256=args.checkpoint_sha256,
         base=args.base,
         exchange_dir=args.exchange_dir,
+        state_dir=args.state_dir,
         work_dir=args.work_dir,
         learner_listen=args.learner_listen,
         idle_actor_listen=args.idle_actor_listen,
