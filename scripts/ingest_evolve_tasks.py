@@ -198,9 +198,25 @@ _SUBPROC_BINARY_TO_PKG = {
     'go': 'golang-go',
     'rustc': 'rustc',
     'cargo': 'cargo',
+    'dotnet': 'dotnet-sdk',
+    'pwsh': 'powershell',
+    'powershell': 'powershell',
+    'mono': 'mono-runtime',
+    'mcs': 'mono-mcs',
+    'rscript': 'r-base-core',
+    'ruby': 'ruby',
     'docker': 'docker.io',
     'systemctl': 'systemd',
 }
+_EXTERNAL_INSTALLER_RE = re.compile(
+    r'(?:dotnet-install\.sh|rustup\.rs|packages\.microsoft\.com|get\.docker\.com|'
+    r'raw\.githubusercontent\.com/nvm-sh|install-powershell|sdkman\.io)',
+    re.I,
+)
+_MISSING_RUNTIME_PROMPT_PATTERNS = (
+    ('dotnet-sdk', re.compile(r'(?:\bdotnet\s+(?:build|run|test|restore|new)\b|\.csproj\b|\bASP\.NET\b|\bT4\s+template\b|\.tt\b)', re.I)),
+    ('powershell', re.compile(r'(?:\bpwsh\b|\bpowershell\b|\.ps1\b)', re.I)),
+)
 
 
 def query_docker_image_packages(image: str) -> set[str]:
@@ -254,6 +270,11 @@ def detect_offline_sandbox_incompatibility(
         return net_reason
 
     pkgs = installed_packages or set()
+    # 0. Check for non-uv external runtime/SDK installers in tests/test.sh (e.g. dotnet-install.sh).
+    ext_inst = _EXTERNAL_INSTALLER_RE.search(test_sh)
+    if ext_inst:
+        return f'external_test_installer:{ext_inst.group(0).lower()}'
+
     # 1. Check extra apt-get packages requested by tests/test.sh (beyond curl/uv bootstrap).
     for pkg in _extract_apt_install_packages(test_sh):
         if pkg in _APT_BOOTSTRAP_ALLOWLIST:
@@ -277,7 +298,14 @@ def detect_offline_sandbox_incompatibility(
                 if pkg not in pkgs and not any(p.startswith(f'{pkg}-') for p in pkgs):
                     return f'missing_test_binary:{binary}'
 
-    # 3. Reject prompts that explicitly require installing unavailable OS packages via apt-get.
+    # 3. Reject prompts that explicitly require installing unavailable OS packages via apt-get
+    #    or targeting language runtimes absent from the container image (e.g. .NET/PowerShell).
+    if pkgs:
+        for req_pkg, pat in _MISSING_RUNTIME_PROMPT_PATTERNS:
+            if (pat.search(instruction) or pat.search(test_code)) and not any(
+                p == req_pkg or p.startswith(f'{req_pkg}-') for p in pkgs
+            ):
+                return f'missing_runtime:{req_pkg}'
     if pkgs and re.search(r'\bapt(?:-get)?\s+install\b', instruction, re.I):
         for pkg in _extract_apt_install_packages(instruction):
             if pkg in _APT_BOOTSTRAP_ALLOWLIST:

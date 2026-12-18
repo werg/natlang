@@ -3222,6 +3222,7 @@ export class NativeToolAgent {
     // is also stuck (e.g. missing binary / uid error): the sixth identical tool-error in a row ends the call cleanly.
     let repeatedFailure = '', repeatedFailures = 0;
     let repeatedError = '', repeatedErrors = 0;
+    let repeatedOk = '', repeatedOks = 0;
     const failureSignature = (callList: readonly [string, Record<string, unknown>][], failureText: string): string => {
       if (failureText.includes('No tool output was cut off') && callList.some(([name]) => name === 'read_page'))
         return `read_page:no-cutoff\n${failureText}`;
@@ -3255,7 +3256,7 @@ export class NativeToolAgent {
         remaining_subproblem: 'Complete the current invocation without repeating failed actions or completed effects.' };
       const failure = switchModel(report);
       if (failure) return failure;
-      repeatedFailure = ''; repeatedFailures = 0; repeatedError = ''; repeatedErrors = 0;
+      repeatedFailure = ''; repeatedFailures = 0; repeatedError = ''; repeatedErrors = 0; repeatedOk = ''; repeatedOks = 0;
       messages.push({ role: 'user', content: `The previous actor made no progress. Continue this invocation from its existing scope and transcript. ${JSON.stringify(report)}` });
       return undefined;
     };
@@ -3756,7 +3757,7 @@ export class NativeToolAgent {
         messages.push({ role: 'assistant', content: replyText(response), tool_calls: raw.slice(0, 1), ...thought(response.reasoning) },
           { role: 'tool', tool_call_id: String(raw[0]!.id), content: action.text });
         if (action.kind !== 'ok') return action.text;
-        repeatedFailure = ''; repeatedFailures = 0; repeatedError = ''; repeatedErrors = 0;
+        repeatedFailure = ''; repeatedFailures = 0; repeatedError = ''; repeatedErrors = 0; repeatedOk = ''; repeatedOks = 0;
         continue;
       }
       const results: NativeResult[] = [];
@@ -3860,12 +3861,27 @@ export class NativeToolAgent {
       // A rejected or errored tool call is reported back to the model like a failed eval, within the same repair budget.
       const failed = results.find(result => ['error', 'rejected', 'refused'].includes(result.kind));
       if (failed) {
+        repeatedOk = ''; repeatedOks = 0;
         const repeated = stuck(failureSignature(calls, failed.text));
         if (repeated) { const failure = handoffStuck(repeated); if (failure) return failure; continue; }
         if (++failureRepairs > (repairLimit ?? Infinity)) return `repair limit reached: ${failed.text}`;
         continue;
       }
       if (results.at(-1)?.kind === 'completed') return;
+      if (calls.length > 0 && results.every(result => result.kind === 'ok')) {
+        const okSig = `${JSON.stringify(calls)}\n${results.map(r => r.text.slice(0, 400)).join('\n')}`;
+        repeatedOks = okSig === repeatedOk ? repeatedOks + 1 : 0; repeatedOk = okSig;
+        if (repeatedOks >= 4) {
+          session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
+            reason: 'repeated_failed_action', evidence: 'five_identical_tool_calls_with_identical_outputs' });
+          const msg = `model_incomplete: repeated_failed_action (the exact same tool call returned the exact same output 5 times in a row: ${okSig.slice(0, 200)})`;
+          const failure = handoffStuck(msg);
+          if (failure) return failure;
+          continue;
+        }
+      } else {
+        repeatedOk = ''; repeatedOks = 0;
+      }
     }
   }
 }
