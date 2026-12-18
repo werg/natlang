@@ -3224,9 +3224,10 @@ export class NativeToolAgent {
     let repeatedError = '', repeatedErrors = 0;
     const recentTurnSigs: string[] = [];
     const failureSignature = (callList: readonly [string, Record<string, unknown>][], failureText: string): string => {
-      if (failureText.includes('No tool output was cut off') && callList.some(([name]) => name === 'read_page'))
-        return `read_page:no-cutoff\n${failureText}`;
-      return `${JSON.stringify(callList)}\n${failureText}`;
+      const normalized = failureText.replace(/\b\d+\s+times\b/gi, 'N times');
+      if (normalized.includes('No tool output was cut off') && callList.some(([name]) => name === 'read_page'))
+        return `read_page:no-cutoff\n${normalized}`;
+      return `${JSON.stringify(callList)}\n${normalized}`;
     };
     const errorOnlySignature = (signature: string): string => {
       const nl = signature.indexOf('\n');
@@ -3237,10 +3238,19 @@ export class NativeToolAgent {
       repeatedFailures = signature === repeatedFailure ? repeatedFailures + 1 : 0; repeatedFailure = signature;
       const errSig = errorOnlySignature(signature);
       repeatedErrors = errSig && errSig === repeatedError ? repeatedErrors + 1 : 0; repeatedError = errSig;
+      recentTurnSigs.push(signature.slice(0, 500));
+      if (recentTurnSigs.length > 16) recentTurnSigs.shift();
+      let winHits = 0;
+      for (const s of recentTurnSigs) if (s === signature.slice(0, 500)) winHits++;
       if (repeatedFailures >= 3) {
         session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
           reason: 'repeated_failed_action', evidence: 'four_identical_actions_with_identical_failures' });
         return `model_incomplete: repeated_failed_action (the same action failed the same way 4 times in a row: ${signature.slice(signature.indexOf('\n') + 1, signature.indexOf('\n') + 241)})`;
+      }
+      if (winHits >= 5) {
+        session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
+          reason: 'repeated_failed_action', evidence: 'five_identical_failures_in_recent_window' });
+        return `model_incomplete: repeated_failed_action (cyclic failure repeated ${winHits} times within the last ${recentTurnSigs.length} turns: ${errSig})`;
       }
       if (repeatedErrors >= 5) {
         session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,

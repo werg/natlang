@@ -403,7 +403,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       repeatCounts.set(key, next);
       if (next >= 3) {
         throw new Error(
-          `Loop detected: you already ran ${toolLabel} ${next} times with no workspace changes; write/edit the required artifact, change your command, or return your summary now.`,
+          `Loop detected: you already ran ${toolLabel} repeatedly with no workspace changes; write/edit the required artifact, change your command, or return your summary now.`,
         );
       }
     };
