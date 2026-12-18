@@ -1867,3 +1867,20 @@ def test_extract_bare_and_fallback_tool_calls_repair_missing_trailing_brace():
     calls_t, rem_t = trl._extract_bare_tool_calls_from_text(mid_string_trunc)
     assert calls_t == []
     assert rem_t == mid_string_trunc
+
+
+def test_load_extra_rubric_tasks_drops_non_train_splits(tmp_path):
+    p = tmp_path / 'cases.jsonl'
+    p.write_text(
+        '\n'.join([
+            json.dumps({'id': 't_train', 'split': 'train', 'prompt': 'ok'}),
+            json.dumps({'id': 't_none', 'prompt': 'ok'}),
+            json.dumps({'id': 't_conf', 'split': 'confirmation', 'prompt': 'nope'}),
+            json.dumps({'id': 't_held', 'split': 'held', 'prompt': 'nope'}),
+            json.dumps({'id': 't_dev', 'split': 'dev', 'prompt': 'nope'}),
+        ]) + '\n',
+        encoding='utf-8',
+    )
+    loaded = trl.load_extra_rubric_tasks([str(p)], excluded=frozenset(), rubric_kind='repo_swe', seed=7)
+    ids = {r['id'] for r in loaded}
+    assert ids == {'t_train', 't_none'}

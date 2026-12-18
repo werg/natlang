@@ -1545,6 +1545,9 @@ def load_extra_rubric_tasks(
     for raw in iter_jsonl_rows(paths):
         if _row_or_nested_is_held(raw, excluded):
             continue
+        split_val = raw.get('split')
+        if split_val is not None and str(split_val).strip().lower() not in ('', 'train'):
+            continue
         item = dict(raw)
         item.setdefault('rubric_kind', rubric_kind)
         if not item.get('id'):
@@ -1580,7 +1583,11 @@ def load_rl_task_queue(
         explore_order='family',
     )
     loaded_tasks, _excluded_count = grpo_mod.load_tasks(args_stub)
-    tasks = [r for r in loaded_tasks if not _row_or_nested_is_held(r, excluded)]
+    tasks = [
+        r for r in loaded_tasks
+        if not _row_or_nested_is_held(r, excluded)
+        and (r.get('split') is None or str(r.get('split')).strip().lower() in ('', 'train'))
+    ]
     rates: dict[str, Any] = {}
     if student_rates_path and Path(student_rates_path).is_file():
         rates = json.loads(Path(student_rates_path).read_text(encoding='utf-8'))
