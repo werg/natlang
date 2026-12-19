@@ -4604,7 +4604,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--evolve-architect-rounds', type=int, default=1,
                    help='Architect rounds per attempt in evolve_architect end-to-end RL (default 1)')
     p.add_argument('--evolve-transfer-pairs', action='store_true', default=False,
-                   help='Pair each evolve_architect (or evolve_swe) task with a same-tag sibling task in the same '
+                   help='Pair each evolve_architect task with a same-tag sibling task in the same '
                         'isolated domain copy to measure and reward cross-task KB/codebase transfer')
     p.add_argument('--evolve-weights', default=None,
                    help='Optional program weights / LoRA / soft-state directory passed via --weights to evolve run')
@@ -5271,7 +5271,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                             evolve_extra,
                             seed=int(args.seed) + step * 31 + idx,
                         )
-                        if (bool(getattr(args, 'evolve_transfer_pairs', False)) and r_kind in ('evolve_swe', 'evolve_architect'))
+                        if (bool(getattr(args, 'evolve_transfer_pairs', False)) and r_kind == 'evolve_architect')
                         else None
                     ),
                     evolve_weights=getattr(args, 'evolve_weights', None),
