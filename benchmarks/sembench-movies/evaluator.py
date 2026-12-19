@@ -177,12 +177,14 @@ def _eval_single_agg(
     def first_num(row: Mapping[str, Any], cols: Sequence[str]) -> float | None:
         for c in cols:
             v = row.get(c)
-            if v is None or v == "":
+            if v is None or v == "" or isinstance(v, bool):
                 continue
             try:
-                return float(v)
+                f = float(v)
             except (ValueError, TypeError):
                 continue
+            if math.isfinite(f):
+                return f
         return None
 
     pred = first_num(sys_rows[0], sys_cols)
@@ -253,11 +255,13 @@ def _eval_sentiment_counts(
         out: dict[str, float] = {}
         for r in rows:
             k, v = r.get(cols[0]), r.get(cols[1])
-            if k not in (None, "") and v not in (None, ""):
+            if k not in (None, "") and v not in (None, "") and not isinstance(v, bool):
                 try:
-                    out[str(k).strip().upper()] = float(v)
+                    f = float(v)
                 except (ValueError, TypeError):
                     continue
+                if math.isfinite(f):
+                    out[str(k).strip().upper()] = f
         return out
 
     sys_map = to_map(sys_rows, sys_cols)
@@ -357,11 +361,13 @@ def _eval_ranking(
         out: dict[str, float] = {}
         for r in rows:
             k, v = r.get(cols[0]), r.get(cols[1])
-            if k not in (None, "") and v not in (None, ""):
+            if k not in (None, "") and v not in (None, "") and not isinstance(v, bool):
                 try:
-                    out[str(k)] = float(v)
+                    f = float(v)
                 except (ValueError, TypeError):
                     continue
+                if math.isfinite(f):
+                    out[str(k)] = f
         return out
 
     sys_map = to_scores(sys_rows, sys_cols)

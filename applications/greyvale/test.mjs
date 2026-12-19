@@ -1844,3 +1844,40 @@ test('the frontier harness routes school meetings through consent and two separa
   assert.equal(field(s).readings[0].practice, 'I would wait.')
   assert.ok(s.mira.lessons.at(-1).includes(book.verse))
 })
+
+test('retired names from the old turn model teach their replacements in one sentence', async () => {
+  for (const [code, pattern] of [
+    ['void ctx.intentions', /ctx\.intentions is gone\..*ctx\.state/],
+    ['void ctx.receivers', /ctx\.receivers is gone\..*ctx\.visible/],
+    ['await this.intend("x", {}, {})', /this\.intend is gone\..*remind/],
+    ['await this.resumeIn(2, {})', /this\.resumeIn is gone\..*wait/],
+  ]) {
+    const s = yard()
+    const a = named(s, 'pip')
+    a.routine = code
+    const life = createLife(s)
+    try {
+      await life.advance(0.6)
+      assert.match(a.fault ?? '', pattern)
+    } finally {
+      await life.close()
+    }
+  }
+})
+
+test('approaching another person while inside a building is neither granted nor allowed to hang', async () => {
+  const s = yard()
+  const a = named(s, 'pip')
+  const b = named(s, 'oak')
+  const hall = s.fixtures.find((o) => o.at === 'keep' && o.building)
+  a.at = b.at = 'keep'
+  a.inside = b.inside = hall.id
+  const v = scene(s, a)
+  const seen = v.visible.find((p) => p.id === b.id)
+  assert.ok(seen, 'both people inside the same building see each other')
+  assert.equal(seen.grants.approach, undefined, 'approach is not granted while inside')
+  assert.ok(seen.grants.tell, 'tell remains granted while inside')
+  const { begin } = await import('./deeds.mjs')
+  const out = await begin(s, a, 'approach', [b.id])
+  assert.deepEqual(out, { ok: false, reason: 'Leave the building first.' })
+})

@@ -408,7 +408,7 @@ export async function runMovieQuery(
           movieId,
           movieScore: Math.round((sum / count) * 100) / 100,
         }))
-        .sort((a, b) => b.movieScore - a.movieScore || a.movieId.localeCompare(b.movieId));
+        .sort((a, b) => b.movieScore - a.movieScore || (a.movieId < b.movieId ? -1 : a.movieId > b.movieId ? 1 : 0));
       break;
     }
     default:

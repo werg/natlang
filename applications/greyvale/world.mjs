@@ -592,8 +592,12 @@ export function scene(s, a) {
               'write',
             ]
           : local(b)
-            ? ['approach', 'tell']
-            : ['approach'],
+            ? a.inside
+              ? ['tell']
+              : ['approach', 'tell']
+            : a.inside
+              ? []
+              : ['approach'],
       ),
     ),
     bells: s.bells,

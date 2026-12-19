@@ -40,6 +40,12 @@ function guest(me, kind) {
     watch: 'Time is counted in hours: ctx.hour, and ctx.untilBell seconds until this hour’s contest.',
     beat: 'Time is counted in hours: ctx.hour, and ctx.untilBell seconds until this hour’s contest.',
     steps: 'Use ctx.roads[ctx.here] for the neighbouring places, or await this.travelTo(place) for any mapped place.',
+    intentions: 'Store pending goals in ctx.state or await your next action directly.',
+    receivers: 'Use ctx.visible for people beside you.',
+  }
+  const goneMethods = {
+    intend: 'Await your actions directly, or use this.remind(seconds, text) and onTimer.',
+    resumeIn: 'Use await this.wait(seconds) or this.remind(seconds, text).',
   }
   const decide = me.decide
   me.decide = async (...args) => {
@@ -142,6 +148,10 @@ function guest(me, kind) {
         const page = body(by, practised ?? event, (k) => (k === 'verse' ? 'verse/' + id : id + '/' + k))
         return pages[id].call(page, practised ?? { name: 'practice', hour: now().hour })
       }
+      for (const [m, hint] of Object.entries(goneMethods))
+        self[m] = () => {
+          throw new Error('this.' + m + ' is gone. ' + hint)
+        }
     }
     if (kind === 'workshop') {
       self.dry = () => me.__dry(event?.visitorId)

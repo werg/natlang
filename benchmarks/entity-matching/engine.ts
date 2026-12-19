@@ -33,7 +33,6 @@ import { CorrectionMemory, selectTrainingCorrections } from './adaptation.js';
 import { evaluateBlocking, extractSkuTokens, jaccardSimilarity, normalizeTokens } from './blocking.js';
 import {
   assertZeroLeakage,
-  filterLeakageFreeAdaptationPool,
   loadDataset,
   selectEvaluationPairs,
 } from './datasets.js';
@@ -916,6 +915,28 @@ export function parseBenchmarkCliArgs(argv: readonly string[]): BenchmarkRunOpti
   const maxPairsRaw = getFlag('--max-pairs');
   const scriptedModel = getFlag('--scripted-model') as ScriptedModelKind | undefined;
 
+  const parseIntFlag = (flag: string, fallback: number, min = 0): number => {
+    const raw = getFlag(flag);
+    if (raw === undefined) return fallback;
+    const val = Number.parseInt(raw, 10);
+    if (!Number.isInteger(val) || val < min) {
+      throw new Error(`Invalid ${flag} "${raw}". Expected an integer >= ${min}.`);
+    }
+    return val;
+  };
+  const parseFloatFlag = (flag: string, fallback: number, min = 0): number => {
+    const raw = getFlag(flag);
+    if (raw === undefined) return fallback;
+    const val = Number.parseFloat(raw);
+    if (!Number.isFinite(val) || val < min) {
+      throw new Error(`Invalid ${flag} "${raw}". Expected a finite number >= ${min}.`);
+    }
+    return val;
+  };
+  const maxPairs = maxPairsRaw !== undefined ? parseIntFlag('--max-pairs', 0, 1) : null;
+  const inputPriceRaw = getFlag('--input-price-per-m');
+  const outputPriceRaw = getFlag('--output-price-per-m');
+
   return {
     dataset,
     ...(adaptDatasetRaw ? { adaptDataset: adaptDatasetRaw } : {}),
@@ -930,15 +951,15 @@ export function parseBenchmarkCliArgs(argv: readonly string[]): BenchmarkRunOpti
     ...(getFlag('--profile') ? { profile: getFlag('--profile') } : {}),
     ...(scriptedModel ? { scriptedModel } : {}),
     ...(getFlag('--adaptation') ? { adaptationArtifactPath: getFlag('--adaptation') } : {}),
-    maxPairs: maxPairsRaw !== undefined ? Number.parseInt(maxPairsRaw, 10) : null,
+    maxPairs,
     blocking: !hasFlag('--no-blocking'),
-    concurrency: getFlag('--concurrency') ? Number.parseInt(getFlag('--concurrency')!, 10) : 8,
-    topKExamples: getFlag('--top-k-examples') ? Number.parseInt(getFlag('--top-k-examples')!, 10) : 4,
-    seed: getFlag('--seed') ? Number.parseInt(getFlag('--seed')!, 10) : 42,
-    temperature: getFlag('--temperature') ? Number.parseFloat(getFlag('--temperature')!) : 0,
-    decisionSamples: getFlag('--decision-samples') ? Number.parseInt(getFlag('--decision-samples')!, 10) : 0,
-    ...(getFlag('--input-price-per-m') ? { inputPricePerMillion: Number.parseFloat(getFlag('--input-price-per-m')!) } : {}),
-    ...(getFlag('--output-price-per-m') ? { outputPricePerMillion: Number.parseFloat(getFlag('--output-price-per-m')!) } : {}),
+    concurrency: parseIntFlag('--concurrency', 8, 1),
+    topKExamples: parseIntFlag('--top-k-examples', 4, 0),
+    seed: parseIntFlag('--seed', 42, 0),
+    temperature: parseFloatFlag('--temperature', 0, 0),
+    decisionSamples: parseIntFlag('--decision-samples', 0, 0),
+    ...(inputPriceRaw !== undefined ? { inputPricePerMillion: parseFloatFlag('--input-price-per-m', 0, 0) } : {}),
+    ...(outputPriceRaw !== undefined ? { outputPricePerMillion: parseFloatFlag('--output-price-per-m', 0, 0) } : {}),
     ...(getFlag('--out') ? { outPath: getFlag('--out') } : {}),
     ...(getFlag('--save-predictions') ? { savePredictionsPath: getFlag('--save-predictions') } : {}),
     quiet: hasFlag('--quiet'),

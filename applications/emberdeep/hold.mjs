@@ -39,7 +39,7 @@ export const kinds = {
     return answer
   },
   hear: (tier, { words, names }) => decided(tier, fns.hear, [words, names]),
-  whom: (tier, { words, names }) => decided(tier, fns.whom.among([...names, 'everyone']), [words]),
+  whom: (tier, { words, names }) => decided(tier, fns.whom.among([...new Set([...names, 'everyone'])]), [words]),
   mark: (tier, { words, landmarks }) => tier.runtime.run(() => fns.mark(words, landmarks)),
   review: (tier, { dwarf, report, orders }) => decided(tier, fns.review, [dwarf, report, orders]),
   steward: (tier, { census }) => tier.runtime.run(() => fns.steward(census)),
@@ -168,6 +168,7 @@ function settle(s, key, outcome, mind) {
     return
   }
   if (kind === 'charter') {
+    if (d.writing !== key) return
     d.writing = null
     const result = outcome.answer
     if (outcome.error || !result?.ok) {
@@ -191,7 +192,7 @@ function settle(s, key, outcome, mind) {
 
 export function rewrite(s, d, mind, priority, reason) {
   if (!d || d.dead || mind.offline || d.writing) return
-  const key = `charter:${d.id}:${s.t}`
+  const key = `charter:${d.id}:${s.t}:${(s.rewrote = (s.rewrote ?? 0) + 1)}`
   d.writing = key
   d.writingReason = reason
   const orders = [...s.orders, ...d.orders].sort((a, b) => a.t - b.t).map((o) => o.text)
@@ -256,6 +257,7 @@ export async function hear(s, words, mind, cursor) {
     const n = markRect(s, r.x0, r.y0, r.x1, r.y1) + markTunnel(s, r.cx, r.cy)
     return { kind: 'dig', text: n ? `${n} tiles marked ${place.direction === 'here' ? 'at' : place.direction + ' of'} ${place.landmark}.` : 'There is no rock to dig there.', at: [r.cx, r.cy] }
   }
+  if (!alive.length) return { kind: 'unheard', text: 'No dwarf is left to hear you.' }
   const who = (await scheduler.run('whom', { words, names })).value
   const target = alive.find((d) => d.name.startsWith(who + ' ') || d.name === who)
   if (route === 'order') {
@@ -271,6 +273,7 @@ export async function hear(s, words, mind, cursor) {
     return { kind: 'order', text: target ? `${target.name} takes the order.` : 'The whole hold takes the order.' }
   }
   const d = target ?? alive[0]
+  if (!d) return { kind: 'unheard', text: 'No dwarf is left to answer.' }
   const answer = await scheduler.run('answer', {
     dwarf: card(d),
     doing: d.pondering ? 'pondering: ' + d.pondering.question : d.job?.do ?? 'idle',

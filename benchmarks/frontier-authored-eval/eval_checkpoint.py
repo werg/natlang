@@ -751,7 +751,9 @@ def evaluate_pack(
         **git_info(repo_root),
     }
 
-    if baseline_receipt_path is not None and baseline_receipt_path.is_file():
+    if baseline_receipt_path is not None:
+        if not baseline_receipt_path.is_file():
+            raise FileNotFoundError(f"Baseline receipt not found: {baseline_receipt_path}")
         baseline_data = load_json(baseline_receipt_path)
         receipt["baseline_comparison"] = compare_against_baseline(receipt, baseline_data)
 

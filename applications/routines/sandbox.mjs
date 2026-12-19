@@ -251,10 +251,11 @@ export async function createActor(body, { methods, call, onError = () => {}, nam
       ticks = 0
       const r = cx.evalCode(code)
       if (r.error) {
+        const runaway = ticks > steps
         const e = cx.dump(r.error)
         r.error.dispose()
-        drain()
-        throw Error(ticks > steps ? RUNAWAY : explain(e, false))
+        if (!runaway) drain()
+        throw Error(runaway ? RUNAWAY : explain(e, false))
       }
       const value = cx.dump(r.value)
       if (r.value.alive) r.value.dispose()
@@ -264,7 +265,12 @@ export async function createActor(body, { methods, call, onError = () => {}, nam
       if (--depth === 0 && doomed && !disposed) free()
     }
   }
-  evaluate(prelude)
+  try {
+    evaluate(prelude)
+  } catch (error) {
+    if (!disposed) free()
+    throw error
+  }
   return {
     /** Deliver an event to the listeners registered for it; returns how many there were. */
     emit: (event, payload) => evaluate(`__emit(${JSON.stringify(event)}, ${JSON.stringify(JSON.stringify(payload ?? null))})`),
@@ -272,7 +278,7 @@ export async function createActor(body, { methods, call, onError = () => {}, nam
     settle: (id, value) => evaluate(`__settle(${JSON.stringify(id)}, ${JSON.stringify(JSON.stringify(value ?? null))})`),
     listening: () => evaluate('__listening()'),
     /** Read a JSON value from inside the actor, e.g. its private state for a save. */
-    read: (expression) => evaluate(`JSON.parse(JSON.stringify(${expression}))`),
+    read: (expression) => evaluate(`JSON.parse(JSON.stringify((${expression}) ?? null))`),
     dispose() {
       if (disposed || doomed) return
       doomed = true
