@@ -43,7 +43,8 @@ def load_held_exclusions(manifest_paths: list[str] | None = None) -> tuple[set[s
     if reservations_path.is_file():
         data = json.loads(reservations_path.read_text(encoding='utf-8'))
         for rec in data.get('records', []):
-            if rec.get('split') in ('test', 'held', 'holdout', 'eval'):
+            rec_split = str(rec.get('split') or '').strip().lower()
+            if rec_split not in ('', 'train'):
                 if rec.get('id'):
                     ids.add(str(rec['id']))
                 for sid in rec.get('source_ids') or []:
@@ -593,6 +594,14 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
     allow_external_network = bool(getattr(args, 'allow_external_network', False))
     installed_packages = set() if allow_external_network else query_docker_image_packages(args.image)
     installed_python_packages = set() if allow_external_network else query_docker_python_packages(args.image)
+    if not allow_external_network and (not installed_packages or not installed_python_packages):
+        print(
+            f'[ingest_evolve_tasks] WARNING: docker image package probe returned empty '
+            f'(dpkg={len(installed_packages)}, py={len(installed_python_packages)}) for image={args.image!r}; '
+            'runtime/framework filtering may be incomplete.',
+            file=sys.stderr,
+            flush=True,
+        )
     for idx, tid in enumerate(task_ids):
         tdir = dl_dir / tid
         inst = tdir / 'instruction.md'
@@ -639,14 +648,7 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
 
         source_group = str(meta.get('source_url') or tid)
         if args.explicit_smoke_splits:
-            if tid in excluded or source_group in excluded:
-                split = 'holdout'
-            elif idx == len(task_ids) - 1:
-                split = 'holdout'
-            elif idx == len(task_ids) - 2:
-                split = 'sanity'
-            else:
-                split = 'train'
+            split = 'holdout' if (tid in excluded or source_group in excluded) else 'train'
         else:
             split = assign_group_split(source_group, tid, excluded, args.sanity_ratio, args.holdout_ratio)
 
@@ -669,6 +671,14 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
             }
         )
 
+    if args.explicit_smoke_splits and tasks:
+        # Assign final surviving tasks after offline-incompatibility filtering so skipped tail tasks
+        # never leave explicit smoke manifests without holdout/sanity splits.
+        if tasks[-1]['split'] != 'holdout':
+            tasks[-1]['split'] = 'holdout'
+        if len(tasks) >= 2 and tasks[-2]['split'] == 'train':
+            tasks[-2]['split'] = 'sanity'
+
     ensure_sanity_split(tasks, args.sanity_ratio)
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -690,13 +700,33 @@ def cmd_from_jsonl(args: argparse.Namespace) -> int:
             if not line.strip():
                 continue
             row = json.loads(line)
-            task_id = str(row['id'])
-            source_group = str(row.get('sourceGroup') or row.get('repo') or task_id)
-            explicit_split = row.get('split')
-            if task_id in excluded or source_group in excluded:
+            task_id = str(row.get('id') or row.get('task_id') or row.get('taskId') or '')
+            source_group = str(row.get('sourceGroup') or row.get('source_group') or row.get('repo') or task_id)
+            row_ids = {
+                str(x)
+                for x in (
+                    task_id,
+                    source_group,
+                    row.get('task_id'),
+                    row.get('taskId'),
+                    row.get('source_group'),
+                    row.get('sourceGroup'),
+                    *(row.get('source_groups') or ()),
+                    *(row.get('sourceGroups') or ()),
+                    *(row.get('source_ids') or ()),
+                )
+                if x
+            }
+            raw_split = row.get('split')
+            explicit_split = str(raw_split).strip().lower() if raw_split is not None else ''
+            if row_ids & excluded:
                 split = 'holdout'
             elif explicit_split in ('train', 'sanity', 'holdout'):
                 split = explicit_split
+            elif explicit_split:
+                # Fail-closed: any explicit non-train split (test, held, confirm, ctrl_val_pool, val, eval, etc.)
+                # must NEVER be reassigned into train!
+                split = 'holdout'
             else:
                 split = assign_group_split(source_group, task_id, excluded, args.sanity_ratio, args.holdout_ratio)
             row['domain'] = row.get('domain') or args.domain

@@ -119,6 +119,8 @@ class AttentionState:
 
     def fields(self):
         """Checkpoint inputs share a long prefix rather than copying it per token."""
+        if self.valid_len is not None:
+            return self.k, self.v
         if self.prefix_k is None:
             return self.tail_k, self.tail_v
         return self.prefix_k, self.prefix_v, self.tail_k, self.tail_v
@@ -163,7 +165,7 @@ def append_kv(prev: AttentionState | None, k_new: torch.Tensor, v_new: torch.Ten
         # Attention still sees identical materialized K/V; gradients accumulate
         # into the shared prefix and every generated suffix without detaching.
         if prev.prefix_k is None:
-            return AttentionState(k_new, v_new, prefix_k=prev.tail_k, prefix_v=prev.tail_v)
+            return AttentionState(k_new, v_new, prefix_k=prev.k, prefix_v=prev.v)
         return AttentionState(torch.cat([prev.tail_k, k_new], 2), torch.cat([prev.tail_v, v_new], 2),
                               prefix_k=prev.prefix_k, prefix_v=prev.prefix_v)
     length = 0 if prev is None else prev.length

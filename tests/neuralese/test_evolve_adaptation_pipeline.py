@@ -208,3 +208,38 @@ def test_evolve_adaptation_pipeline_end_to_end(tmp_path: Path):
     assert priors['methods']['kb']['admissionRate'] == 1.0
     assert priors['methods']['prompt_refactor']['admissionRate'] == 0.0
     assert 'kb: 1/1 admitted' in priors['summary']
+
+
+def test_evolve_adaptation_pipeline_drops_unverified_retry_turns_fail_closed(tmp_path: Path):
+    run_dir = tmp_path / 'run_bad_retry'
+    run_dir.mkdir()
+    twin = {
+        'schema': 'natlang.opsd-evolve-twin/1',
+        'task_id': 'task_v',
+        'source_group': 'sg_v',
+        'domain': 'software-engineering',
+        'split': 'train',
+        'failed_attempt_id': 'att_f',
+        'verified_retry_attempt_id': 'att_r',
+        'answers_withheld': True,
+        'diagnostic_facts': [{'kind': 'attempt_feedback', 'text': 'exit 1'}],
+        'student_turns': [
+            {'turn_index': 0, 'verified': False, 'prompt': [], 'target': {}, 'prompt_token_ids': [1, 2], 'completion_token_ids': [3]},
+            {'turn_index': 1, 'verified': True, 'prompt': [], 'target': {}, 'prompt_token_ids': [1, 2], 'completion_token_ids': [4]},
+        ],
+        'verified_retry_turns': [
+            # Mislabelled verified=False inside verified_retry_turns MUST be dropped fail-closed!
+            {'turn_index': 0, 'verified': False, 'prompt': [], 'target': {}, 'prompt_token_ids': [5, 6], 'completion_token_ids': [7]},
+            {'turn_index': 1, 'verified': True, 'prompt': [], 'target': {}, 'prompt_token_ids': [5, 6], 'completion_token_ids': [8]},
+        ],
+    }
+    (run_dir / 'evolve-opsd-twins.jsonl').write_text(json.dumps(twin) + '\n', encoding='utf-8')
+    out_dir = tmp_path / 'out'
+    summary = build_evolve_adaptation_artifacts(run_dirs=[run_dir], out_dir=out_dir)
+    assert summary['counts']['opsd_failed_exact_calls'] == 1
+    assert summary['counts']['opsd_verified_retry_exact_calls'] == 1
+    rows = [json.loads(l) for l in (out_dir / 'opsd_privileged_calls.jsonl').read_text().splitlines() if l.strip()]
+    assert [(r['turn_index'], r['verified'], r['completion_ids']) for r in rows] == [
+        (0, False, [3]),
+        (1, True, [8]),
+    ]

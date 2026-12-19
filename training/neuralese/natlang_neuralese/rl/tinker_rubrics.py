@@ -1108,10 +1108,12 @@ def score_evolve_architect_rubric(
             arch_bonus += 0.07
 
     base_reward = lift + admitted_bonus + (transfer_bonus if (final_passed or architect_admitted) else 0.0) + arch_bonus
+    transfer_repair_credit = 0.0
     if base_reward <= 0.0 and transfer_passed is True and transfer_architect_admitted:
         # Verified 0->1 Architect repair admitted on the paired Task 2 inside a sequential episode:
         # earn partial end-to-end credit (0.625) strictly below solving Task 1 (>= 1.0) and above 0.0.
-        base_reward = 0.625
+        transfer_repair_credit = 0.625
+        base_reward = transfer_repair_credit
     elif base_reward <= 0.0 and architect_intervened and not changed_files:
         base_reward = 0.02
     return RubricScore(
@@ -1124,6 +1126,7 @@ def score_evolve_architect_rubric(
             'retry_lift': lift,
             'admitted': admitted_bonus,
             'transfer': transfer_bonus if (final_passed or architect_admitted) else 0.0,
+            'transfer_repair': transfer_repair_credit,
             'architecture': arch_bonus,
             'efficiency': eff if final_passed else 0.0,
         },
@@ -1424,7 +1427,15 @@ class TrajectoryRecorder:
         self.excluded_ids = excluded_ids
         self.model_id = str(model_id)
         self.provider = str(provider)
-        self.written = 0
+        existing = 0
+        if self.out_path.is_file():
+            try:
+                with self.out_path.open('r', encoding='utf-8', newline='\n') as fh:
+                    existing = sum(1 for ln in fh if ln.strip())
+            except OSError:
+                existing = 0
+        self.written = existing
+        self.session_written = 0
         self.skipped_held = 0
 
     def record_episode(
@@ -1517,6 +1528,7 @@ class TrajectoryRecorder:
         with self.out_path.open('a', encoding='utf-8') as fh:
             fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + '\n')
         self.written += 1
+        self.session_written += 1
         return True
 
 

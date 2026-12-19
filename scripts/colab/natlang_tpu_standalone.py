@@ -117,14 +117,33 @@ class StandaloneConfig:
         return f'http://{self.idle_actor_listen}'
 
 
+def _pool_archive_names(pools: Sequence[str | Path]) -> list[str]:
+    """Return collision-free basenames for staged pool files (preserves exact basename when unique)."""
+    raw_names = [Path(p).name for p in pools]
+    counts: dict[str, int] = {}
+    for name in raw_names:
+        counts[name] = counts.get(name, 0) + 1
+    out: list[str] = []
+    for idx, name in enumerate(raw_names):
+        if counts[name] > 1:
+            out.append(f'{idx:02d}-{name}')
+        else:
+            out.append(name)
+    return out
+
+
 def remote_pool_paths(cfg: StandaloneConfig) -> list[str]:
     """Map local or remote pool paths into their remote VM paths under ``resolved_pools_dir``."""
+    remote_prefix = cfg.remote_root.rstrip('/') + '/'
+    local_indices = [i for i, raw in enumerate(cfg.pools) if not raw.startswith(remote_prefix)]
+    local_names = _pool_archive_names([cfg.pools[i] for i in local_indices])
+    local_name_by_idx = dict(zip(local_indices, local_names))
     out: list[str] = []
-    for raw in cfg.pools:
-        if raw.startswith(cfg.remote_root.rstrip('/') + '/'):
+    for idx, raw in enumerate(cfg.pools):
+        if raw.startswith(remote_prefix):
             out.append(raw)
         else:
-            out.append(f'{cfg.resolved_pools_dir}/{Path(raw).name}')
+            out.append(f'{cfg.resolved_pools_dir}/{local_name_by_idx[idx]}')
     return out
 
 
@@ -449,11 +468,10 @@ def create_minimal_bundle(
             if src.exists():
                 tar.add(src, arcname=f'natlang/{rel}', filter=_bundle_exclude)
                 included_repo.append(rel)
-        for pool in pools:
-            pool_path = Path(pool)
-            if pool_path.is_file():
-                tar.add(pool_path, arcname=f'standalone-rl/pools/{pool_path.name}')
-                included_pools.append(str(pool_path))
+        existing_pools = [Path(pool) for pool in pools if Path(pool).is_file()]
+        for pool_path, arc_name in zip(existing_pools, _pool_archive_names(existing_pools)):
+            tar.add(pool_path, arcname=f'standalone-rl/pools/{arc_name}')
+            included_pools.append(str(pool_path))
     return {
         'bundle_path': str(out_path),
         'size_bytes': out_path.stat().st_size,

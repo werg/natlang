@@ -122,18 +122,43 @@ def _turn_triggered_syntax_or_check_error(tool_results_after_turn: Sequence[Mapp
     return False
 
 
+def _episode_is_held_or_non_train(
+    episode: Mapping[str, Any],
+    excluded: frozenset[str] = frozenset(),
+) -> bool:
+    """Fail-closed guard blocking non-train splits and held-v2/v3/v4 task/source IDs."""
+    split_val = episode.get('split')
+    if split_val is not None and str(split_val).strip().lower() not in ('', 'train', 'student_train'):
+        return True
+    if not excluded:
+        return False
+    for key in ('task_id', 'taskId', 'id', 'episode_id', 'workflow_id', 'source_group', 'sourceGroup', 'group'):
+        val = episode.get(key)
+        if val is not None and str(val) in excluded:
+            return True
+    for list_key in ('source_groups', 'sourceGroups', 'source_ids', 'sourceIds', 'task_ids', 'taskIds'):
+        vals = episode.get(list_key)
+        if isinstance(vals, (list, tuple, set)) and any(str(v) in excluded for v in vals if v):
+            return True
+    return False
+
+
 def extract_segments_from_trajectory(
     episode: Mapping[str, Any],
     *,
     min_val_score: float = 0.0,
+    excluded: frozenset[str] = frozenset(),
 ) -> list[SegmentedTurn]:
     """Split a verified winning trajectory into sanitized ``(h_t, a_t*)`` segments with repair hygiene.
 
+    - Enforces fail-closed train-split and held-out exclusion filtering.
     - Strips frontier reasoning from all messages in ``h_t``.
     - Keeps failed edits and diagnostics in ``h_t`` as context for subsequent turns.
     - Marks broken edit turns (whose immediate tool output reports a compile/edit rejection)
       with ``include_action_nll=False`` while marking subsequent recovery turns ``is_repair_turn=True``.
     """
+    if _episode_is_held_or_non_train(episode, excluded):
+        return []
     recorded = episode.get('schema') == 'natlang.rollout/1'
     if episode.get('timed_out') or episode.get('passed') is False or (recorded and episode.get('passed') is not True):
         return []
@@ -151,6 +176,15 @@ def extract_segments_from_trajectory(
     if recorded:
         # Recorder snapshots contain the prompt and one target. Concatenating prompts
         # would duplicate history and leak child observations into the parent.
+        meta = episode.get('metadata') if isinstance(episode.get('metadata'), Mapping) else {}
+        ep_key = str(meta.get('episode_key') or '').strip()
+        grp_id = str(meta.get('group_id') or '').strip()
+        if ep_key and grp_id and not ep_key.startswith(grp_id):
+            rec_ep_id = f'{grp_id}:{ep_key}'
+        elif ep_key:
+            rec_ep_id = ep_key
+        else:
+            rec_ep_id = episode_id
         turns = [t for t in episode['turns'] if t.get('invocation_role', 'root') == 'root'
                  and t.get('actor_role') != 'worker' and not t.get('is_decision_score')]
         segments = []
@@ -164,7 +198,7 @@ def extract_segments_from_trajectory(
                        and m.get('tool_call_id') in ids] if index+1 < len(turns) else []
             broken = bool(target.get('broken_edit_turn') or _turn_triggered_syntax_or_check_error(replies))
             segments.append(SegmentedTurn(
-                str((episode.get('metadata') or {}).get('episode_key') or episode_id), workflow_id, index,
+                rec_ep_id, workflow_id, index,
                 tuple(strip_reasoning_from_message(m) for m in turn['messages']),
                 tuple(dict(t) for t in turn.get('tools') or ()), strip_reasoning_from_message(target),
                 not broken, repair and not broken, val_score,
@@ -657,6 +691,8 @@ def run_segmented_distill_loop(
             deduped.append(seg)
     rng = random.Random(int(seed)) if int(seed) >= 0 else random.Random()
     consecutive_zero_updates = 0
+    last_updated_step = 0
+    last_saved_state_step = 0
 
     def _select_batch() -> list[SegmentedTurn]:
         eligible = [s for s in deduped if visits.get(segment_key(s), 0) < epoch_cap]
@@ -678,15 +714,33 @@ def run_segmented_distill_loop(
                 break
         return picked
 
+    def _save_final_state_if_needed() -> str | None:
+        nonlocal prev_state_path, last_saved_state_step
+        if int(save_every) <= 0 or last_updated_step <= last_saved_state_step:
+            return None
+        st_fut = training_client.save_state(f'seg-state-{last_updated_step:06d}')
+        final_path = (st_fut.result() if hasattr(st_fut, 'result') else st_fut).path
+        last_saved_state_step = last_updated_step
+        if prev_state_path and prev_state_path != final_path:
+            _prune(prev_state_path)
+        prev_state_path = final_path
+        for hrow in reversed(history):
+            if hrow.get('step') == last_updated_step:
+                hrow['state_path'] = final_path
+                break
+        return final_path
+
     for step in range(1, int(steps) + 1):
         batch = _select_batch()
         if not batch:
+            final_sp = _save_final_state_if_needed()
             stop_row = {
                 'event': 'max_epochs_exhausted',
                 'step': step,
                 'max_epochs': epoch_cap,
                 'segments_total': len(deduped),
                 'updated': False,
+                **({'state_path': final_sp} if final_sp else {}),
             }
             with metrics_path.open('a', encoding='utf-8') as fh:
                 fh.write(json.dumps(stop_row, sort_keys=True) + '\n')
@@ -760,6 +814,7 @@ def run_segmented_distill_loop(
         sampler_path = None
         state_path = None
         if step_res['updated']:
+            last_updated_step = step
             s_fut = training_client.save_weights_for_sampler(f'seg-step-{step:06d}')
             sampler_path = (s_fut.result() if hasattr(s_fut, 'result') else s_fut).path
             c_fut = service_client.create_sampling_client(model_path=sampler_path)
@@ -770,6 +825,7 @@ def run_segmented_distill_loop(
             if int(save_every) > 0 and (step % int(save_every) == 0 or step == int(steps)):
                 st_fut = training_client.save_state(f'seg-state-{step:06d}')
                 state_path = (st_fut.result() if hasattr(st_fut, 'result') else st_fut).path
+                last_saved_state_step = step
                 if prev_state_path and prev_state_path != state_path:
                     _prune(prev_state_path)
                 prev_state_path = state_path
@@ -798,33 +854,75 @@ def run_segmented_distill_loop(
         else:
             consecutive_zero_updates += 1
             if int(max_consecutive_zero_updates) > 0 and consecutive_zero_updates >= int(max_consecutive_zero_updates):
+                final_sp = _save_final_state_if_needed()
                 stop_row = {
                     'event': 'consecutive_zero_updates_stop',
                     'step': step,
                     'consecutive_zero_updates': consecutive_zero_updates,
                     'updated': False,
+                    **({'state_path': final_sp} if final_sp else {}),
                 }
                 with metrics_path.open('a', encoding='utf-8') as fh:
                     fh.write(json.dumps(stop_row, sort_keys=True) + '\n')
                 break
+    _save_final_state_if_needed()
     return history
 
 
-def load_segments_from_jsonl(path: Path, *, min_val_score: float = 0.0) -> list[SegmentedTurn]:
+def load_segments_from_jsonl(
+    path: Path,
+    *,
+    min_val_score: float = 0.0,
+    excluded: frozenset[str] = frozenset(),
+) -> list[SegmentedTurn]:
     segments: list[SegmentedTurn] = []
-    with path.open('r', encoding='utf-8') as fh:
+    with path.open('r', encoding='utf-8', newline='\n') as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
-            segments.extend(extract_segments_from_trajectory(json.loads(line), min_val_score=min_val_score))
+            segments.extend(
+                extract_segments_from_trajectory(
+                    json.loads(line),
+                    min_val_score=min_val_score,
+                    excluded=excluded,
+                )
+            )
     return segments
+
+
+def _load_distill_exclusions(
+    held_manifests: Sequence[str] = (),
+    extra_exclusions_path: Path | None = None,
+    *,
+    allow_unverified: bool = False,
+) -> frozenset[str]:
+    """Fail-closed union of held-v2/v3/v4 manifests, source-split reservations, and optional exclusions.json."""
+    scripts_dir = str(REPO / 'scripts')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        import convert_evolve_streams as ces
+        import ingest_evolve_tasks as iet
+
+        ids, _ = iet.load_held_exclusions(list(held_manifests) if held_manifests else None)
+        merged = set(str(x) for x in ids if x)
+        if extra_exclusions_path is not None:
+            merged.update(ces._load_extra_exclusions(Path(extra_exclusions_path)))
+        return frozenset(merged)
+    except Exception as exc:
+        if allow_unverified:
+            return frozenset()
+        raise RuntimeError(f'Refusing segmented distillation without verified held exclusions: {exc}') from exc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Stage 2 segmented teacher-likelihood warmup RL on Tinker.')
     parser.add_argument('--traces', type=Path, required=True, help='JSONL of winning multi-turn teacher traces')
     parser.add_argument('--min-val-score', type=float, default=0.5, help='Minimum episode val score to admit')
+    parser.add_argument('--held-manifest', action='append', default=[], help='Optional explicit held_eval manifest.json path(s)')
+    parser.add_argument('--exclusions', type=Path, default=None, help='Optional extra exclusions.json file')
+    parser.add_argument('--allow-unverified-held', action='store_true', default=False)
     parser.add_argument('--dry-run-audit', action='store_true', help='Audit extracted segments & repair masks without calling Tinker')
     parser.add_argument('--work', type=Path, default=Path('/tmp/tinker-segmented-distill'), help='Output work directory')
     parser.add_argument('--model', default=None, help='Tinker model identifier (defaults to TINKER_FREE_MODEL)')
@@ -850,7 +948,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help='Stop cleanly if this many consecutive steps produce zero kept segments (default: 5)')
     args = parser.parse_args(argv)
 
-    segs = load_segments_from_jsonl(args.traces, min_val_score=args.min_val_score)
+    excluded = _load_distill_exclusions(
+        args.held_manifest,
+        args.exclusions,
+        allow_unverified=bool(args.allow_unverified_held),
+    )
+    segs = load_segments_from_jsonl(args.traces, min_val_score=args.min_val_score, excluded=excluded)
     summary = {
         'segments_total': len(segs),
         'action_nll_included': sum(1 for s in segs if s.include_action_nll),

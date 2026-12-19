@@ -175,18 +175,23 @@ def load_held_exclusions(
         ) from exc
 
 
-def row_is_held(row: Mapping[str, Any], excluded: frozenset[str]) -> bool:
-    """Return True if a row's task ID, episode ID, or any source group intersects the held exclusion set."""
+def row_is_held(row: Mapping[str, Any], excluded: frozenset[str], *, check_split: bool = True) -> bool:
+    """Return True if a row carries a non-train split or its task/source identifiers intersect ``excluded``."""
+    if check_split:
+        for split_key in ('split', 'executor_split'):
+            split_val = row.get(split_key)
+            if split_val is not None and str(split_val).strip().lower() not in ('', 'train', 'student_train'):
+                return True
     if not excluded:
         return False
-    for key in ('task_id', 'id', 'case_id'):
+    for key in ('task_id', 'taskId', 'id', 'case_id', 'source_group', 'sourceGroup', 'group'):
         val = row.get(key)
         if val is not None and str(val) in excluded:
             return True
-    for list_key in ('source_groups', 'source_ids'):
+    for list_key in ('source_groups', 'sourceGroups', 'source_ids', 'sourceIds', 'task_ids', 'taskIds'):
         vals = row.get(list_key)
         if isinstance(vals, (list, tuple, set)):
-            if any(str(v) in excluded for v in vals):
+            if any(str(v) in excluded for v in vals if v):
                 return True
     return False
 
@@ -659,7 +664,15 @@ def build_grpo_datums(
         if len(prompt_ids) + len(comp_ids) > int(max_seq_len):
             stats['skipped_too_long'] = int(stats['skipped_too_long']) + 1
             continue
-        raw_reward = float(row.get('reward', 0.0))
+        try:
+            raw_reward = float(row.get('reward', 0.0))
+            clean_lps = [float(lp) for lp in comp_lps]
+        except (TypeError, ValueError):
+            stats['skipped_invalid'] = int(stats['skipped_invalid']) + 1
+            continue
+        if (not math.isfinite(raw_reward)) or any(not math.isfinite(lp) for lp in clean_lps):
+            stats['skipped_invalid'] = int(stats['skipped_invalid']) + 1
+            continue
         # Timed-out / truncated episodes can never earn positive credit (clamped <= 0.0), while preserving strictly
         # negative timeout penalties such as counterfactual_lift's -0.5 vs safe no-op SKIP (0.0).
         reward = min(0.0, raw_reward) if is_to else raw_reward
@@ -675,7 +688,7 @@ def build_grpo_datums(
             'episode_id': str(row.get('episode_id')) if row.get('episode_id') is not None else None,
             'prompt_ids': [int(t) for t in prompt_ids],
             'completion_ids': [int(t) for t in comp_ids],
-            'sampling_logprobs': [float(lp) for lp in comp_lps],
+            'sampling_logprobs': clean_lps,
             'reward': reward,
             'passed': passed_flag,
         })
@@ -748,7 +761,10 @@ def build_grpo_datums(
             for x in items
         ]
         ep_think_counts: dict[str, list[int]] = {}
-        for ekey, tmask in zip(item_keys, item_masks):
+        for ekey, x, tmask in zip(item_keys, items, item_masks):
+            is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
+            if (is_exec_case and not exec_valid) or ((not is_exec_case) and not ep_valid):
+                continue
             if tmask is None:
                 continue
             n_t = sum(1 for flag in tmask if flag)
@@ -808,13 +824,20 @@ def build_grpo_datums(
             p_ids = x['prompt_ids']
             c_ids = x['completion_ids']
             c_lps = x['sampling_logprobs']
+            chain_scope = (
+                (x.get('joint_role'), x.get('reward_scope'), x.get('executor_case_id'))
+                if str(loss_fn) == 'gspo'
+                else None
+            )
             merged_into_prev = False
             if merge_prefix_chains and pending_chains:
                 # Exact causal prefix-chain merge: if a prior turn from the same episode is a bit-for-bit
                 # prefix of this turn's prompt_ids and the combined sequence fits within max_seq_len,
                 # append the unmasked gap (tool/user tokens with adv=0, mask=0) + this completion.
+                # For GSPO, also keep distinct joint_role/reward_scope/executor_case_id chains separate so
+                # sequence_ratio_mask never mixes distinct advantage baselines.
                 for prev in reversed(pending_chains):
-                    if prev['ekey'] != ekey:
+                    if prev['ekey'] != ekey or prev['scope'] != chain_scope:
                         continue
                     prev_full = prev['full_ids']
                     n_prev = len(prev_full)
@@ -838,6 +861,7 @@ def build_grpo_datums(
                 pad_len = len(p_ids) - 1
                 pending_chains.append({
                     'ekey': ekey,
+                    'scope': chain_scope,
                     'full_ids': p_ids + c_ids,
                     'logprobs': [0.0] * pad_len + list(c_lps),
                     'advantages': [0.0] * pad_len + list(comp_adv),
