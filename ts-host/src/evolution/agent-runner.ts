@@ -1109,9 +1109,20 @@ export function createNatlangDomainArchitect(
             ),
           signal ? { signal } : undefined,
         );
-      } catch {
-        // If architect quiesces or fails after editing candidate files, return null so candidate is safely discarded.
-        return null;
+      } catch (err) {
+        // Architect quiesced or failed: surface burned tokens and failure reason while discarding candidate edits.
+        const failedStats = summarizeTraces(traces);
+        const failureReason = err instanceof Error ? err.message : String(err);
+        return {
+          actionKind: 'shared_package_edit',
+          architectModelId: acquired.modelId,
+          usedStrongerModel: config.isStrongerModel,
+          ...(failedStats.rootCallId ? { callId: failedStats.rootCallId } : {}),
+          ...(config.callStoreDir ? { callStoreDir: resolve(config.callStoreDir) } : {}),
+          architectTokens: failedStats.tokens,
+          failed: true,
+          failureReason,
+        };
       }
       const stats = summarizeTraces(traces);
       const trajectory = compactCaptures(capturedTurns) as Record<string, unknown>[];

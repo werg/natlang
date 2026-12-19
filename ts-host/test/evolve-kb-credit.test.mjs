@@ -248,3 +248,60 @@ test('ProjectKbStore.mergeFrom unions diverged stores, deduplicates, and honors 
     rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('runLivingEvolutionStep records warnings and burned tokens when architect fails or quiesces while discarding edits', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'natlang-evolve-arch-fail-'));
+  const work = mkdtempSync(join(tmpdir(), 'natlang-evolve-arch-fail-work-'));
+  try {
+    writeFileSync(join(work, 'README.md'), '# test repo\n');
+    execFileSync('git', ['init'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: work, stdio: 'ignore' });
+    mkdirSync(join(root, 'packages', 'lang-python'), { recursive: true });
+    writeFileSync(
+      join(root, 'packages', 'lang-python', 'package.json'),
+      JSON.stringify({ name: 'lang-python', version: '0.1.0', description: 'Python package', capabilities: ['python'] }, null, 2),
+    );
+    writeFileSync(join(root, 'packages', 'lang-python', 'playbook.md'), '# Original\n');
+
+    const res = await runLivingEvolutionStep({
+      domainRoot: root,
+      task: {
+        id: 'task-arch-fail',
+        domain: 'software-engineering',
+        split: 'train',
+        prompt: 'Fix failing python test.',
+        sourceDir: work,
+        sandbox: 'git',
+        verifierFn: async () => ({ passed: false, score: 0, exitCode: 1, stdout: '', stderr: 'failed', summary: 'fail', durationMs: 1 }),
+      },
+      executor: async () => ({ output: 'failed', actions: [], tokens: 120, turns: 2, modelId: 'student' }),
+      architect: async ({ candidateDomainRoot }) => {
+        // Mutate candidate domain before failing to confirm edits are discarded.
+        writeFileSync(join(candidateDomainRoot, 'packages', 'lang-python', 'playbook.md'), '# Corrupted\n');
+        return {
+          actionKind: 'shared_package_edit',
+          architectModelId: 'arch-test',
+          architectTokens: 4321,
+          failed: true,
+          failureReason: 'model_incomplete: repeated_failed_action',
+        };
+      },
+      maxArchitectRounds: 2,
+    });
+
+    assert.equal(res.architectIntervened, false);
+    assert.equal(res.architectAdmitted, false);
+    assert.equal(res.costs.architectTokens, 4321);
+    assert.ok(
+      res.warnings.some((w) => w.includes('architect round 1 failed: model_incomplete: repeated_failed_action')),
+      `expected failure warning, got: ${JSON.stringify(res.warnings)}`,
+    );
+    assert.equal(readFileSync(join(root, 'packages', 'lang-python', 'playbook.md'), 'utf8'), '# Original\n');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  }
+});

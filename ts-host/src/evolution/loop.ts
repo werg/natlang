@@ -126,6 +126,9 @@ export type ArchitectInterventionResult = {
   decisionSummary?: string;
   changedFiles?: string[];
   note?: string;
+  /** Set when the architect call failed or quiesced; candidate edits are discarded while costs/warnings are preserved. */
+  failed?: boolean;
+  failureReason?: string;
   trajectory?: readonly Record<string, unknown>[];
   executionGraph?: readonly Record<string, unknown>[];
 };
@@ -631,6 +634,7 @@ export async function runLivingEvolutionStep(options: {
     let admissionTier: 'student_verified' | 'reference_verified' | undefined;
     let sanityCheckRan = false;
     let strongerModelUsed = Boolean(initialRun.strongerModelAssisted);
+    const stepWarnings = [...bundle.warnings];
 
     // 2. Transactional Architect intervention (ONLY on cleared trainable tasks; skip pure sandbox/OS blocks)
     const initialTraceLower = (initialRun.traceSummary ?? '').toLowerCase();
@@ -695,11 +699,18 @@ export async function runLivingEvolutionStep(options: {
 
           if (!intervention) break;
 
-          architectIntervened = true;
           const roundDiagTokens = intervention.diagnosisTokens ?? 0;
           const roundArchTokens = intervention.architectTokens ?? 0;
           costs.diagnosisTokens += roundDiagTokens;
           costs.architectTokens += roundArchTokens;
+
+          if (intervention.failed) {
+            const reason = intervention.failureReason?.trim() || 'architect failed or quiesced';
+            stepWarnings.push(`architect round ${round} failed: ${reason.slice(0, 240)}`);
+            break;
+          }
+
+          architectIntervened = true;
           const usedStronger =
             intervention.usedStrongerModel
             ?? Boolean(
@@ -1213,7 +1224,7 @@ export async function runLivingEvolutionStep(options: {
       costs,
       milestones: finalMilestones,
       verifierSummary: finalSummary,
-      warnings: bundle.warnings,
+      warnings: stepWarnings,
     };
   } finally {
     await env.dispose();
