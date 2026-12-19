@@ -123,12 +123,15 @@ export function resolveWholeHandleInput(
     return { matched: true, value: nonEmptyLines.map(line => table.resolve(line)) };
   }
   if ((trimmed.startsWith('{') || trimmed.startsWith('[')) && NEURALESE_HANDLE_MARKER.test(trimmed)) {
+    let parsed: unknown;
     try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (parsed !== null && typeof parsed === 'object') {
-        return { matched: true, value: rehydrateHandles(parsed, table) };
-      }
-    } catch { /* fall through to ordinary text handling */ }
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { matched: false };
+    }
+    if (parsed !== null && typeof parsed === 'object') {
+      return { matched: true, value: rehydrateHandles(parsed, table) };
+    }
   }
   return { matched: false };
 }

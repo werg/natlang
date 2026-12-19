@@ -13,6 +13,7 @@ import {
   runFolderPython,
 } from '../dist/index.js';
 import { isNeuraleseRef, neuraleseRef } from '../dist/native/neuralese.js';
+import { resolveWholeHandleInput } from '../dist/native/neuralese-handles.js';
 
 function makeRef(letter, type = 'Neuralese<string>', extra = {}) {
   return neuraleseRef(type, `nzs1_${letter.repeat(52)}`, extra.stopGradient ?? false, extra.sourceOccurrence);
@@ -535,4 +536,17 @@ tagged
   const answer = await runtime.run(() => folder.apply(outer));
   assert.equal(answer, 'end-to-end-ok');
   assert.ok(observedParamTypes.length >= 4);
+});
+
+test('resolveWholeHandleInput rejects unknown @nlref handles nested inside JSON instead of silently falling through', () => {
+  const table = new NeuraleseHandleTable();
+  const validToken = table.register(makeRef('z'));
+  assert.deepEqual(
+    resolveWholeHandleInput(JSON.stringify({ ok: validToken }), table).matched,
+    true,
+  );
+  assert.throws(
+    () => resolveWholeHandleInput('{"bad": "@nlref:999"}', table),
+    /Unknown Neuralese handle "@nlref:999"/,
+  );
 });

@@ -98,7 +98,6 @@ export async function reconstructCandidateFromArchitectRecord(
     return full;
   };
 
-  const kbStore = openProjectKb(candidateDomainRoot);
   const syncPackageInclude = (relPath: string) => {
     const clean = relPath.replace(/^\/+/, '');
     const m = /^packages\/([^/]+)\/(.+)$/.exec(clean);
@@ -197,36 +196,59 @@ export async function reconstructCandidateFromArchitectRecord(
     },
   };
 
+  const kbTargetRoot = (pkg?: string): { root: string; relStore: string } => {
+    if (!pkg) return { root: candidateDomainRoot, relStore: '.natlang/kb/store.json' };
+    const pkgDir = safePath(join('packages', pkg));
+    return { root: pkgDir, relStore: `packages/${pkg}/.natlang/kb/store.json` };
+  };
+  const sourceGroups = record.sourceGroup ? [record.sourceGroup] : [];
   const kb = {
-    list: () => kbStore.list(),
-    add: (entry: { scope: string; text: string; kind?: string }) => {
-      const scope: ExperienceScope = isExperienceScope(entry.scope) ? entry.scope : 'natlang:global';
-      const curated = kbStore.curate({
-        action: 'ADD_NEW',
+    list: (pkg?: string) => openProjectKb(kbTargetRoot(pkg).root).list(),
+    add: (entry: {
+      scope?: string;
+      text: string;
+      kind?: string;
+      pkg?: string;
+      action?: 'ADD_NEW' | 'REPLACE' | 'MERGE';
+      targetRecordId?: string;
+    }) => {
+      const target = kbTargetRoot(entry.pkg);
+      const store = openProjectKb(target.root);
+      const defaultScope = entry.pkg ? `pkg:${entry.pkg}` : `domain:${record.domain || 'software-engineering'}`;
+      const scopeRaw = entry.scope ?? defaultScope;
+      const scope: ExperienceScope = isExperienceScope(scopeRaw) ? scopeRaw : 'natlang:global';
+      const curated = store.curate({
+        action: entry.action ?? 'ADD_NEW',
+        ...(entry.targetRecordId ? { targetRecordId: entry.targetRecordId } : {}),
         scope,
         text: String(entry.text ?? ''),
         kind: (entry.kind as ProjectKbKind | undefined) ?? 'repair',
         taskIds: [record.taskId],
+        ...(sourceGroups.length ? { sourceGroups } : {}),
       });
-      applied.add('.natlang/kb/store.json');
+      applied.add(target.relStore);
       return { ok: true, recordId: curated.recordId ?? '', willRetrieveOnTask: true };
     },
-    replace: (recordId: string, text: string) => {
-      const prev = kbStore.list().find((r) => r.recordId === recordId);
-      kbStore.curate({
+    replace: (recordId: string, text: string, pkg?: string) => {
+      const target = kbTargetRoot(pkg);
+      const store = openProjectKb(target.root);
+      const prev = store.list().find((r) => r.recordId === recordId);
+      store.curate({
         action: 'REPLACE',
         targetRecordId: recordId,
         scope: prev?.scope ?? 'natlang:global',
         text: String(text),
         kind: prev?.kind ?? 'repair',
         taskIds: [record.taskId],
+        ...(sourceGroups.length ? { sourceGroups } : {}),
       });
-      applied.add('.natlang/kb/store.json');
+      applied.add(target.relStore);
       return { ok: true, recordId, willRetrieveOnTask: true };
     },
-    remove: (recordId: string) => {
-      kbStore.remove(recordId);
-      applied.add('.natlang/kb/store.json');
+    remove: (recordId: string, pkg?: string) => {
+      const target = kbTargetRoot(pkg);
+      openProjectKb(target.root).remove(recordId);
+      applied.add(target.relStore);
       return { ok: true, recordId };
     },
   };
@@ -324,6 +346,7 @@ function mergeSalvagedIntoLiveDomain(
   liveRoot: string,
   candidateRoot: string,
   appliedFiles: readonly string[],
+  excludedIds: readonly string[] = [],
 ): string[] {
   const merged: string[] = [];
   for (const rel of appliedFiles) {
@@ -335,17 +358,12 @@ function mergeSalvagedIntoLiveDomain(
       const sub = rel === '.natlang/kb/store.json' ? '' : rel.slice(0, -'/.natlang/kb/store.json'.length);
       const liveKb = openProjectKb(sub ? join(liveRoot, sub) : liveRoot);
       const candKb = openProjectKb(sub ? join(candidateRoot, sub) : candidateRoot);
-      const existingTexts = new Set(liveKb.list().map((r) => `${r.scope}::${r.text.trim()}`));
-      let addedAny = false;
-      for (const rec of candKb.list()) {
-        const key = `${rec.scope}::${rec.text.trim()}`;
-        if (!existingTexts.has(key)) {
-          liveKb.curate({ action: 'ADD_NEW', scope: rec.scope, text: rec.text, kind: rec.kind });
-          existingTexts.add(key);
-          addedAny = true;
-        }
-      }
-      if (addedAny) merged.push(rel);
+      const mergeRes = liveKb.mergeFrom(candKb.list(), {
+        excludeTasks: excludedIds,
+        excludeSourceGroups: excludedIds,
+        reason: 'salvage:merge',
+      });
+      if (mergeRes.added > 0 || mergeRes.updated > 0) merged.push(rel);
       continue;
     }
 
@@ -433,9 +451,15 @@ export async function salvageRejectedArchitectRuns(options: {
   let salvagedCount = 0;
   let failedVerificationCount = 0;
 
+  const mergedExclusions = new Set<string>([
+    ...(options.excludedIds ?? []),
+    ...(options.exporter?.excluded ?? []),
+  ]);
+  const excludedList = [...mergedExclusions];
+
   for (const rec of candidates) {
     const task = taskById.get(rec.taskId)!;
-    const elig = resolveTaskEligibility(task, options.excludedIds);
+    const elig = resolveTaskEligibility(task, mergedExclusions);
     if (!elig.canLearn || !elig.canExport) {
       results.push({
         taskId: task.id,
@@ -539,7 +563,7 @@ export async function salvageRejectedArchitectRuns(options: {
         }
 
         // Verified passing! Merge into live domainRoot and export both Architect + Reference Teacher traces.
-        const mergedFiles = mergeSalvagedIntoLiveDomain(domainRoot, candidateRoot, recon.appliedFiles);
+        const mergedFiles = mergeSalvagedIntoLiveDomain(domainRoot, candidateRoot, recon.appliedFiles, excludedList);
         salvagedCount++;
 
         if (options.exporter) {
@@ -558,6 +582,12 @@ export async function salvageRejectedArchitectRuns(options: {
             mountedPackages: bundle.mountedNames,
             mountedCapabilities: [...new Set([...(task.capabilities ?? []), ...bundle.providedCapabilities])],
             exercisedCapabilities: refExec.result.exercisedCapabilities ?? [],
+            ...(refExec.result.calledProcedures?.length ? { calledProcedures: refExec.result.calledProcedures } : {}),
+            ...(typeof refExec.result.nestedChildCalls === 'number' && refExec.result.nestedChildCalls > 0 ? { nestedChildCalls: refExec.result.nestedChildCalls } : {}),
+            ...(refExec.result.activeWeightAdapters?.length ? { activeWeightAdapters: refExec.result.activeWeightAdapters } : {}),
+            ...(refExec.result.activeSoftStates?.length ? { activeSoftStates: refExec.result.activeSoftStates } : {}),
+            ...(refExec.result.retrievedKbIds?.length ? { retrievedKbIds: refExec.result.retrievedKbIds } : {}),
+            ...(refExec.result.appliedKbIds?.length ? { appliedKbIds: refExec.result.appliedKbIds } : {}),
             prompt: task.prompt,
             output: refExec.result.output,
             actions: refExec.result.actions,
@@ -595,7 +625,7 @@ export async function salvageRejectedArchitectRuns(options: {
             decisionSummary: rec.decisionSummary,
             changedFiles: recon.appliedFiles,
             fileDiffs: rec.fileDiffs,
-            sanityCheckRan: true,
+            sanityCheckRan: false,
             admitted: true,
             admissionTier: 'reference_verified',
             reason: `[reference_verified:salvaged] merged ${mergedFiles.length} files (${ver.summary})`,

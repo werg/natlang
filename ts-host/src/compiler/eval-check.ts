@@ -307,12 +307,13 @@ export function checkEvalFields(source: string, scope: EvalScopeDeclarations): N
               if (ts.isTemplateSpan(cur)) { insideTemplate = true; break; }
               if (ts.isFunctionLike(cur) || ts.isBlock(cur)) break;
             }
-            const qualifiedMatches = !insideTemplate ? nestedExports.get(node.text) : undefined;
+            const isDirectCall = ts.isCallExpression(node.parent) && node.parent.expression === node;
+            const qualifiedMatches = (!insideTemplate || isDirectCall) ? nestedExports.get(node.text) : undefined;
             const preferredMatch = qualifiedMatches?.slice().sort((a, b) => a.length - b.length)[0];
-            at(node, 'unbound-name', insideTemplate
-              ? `${node.text} is not bound in eval because \`\${${node.text}}\` inside a JS template literal (\`...\`) is evaluated as TypeScript; for literal shell/config text escape it as \`\\\${${node.text}}\` or join single-quoted lines with '\\n'.`
-              : preferredMatch
-                ? `${node.text} is exported on a mounted helper module, not a bare global; call ${preferredMatch}(...) instead.`
+            at(node, 'unbound-name', preferredMatch
+              ? `${node.text} is exported on a mounted helper module, not a bare global; call ${preferredMatch}(...) instead.`
+              : insideTemplate
+                ? `${node.text} is not bound in eval because \`\${${node.text}}\` inside a JS template literal (\`...\`) is evaluated as TypeScript; for literal shell/config text escape it as \`\\\${${node.text}}\` or join single-quoted lines with '\\n'.`
                 : `${node.text} is not bound in this call's eval scope. Use its admitted inputs, callables and services, or declare the value before using it.`);
           }
         }
@@ -322,16 +323,34 @@ export function checkEvalFields(source: string, scope: EvalScopeDeclarations): N
       let node: ts.Node | undefined = innermostNode(snippet, diagnostic.start);
       while (node && !ts.isCallExpression(node)) node = node.parent;
       if (node && ts.isCallExpression(node)) {
-        const calleeText = node.expression.getText(snippet);
-        if (moduleNames.has(calleeText)) {
-          const calleeType = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
-          const callableMembers = checker.getPropertiesOfType(calleeType)
-            .filter(prop => checker.getTypeOfSymbolAtLocation(prop, node.expression).getCallSignatures().length > 0)
-            .map(prop => prop.name);
-          if (callableMembers.length) {
-            const examples = callableMembers.slice(0, 4).map(m => `${calleeText}.${m}(...)`).join(', ');
-            at(node.expression, 'callable-scope',
-              `${calleeText} is a helper module, not a function; call one of its exports instead: ${examples}.`);
+        const parts: string[] = [];
+        let cur: ts.Expression = node.expression;
+        while (ts.isPropertyAccessExpression(cur)) {
+          parts.unshift(cur.name.text);
+          cur = cur.expression;
+        }
+        const rootId = ts.isIdentifier(cur) ? cur : undefined;
+        if (rootId) {
+          parts.unshift(rootId.text);
+          const calleePath = parts.join('.');
+          const rootSym = checker.getSymbolAtLocation(rootId);
+          const fromScope = !!rootSym?.declarations?.length &&
+            rootSym.declarations.every(decl => decl.getSourceFile() === scopeFile);
+          if (fromScope && moduleNames.has(calleePath)) {
+            const calleeType = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+            const props = checker.getPropertiesOfType(calleeType);
+            const callableMembers = props
+              .filter(prop => checker.getTypeOfSymbolAtLocation(prop, node.expression).getCallSignatures().length > 0)
+              .map(prop => prop.name);
+            if (callableMembers.length) {
+              const examples = callableMembers.slice(0, 4).map(m => `${calleePath}.${m}(...)`).join(', ');
+              at(node.expression, 'callable-scope',
+                `${calleePath} is a helper module, not a function; call one of its exports instead: ${examples}.`);
+            } else if (props.length) {
+              const examples = props.slice(0, 4).map(p => `${calleePath}.${p.name}`).join(', ');
+              at(node.expression, 'callable-scope',
+                `${calleePath} is a helper module, not a function; call a function inside one of its exports instead: ${examples}.`);
+            }
           }
         }
       }

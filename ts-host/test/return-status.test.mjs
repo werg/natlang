@@ -269,5 +269,89 @@ test('2-turn periodic ok tool cycle receives a loop-breaker notice on the second
   assert.equal(out, 'escaped-cycle');
   assert.equal(seenToolContents.length, 4);
   assert.match(seenToolContents[2], /\[Duplicate tool call \(2x\):/);
-  assert.match(seenToolContents[3], /\[Duplicate tool call \(2x\):|\[Repeated 2-turn loop:/);
+  assert.match(seenToolContents[3], /\[Repeated 2-turn loop:/);
+});
+
+test('large tool outputs with identical 400+ char prefix but different tails are never misclassified as duplicates', async () => {
+  const seenToolContents = [];
+  let turn = 0;
+  let runNum = 0;
+  const header = 'H'.repeat(600) + '\n';
+  const runtime = createNatlangRuntime({
+    hostTools: [
+      {
+        name: 'run_check',
+        description: 'Run check.',
+        parameters: {},
+        execute: async () => `${header}failure-case-${++runNum}\n${'X'.repeat(1200)}`,
+      },
+    ],
+    model: async (req) => {
+      const last = req.messages.at(-1);
+      if (last?.role === 'tool') seenToolContents.push(String(last.content ?? ''));
+      turn++;
+      if (turn <= 2) {
+        return { calls: [['run_check', {}]] };
+      }
+      return { calls: [['return_result', { status: 'success', value: 'saw-both-tails' }]] };
+    },
+  });
+  const fn = loadVirtualNatlang({ 'answer.nl': '---\nargs: {}\nreturns: string\n---\nAnswer.\n' }, 'answer.nl');
+  const out = await runtime.run(() => fn());
+  assert.equal(out, 'saw-both-tails');
+  assert.equal(seenToolContents.length, 2);
+  assert.doesNotMatch(seenToolContents[1], /\[Duplicate tool call/);
+  assert.match(seenToolContents[1], /failure-case-2/);
+});
+
+test('duplicate large output compaction preserves turns-left notice and skips truncation after compact_history', async () => {
+  const seenToolContents = [];
+  let turn = 0;
+  const runtime = createNatlangRuntime({
+    model: {
+      maxTurns: 5,
+      driver: async (req) => {
+        const last = req.messages.at(-1);
+        if (last?.role === 'tool') seenToolContents.push(String(last.content ?? ''));
+        turn++;
+        if (turn === 1 || turn === 2) {
+          return { calls: [['eval', { code: 'console.log("B".repeat(2000));' }]] };
+        }
+        if (turn === 3) {
+          return { calls: [['compact_history', { note: 'Compacted earlier output.' }]] };
+        }
+        if (turn === 4) {
+          return { calls: [['eval', { code: 'console.log("B".repeat(2000));' }]] };
+        }
+        return { calls: [['return_result', { status: 'success', value: 'preserved-notice-and-reread' }]] };
+      },
+    },
+  });
+  const fn = loadVirtualNatlang({ 'answer.nl': '---\nargs: {}\nreturns: string\n---\nAnswer.\n' }, 'answer.nl');
+  const out = await runtime.run(() => fn());
+  assert.equal(out, 'preserved-notice-and-reread');
+  // Turn 2 compacted the duplicate output AND preserved the `[3 turns left...]` notice.
+  assert.match(seenToolContents[1], /\[Duplicate tool call \(2x\):/);
+  assert.match(seenToolContents[1], /3 turns left in this call/);
+  // Turn 4 re-ran after compact_history: full output must NOT be truncated as "already returned above".
+  assert.doesNotMatch(seenToolContents[3], /\[Duplicate tool call/);
+  assert.ok(seenToolContents[3].length > 1800, 're-read after compaction must keep full output');
+});
+
+test('mixed ok/error 2-turn spin cycle repeated 3 times stops with periodic_2_turn_tool_cycle', async () => {
+  let turn = 0;
+  const runtime = createNatlangRuntime({
+    model: async () => {
+      turn++;
+      if (turn % 2 === 1) return { calls: [['eval', { code: 'console.log("inspect-ok");' }]] };
+      return { calls: [['eval', { code: 'throw new Error("boom");' }]] };
+    },
+  });
+  const fn = loadVirtualNatlang({ 'answer.nl': '---\nargs: {}\nreturns: string\n---\nAnswer.\n' }, 'answer.nl');
+  await assert.rejects(() => runtime.run(() => fn()), error => {
+    assert.match(String(error.message), /repeated_failed_action/);
+    assert.match(String(error.message), /2-turn tool cycle repeated 3 times/);
+    assert.equal(turn, 6);
+    return true;
+  });
 });

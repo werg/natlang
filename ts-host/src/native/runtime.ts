@@ -2265,6 +2265,7 @@ export class NativeSession {
   }
 
   private hostTool(name: string): HostTool | undefined {
+    if (this.lam.projectTransaction) return undefined;
     return this.runtime.options.hostTools?.find(tool => tool.name === name);
   }
 

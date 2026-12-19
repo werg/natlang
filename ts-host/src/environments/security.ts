@@ -3,7 +3,7 @@
  * Enforces workspace confinement, read-only path protection, allowed effect classes,
  * and command policy outside model judgment.
  */
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
 import type { EffectClass, SecurityPolicy } from './types.js';
 
@@ -23,6 +23,10 @@ function normRel(p: string): string {
   return normalize(p).replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
+function isEscapingRel(rel: string): boolean {
+  return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
+}
+
 /** Resolve `relPath` strictly inside `workspaceRoot`, rejecting traversal and escaping symlinks. */
 export function resolveWorkspacePath(workspaceRoot: string, relPath: string): { abs: string; rel: string } {
   if (!relPath || relPath.includes('\0')) {
@@ -31,24 +35,45 @@ export function resolveWorkspacePath(workspaceRoot: string, relPath: string): { 
   const rootReal = existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : resolve(workspaceRoot);
   const candidate = isAbsolute(relPath) ? resolve(relPath) : resolve(rootReal, relPath);
   const rel = relative(rootReal, candidate);
-  if (rel.startsWith('..') || isAbsolute(rel)) {
+  if (isEscapingRel(rel)) {
     throw new EnvironmentSecurityError('PATH_ESCAPE', `Path "${relPath}" escapes workspace root.`);
   }
 
-  // Check nearest existing ancestor via realpath so symlinks inside the workspace cannot escape root.
-  let probe = candidate;
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  if (existsSync(probe)) {
-    const probeReal = realpathSync(probe);
-    const realRel = relative(rootReal, probeReal);
-    if (realRel.startsWith('..') || isAbsolute(realRel)) {
+  // Verify both existing ancestors and any dangling symlinks stay strictly inside rootReal.
+  const assertWithinRoot = (targetPath: string, depth: number): void => {
+    if (depth > 40) {
+      throw new EnvironmentSecurityError('PATH_ESCAPE', `Symlink loop detected while resolving "${relPath}".`);
+    }
+    const targetRel = relative(rootReal, targetPath);
+    if (isEscapingRel(targetRel)) {
       throw new EnvironmentSecurityError('PATH_ESCAPE', `Symlink in "${relPath}" escapes workspace root.`);
     }
-  }
+    let probe = targetPath;
+    while (!existsSync(probe)) {
+      try {
+        if (lstatSync(probe).isSymbolicLink()) {
+          const linkTarget = readlinkSync(probe);
+          const resolvedLink = isAbsolute(linkTarget) ? resolve(linkTarget) : resolve(dirname(probe), linkTarget);
+          assertWithinRoot(resolvedLink, depth + 1);
+          return;
+        }
+      } catch (err) {
+        if (err instanceof EnvironmentSecurityError) throw err;
+        // ENOENT: keep walking up to nearest existing ancestor.
+      }
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    if (existsSync(probe)) {
+      const probeReal = realpathSync(probe);
+      const realRel = relative(rootReal, probeReal);
+      if (isEscapingRel(realRel)) {
+        throw new EnvironmentSecurityError('PATH_ESCAPE', `Symlink in "${relPath}" escapes workspace root.`);
+      }
+    }
+  };
+  assertWithinRoot(candidate, 0);
 
   return { abs: candidate, rel: rel.split(sep).join('/') };
 }

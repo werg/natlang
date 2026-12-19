@@ -243,7 +243,7 @@ captured `let` is written back only after a successful eval. Every call is recor
 | `type X is not in the natlang type grammar` (load) | Rewrite alias `X` in `types.ts` with records, unions, literals, arrays and `Record`, or keep it out of natlang signatures. |
 | `type-mismatch` / `undeclared-field` | The value or field doesn't match the declared type: fix the type or the instruction that produces it. |
 | `iteration-measure-exhausted` | The measure hit 0 while `until` was false: make `until` true where the measure is 0. |
-| `model_incomplete: repeated_failed_action` | The model repeated one failing action four times: clarify the instruction, split the stage, or use a stronger model. |
+| `model_incomplete: repeated_failed_action` | The model spun in repeated identical failures (4 consecutive, 6 same-error, or 5 in 24 turns) or identical ok outputs / 2–8-turn cycles (3×) despite early loop-breaker notices: clarify the instruction, split the stage, expose the needed helper/tool, or use a stronger model. |
 | `model_incomplete: no_action` | The model replied four times in a row without calling a tool or returning a result: say in the instructions exactly what to return, or use a stronger model. |
 | `iteration-unbounded` from `semanticRepair` or `fixedPoint` | Give `semanticRepair` its `attempts`; give `fixedPoint` a `maxSteps` with an exact `settled` test, or leave `settled` out so the shipped judgment decides. |
 | `std-check-result` | Return the list of problems as strings from `check` or `verify`, and an empty list when the value passes. |

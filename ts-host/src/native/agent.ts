@@ -3222,9 +3222,36 @@ export class NativeToolAgent {
     // is also stuck (e.g. missing binary / uid error): the sixth identical tool-error in a row ends the call cleanly.
     let repeatedFailure = '', repeatedFailures = 0;
     let repeatedError = '', repeatedErrors = 0;
-    const recentTurnSigs: string[] = [];
+    const recentTurnSigs: { hash: string; epoch: number }[] = [];
+    let compactionEpoch = 0;
+    const normalizeVolatileFields = (text: string): string =>
+      text
+        .replace(/"(?:durationMs|elapsedMs|ms)"\s*:\s*\d+/g, '"ms":0')
+        .replace(/"timestamp"\s*:\s*"[^"]*"/g, '"timestamp":""');
+    const detectPeriodicCycle = (repeats: 2 | 3): number => {
+      const n = recentTurnSigs.length;
+      for (let p = 2; p <= 8; p++) {
+        if (n < p * repeats) continue;
+        let matched = true;
+        let distinct = false;
+        const newest = recentTurnSigs[n - 1]!.hash;
+        for (let k = 0; k < p; k++) {
+          const cur = recentTurnSigs[n - 1 - k]!.hash;
+          if (cur !== newest) distinct = true;
+          for (let r = 1; r < repeats; r++) {
+            if (cur !== recentTurnSigs[n - 1 - k - r * p]!.hash) {
+              matched = false;
+              break;
+            }
+          }
+          if (!matched) break;
+        }
+        if (matched && distinct) return p;
+      }
+      return 0;
+    };
     const failureSignature = (callList: readonly [string, Record<string, unknown>][], failureText: string): string => {
-      const normalized = failureText.replace(/\b\d+\s+times\b/gi, 'N times');
+      const normalized = normalizeVolatileFields(failureText).replace(/\b\d+\s+times\b/gi, 'N times');
       if (normalized.includes('No tool output was cut off') && callList.some(([name]) => name === 'read_page'))
         return `read_page:no-cutoff\n${normalized}`;
       return `${JSON.stringify(callList)}\n${normalized}`;
@@ -3238,19 +3265,25 @@ export class NativeToolAgent {
       repeatedFailures = signature === repeatedFailure ? repeatedFailures + 1 : 0; repeatedFailure = signature;
       const errSig = errorOnlySignature(signature);
       repeatedErrors = errSig && errSig === repeatedError ? repeatedErrors + 1 : 0; repeatedError = errSig;
-      recentTurnSigs.push(signature.slice(0, 500));
-      if (recentTurnSigs.length > 16) recentTurnSigs.shift();
+      const sigHash = hexDigest(`fail\0${signature}`);
+      recentTurnSigs.push({ hash: sigHash, epoch: compactionEpoch });
+      if (recentTurnSigs.length > 24) recentTurnSigs.shift();
       let winHits = 0;
-      for (const s of recentTurnSigs) if (s === signature.slice(0, 500)) winHits++;
+      for (const s of recentTurnSigs) if (s.hash === sigHash) winHits++;
+      const cyclePeriod = detectPeriodicCycle(3);
       if (repeatedFailures >= 3) {
         session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
           reason: 'repeated_failed_action', evidence: 'four_identical_actions_with_identical_failures' });
         return `model_incomplete: repeated_failed_action (the same action failed the same way 4 times in a row: ${signature.slice(signature.indexOf('\n') + 1, signature.indexOf('\n') + 241)})`;
       }
-      if (winHits >= 5) {
+      if (winHits >= 5 || cyclePeriod > 0) {
+        const evidence = cyclePeriod > 0 ? `periodic_${cyclePeriod}_turn_tool_cycle` : 'five_identical_failures_in_recent_window';
         session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
-          reason: 'repeated_failed_action', evidence: 'five_identical_failures_in_recent_window' });
-        return `model_incomplete: repeated_failed_action (cyclic failure repeated ${winHits} times within the last ${recentTurnSigs.length} turns: ${errSig})`;
+          reason: 'repeated_failed_action', evidence });
+        const detail = cyclePeriod > 0
+          ? `the exact same ${cyclePeriod}-turn tool cycle repeated 3 times in a row`
+          : `cyclic failure repeated ${winHits} times within the last ${recentTurnSigs.length} turns`;
+        return `model_incomplete: repeated_failed_action (${detail}: ${errSig})`;
       }
       if (repeatedErrors >= 5) {
         session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
@@ -3351,7 +3384,7 @@ export class NativeToolAgent {
         // The note says earlier turns were moved to transcript, so it is pinned only when some were (a large opening
         // alone used to get it before the first turn, and the model then reasoned about a context error that never was).
         const removed = collapseHistory(messages, protectedLength);
-        if (removed) pinNote(null);
+        if (removed) { pinNote(null); compactionEpoch++; }
         // Keep the latest action and observation. Its reasoning is already in transcript and
         // can itself make that otherwise irreducible exchange exceed the context window.
         let unreasoned = 0;
@@ -3638,7 +3671,7 @@ export class NativeToolAgent {
         // The compaction turn was answered without the tool: its text is not a result. Compact without a note.
         consecutiveEmptyEosWithoutResult = 0;
         const elided = collapseHistory(messages, protectedLength);
-        if (elided) pinNote(null);
+        if (elided) { pinNote(null); compactionEpoch++; }
         compactedTurn = turns;
         compactedAt = estimate(allTools);
         session.runtime.trace.emit('compaction', { call_id: session.runtime.currentCallId ?? null, turn: turns,
@@ -3843,6 +3876,7 @@ export class NativeToolAgent {
         // The note speaks for everything before it: the conversation becomes the opening, the note, and the compaction
         // call with its result.
         const elided = pinNote(note) + collapseHistory(messages, protectedLength);
+        if (elided) compactionEpoch++;
         compactedAt = requestChars(this.tools(session)) * tokensPerChar;
         compactedTurn = turns;
         session.runtime.trace.emit('compaction', { call_id: session.runtime.currentCallId ?? null, turn: turns,
@@ -3878,41 +3912,21 @@ export class NativeToolAgent {
       }
       if (results.at(-1)?.kind === 'completed') return;
       if (calls.length > 0 && results.every(result => result.kind === 'ok')) {
-        const normalizeOkText = (text: string) =>
-          text
-            .replace(/"(?:durationMs|elapsedMs|ms)"\s*:\s*\d+/g, '"ms":0')
-            .replace(/"timestamp"\s*:\s*"[^"]*"/g, '"timestamp":""')
-            .slice(0, 400);
-        const okSig = `${JSON.stringify(calls)}\n${results.map(r => normalizeOkText(r.text)).join('\n')}`;
-        recentTurnSigs.push(okSig);
+        const okFull = `${JSON.stringify(calls)}\n${results.map(r => normalizeVolatileFields(r.text)).join('\n')}`;
+        const okHash = hexDigest(`ok\0${okFull}`);
+        recentTurnSigs.push({ hash: okHash, epoch: compactionEpoch });
         if (recentTurnSigs.length > 24) recentTurnSigs.shift();
         let hits = 0;
-        for (const sig of recentTurnSigs) if (sig === okSig) hits++;
-        let cyclePeriod = 0;
-        let cycle2Period = 0;
-        const n = recentTurnSigs.length;
-        for (let p = 2; p <= 8; p++) {
-          if (n >= p * 2 && cycle2Period === 0) {
-            let matched2 = true;
-            for (let k = 0; k < p; k++) {
-              if (recentTurnSigs[n - 1 - k] !== recentTurnSigs[n - 1 - k - p]) {
-                matched2 = false;
-                break;
-              }
-            }
-            if (matched2) cycle2Period = p;
+        let visibleHits = 0;
+        for (const sig of recentTurnSigs) {
+          if (sig.hash === okHash) {
+            hits++;
+            if (sig.epoch === compactionEpoch) visibleHits++;
           }
-          if (n < p * 3) continue;
-          let matched = true;
-          for (let k = 0; k < p; k++) {
-            const cur = recentTurnSigs[n - 1 - k];
-            if (cur !== recentTurnSigs[n - 1 - k - p] || cur !== recentTurnSigs[n - 1 - k - 2 * p]) {
-              matched = false;
-              break;
-            }
-          }
-          if (matched) { cyclePeriod = p; break; }
         }
+        const n = recentTurnSigs.length;
+        const cyclePeriod = detectPeriodicCycle(3);
+        const cycle2Period = detectPeriodicCycle(2);
         if (hits >= 5 || cyclePeriod > 0) {
           const evidence = cyclePeriod > 0 ? `periodic_${cyclePeriod}_turn_tool_cycle` : 'five_identical_tool_calls_in_recent_window';
           session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
@@ -3920,24 +3934,30 @@ export class NativeToolAgent {
           const detail = cyclePeriod > 0
             ? `the exact same ${cyclePeriod}-turn tool cycle repeated 3 times in a row`
             : `the exact same tool call returned the exact same output ${hits} times within the last ${n} turns`;
-          const msg = `model_incomplete: repeated_failed_action (${detail}: ${okSig.slice(0, 200)})`;
+          const msg = `model_incomplete: repeated_failed_action (${detail}: ${okFull.slice(0, 200)})`;
           const failure = handoffStuck(msg);
           if (failure) return failure;
           continue;
         }
         // Break exact-copy induction loops on the first repetition instead of echoing identical tool output until hit 5 kills the call.
-        if (hits >= 2 || cycle2Period > 0) {
+        if (cycle2Period > 0 || visibleHits >= 2) {
           const lastMsg = messages.at(-1);
           if (lastMsg && lastMsg.role === 'tool' && typeof lastMsg.content === 'string') {
-            if (hits >= 2) {
-              if (lastMsg.content.length > 1500) {
-                const origLen = lastMsg.content.length;
-                lastMsg.content = `[Duplicate tool call (${hits}x): identical output (${origLen} chars) was already returned above; do not repeat this call — use the earlier output to take a different next action or call return_result.]\n${lastMsg.content.slice(0, 400)}\n...`;
+            const hasTrailingNotice = Boolean(notice) && lastMsg.content.endsWith(notice);
+            const body = hasTrailingNotice ? lastMsg.content.slice(0, -notice.length) : lastMsg.content;
+            const suffix = hasTrailingNotice ? notice : '';
+            if (cycle2Period > 0) {
+              if (visibleHits >= 2 && body.length > 1500) {
+                lastMsg.content = `[Repeated ${cycle2Period}-turn loop: identical output (${body.length} chars) was already returned above in this ${cycle2Period}-turn cycle; do not repeat these calls again — take a different next action or call return_result.]\n${body.slice(0, 400)}\n...${suffix}`;
               } else {
-                lastMsg.content += `\n\n[Duplicate tool call (${hits}x): this exact call already returned the same output above. Do not repeat it — take a different next action or call return_result.]`;
+                lastMsg.content = `${body}\n\n[Repeated ${cycle2Period}-turn loop: you just repeated the exact same ${cycle2Period} tool calls with the same outputs. Do not repeat them again — take a different next action or call return_result.]${suffix}`;
               }
-            } else if (cycle2Period > 0) {
-              lastMsg.content += `\n\n[Repeated ${cycle2Period}-turn loop: you just repeated the exact same ${cycle2Period} tool calls with the same outputs. Do not repeat them again — take a different next action or call return_result.]`;
+            } else if (visibleHits >= 2) {
+              if (body.length > 1500) {
+                lastMsg.content = `[Duplicate tool call (${visibleHits}x): identical output (${body.length} chars) was already returned above; do not repeat this call — use the earlier output to take a different next action or call return_result.]\n${body.slice(0, 400)}\n...${suffix}`;
+              } else {
+                lastMsg.content = `${body}\n\n[Duplicate tool call (${visibleHits}x): this exact call already returned the same output above. Do not repeat it — take a different next action or call return_result.]${suffix}`;
+              }
             }
           }
         }
