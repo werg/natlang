@@ -1573,7 +1573,7 @@ class _LiveLoRALinear(nn.Module):
         b = leaf.b.detach()
         scale = float(leaf.scale)
         if x.dtype == torch.float32:
-            low = F.linear(F.linear(x, a), b)
+            low = F.linear(F.linear(x, a.to(x.dtype)), b.to(x.dtype))
             return out + scale * low
         low = F.linear(F.linear(x, a.to(x.dtype)), b.to(x.dtype))
         return (out.float() + scale * low.float()).to(x.dtype)
@@ -2036,7 +2036,14 @@ def _make_gcs_uploader(runner: Callable[[list[str]], Any] | None) -> Callable[[P
         return lambda src, dst: subprocess.run([*cp_prefix, str(src), dst], check=True, capture_output=True, text=True)
 
     project = _resolve_gcs_project()
-    client = gcs_storage.Client(project=project) if project else gcs_storage.Client()
+    try:
+        client = gcs_storage.Client(project=project) if project else gcs_storage.Client()
+    except Exception as sdk_exc:
+        try:
+            cp_prefix = _default_gcs_cp_prefix()
+        except FileNotFoundError:
+            raise sdk_exc
+        return lambda src, dst: subprocess.run([*cp_prefix, str(src), dst], check=True, capture_output=True, text=True)
 
     def _upload_sdk(src: Path, dst: str) -> None:
         remainder = dst[len('gs://'):]

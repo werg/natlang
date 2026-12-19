@@ -614,3 +614,79 @@ def test_cmd_sft_skip_examples_counts_only_rendered_datums_after_render_errors(t
     assert trained_ids == ['good_3', 'good_4']
     assert sum2['skipped']['skipped_for_resume'] == 2
 
+
+def test_row_is_held_fail_closed_splits_and_camel_case_keys():
+    # Non-train splits are blocked fail-closed even when excluded set is empty.
+    for bad_split in ('held', 'holdout', 'confirm', 'confirmation', 'ctrl_val_pool', 'test', 'eval', 'val', 'dev'):
+        assert tn.row_is_held({'id': 'ok', 'split': bad_split}, frozenset()) is True
+    assert tn.row_is_held({'id': 'ok', 'executor_split': 'confirm'}, frozenset()) is True
+    assert tn.row_is_held({'id': 'ok', 'split': 'train'}, frozenset()) is False
+    assert tn.row_is_held({'id': 'ok', 'split': 'student_train'}, frozenset()) is False
+    assert tn.row_is_held({'id': 'ok', 'split': 'confirm'}, frozenset(), check_split=False) is False
+
+    excl = frozenset({'held_camel', 'sg_held'})
+    assert tn.row_is_held({'taskId': 'held_camel'}, excl) is True
+    assert tn.row_is_held({'sourceGroup': 'sg_held'}, excl) is True
+    assert tn.row_is_held({'sourceGroups': ['ok', 'sg_held']}, excl) is True
+    assert tn.row_is_held({'task_id': 'clean', 'source_group': 'clean_sg'}, excl) is False
+
+
+def test_build_grpo_datums_rejects_nonfinite_and_isolates_gspo_merge_scopes_and_think_renorm():
+    rows = [
+        # Non-finite reward and non-finite logprob must be skipped as invalid, never entering Tinker FB!
+        {
+            'task_id': 't_guard', 'group_id': 'g1', 'episode_id': 'ep_nan_r',
+            'reward': float('nan'), 'passed': False,
+            'prompt_ids': [1, 2], 'completion_ids': [3, 4], 'sampling_logprobs': [-0.1, -0.2],
+        },
+        {
+            'task_id': 't_guard', 'group_id': 'g1', 'episode_id': 'ep_inf_lp',
+            'reward': 1.0, 'passed': True,
+            'prompt_ids': [1, 2], 'completion_ids': [3, 4], 'sampling_logprobs': [-0.1, float('-inf')],
+        },
+        # Non-train split row must be skipped as held!
+        {
+            'task_id': 't_guard', 'group_id': 'g1', 'episode_id': 'ep_confirm',
+            'split': 'confirm', 'reward': 1.0, 'passed': True,
+            'prompt_ids': [1, 2], 'completion_ids': [3, 4], 'sampling_logprobs': [-0.1, -0.2],
+        },
+        # Valid supervisor + executor turns in ep_a and ep_b with matching prefixes but distinct GSPO scopes.
+        {
+            'task_id': 't_guard', 'group_id': 'g1', 'episode_id': 'ep_a',
+            'joint_role': 'supervisor', 'reward_scope': 'episode',
+            'reward': 1.0, 'passed': True,
+            'prompt_ids': [1, 2, 3], 'completion_ids': [10, 99, 11], 'sampling_logprobs': [-0.1, -0.2, -0.3],
+        },
+        {
+            'task_id': 't_guard', 'group_id': 'g1', 'episode_id': 'ep_a',
+            'joint_role': 'executor', 'reward_scope': 'executor_case', 'executor_case_id': 'c1',
+            'reward': 1.0, 'passed': True,
+            'prompt_ids': [1, 2, 3, 10, 99, 11, 50], 'completion_ids': [12, 99, 13], 'sampling_logprobs': [-0.2, -0.3, -0.4],
+        },
+        {
+            'task_id': 't_guard', 'group_id': 'g1', 'episode_id': 'ep_b',
+            'joint_role': 'supervisor', 'reward_scope': 'episode',
+            'reward': 0.0, 'passed': False,
+            'prompt_ids': [1, 2, 3], 'completion_ids': [20, 99, 21], 'sampling_logprobs': [-0.5, -0.6, -0.7],
+        },
+        {
+            'task_id': 't_guard', 'group_id': 'g1', 'episode_id': 'ep_b',
+            'joint_role': 'executor', 'reward_scope': 'executor_case', 'executor_case_id': 'c2',
+            'reward': 0.0, 'passed': False,
+            'prompt_ids': [1, 2, 3, 20, 99, 21, 50], 'completion_ids': [22, 99, 23], 'sampling_logprobs': [-0.6, -0.7, -0.8],
+        },
+    ]
+    datums, stats = tn.build_grpo_datums(
+        rows,
+        loss_fn='gspo',
+        rl_think_weight=0.2,
+        think_close_id=99,
+        merge_prefix_chains=True,
+    )
+    assert stats['skipped_invalid'] == 2
+    assert stats['skipped_held'] == 1
+    # GSPO must NOT merge supervisor and executor_case turns across distinct advantage scopes.
+    assert stats['turns_merged'] == 0
+    assert len(datums) == 4
+
+

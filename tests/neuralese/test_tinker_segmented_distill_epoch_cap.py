@@ -205,3 +205,82 @@ def test_consecutive_zero_updates_halts_saturated_run(tmp_path: Path, monkeypatc
     assert len(hist) == 3
     events = [json.loads(l) for l in (work / 'segmented_distill_metrics.jsonl').read_text().splitlines()]
     assert events[-1].get('event') == 'consecutive_zero_updates_stop'
+
+
+def test_segmented_distill_blocks_held_disambiguates_group_keys_and_saves_final_state(tmp_path: Path, monkeypatch):
+    # 1. Fail-closed non-train split and held exclusion filtering in extract_segments_from_trajectory & load_segments_from_jsonl.
+    turn_stub = {
+        'messages': [{'role': 'user', 'content': 'solve'}],
+        'tools': [],
+        'target': {'role': 'assistant', 'content': 'done'},
+    }
+    rows = [
+        {
+            'schema': 'natlang.rollout/1', 'task_id': 'ok_1', 'split': 'train', 'passed': True, 'reward': 1.0,
+            'metadata': {'group_id': 's0001-t00', 'episode_key': 'evolve-s00'},
+            'turns': [turn_stub],
+        },
+        {
+            'schema': 'natlang.rollout/1', 'task_id': 'ok_2', 'split': 'train', 'passed': True, 'reward': 1.0,
+            'metadata': {'group_id': 's0001-t01', 'episode_key': 'evolve-s00'},
+            'turns': [turn_stub],
+        },
+        {
+            'schema': 'natlang.rollout/1', 'task_id': 'leak_confirm', 'split': 'confirm', 'passed': True, 'reward': 1.0,
+            'metadata': {'group_id': 's0001-t02', 'episode_key': 'evolve-s00'},
+            'turns': [turn_stub],
+        },
+        {
+            'schema': 'natlang.rollout/1', 'task_id': 'leak_ctrl', 'split': 'ctrl_val_pool', 'passed': True, 'reward': 1.0,
+            'metadata': {'group_id': 's0001-t03', 'episode_key': 'evolve-s00'},
+            'turns': [turn_stub],
+        },
+        {
+            'schema': 'natlang.rollout/1', 'task_id': 'held_id_1', 'split': 'train', 'passed': True, 'reward': 1.0,
+            'metadata': {'group_id': 's0001-t04', 'episode_key': 'evolve-s00'},
+            'turns': [turn_stub],
+        },
+        {
+            'schema': 'natlang.rollout/1', 'task_id': 'ok_3', 'source_groups': ['held_sg_1'], 'split': 'train',
+            'passed': True, 'reward': 1.0,
+            'metadata': {'group_id': 's0001-t05', 'episode_key': 'evolve-s00'},
+            'turns': [turn_stub],
+        },
+    ]
+    traces_path = tmp_path / 'recorded.jsonl'
+    traces_path.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+    segs = TSD.load_segments_from_jsonl(traces_path, min_val_score=0.5, excluded=frozenset({'held_id_1', 'held_sg_1'}))
+    assert len(segs) == 2
+    # Both ok_1 and ok_2 share episode_key='evolve-s00' but different group_id -> must produce DISTINCT segment keys!
+    assert {TSD.segment_key(s) for s in segs} == {'s0001-t00:evolve-s00#t0', 's0001-t01:evolve-s00#t0'}
+
+    # 2. Early exit on max_epochs_exhausted before save_every MUST still persist final state!
+    _stub_scoring(monkeypatch, spread=0.2)
+    tc = _DummyTrainingClient()
+    saved_states: list[str] = []
+    orig_save_state = tc.save_state
+
+    def _track_save_state(name: str):
+        saved_states.append(name)
+        return orig_save_state(name)
+
+    tc.save_state = _track_save_state
+    work = tmp_path / 'early_save'
+    hist = TSD.run_segmented_distill_loop(
+        segs,
+        training_client=tc,
+        sampling_client=object(),
+        service_client=_DummyServiceClient(),
+        tinker_mod=None,
+        renderer=None,
+        tokenizer=None,
+        work_dir=work,
+        steps=20,
+        batch_segments=2,
+        save_every=10,
+        max_epochs=2,
+        seed=3,
+    )
+    assert len(hist) == 2  # 2 segments * 2 epochs / 2 per step -> exhausts at step 3 < save_every(10)
+    assert saved_states == ['seg-state-000002']
+    assert hist[-1]['state_path'] == 'tinker://run/weights/seg-state-000002'

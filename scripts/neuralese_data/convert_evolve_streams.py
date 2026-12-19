@@ -61,15 +61,16 @@ def _load_extra_exclusions(path: Path | None) -> set[str]:
 
 def _is_excluded(rec: Mapping[str, Any], excluded: set[str], *, allow_unassigned_split: bool = False) -> bool:
     split = rec.get('split')
-    if not allow_unassigned_split and split != 'train':
+    norm_split = str(split).strip().lower() if split is not None else None
+    if not allow_unassigned_split and norm_split != 'train':
         return True
-    if split is not None and split != 'train':
+    if norm_split is not None and norm_split != 'train':
         return True
-    for key in ('taskId', 'sourceGroup', 'taskFamily'):
+    for key in ('taskId', 'task_id', 'id', 'sourceGroup', 'source_group', 'taskFamily', 'task_family'):
         val = rec.get(key)
         if val and str(val) in excluded:
             return True
-    for key in ('taskIds', 'sourceGroups'):
+    for key in ('taskIds', 'task_ids', 'sourceGroups', 'source_groups'):
         vals = rec.get(key) or ()
         if any(str(v) in excluded for v in vals if v):
             return True
@@ -130,16 +131,21 @@ def _extract_exact_ids_from_sampling(sampling: Any) -> tuple[list[int] | None, l
     if not isinstance(sampling, Mapping):
         return None, None
     prompt_ids: list[int] = []
-    for seg in sampling.get('prompt') or ():
-        if isinstance(seg, Mapping) and isinstance(seg.get('token_ids'), list):
-            prompt_ids.extend(int(t) for t in seg['token_ids'])
-    if not prompt_ids and isinstance(sampling.get('prompt_token_ids'), list):
-        prompt_ids = [int(t) for t in sampling['prompt_token_ids']]
+    if isinstance(sampling.get('prompt_ids'), list) and sampling['prompt_ids']:
+        prompt_ids = [int(t) for t in sampling['prompt_ids']]
+    else:
+        for seg in sampling.get('prompt') or ():
+            if isinstance(seg, Mapping) and isinstance(seg.get('token_ids'), list):
+                prompt_ids.extend(int(t) for t in seg['token_ids'])
+        if not prompt_ids and isinstance(sampling.get('prompt_token_ids'), list):
+            prompt_ids = [int(t) for t in sampling['prompt_token_ids']]
 
     completion_ids: list[int] = []
     samples = sampling.get('samples')
     cols = sampling.get('samples_columns')
-    if isinstance(samples, list) and samples:
+    if isinstance(sampling.get('completion_ids'), list) and sampling['completion_ids']:
+        completion_ids = [int(t) for t in sampling['completion_ids']]
+    elif isinstance(samples, list) and samples:
         completion_ids = [int(s['token_id']) for s in samples if isinstance(s, Mapping) and 'token_id' in s]
     elif isinstance(cols, Mapping) and isinstance(cols.get('token_id'), list):
         completion_ids = [int(t) for t in cols['token_id']]
@@ -201,6 +207,7 @@ def _build_rollout_turns(
         prompt_msgs = list(t.get('context') or ())
         tools = list(t.get('tools_offered') or ())
         target = _assistant_to_target(t)
+        truncated = str(model_resp.get('finish_reason') or '').strip().lower() == 'length'
         turns.append(
             {
                 'turn_index': idx,
@@ -211,7 +218,7 @@ def _build_rollout_turns(
                 'prompt': prompt_msgs,
                 'tools': tools,
                 'target': target,
-                'truncated': False,
+                'truncated': truncated,
                 'is_decision_score': False,
                 **({'sampling': sampling} if isinstance(sampling, Mapping) else {}),
                 **({'prompt_token_ids': prompt_ids} if prompt_ids else {}),

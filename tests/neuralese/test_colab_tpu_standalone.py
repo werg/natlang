@@ -169,3 +169,27 @@ def test_gcs_project_resolution_from_adc_json(tmp_path: Path, monkeypatch):
     assert drl._resolve_gcs_project() == 'demo-proj-123'
     monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'override-proj-456')
     assert drl._resolve_gcs_project() == 'override-proj-456'
+
+
+def test_duplicate_pool_basenames_disambiguated_in_paths_and_bundle(tmp_path: Path):
+    import tarfile
+
+    p1 = tmp_path / 'pool_a' / 'cases.jsonl'
+    p2 = tmp_path / 'pool_b' / 'cases.jsonl'
+    p1.parent.mkdir()
+    p2.parent.mkdir()
+    p1.write_text('{"id":"a"}\n')
+    p2.write_text('{"id":"b"}\n')
+    cfg = S.StandaloneConfig(pools=(str(p1), str(p2)))
+    rpaths = S.remote_pool_paths(cfg)
+    assert len(set(rpaths)) == 2
+    assert rpaths == [
+        '/content/natlang-work/standalone-rl/pools/00-cases.jsonl',
+        '/content/natlang-work/standalone-rl/pools/01-cases.jsonl',
+    ]
+    bundle = tmp_path / 'b.tar.gz'
+    S.create_minimal_bundle(tmp_path, pools=(p1, p2), out_path=bundle, include_paths=())
+    with tarfile.open(bundle, 'r:gz') as tf:
+        names = set(tf.getnames())
+    assert 'standalone-rl/pools/00-cases.jsonl' in names
+    assert 'standalone-rl/pools/01-cases.jsonl' in names

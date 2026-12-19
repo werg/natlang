@@ -1160,3 +1160,296 @@ def test_evolve_swe_transfer_pair_truncation_does_not_erase_verified_task1_pass(
     datums, stats = tn.build_grpo_datums(turns, loss_fn='gspo')
     assert stats['groups_with_spread'] == 1
     assert len(datums) > 0
+
+
+def test_resume_counters_and_external_checkpoints_persist_across_restart(tmp_path: Path):
+    rec_path = tmp_path / 'recorded-rollouts.jsonl'
+    rec1 = TrajectoryRecorder(rec_path, excluded_ids=frozenset())
+    sc = tr.RubricScore(family='evolve_swe', reward=1.0, passed=True, timed_out=False, components={'base': 1.0})
+    assert rec1.record_episode(task_id='t1', turns=[], score=sc, step=1)
+    assert rec1.record_episode(task_id='t2', turns=[], score=sc, step=2)
+    assert rec1.written == 2
+    assert rec1.session_written == 2
+
+    # Resumed recorder starts from existing JSONL line count rather than resetting to 0!
+    rec2 = TrajectoryRecorder(rec_path, excluded_ids=frozenset())
+    assert rec2.written == 2
+    assert rec2.session_written == 0
+    assert rec2.record_episode(task_id='t3', turns=[], score=sc, step=11)
+    assert rec2.written == 3
+    assert rec2.session_written == 1
+
+    twins_path = tmp_path / 'evolve-opsd-twins.jsonl'
+    assert trl._count_jsonl_lines(twins_path) == 0
+    twins_path.write_text('{"id": 1}\n\n{"id": 2}\n', encoding='utf-8')
+    assert trl._count_jsonl_lines(twins_path) == 2
+
+    (tmp_path / 'latest.json').write_text(json.dumps({
+        'external_path': 'tinker://run/external_weights/rl-external-000010',
+        'remote_external_weights': [
+            'tinker://run/external_weights/rl-external-000005',
+            'tinker://run/external_weights/rl-external-000010',
+        ],
+    }), encoding='utf-8')
+    ext_list, ext_cur = trl.load_persisted_external_checkpoints(tmp_path)
+    assert ext_list == [
+        'tinker://run/external_weights/rl-external-000005',
+        'tinker://run/external_weights/rl-external-000010',
+    ]
+    assert ext_cur == 'tinker://run/external_weights/rl-external-000010'
+
+
+def test_evolve_architect_task2_repair_survives_intermediate_truncation_and_reports_component(tmp_path: Path):
+    sc_t2 = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=False,
+        architect_intervened=True,
+        architect_admitted=False,
+        transfer_passed=True,
+        transfer_architect_admitted=True,
+    )
+    assert sc_t2.reward == pytest.approx(0.625)
+    assert sc_t2.components['transfer_repair'] == pytest.approx(0.625)
+
+    domain_dir = tmp_path / 'domain'
+    (domain_dir / '.natlang').mkdir(parents=True)
+    task1 = {
+        'id': 'arch_t1',
+        'rubric_kind': 'evolve_architect',
+        'family': 'lang-python',
+        'source_groups': ['sg_arch_t1'],
+        'evolve_spec': {
+            'id': 'arch_t1', 'domain': 'software-engineering',
+            'split': 'train', 'prompt': 'Solve task 1', 'sourceDir': str(tmp_path / 's1'),
+        },
+    }
+    task2 = {
+        'id': 'arch_t2',
+        'rubric_kind': 'evolve_architect',
+        'family': 'lang-python',
+        'source_groups': ['sg_arch_t2'],
+        'evolve_spec': {
+            'id': 'arch_t2', 'domain': 'software-engineering',
+            'split': 'train', 'prompt': 'Solve task 2', 'sourceDir': str(tmp_path / 's2'),
+        },
+    }
+
+    class _RepairTruncProxy:
+        def configure_episode(self, ep_key: str, *, delegate_children: bool = False, explicit_child_only: bool = False) -> None:
+            pass
+
+        def get_sampling_client(self):
+            return object(), 'tinker://inkling-arch-t2'
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f'http://127.0.0.1:19997/ep/{ep_key}'
+
+        def pop_episode_captures(self, ep_key: str):
+            return [
+                {'turn_index': 0, 'prompt_ids': [1, 2], 'completion_ids': [3, 4], 'sampling_logprobs': [-0.1, -0.2], 'truncated': True},
+                {'turn_index': 1, 'prompt_ids': [5, 6], 'completion_ids': [7, 8], 'sampling_logprobs': [-0.2, -0.3], 'truncated': False},
+            ], []
+
+    def _fake_sub(cmd, *, cwd, env, capture_output, text, timeout):
+        out_dir = Path(cmd[cmd.index('--out') + 1])
+        ekey = out_dir.parent.name
+        t2_repaired = ekey == 'evolve-s00'
+        (out_dir / 'executor_trajectories.jsonl').write_text(
+            json.dumps({'taskId': 'arch_t1', 'attemptIndex': 0, 'passed': False, 'reward': 0.0}) + '\n',
+            encoding='utf-8',
+        )
+        if t2_repaired:
+            (out_dir / 'architect_trajectories.jsonl').write_text(
+                json.dumps({'taskId': 'arch_t2', 'admitted': True, 'changedFiles': ['helpers/fix.ts']}) + '\n',
+                encoding='utf-8',
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({'results': [
+                {'taskId': 'arch_t1', 'initialPassed': False, 'finalPassed': False, 'initialScore': 0.0, 'finalScore': 0.0},
+                {'taskId': 'arch_t2', 'initialPassed': False, 'finalPassed': t2_repaired, 'architectAdmitted': t2_repaired},
+            ]}),
+            stderr='',
+        )
+
+    turns, eps = trl.run_evolve_swe_group(
+        task1,
+        group_id='s0010-t00',
+        group_size=2,
+        work_dir=tmp_path / 'work',
+        proxy=_RepairTruncProxy(),
+        rubric_kind='evolve_architect',
+        enable_architect=True,
+        transfer_task_row=task2,
+        evolve_domain=domain_dir,
+        evolve_cli_path=tmp_path / 'main.js',
+        subprocess_run_fn=_fake_sub,
+    )
+    assert eps[0]['timed_out'] is False
+    assert eps[0]['reward'] == pytest.approx(0.625)
+    assert eps[1]['timed_out'] is True
+    assert eps[1]['reward'] == 0.0
+    datums, stats = tn.build_grpo_datums(turns, loss_fn='gspo')
+    assert stats['groups_with_spread'] == 1
+    assert len(datums) > 0
+
+
+def test_evolve_swe_task2_subprocess_timeout_does_not_erase_verified_task1_retry_pass(tmp_path: Path):
+    domain_dir = tmp_path / 'domain'
+    (domain_dir / '.natlang').mkdir(parents=True)
+    task1 = {
+        'id': 't1_retry',
+        'rubric_kind': 'evolve_architect',
+        'family': 'lang-python',
+        'source_groups': ['sg_t1_r'],
+        'evolve_spec': {
+            'id': 't1_retry', 'domain': 'software-engineering',
+            'split': 'train', 'prompt': 'Solve task 1', 'sourceDir': str(tmp_path / 's1'),
+        },
+    }
+    task2 = {
+        'id': 't2_hang',
+        'rubric_kind': 'evolve_architect',
+        'family': 'lang-python',
+        'source_groups': ['sg_t2_h'],
+        'evolve_spec': {
+            'id': 't2_hang', 'domain': 'software-engineering',
+            'split': 'train', 'prompt': 'Solve task 2', 'sourceDir': str(tmp_path / 's2'),
+        },
+    }
+
+    class _Proxy:
+        def configure_episode(self, ep_key: str, *, delegate_children: bool = False, explicit_child_only: bool = False) -> None:
+            pass
+
+        def get_sampling_client(self):
+            return object(), 'tinker://inkling-t2-timeout'
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f'http://127.0.0.1:19996/ep/{ep_key}'
+
+        def pop_episode_captures(self, ep_key: str):
+            return [
+                {'turn_index': 0, 'prompt_ids': [1, 2], 'completion_ids': [3, 4], 'sampling_logprobs': [-0.1, -0.2], 'truncated': False},
+            ], []
+
+    def _fake_sub(cmd, *, cwd, env, capture_output, text, timeout):
+        out_dir = Path(cmd[cmd.index('--out') + 1])
+        ekey = out_dir.parent.name
+        if ekey == 'evolve-s00':
+            # Task 1 failed on attempt 0, Architect admitted repair, retry attempt 1 PASSED, then Task 2 timed out!
+            (out_dir / 'executor_trajectories.jsonl').write_text(
+                json.dumps({'taskId': 't1_retry', 'attemptIndex': 0, 'passed': False, 'reward': 0.0}) + '\n'
+                + json.dumps({'taskId': 't1_retry', 'attemptIndex': 1, 'passed': True, 'reward': 1.0}) + '\n',
+                encoding='utf-8',
+            )
+            (out_dir / 'architect_trajectories.jsonl').write_text(
+                json.dumps({'taskId': 't1_retry', 'admitted': True, 'changedFiles': ['helpers/x.ts']}) + '\n',
+                encoding='utf-8',
+            )
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+    turns, eps = trl.run_evolve_swe_group(
+        task1,
+        group_id='s0011-t00',
+        group_size=2,
+        work_dir=tmp_path / 'work',
+        proxy=_Proxy(),
+        rubric_kind='evolve_architect',
+        enable_architect=True,
+        transfer_task_row=task2,
+        evolve_domain=domain_dir,
+        evolve_cli_path=tmp_path / 'main.js',
+        subprocess_run_fn=_fake_sub,
+    )
+    # Sample 0's verified retry pass on Task 1 survives Task 2's subprocess timeout!
+    assert eps[0]['initial_passed'] is False
+    assert eps[0]['passed'] is True
+    assert eps[0]['timed_out'] is False
+    assert eps[0]['reward'] >= 1.25
+    assert eps[1]['passed'] is False
+    assert eps[1]['timed_out'] is True
+    assert eps[1]['reward'] == 0.0
+
+
+def test_merge_fb_metrics_sums_colon_sum_and_weights_scalar_means():
+    merged = trl._merge_fb_metrics(
+        [
+            {'loss:sum': 100.0, 'loss:mean': 2.0, 'num_tokens': 1000},
+            {'loss:sum': 10.0, 'loss:mean': 6.0, 'num_tokens': 100},
+        ],
+        chunk_weights=[1000.0, 100.0],
+    )
+    assert merged['loss:sum'] == pytest.approx(110.0)
+    assert merged['num_tokens'] == pytest.approx(1100.0)
+    assert merged['loss:mean'] == pytest.approx((2.0 * 1000.0 + 6.0 * 100.0) / 1100.0)
+
+
+def test_parse_inkling_fallback_repairs_all_missing_closing_braces_and_prefix_json():
+    raw_all_missing = (
+        '<|message_model|><|content_invoke_tool_json|>'
+        '{"name":"bash","args":{"cmd":"ls"<|end_message|>'
+    )
+    parsed = trl._parse_inkling_raw_text_fallback(raw_all_missing)
+    assert parsed is not None
+    assert parsed['tool_calls'][0]['function']['name'] == 'bash'
+    assert json.loads(parsed['tool_calls'][0]['function']['arguments']) == {'cmd': 'ls'}
+
+    raw_prefix_only = (
+        '<|message_model|>return_result<|content_invoke_tool_json|>'
+        '{"status":"success","value":{"ok":true}<|end_message|>'
+    )
+    parsed2 = trl._parse_inkling_raw_text_fallback(raw_prefix_only)
+    assert parsed2 is not None
+    assert parsed2['tool_calls'][0]['function']['name'] == 'return_result'
+    assert json.loads(parsed2['tool_calls'][0]['function']['arguments']) == {'status': 'success', 'value': {'ok': True}}
+
+
+def test_proxy_record_captures_false_avoids_unbounded_per_episode_state():
+    proxy = trl.TinkerSamplingProxy(
+        sampling_client=object(),
+        renderer=object(),
+        tokenizer=object(),
+        record_captures=False,
+    )
+    for i in range(5):
+        ep = f'ep-{i}'
+        assert proxy._next_turn_index(ep) == 0
+        assert proxy._classify_invocation_role(ep, {}, [{'role': 'user', 'content': f'hi {i}'}]) == 'root'
+    assert proxy._turn_counters == {}
+    assert proxy._root_signatures == {}
+    assert proxy._captures == {}
+
+
+def test_scheduler_max_epochs_caps_cognitive_contrasts_and_resets_visits_on_load():
+    cog = [
+        {'id': 'c1a', 'family': 'math', 'contrast_id': 'pair1', 'contrast_branch': 'a'},
+        {'id': 'c1b', 'family': 'math', 'contrast_id': 'pair1', 'contrast_branch': 'b'},
+    ]
+    base = [{'id': 'b1', 'family': 'math'}]
+    buckets = trl.partition_tasks_by_rubric(base, cognitive_tasks=cog)
+    sched = trl.RubricBatchScheduler(
+        buckets,
+        {'natlang_grpo': 1.0},
+        seed=5,
+        cognitive_contrast_share=1.0,
+        bucket_max_epochs={'natlang_grpo': 1, 'cognitive_contrasts': 1},
+    )
+    drawn = sched.next_batch(10)
+    # Each task drawn at most once across both buckets despite cognitive_contrast_share=1.0!
+    assert len(drawn) <= 3
+    counts: dict[str, int] = {}
+    for _, row in drawn:
+        counts[row['id']] = counts.get(row['id'], 0) + 1
+    assert all(v <= 1 for v in counts.values())
+
+    saved_empty = {
+        'schema': 'natlang.tinker-scheduler-state/1',
+        'step': 0,
+        'cursors': {'natlang_grpo': 0, 'cognitive_contrasts': 0},
+        'task_visits': {},
+        'pending_contrast_partners': [],
+    }
+    sched.load_state_dict(saved_empty)
+    assert sched.task_visits['natlang_grpo'] == {}
+    assert sched.task_visits['cognitive_contrasts'] == {}

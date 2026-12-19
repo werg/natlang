@@ -133,6 +133,8 @@ def build_evolve_adaptation_artifacts(
             twin_path = Path(rdir) / 'converted' / 'opsd_twins.jsonl'
             if not twin_path.is_file():
                 twin_path = Path(rdir) / 'opsd_twins.jsonl'
+            if not twin_path.is_file():
+                twin_path = Path(rdir) / 'evolve-opsd-twins.jsonl'
             for twin in _iter_jsonl(twin_path):
                 if twin.get('split') != 'train' or not twin.get('answers_withheld', False):
                     counts['dropped_excluded'] += 1
@@ -156,9 +158,9 @@ def build_evolve_adaptation_artifacts(
                 ):
                     for t in twin.get(key_name) or ():
                         if bool(t.get('verified', False)) is not is_verified:
-                            # Fail-closed invariant: failed student turns are NEVER verified=True.
-                            if not is_verified:
-                                continue
+                            # Fail-closed invariant in both directions: failed student turns are NEVER
+                            # verified=True, and unverified retry turns are NEVER emitted as verified=True.
+                            continue
                         p_ids = t.get('prompt_token_ids')
                         c_ids = t.get('completion_token_ids')
                         if not (isinstance(p_ids, list) and p_ids and isinstance(c_ids, list) and c_ids):

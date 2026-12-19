@@ -628,3 +628,37 @@ def test_tpu_rl_learner_cli_parses_idle_actor_and_gcs_flags():
     assert args.idle_grace_s == 12.5
     assert 'grpo.py' in args.idle_standalone_cmd
     assert args.gcs_sync_uri == 'gs://my-bucket/natlang/run1'
+
+
+def test_static_kv_autograd_append_and_fields_slice_valid_len_and_live_lora_mixed_dtype():
+    from types import SimpleNamespace
+    from natlang_neuralese.model.lfm2_port import append_kv
+    from natlang_neuralese.train.disaggregated_rl import _LiveLoRALinear
+
+    k0 = torch.randn(1, 2, 5, 4)
+    v0 = torch.randn(1, 2, 5, 4)
+    st0 = append_kv(None, k0, v0, static=True, fixed_capacity=True, static_kv_buckets=(16,))
+    assert st0.is_fixed_capacity
+    assert st0.capacity == 16
+    assert st0.length == 5
+    # fields() must return only the 5 valid tokens, never the 16-slot zero-padded capacity!
+    fk, fv = st0.fields()
+    assert fk.shape == (1, 2, 5, 4)
+    assert torch.allclose(fk, k0)
+    assert torch.allclose(fv, v0)
+
+    # Differentiable append starting from a fixed-capacity inference state must slice prefix to valid_len!
+    k1 = torch.randn(1, 2, 3, 4, requires_grad=True)
+    v1 = torch.randn(1, 2, 3, 4, requires_grad=True)
+    st1 = append_kv(st0, k1, v1, static=False)
+    assert st1.length == 8
+    assert st1.k.shape == (1, 2, 8, 4)
+    assert torch.allclose(st1.k[:, :, :5], k0)
+    assert torch.allclose(st1.k[:, :, 5:], k1)
+
+    # _LiveLoRALinear handles float32 activations with bfloat16 LoRA factors cleanly.
+    base = torch.nn.Linear(4, 6, bias=False).float()
+    leaf = SimpleNamespace(a=torch.randn(2, 4, dtype=torch.bfloat16), b=torch.randn(6, 2, dtype=torch.bfloat16), scale=0.5)
+    wrapped = _LiveLoRALinear(base, leaf)
+    y = wrapped(torch.randn(2, 4, dtype=torch.float32))
+    assert y.shape == (2, 6) and y.dtype == torch.float32 and torch.isfinite(y).all()

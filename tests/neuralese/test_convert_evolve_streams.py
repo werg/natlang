@@ -342,3 +342,32 @@ def test_tinker_token_only_delta_compaction_roundtrip(tmp_path: Path):
     row = json.loads((out_dir / 'executor_rollouts.jsonl').read_text(encoding='utf-8').splitlines()[0])
     assert row['turns'][1]['prompt_token_ids'] == [*base, 900, 11, 901]
     assert row['turns'][1]['completion_token_ids'] == [12]
+
+
+def test_convert_evolve_streams_preserves_length_truncation_flat_ids_and_snake_case_exclusions():
+    import convert_evolve_streams as ces
+
+    assert ces._is_excluded({'split': 'train', 'task_id': 'held_1'}, {'held_1'}) is True
+    assert ces._is_excluded({'split': 'train', 'source_group': 'held_sg'}, {'held_sg'}) is True
+    assert ces._is_excluded({'split': 'confirm', 'task_id': 'ok'}, set()) is True
+    assert ces._is_excluded({'split': 'train', 'task_id': 'ok'}, {'held_1'}) is False
+
+    turns, exact = ces._build_rollout_turns(
+        [
+            {
+                'phase': 'action',
+                'context': [{'role': 'user', 'content': 'go'}],
+                'tools_offered': [],
+                'assistant': {'content': 'cut off', 'calls': []},
+                'model_response': {
+                    'finish_reason': 'length',
+                    'rl_sampling': {'prompt_ids': [1, 2], 'completion_ids': [3, 4]},
+                },
+            }
+        ],
+        root_call_id='root1',
+    )
+    assert exact == 1
+    assert turns[0]['truncated'] is True
+    assert turns[0]['prompt_token_ids'] == [1, 2]
+    assert turns[0]['completion_token_ids'] == [3, 4]

@@ -117,6 +117,8 @@ def _try_decode_tool_json_with_missing_braces(
     text: str,
     start: int,
     max_missing_braces: int = 2,
+    *,
+    require_name: bool = True,
 ) -> tuple[dict[str, Any], int] | None:
     """Repair a tool-call JSON object truncated at EOF by 1-2 missing closing ``}`` braces.
 
@@ -126,7 +128,7 @@ def _try_decode_tool_json_with_missing_braces(
     Only repairs when quotes and ``[]`` brackets are balanced and the missing braces are strictly at EOF.
     """
     tail = text[start:].rstrip()
-    if not tail.startswith('{') or '"name"' not in tail:
+    if not tail.startswith('{') or (require_name and '"name"' not in tail):
         return None
     in_str = False
     escaped = False
@@ -269,9 +271,15 @@ def _parse_inkling_raw_text_fallback(text: str) -> dict[str, Any] | None:
                     try:
                         obj = json.loads(payload_str[start:end + 1])
                     except Exception:
-                        repaired = _try_decode_tool_json_with_missing_braces(payload_str, start)
-                        if repaired is not None:
-                            obj = repaired[0]
+                        obj = None
+                if obj is None and start >= 0:
+                    repaired = _try_decode_tool_json_with_missing_braces(
+                        payload_str,
+                        start,
+                        require_name=not bool(prefix.strip()),
+                    )
+                    if repaired is not None:
+                        obj = repaired[0]
             if isinstance(obj, dict):
                 name = str(obj.get('name') or prefix.strip() or '').strip()
                 if 'arguments' in obj:
@@ -885,7 +893,7 @@ class TinkerSamplingProxy:
         explicit = str(body.get('invocation_role') or '').strip().lower()
         if explicit in ('root', 'child'):
             return explicit
-        if explicit_only:
+        if explicit_only or (not self.record_captures and not self.worker_endpoint):
             return 'root'
         sig = json.dumps(list(messages[:2]), sort_keys=True, ensure_ascii=False, default=str)
         with self._lock:
@@ -896,6 +904,8 @@ class TinkerSamplingProxy:
             return 'root' if sig == root_sig else 'child'
 
     def _next_turn_index(self, episode_key: str) -> int:
+        if not self.record_captures:
+            return 0
         with self._lock:
             idx = self._turn_counters.get(episode_key, 0)
             self._turn_counters[episode_key] = idx + 1
@@ -941,8 +951,9 @@ class TinkerSamplingProxy:
             worker_dec = extract_decision_turn_metadata(list(messages), tools, msg, scored=False)
             if worker_dec is not None:
                 worker_rec['decision'] = worker_dec
-            with self._lock:
-                self._worker_captures.setdefault(episode_key, []).append(worker_rec)
+            if self.record_captures:
+                with self._lock:
+                    self._worker_captures.setdefault(episode_key, []).append(worker_rec)
             return resp
         except Exception as exc:
             worker_rec = {
@@ -959,8 +970,9 @@ class TinkerSamplingProxy:
                 'succeeded': False,
                 'error': f'{type(exc).__name__}: {exc}',
             }
-            with self._lock:
-                self._worker_captures.setdefault(episode_key, []).append(worker_rec)
+            if self.record_captures:
+                with self._lock:
+                    self._worker_captures.setdefault(episode_key, []).append(worker_rec)
             raise
 
     def _handle_natlang_score(self, episode_key: str, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -974,8 +986,9 @@ class TinkerSamplingProxy:
         client, _model_label = self.get_sampling_client()
         compute_fn = getattr(client, 'compute_logprobs', None)
         if not self.score_decisions or not callable(compute_fn):
-            with self._lock:
-                self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + max(1, len(items))
+            if self.record_captures:
+                with self._lock:
+                    self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + max(1, len(items))
             return {'results': [
                 {'error': 'decision-unsupported: Tinker continuation scoring is not available',
                  'prompt_tokens': 0, 'completion_tokens': 0, 'model_requests': 0}
@@ -1052,7 +1065,14 @@ class TinkerSamplingProxy:
                 if reasoning is not None:
                     assistant_msg['reasoning_content'] = reasoning
                 turn_index = self._next_turn_index(episode_key)
-                inv_role = self._classify_invocation_role(episode_key, item, messages)
+                with self._lock:
+                    ep_cfg = dict(self._episode_configs.get(episode_key) or {})
+                inv_role = self._classify_invocation_role(
+                    episode_key,
+                    item,
+                    messages,
+                    explicit_only=bool(ep_cfg.get('explicit_child_only', False)),
+                )
                 dec_meta = extract_decision_turn_metadata(
                     messages, None, assistant_msg, log_probs=log_probs, probabilities=probs, scored=True,
                 ) or {
@@ -1084,8 +1104,9 @@ class TinkerSamplingProxy:
                 }
                 if 'executor_split' in body and 'executor_split' in item and body['executor_split'] != item['executor_split']:
                     turn_rec['executor_split'] = 'conflicting'
-                with self._lock:
-                    self._captures.setdefault(episode_key, []).append(turn_rec)
+                if self.record_captures:
+                    with self._lock:
+                        self._captures.setdefault(episode_key, []).append(turn_rec)
                 res_entry: dict[str, Any] = {
                     'log_probs': log_probs, 'tokens': tok_counts, 'prompt_tokens': physical_prompt_tokens,
                     'context_tokens': len(prompt_ids), 'completion_tokens': 0, 'model_requests': completed_requests,
@@ -1187,8 +1208,9 @@ class TinkerSamplingProxy:
             compute_fn = getattr(client, 'compute_logprobs', None)
             if self.score_decisions and self.score_prompt_logprobs and callable(compute_fn):
                 return self._handle_prompt_logprob_probe(episode_key, body, compute_fn)
-            with self._lock:
-                self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + 1
+            if self.record_captures:
+                with self._lock:
+                    self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + 1
             raise _ProxyHttpError(
                 400,
                 {
@@ -1539,17 +1561,17 @@ class TinkerSamplingProxy:
 
 def _row_or_nested_is_held(row: Mapping[str, Any], excluded: frozenset[str]) -> bool:
     """Fail-closed held exclusion check covering both the task row and nested confirmation/support/query cases."""
-    if not excluded:
-        return False
     if row_is_held(row, excluded):
         return True
+    if not excluded:
+        return False
     sem = row.get('semantics') if isinstance(row.get('semantics'), Mapping) else {}
     for container in (row, sem):
         for list_key in ('confirmation_cases', 'student_train_cases', 'dev_cases', 'consumer_cases', 'support_worlds', 'query_worlds'):
             items = container.get(list_key)
             if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
                 for item in items:
-                    if isinstance(item, Mapping) and row_is_held(item, excluded):
+                    if isinstance(item, Mapping) and row_is_held(item, excluded, check_split=False):
                         return True
     return False
 
@@ -1888,6 +1910,7 @@ class RubricBatchScheduler:
 
         # Index all tasks and contrast partners across buckets.
         self._row_by_id: dict[str, dict[str, Any]] = {}
+        self._bucket_by_id: dict[str, str] = {}
         contrast_groups: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
         for bkind, rows in self.buckets.items():
             eff_kind = 'natlang_grpo' if bkind == 'cognitive_contrasts' else bkind
@@ -1895,6 +1918,9 @@ class RubricBatchScheduler:
                 rid = str(row.get('id') or '')
                 if rid:
                     self._row_by_id[rid] = row
+                    self._bucket_by_id.setdefault(rid, bkind)
+                    if bkind == 'cognitive_contrasts':
+                        self._bucket_by_id[rid] = 'cognitive_contrasts'
                 cmeta = extract_contrast_meta(row)
                 if cmeta is not None:
                     contrast_groups.setdefault(cmeta['contrast_id'], []).append((cmeta['branch'], eff_kind, row))
@@ -1973,6 +1999,20 @@ class RubricBatchScheduler:
                 return row
         return None
 
+    def _consume_task_visit(self, kind: str, row: Mapping[str, Any]) -> bool:
+        """Check and record one epoch visit for ``row`` in ``kind`` (returns False if at cap)."""
+        cap = self.bucket_max_epochs.get(kind)
+        if cap is None:
+            return True
+        tkey = str(row.get('id') or row.get('task_id') or '')
+        if not tkey:
+            return True
+        visits = self.task_visits.setdefault(kind, {})
+        if visits.get(tkey, 0) >= cap:
+            return False
+        visits[tkey] = visits.get(tkey, 0) + 1
+        return True
+
     def next_batch(self, count: int) -> list[tuple[str, dict[str, Any]]]:
         all_kinds = sorted(self.active_mix.keys())
         cog_pool = self.buckets.get('cognitive_contrasts') or []
@@ -1981,9 +2021,11 @@ class RubricBatchScheduler:
             if self.pending_contrast_partners:
                 pkind, pid = self.pending_contrast_partners.pop(0)
                 prow = self._row_by_id.get(pid)
-                if prow is not None:
+                visit_bucket = self._bucket_by_id.get(pid, pkind)
+                if prow is not None and self._consume_task_visit(visit_bucket, prow):
                     batch.append((pkind, prow))
                     continue
+                continue
             elig_kinds = [k for k in all_kinds if not self.bucket_exhausted(k)]
             if not elig_kinds:
                 break
@@ -1993,23 +2035,37 @@ class RubricBatchScheduler:
                 kind == 'natlang_grpo'
                 and cog_pool
                 and self.cognitive_contrast_share > 0.0
+                and not self.bucket_exhausted('cognitive_contrasts')
                 and self.rng.random() < self.cognitive_contrast_share
             ):
                 if self.contrast_pairs:
-                    p_idx = self.cursors['cognitive_contrasts'] % len(self.contrast_pairs)
-                    self.cursors['cognitive_contrasts'] = (p_idx + 1) % len(self.contrast_pairs)
-                    _cid, pair_sides = self.contrast_pairs[p_idx]
-                    eff_kind, chosen = pair_sides[0]
-                    if len(pair_sides) >= 2:
-                        partner = (pair_sides[1][0], str(pair_sides[1][1]['id']))
-                        if partner not in self.pending_contrast_partners:
-                            self.pending_contrast_partners.append(partner)
-                    batch.append((eff_kind, chosen))
-                    continue
-                idx = self.cursors['cognitive_contrasts'] % len(cog_pool)
-                self.cursors['cognitive_contrasts'] = (idx + 1) % len(cog_pool)
-                chosen = cog_pool[idx]
-                eff_kind = 'natlang_grpo'
+                    picked_pair = None
+                    for offset in range(len(self.contrast_pairs)):
+                        p_idx = (self.cursors['cognitive_contrasts'] + offset) % len(self.contrast_pairs)
+                        _cid, pair_sides = self.contrast_pairs[p_idx]
+                        eff_k0, row0 = pair_sides[0]
+                        if self._consume_task_visit('cognitive_contrasts', row0):
+                            self.cursors['cognitive_contrasts'] = (p_idx + 1) % len(self.contrast_pairs)
+                            picked_pair = pair_sides
+                            break
+                    if picked_pair is not None:
+                        eff_kind, chosen = picked_pair[0]
+                        if len(picked_pair) >= 2:
+                            partner = (picked_pair[1][0], str(picked_pair[1][1]['id']))
+                            if partner not in self.pending_contrast_partners:
+                                self.pending_contrast_partners.append(partner)
+                        batch.append((eff_kind, chosen))
+                        continue
+                drawn_cog = self._draw_from_bucket('cognitive_contrasts')
+                if drawn_cog is not None:
+                    chosen = drawn_cog
+                    eff_kind = 'natlang_grpo'
+                else:
+                    drawn = self._draw_from_bucket(kind)
+                    if drawn is None:
+                        continue
+                    chosen = drawn
+                    eff_kind = kind
             else:
                 drawn = self._draw_from_bucket(kind)
                 if drawn is None:
@@ -2057,6 +2113,8 @@ class RubricBatchScheduler:
                 raw_v = saved_visits.get(k)
                 if isinstance(raw_v, Mapping):
                     self.task_visits[k] = {str(tk): max(0, int(cnt)) for tk, cnt in raw_v.items()}
+                else:
+                    self.task_visits[k] = {}
         saved_partners = state.get('pending_contrast_partners')
         if isinstance(saved_partners, list):
             self.pending_contrast_partners = [
@@ -3161,7 +3219,8 @@ def _select_evolve_transfer_partner(
     scored.sort(key=lambda x: (-x[0], x[1]))
     top_score = scored[0][0]
     top_band = [c for s, _, c in scored if s == top_score][:8]
-    rng = random.Random(int(seed) ^ hash(tid))
+    tid_hash = int.from_bytes(hashlib.blake2b(tid.encode('utf-8'), digest_size=8).digest(), 'little')
+    rng = random.Random(int(seed) ^ tid_hash)
     return dict(rng.choice(top_band))
 
 
@@ -3545,14 +3604,18 @@ def run_evolve_swe_group(
             for ar in arch_rows
         )
 
+        t1_arch_rows = [
+            ar for ar in arch_rows
+            if not ar.get('taskId') or str(ar.get('taskId')) == task_id
+        ]
         if isinstance(step_res, Mapping) and (use_architect or exec_row is None):
             initial_passed = bool(step_res.get('initialPassed', False))
             raw_passed = bool(step_res.get('finalPassed', initial_passed))
             initial_score = float(step_res.get('initialScore', 1.0 if initial_passed else 0.0) or 0.0)
             raw_reward = float(step_res.get('finalScore', 1.0 if raw_passed else initial_score) or 0.0)
             critical_failure = bool(step_res.get('criticalFailure', False))
-            architect_intervened = bool(step_res.get('architectIntervened', bool(arch_rows)))
-            architect_admitted = bool(step_res.get('architectAdmitted', any(bool(ar.get('admitted')) for ar in arch_rows)))
+            architect_intervened = bool(step_res.get('architectIntervened', bool(t1_arch_rows)))
+            architect_admitted = bool(step_res.get('architectAdmitted', any(bool(ar.get('admitted')) for ar in t1_arch_rows)))
             src_row = last_exec_row if isinstance(last_exec_row, Mapping) else {}
             trace_summary = str(src_row.get('traceSummary') or step_res.get('traceSummary') or '')
             verifier_summary = str(step_res.get('verifierSummary') or src_row.get('verifierSummary') or '')
@@ -3563,21 +3626,25 @@ def run_evolve_swe_group(
             call_id = src_row.get('callId')
             provenance = dict(src_row.get('provenance') or {})
         elif isinstance(exec_row, Mapping):
-            raw_passed = bool(exec_row.get('passed', False))
-            initial_passed = raw_passed
-            raw_reward = float(exec_row.get('reward', 1.0 if raw_passed else 0.0))
-            initial_score = raw_reward
-            critical_failure = bool(exec_row.get('criticalFailure', False))
+            final_row = last_exec_row if isinstance(last_exec_row, Mapping) else exec_row
+            initial_passed = bool(exec_row.get('passed', False))
+            initial_score = float(exec_row.get('reward', 1.0 if initial_passed else 0.0))
+            raw_passed = bool(final_row.get('passed', False))
+            raw_reward = float(final_row.get('reward', 1.0 if raw_passed else 0.0))
+            critical_failure = bool(final_row.get('criticalFailure', False) or exec_row.get('criticalFailure', False))
             architect_intervened = bool(arch_rows)
-            architect_admitted = any(bool(ar.get('admitted')) for ar in arch_rows)
-            trace_summary = str(exec_row.get('traceSummary') or '')
-            verifier_summary = str(exec_row.get('verifierSummary') or '')
-            workspace_diff = str(exec_row.get('workspaceDiff') or '')
-            milestones = list(exec_row.get('milestones') or ())
-            execution_graph = list(exec_row.get('executionGraph') or ())
-            attempt_id = str(exec_row.get('attemptId') or ep_key)
-            call_id = exec_row.get('callId')
-            provenance = dict(exec_row.get('provenance') or {})
+            architect_admitted = any(
+                bool(ar.get('admitted')) and (not ar.get('taskId') or str(ar.get('taskId')) == task_id)
+                for ar in arch_rows
+            )
+            trace_summary = str(final_row.get('traceSummary') or '')
+            verifier_summary = str(final_row.get('verifierSummary') or '')
+            workspace_diff = str(final_row.get('workspaceDiff') or '')
+            milestones = list(final_row.get('milestones') or ())
+            execution_graph = list(final_row.get('executionGraph') or ())
+            attempt_id = str(final_row.get('attemptId') or ep_key)
+            call_id = final_row.get('callId')
+            provenance = dict(final_row.get('provenance') or {})
         else:
             initial_passed = False
             raw_passed = False
@@ -3616,17 +3683,35 @@ def run_evolve_swe_group(
             )
 
         # Task-1 truncation vs Task-2/recovered truncation hygiene:
-        #   - If Task 1 independently PASSED the Docker verifier (and the subprocess did not time out
-        #     and had no critical failure), a truncation inside the paired Task 2 transfer run or a
-        #     recovered intermediate length-hit must NEVER erase Task 1's verified Docker pass.
-        #   - If Task 1 FAILED and hit truncation, keep effective_trunc=True so truncated failures
-        #     strictly score 0.0 (zero partial credit).
-        effective_trunc = bool(any_trunc and not (raw_passed and not proc_timed_out and not critical_failure))
+        #   - If Task 1 independently PASSED the Docker verifier (with no critical failure/sanity regression),
+        #     neither a recovered intermediate length-hit nor a paired Task-2 truncation/timeout may erase
+        #     Task 1's verified Docker pass.
+        #   - Likewise, in evolve_architect, if Task 2 achieved a verified admitted 0->1 Architect repair
+        #     (without subprocess timeout, critical failure, or sanity regression), an intermediate length-hit
+        #     must not erase the verified Task-2 repair credit.
+        #   - If Task 1 FAILED (and no verified Task-2 repair occurred) and hit truncation, keep
+        #     effective_trunc=True so truncated failures strictly score 0.0 (zero partial credit).
+        verified_t1_pass = bool(
+            raw_passed
+            and not critical_failure
+            and not sanity_regressed
+            and (not proc_timed_out or (transfer_task_id is not None and exec_row is not None))
+        )
+        verified_t2_repair = bool(
+            eff_rubric == 'evolve_architect'
+            and transfer_passed is True
+            and transfer_architect_admitted
+            and not proc_timed_out
+            and not critical_failure
+            and not sanity_regressed
+        )
+        effective_trunc = bool(any_trunc and not (verified_t1_pass or verified_t2_repair))
+        effective_proc_timeout = bool(proc_timed_out and not verified_t1_pass)
         timed_out_ep = bool(
-            proc_timed_out
+            effective_proc_timeout
             or effective_trunc
             or (exec_row is None and step_res is None)
-            or (not raw_passed and bool(re.search(r'aborted due to timeout|timed out|TimeoutError', trace_summary, re.I)))
+            or (not raw_passed and not verified_t2_repair and bool(re.search(r'aborted due to timeout|timed out|TimeoutError', trace_summary, re.I)))
         )
         outcome_label = (
             'timeout' if timed_out_ep
@@ -3730,7 +3815,10 @@ def run_evolve_swe_group(
                 'reward': float(rubric_score.reward),
                 'passed': bool(rubric_score.passed),
                 'timed_out': bool(rubric_score.timed_out),
-                'truncated': bool(effective_trunc or (et.get('truncated') and not rubric_score.passed)),
+                'truncated': bool(
+                    effective_trunc
+                    or (et.get('truncated') and not rubric_score.passed and not verified_t2_repair)
+                ),
             })
 
     apply_tinker_reward_shaping(
@@ -4560,27 +4648,40 @@ def _chunk_datums_for_fb(
     return chunks
 
 
-def _merge_fb_metrics(chunks_metrics: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Aggregate numeric metrics across chunked forward_backward calls (sum counts, mean scalars)."""
+def _merge_fb_metrics(
+    chunks_metrics: Sequence[Mapping[str, Any]],
+    chunk_weights: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Aggregate numeric metrics across chunked forward_backward calls (sum counts/sums, weighted-mean scalars)."""
     if not chunks_metrics:
         return {}
     if len(chunks_metrics) == 1:
         return dict(chunks_metrics[0])
-    sum_keys = ('num_tokens', 'tokens', 'n_tokens', 'num_datums', 'count')
-    buckets: dict[str, list[float]] = {}
+    sum_keys = ('num_tokens', 'tokens', 'n_tokens', 'num_datums', 'count', ':sum')
+    weights: list[float] = (
+        [max(0.0, float(w)) for w in chunk_weights]
+        if (chunk_weights is not None and len(chunk_weights) == len(chunks_metrics))
+        else [1.0] * len(chunks_metrics)
+    )
+    buckets: dict[str, list[tuple[float, float]]] = {}
     other: dict[str, Any] = {}
-    for cm in chunks_metrics:
+    for cm, w in zip(chunks_metrics, weights):
         for k, v in cm.items():
             if isinstance(v, (int, float)) and not isinstance(v, bool):
-                buckets.setdefault(str(k), []).append(float(v))
+                buckets.setdefault(str(k), []).append((float(v), w))
             else:
                 other[str(k)] = v
     out: dict[str, Any] = dict(other)
-    for k, vals in buckets.items():
-        if any(sk in k.lower() for sk in sum_keys):
-            out[k] = float(sum(vals))
+    for k, pairs in buckets.items():
+        kl = k.lower()
+        if any(sk in kl for sk in sum_keys) or kl.endswith('_sum'):
+            out[k] = float(sum(v for v, _ in pairs))
         else:
-            out[k] = float(sum(vals) / len(vals))
+            w_sum = sum(w for _, w in pairs)
+            if w_sum > 0.0:
+                out[k] = float(sum(v * w for v, w in pairs) / w_sum)
+            else:
+                out[k] = float(sum(v for v, _ in pairs) / len(pairs))
     return out
 
 
@@ -4664,6 +4765,41 @@ def load_persisted_remote_checkpoints(work: Path) -> tuple[list[str], list[str],
     return samplers, states, milestones
 
 
+def _count_jsonl_lines(path: Path) -> int:
+    """Count existing non-empty JSONL records in ``path`` so cumulative counters survive ``--auto-resume``."""
+    if not path.is_file():
+        return 0
+    try:
+        with path.open('r', encoding='utf-8', newline='\n') as fh:
+            return sum(1 for ln in fh if ln.strip())
+    except OSError:
+        return 0
+
+
+def load_persisted_external_checkpoints(work: Path) -> tuple[list[str], str | None]:
+    """Load persisted Tinker ``remote_external_weights`` list and latest ``external_path`` from ``work/latest.json``."""
+    latest_path = Path(work) / 'latest.json'
+    if not latest_path.is_file():
+        return [], None
+    try:
+        payload = json.loads(latest_path.read_text(encoding='utf-8'))
+    except Exception:
+        return [], None
+    if not isinstance(payload, dict):
+        return [], None
+    out: list[str] = []
+    raw = payload.get('remote_external_weights')
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str) and item.strip() and item.strip() not in out:
+                out.append(item.strip())
+    raw_ext = payload.get('external_path')
+    cur_ext = raw_ext.strip() if isinstance(raw_ext, str) and raw_ext.strip() else None
+    if cur_ext and cur_ext not in out:
+        out.append(cur_ext)
+    return out, cur_ext
+
+
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     import tinker
 
@@ -4686,7 +4822,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if not rubric_mix and args.evolve_tasks:
         rubric_mix = {'evolve_swe': 1.0}
     validate_memetic_native_state_args(args, rubric_mix)
-    needs_base_pool = (not rubric_mix) or any(k != 'evolve_swe' and float(w) > 0.0 for k, w in rubric_mix.items())
+    needs_base_pool = (not rubric_mix) or any(
+        k not in ('evolve_swe', 'evolve_architect') and float(w) > 0.0
+        for k, w in rubric_mix.items()
+    )
     if needs_base_pool:
         tasks, excluded = load_rl_task_queue(
             student_rates_path=args.student_rates,
@@ -4708,7 +4847,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         if cand_excl.is_file():
             evolve_excl_path = cand_excl
 
-    if args.evolve_tasks or rubric_mix.get('evolve_swe', 0.0) > 0.0:
+    if (
+        args.evolve_tasks
+        or rubric_mix.get('evolve_swe', 0.0) > 0.0
+        or rubric_mix.get('evolve_architect', 0.0) > 0.0
+        or evolve_excl_path is not None
+    ):
         excluded = load_evolve_held_exclusions(
             base_excluded=excluded,
             held_manifest=args.held_manifest,
@@ -4749,7 +4893,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         rubric_mix=rubric_mix,
     )
     bucket_max_epochs = (
-        {'evolve_swe': int(args.max_epochs), 'evolve_architect': int(args.max_epochs)}
+        {k: int(args.max_epochs) for k in buckets}
         if int(args.max_epochs) > 0
         else {}
     )
@@ -4854,11 +4998,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         init_sampler_path = tc.save_weights_for_sampler(f'rl-init-step-{int(args.start_step):06d}').result().path
         sampling_client = sc.create_sampling_client(model_path=init_sampler_path).result()
         prev_samplers, prev_states, prev_milestones = load_persisted_remote_checkpoints(work)
+        prev_external_weights, prev_external_path = load_persisted_external_checkpoints(work)
         saved_samplers: list[str] = [p for p in prev_samplers if p != init_sampler_path] + [init_sampler_path]
         saved_milestone_samplers: list[str] = list(prev_milestones)
         saved_states: list[str] = list(prev_states)
-        saved_external_weights: list[str] = []
-        cur_external_path: str | None = None
+        saved_external_weights: list[str] = list(prev_external_weights)
+        cur_external_path: str | None = prev_external_path
         if args.resume_state and args.prune_resume_state and args.resume_state not in saved_states:
             saved_states.append(args.resume_state)
         elif args.resume_state and not args.prune_resume_state and auto_resume_info is None:
@@ -4893,7 +5038,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         )
 
         evolve_opsd_twins_path = work / 'evolve-opsd-twins.jsonl'
-        evolve_opsd_twins_total = 0
+        evolve_opsd_twins_total = _count_jsonl_lines(evolve_opsd_twins_path)
 
         step = int(args.start_step)
         last_updated_step = step
@@ -4931,9 +5076,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 ),
                 'oai_base_url': TINKER_OAI_BASE_URL,
                 'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
+                'recorded_total': int(recorder.written),
                 'evolve_opsd_twins': str(evolve_opsd_twins_path),
                 'evolve_opsd_twins_total': int(evolve_opsd_twins_total),
                 'evolve_remaining_draws': scheduler.remaining_draws('evolve_swe'),
+                'evolve_architect_remaining_draws': scheduler.remaining_draws('evolve_architect'),
+                'remaining_draws_by_bucket': {
+                    k: scheduler.remaining_draws(k) for k in sorted(scheduler.active_mix)
+                },
                 'commit': _git_commit(),
             }, rc, saved_samplers, saved_states, args.keep_checkpoints,
                 milestone_samplers=saved_milestone_samplers, keep_samplers=1)
@@ -5146,11 +5296,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     max_tokens=int(getattr(args, 'fb_chunk_tokens', 200000)),
                 )
                 chunk_metrics_list: list[dict[str, Any]] = []
+                chunk_weights_list: list[float] = []
                 for c_idx, chunk in enumerate(chunks, 1):
                     c_toks = sum(_datum_token_count(d) for d in chunk)
                     fb_chunk = tc.forward_backward(chunk, loss_fn=args.loss_fn).result()
                     cm = dict(getattr(fb_chunk, 'metrics', None) or {})
                     chunk_metrics_list.append(cm)
+                    chunk_weights_list.append(float(max(1, c_toks)))
                     if len(chunks) > 1:
                         print(json.dumps({
                             'event': 'tinker_fb_chunk',
@@ -5163,7 +5315,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 tc.optim_step(
                     tinker.AdamParams(learning_rate=float(args.lr), grad_clip_norm=float(args.grad_clip_norm))
                 ).result()
-                fb_metrics = _merge_fb_metrics(chunk_metrics_list)
+                fb_metrics = _merge_fb_metrics(chunk_metrics_list, chunk_weights=chunk_weights_list)
                 fb_metrics['fb_chunks'] = len(chunks)
                 updated = True
                 last_updated_step = step

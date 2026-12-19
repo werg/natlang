@@ -155,3 +155,40 @@ def test_flags_missing_ml_frameworks_cuda_and_octave() -> None:
         )
         is None
     )
+
+
+def test_from_jsonl_maps_non_train_splits_fail_closed_to_holdout(tmp_path: Path) -> None:
+    import argparse
+    import json
+
+    in_jsonl = tmp_path / 'in.jsonl'
+    out_json = tmp_path / 'out.json'
+    rows = [
+        {'id': 't_train', 'split': 'train', 'prompt': 'ok'},
+        {'id': 't_confirm', 'split': 'confirm', 'prompt': 'must stay holdout'},
+        {'id': 't_ctrl', 'split': 'ctrl_val_pool', 'prompt': 'must stay holdout'},
+        {'id': 't_test', 'split': 'test', 'prompt': 'must stay holdout'},
+        {'id': 't_held', 'split': 'held', 'prompt': 'must stay holdout'},
+        {'id': 't_eval', 'split': 'eval', 'prompt': 'must stay holdout'},
+        {'id': 't_val', 'split': 'val', 'prompt': 'must stay holdout'},
+    ]
+    in_jsonl.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+    args = argparse.Namespace(
+        input=str(in_jsonl),
+        out=str(out_json),
+        domain='software-engineering',
+        manifest=[],
+        sanity_ratio=0.0,
+        holdout_ratio=0.0,
+    )
+    assert _MOD.cmd_from_jsonl(args) == 0
+    out_rows = {r['id']: r['split'] for r in json.loads(out_json.read_text(encoding='utf-8'))}
+    assert out_rows == {
+        't_train': 'train',
+        't_confirm': 'holdout',
+        't_ctrl': 'holdout',
+        't_test': 'holdout',
+        't_held': 'holdout',
+        't_eval': 'holdout',
+        't_val': 'holdout',
+    }
