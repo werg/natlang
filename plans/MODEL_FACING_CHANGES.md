@@ -11,12 +11,15 @@ feedback until the 5th repetition (or 3rd cycle) abruptly quiesced the call. Liv
 models locking onto exact-copy induction loops (`workspace.readFile` returning 6 KB verbatim 5 times in a row, producing
 identical 208-token replies across 5 turns even at `temperature=0.45`).
 
-- On hit 2–4 of an identical `(calls, normalizedOutput)` turn, the runtime now appends a one-sentence `[Duplicate tool call (Nx): ...]`
-  notice and compacts repeated outputs longer than 1,500 chars to a 400-char preview so the copy attractor breaks
-  immediately without bloating context.
-- On the 2nd consecutive repetition of a 2–8-turn cycle, the runtime appends a one-sentence `[Repeated P-turn loop: ...]`
-  notice before the 3rd repetition triggers `repeated_failed_action`.
-- First-time tool calls (`hits === 1`) and the hard stop at `hits >= 5` / 3 cycles are unchanged.
+- On hit 2–4 of an identical `(calls, normalizedOutput)` turn within the current uncompacted conversation epoch, the
+  runtime now appends a one-sentence `[Duplicate tool call (Nx): ...]` notice (preserving any trailing turns-left
+  notice) and compacts repeated outputs longer than 1,500 chars to a 400-char preview so the copy attractor breaks
+  immediately without bloating context. Duplicate detection hashes the full normalized tool output (`hexDigest`) rather
+  than a 400-char prefix so large outputs with shared headers are never misclassified as duplicates.
+- On the 2nd consecutive repetition of a 2–8-turn cycle (requiring >1 distinct turn hash, unified across ok and error
+  turns in a 24-turn window), the runtime appends a one-sentence `[Repeated P-turn loop: ...]` notice before the 3rd
+  repetition triggers `repeated_failed_action`.
+- First-time tool calls (`hits === 1`), post-compaction re-reads, and the hard stop at `hits >= 5` / 3 cycles are unchanged.
 
 ### 2026-12-14 — Emberdeep: each dwarf's routine is a long-lived program
 

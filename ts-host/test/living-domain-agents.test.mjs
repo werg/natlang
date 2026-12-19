@@ -812,6 +812,7 @@ test('multi-round Architect refinement recovers from sanity regression by narrow
   const repoDir = join(workDir, 'repo');
   const outDir = join(workDir, 'exports');
   cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  rmSync(join(domainCopy, '.natlang', 'kb'), { recursive: true, force: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(repoDir, 'mathlib.py'), 'def square(x):\n    return x + x\n', 'utf8');
 
@@ -890,6 +891,7 @@ test('loadMountedDomainProcedures loads crisp .ts helpers and callable folders v
   const domainCopy = join(workDir, 'domain');
   const repoDir = join(workDir, 'repo');
   cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  rmSync(join(domainCopy, '.natlang', 'kb'), { recursive: true, force: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(repoDir, 'Dockerfile'), 'FROM alpine\n', 'utf8');
 
@@ -965,6 +967,7 @@ test('runArchitecturalConsolidation refactors flat KB entries into a new sub-pac
   const domainCopy = join(workDir, 'domain');
   const outDir = join(workDir, 'exports');
   cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  rmSync(join(domainCopy, '.natlang', 'kb'), { recursive: true, force: true });
 
   try {
     const kb = openProjectKb(domainCopy);
@@ -1038,6 +1041,7 @@ test('Executor accepts plain string return, breaks identical no-progress loops, 
   const domainCopy = join(workDir, 'domain');
   const repoDir = join(workDir, 'repo');
   cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  rmSync(join(domainCopy, '.natlang', 'kb'), { recursive: true, force: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(repoDir, 'seed.txt'), 'hello\n', 'utf8');
 
@@ -1114,6 +1118,7 @@ test('two-tier reference_verified admission promotes sound Architect codebase wh
   const repoDir = join(workDir, 'repo');
   const outDir = join(workDir, 'exports');
   cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  rmSync(join(domainCopy, '.natlang', 'kb'), { recursive: true, force: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(repoDir, 'app.py'), 'x = 1\n', 'utf8');
 
@@ -1188,6 +1193,7 @@ test('salvageRejectedArchitectRuns reconstructs rejected .ts helper from traject
   const outDir = join(workDir, 'salvaged-exports');
   const archLog = join(workDir, 'architect_trajectories.jsonl');
   cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  rmSync(join(domainCopy, '.natlang', 'kb'), { recursive: true, force: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(repoDir, 'app.py'), 'x = 1\n', 'utf8');
 
@@ -1289,6 +1295,7 @@ test('createNatlangDomainExecutor exposes direct bash, read_file, write_file, an
   const domainCopy = join(workDir, 'domain');
   const repoDir = join(workDir, 'repo');
   cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  rmSync(join(domainCopy, '.natlang', 'kb'), { recursive: true, force: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(repoDir, 'input.txt'), 'hello-direct-bash\n', 'utf8');
 
