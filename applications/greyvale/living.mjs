@@ -40,7 +40,7 @@ const BODILY = new Set(['travelTo', 'follow', 'circuit', 'approach', 'stop', 're
  * without it every question simply waits. Call `advance(seconds)` to let time pass, `save()` before persisting.
  */
 export function createLife(s, { think = null, log: say = () => {}, onAct = null } = {}) {
-  s.clock ??= (s.t - 1) * 22
+  s.clock ??= (s.t - 1) * HOUR
   s.version ??= 0
   const actors = new Map()
   let serial = 0,
@@ -163,6 +163,7 @@ export function createLife(s, { think = null, log: say = () => {}, onAct = null 
       return settle(life, gid, { ok: false, reason: 'I am busy: ' + life.current.doing.kind + '.' })
     begin(s, o, kind, args).then(
       (r) => {
+        if (actors.get(life.id) !== life) return
         s.version++
         onAct?.(o, kind, args, r.doing ? { doing: r.doing.kind } : r)
         if (r.doing && r.timer) return life.waits.set(gid, r.doing.until)
@@ -171,7 +172,10 @@ export function createLife(s, { think = null, log: say = () => {}, onAct = null 
         life.current = { gid, doing: r.doing, by }
         o.doing = { ...r.doing, since: s.clock }
       },
-      (error) => settle(life, gid, { ok: false, reason: error.message }),
+      (error) => {
+        if (actors.get(life.id) !== life) return
+        settle(life, gid, { ok: false, reason: error.message })
+      },
     )
   }
   function decide(life, gid, [key, question, options, evidence, event]) {
@@ -185,6 +189,7 @@ export function createLife(s, { think = null, log: say = () => {}, onAct = null 
     think(o, input).then(
       (answer) => {
         if (o.thinking === thought) delete o.thinking
+        if (actors.get(life.id) !== life) return
         try {
           settle(life, gid, answered(s, o, input, answer))
         } catch (error) {
@@ -193,6 +198,7 @@ export function createLife(s, { think = null, log: say = () => {}, onAct = null 
       },
       (error) => {
         if (o.thinking === thought) delete o.thinking
+        if (actors.get(life.id) !== life) return
         say('Greyvale · ' + o.name + ' · ' + error.message)
         settle(life, gid, { __error: 'I could not make up my mind: ' + error.message })
       },

@@ -100,6 +100,7 @@ export async function begin(s, a, kind, args = []) {
     }
     case 'approach': {
       const id = idOf(args[0])
+      if (a.inside) return no('Leave the building first.')
       if (v.visible.some((b) => b.id === id && b.id !== a.id && b.grants.approach)) {
         start(a, { person: id, distance: 1, lost: 'stop', once: true })
         return { doing: { kind: 'approach', to: id } }

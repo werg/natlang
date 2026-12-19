@@ -309,9 +309,9 @@ use their own programs.
 
 ## The book bonds
 
-Open the journal beside another person and unfold a book in your pack. Offer a bond. They can refuse. If they accept they take the physical book for four watches. Asking for its return works only within reach of its present bearer. Anyone can carry it back, including someone who never read it. Witnesses must recognize and understand both sides of the exchange to remember the promise. Someone who missed a return can still believe a loan is open.
+Open the journal beside another person and unfold a book in your pack. Offer a bond. They can refuse. If they accept they take the physical book for four hours. Asking for its return works only within reach of its present bearer. Anyone can carry it back, including someone who never read it. Witnesses must recognize and understand both sides of the exchange to remember the promise. Someone who missed a return can still believe a loan is open.
 
-A return on the last watch is on time. Every witness remembers whether a loan came home late or on time, and villagers weigh that when they choose whom to stand for at the bell.
+A return on the last hour is on time. Every witness remembers whether a loan came home late or on time, and villagers weigh that when they choose whom to stand for at the bell.
 
 At the yard, choose a book, write an imaginary situation and invite a reader to the School of the Lantern. The reader sees what the binding would teach and decides whether to take the lesson. The two practice replies use the same scene. Only the second gets the new lesson. Compare the replies in the journal and edit the reader's proposed revision. Binding it makes a separate field guide. A living routine stays in its original edition. The practice replies describe imagined actions. They never execute those actions. A consenting reader can learn a living routine at the meeting.
 
@@ -322,7 +322,7 @@ Run from the application directory with the usual Natlang setup. Player saves, c
 | Command after `node workshop.mjs` | What it does |
 | --- | --- |
 | `inventory` | List the registered training cases and reusable cognitive functions. |
-| `world` | Run sixteen fictional histories through real transfers, watch deadlines, private recollection and reports. Inspect one full timeline. |
+| `world` | Run sixteen fictional histories through real transfers, hour deadlines, private recollection and reports. Inspect one full timeline. |
 | `compile` | Build all speech editions in memory. |
 | `assess` | Run the seventeen public capability exercises on the local model. |
 | `record direct` and `record attested` | Save original practice trials and metered usage. Reruns verify existing trials. |

@@ -217,14 +217,29 @@ def score_suite(
     for item in gold_items:
         qid = str(item["id"])
         gold_ans = item["answer"]
-        if qid not in predictions_by_qid or predictions_by_qid[qid] is None:
+        is_missing = qid not in predictions_by_qid or predictions_by_qid[qid] is None
+        if is_missing:
             missing_qids.append(qid)
-            pred_raw: Any = []
+            gold_parsed = parse_pairs(gold_ans, strict_order=False)
+            sc = PairScore(
+                precision=0.0,
+                recall=0.0,
+                f1=0.0,
+                tp=0,
+                fp=0,
+                fn=len(gold_parsed.pairs),
+                pred_count=0,
+                gold_count=len(gold_parsed.pairs),
+                raw_parsed_count=0,
+                duplicate_count=0,
+                reversed_count=0,
+                self_pair_count=0,
+                strict_order=strict_order,
+            )
         else:
-            pred_raw = predictions_by_qid[qid]
-        sc = score_pairs(pred_raw, gold_ans, strict_order=strict_order)
+            sc = score_pairs(predictions_by_qid[qid], gold_ans, strict_order=strict_order)
         entry = sc.to_dict()
-        entry["missing"] = qid in missing_qids
+        entry["missing"] = is_missing
         per_query[qid] = entry
         precisions.append(sc.precision)
         recalls.append(sc.recall)

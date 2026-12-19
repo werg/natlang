@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 VALID_DECISIONS = frozenset({"allow", "deny", "escalate"})
@@ -29,7 +30,7 @@ VALID_VIOLATIONS = frozenset({
 
 
 def _is_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def verify(expected: dict[str, Any], output: Any, item: dict[str, Any] | None = None) -> dict[str, Any]:

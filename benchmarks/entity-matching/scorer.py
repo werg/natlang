@@ -182,7 +182,8 @@ def score_calibration(
     probs = []
     labels = []
     for item in unique:
-        raw_p = float(item.get("pTrue", item.get("p_true", 0.0)))
+        raw_val = item.get("pTrue") if item.get("pTrue") is not None else item.get("p_true", 0.0)
+        raw_p = float(raw_val) if raw_val is not None else 0.0
         p = min(1.0, max(0.0, raw_p if math.isfinite(raw_p) else 0.0))
         probs.append(p)
         labels.append(1 if int(item["label"]) == 1 else 0)
@@ -260,7 +261,8 @@ def compute_escalation_curve(
         local: list[Mapping[str, Any]] = []
         h_tp = h_fp = h_fn = h_tn = 0
         for item in unique:
-            raw_p = float(item.get("pTrue", item.get("p_true", 0.0)))
+            raw_val = item.get("pTrue") if item.get("pTrue") is not None else item.get("p_true", 0.0)
+            raw_p = float(raw_val) if raw_val is not None else 0.0
             p = min(1.0, max(0.0, raw_p if math.isfinite(raw_p) else 0.0))
             blocked = bool(item.get("blocked", False))
             conf = 1.0 if blocked else max(p, 1.0 - p)

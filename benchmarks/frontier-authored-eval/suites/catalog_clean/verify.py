@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -26,7 +27,7 @@ SKU_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{1,47}$")
 
 
 def _is_num(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def verify(expected: dict[str, Any], output: Any, item: dict[str, Any] | None = None) -> dict[str, Any]:

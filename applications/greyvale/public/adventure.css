@@ -851,14 +851,9 @@ kbd {
   }
 }
 
-/* Watch and first steps */
+/* Hour clock and first steps */
 #watch .beats {
   letter-spacing: 2px;
-}
-#watch .held {
-  color: #ffd98a;
-  font-style: italic;
-  animation: breathe 1.8s ease-in-out infinite;
 }
 @keyframes breathe {
   50% {

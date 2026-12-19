@@ -361,7 +361,7 @@ def verify_zero_leakage(
         rel = path.relative_to(ws).as_posix()
         if path.is_symlink():
             target = path.resolve()
-            if not str(target).startswith(str(ws) + os.sep) and target != ws:
+            if not target.is_relative_to(ws):
                 violations.append(f"External symlink detected: {rel} -> {target}")
             continue
         if not path.is_file():
@@ -420,11 +420,12 @@ def parse_codex_usage(stdout_text: str, stderr_text: str = "") -> dict[str, int]
             return
         for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"):
             val = usage.get(key)
-            if isinstance(val, int):
+            if isinstance(val, int) and not isinstance(val, bool):
                 totals[key] += val
                 found_json_usage = True
-        if isinstance(usage.get("total_tokens"), int):
-            totals["total_tokens"] += usage["total_tokens"]
+        total_val = usage.get("total_tokens")
+        if isinstance(total_val, int) and not isinstance(total_val, bool):
+            totals["total_tokens"] += total_val
             found_json_usage = True
 
     for line in stdout_text.splitlines():

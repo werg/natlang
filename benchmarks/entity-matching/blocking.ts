@@ -214,7 +214,7 @@ export function blockTables(
     }
 
     const ranked = [...scores.entries()]
-      .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+      .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
       .slice(0, topK);
 
     for (const [bid] of ranked) {

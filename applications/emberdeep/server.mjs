@@ -46,7 +46,7 @@ async function step() {
     busy = false
   }
 }
-setInterval(step, 250)
+const timer = setInterval(step, 250)
 
 // --- milestones and the hold's story -------------------------------------------------------------------
 // Presentation only: the server notices firsts and thresholds and writes them into the chronicle, and keeps a
@@ -230,7 +230,9 @@ createServer(async (req, res) => {
 
 for (const signal of ['SIGINT', 'SIGTERM'])
   process.on(signal, async () => {
+    clearInterval(timer)
     save()
+    lifeOf(s)?.close()
     await mind.scheduler.close().catch(() => {})
     process.exit(0)
   })

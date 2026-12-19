@@ -199,6 +199,9 @@ function pick(i) {
       propose(p, rev).then(() => {
         if (p === 1 && orders[0] === null) return propose(0, rev)
       })
+    } else if (!manual && !pinned[0] && !pinned[1]) {
+      plan()
+      return
     }
     render()
     return

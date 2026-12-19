@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { fresh, tick, observe, assign, markRect, placeSite, stockOf, wealth, idx, field, DAY, W } from './world.mjs'
 import { founders, check } from './routine.mjs'
 import { lifeOf } from './dwarves.mjs'
-import { createMind, live, resolvePlace, sentences, troubled, stewardRule, hear, kinds } from './hold.mjs'
+import { createMind, live, resolvePlace, sentences, troubled, stewardRule, hear, kinds, rewrite } from './hold.mjs'
 import { createScheduler } from '../routines/scheduler.mjs'
 import { chatCompletionModelTurn, createNatlangRuntime } from '@natlang/node'
 
@@ -214,4 +214,74 @@ test('a routine can await one job and start another, and learns why a job was re
   for (let k = 0; k < 12; k++) (tick(s), await live(s, mind))
   assert.equal(d.state.first, true)
   assert.match(d.state.refused, /Pass a station/)
+})
+
+test('rehearsal catches crafting a recipe the station cannot make', async () => {
+  const problems = await check("if (ctx.stations.length) return ctx.craft(ctx.stations[0], 'jewel')", { change: true })
+  assert.match(problems[0], /not in station\.canMake/)
+})
+
+test('a superseded charter rewrite does not overwrite a newer order on the same tick', async () => {
+  const s = alive(fresh(2))
+  const d = s.dwarves[0]
+  for (const o of s.dwarves.slice(1)) o.dead = true
+  const resolvers = []
+  const scheduler = createScheduler({
+    kinds: {
+      charter: (_tier, input) => new Promise((resolve) => resolvers.push({ input, resolve })),
+    },
+    tiers: { local: {} },
+    slots: { local: 2 },
+    log: () => {},
+  })
+  const mind = { scheduler, offline: false, coder: 'local' }
+  rewrite(s, d, mind, 4, 'first routine')
+  d.unheeded = ['Always haul loose goods first.']
+  d.writing = null
+  rewrite(s, d, mind, 0, 'order')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(resolvers.length, 2, 'two rewrites on the same tick get distinct keys')
+  // Older first-routine rewrite finishes first: must be ignored.
+  resolvers[0].resolve({ ok: true, value: { habits: 'return ctx.wander()', note: 'Old habit.' }, attempts: 1 })
+  await new Promise((r) => setImmediate(r))
+  await live(s, mind)
+  assert.equal(d.routine, null, 'stale rewrite did not take over')
+  assert.equal(d.unheeded.length, 1, 'unheeded order stayed pending')
+  // Newer order rewrite finishes next and takes effect.
+  resolvers[1].resolve({ ok: true, value: { habits: 'if (ctx.loose.length) return ctx.haul(ctx.loose[0])', note: 'Hauling first.' }, attempts: 1 })
+  await new Promise((r) => setImmediate(r))
+  await live(s, mind)
+  assert.match(d.routine.habits, /ctx\.haul/)
+  assert.deepEqual(d.unheeded, [])
+})
+
+test('a crawler startling a pondering dwarf drops the pending thought and restarts', async () => {
+  const s = alive(fresh(2))
+  const d = s.dwarves[0]
+  for (const o of s.dwarves.slice(1)) o.dead = true
+  d.routine = { code: "const a = await ctx.decide('mood', 'Rest or work?', ['rest', 'work'])\nreturn a === 'rest' ? ctx.idle(5) : ctx.wander()", since: 0 }
+  const mind = {
+    offline: false,
+    coder: 'local',
+    scheduler: createScheduler({ kinds: { judgment: () => new Promise(() => {}) }, tiers: { local: {} }, log: () => {} }),
+  }
+  await live(s, mind)
+  assert.ok(d.pondering, 'dwarf is pondering')
+  d.startled = s.t
+  await live(s, mind)
+  assert.equal(d.pondering, null, 'pending thought was dropped on startle')
+})
+
+test('overseer question with no living dwarves returns cleanly instead of throwing', async () => {
+  const s = fresh(2)
+  for (const d of s.dwarves) d.dead = true
+  const replies = ['question', 'everyone']
+  const runtime = createNatlangRuntime({
+    calls: false,
+    model: { driver: chatCompletionModelTurn(async () => ({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(replies.shift()) } }] })) },
+  })
+  const tier = { name: 'local', runtime, scored: false }
+  const scheduler = createScheduler({ kinds, tiers: { local: tier }, log: () => {} })
+  const out = await hear(s, 'How fares the hold?', { scheduler, offline: false, coder: 'local' })
+  assert.equal(out.kind, 'unheard')
 })

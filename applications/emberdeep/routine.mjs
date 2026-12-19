@@ -148,7 +148,14 @@ export function acceptJob(job, scene) {
   if (job.id !== undefined && lists[job.do] && !lists[job.do].some((x) => x.id === job.id))
     return `ctx.${job.do} was given something that is not in its list.`
   if (job.do === 'build' && !o.sites.find((x) => x.id === job.id)?.ready) return 'the routine tried to build a site whose materials are not in stock. Check site.ready.'
-  if (job.do === 'craft' && !o.stations.find((x) => x.id === job.id)?.canMake.length) return 'the routine tried to craft at a station that can make nothing. Check station.canMake.'
+  if (job.do === 'craft') {
+    const st = o.stations.find((x) => x.id === job.id)
+    if (!st?.canMake.length) return 'the routine tried to craft at a station that can make nothing. Check station.canMake.'
+    if (job.recipe && !st.canMake.includes(job.recipe))
+      return `the routine tried to craft "${job.recipe}", which is not in station.canMake.`
+  }
+  if (job.do === 'eat' && !o.stock.meal && !o.stock.mushroom)
+    return 'the routine tried to eat when there is no meal or mushroom in stock.'
   if (scene.starving && !['eat', 'fight', 'flee'].includes(job.do))
     return `hunger is 9.6 and the stockpile holds meals, but the routine chose "${job.do}". Eat before hunger reaches 10.`
   return null

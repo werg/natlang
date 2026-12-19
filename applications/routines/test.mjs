@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { run, rehearse, compile } from './sandbox.mjs'
+import { run, rehearse, compile, createActor } from './sandbox.mjs'
 import { typecheck } from './typecheck.mjs'
 import { createScheduler, URGENT, IDLE } from './scheduler.mjs'
 
@@ -82,4 +82,85 @@ test('the scheduler runs the most urgent request first and keeps idle work off t
   gates.splice(0).forEach((g) => g())
   await new Promise((r) => setImmediate(r))
   assert.deepEqual([...s.take().keys()].sort(), ['a', 'b'])
+})
+
+test('createActor handles events, async settlement, deterministic seed, and read()', async () => {
+  const calls = []
+  let nextId = 0
+  const actor = await createActor(
+    `me.state.draws = [Math.random(), Math.random()]
+me.on('go', async (e) => {
+  const res = await me.act(e.target)
+  me.state.last = res
+})`,
+    {
+      methods: { act: 'async' },
+      seed: 19,
+      call: (method, args) => {
+        const id = ++nextId
+        calls.push({ id, method, args })
+        return id
+      },
+    },
+  )
+  try {
+    assert.deepEqual(actor.listening(), ['go'])
+    assert.equal(actor.emit('go', { target: 'bridge' }), 1)
+    assert.deepEqual(calls, [{ id: 1, method: 'act', args: ['bridge'] }])
+    actor.settle(1, { ok: true, at: 'bridge' })
+    const state = actor.read('me.state')
+    assert.deepEqual(state.last, { ok: true, at: 'bridge' })
+    assert.equal(actor.read('undefined'), null)
+    // Same seed yields identical random draws.
+    const twin = await createActor('me.state.draws = [Math.random(), Math.random()]', { methods: {}, seed: 19, call: () => null })
+    try {
+      assert.deepEqual(state.draws, twin.read('me.state').draws)
+    } finally {
+      twin.dispose()
+    }
+  } finally {
+    actor.dispose()
+  }
+})
+
+test('createActor reports runaway loops clearly and defers disposal from inside host callbacks', async () => {
+  const errors = []
+  let actor
+  actor = await createActor(
+    `me.on('spin', () => { for (;;) {} })
+me.on('boom', () => { throw new Error('bad move') })`,
+    {
+      methods: {},
+      steps: 500,
+      call: () => null,
+      onError: (message, event) => {
+        errors.push({ message, event })
+        if (event === 'boom') actor.dispose()
+      },
+    },
+  )
+  actor.emit('spin', {})
+  assert.match(errors[0].message, /ran too long without waiting/)
+  actor.emit('boom', {})
+  assert.equal(errors[1].message, 'bad move')
+  assert.equal(actor.emit('boom', {}), null, 'disposed actor ignores later events')
+  // Synchronous runaway during read() reports the helpful runaway message instead of raw "interrupted".
+  const reader = await createActor('', { methods: {}, steps: 500, call: () => null })
+  try {
+    assert.throws(() => reader.read('(() => { for (;;) {} })()'), /ran too long without waiting/)
+  } finally {
+    reader.dispose()
+  }
+  // Runaway during actor startup reports RUNAWAY through onError('start').
+  const startupErrors = []
+  const stuck = await createActor('for (;;) {}', {
+    methods: {},
+    steps: 500,
+    call: () => null,
+    onError: (message, event) => startupErrors.push({ message, event }),
+  })
+  stuck.dispose()
+  assert.equal(startupErrors.length, 1)
+  assert.equal(startupErrors[0].event, 'start')
+  assert.match(startupErrors[0].message, /ran too long without waiting/)
 })
