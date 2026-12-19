@@ -797,9 +797,17 @@ class TinkerSamplingProxy:
         score_decisions: bool = True,
         score_prompt_logprobs: bool = False,
         record_captures: bool = True,
+        refresh_client_fn: Callable[[], Any] | None = None,
+        refresh_after_consecutive_timeouts: int = 2,
     ) -> None:
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self._sampling_client = sampling_client
+        self._client_generation: int = 0
+        self._consecutive_timeouts: int = 0
+        self._refresh_client_fn = refresh_client_fn
+        self._refresh_after_consecutive_timeouts = max(1, int(refresh_after_consecutive_timeouts))
+        self.client_refreshes: int = 0
         self.renderer = renderer
         self.tokenizer = tokenizer
         self.model_label = str(model_label)
@@ -834,12 +842,116 @@ class TinkerSamplingProxy:
     def set_sampling_client(self, sampling_client: Any, *, model_label: str | None = None) -> None:
         with self._lock:
             self._sampling_client = sampling_client
+            self._client_generation += 1
+            self._consecutive_timeouts = 0
             if model_label is not None:
                 self.model_label = str(model_label)
 
     def get_sampling_client(self) -> tuple[Any, str]:
         with self._lock:
             return self._sampling_client, self.model_label
+
+    def _get_sampling_client_with_gen(self) -> tuple[Any, str, int]:
+        with self._lock:
+            return self._sampling_client, self.model_label, self._client_generation
+
+    def _note_tinker_success(self, client_generation: int) -> None:
+        with self._lock:
+            if client_generation == self._client_generation:
+                self._consecutive_timeouts = 0
+
+    def _note_tinker_timeout(self, client_generation: int, *, reason: str) -> bool:
+        """Track consecutive Tinker timeouts and auto-refresh a wedged SamplingClient.
+
+        Serializes refresh outside ``self._lock`` and coalesces concurrent timeouts on the
+        same client generation so a burst of failing requests creates at most one fresh client.
+        """
+        with self._lock:
+            if client_generation != self._client_generation:
+                return False
+            self._consecutive_timeouts += 1
+            if (
+                self._refresh_client_fn is None
+                or self._consecutive_timeouts < self._refresh_after_consecutive_timeouts
+            ):
+                return False
+            model_label = self.model_label
+            timeouts_seen = self._consecutive_timeouts
+        with self._refresh_lock:
+            with self._lock:
+                if client_generation != self._client_generation:
+                    return False
+                refresh_fn = self._refresh_client_fn
+            if refresh_fn is None:
+                return False
+            try:
+                created = refresh_fn()
+                new_client = created.result() if hasattr(created, 'result') else created
+            except Exception as exc:
+                with self._lock:
+                    if client_generation == self._client_generation:
+                        self._consecutive_timeouts = 0
+                print(
+                    json.dumps(
+                        {
+                            'event': 'tinker_sampling_client_refresh_failed',
+                            'model': model_label,
+                            'reason': reason,
+                            'consecutive_timeouts': timeouts_seen,
+                            'error': f'{type(exc).__name__}: {exc}',
+                        },
+                        sort_keys=True,
+                    ),
+                    flush=True,
+                )
+                return False
+            with self._lock:
+                if client_generation != self._client_generation:
+                    return False
+                self._sampling_client = new_client
+                self._client_generation += 1
+                self._consecutive_timeouts = 0
+                self.client_refreshes += 1
+                new_gen = self._client_generation
+                total_refreshes = self.client_refreshes
+            print(
+                json.dumps(
+                    {
+                        'event': 'tinker_sampling_client_refreshed',
+                        'model': model_label,
+                        'reason': reason,
+                        'consecutive_timeouts': timeouts_seen,
+                        'generation': new_gen,
+                        'client_refreshes': total_refreshes,
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            return True
+
+    def _await_tinker_future(self, fut: Any, *, timeout_s: float, op_name: str, client_generation: int) -> Any:
+        fut_getter = getattr(fut, 'future', None)
+        wait_target = fut_getter() if callable(fut_getter) else fut
+        try:
+            if timeout_s > 0.0 and hasattr(wait_target, 'result'):
+                try:
+                    res = wait_target.result(timeout=timeout_s)
+                except TypeError as exc:
+                    if 'timeout' not in str(exc):
+                        raise
+                    res = wait_target.result()
+            elif hasattr(wait_target, 'result'):
+                res = wait_target.result()
+            else:
+                res = wait_target
+        except TimeoutError as exc:
+            # Never call deprecated fut.cancel() on Tinker APIFuture: it triggers FutureWarning and
+            # cancel-and-resubmit queue thrashing inside Tinker SDK's RetryHandler.
+            self._note_tinker_timeout(client_generation, reason=f'{op_name}_timeout_{timeout_s:.1f}s')
+            raise TimeoutError(f'Tinker {op_name} timed out after {timeout_s:.1f}s') from exc
+        self._note_tinker_success(client_generation)
+        return res
 
     def configure_episode(
         self,
@@ -983,7 +1095,7 @@ class TinkerSamplingProxy:
         a capability decline. Prompt usage sums each physical forward pass.
         """
         items = list(body.get('items') or ())
-        client, _model_label = self.get_sampling_client()
+        client, _model_label, client_gen = self._get_sampling_client_with_gen()
         compute_fn = getattr(client, 'compute_logprobs', None)
         if not self.score_decisions or not callable(compute_fn):
             if self.record_captures:
@@ -1043,9 +1155,12 @@ class TinkerSamplingProxy:
                         break
                     pending.append((full_ids, opt_ids, fut))
                 for full_ids, opt_ids, fut in pending:
-                    fut_getter = getattr(fut, 'future', None)
-                    wait_target = fut_getter() if callable(fut_getter) else fut
-                    lps = wait_target.result() if hasattr(wait_target, 'result') else wait_target
+                    lps = self._await_tinker_future(
+                        fut,
+                        timeout_s=float(self.sample_timeout_s),
+                        op_name='compute_logprobs',
+                        client_generation=client_gen,
+                    )
                     physical_prompt_tokens += len(full_ids)
                     completed_requests += 1
                     opt_lps = [float(x) for x in lps[-len(opt_ids):] if x is not None]
@@ -1132,6 +1247,8 @@ class TinkerSamplingProxy:
         episode_key: str,
         body: Mapping[str, Any],
         compute_fn: Any,
+        *,
+        client_generation: int = 0,
     ) -> dict[str, Any]:
         """Score a single ``prompt_logprobs: 0`` option probe on ``/v1/chat/completions`` via Tinker ``compute_logprobs``.
 
@@ -1166,9 +1283,12 @@ class TinkerSamplingProxy:
             raise ValueError('decision-score-failed: option plus prompt exceeds model context capacity')
 
         fut = compute_fn(tinker.ModelInput.from_ints(full_ids), prompt_logprobs_last_n=len(opt_ids))
-        fut_getter = getattr(fut, 'future', None)
-        wait_target = fut_getter() if callable(fut_getter) else fut
-        lps = wait_target.result() if hasattr(wait_target, 'result') else wait_target
+        lps = self._await_tinker_future(
+            fut,
+            timeout_s=float(self.sample_timeout_s),
+            op_name='compute_logprobs',
+            client_generation=client_generation,
+        )
         opt_lps = [float(x) for x in lps[-len(opt_ids):] if x is not None]
         if len(opt_lps) != len(opt_ids) or any(not math.isfinite(x) for x in opt_lps):
             raise ValueError('decision-score-failed: non-finite or incomplete logprobs from compute_logprobs')
@@ -1204,10 +1324,10 @@ class TinkerSamplingProxy:
         # ``agent.ts`` falls back cleanly to generated decision turns with real Tinker sampling logprobs.
         # Opt-in ``score_prompt_logprobs=True`` enables direct ``prompt_logprobs`` scoring for standalone hosts.
         if self.intercept_scoring_probes and is_scoring_probe_request(body):
-            client, _model_label = self.get_sampling_client()
+            client, _model_label, client_gen = self._get_sampling_client_with_gen()
             compute_fn = getattr(client, 'compute_logprobs', None)
             if self.score_decisions and self.score_prompt_logprobs and callable(compute_fn):
-                return self._handle_prompt_logprob_probe(episode_key, body, compute_fn)
+                return self._handle_prompt_logprob_probe(episode_key, body, compute_fn, client_generation=client_gen)
             if self.record_captures:
                 with self._lock:
                     self._scoring_probes_declined[episode_key] = self._scoring_probes_declined.get(episode_key, 0) + 1
@@ -1264,25 +1384,15 @@ class TinkerSamplingProxy:
             seed=None if seed is None else int(seed),
             stop=stop_ids,
         )
-        client, model_label = self.get_sampling_client()
+        client, model_label, client_gen = self._get_sampling_client_with_gen()
         fut = client.sample(mi, num_samples=1, sampling_params=sampling_params)
         timeout_s = float(self.sample_timeout_s)
-        fut_getter = getattr(fut, 'future', None)
-        wait_target = fut_getter() if callable(fut_getter) else fut
-        try:
-            if timeout_s > 0.0:
-                try:
-                    resp = wait_target.result(timeout=timeout_s)
-                except TypeError as exc:
-                    if 'timeout' not in str(exc):
-                        raise
-                    resp = wait_target.result()
-            else:
-                resp = wait_target.result()
-        except TimeoutError as exc:
-            # Never call deprecated fut.cancel() on Tinker APIFuture: it triggers FutureWarning and
-            # cancel-and-resubmit queue thrashing inside Tinker SDK's RetryHandler.
-            raise TimeoutError(f'Tinker sample timed out after {timeout_s:.1f}s') from exc
+        resp = self._await_tinker_future(
+            fut,
+            timeout_s=timeout_s,
+            op_name='sample',
+            client_generation=client_gen,
+        )
         seq = resp.sequences[0]
         comp_tokens = [int(t) for t in seq.tokens]
         if comp_tokens:
@@ -5013,6 +5123,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         cur_sampler_path = init_sampler_path
         cur_state_path = args.resume_state
 
+        def _refresh_rl_sampling_client() -> Any:
+            fresh_sc = tinker.ServiceClient()
+            _, label = proxy.get_sampling_client()
+            if label.startswith('tinker://'):
+                created = fresh_sc.create_sampling_client(model_path=label)
+            else:
+                created = fresh_sc.create_sampling_client(base_model=args.base_model)
+            return created.result() if hasattr(created, 'result') else created
+
         proxy = TinkerSamplingProxy(
             sampling_client,
             renderer,
@@ -5028,6 +5147,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             native_state_endpoint=effective_native_state_endpoint,
             sample_timeout_s=float(args.sample_timeout_s),
             score_decisions=not bool(args.no_score_decisions),
+            refresh_client_fn=_refresh_rl_sampling_client,
         )
         proxy.start()
         recorder = TrajectoryRecorder(
@@ -5177,7 +5297,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     'sampler_path': cur_sampler_path,
                 }, sort_keys=True), flush=True)
                 time.sleep(10.0)
-                refreshed = sc.create_sampling_client(model_path=cur_sampler_path).result()
+                refreshed_fut = tinker.ServiceClient().create_sampling_client(model_path=cur_sampler_path)
+                refreshed = refreshed_fut.result() if hasattr(refreshed_fut, 'result') else refreshed_fut
                 proxy.set_sampling_client(refreshed, model_label=cur_sampler_path)
 
             if not all_turns:

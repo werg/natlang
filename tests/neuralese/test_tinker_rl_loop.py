@@ -1974,3 +1974,169 @@ def test_select_joint_selfplay_mode_includes_natlang_grpo_and_repo_swe():
         vals = {trl.select_joint_selfplay_mode(f'g-{i}', joint_selfplay_ratio=0.5, has_worker_endpoint=True, rubric_kind=rk) for i in range(40)}
         assert vals == {True, False}
 
+
+def test_tinker_sampling_proxy_auto_refreshes_after_consecutive_timeouts():
+    from tml_renderers import chat as tr_chat, tinker as tr_tinker
+    from tml_renderers.renderers import Inkling2
+
+    renderer = Inkling2()
+    msgs = [{'role': 'user', 'content': 'hi'}]
+    full_ml = tr_chat.MessageList.from_openai_chat_dicts(msgs + [{'role': 'assistant', 'content': 'ok'}])
+    ex = renderer.render_for_sft(full_ml)[0]
+    mi_full, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(ex)
+    full_toks = [int(t) for c in mi_full.chunks for t in c.tokens]
+    _, prompt_ids, _ = trl.render_oai_request_to_inkling(msgs, None, renderer)
+    comp_toks = full_toks[len(prompt_ids):]
+    comp_lps = [-0.2] * len(comp_toks)
+
+    class _TimeoutFuture:
+        def result(self, timeout=None):
+            raise TimeoutError(f'simulated hang (timeout={timeout})')
+
+    class _OkFuture:
+        def result(self, timeout=None):
+            return SimpleNamespace(sequences=[SimpleNamespace(tokens=comp_toks, logprobs=comp_lps, stop_reason='stop')])
+
+    class _Client:
+        def __init__(self, name: str, *, fail_mode: str = 'ok'):
+            self.name = name
+            self.fail_mode = fail_mode
+            self.calls = 0
+
+        def sample(self, mi, num_samples=1, sampling_params=None):
+            self.calls += 1
+            if self.fail_mode == 'timeout':
+                return _TimeoutFuture()
+            if self.fail_mode == 'once_timeout' and self.calls == 1:
+                return _TimeoutFuture()
+            return _OkFuture()
+
+        def compute_logprobs(self, mi, prompt_logprobs_last_n=None):
+            self.calls += 1
+            if self.fail_mode == 'timeout':
+                return _TimeoutFuture()
+            return SimpleNamespace(result=lambda timeout=None: [-0.3] * int(prompt_logprobs_last_n or 1))
+
+    # 1. Single timeout followed by a success resets consecutive counter -> NO refresh.
+    c0 = _Client('c0', fail_mode='once_timeout')
+    c_fresh = _Client('c_fresh', fail_mode='ok')
+    refresh_calls = 0
+
+    def _refresh():
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return c_fresh
+
+    proxy = trl.TinkerSamplingProxy(
+        c0,
+        renderer,
+        renderer.tokenizer,
+        model_label='tinker://test',
+        sample_timeout_s=1.0,
+        refresh_client_fn=_refresh,
+        refresh_after_consecutive_timeouts=2,
+    )
+    with pytest.raises(TimeoutError):
+        proxy._handle_chat_completion('ep1', {'messages': [{'role': 'user', 'content': 'hi'}]})
+    assert refresh_calls == 0
+    ok_resp = proxy._handle_chat_completion('ep1', {'messages': [{'role': 'user', 'content': 'hi'}]})
+    assert ok_resp['choices'][0]['finish_reason'] == 'stop'
+    assert refresh_calls == 0
+
+    # 2. Two consecutive timeouts on wedged client -> triggers refresh once; next call succeeds on fresh client.
+    c_wedged = _Client('c_wedged', fail_mode='timeout')
+    proxy.set_sampling_client(c_wedged)
+    with pytest.raises(TimeoutError):
+        proxy._handle_chat_completion('ep2', {'messages': [{'role': 'user', 'content': 'hi'}]})
+    assert refresh_calls == 0
+    with pytest.raises(TimeoutError):
+        proxy._handle_chat_completion('ep2', {'messages': [{'role': 'user', 'content': 'hi'}]})
+    assert refresh_calls == 1
+    assert proxy.client_refreshes == 1
+    assert proxy.get_sampling_client()[0] is c_fresh
+    recovered = proxy._handle_chat_completion('ep2', {'messages': [{'role': 'user', 'content': 'hi'}]})
+    assert recovered['choices'][0]['finish_reason'] == 'stop'
+    assert c_fresh.calls == 1
+
+    # 3. Concurrent timeout burst on the same generation coalesces to a single refresh.
+    import threading as _threading
+    import time as _time
+
+    c_burst = _Client('c_burst', fail_mode='timeout')
+    c_after_burst = _Client('c_after_burst', fail_mode='ok')
+    burst_refreshes = 0
+    gate = _threading.Barrier(4)
+
+    def _burst_refresh():
+        nonlocal burst_refreshes
+        _time.sleep(0.05)
+        burst_refreshes += 1
+        return c_after_burst
+
+    proxy2 = trl.TinkerSamplingProxy(
+        c_burst,
+        renderer,
+        renderer.tokenizer,
+        model_label='tinker://burst',
+        sample_timeout_s=1.0,
+        refresh_client_fn=_burst_refresh,
+        refresh_after_consecutive_timeouts=2,
+    )
+    errs: list[Exception] = []
+
+    def _worker():
+        gate.wait()
+        try:
+            proxy2._handle_chat_completion('ep-burst', {'messages': [{'role': 'user', 'content': 'hi'}]})
+        except TimeoutError as exc:
+            errs.append(exc)
+
+    threads = [_threading.Thread(target=_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert len(errs) == 4
+    assert burst_refreshes == 1
+    assert proxy2.get_sampling_client()[0] is c_after_burst
+
+    # 4. Refresh failure does not crash and allows recovery on subsequent timeouts; compute_logprobs honors timeout too.
+    c_flaky = _Client('c_flaky', fail_mode='timeout')
+    c_recovered = _Client('c_recovered', fail_mode='ok')
+    attempts = 0
+
+    def _flaky_refresh():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError('transient tinker outage')
+        return c_recovered
+
+    proxy3 = trl.TinkerSamplingProxy(
+        c_flaky,
+        renderer,
+        renderer.tokenizer,
+        model_label='tinker://score',
+        sample_timeout_s=1.0,
+        refresh_client_fn=_flaky_refresh,
+        refresh_after_consecutive_timeouts=1,
+    )
+    score_body = {
+        'items': [{
+            'messages': [{'role': 'user', 'content': 'pick one'}],
+            'continuations': ['yes', 'no'],
+        }],
+    }
+    res1 = proxy3._handle_natlang_score('ep-score', score_body)
+    assert 'TimeoutError' in res1['results'][0]['error']
+    assert attempts == 1
+    assert proxy3.get_sampling_client()[0] is c_flaky
+    res2 = proxy3._handle_natlang_score('ep-score', score_body)
+    assert 'TimeoutError' in res2['results'][0]['error']
+    assert attempts == 2
+    assert proxy3.get_sampling_client()[0] is c_recovered
+    res3 = proxy3._handle_natlang_score('ep-score', score_body)
+    assert 'error' not in res3['results'][0]
+    assert len(res3['results'][0]['log_probs']) == 2
+
+

@@ -198,6 +198,15 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
 
     if hasattr(sampling_client, 'result'):
         sampling_client = sampling_client.result()
+
+    def _refresh_eval_sampling_client():
+        fresh_sc = tinker.ServiceClient(api_key=api_key)
+        if effective_sampler_path:
+            created = fresh_sc.create_sampling_client(model_path=effective_sampler_path)
+        else:
+            created = fresh_sc.create_sampling_client(base_model=args.base_model)
+        return created.result() if hasattr(created, 'result') else created
+
     proxy = TinkerSamplingProxy(
         sampling_client,
         renderer,
@@ -208,6 +217,7 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
         default_max_tokens=int(args.max_tokens),
         sample_timeout_s=float(args.sample_timeout_s),
         score_decisions=True,
+        refresh_client_fn=_refresh_eval_sampling_client,
     )
     proxy.start()
     t0 = time.monotonic()

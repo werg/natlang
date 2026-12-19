@@ -48,12 +48,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parse_args(argv)
     os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
-    sc = tinker.ServiceClient()
-    if args.sampler_path:
-        created = sc.create_sampling_client(model_path=args.sampler_path)
-    else:
-        created = sc.create_sampling_client(base_model=args.base_model)
-    sampling_client = created.result() if hasattr(created, 'result') else created
+    def _create_sampling_client() -> object:
+        fresh_sc = tinker.ServiceClient()
+        if args.sampler_path:
+            created_client = fresh_sc.create_sampling_client(model_path=args.sampler_path)
+        else:
+            created_client = fresh_sc.create_sampling_client(base_model=args.base_model)
+        return created_client.result() if hasattr(created_client, 'result') else created_client
+
+    sampling_client = _create_sampling_client()
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(sampling_client, args.base_model)
     label = args.model_label or (args.sampler_path.rsplit('/', 1)[-1] if args.sampler_path else args.base_model)
     proxy = TinkerSamplingProxy(
@@ -67,6 +70,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sample_timeout_s=float(args.sample_timeout_s),
         native_state_endpoint=args.native_state_endpoint,
         record_captures=False,
+        refresh_client_fn=_create_sampling_client,
     )
     bound_port = proxy.start(host=args.host, port=int(args.port))
     stop_event = threading.Event()

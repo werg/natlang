@@ -2848,16 +2848,22 @@ def make_tinker_inkling_chat_fn(
     eff_base = str(base_model or TINKER_FREE_MODEL)
     model_label = str(sampler_path or eff_base)
 
+    refresh_client_fn: Callable[[], Any] | None = None
     if sampling_client is None:
         import tinker
 
         os.environ['TINKER_API_KEY'] = load_tinker_api_key(key_file)
-        sc = tinker.ServiceClient()
-        fut = sc.create_sampling_client(
-            model_path=sampler_path,
-            base_model=None if sampler_path else eff_base,
-        )
-        sampling_client = fut.result() if hasattr(fut, 'result') else fut
+
+        def _create_repair_sampling_client() -> Any:
+            fresh_sc = tinker.ServiceClient()
+            fut = fresh_sc.create_sampling_client(
+                model_path=sampler_path,
+                base_model=None if sampler_path else eff_base,
+            )
+            return fut.result() if hasattr(fut, 'result') else fut
+
+        sampling_client = _create_repair_sampling_client()
+        refresh_client_fn = _create_repair_sampling_client
 
     if renderer is None or tokenizer is None:
         loaded_renderer, loaded_tok = load_tinker_renderer_and_tokenizer(sampling_client, eff_base)
@@ -2875,6 +2881,7 @@ def make_tinker_inkling_chat_fn(
         default_top_p=float(default_top_p),
         default_max_tokens=int(default_max_tokens),
         sample_timeout_s=float(sample_timeout_s),
+        refresh_client_fn=refresh_client_fn,
     )
 
     def _chat(payload: Mapping[str, Any]) -> dict[str, Any]:
