@@ -833,14 +833,23 @@ class TinkerSamplingProxy:
         with self._lock:
             return self._sampling_client, self.model_label
 
-    def configure_episode(self, episode_key: str, *, delegate_children: bool = False) -> None:
+    def configure_episode(
+        self,
+        episode_key: str,
+        *,
+        delegate_children: bool = False,
+        explicit_child_only: bool = False,
+    ) -> None:
         with self._lock:
             self._captures.pop(episode_key, None)
             self._worker_captures.pop(episode_key, None)
             self._scoring_probes_declined.pop(episode_key, None)
             self._root_signatures.pop(episode_key, None)
             self._turn_counters.pop(episode_key, None)
-            self._episode_configs[episode_key] = {'delegate_children': bool(delegate_children)}
+            self._episode_configs[episode_key] = {
+                'delegate_children': bool(delegate_children),
+                'explicit_child_only': bool(explicit_child_only),
+            }
 
     def pop_captures(self, episode_key: str) -> list[dict[str, Any]]:
         inkling_turns, _worker_turns = self.pop_episode_captures(episode_key)
@@ -865,10 +874,19 @@ class TinkerSamplingProxy:
             self._root_signatures.pop(episode_key, None)
             self._turn_counters.pop(episode_key, None)
 
-    def _classify_invocation_role(self, episode_key: str, body: Mapping[str, Any], messages: Sequence[Mapping[str, Any]]) -> str:
+    def _classify_invocation_role(
+        self,
+        episode_key: str,
+        body: Mapping[str, Any],
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        explicit_only: bool = False,
+    ) -> str:
         explicit = str(body.get('invocation_role') or '').strip().lower()
         if explicit in ('root', 'child'):
             return explicit
+        if explicit_only:
+            return 'root'
         sig = json.dumps(list(messages[:2]), sort_keys=True, ensure_ascii=False, default=str)
         with self._lock:
             root_sig = self._root_signatures.get(episode_key)
@@ -1187,11 +1205,16 @@ class TinkerSamplingProxy:
 
         messages = body.get('messages') or []
         tools = body.get('tools') or None
-        inv_role = self._classify_invocation_role(episode_key, body, messages)
-        turn_index = self._next_turn_index(episode_key)
-
         with self._lock:
             ep_cfg = dict(self._episode_configs.get(episode_key) or {})
+        inv_role = self._classify_invocation_role(
+            episode_key,
+            body,
+            messages,
+            explicit_only=bool(ep_cfg.get('explicit_child_only', False)),
+        )
+        turn_index = self._next_turn_index(episode_key)
+
         if ep_cfg.get('delegate_children') and self.worker_endpoint and inv_role == 'child':
             try:
                 return self._delegate_to_worker(episode_key, body, messages, tools, turn_index)
@@ -2847,7 +2870,7 @@ def select_joint_selfplay_mode(
     ratio = max(0.0, min(1.0, float(joint_selfplay_ratio)))
     if ratio <= 0.0:
         return rubric_kind != 'delegation_steering'
-    if rubric_kind not in ('delegation_steering', 'program_authoring'):
+    if rubric_kind not in ('delegation_steering', 'program_authoring', 'natlang_grpo', 'repo_swe'):
         return True
     if ratio >= 1.0:
         return True
@@ -3328,7 +3351,14 @@ def run_evolve_swe_group(
         task_json_path = attempt_dir / 'task.json'
         task_json_path.write_text(json.dumps(task_specs_list, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
 
-        proxy.configure_episode(ep_key, delegate_children=bool(getattr(proxy, 'worker_endpoint', None)))
+        # Multi-phase evolve runs invoke distinct top-level prompts (initial executor, diagnosis,
+        # architect, retry executor, transfer task) inside one episode; only explicit child calls
+        # may delegate to the worker so architect/retry/transfer stay on-policy on Inkling.
+        proxy.configure_episode(
+            ep_key,
+            delegate_children=bool(getattr(proxy, 'worker_endpoint', None)),
+            explicit_child_only=True,
+        )
         _, model_label = proxy.get_sampling_client()
         sub_env = dict(os.environ)
         for strip_key in (
@@ -3403,7 +3433,7 @@ def run_evolve_swe_group(
             stdout_text = (exc.stdout.decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else str(exc.stdout or ''))
             stderr_text = (exc.stderr.decode('utf-8', errors='replace') if isinstance(exc.stderr, bytes) else str(exc.stderr or ''))
         finally:
-            proxy_turns, _ = proxy.pop_episode_captures(ep_key)
+            proxy_turns, worker_turns = proxy.pop_episode_captures(ep_key)
 
         log_path.write_text(
             f'cmd={cmd!r}\nreturncode={returncode}\ntimed_out={proc_timed_out}\n'
@@ -3427,6 +3457,7 @@ def run_evolve_swe_group(
             'kb_rows': kb_rows,
             'stdout_summary': stdout_summary,
             'proxy_turns': proxy_turns,
+            'worker_turns': worker_turns,
             'model_label': str(model_label),
         }
 
@@ -3451,6 +3482,7 @@ def run_evolve_swe_group(
         kb_rows: list[dict[str, Any]] = list(res.get('kb_rows') or ())
         stdout_summary = res['stdout_summary']
         proxy_turns = res['proxy_turns']
+        worker_turns = list(res.get('worker_turns') or ())
         proc_timed_out = bool(res['proc_timed_out'])
 
         # In multi-turn end-to-end architect/transfer runs, proxy_turns captures EVERY on-policy turn
@@ -3660,17 +3692,17 @@ def run_evolve_swe_group(
             'active_soft_states': active_soft_states,
             'timed_out': bool(rubric_score.timed_out),
             'critical_failure': critical_failure,
-            'model_calls': len(rec_turns),
+            'model_calls': len(rec_turns) + len(worker_turns),
             'inkling_calls': len(rec_turns),
-            'worker_calls': 0,
-            'worker_calls_total': 0,
-            'worker_calls_succeeded': 0,
+            'worker_calls': len(worker_turns),
+            'worker_calls_total': len(worker_turns),
+            'worker_calls_succeeded': sum(1 for wt in worker_turns if wt.get('succeeded', True)),
             'worker_endpoint_active': bool(getattr(proxy, 'worker_endpoint', None)),
-            'prompt_tokens': p_toks,
-            'completion_tokens': c_toks,
+            'prompt_tokens': p_toks + sum(int(wt.get('prompt_tokens') or 0) for wt in worker_turns),
+            'completion_tokens': c_toks + sum(int(wt.get('completion_tokens') or 0) for wt in worker_turns),
             'inkling_completion_tokens': c_toks,
-            'worker_completion_tokens': 0,
-            'total_tokens': p_toks + c_toks,
+            'worker_completion_tokens': sum(int(wt.get('completion_tokens') or 0) for wt in worker_turns),
+            'total_tokens': p_toks + c_toks + sum(int(wt.get('prompt_tokens') or 0) + int(wt.get('completion_tokens') or 0) for wt in worker_turns),
             'repeated_actions': int(idiomatic_sig.repeated_actions),
             'idiomatic_signals': idiomatic_sig.to_dict(),
             'exact_id_turns': len(exact_turns),

@@ -77,7 +77,13 @@ def _make_fake_proxy(port: int = 43210, model_label: str = 'tinker://inkling-ste
             self._captures: dict[str, list[dict]] = {}
             self.configured: list[str] = []
 
-        def configure_episode(self, episode_key: str, *, delegate_children: bool = False) -> None:
+        def configure_episode(
+            self,
+            episode_key: str,
+            *,
+            delegate_children: bool = False,
+            explicit_child_only: bool = False,
+        ) -> None:
             self.configured.append(episode_key)
             self._captures.setdefault(episode_key, [])
 
@@ -745,9 +751,17 @@ def test_run_evolve_architect_end_to_end_transfer_and_verified_kb(tmp_path: Path
 
         def __init__(self) -> None:
             self.delegation: dict[str, bool] = {}
+            self.explicit_child_only: dict[str, bool] = {}
 
-        def configure_episode(self, ep_key: str, *, delegate_children: bool = False) -> None:
+        def configure_episode(
+            self,
+            ep_key: str,
+            *,
+            delegate_children: bool = False,
+            explicit_child_only: bool = False,
+        ) -> None:
             self.delegation[ep_key] = delegate_children
+            self.explicit_child_only[ep_key] = explicit_child_only
 
         def get_sampling_client(self):
             return object(), 'tinker://inkling-e2e'
@@ -1082,7 +1096,13 @@ def test_evolve_swe_transfer_pair_truncation_does_not_erase_verified_task1_pass(
     }
 
     class _TruncProxy:
-        def configure_episode(self, ep_key: str, *, delegate_children: bool = False) -> None:
+        def configure_episode(
+            self,
+            ep_key: str,
+            *,
+            delegate_children: bool = False,
+            explicit_child_only: bool = False,
+        ) -> None:
             pass
 
         def get_sampling_client(self):

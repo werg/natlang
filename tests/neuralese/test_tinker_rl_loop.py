@@ -1884,3 +1884,93 @@ def test_load_extra_rubric_tasks_drops_non_train_splits(tmp_path):
     loaded = trl.load_extra_rubric_tasks([str(p)], excluded=frozenset(), rubric_kind='repo_swe', seed=7)
     ids = {r['id'] for r in loaded}
     assert ids == {'t_train', 't_none'}
+
+
+def test_explicit_child_only_keeps_evolve_phases_on_inkling():
+    """Multi-phase evolve episodes must NOT divert architect/retry/transfer turns to worker_endpoint."""
+    from tml_renderers import chat as tr_chat, tinker as tr_tinker
+    from tml_renderers.renderers import Inkling2
+
+    renderer = Inkling2()
+    root_msgs = [{'role': 'system', 'content': 'executor'}, {'role': 'user', 'content': 'task A'}]
+    full_ml = tr_chat.MessageList.from_openai_chat_dicts(
+        root_msgs + [{'role': 'assistant', 'content': 'inkling reply'}],
+    )
+    ex = renderer.render_for_sft(full_ml)[0]
+    mi_full, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(ex)
+    full_toks = [int(t) for c in mi_full.chunks for t in c.tokens]
+    _, prompt_ids, _ = trl.render_oai_request_to_inkling(root_msgs, None, renderer)
+    comp_toks = full_toks[len(prompt_ids):]
+    comp_lps = [-0.2] * len(comp_toks)
+
+    class _FakeSampler:
+        def sample(self, model_input, num_samples, sampling_params):
+            seq = SimpleNamespace(tokens=comp_toks, logprobs=comp_lps)
+            return _FakeFuture(SimpleNamespace(sequences=[seq]))
+
+    worker_calls = []
+
+    def _fake_worker_http(_url, payload, _timeout_s):
+        worker_calls.append(payload)
+        return {
+            'id': 'w-1',
+            'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'worker-reply'}, 'finish_reason': 'stop'}],
+            'usage': {'prompt_tokens': 5, 'completion_tokens': 3},
+        }
+
+    proxy = trl.TinkerSamplingProxy(
+        _FakeSampler(),
+        renderer,
+        renderer.tokenizer,
+        model_label='tinker://inkling',
+        worker_endpoint='http://127.0.0.1:8081',
+        worker_model_id='lfm3-1.7b',
+        worker_http_fn=_fake_worker_http,
+    )
+    proxy.start()
+    try:
+        proxy.configure_episode('ep_evolve', delegate_children=True, explicit_child_only=True)
+        url = proxy.episode_url('ep_evolve')
+
+        def _post(body):
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode('utf-8'),
+                headers={'Content-Type': 'application/json'},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode('utf-8'))
+
+        # Phase 1: initial executor (Task A) -> Inkling
+        _post({'messages': root_msgs})
+        # Phase 2: architect (distinct messages[:2], no invocation_role='child') -> MUST stay on Inkling!
+        _post({'messages': [{'role': 'system', 'content': 'architect'}, {'role': 'user', 'content': 'diagnose A'}]})
+        # Phase 3: transfer task (Task B, distinct messages[:2]) -> MUST stay on Inkling!
+        _post({'messages': [{'role': 'system', 'content': 'executor'}, {'role': 'user', 'content': 'task B'}]})
+        # Explicit nested child call -> delegates to worker!
+        r_child = _post({
+            'messages': [{'role': 'user', 'content': 'nested subcall'}],
+            'invocation_role': 'child',
+        })
+        assert r_child['choices'][0]['message']['content'] == 'worker-reply'
+
+        inkling_turns, worker_turns = proxy.pop_episode_captures('ep_evolve')
+        assert len(inkling_turns) == 3
+        assert len(worker_turns) == 1
+        assert len(worker_calls) == 1
+    finally:
+        proxy.stop()
+
+
+def test_select_joint_selfplay_mode_includes_natlang_grpo_and_repo_swe():
+    # Without worker endpoint: always self-play
+    assert trl.select_joint_selfplay_mode('g1', joint_selfplay_ratio=0.0, has_worker_endpoint=False, rubric_kind='natlang_grpo') is True
+    assert trl.select_joint_selfplay_mode('g1', joint_selfplay_ratio=0.0, has_worker_endpoint=False, rubric_kind='repo_swe') is True
+    # Legacy ratio=0.0 preserves delegation_steering-only delegation
+    assert trl.select_joint_selfplay_mode('g1', joint_selfplay_ratio=0.0, has_worker_endpoint=True, rubric_kind='delegation_steering') is False
+    assert trl.select_joint_selfplay_mode('g1', joint_selfplay_ratio=0.0, has_worker_endpoint=True, rubric_kind='repo_swe') is True
+    # With ratio=0.5: deterministic mix across both modes for natlang_grpo & repo_swe
+    for rk in ('delegation_steering', 'program_authoring', 'natlang_grpo', 'repo_swe'):
+        vals = {trl.select_joint_selfplay_mode(f'g-{i}', joint_selfplay_ratio=0.5, has_worker_endpoint=True, rubric_kind=rk) for i in range(40)}
+        assert vals == {True, False}
+
