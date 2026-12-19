@@ -457,18 +457,21 @@ export async function runLivingEvolutionStep(options: {
 
   try {
     const workspaceFiles = await env.listFiles();
-    const availablePackages = discoverDomainPackages(domainRoot);
-    const matched = matchDomainPackages(availablePackages, {
-      domain: task.domain,
-      files: workspaceFiles,
-      tags: task.tags,
-      taskText: task.prompt,
-    });
-    const requestedPackages = [...new Set([...matched.map((m) => m.pkg.id), ...(task.packages ?? [])])];
-    const bundle = mountDomainPackages(domainRoot, requestedPackages, {
-      domain: task.domain,
-      capabilityGraph: graph,
-    });
+    const mountForRoot = (rootDir: string): MountedDomainBundle => {
+      const availablePackages = discoverDomainPackages(rootDir);
+      const matched = matchDomainPackages(availablePackages, {
+        domain: task.domain,
+        files: workspaceFiles,
+        tags: task.tags,
+        taskText: task.prompt,
+      });
+      const reqPkgs = [...new Set([...matched.map((m) => m.pkg.id), ...(task.packages ?? [])])];
+      return mountDomainPackages(rootDir, reqPkgs, {
+        domain: task.domain,
+        capabilityGraph: graph,
+      });
+    };
+    const bundle = mountForRoot(domainRoot);
     const packageVersions = Object.fromEntries(bundle.mounted.map((p) => [p.id, p.version]));
     const baseProvenance: RunProvenance = {
       ...gitProv,
@@ -631,6 +634,7 @@ export async function runLivingEvolutionStep(options: {
     let finalExercised = exercisedFromInitial;
     let architectIntervened = false;
     let architectAdmitted = false;
+    let admittedServingTokens: number | undefined;
     let admissionTier: 'student_verified' | 'reference_verified' | undefined;
     let sanityCheckRan = false;
     let strongerModelUsed = Boolean(initialRun.strongerModelAssisted);
@@ -769,6 +773,7 @@ export async function runLivingEvolutionStep(options: {
 
           let secondRun: ExecutorRunOutput;
           let secondMilestones: MilestoneEvent[];
+          let activeCandidateBundle = bundle;
           if (isLocalRepair) {
             const second = await withMilestoneCollector(() =>
               activeRetryExecutor({ task, env, bundle, attemptIndex: round, domainRoot }),
@@ -776,17 +781,14 @@ export async function runLivingEvolutionStep(options: {
             secondRun = second.result;
             secondMilestones = second.milestones;
           } else {
-            // Shared edit: true counterfactual reset + execute against isolated candidateDomainRoot
+            // Shared edit: true counterfactual reset + re-discover/mount any newly scaffolded packages in candidateDomainRoot
             await env.reset();
-            const candidateBundle = mountDomainPackages(candidateDomainRoot, requestedPackages, {
-              domain: task.domain,
-              capabilityGraph: graph,
-            });
+            activeCandidateBundle = mountForRoot(candidateDomainRoot);
             const second = await withMilestoneCollector(() =>
               activeRetryExecutor({
                 task,
                 env,
-                bundle: candidateBundle,
+                bundle: activeCandidateBundle,
                 attemptIndex: round,
                 domainRoot: candidateDomainRoot,
               }),
@@ -834,10 +836,8 @@ export async function runLivingEvolutionStep(options: {
           // reference executor's passing trace as verified teacher data to train the student!
           if (!isLocalRepair && !secondCritical && !studentImproved && options.referenceExecutor) {
             await env.reset();
-            const candidateBundle = mountDomainPackages(candidateDomainRoot, requestedPackages, {
-              domain: task.domain,
-              capabilityGraph: graph,
-            });
+            const candidateBundle = mountForRoot(candidateDomainRoot);
+            activeCandidateBundle = candidateBundle;
             referenceAttemptId = `${task.id}:ref:r${round}:${Date.now()}`;
             const refExec = await withMilestoneCollector(() =>
               options.referenceExecutor!({
@@ -942,13 +942,13 @@ export async function runLivingEvolutionStep(options: {
           }
 
           const roundAdmitted = !effectiveCritical && improved && sanityOk;
+          const admittedLift = effectiveAfterScore - initialScore;
           if (roundAdmitted) {
             if (!isLocalRepair && changedFiles.length > 0) {
               publishCandidateChanges(domainRoot, candidateDomainRoot, changedFiles, deletedFiles);
             }
             // Credit-assign counterfactual lift directly onto newly admitted KB entries and any
             // KB entries injected during the verified passing retry so `uses`/`observedLift` stay live.
-            const admittedLift = effectiveAfterScore - initialScore;
             const retryApplied = studentImproved
               ? (secondRun.appliedKbIds ?? [])
               : (referenceRun?.appliedKbIds ?? []);
@@ -957,10 +957,11 @@ export async function runLivingEvolutionStep(options: {
               ...retryApplied,
             ];
             if (creditedIds.length > 0 && admittedLift > 0) {
-              recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, creditedIds, admittedLift);
+              recordKbOutcomesAcrossDomain(domainRoot, activeCandidateBundle.mountedNames, creditedIds, admittedLift);
             }
             architectAdmitted = true;
             admissionTier = roundTier;
+            admittedServingTokens = studentImproved ? roundRetryTokens : (referenceRun?.tokens ?? roundRetryTokens);
             if (studentImproved) {
               finalPassed = secondPassed;
               finalScore = secondScore;
@@ -982,7 +983,7 @@ export async function runLivingEvolutionStep(options: {
 
           costs.totalLearningTokens =
             costs.initialTokens + costs.diagnosisTokens + costs.architectTokens + costs.retryTokens;
-          costs.servingTokens = architectAdmitted ? roundRetryTokens : costs.initialTokens;
+          costs.servingTokens = architectAdmitted ? (admittedServingTokens ?? roundRetryTokens) : costs.initialTokens;
 
           if (elig.canExport && options.exporter) {
             if (roundAdmitted) {
@@ -998,8 +999,8 @@ export async function runLivingEvolutionStep(options: {
                   scope: rec.scope,
                   recordId: rec.recordId,
                   text: rec.text,
-                  observedLift: secondScore - initialScore,
-                  uses: rec.uses,
+                  observedLift: admittedLift,
+                  uses: rec.uses + (admittedLift > 0 ? 1 : 0),
                   reason: intervention.decisionSummary ?? intervention.note,
                 });
               }
@@ -1015,7 +1016,7 @@ export async function runLivingEvolutionStep(options: {
               pairedWithAttemptId: initialAttemptId,
               modelId: secondRun.modelId,
               callId: secondRun.callId,
-              mountedPackages: bundle.mountedNames,
+              mountedPackages: activeCandidateBundle.mountedNames,
               mountedCapabilities,
               exercisedCapabilities: secondExercised,
               ...(secondRun.calledProcedures?.length ? { calledProcedures: secondRun.calledProcedures } : {}),
@@ -1094,20 +1095,20 @@ export async function runLivingEvolutionStep(options: {
               sourceGroup: task.sourceGroup,
               split: 'train',
               beforeAttemptId: initialAttemptId,
-              afterAttemptId: retryAttemptId,
+              afterAttemptId: !studentImproved && referenceImproved && referenceAttemptId ? referenceAttemptId : retryAttemptId,
               method:
                 intervention.actionKind === 'compile'
                   ? 'crisp_fast_path'
                   : changedFiles.every((f) => f.endsWith('.natlang/kb/store.json')) || intervention.actionKind === 'local_repair'
                     ? 'kb'
                     : 'prompt_refactor',
-              targetComponent: (changedFiles[0] ?? bundle.mountedNames[0] ?? `domain:${task.domain}`),
+              targetComponent: (changedFiles[0] ?? activeCandidateBundle.mountedNames[0] ?? `domain:${task.domain}`),
               beforePassed: initialPassed,
               afterPassed: studentImproved ? secondPassed : referencePassed,
               beforeScore: initialScore,
               afterScore: effectiveAfterScore,
               beforeCostTokens: costs.initialTokens,
-              afterCostTokens: roundRetryTokens,
+              afterCostTokens: !studentImproved && referenceImproved ? (referenceRun?.tokens ?? roundRetryTokens) : roundRetryTokens,
               admitted: roundAdmitted,
               provenance: baseProvenance,
             });
@@ -1167,7 +1168,7 @@ export async function runLivingEvolutionStep(options: {
 
     costs.totalLearningTokens =
       costs.initialTokens + costs.diagnosisTokens + costs.architectTokens + costs.retryTokens;
-    costs.servingTokens = architectAdmitted ? costs.retryTokens : costs.initialTokens;
+    costs.servingTokens = architectAdmitted ? (admittedServingTokens ?? costs.retryTokens) : costs.initialTokens;
 
     // 3. Attribute capability scores strictly from exercised capabilities/milestones (ONLY on trainable tasks)
     if (elig.canMutateSharedState) {
@@ -1358,6 +1359,9 @@ export type DomainConsolidatorResult = {
   architectModelId?: string;
   tokens?: number;
   callId?: string;
+  /** Set when the consolidator call failed or quiesced; candidate edits are discarded while costs/reason are preserved. */
+  failed?: boolean;
+  failureReason?: string;
 };
 
 export type DomainConsolidatorFn = (ctx: {
@@ -1429,6 +1433,20 @@ export async function runArchitecturalConsolidation(options: {
         packageCountAfter: packagesBefore.length,
         summary: 'Consolidation aborted',
         tokens: 0,
+      };
+    }
+    if (res.failed) {
+      const failureReason = res.failureReason?.trim() || 'consolidator failed or quiesced';
+      return {
+        domainRoot: root,
+        admitted: false,
+        reason: `consolidator failed: ${failureReason}`,
+        changedFiles: [],
+        retiredRecordIds: [],
+        packageCountBefore: packagesBefore.length,
+        packageCountAfter: packagesBefore.length,
+        summary: res.summary || 'Consolidation failed',
+        tokens: res.tokens ?? 0,
       };
     }
 

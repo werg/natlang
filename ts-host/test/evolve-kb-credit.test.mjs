@@ -4,8 +4,10 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { openProjectKb } from '../dist/memory/project-kb.js';
-import { consolidateDomainWorkspace, runLivingEvolutionStep } from '../dist/evolution/loop.js';
+import { openProjectKb, retrieveFromProjectKbEntries } from '../dist/memory/project-kb.js';
+import { consolidateDomainWorkspace, runArchitecturalConsolidation, runLivingEvolutionStep } from '../dist/evolution/loop.js';
+import { FourChannelExporter } from '../dist/evolution/exporter.js';
+import { reconstructCandidateFromArchitectRecord } from '../dist/evolution/salvage.js';
 
 test('ProjectKbStore IDF retrieval finds narrow technical lesson inside a long noisy prompt and caps history', () => {
   const dir = mkdtempSync(join(tmpdir(), 'natlang-kb-idf-'));
@@ -303,5 +305,257 @@ test('runLivingEvolutionStep records warnings and burned tokens when architect f
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test('ProjectKbStore IDF excludes held-out entries and mergeFrom preserves uses/lift pairing & scope isolation', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'natlang-kb-idf-excl-'));
+  try {
+    const kb = openProjectKb(dir);
+    const e1 = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:sys-net',
+      kind: 'repair',
+      text: 'Configure tls_cipher_suite and restart haproxy daemon cleanly.',
+      taskIds: ['train-1'],
+    });
+    const e2 = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:sys-net',
+      kind: 'repair',
+      text: 'Inspect nginx worker logs and socket backlog.',
+      taskIds: ['train-2'],
+    });
+    const baseHits = retrieveFromProjectKbEntries(kb.list(), {
+      query: 'Fix tls_cipher_suite error in haproxy.',
+      domain: 'software-engineering',
+      activePackages: ['sys-net'],
+    });
+    assert.equal(baseHits[0].recordId, e1.recordId);
+
+    // Add 10 held-out entries containing tls_cipher_suite: when excluded, IDF & similarity must be identical.
+    for (let i = 0; i < 10; i++) {
+      kb.curate({
+        action: 'ADD_NEW',
+        scope: 'pkg:sys-net',
+        kind: 'repair',
+        text: `Heldout tls_cipher_suite haproxy variant ${i}`,
+        taskIds: [`held-${i}`],
+        sourceGroups: ['held-group'],
+      });
+    }
+    const filteredHits = retrieveFromProjectKbEntries(kb.list(), {
+      query: 'Fix tls_cipher_suite error in haproxy.',
+      domain: 'software-engineering',
+      activePackages: ['sys-net'],
+      excludeSourceGroups: ['held-group'],
+    });
+    assert.equal(filteredHits[0].recordId, e1.recordId);
+    assert.equal(filteredHits[0].similarity, baseHits[0].similarity, 'excluded held-out entries must not affect IDF similarity');
+
+    // mergeFrom: higher uses from incoming entry must bring its observedLift even if prev.updatedAt is newer,
+    // and cross-scope recordId collisions must NOT overwrite the existing scope.
+    const existing = kb.list().find((e) => e.recordId === e2.recordId);
+    const merged = kb.mergeFrom([
+      {
+        ...existing,
+        uses: 4,
+        observedLift: 0.75,
+        updatedAt: '2020-01-01T00:00:00.000Z',
+      },
+      {
+        ...existing,
+        scope: 'pkg:other-pkg',
+        text: 'Different scope same id entry.',
+        weight: -5,
+        uses: -2,
+      },
+    ]);
+    assert.equal(merged.updated, 1);
+    assert.equal(merged.added, 1);
+    const afterE2 = kb.list().find((e) => e.recordId === e2.recordId);
+    assert.equal(afterE2.uses, 4);
+    assert.equal(afterE2.observedLift, 0.75, 'observedLift must stay paired with higher uses');
+    const otherScope = kb.list().find((e) => e.scope === 'pkg:other-pkg');
+    assert.ok(otherScope);
+    assert.notEqual(otherScope.recordId, e2.recordId, 'cross-scope ID collision gets a fresh recordId');
+    assert.equal(otherScope.weight, 1, 'invalid weight <= 0 sanitized to 1');
+    assert.equal(otherScope.uses, 0, 'invalid uses < 0 sanitized to 0');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runLivingEvolutionStep mounts newly scaffolded packages on retry and reports accurate servingTokens & reference_verified exports', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'natlang-evolve-newpkg-'));
+  const work = mkdtempSync(join(tmpdir(), 'natlang-evolve-newpkg-work-'));
+  const expDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-newpkg-exp-'));
+  try {
+    writeFileSync(join(work, 'README.md'), '# test\n');
+    execFileSync('git', ['init'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: work, stdio: 'ignore' });
+
+    const exporter = new FourChannelExporter({ outDir: expDir });
+    const seenMountedOnRetry = [];
+    let passFlag = false;
+
+    const res = await runLivingEvolutionStep({
+      domainRoot: root,
+      task: {
+        id: 't-newpkg-1',
+        domain: 'software-engineering',
+        split: 'train',
+        tags: ['cron'],
+        prompt: 'Configure cronjob schedule safely.',
+        sourceDir: work,
+        sandbox: 'git',
+        verifierFn: async () => ({
+          passed: passFlag,
+          score: passFlag ? 1 : 0,
+          exitCode: passFlag ? 0 : 1,
+          stdout: '',
+          stderr: '',
+          summary: passFlag ? 'ok' : 'fail',
+          durationMs: 1,
+        }),
+      },
+      executor: async ({ bundle, attemptIndex }) => {
+        if (attemptIndex > 0) seenMountedOnRetry.push([...bundle.mountedNames]);
+        passFlag = false;
+        return { output: 'student-fail', turns: 1, tokens: attemptIndex === 0 ? 100 : 200 };
+      },
+      referenceExecutor: async ({ bundle }) => {
+        seenMountedOnRetry.push([...bundle.mountedNames]);
+        passFlag = true;
+        return { output: 'ref-pass', turns: 2, tokens: 350, modelId: 'ref-model' };
+      },
+      architect: async ({ candidateDomainRoot }) => {
+        const pkgDir = join(candidateDomainRoot, 'packages', 'sys-cron');
+        mkdirSync(pkgDir, { recursive: true });
+        writeFileSync(
+          join(pkgDir, 'natlang.json'),
+          JSON.stringify({
+            schema: 'natlang.package/v2',
+            name: 'sw-sys-cron',
+            version: '0.1.0',
+            description: 'Cron helper package',
+            include: ['SKILL.md'],
+            domainPackage: {
+              domain: 'software-engineering',
+              provides: ['cron'],
+              matches: { tags: ['cron'] },
+              skill: 'SKILL.md',
+            },
+          }),
+        );
+        writeFileSync(join(pkgDir, 'SKILL.md'), '# Cron\n');
+        openProjectKb(candidateDomainRoot).curate({
+          action: 'ADD_NEW',
+          scope: 'pkg:sys-cron',
+          kind: 'repair',
+          text: 'Validate crontab syntax with crontab -l after installing.',
+          taskIds: ['t-newpkg-1'],
+        });
+        return { actionKind: 'shared_package_edit', architectTokens: 500, decisionSummary: 'scaffolded sys-cron' };
+      },
+      quickSanityCheck: async () => ({ ok: true }),
+      exporter,
+    });
+
+    assert.equal(res.architectAdmitted, true);
+    assert.equal(res.admissionTier, 'reference_verified');
+    assert.ok(seenMountedOnRetry.every((m) => m.includes('sys-cron')), `newly scaffolded sys-cron must mount on retry: ${JSON.stringify(seenMountedOnRetry)}`);
+    assert.equal(res.costs.servingTokens, 350, 'servingTokens must reflect the admitted reference run, not sum of failed + ref retries');
+
+    const kbRows = readFileSync(join(expDir, 'kb_curation_episodes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(kbRows[0].observedLift, 1, 'reference_verified KB curation must record admittedLift (1), not student delta (0)');
+    assert.equal(kbRows[0].uses, 1, 'reference_verified KB curation must reflect credited uses');
+
+    const adaptRows = readFileSync(join(expDir, 'adaptation_episodes.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.match(adaptRows[0].afterAttemptId, /:ref:/, 'adaptation episode should point to referenceAttemptId on reference_verified');
+    assert.equal(adaptRows[0].afterCostTokens, 350);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+    rmSync(expDir, { recursive: true, force: true });
+  }
+});
+
+test('runArchitecturalConsolidation surfaces failed consolidator tokens and reason', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'natlang-cons-fail-'));
+  try {
+    const report = await runArchitecturalConsolidation({
+      domainRoot: root,
+      domain: 'software-engineering',
+      consolidator: async () => ({
+        refactored: false,
+        summary: 'Consolidator timed out',
+        retiredRecordIds: [],
+        createdFiles: [],
+        tokens: 2222,
+        failed: true,
+        failureReason: 'aborted due to timeout',
+      }),
+    });
+    assert.equal(report.admitted, false);
+    assert.equal(report.tokens, 2222);
+    assert.match(report.reason, /consolidator failed: aborted due to timeout/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('salvage reconstructCandidateFromArchitectRecord replays kb.add REPLACE and preserves sourceGroups', async () => {
+  const cand = mkdtempSync(join(tmpdir(), 'natlang-salvage-kb-'));
+  try {
+    const rec = {
+      schema: 'natlang.train.architect/v1',
+      timestamp: new Date().toISOString(),
+      domain: 'software-engineering',
+      taskId: 'task-s1',
+      sourceGroup: 'grp-s1',
+      split: 'train',
+      attemptId: 'att-1',
+      failedAttemptId: 'fail-1',
+      usedStrongerModel: true,
+      actionKind: 'shared_package_edit',
+      mountedPackages: [],
+      inputSummary: 'fail',
+      changedFiles: ['.natlang/kb/store.json'],
+      fileDiffs: {},
+      sanityCheckRan: false,
+      admitted: false,
+      reason: 'rejected',
+      tokens: 100,
+      beforeScore: 0,
+      afterScore: 0,
+      criticalFailure: false,
+      trajectory: [
+        {
+          assistant: {
+            calls: [
+              {
+                tool: 'eval',
+                arguments: {
+                  code: `const r = kb.add({ scope: "domain:software-engineering", text: "initial vague note" });
+kb.add({ action: "REPLACE", targetRecordId: r.recordId, scope: "domain:software-engineering", text: "concrete replaced nginx directive note" });`,
+                },
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const recon = await reconstructCandidateFromArchitectRecord(rec, cand);
+    assert.ok(recon.appliedFiles.includes('.natlang/kb/store.json'));
+    const entries = openProjectKb(cand).list();
+    assert.equal(entries.length, 1, 'REPLACE should update existing entry rather than duplicating');
+    assert.equal(entries[0].text, 'concrete replaced nginx directive note');
+    assert.deepEqual(entries[0].sourceGroups, ['grp-s1']);
+  } finally {
+    rmSync(cand, { recursive: true, force: true });
   }
 });

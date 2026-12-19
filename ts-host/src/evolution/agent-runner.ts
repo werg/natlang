@@ -7,7 +7,7 @@
  * sandbox host services (`env.asNatlangService()`).
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { checkProject } from '../compiler/node-project.js';
 import { natlangRuntime } from '../configured-runtime.js';
 import { namedModelEnvironment } from '../model/config.js';
@@ -20,9 +20,10 @@ import { loadCallableFolder, type ItemRecord, type ModuleRecord, type NatlangRec
 import { nodeSourceFiles } from '../runtime/node-source-files.js';
 import { wrapDriver } from '../runtime/driver.js';
 import { milestone } from '../runtime/milestones.js';
+import { untrusted } from '../runtime/surface.js';
 import { compactCaptures, trajectoryTurn } from '../runtime/trajectory.js';
 import type { InvocationTrace, ModelDriver, NatlangRuntime, NatlangRuntimeOptions } from '../runtime/runtime.js';
-import type { MountedDomainBundle } from '../package/domain-packages.js';
+import { discoverDomainPackages, matchDomainPackages, type MountedDomainBundle } from '../package/domain-packages.js';
 import type { DomainArchitectFn, DomainConsolidatorFn, DomainExecutorFn } from './loop.js';
 
 export type ModelRunnerConfig = {
@@ -506,7 +507,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ...(rawService.mkdir
         ? {
             mkdir: async (relPath: string) => {
-              resetLoopTracker();
+              recordRepeat(`mkdir:${relPath}`, `env.mkdir(${JSON.stringify(relPath)})`);
               const res = await rawService.mkdir!(relPath);
               actions.push({ tool: 'env.mkdir', args: { relPath }, ok: true });
               return res;
@@ -552,10 +553,10 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           const varMatches = [...command.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)];
           const unsetVar = varMatches
             .map((m) => m[1])
-            .find((name) => name && !STANDARD_SHELL_VARS.has(name) && !new RegExp(`\\b${name}=`).test(command));
+            .find((name) => name && !STANDARD_SHELL_VARS.has(name) && !new RegExp(`(?:\\b${name}=|\\bfor\\s+${name}\\b|\\bread\\b[^;|&\\n]*\\b${name}\\b)`).test(command));
           if (unsetVar) {
             stderrText = `${stderrText}\n[Hint: shell variable $${unsetVar} is unset in this command and expanded to empty string; use the concrete literal path or assign ${unsetVar}=... in the same command.]`;
-            (res as { stderr?: string }).stderr = stderrText;
+            res.stderr = untrusted(stderrText, `env:${env.id}:stderr`);
           }
         }
         const ok = res.exitCode === 0 && !res.blocked && !res.timedOut;
@@ -592,6 +593,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         return res;
       },
       restore: async (snapshotId: string) => {
+        resetLoopTracker();
         const res = await rawService.restore(snapshotId);
         actions.push({ tool: 'env.restore', args: { snapshotId }, ok: true });
         return res;
@@ -648,7 +650,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           content: { type: 'string', description: 'Full text content to write.' },
         },
         required: ['path', 'content'],
-        execute: async (args) => auditedEnvService.writeFile(String(args.path ?? ''), String(args.content ?? '')),
+        execute: async (args) =>
+          auditedEnvService.writeFile(
+            args.path as Parameters<typeof rawService.writeFile>[0],
+            args.content as string | string[] | undefined,
+          ),
       },
     ];
 
@@ -738,6 +744,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       );
       const calledCrispHelpers = new Set<string>();
       if (crispHelperNames.size > 0) {
+        const helperPatterns = [...crispHelperNames].map((helper) => {
+          const escaped = helper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const prefix = helper.includes('.') ? '(?<![\\w$])' : '(?<![.\\w$])';
+          return [helper, new RegExp(`${prefix}${escaped}\\s*\\(`)] as const;
+        });
         for (const turn of trajectory) {
           const calls = ((turn.assistant as { calls?: Array<{ tool?: string; arguments?: unknown }> } | undefined)?.calls) ?? [];
           for (const c of calls) {
@@ -748,9 +759,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
                 ? String((c.arguments as { code: string }).code)
                 : '';
             if (!code) continue;
-            for (const helper of crispHelperNames) {
-              const tail = helper.includes('.') ? helper.split('.').pop()! : helper;
-              if (code.includes(`${helper}(`) || (tail.length >= 4 && code.includes(`${tail}(`))) {
+            for (const [helper, pattern] of helperPatterns) {
+              if (pattern.test(code)) {
                 calledCrispHelpers.add(helper);
               }
             }
@@ -818,7 +828,7 @@ function createCandidateDomainFs(candidateDomainRoot: string, defaultDomain: str
   const safeResolve = (relPath: string): string => {
     const abs = resolve(candidateDomainRoot, relPath);
     const rel = relative(candidateDomainRoot, abs);
-    if (rel.startsWith('..') || rel.startsWith('/')) {
+    if (rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
       throw new Error(`Architect path "${relPath}" escapes candidate domain root.`);
     }
     return abs;
@@ -1012,14 +1022,28 @@ export function createNatlangDomainArchitect(
           ...(task.sourceGroup ? { sourceGroups: [task.sourceGroup] } : {}),
         });
         // Immediately tell the Architect whether the newly added KB lesson will actually be retrieved
-        // for this task under the live IDF-weighted broad-scope similarity gate (minSimilarity=0.14).
+        // for this task under the live IDF-weighted broad-scope similarity gate (minSimilarity=0.14),
+        // including any sub-packages newly scaffolded in candidateDomainRoot.
+        const candidatePkgs = discoverDomainPackages(candidateDomainRoot);
+        const candidateMatched = matchDomainPackages(candidatePkgs, {
+          domain: task.domain,
+          tags: task.tags,
+          taskText: task.prompt,
+        });
+        const activePackages = [
+          ...new Set([
+            ...bundle.mountedNames,
+            ...candidateMatched.map((m) => m.pkg.id),
+            ...(req.pkg ? [req.pkg] : []),
+          ]),
+        ];
         const allEntries = store.list();
         const saved = allEntries.find((e) => e.recordId === res.recordId);
         const hits = saved
           ? retrieveFromProjectKbEntries(allEntries, {
               query: task.prompt.slice(0, 1200),
               domain: task.domain,
-              activePackages: bundle.mountedNames,
+              activePackages,
               topK: 8,
             })
           : [];
@@ -1027,7 +1051,7 @@ export function createNatlangDomainArchitect(
           ? retrieveFromProjectKbEntries(allEntries, {
               query: task.prompt.slice(0, 1200),
               domain: task.domain,
-              activePackages: bundle.mountedNames,
+              activePackages,
               topK: Math.max(8, allEntries.length),
               minSimilarity: 0,
             })
@@ -1236,8 +1260,20 @@ export function createNatlangDomainConsolidator(
         tokens: stats.tokens,
         ...(stats.rootCallId ? { callId: stats.rootCallId } : {}),
       };
-    } catch {
-      return null;
+    } catch (err) {
+      const failedStats = summarizeTraces(traces);
+      const failureReason = err instanceof Error ? err.message : String(err);
+      return {
+        refactored: false,
+        summary: `Consolidator failed: ${failureReason.slice(0, 240)}`,
+        retiredRecordIds: [],
+        createdFiles: [],
+        architectModelId: acquired.modelId,
+        tokens: failedStats.tokens,
+        ...(failedStats.rootCallId ? { callId: failedStats.rootCallId } : {}),
+        failed: true,
+        failureReason,
+      };
     } finally {
       await acquired.close();
     }

@@ -248,19 +248,24 @@ export function retrieveFromProjectKbEntries(
   const excludeGroups = new Set((options.excludeSourceGroups ?? []).map(String));
   const topK = Math.max(1, Math.min(32, Math.floor(options.topK ?? 6)));
 
-  const idf = entries.length > 1 ? buildIdfMap(entries) : undefined;
-  const scored: RetrievedExperience[] = [];
+  const eligible: ProjectKbEntry[] = [];
   for (const entry of entries) {
     if (scopeSet) {
       if (!scopeSet.has(entry.scope)) continue;
     } else {
       // Without an explicit scope allowlist, strictly enforce mounted domain/package/repo context
-      // so irrelevant package or domain lessons can never leak into ranking.
+      // so irrelevant package or domain lessons can never leak into ranking or IDF statistics.
       if (!entryMatchesMountedContext(entry, { domain: options.domain, packages: options.activePackages })) continue;
       if (options.repoSha && entry.scope.startsWith('repo:') && entry.scope !== `repo:${options.repoSha}`) continue;
     }
     if (excludeTasks.size && entry.taskIds.some((id) => excludeTasks.has(id))) continue;
     if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
+    eligible.push(entry);
+  }
+
+  const idf = eligible.length > 1 ? buildIdfMap(eligible) : undefined;
+  const scored: RetrievedExperience[] = [];
+  for (const entry of eligible) {
 
     const sim = lexicalSimilarity(options.query, entry.text, idf);
     const minSim =
@@ -419,9 +424,11 @@ export function loadProjectKbFromFiles(files: Readonly<Record<string, string>>):
   return undefined;
 }
 
+let atomicWriteSeq = 0;
+
 function writeAtomicJson(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tempPath = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`;
   writeFileSync(tempPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
   renameSync(tempPath, filePath);
 }
@@ -643,17 +650,27 @@ export class ProjectKbStore {
         continue;
       }
 
+      const rawKind: ProjectKbKind =
+        raw.kind === 'success' || raw.kind === 'repair' || raw.kind === 'doc' || raw.kind === 'guidance'
+          ? raw.kind
+          : 'repair';
+      const rawWeight = typeof raw.weight === 'number' && Number.isFinite(raw.weight) && raw.weight > 0 ? raw.weight : 1;
+      const rawUses = typeof raw.uses === 'number' && Number.isFinite(raw.uses) && raw.uses >= 0 ? Math.floor(raw.uses) : 0;
+      const rawLift = typeof raw.observedLift === 'number' && Number.isFinite(raw.observedLift) ? raw.observedLift : 0;
+
       const key = normKey(raw.scope, text);
-      const existingIdx = byId.get(raw.recordId) ?? byNorm.get(key);
+      const idIdx = raw.recordId ? byId.get(raw.recordId) : undefined;
+      const matchedIdIdx = idIdx !== undefined && this.state.entries[idIdx]?.scope === raw.scope ? idIdx : undefined;
+      const existingIdx = matchedIdIdx ?? byNorm.get(key);
       if (existingIdx !== undefined) {
         const prev = this.state.entries[existingIdx]!;
         const mergedTasks = [...new Set([...prev.taskIds, ...taskIds])];
         const mergedGroups = [...new Set([...prev.sourceGroups, ...sourceGroups])];
-        const nextWeight = Math.max(prev.weight, Number.isFinite(raw.weight) ? raw.weight : 1);
-        const nextUses = Math.max(prev.uses, Number.isFinite(raw.uses) ? raw.uses : 0);
+        const nextWeight = Math.max(prev.weight, rawWeight);
+        const nextUses = Math.max(prev.uses, rawUses);
         const rawNewer = (raw.updatedAt ?? '') > (prev.updatedAt ?? '');
-        const nextLift = rawNewer && (raw.uses ?? 0) >= prev.uses
-          ? (Number.isFinite(raw.observedLift) ? raw.observedLift : prev.observedLift)
+        const nextLift = rawUses > prev.uses || (rawUses === prev.uses && rawNewer)
+          ? rawLift
           : prev.observedLift;
         const nextText = text.length > prev.text.length && rawNewer ? text : prev.text;
         const changed =
@@ -684,16 +701,19 @@ export class ProjectKbStore {
       ensureSnapshot();
       const now = new Date().toISOString();
       const idx = this.state.entries.length;
+      const candidateId = raw.recordId && !byId.has(raw.recordId)
+        ? raw.recordId
+        : `kb_${fingerprint({ scope: raw.scope, kind: rawKind, text, idx }).slice(0, 12)}`;
       const entry: ProjectKbEntry = {
-        recordId: raw.recordId || `kb_${fingerprint({ scope: raw.scope, kind: raw.kind ?? 'repair', text, idx }).slice(0, 12)}`,
+        recordId: candidateId,
         scope: raw.scope,
-        kind: raw.kind ?? 'repair',
+        kind: rawKind,
         text,
         taskIds,
         sourceGroups,
-        weight: Number.isFinite(raw.weight) ? raw.weight : 1,
-        uses: Number.isFinite(raw.uses) ? raw.uses : 0,
-        observedLift: Number.isFinite(raw.observedLift) ? raw.observedLift : 0,
+        weight: rawWeight,
+        uses: rawUses,
+        observedLift: rawLift,
         createdAt: raw.createdAt || now,
         updatedAt: raw.updatedAt || now,
       };

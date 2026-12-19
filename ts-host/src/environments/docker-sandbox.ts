@@ -217,56 +217,63 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   }
 
   /** Translate container-rooted paths (e.g. `/app/foo` when containerWorkdir is `/app`) into workspace-relative paths. */
-  private normalizeContainerPath(pathArg: string | { dir?: string; path?: string } | undefined): string {
+  private normalizeContainerPath(
+    pathArg: string | { dir?: string; path?: string } | undefined,
+    defaultToDot = false,
+  ): string {
     let raw: string;
-    if (pathArg === undefined) return '.';
+    if (pathArg === undefined) return defaultToDot ? '.' : '';
     if (typeof pathArg === 'string') {
       raw = pathArg;
-    } else if (pathArg && typeof pathArg === 'object') {
+    } else if (pathArg && typeof pathArg === 'object' && !Array.isArray(pathArg)) {
       const picked = pathArg.path ?? pathArg.dir;
-      if (picked === undefined) return '.';
+      if (picked === undefined) return defaultToDot ? '.' : '';
       if (typeof picked !== 'string') throw new TypeError('Path argument must be a string (e.g. "task_file/input" or "/app/task_file/input").');
       raw = picked;
     } else {
       throw new TypeError('Path argument must be a string (e.g. "task_file/input" or "/app/task_file/input").');
     }
     const trimmed = raw.trim();
-    if (!trimmed || trimmed === this.containerWorkdir || trimmed === `${this.containerWorkdir}/`) return '.';
+    if (!trimmed) return defaultToDot ? '.' : '';
+    if (trimmed === this.containerWorkdir || trimmed === `${this.containerWorkdir}/`) return defaultToDot ? '.' : '';
     if (trimmed.startsWith(`${this.containerWorkdir}/`)) {
-      return trimmed.slice(this.containerWorkdir.length + 1) || '.';
+      return trimmed.slice(this.containerWorkdir.length + 1) || (defaultToDot ? '.' : '');
     }
     return trimmed;
   }
 
   async readFile(relPath: string): Promise<Untrusted<string>> {
-    return this.backing.readFile(this.normalizeContainerPath(relPath));
+    return this.backing.readFile(this.normalizeContainerPath(relPath, false));
   }
 
   async writeFile(relPath: WriteFileInput, content?: string | string[]): Promise<void> {
+    if (Array.isArray(relPath)) {
+      return this.backing.writeFile(relPath, content);
+    }
     if (relPath && typeof relPath === 'object') {
       const target = String(relPath.path ?? relPath.relPath ?? relPath.file ?? '');
       return this.backing.writeFile(
-        { ...relPath, path: this.normalizeContainerPath(target) },
+        { ...relPath, path: this.normalizeContainerPath(target, false) },
         content,
       );
     }
-    return this.backing.writeFile(this.normalizeContainerPath(relPath), content);
+    return this.backing.writeFile(this.normalizeContainerPath(relPath, false), content);
   }
 
   async listFiles(relDir?: string | { dir?: string; path?: string }): Promise<string[]> {
-    return this.backing.listFiles(this.normalizeContainerPath(relDir));
+    return this.backing.listFiles(this.normalizeContainerPath(relDir, true));
   }
 
   async chmod(relPath: string, mode: number | string): Promise<number> {
-    return this.backing.chmod(this.normalizeContainerPath(relPath), mode);
+    return this.backing.chmod(this.normalizeContainerPath(relPath, false), mode);
   }
 
   async mkdir(relPath: string): Promise<void> {
-    return this.backing.mkdir(this.normalizeContainerPath(relPath));
+    return this.backing.mkdir(this.normalizeContainerPath(relPath, false));
   }
 
   async exists(relPath: string): Promise<boolean> {
-    return this.backing.exists(this.normalizeContainerPath(relPath));
+    return this.backing.exists(this.normalizeContainerPath(relPath, false));
   }
 
   private dockerArgs(
@@ -348,7 +355,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     }
 
     const cwdRel = options.cwd
-      ? resolveWorkspacePath(this.workspaceRoot, this.normalizeContainerPath(options.cwd)).rel
+      ? resolveWorkspacePath(this.workspaceRoot, this.normalizeContainerPath(options.cwd, true)).rel
       : undefined;
     const containerName = `natlang-sbx-${randomUUID().replace(/-/g, '').slice(0, 16)}`;
     this.activeContainers.add(containerName);

@@ -308,6 +308,11 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
 
   async writeFile(relPath: WriteFileInput, content?: string | string[]): Promise<void> {
     this.assertActive();
+    if (Array.isArray(relPath)) {
+      throw new TypeError(
+        'env.writeFile(path, content) received an array as the path argument; pass the short file path first and the content string or string[] second.',
+      );
+    }
     let targetPath: string;
     let rawContent: unknown = content;
     if (relPath && typeof relPath === 'object') {
@@ -319,7 +324,10 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
         rawContent = relPath.content ?? relPath.text;
       }
     } else {
-      targetPath = String(relPath ?? '');
+      targetPath = String(relPath ?? '').trim();
+      if (!targetPath) {
+        throw new TypeError('env.writeFile(path, content) requires a non-empty file path.');
+      }
     }
     if (targetPath.includes('\n') || targetPath.length > 240) {
       throw new TypeError(

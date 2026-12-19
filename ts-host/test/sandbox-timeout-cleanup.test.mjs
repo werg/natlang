@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkEvalFields } from '../dist/compiler/eval-check.js';
@@ -9,7 +9,7 @@ import { natlangDeclaration } from '../dist/compiler/project.js';
 import { parseModule, parseNatlang, PATH_ONLY, primaryModuleCallable } from '../dist/runtime/loader.js';
 import { itemValue } from '../dist/runtime/callable.js';
 import { nodePlatform } from '../dist/platform/node.js';
-import { DockerSandboxEnvironment, GitWorktreeEnvironment } from '../dist/environments/index.js';
+import { DockerSandboxEnvironment, GitWorktreeEnvironment, resolveWorkspacePath } from '../dist/environments/index.js';
 
 function hasDocker() {
   try {
@@ -260,4 +260,105 @@ test('helper module with same-named function export is directly callable and pre
   assert.equal(typeof value, 'function');
   assert.equal(value('run.py'), 'python3 run.py');
   assert.equal(value.pythonScriptCommand('run.py'), 'python3 run.py');
+});
+
+test('resolveWorkspacePath allows ..hidden files and blocks dangling symlinks escaping root', () => {
+  const root = mkdtempSync(join(tmpdir(), 'natlang-sec-root-'));
+  const outside = mkdtempSync(join(tmpdir(), 'natlang-sec-out-'));
+  try {
+    const allowed = resolveWorkspacePath(root, '..hidden');
+    assert.equal(allowed.rel, '..hidden');
+    assert.throws(() => resolveWorkspacePath(root, '../escape.txt'), /escapes workspace root/);
+
+    const dangling = join(root, 'escape-link');
+    symlinkSync(join(outside, 'nonexistent-target.txt'), dangling);
+    assert.throws(() => resolveWorkspacePath(root, 'escape-link'), /escapes workspace root/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('GitWorktreeEnvironment and DockerSandboxEnvironment reject empty path and reversed array writeFile cleanly', async () => {
+  const src = mkdtempSync(join(tmpdir(), 'natlang-env-wf-'));
+  writeFileSync(join(src, 'seed.txt'), 'ok\n', 'utf8');
+  const gw = await GitWorktreeEnvironment.create({ sourceDir: src });
+  const dk = await DockerSandboxEnvironment.create({ sourceDir: src, containerWorkdir: '/app' });
+  try {
+    for (const env of [gw, dk]) {
+      await assert.rejects(() => env.writeFile('', 'hi'), /requires a non-empty file path/);
+      await assert.rejects(() => env.writeFile(/** @type {any} */ ({ content: 'hi' })), /requires a non-empty path/);
+      await assert.rejects(() => env.writeFile(/** @type {any} */ (['line1', 'line2']), 'out.txt'), /received an array as the path argument/);
+    }
+  } finally {
+    await gw.dispose();
+    await dk.dispose();
+    rmSync(src, { recursive: true, force: true });
+  }
+});
+
+test('checkEvalFields handles template-literal helper calls, shadowed local TS2349, and submodule-only modules', () => {
+  const scope = {
+    types: {},
+    inputs: [],
+    locals: [],
+    captures: [],
+    imports: [
+      {
+        name: 'sudoGroup',
+        params: [],
+        returns: 'unknown',
+        async: false,
+        kind: 'module',
+        children: [
+          {
+            name: 'sudoGroupPlan',
+            params: [{ name: 'user', type: 'string' }],
+            returns: 'string',
+            async: false,
+            kind: 'TypeScript',
+            children: [],
+          },
+        ],
+      },
+      {
+        name: 'domainPkg',
+        params: [],
+        returns: 'unknown',
+        async: false,
+        kind: 'module',
+        children: [
+          {
+            name: 'helpers',
+            params: [],
+            returns: 'unknown',
+            async: false,
+            kind: 'module',
+            children: [
+              {
+                name: 'runCheck',
+                params: [],
+                returns: 'string',
+                async: false,
+                kind: 'TypeScript',
+                children: [],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  // Direct call to a known helper export inside a template literal teaches qualified helper call, not shell escaping.
+  const dTpl = checkEvalFields('const msg = `Result: ${sudoGroupPlan("alice")}`;', scope);
+  assert.match(dTpl.find((d) => d.code === 'unbound-name')?.message ?? '', /call sudoGroup\.sudoGroupPlan\(\.\.\.\) instead/);
+
+  // Shadowed local variable with the same name as a helper module must NOT emit a misleading helper-module diagnostic.
+  const dShadow = checkEvalFields('function test() { const sudoGroup = { x() { return 1; } }; sudoGroup(); }', scope);
+  assert.equal(dShadow.some((d) => d.code === 'callable-scope'), false);
+
+  // Module containing only submodules still emits a helpful callable-scope diagnostic listing its submodule exports.
+  const dSub = checkEvalFields('domainPkg();', scope);
+  assert.match(dSub.find((d) => d.code === 'callable-scope')?.message ?? '', /domainPkg is a helper module.*domainPkg\.helpers/);
 });
