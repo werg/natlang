@@ -3,6 +3,21 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-19 — Runtime loop-breaker notice on repeated identical tool calls
+
+In `ts-host/src/native/agent.ts`, repeated identical successful tool calls (`hits >= 2` in the 24-turn window) and
+2-to-8-turn periodic tool cycles on their second repetition previously echoed the identical tool output verbatim with no
+feedback until the 5th repetition (or 3rd cycle) abruptly quiesced the call. Live `evolve` architect traces showed small
+models locking onto exact-copy induction loops (`workspace.readFile` returning 6 KB verbatim 5 times in a row, producing
+identical 208-token replies across 5 turns even at `temperature=0.45`).
+
+- On hit 2–4 of an identical `(calls, normalizedOutput)` turn, the runtime now appends a one-sentence `[Duplicate tool call (Nx): ...]`
+  notice and compacts repeated outputs longer than 1,500 chars to a 400-char preview so the copy attractor breaks
+  immediately without bloating context.
+- On the 2nd consecutive repetition of a 2–8-turn cycle, the runtime appends a one-sentence `[Repeated P-turn loop: ...]`
+  notice before the 3rd repetition triggers `repeated_failed_action`.
+- First-time tool calls (`hits === 1`) and the hard stop at `hits >= 5` / 3 cycles are unchanged.
+
 ### 2026-12-14 — Emberdeep: each dwarf's routine is a long-lived program
 
 The model that writes a dwarf's habits sees a changed [manual](../applications/emberdeep/routine.mjs) and

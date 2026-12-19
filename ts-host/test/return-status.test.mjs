@@ -227,3 +227,47 @@ test('read_page is gated until output is cut off and varying fake IDs still trip
     return true;
   });
 });
+
+test('identical repeated ok tool calls get an early loop-breaker notice on hit 2 and compact huge duplicate outputs', async () => {
+  const seenToolContents = [];
+  let turn = 0;
+  const runtime = createNatlangRuntime({
+    model: async (req) => {
+      const last = req.messages.at(-1);
+      if (last?.role === 'tool') seenToolContents.push(String(last.content ?? ''));
+      turn++;
+      if (turn <= 2) {
+        return { calls: [['eval', { code: 'console.log("A".repeat(2200));' }]] };
+      }
+      return { calls: [['return_result', { status: 'success', value: 'broke-loop' }]] };
+    },
+  });
+  const fn = loadVirtualNatlang({ 'answer.nl': '---\nargs: {}\nreturns: string\n---\nAnswer.\n' }, 'answer.nl');
+  const out = await runtime.run(() => fn());
+  assert.equal(out, 'broke-loop');
+  assert.equal(seenToolContents.length, 2);
+  assert.ok(seenToolContents[0].length > 2000, 'first call keeps full output');
+  assert.match(seenToolContents[1], /\[Duplicate tool call \(2x\): identical output \(\d+ chars\) was already returned above/);
+  assert.ok(seenToolContents[1].length < 800, 'second identical large output is compacted to break induction copy loops');
+});
+
+test('2-turn periodic ok tool cycle receives a loop-breaker notice on the second repetition', async () => {
+  const seenToolContents = [];
+  let turn = 0;
+  const runtime = createNatlangRuntime({
+    model: async (req) => {
+      const last = req.messages.at(-1);
+      if (last?.role === 'tool') seenToolContents.push(String(last.content ?? ''));
+      turn++;
+      if (turn === 1 || turn === 3) return { calls: [['eval', { code: 'console.log("step-one");' }]] };
+      if (turn === 2 || turn === 4) return { calls: [['eval', { code: 'console.log("step-two");' }]] };
+      return { calls: [['return_result', { status: 'success', value: 'escaped-cycle' }]] };
+    },
+  });
+  const fn = loadVirtualNatlang({ 'answer.nl': '---\nargs: {}\nreturns: string\n---\nAnswer.\n' }, 'answer.nl');
+  const out = await runtime.run(() => fn());
+  assert.equal(out, 'escaped-cycle');
+  assert.equal(seenToolContents.length, 4);
+  assert.match(seenToolContents[2], /\[Duplicate tool call \(2x\):/);
+  assert.match(seenToolContents[3], /\[Duplicate tool call \(2x\):|\[Repeated 2-turn loop:/);
+});

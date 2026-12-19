@@ -3889,9 +3889,20 @@ export class NativeToolAgent {
         let hits = 0;
         for (const sig of recentTurnSigs) if (sig === okSig) hits++;
         let cyclePeriod = 0;
+        let cycle2Period = 0;
         const n = recentTurnSigs.length;
         for (let p = 2; p <= 8; p++) {
-          if (n < p * 3) break;
+          if (n >= p * 2 && cycle2Period === 0) {
+            let matched2 = true;
+            for (let k = 0; k < p; k++) {
+              if (recentTurnSigs[n - 1 - k] !== recentTurnSigs[n - 1 - k - p]) {
+                matched2 = false;
+                break;
+              }
+            }
+            if (matched2) cycle2Period = p;
+          }
+          if (n < p * 3) continue;
           let matched = true;
           for (let k = 0; k < p; k++) {
             const cur = recentTurnSigs[n - 1 - k];
@@ -3913,6 +3924,22 @@ export class NativeToolAgent {
           const failure = handoffStuck(msg);
           if (failure) return failure;
           continue;
+        }
+        // Break exact-copy induction loops on the first repetition instead of echoing identical tool output until hit 5 kills the call.
+        if (hits >= 2 || cycle2Period > 0) {
+          const lastMsg = messages.at(-1);
+          if (lastMsg && lastMsg.role === 'tool' && typeof lastMsg.content === 'string') {
+            if (hits >= 2) {
+              if (lastMsg.content.length > 1500) {
+                const origLen = lastMsg.content.length;
+                lastMsg.content = `[Duplicate tool call (${hits}x): identical output (${origLen} chars) was already returned above; do not repeat this call — use the earlier output to take a different next action or call return_result.]\n${lastMsg.content.slice(0, 400)}\n...`;
+              } else {
+                lastMsg.content += `\n\n[Duplicate tool call (${hits}x): this exact call already returned the same output above. Do not repeat it — take a different next action or call return_result.]`;
+              }
+            } else if (cycle2Period > 0) {
+              lastMsg.content += `\n\n[Repeated ${cycle2Period}-turn loop: you just repeated the exact same ${cycle2Period} tool calls with the same outputs. Do not repeat them again — take a different next action or call return_result.]`;
+            }
+          }
         }
       }
     }

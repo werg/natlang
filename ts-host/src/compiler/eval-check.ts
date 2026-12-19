@@ -272,9 +272,11 @@ export function checkEvalFields(source: string, scope: EvalScopeDeclarations): N
   const decisionCompare = (node: ts.Expression) => at(node, 'decision-compare',
     `${node.getText(snippet)} is the decision record that decide(...) returns, not its answer: compare ${node.getText(snippet)}.value.`);
   const nestedExports = new Map<string, string[]>();
+  const moduleNames = new Set<string>();
   const indexImports = (items: readonly EvalImport[], prefixPath: string) => {
     for (const item of items) {
       const fullPath = prefixPath ? `${prefixPath}.${item.name}` : item.name;
+      if (item.kind === 'module') moduleNames.add(fullPath);
       if (prefixPath && item.kind !== 'module') {
         const list = nestedExports.get(item.name) ?? [];
         if (!list.includes(fullPath)) list.push(fullPath);
@@ -320,15 +322,17 @@ export function checkEvalFields(source: string, scope: EvalScopeDeclarations): N
       let node: ts.Node | undefined = innermostNode(snippet, diagnostic.start);
       while (node && !ts.isCallExpression(node)) node = node.parent;
       if (node && ts.isCallExpression(node)) {
-        const calleeType = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
-        const callableMembers = checker.getPropertiesOfType(calleeType)
-          .filter(prop => checker.getTypeOfSymbolAtLocation(prop, node.expression).getCallSignatures().length > 0)
-          .map(prop => prop.name);
-        if (callableMembers.length) {
-          const calleeText = node.expression.getText(snippet);
-          const examples = callableMembers.slice(0, 4).map(m => `${calleeText}.${m}(...)`).join(', ');
-          at(node.expression, 'callable-scope',
-            `${calleeText} is a helper module, not a function; call one of its exports instead: ${examples}.`);
+        const calleeText = node.expression.getText(snippet);
+        if (moduleNames.has(calleeText)) {
+          const calleeType = checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+          const callableMembers = checker.getPropertiesOfType(calleeType)
+            .filter(prop => checker.getTypeOfSymbolAtLocation(prop, node.expression).getCallSignatures().length > 0)
+            .map(prop => prop.name);
+          if (callableMembers.length) {
+            const examples = callableMembers.slice(0, 4).map(m => `${calleeText}.${m}(...)`).join(', ');
+            at(node.expression, 'callable-scope',
+              `${calleeText} is a helper module, not a function; call one of its exports instead: ${examples}.`);
+          }
         }
       }
       continue;
