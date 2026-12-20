@@ -358,6 +358,32 @@ async function acquireRuntime(
   };
 }
 
+const MAX_INLINE_TOOL_OUTPUT_CHARS = 8192;
+const INLINE_HEAD_CHARS = 4096;
+const INLINE_TAIL_CHARS = 3072;
+
+export function windowOversizedOutput(
+  text: string,
+  handleId: string,
+  maxChars = MAX_INLINE_TOOL_OUTPUT_CHARS,
+): { text: string; truncated: boolean; totalChars: number; handleId?: string } {
+  const totalChars = text.length;
+  if (totalChars <= maxChars) {
+    return { text, truncated: false, totalChars };
+  }
+  const head = text.slice(0, Math.min(INLINE_HEAD_CHARS, Math.floor(maxChars * 0.55)));
+  const tail = text.slice(-Math.min(INLINE_TAIL_CHARS, Math.floor(maxChars * 0.35)));
+  const omitted = totalChars - head.length - tail.length;
+  return {
+    text:
+      `${head}\n\n... [${omitted} chars omitted; total=${totalChars} chars saved in handle "${handleId}". ` +
+      `Inspect programmatically via eval: env.sliceOutput("${handleId}", start, length) or env.searchOutput("${handleId}", "pattern")] ...\n\n${tail}`,
+    truncated: true,
+    totalChars,
+    handleId,
+  };
+}
+
 const EXECUTOR_NL_SOURCE = `---
 description: Solve a domain task inside the resettable sandbox using env tools, mounted crisp TS helpers, .nl callable folders, and package playbooks.
 args:
@@ -371,8 +397,8 @@ returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: 
 ---
 Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) and \`eval\` (which binds \`env\`, \`milestones\`, and the mounted domain library \`mountedProcedures\`).
 
-1. For shell commands and files, call the direct tools \`bash({ command })\`, \`list_files({ path })\`, \`read_file({ path })\`, and \`write_file({ path, content })\` directly (shebang scripts starting with \`#!\` are automatically made executable).
-2. Use \`eval\` to call matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand), decompose tricky multi-file diagnosis or planning with nested \`await nl<Result>(...)\` sub-calls when helpful, and record checkpoints with \`milestones.record('name')\`.
+1. For shell commands and files, call the direct tools \`bash({ command })\`, \`list_files({ path })\`, \`read_file({ path })\`, and \`write_file({ path, content })\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs are saved to \`env.outputs\` handles you can slice or search in \`eval\` via \`env.sliceOutput(handle, start, len)\` and \`env.searchOutput(handle, pattern)\`.
+2. Use \`eval\` to call matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand), fan out parallel sub-queries over large files/chunks without bloating your context via \`await Promise.all(chunks.map(c => nl<string>(...)))\`, and record checkpoints with \`milestones.record('name')\`.
 3. Follow \`mountedPlaybooks\` and any injected Experience KB lessons, verify every created or edited artifact directly with \`read_file\` or \`bash\`, and return a concise summary string (or \`{ summary }\`).
 `;
 
@@ -461,7 +487,61 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       }
     };
 
+    const offloadedOutputs = new Map<string, string>();
+    let nextOutputId = 1;
+    const storeOffloadedOutput = (text: string): string => {
+      const id = `out_${nextOutputId++}`;
+      offloadedOutputs.set(id, text);
+      return id;
+    };
+
     const auditedEnvService = {
+      outputs: Object.freeze({
+        list: () =>
+          [...offloadedOutputs.entries()].map(([id, content]) => ({
+            id,
+            chars: content.length,
+            lines: content.split('\n').length,
+          })),
+        get: (id: string) => offloadedOutputs.get(String(id)) ?? null,
+      }),
+      sliceOutput: (id: string, start = 0, length = 4000) => {
+        const full = offloadedOutputs.get(String(id));
+        if (full === undefined) {
+          throw new Error(`Unknown output handle "${id}". Available: ${[...offloadedOutputs.keys()].join(', ') || 'none'}`);
+        }
+        const s = Math.max(0, Math.floor(Number(start) || 0));
+        const len = Math.max(1, Math.min(16384, Math.floor(Number(length) || 4000)));
+        return {
+          id,
+          start: s,
+          end: Math.min(full.length, s + len),
+          totalChars: full.length,
+          text: full.slice(s, s + len),
+        };
+      },
+      searchOutput: (id: string, pattern: string, maxMatches = 25) => {
+        const full = offloadedOutputs.get(String(id));
+        if (full === undefined) {
+          throw new Error(`Unknown output handle "${id}". Available: ${[...offloadedOutputs.keys()].join(', ') || 'none'}`);
+        }
+        let re: RegExp;
+        try {
+          re = new RegExp(String(pattern), 'i');
+        } catch {
+          const escaped = String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          re = new RegExp(escaped, 'i');
+        }
+        const limit = Math.max(1, Math.min(100, Math.floor(Number(maxMatches) || 25)));
+        const lines = full.split('\n');
+        const matches: Array<{ line: number; text: string }> = [];
+        for (let i = 0; i < lines.length && matches.length < limit; i++) {
+          if (re.test(lines[i]!)) {
+            matches.push({ line: i + 1, text: lines[i]!.slice(0, 320) });
+          }
+        }
+        return { id, totalLines: lines.length, matchCount: matches.length, matches };
+      },
       listFiles: async (relDir?: string | { dir?: string; path?: string }) => {
         const key = `listFiles:${JSON.stringify(relDir ?? '.')}`;
         recordRepeat(key, `env.listFiles(${JSON.stringify(relDir ?? '.')})`);
@@ -617,11 +697,35 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           timeout_ms: { type: 'integer', minimum: 1, description: 'Optional timeout in milliseconds.' },
         },
         required: ['command'],
-        execute: async (args) =>
-          auditedEnvService.exec(
+        execute: async (args) => {
+          const res = await auditedEnvService.exec(
             String(args.command ?? ''),
             typeof args.timeout_ms === 'number' ? { timeoutMs: args.timeout_ms } : undefined,
-          ),
+          );
+          const stdoutStr = res.stdout ? String(res.stdout) : '';
+          const stderrStr = res.stderr ? String(res.stderr) : '';
+          let outStdout = res.stdout;
+          let outStderr = res.stderr;
+          let stdoutHandle: string | undefined;
+          let stderrHandle: string | undefined;
+          if (stdoutStr.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
+            stdoutHandle = storeOffloadedOutput(stdoutStr);
+            const win = windowOversizedOutput(stdoutStr, stdoutHandle);
+            outStdout = untrusted(win.text, `env:${env.id}:stdout`);
+          }
+          if (stderrStr.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
+            stderrHandle = storeOffloadedOutput(stderrStr);
+            const win = windowOversizedOutput(stderrStr, stderrHandle);
+            outStderr = untrusted(win.text, `env:${env.id}:stderr`);
+          }
+          return {
+            ...res,
+            stdout: outStdout,
+            stderr: outStderr,
+            ...(stdoutHandle ? { stdoutHandle, stdoutTotalChars: stdoutStr.length } : {}),
+            ...(stderrHandle ? { stderrHandle, stderrTotalChars: stderrStr.length } : {}),
+          };
+        },
       },
       {
         name: 'list_files',
@@ -634,13 +738,19 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
       {
         name: 'read_file',
-        description: 'Read a text file from the task sandbox.',
+        description: 'Read a text file from the task sandbox (oversized files are windowed and saved to an env.outputs handle).',
         parameters: {
           path: { type: 'string', description: 'Relative or /app path of the file to read.' },
         },
         required: ['path'],
         readOnly: true,
-        execute: async (args) => auditedEnvService.readFile(String(args.path ?? '')),
+        execute: async (args) => {
+          const raw = await auditedEnvService.readFile(String(args.path ?? ''));
+          const text = String(raw ?? '');
+          if (text.length <= MAX_INLINE_TOOL_OUTPUT_CHARS) return raw;
+          const handle = storeOffloadedOutput(text);
+          return untrusted(windowOversizedOutput(text, handle).text, `env:${env.id}:file:${String(args.path ?? '')}`);
+        },
       },
       {
         name: 'write_file',

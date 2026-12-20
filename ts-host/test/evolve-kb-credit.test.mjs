@@ -627,3 +627,20 @@ test('ProjectKbStore.curate deduplicates ADD and compact drops task diaries, pru
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('windowOversizedOutput bounds long tool outputs while preserving head, tail, and handle instructions', async () => {
+  const { windowOversizedOutput } = await import('../dist/evolution/index.js');
+  const shortRes = windowOversizedOutput('hello world', 'out_1', 8192);
+  assert.equal(shortRes.truncated, false);
+  assert.equal(shortRes.text, 'hello world');
+
+  const big = `START_MARKER\n${'x'.repeat(20000)}\nEND_MARKER`;
+  const bigRes = windowOversizedOutput(big, 'out_2', 8192);
+  assert.equal(bigRes.truncated, true);
+  assert.equal(bigRes.handleId, 'out_2');
+  assert.equal(bigRes.totalChars, big.length);
+  assert.ok(bigRes.text.includes('START_MARKER'));
+  assert.ok(bigRes.text.includes('END_MARKER'));
+  assert.ok(bigRes.text.includes('env.sliceOutput("out_2"'));
+  assert.ok(bigRes.text.length < 9000);
+});

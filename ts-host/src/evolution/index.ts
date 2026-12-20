@@ -46,5 +46,6 @@ export {
   createNatlangDomainConsolidator,
   createNatlangDomainExecutor,
   loadMountedDomainProcedures,
+  windowOversizedOutput,
 } from './agent-runner.js';
 export type { ModelRunnerConfig } from './agent-runner.js';
