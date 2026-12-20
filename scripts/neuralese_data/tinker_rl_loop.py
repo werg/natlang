@@ -5710,8 +5710,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                             lambda client: client.create_training_client_from_state_with_optimizer(_state_to_recover),
                             timeout_s=train_timeout_s,
                             op_name='recover_training_client_from_state',
-                            max_attempts=3,
-                            backoff_s=15.0,
+                            max_attempts=6,
+                            backoff_s=20.0,
                         )
                         sc = fresh_sc
                         return fresh_sc, fresh_tc
