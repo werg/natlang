@@ -55,6 +55,7 @@ from tinker_natlang import (  # noqa: E402
     TINKER_OAI_BASE_URL,
     _git_commit,
     _publish_recovery_pointer,
+    await_tinker_future,
     iter_jsonl_rows,
     iter_shuffled_rows,
     load_held_exclusions,
@@ -465,9 +466,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     sc = tinker.ServiceClient()
     rc = tinker.RestClient()
     if args.resume_state:
-        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+        tc = await_tinker_future(sc.create_training_client_from_state_with_optimizer(args.resume_state), op_name='create_training_client_from_state')
     else:
-        tc = sc.create_lora_training_client(
+        tc = await_tinker_future(sc.create_lora_training_client(
             base_model=args.base_model,
             rank=int(args.lora_rank),
             seed=int(args.seed),
@@ -475,7 +476,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             train_mlp=True,
             train_unembed=True,
             user_metadata={'project': 'natlang', 'mode': 'inkling_kb_encoder', 'commit': _git_commit()},
-        ).result()
+        ), op_name='create_lora_training_client')
 
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
     _cb_codes, cb_token_ids = select_codebook_token_ids(tokenizer, steer_cfg.codebook_size)
@@ -538,8 +539,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         )
         fb_fut = tc.forward_backward_custom(datums, custom_loss)
         opt_fut = tc.optim_step(tinker.AdamParams(learning_rate=float(args.inkling_lr), grad_clip_norm=1.0))
-        fb = fb_fut.result()
-        opt_fut.result()
+        fb = await_tinker_future(fb_fut, op_name='forward_backward_custom')
+        await_tinker_future(opt_fut, op_name='optim_step')
         torch.nn.utils.clip_grad_norm_(local_params, 1.0)
         local_opt.step()
 
@@ -556,8 +557,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             'metrics': dict(getattr(fb, 'metrics', None) or {}),
         }
         if args.save_every > 0 and step % int(args.save_every) == 0:
-            sp = tc.save_weights_for_sampler(f'kbenc-step-{step:06d}').result().path
-            stp = tc.save_state(f'kbenc-state-{step:06d}').result().path
+            sp = await_tinker_future(tc.save_weights_for_sampler(f'kbenc-step-{step:06d}'), op_name='save_weights_for_sampler').path
+            stp = await_tinker_future(tc.save_state(f'kbenc-state-{step:06d}'), op_name='save_state').path
             saved_samplers.append(sp)
             saved_states.append(stp)
             save_payload: dict[str, Any] = {

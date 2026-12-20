@@ -2201,4 +2201,127 @@ def test_wait_for_tinker_sampler_ready_backs_off_until_probe_succeeds():
     assert sleeps2 == [10.0, 15.0]
 
 
+def test_await_tinker_future_enforces_timeout_without_cancel():
+    from tinker_natlang import await_tinker_future
+
+    cancelled = [False]
+    seen_timeouts: list[float] = []
+
+    class HangingFuture:
+        def result(self, timeout=None):
+            seen_timeouts.append(timeout)
+            raise TimeoutError('stalled http2')
+
+        def cancel(self):
+            cancelled[0] = True
+
+    class Wrapper:
+        def future(self):
+            return HangingFuture()
+
+    with pytest.raises(TimeoutError, match='forward_backward_step21.*12.5s'):
+        await_tinker_future(Wrapper(), timeout_s=12.5, op_name='forward_backward_step21')
+    assert seen_timeouts == [12.5]
+    assert cancelled[0] is False
+
+
+def test_execute_tinker_fb_and_optim_recovers_from_stalled_http2_client():
+    sleeps: list[float] = []
+    fb_calls: list[tuple[str, int]] = []
+    opt_calls: list[str] = []
+
+    class FakeFuture:
+        def __init__(self, val=None, exc=None):
+            self._val = val
+            self._exc = exc
+
+        def result(self, timeout=None):
+            assert timeout == 30.0
+            if self._exc is not None:
+                raise self._exc
+            return self._val
+
+    class FakeTC:
+        def __init__(self, name: str, fail_chunk: int | None = None):
+            self.name = name
+            self.fail_chunk = fail_chunk
+
+        def forward_backward(self, chunk, loss_fn='gspo'):
+            fb_calls.append((self.name, len(chunk)))
+            if self.fail_chunk is not None and len(fb_calls) == self.fail_chunk:
+                return FakeFuture(exc=TimeoutError('http2 wedge'))
+            return FakeFuture(val=SimpleNamespace(metrics={'loss:sum': 2.0 * len(chunk)}))
+
+        def optim_step(self, _adam):
+            opt_calls.append(self.name)
+            return FakeFuture(val=None)
+
+    chunks = [
+        [SimpleNamespace(model_input=SimpleNamespace(length=10))],
+        [SimpleNamespace(model_input=SimpleNamespace(length=20))],
+    ]
+    stalled_tc = FakeTC('stalled', fail_chunk=1)
+    fresh_sc = object()
+    fresh_tc = FakeTC('fresh')
+
+    out_tc, out_sc, metrics = trl._execute_tinker_fb_and_optim(
+        stalled_tc,
+        chunks,
+        loss_fn='gspo',
+        adam_params=object(),
+        step=21,
+        timeout_s=30.0,
+        recover_tc_fn=lambda: (fresh_sc, fresh_tc),
+        max_attempts=3,
+        backoff_s=5.0,
+        sleep_fn=sleeps.append,
+    )
+    assert out_tc is fresh_tc
+    assert out_sc is fresh_sc
+    assert sleeps == [5.0]
+    assert fb_calls == [('stalled', 1), ('fresh', 1), ('fresh', 1)]
+    assert opt_calls == ['fresh']
+    assert metrics['fb_chunks'] == 2
+    assert metrics['loss:sum'] == pytest.approx(4.0)
+
+    # Without recover_tc_fn (e.g. stale state checkpoint), fail fast on timeout instead of hanging or rolling back.
+    fb_calls.clear()
+    with pytest.raises(TimeoutError, match='forward_backward_step21'):
+        trl._execute_tinker_fb_and_optim(
+            FakeTC('stalled_no_rec', fail_chunk=1),
+            chunks,
+            loss_fn='gspo',
+            adam_params=object(),
+            step=21,
+            timeout_s=30.0,
+            recover_tc_fn=None,
+            sleep_fn=sleeps.append,
+        )
+
+
+def test_retry_tinker_op_retries_transient_timeout():
+    attempts = [0]
+    sleeps: list[float] = []
+
+    class FakeFut:
+        def __init__(self, fail: bool):
+            self._fail = fail
+
+        def result(self, timeout=None):
+            assert timeout == 20.0
+            if self._fail:
+                raise TimeoutError('transient')
+            return SimpleNamespace(path='tinker://ok/rl-state-000021')
+
+    def _op():
+        attempts[0] += 1
+        return FakeFut(fail=attempts[0] < 2)
+
+    res = trl._retry_tinker_op(_op, timeout_s=20.0, op_name='save_state', max_attempts=3, backoff_s=2.0, sleep_fn=sleeps.append)
+    assert res.path == 'tinker://ok/rl-state-000021'
+    assert attempts[0] == 2
+    assert sleeps == [2.0]
+
+
+
 

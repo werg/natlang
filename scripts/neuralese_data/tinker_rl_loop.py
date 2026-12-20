@@ -71,12 +71,14 @@ from score_decision_teacher import (  # noqa: E402
 )
 from tinker_natlang import (  # noqa: E402
     DEFAULT_MAX_SEQ_LEN,
+    DEFAULT_TINKER_OP_TIMEOUT_S,
     RL_THINK_WEIGHT_DEFAULT,
     TINKER_OAI_BASE_URL,
     _git_commit,
     _normalize_message_for_renderer,
     _prune_old_checkpoints,
     _publish_recovery_pointer,
+    await_tinker_future,
     build_grpo_datums,
     check_rl_think_weight,
     iter_jsonl_rows,
@@ -803,7 +805,7 @@ def _wait_for_tinker_sampler_ready(
         attempt += 1
         try:
             created = create_client_fn()
-            client = created.result() if hasattr(created, 'result') else created
+            client = await_tinker_future(created, timeout_s=float(probe_timeout_s), op_name='create_sampling_client')
             run_probe(client, float(probe_timeout_s))
             print(
                 json.dumps(
@@ -833,6 +835,143 @@ def _wait_for_tinker_sampler_ready(
             if wait_now > 0.0:
                 sleep_fn(wait_now)
             backoff = min(float(max_backoff_s), max(backoff * 2.0, 1.0))
+
+
+def _retry_tinker_op(
+    op_fn: Callable[[], Any],
+    *,
+    timeout_s: float = DEFAULT_TINKER_OP_TIMEOUT_S,
+    op_name: str = 'tinker_op',
+    max_attempts: int = 3,
+    backoff_s: float = 10.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Run an idempotent Tinker RPC future with explicit timeout and bounded retry on transient failures."""
+    last_exc: Exception | None = None
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            return await_tinker_future(op_fn(), timeout_s=float(timeout_s), op_name=op_name)
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+            delay = float(backoff_s) * attempt
+            print(
+                json.dumps(
+                    {
+                        'event': 'tinker_op_retrying',
+                        'op': op_name,
+                        'attempt': attempt,
+                        'max_attempts': attempts,
+                        'backoff_s': round(delay, 1),
+                        'error': f'{type(exc).__name__}: {exc}',
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            if delay > 0.0:
+                sleep_fn(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _execute_tinker_fb_and_optim(
+    tc: Any,
+    chunks: Sequence[Sequence[Any]],
+    *,
+    loss_fn: str,
+    adam_params: Any,
+    step: int,
+    timeout_s: float = DEFAULT_TINKER_OP_TIMEOUT_S,
+    recover_tc_fn: Callable[[], tuple[Any, Any]] | None = None,
+    max_attempts: int = 3,
+    backoff_s: float = 15.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[Any, Any | None, dict[str, Any]]:
+    """Run chunked ``forward_backward`` + ``optim_step`` with explicit timeout and clean state-checkpoint recovery.
+
+    When ``recover_tc_fn`` is provided (only when ``cur_state_path`` matches the exact pre-step weights, e.g.
+    ``--save-state-every 1``), a stalled HTTP/2 connection or transient error rebuilds a fresh ``ServiceClient`` +
+    ``TrainingClient`` from the pre-step checkpoint and replays the full chunk list cleanly with zero double-accumulated
+    gradients.
+    """
+    cur_tc = tc
+    new_sc: Any | None = None
+    attempts = max(1, int(max_attempts)) if recover_tc_fn is not None else 1
+    for attempt in range(1, attempts + 1):
+        chunk_metrics_list: list[dict[str, Any]] = []
+        chunk_weights_list: list[float] = []
+        try:
+            for c_idx, chunk in enumerate(chunks, 1):
+                c_toks = sum(_datum_token_count(d) for d in chunk)
+                fb_chunk = await_tinker_future(
+                    cur_tc.forward_backward(chunk, loss_fn=loss_fn),
+                    timeout_s=float(timeout_s),
+                    op_name=f'forward_backward_step{step}_chunk{c_idx}',
+                )
+                cm = dict(getattr(fb_chunk, 'metrics', None) or {})
+                chunk_metrics_list.append(cm)
+                chunk_weights_list.append(float(max(1, c_toks)))
+                if len(chunks) > 1:
+                    print(
+                        json.dumps(
+                            {
+                                'event': 'tinker_fb_chunk',
+                                'step': step,
+                                'chunk': c_idx,
+                                'chunks': len(chunks),
+                                'chunk_datums': len(chunk),
+                                'chunk_tokens': c_toks,
+                            },
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
+            await_tinker_future(
+                cur_tc.optim_step(adam_params),
+                timeout_s=float(timeout_s),
+                op_name=f'optim_step_step{step}',
+            )
+            fb_metrics = _merge_fb_metrics(chunk_metrics_list, chunk_weights=chunk_weights_list)
+            fb_metrics['fb_chunks'] = len(chunks)
+            return cur_tc, new_sc, fb_metrics
+        except Exception as exc:
+            if recover_tc_fn is None or attempt >= attempts:
+                print(
+                    json.dumps(
+                        {
+                            'event': 'tinker_train_step_failed',
+                            'step': step,
+                            'attempt': attempt,
+                            'recoverable': recover_tc_fn is not None,
+                            'error': f'{type(exc).__name__}: {exc}',
+                        },
+                        sort_keys=True,
+                    ),
+                    flush=True,
+                )
+                raise
+            delay = float(backoff_s) * attempt
+            print(
+                json.dumps(
+                    {
+                        'event': 'tinker_train_client_recovering',
+                        'step': step,
+                        'attempt': attempt,
+                        'max_attempts': attempts,
+                        'backoff_s': round(delay, 1),
+                        'error': f'{type(exc).__name__}: {exc}',
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            if delay > 0.0:
+                sleep_fn(delay)
+            new_sc, cur_tc = recover_tc_fn()
+    raise RuntimeError('unreachable')
 
 
 class TinkerSamplingProxy:
@@ -957,7 +1096,7 @@ class TinkerSamplingProxy:
                 return False
             try:
                 created = refresh_fn()
-                new_client = created.result() if hasattr(created, 'result') else created
+                new_client = await_tinker_future(created, timeout_s=60.0, op_name='refresh_sampling_client')
             except Exception as exc:
                 with self._lock:
                     if client_generation == self._client_generation:
@@ -1002,25 +1141,11 @@ class TinkerSamplingProxy:
             return True
 
     def _await_tinker_future(self, fut: Any, *, timeout_s: float, op_name: str, client_generation: int) -> Any:
-        fut_getter = getattr(fut, 'future', None)
-        wait_target = fut_getter() if callable(fut_getter) else fut
         try:
-            if timeout_s > 0.0 and hasattr(wait_target, 'result'):
-                try:
-                    res = wait_target.result(timeout=timeout_s)
-                except TypeError as exc:
-                    if 'timeout' not in str(exc):
-                        raise
-                    res = wait_target.result()
-            elif hasattr(wait_target, 'result'):
-                res = wait_target.result()
-            else:
-                res = wait_target
-        except TimeoutError as exc:
-            # Never call deprecated fut.cancel() on Tinker APIFuture: it triggers FutureWarning and
-            # cancel-and-resubmit queue thrashing inside Tinker SDK's RetryHandler.
+            res = await_tinker_future(fut, timeout_s=float(timeout_s), op_name=op_name)
+        except TimeoutError:
             self._note_tinker_timeout(client_generation, reason=f'{op_name}_timeout_{timeout_s:.1f}s')
-            raise TimeoutError(f'Tinker {op_name} timed out after {timeout_s:.1f}s') from exc
+            raise
         self._note_tinker_success(client_generation)
         return res
 
@@ -4734,6 +4859,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Reference authored program character budget for program_authoring compactness bonus')
     p.add_argument('--sample-timeout-s', type=float, default=180.0,
                    help='Per-turn Tinker sample() timeout in seconds; returns HTTP 504 cleanly without deprecated cancel/resubmit thrash (0 disables)')
+    p.add_argument('--train-timeout-s', type=float, default=DEFAULT_TINKER_OP_TIMEOUT_S,
+                   help='Per-RPC timeout in seconds for Tinker training/checkpoint futures (forward_backward, optim_step, save_state, save_weights_for_sampler)')
     p.add_argument('--no-retry-empty-step', action='store_true', default=False,
                    help='Opt-out of refreshing SamplingClient and retrying once if a step captures zero model turns')
     p.add_argument('--no-score-decisions', action='store_true', default=False,
@@ -5160,24 +5287,41 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             ),
         }, sort_keys=True), flush=True)
 
+        train_timeout_s = float(getattr(args, 'train_timeout_s', DEFAULT_TINKER_OP_TIMEOUT_S))
         sc = tinker.ServiceClient()
         rc = tinker.RestClient()
         if args.resume_state:
-            tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+            tc = _retry_tinker_op(
+                lambda: sc.create_training_client_from_state_with_optimizer(args.resume_state),
+                timeout_s=train_timeout_s,
+                op_name='create_training_client_from_state',
+            )
         else:
-            tc = sc.create_lora_training_client(
-                base_model=args.base_model,
-                rank=int(args.lora_rank),
-                seed=int(args.seed),
-                train_attn=True,
-                train_mlp=True,
-                train_unembed=True,
-                user_metadata={'project': 'natlang', 'mode': 'online_grpo', 'commit': _git_commit()},
-            ).result()
+            tc = _retry_tinker_op(
+                lambda: sc.create_lora_training_client(
+                    base_model=args.base_model,
+                    rank=int(args.lora_rank),
+                    seed=int(args.seed),
+                    train_attn=True,
+                    train_mlp=True,
+                    train_unembed=True,
+                    user_metadata={'project': 'natlang', 'mode': 'online_grpo', 'commit': _git_commit()},
+                ),
+                timeout_s=train_timeout_s,
+                op_name='create_lora_training_client',
+            )
 
         renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
-        init_sampler_path = tc.save_weights_for_sampler(f'rl-init-step-{int(args.start_step):06d}').result().path
-        sampling_client = sc.create_sampling_client(model_path=init_sampler_path).result()
+        init_sampler_path = _retry_tinker_op(
+            lambda: tc.save_weights_for_sampler(f'rl-init-step-{int(args.start_step):06d}'),
+            timeout_s=train_timeout_s,
+            op_name='init_save_weights_for_sampler',
+        ).path
+        sampling_client = _retry_tinker_op(
+            lambda: sc.create_sampling_client(model_path=init_sampler_path),
+            timeout_s=min(120.0, train_timeout_s),
+            op_name='init_create_sampling_client',
+        )
         prev_samplers, prev_states, prev_milestones = load_persisted_remote_checkpoints(work)
         prev_external_weights, prev_external_path = load_persisted_external_checkpoints(work)
         saved_samplers: list[str] = [p for p in prev_samplers if p != init_sampler_path] + [init_sampler_path]
@@ -5201,7 +5345,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 created = fresh_sc.create_sampling_client(model_path=label)
             else:
                 created = fresh_sc.create_sampling_client(base_model=args.base_model)
-            return created.result() if hasattr(created, 'result') else created
+            return await_tinker_future(created, timeout_s=60.0, op_name='refresh_rl_sampling_client')
 
         proxy = TinkerSamplingProxy(
             sampling_client,
@@ -5495,28 +5639,36 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     max_datums=int(getattr(args, 'fb_chunk_datums', 24)),
                     max_tokens=int(getattr(args, 'fb_chunk_tokens', 200000)),
                 )
-                chunk_metrics_list: list[dict[str, Any]] = []
-                chunk_weights_list: list[float] = []
-                for c_idx, chunk in enumerate(chunks, 1):
-                    c_toks = sum(_datum_token_count(d) for d in chunk)
-                    fb_chunk = tc.forward_backward(chunk, loss_fn=args.loss_fn).result()
-                    cm = dict(getattr(fb_chunk, 'metrics', None) or {})
-                    chunk_metrics_list.append(cm)
-                    chunk_weights_list.append(float(max(1, c_toks)))
-                    if len(chunks) > 1:
-                        print(json.dumps({
-                            'event': 'tinker_fb_chunk',
-                            'step': step,
-                            'chunk': c_idx,
-                            'chunks': len(chunks),
-                            'chunk_datums': len(chunk),
-                            'chunk_tokens': c_toks,
-                        }, sort_keys=True), flush=True)
-                tc.optim_step(
-                    tinker.AdamParams(learning_rate=float(args.lr), grad_clip_norm=float(args.grad_clip_norm))
-                ).result()
-                fb_metrics = _merge_fb_metrics(chunk_metrics_list, chunk_weights=chunk_weights_list)
-                fb_metrics['fb_chunks'] = len(chunks)
+                can_recover_tc = bool(cur_state_path and last_state_step == last_updated_step)
+                recover_tc_fn: Callable[[], tuple[Any, Any]] | None = None
+                if can_recover_tc:
+                    _state_to_recover = str(cur_state_path)
+
+                    def _recover_tc() -> tuple[Any, Any]:
+                        fresh_sc = tinker.ServiceClient()
+                        fresh_tc = await_tinker_future(
+                            fresh_sc.create_training_client_from_state_with_optimizer(_state_to_recover),
+                            timeout_s=train_timeout_s,
+                            op_name='recover_training_client_from_state',
+                        )
+                        return fresh_sc, fresh_tc
+
+                    recover_tc_fn = _recover_tc
+
+                tc, recovered_sc, fb_metrics = _execute_tinker_fb_and_optim(
+                    tc,
+                    chunks,
+                    loss_fn=str(args.loss_fn),
+                    adam_params=tinker.AdamParams(
+                        learning_rate=float(args.lr),
+                        grad_clip_norm=float(args.grad_clip_norm),
+                    ),
+                    step=step,
+                    timeout_s=train_timeout_s,
+                    recover_tc_fn=recover_tc_fn,
+                )
+                if recovered_sc is not None:
+                    sc = recovered_sc
                 updated = True
                 last_updated_step = step
                 last_updated_sched_state = scheduler.state_dict(step=step)
@@ -5525,21 +5677,43 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 # Retain milestone samplers (at save_state_every steps) on the slower state retention cadence
                 # so held-out champion evaluations never lose their sampler weights mid-run.
                 is_state_milestone = int(args.save_state_every) > 0 and step % int(args.save_state_every) == 0
-                cur_sampler_path = tc.save_weights_for_sampler(f'rl-step-{step:06d}').result().path
+                cur_sampler_path = _retry_tinker_op(
+                    lambda: tc.save_weights_for_sampler(f'rl-step-{step:06d}'),
+                    timeout_s=train_timeout_s,
+                    op_name=f'save_weights_for_sampler_step{step}',
+                ).path
                 if is_state_milestone:
                     saved_milestone_samplers.append(cur_sampler_path)
                 else:
                     saved_samplers.append(cur_sampler_path)
-                new_client = sc.create_sampling_client(model_path=cur_sampler_path).result()
+
+                def _create_step_sampler() -> Any:
+                    fresh_sc = tinker.ServiceClient()
+                    return fresh_sc.create_sampling_client(model_path=cur_sampler_path)
+
+                new_client = _retry_tinker_op(
+                    _create_step_sampler,
+                    timeout_s=min(120.0, train_timeout_s),
+                    op_name=f'create_sampling_client_step{step}',
+                )
                 proxy.set_sampling_client(new_client, model_label=cur_sampler_path)
 
                 if is_state_milestone:
-                    cur_state_path = tc.save_state(f'rl-state-{step:06d}').result().path
+                    cur_state_path = _retry_tinker_op(
+                        lambda: tc.save_state(f'rl-state-{step:06d}'),
+                        timeout_s=train_timeout_s,
+                        op_name=f'save_state_step{step}',
+                    ).path
                     last_state_step = step
                     saved_states.append(cur_state_path)
                     if bool(getattr(args, 'save_external_milestones', True)) and hasattr(tc, 'save_weights_external'):
                         try:
-                            cur_external_path = tc.save_weights_external(f'rl-external-{step:06d}').result().path
+                            cur_external_path = _retry_tinker_op(
+                                lambda: tc.save_weights_external(f'rl-external-{step:06d}'),
+                                timeout_s=train_timeout_s,
+                                op_name=f'save_weights_external_step{step}',
+                                max_attempts=2,
+                            ).path
                             saved_external_weights.append(cur_external_path)
                             if int(args.keep_checkpoints) >= 0:
                                 _prune_old_checkpoints(rc, saved_external_weights, keep=int(args.keep_checkpoints))
@@ -5593,7 +5767,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             print(json.dumps(rec, sort_keys=True), flush=True)
 
         if int(args.save_state_every) > 0 and last_updated_step > last_state_step:
-            cur_state_path = tc.save_state(f'rl-state-{last_updated_step:06d}').result().path
+            cur_state_path = _retry_tinker_op(
+                lambda: tc.save_state(f'rl-state-{last_updated_step:06d}'),
+                timeout_s=train_timeout_s,
+                op_name=f'final_save_state_step{last_updated_step}',
+            ).path
             last_state_step = last_updated_step
             saved_states.append(cur_state_path)
             if last_updated_sched_state is not None:

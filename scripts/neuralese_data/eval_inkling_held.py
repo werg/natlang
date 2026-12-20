@@ -177,6 +177,7 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
     cases_path = out_dir / 'cases.jsonl'
     cases_path.write_text('\n'.join(raw_tasks) + '\n', encoding='utf-8')
 
+    from tinker_natlang import await_tinker_future
     api_key = load_tinker_api_key(args.key_file)
     service_client = tinker.ServiceClient(api_key=api_key)
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(service_client, args.base_model)
@@ -184,8 +185,12 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
     effective_sampler_path: str | None = args.sampler_path
     if args.state_path:
         tc_or_fut = service_client.create_training_client_from_state(args.state_path)
-        tc = tc_or_fut.result() if hasattr(tc_or_fut, 'result') else tc_or_fut
-        temp_sampler_path = tc.save_weights_for_sampler(f'eval-held-{int(time.time())}').result().path
+        tc = await_tinker_future(tc_or_fut, timeout_s=180.0, op_name='create_training_client_from_state')
+        temp_sampler_path = await_tinker_future(
+            tc.save_weights_for_sampler(f'eval-held-{int(time.time())}'),
+            timeout_s=180.0,
+            op_name='save_weights_for_sampler',
+        ).path
         effective_sampler_path = temp_sampler_path
         sampling_client = service_client.create_sampling_client(model_path=effective_sampler_path)
         model_label = args.model_label or args.state_path
@@ -196,8 +201,7 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
         sampling_client = service_client.create_sampling_client(base_model=args.base_model)
         model_label = args.model_label or args.base_model
 
-    if hasattr(sampling_client, 'result'):
-        sampling_client = sampling_client.result()
+    sampling_client = await_tinker_future(sampling_client, timeout_s=120.0, op_name='create_sampling_client')
 
     def _refresh_eval_sampling_client():
         fresh_sc = tinker.ServiceClient(api_key=api_key)
@@ -205,7 +209,7 @@ def run_held_eval(args: argparse.Namespace) -> dict[str, Any]:
             created = fresh_sc.create_sampling_client(model_path=effective_sampler_path)
         else:
             created = fresh_sc.create_sampling_client(base_model=args.base_model)
-        return created.result() if hasattr(created, 'result') else created
+        return await_tinker_future(created, timeout_s=60.0, op_name='refresh_eval_sampling_client')
 
     proxy = TinkerSamplingProxy(
         sampling_client,

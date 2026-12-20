@@ -671,7 +671,15 @@ def score_rows_with_tinker(
     def _drain_one() -> None:
         nonlocal scored_count
         row_idx, opt_idx, n_toks, fut = queue.pop(0)
-        lp_seq = fut.result() if hasattr(fut, 'result') else fut
+        if hasattr(fut, 'result'):
+            try:
+                lp_seq = fut.result(timeout=180.0)
+            except TypeError as exc:
+                if 'timeout' not in str(exc):
+                    raise
+                lp_seq = fut.result()
+        else:
+            lp_seq = fut
         tail = [float(x) for x in lp_seq[-n_toks:] if x is not None]
         if len(tail) != n_toks:
             raise RuntimeError(
@@ -775,7 +783,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             model_path=args.tinker_model_path,
             base_model=None if args.tinker_model_path else (args.tinker_base_model or TINKER_FREE_MODEL),
         )
-        sampling_client = sampler_fut.result() if hasattr(sampler_fut, 'result') else sampler_fut
+        if hasattr(sampler_fut, 'result'):
+            try:
+                sampling_client = sampler_fut.result(timeout=120.0)
+            except TypeError as exc:
+                if 'timeout' not in str(exc):
+                    raise
+                sampling_client = sampler_fut.result()
+        else:
+            sampling_client = sampler_fut
         teacher_name = str(args.tinker_model_path or args.tinker_base_model or TINKER_FREE_MODEL)
         renderer, tokenizer = load_tinker_renderer_and_tokenizer(sampling_client, args.tinker_base_model or teacher_name)
         scored = score_rows_with_tinker(

@@ -46,8 +46,36 @@ from score_decision_teacher import (  # noqa: E402
 
 TINKER_OAI_BASE_URL = 'https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1'
 DEFAULT_MAX_SEQ_LEN = 61440  # Safely below the 65,536-token free-tier context cap.
+DEFAULT_TINKER_OP_TIMEOUT_S = 300.0  # Upper bound for any Tinker RPC future wait (prevents infinite HTTP/2 hangs).
 _THINK_CLOSE_MARKERS = ('</think>', '<|/think|>', '</thought>')
 RL_THINK_WEIGHT_DEFAULT = 0.20
+
+
+def await_tinker_future(
+    fut: Any,
+    *,
+    timeout_s: float = DEFAULT_TINKER_OP_TIMEOUT_S,
+    op_name: str = 'tinker_op',
+) -> Any:
+    """Wait on a Tinker APIFuture / Future with an explicit timeout so stale HTTP/2 sockets never hang forever.
+
+    Never calls deprecated ``fut.cancel()`` on timeout, avoiding SDK cancel-and-resubmit thrash.
+    """
+    fut_getter = getattr(fut, 'future', None)
+    wait_target = fut_getter() if callable(fut_getter) else fut
+    if not hasattr(wait_target, 'result'):
+        return wait_target
+    try:
+        if float(timeout_s) > 0.0:
+            try:
+                return wait_target.result(timeout=float(timeout_s))
+            except TypeError as exc:
+                if 'timeout' not in str(exc):
+                    raise
+                return wait_target.result()
+        return wait_target.result()
+    except TimeoutError as exc:
+        raise TimeoutError(f'Tinker {op_name} timed out after {float(timeout_s):.1f}s') from exc
 
 
 def check_rl_think_weight(value: float) -> float:
@@ -900,18 +928,18 @@ def cmd_check(args: argparse.Namespace) -> dict[str, Any]:
 
     os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
     rc = tinker.RestClient()
-    who = rc.whoami().result()
-    caps = rc.get_server_capabilities().result()
+    who = await_tinker_future(rc.whoami(), timeout_s=60.0, op_name='whoami')
+    caps = await_tinker_future(rc.get_server_capabilities(), timeout_s=60.0, op_name='get_server_capabilities')
     models = [getattr(m, 'model_name', str(m)) for m in getattr(caps, 'supported_models', [])]
     inkling = [m for m in models if 'inkling' in m.lower() or ':free' in m.lower()]
 
     smoke: dict[str, Any] | None = None
     if args.smoke:
         sc = tinker.ServiceClient()
-        sampler = sc.create_sampling_client(base_model=args.base_model).result()
+        sampler = await_tinker_future(sc.create_sampling_client(base_model=args.base_model), timeout_s=60.0, op_name='create_sampling_client')
         renderer, tok = load_tinker_renderer_and_tokenizer(sampler, args.base_model)
         ids = _encode_tinker_text(tok, 'Hello world')
-        lps = sampler.compute_logprobs(tinker.ModelInput.from_ints(ids), prompt_logprobs_last_n=1).result()
+        lps = await_tinker_future(sampler.compute_logprobs(tinker.ModelInput.from_ints(ids), prompt_logprobs_last_n=1), timeout_s=60.0, op_name='compute_logprobs')
         smoke = {
             'base_model': args.base_model,
             'renderer': type(renderer).__name__ if renderer is not None else None,
@@ -967,8 +995,7 @@ def _prune_old_checkpoints(
         old_path = history.pop(0)
         try:
             fut = rest_client.delete_checkpoint_from_tinker_path(old_path)
-            if hasattr(fut, 'result'):
-                fut.result()
+            await_tinker_future(fut, timeout_s=60.0, op_name='delete_checkpoint')
             deleted.append(old_path)
         except Exception:
             pass
@@ -1016,9 +1043,9 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
     sc = tinker.ServiceClient()
     rc = tinker.RestClient()
     if args.resume_state:
-        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+        tc = await_tinker_future(sc.create_training_client_from_state_with_optimizer(args.resume_state), op_name='create_training_client_from_state')
     else:
-        tc = sc.create_lora_training_client(
+        tc = await_tinker_future(sc.create_lora_training_client(
             base_model=args.base_model,
             rank=int(args.lora_rank),
             seed=int(args.seed),
@@ -1026,7 +1053,7 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
             train_mlp=True,
             train_unembed=bool(args.train_unembed),
             user_metadata={'project': 'natlang', 'mode': 'sft', 'commit': _git_commit()},
-        ).result()
+        ), op_name='create_lora_training_client')
 
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
     raw_stream = iter_jsonl_rows(args.data)
@@ -1053,8 +1080,8 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
 
     def _save_checkpoint(tag: str) -> tuple[str, str, list[str]]:
         nonlocal last_sampler_path, last_state_path
-        last_sampler_path = tc.save_weights_for_sampler(f'sft-{tag}').result().path
-        last_state_path = tc.save_state(f'sft-state-{tag}').result().path
+        last_sampler_path = await_tinker_future(tc.save_weights_for_sampler(f'sft-{tag}'), op_name='save_weights_for_sampler').path
+        last_state_path = await_tinker_future(tc.save_state(f'sft-state-{tag}'), op_name='save_state').path
         saved_samplers.append(last_sampler_path)
         saved_states.append(last_state_path)
         pruned = _publish_recovery_pointer(latest_path, {
@@ -1081,8 +1108,8 @@ def cmd_sft(args: argparse.Namespace) -> dict[str, Any]:
                 grad_clip_norm=float(args.grad_clip_norm),
             )
         )
-        fb = fb_fut.result()
-        opt_fut.result()
+        fb = await_tinker_future(fb_fut, op_name='forward_backward')
+        await_tinker_future(opt_fut, op_name='optim_step')
         total_trained += len(step_batch)
         metrics = dict(getattr(fb, 'metrics', None) or {})
         loss_sum = metrics.get('loss:sum')
@@ -1182,9 +1209,9 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
 
     sc = tinker.ServiceClient()
     if args.resume_state:
-        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+        tc = await_tinker_future(sc.create_training_client_from_state_with_optimizer(args.resume_state), op_name='create_training_client_from_state')
     else:
-        tc = sc.create_lora_training_client(
+        tc = await_tinker_future(sc.create_lora_training_client(
             base_model=args.base_model,
             rank=int(args.lora_rank),
             seed=int(args.seed),
@@ -1192,7 +1219,7 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
             train_mlp=True,
             train_unembed=bool(args.train_unembed),
             user_metadata={'project': 'natlang', 'mode': 'grpo', 'commit': _git_commit()},
-        ).result()
+        ), op_name='create_lora_training_client')
 
     _renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, args.base_model)
     datums, stats = build_grpo_datums(
@@ -1219,14 +1246,14 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
             break
         step += 1
         chunk = datums[offset:offset + bs]
-        fb = tc.forward_backward(chunk, loss_fn=args.loss_fn).result()
-        tc.optim_step(
+        fb = await_tinker_future(tc.forward_backward(chunk, loss_fn=args.loss_fn), op_name='forward_backward')
+        await_tinker_future(tc.optim_step(
             tinker.AdamParams(
                 learning_rate=float(args.lr),
                 weight_decay=float(args.weight_decay),
                 grad_clip_norm=float(args.grad_clip_norm),
             )
-        ).result()
+        ), op_name='optim_step')
         rec: dict[str, Any] = {
             'event': 'tinker_grpo_step',
             'step': step,
@@ -1239,8 +1266,8 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
             fh.write(json.dumps(rec, sort_keys=True) + '\n')
         print(json.dumps(rec, sort_keys=True), flush=True)
 
-    last_sampler_path = tc.save_weights_for_sampler(f'grpo-step-{step:06d}').result().path
-    last_state_path = tc.save_state(f'grpo-state-{step:06d}').result().path
+    last_sampler_path = await_tinker_future(tc.save_weights_for_sampler(f'grpo-step-{step:06d}'), op_name='save_weights_for_sampler').path
+    last_state_path = await_tinker_future(tc.save_state(f'grpo-state-{step:06d}'), op_name='save_state').path
     latest_path.write_text(json.dumps({
         'mode': 'grpo',
         'base_model': args.base_model,
@@ -1309,18 +1336,17 @@ def cmd_export(args: argparse.Namespace) -> dict[str, Any]:
         if not args.state_path:
             raise ValueError('Specify either --external-path or --state-path')
         sc = tinker.ServiceClient()
-        tc = sc.create_training_client_from_state(args.state_path).result()
-        external_path = tc.save_weights_external(args.export_name).result().path
+        tc = await_tinker_future(sc.create_training_client_from_state(args.state_path), op_name='create_training_client_from_state')
+        external_path = await_tinker_future(tc.save_weights_external(args.export_name), op_name='save_weights_external').path
         created_remote = True
 
-    resp = rc.get_external_weights_urls(external_path).result()
+    resp = await_tinker_future(rc.get_external_weights_urls(external_path), timeout_s=60.0, op_name='get_external_weights_urls')
     files = download_external_weights(resp.urls, args.out_dir)
     remote_deleted = False
     if created_remote and not bool(getattr(args, 'keep_remote_export', False)):
         try:
             fut = rc.delete_checkpoint_from_tinker_path(external_path)
-            if hasattr(fut, 'result'):
-                fut.result()
+            await_tinker_future(fut, timeout_s=60.0, op_name='delete_checkpoint')
             remote_deleted = True
         except Exception:
             remote_deleted = False

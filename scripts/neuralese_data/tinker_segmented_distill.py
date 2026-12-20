@@ -430,11 +430,14 @@ def run_two_pass_tinker_step(
     if ce_datums:
         futs.append(('ce', training_client.forward_backward(list(ce_datums), loss_fn='cross_entropy')))
     for name, fut in futs:
-        res = fut.result()
+        res = _await_result(fut, 300.0)
         metrics[f'{name}_metrics'] = dict(getattr(res, 'metrics', None) or {})
-    training_client.optim_step(
-        tinker_mod.AdamParams(learning_rate=float(lr), grad_clip_norm=float(grad_clip_norm))
-    ).result()
+    _await_result(
+        training_client.optim_step(
+            tinker_mod.AdamParams(learning_rate=float(lr), grad_clip_norm=float(grad_clip_norm))
+        ),
+        300.0,
+    )
     metrics['updated'] = True
     return metrics
 
@@ -675,8 +678,7 @@ def run_segmented_distill_loop(
             return
         try:
             fut = rest_client.delete_checkpoint_from_tinker_path(old_path)
-            if hasattr(fut, 'result'):
-                fut.result()
+            _await_result(fut, 60.0)
         except Exception:
             pass
     cur_sampler = sampling_client
@@ -719,7 +721,7 @@ def run_segmented_distill_loop(
         if int(save_every) <= 0 or last_updated_step <= last_saved_state_step:
             return None
         st_fut = training_client.save_state(f'seg-state-{last_updated_step:06d}')
-        final_path = (st_fut.result() if hasattr(st_fut, 'result') else st_fut).path
+        final_path = _await_result(st_fut, 300.0).path
         last_saved_state_step = last_updated_step
         if prev_state_path and prev_state_path != final_path:
             _prune(prev_state_path)
@@ -816,15 +818,15 @@ def run_segmented_distill_loop(
         if step_res['updated']:
             last_updated_step = step
             s_fut = training_client.save_weights_for_sampler(f'seg-step-{step:06d}')
-            sampler_path = (s_fut.result() if hasattr(s_fut, 'result') else s_fut).path
+            sampler_path = _await_result(s_fut, 300.0).path
             c_fut = service_client.create_sampling_client(model_path=sampler_path)
-            cur_sampler = c_fut.result() if hasattr(c_fut, 'result') else c_fut
+            cur_sampler = _await_result(c_fut, 120.0)
             if prev_sampler_path and prev_sampler_path != sampler_path:
                 _prune(prev_sampler_path)
             prev_sampler_path = sampler_path
             if int(save_every) > 0 and (step % int(save_every) == 0 or step == int(steps)):
                 st_fut = training_client.save_state(f'seg-state-{step:06d}')
-                state_path = (st_fut.result() if hasattr(st_fut, 'result') else st_fut).path
+                state_path = _await_result(st_fut, 300.0).path
                 last_saved_state_step = step
                 if prev_state_path and prev_state_path != state_path:
                     _prune(prev_state_path)
@@ -975,14 +977,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception:
         rc = None
     if args.resume_state:
-        tc = sc.create_training_client_from_state_with_optimizer(args.resume_state).result()
+        tc = _await_result(sc.create_training_client_from_state_with_optimizer(args.resume_state), 300.0)
     else:
-        tc = sc.create_lora_training_client(base_model=model_id).result()
+        tc = _await_result(sc.create_lora_training_client(base_model=model_id), 300.0)
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(tc, model_id)
     if renderer is None:
         raise ValueError('Live segmented distillation requires an Inkling renderer')
-    init_sampler_path = tc.save_weights_for_sampler('seg-step-000000').result().path
-    sampler = sc.create_sampling_client(model_path=init_sampler_path).result()
+    init_sampler_path = _await_result(tc.save_weights_for_sampler('seg-step-000000'), 300.0).path
+    sampler = _await_result(sc.create_sampling_client(model_path=init_sampler_path), 120.0)
     hist = run_segmented_distill_loop(
         segs,
         training_client=tc,

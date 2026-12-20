@@ -23,7 +23,7 @@ for extra in (REPO_ROOT / 'training' / 'neuralese', REPO_ROOT / 'scripts' / 'neu
         sys.path.insert(0, s)
 
 from score_decision_teacher import load_tinker_api_key, load_tinker_renderer_and_tokenizer
-from tinker_natlang import TINKER_FREE_MODEL
+from tinker_natlang import TINKER_FREE_MODEL, await_tinker_future
 from tinker_rl_loop import TinkerSamplingProxy
 
 
@@ -54,7 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             created_client = fresh_sc.create_sampling_client(model_path=args.sampler_path)
         else:
             created_client = fresh_sc.create_sampling_client(base_model=args.base_model)
-        return created_client.result() if hasattr(created_client, 'result') else created_client
+        return await_tinker_future(created_client, timeout_s=60.0, op_name='create_sampling_client')
 
     sampling_client = _create_sampling_client()
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(sampling_client, args.base_model)

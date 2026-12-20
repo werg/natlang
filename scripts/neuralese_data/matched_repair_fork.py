@@ -2855,12 +2855,14 @@ def make_tinker_inkling_chat_fn(
         os.environ['TINKER_API_KEY'] = load_tinker_api_key(key_file)
 
         def _create_repair_sampling_client() -> Any:
+            from tinker_natlang import await_tinker_future
+
             fresh_sc = tinker.ServiceClient()
             fut = fresh_sc.create_sampling_client(
                 model_path=sampler_path,
                 base_model=None if sampler_path else eff_base,
             )
-            return fut.result() if hasattr(fut, 'result') else fut
+            return await_tinker_future(fut, timeout_s=60.0, op_name='create_repair_sampling_client')
 
         sampling_client = _create_repair_sampling_client()
         refresh_client_fn = _create_repair_sampling_client
