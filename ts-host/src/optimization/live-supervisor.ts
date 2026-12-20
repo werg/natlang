@@ -40,6 +40,12 @@ import type { CrispTraceCase } from '../tune/crisp-promote.js';
 import type { DecisionCalibrationSample } from '../tune/decision-compile.js';
 import { filterExperiencesForSite, inferSiteIdFromRequest, injectSystemAddendum } from './methods.js';
 import {
+  PerCallPackageAdapterRouter,
+  wrapDriverWithPackageMoERouting,
+  type PackageMoERoute,
+  type SoftPromptConfig,
+} from '../calls/moe-routing.js';
+import {
   createHttpKBOverlayClient,
   createLocalTransactionalKB,
   createSupervisorWorkbench,
@@ -50,7 +56,10 @@ import {
   type ProjectCheckSummary,
   type SupervisorDevCase,
   type SupervisorKBClient,
+  type SupervisorWeightFitRequest,
+  type SupervisorWeightFitter,
 } from './supervisor-workbench.js';
+import { tuneProgram, type TuneOptions, type TuneReport } from '../tune/pipeline.js';
 
 export type LiveCaseScoreInput<I = unknown, E = unknown> = {
   testCase: SupervisorDevCase<I, E>;
@@ -104,6 +113,16 @@ export type LiveSupervisorOptions<I = unknown, E = unknown> = {
   constrained?: boolean;
   /** Accept the proposal into `folder` when checks pass, no critical violations remain, and dev passes > 0 (default true). */
   acceptIfValid?: boolean;
+  /** Optional native LoRA / soft-prompt tuning options automatically registered as `compile.fitWeights`. */
+  tuneOptions?: TuneOptions;
+  /** Optional override runner for `tuneOptions` (defaults to `tuneProgram`). */
+  runTune?: (opts: TuneOptions) => Promise<TuneReport>;
+  /** Optional custom weight-fitting callback registered as `compile.fitWeights`. */
+  fitWeights?: SupervisorWeightFitter;
+  /** Optional initial per-package MoE adapter routes attached to the local executor per call. */
+  packageRoutes?: readonly PackageMoERoute[];
+  /** Optional trained soft prompts attached to the local executor via normal API config (no env vars). */
+  softPrompts?: SoftPromptConfig;
 };
 
 export type LiveSupervisorResult = {
@@ -470,12 +489,46 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
     };
   };
 
+  const moeRouter = new PerCallPackageAdapterRouter({
+    ...(options.packageRoutes?.length ? { routes: options.packageRoutes } : {}),
+    ...(options.softPrompts ? { softPrompts: options.softPrompts } : {}),
+  });
+  const routedExecutorDriver =
+    options.packageRoutes?.length || options.softPrompts || options.fitWeights || options.tuneOptions
+      ? wrapDriverWithPackageMoERouting(options.executorDriver, moeRouter)
+      : options.executorDriver;
+
+  const resolvedWeightFitter: SupervisorWeightFitter | undefined =
+    options.fitWeights ??
+    (options.tuneOptions
+      ? async ({ request }) => {
+          const report = await (options.runTune ?? tuneProgram)({ ...options.tuneOptions!, activate: false });
+          if (!report.release || report.reason || !report.validation) {
+            return {
+              fitted: false,
+              packageId: request.packageId?.trim() || 'default',
+              adapters: [],
+              releaseDigest: '',
+              reason: report.reason ?? 'native tune did not produce a validated release',
+            };
+          }
+          return {
+            fitted: true,
+            packageId: request.packageId?.trim() || 'default',
+            adapters: [{ id: report.release, scale: 1.0 }],
+            ...(request.softPrompts ? { softPrompts: request.softPrompts } : {}),
+            releaseDigest: report.release,
+          };
+        }
+      : undefined);
+
   const wb = createSupervisorWorkbench<I, E>({
     devCases: options.devCases,
     executorId: options.executorId ?? 'local-executor',
     baselineTokensPerCase: options.baselineTokensPerCase,
     kb: kbClient,
     diagnoseCausal: options.diagnoseCausal ?? defaultDiagnoseCausal,
+    ...(resolvedWeightFitter ? { fitWeights: resolvedWeightFitter } : {}),
     checkFolder: (snap) =>
       checkVirtualAppFolder(snap, {
         entry: options.entry,
@@ -625,13 +678,13 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
         return effectiveScores;
       };
 
-      const meteredExecutor = wrapDriver(options.executorDriver, {
+      const meteredExecutor = wrapDriver(routedExecutorDriver, {
         turn: async (req: ModelTurnRequest, signal?: AbortSignal): Promise<ModelTurn> => {
           modelCalls++;
           const siteId = resolveStableSiteId(req);
           const kbInfo = await prepareKbInjection(siteId);
           const nextReq: ModelTurnRequest = kbInfo.addendum ? injectSystemAddendum(req, kbInfo.addendum) : req;
-          const reply = await options.executorDriver(nextReq, signal);
+          const reply = await routedExecutorDriver(nextReq, signal);
           const hasReportedUsage =
             (typeof reply.prompt_tokens === 'number' && Number.isFinite(reply.prompt_tokens)) ||
             (typeof reply.completion_tokens === 'number' && Number.isFinite(reply.completion_tokens));
@@ -1089,6 +1142,24 @@ export async function runLiveSupervisorOnApp<I = unknown, E = unknown>(
           draftFolder?: Folder | FolderHandle,
         ) => wb.compile.promoteCrisp((draftFolder ?? activeDraftFolder) as Folder, opts),
         promoteCrispFromRun,
+        fitWeights: async (
+          opts: SupervisorWeightFitRequest = {},
+          draftFolder?: Folder | FolderHandle,
+        ) => {
+          const res = await wb.compile.fitWeights((draftFolder ?? activeDraftFolder) as Folder, opts);
+          if (res.fitted && (res.adapters.length || res.softPrompts)) {
+            moeRouter.registerPackage({
+              packageId: res.packageId,
+              adapters: res.adapters,
+              ...(res.softPrompts ? { softPrompts: res.softPrompts } : {}),
+              ...(opts.sites?.length ? { sites: opts.sites } : {}),
+            });
+            if (!opts.sites?.length) {
+              moeRouter.setDefaultPackage(res.packageId);
+            }
+          }
+          return res;
+        },
         artifacts: () => wb.compile.artifacts(),
         paretoDiff: () => wb.compile.paretoDiff(),
       },

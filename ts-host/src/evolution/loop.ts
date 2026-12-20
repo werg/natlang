@@ -27,10 +27,14 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import {
   DockerSandboxEnvironment,
   GitWorktreeEnvironment,
+  HARDENED_GIT_FLAGS,
+  scrubGitHooks,
   type EnvironmentVerifierResult,
   type ResettableEnvironment,
   type SecurityPolicy,
 } from '../environments/index.js';
+import { loadCallableFolder, type ItemRecord, type ModuleRecord } from '../runtime/loader.js';
+import { nodeSourceFiles } from '../runtime/node-source-files.js';
 import { checkProject } from '../compiler/node-project.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
 import { isTaskDiaryNoise, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
@@ -228,9 +232,27 @@ export function normalizeVerifierCommand(command: string | readonly string[] | u
   return String(command);
 }
 
+let cachedDockerAvailable: boolean | undefined;
+function isDockerDaemonAvailable(): boolean {
+  if (cachedDockerAvailable !== undefined) return cachedDockerAvailable;
+  try {
+    execFileSync('docker', ['info', '--format', '{{.ServerVersion}}'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3_000,
+    });
+    cachedDockerAvailable = true;
+  } catch {
+    cachedDockerAvailable = false;
+  }
+  return cachedDockerAvailable;
+}
+
 export async function createTaskEnvironment(task: DomainTaskSpec): Promise<ResettableEnvironment> {
   const verifierCommand = normalizeVerifierCommand(task.verifierCommand);
-  if (task.sandbox === 'docker') {
+  const useDocker =
+    task.sandbox === 'docker'
+    || (task.sandbox === undefined && Boolean(task.dockerImage) && isDockerDaemonAvailable());
+  if (useDocker) {
     return DockerSandboxEnvironment.create({
       id: task.id,
       sourceDir: task.sourceDir,
@@ -254,10 +276,18 @@ export async function createTaskEnvironment(task: DomainTaskSpec): Promise<Reset
 
 function readGitProvenance(dir: string): { codeRevision?: string; codeDirty?: boolean } {
   try {
-    const rev = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] })
+    const rev = execFileSync('git', [...HARDENED_GIT_FLAGS, 'rev-parse', 'HEAD'], {
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' },
+    })
       .toString('utf8')
       .trim();
-    const status = execFileSync('git', ['status', '--porcelain'], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] })
+    const status = execFileSync('git', [...HARDENED_GIT_FLAGS, 'status', '--porcelain'], {
+      cwd: dir,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' },
+    })
       .toString('utf8')
       .trim();
     return { codeRevision: rev, codeDirty: status.length > 0 };
@@ -268,10 +298,12 @@ function readGitProvenance(dir: string): { codeRevision?: string; codeDirty?: bo
 
 function captureWorkspaceDiff(workspaceRoot: string): string | undefined {
   try {
-    const out = execFileSync('git', ['diff', '--no-color'], {
+    scrubGitHooks(workspaceRoot);
+    const out = execFileSync('git', [...HARDENED_GIT_FLAGS, 'diff', '--no-ext-diff', '--no-textconv', '--no-color'], {
       cwd: workspaceRoot,
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 1024 * 1024,
+      env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' },
     }).toString('utf8');
     return out.trim() ? out.slice(0, 16_000) : undefined;
   } catch {
@@ -444,12 +476,108 @@ function extractSuccessKbLesson(options: {
   return { scope, text };
 }
 
+const KNOWN_BUILTIN_CAMEL_CALLS = new Set([
+  // NatLang sandbox / runtime / eval APIs
+  'writeFile', 'readFile', 'listFiles', 'editFile', 'patchFile', 'sliceOutput', 'searchOutput',
+  'readSkill', 'spawnInspector', 'askBatch', 'compressOutput', 'iterateOn', 'withMeasure', 'withLimit',
+  'readText', 'writeText', 'checkDomain', 'scaffoldPackage', 'recordOutcome', 'curateWithCanaryGuard',
+  'returnResult', 'compactHistory', 'readPage', 'readCode',
+  // Standard JS/TS / Node / Python camelCase methods & helpers
+  'toString', 'valueOf', 'hasOwnProperty', 'startsWith', 'endsWith', 'indexOf', 'lastIndexOf',
+  'toLowerCase', 'toUpperCase', 'charAt', 'charCodeAt', 'slice', 'splice', 'concat', 'forEach',
+  'flatMap', 'findIndex', 'isArray', 'fromEntries', 'defineProperty', 'getPrototypeOf', 'setTimeout',
+  'clearTimeout', 'setInterval', 'clearInterval', 'parseInt', 'parseFloat', 'isFinite', 'isNaN',
+  'encodeURIComponent', 'decodeURIComponent', 'readFileSync', 'writeFileSync', 'existsSync', 'mkdirSync',
+  'readdirSync', 'rmSync', 'chmodSync', 'execFileSync', 'toFixed', 'toISOString', 'getTime',
+]);
+
+/** Collect all real exported function/module names from `.ts` and `.nl` files in a package (and optional domain kernel). */
+export function collectPackageExportedHelpers(dirAbs: string): Set<string> {
+  const out = new Set<string>();
+  if (!existsSync(dirAbs)) return out;
+  const collectItems = (items: Record<string, ItemRecord>) => {
+    for (const [name, item] of Object.entries(items)) {
+      out.add(name);
+      if (item.kind === 'module') {
+        const mod = item as ModuleRecord;
+        for (const expName of Object.keys(mod.exports ?? {})) {
+          if (expName !== 'default') out.add(expName);
+        }
+        if (mod.codebase) collectItems(mod.codebase);
+      } else if (item.kind === 'natlang' || item.kind === 'namespace') {
+        if (item.codebase) collectItems(item.codebase);
+      }
+    }
+  };
+  try {
+    collectItems(loadCallableFolder(dirAbs, nodeSourceFiles(dirAbs)));
+  } catch {
+    // Fallback: regex scan exported `.ts` function names and `.nl` basenames if package fails full load.
+    try {
+      for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (entry.name.endsWith('.nl')) {
+          out.add(entry.name.slice(0, -3));
+        } else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts')) {
+          out.add(entry.name.slice(0, -3));
+          const src = readFileSync(join(dirAbs, entry.name), 'utf8');
+          for (const m of src.matchAll(/\bexport\s+(?:async\s+)?(?:function|const|let|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+            if (m[1]) out.add(m[1]);
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return out;
+}
+
+/**
+ * Hygiene gate for graduating a KB lesson into a durable `SKILL.md` playbook.
+ * Rejects raw task solution code, hardcoded task-specific paths, and calls to camelCase helper
+ * functions that do not actually exist in the target package's `.ts`/`.nl` exports.
+ */
+export function checkLessonGraduationHygiene(
+  text: string,
+  exportedHelpers?: ReadonlySet<string>,
+): { ok: true } | { ok: false; reason: string } {
+  const trimmed = text.trim();
+  if (!trimmed) return { ok: false, reason: 'empty lesson text' };
+  // 1. Reject raw task solution code & code blocks
+  if (/```/.test(trimmed)) {
+    return { ok: false, reason: 'contains fenced code block' };
+  }
+  if (/\bdef\s+__init__\s*\(|\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|\bclass\s+[A-Za-z_]\w*\s*(?:\([^)]*\))?\s*:|\bfunction\s+[A-Za-z_]\w*\s*\([^)]*\)\s*\{/.test(trimmed)) {
+    return { ok: false, reason: 'contains raw task solution function/class definition' };
+  }
+  if (/(?:;\s*){4,}/.test(trimmed) || /\bfor\s+[\w_]+\s+in\s+range\s*\(/.test(trimmed) || /\bself\.[A-Za-z_]\w*\s*=/.test(trimmed)) {
+    return { ok: false, reason: 'contains inline task solution code snippet' };
+  }
+  // 2. Reject hardcoded task-specific workspace/output paths
+  if (/\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-/.test(trimmed)) {
+    return { ok: false, reason: 'contains hardcoded task-specific path' };
+  }
+  // 3. Reject calls to unverified non-existent camelCase helper functions not in package exports
+  if (exportedHelpers) {
+    for (const m of trimmed.matchAll(/(?<![.\w$/])([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\s*\(/g)) {
+      const fnName = m[1]!;
+      if (KNOWN_BUILTIN_CAMEL_CALLS.has(fnName)) continue;
+      if (!exportedHelpers.has(fnName)) {
+        return {
+          ok: false,
+          reason: `references unverified non-existent helper function "${fnName}()" not exported by the target package`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
 function recordKbOutcomesAcrossDomain(
   domainRoot: string,
   mountedPackageNames: readonly string[],
   recordIds: readonly string[],
   lift: number,
-  options: { queryText?: string; heldExcluded?: boolean } = {},
+  options: { queryText?: string; heldExcluded?: boolean; taskId?: string; sourceGroup?: string } = {},
 ): number {
   const uniq = [...new Set(recordIds.filter(Boolean))];
   if (!uniq.length || !Number.isFinite(lift)) return 0;
@@ -459,11 +587,50 @@ function recordKbOutcomesAcrossDomain(
     ...mountedPackageNames.map((pkg) => join(domainRoot, 'packages', pkg)),
   ];
   let total = 0;
-  const updates = uniq.map((recordId) => ({ recordId, lift }));
   for (const dir of targets) {
     if (!existsSync(join(dir, '.natlang', 'kb', 'store.json'))) continue;
     try {
-      total += rootMemory.forSubRoot(dir).recordKbOutcomes(updates, options).updated;
+      const subMem = rootMemory.forSubRoot(dir);
+      const entriesById = new Map(subMem.listLessons().map((e) => [e.recordId, e]));
+      const eligibleUpdates: Array<{ recordId: string; lift: number }> = [];
+      const creditedEntries: ProjectKbEntry[] = [];
+      for (const recordId of uniq) {
+        const entry = entriesById.get(recordId);
+        if (!entry) continue;
+        // Anti-self-grading guard: NEVER allow positive KB lift/credit on the exact task that created
+        // or already credited this lesson (e.g., origin-task retries or sanity re-runs).
+        if (lift > 0 && options.taskId && entry.taskIds.includes(options.taskId)) {
+          continue;
+        }
+        eligibleUpdates.push({ recordId, lift });
+        if (lift > 0 && options.taskId) {
+          creditedEntries.push(entry);
+        }
+      }
+      if (!eligibleUpdates.length) continue;
+      total += subMem.recordKbOutcomes(eligibleUpdates, options).updated;
+      // Record distinct transfer taskIds/sourceGroups onto positively credited lessons so
+      // consolidation can verify genuine cross-task transfer and prevent repeat self-credit.
+      if (options.taskId && creditedEntries.length > 0) {
+        const refreshed = new Map(subMem.listLessons().map((e) => [e.recordId, e]));
+        const toMerge: ProjectKbEntry[] = [];
+        for (const prev of creditedEntries) {
+          const cur = refreshed.get(prev.recordId);
+          if (!cur || cur.taskIds.includes(options.taskId)) continue;
+          const nextGroups =
+            options.sourceGroup && !cur.sourceGroups.includes(options.sourceGroup)
+              ? [...cur.sourceGroups, options.sourceGroup]
+              : cur.sourceGroups;
+          toMerge.push({
+            ...cur,
+            taskIds: [...cur.taskIds, options.taskId],
+            sourceGroups: nextGroups,
+          });
+        }
+        if (toMerge.length > 0) {
+          subMem.mergeLessonsFrom(toMerge, { reason: `transfer-credit:${options.taskId}` });
+        }
+      }
     } catch { /* never fail a task on KB accounting */ }
   }
   return total;
@@ -594,6 +761,8 @@ export async function runLivingEvolutionStep(options: {
       recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, initialRun.appliedKbIds, initialKbLift, {
         queryText: task.prompt.slice(0, 480),
         heldExcluded: !elig.canLearn,
+        taskId: task.id,
+        sourceGroup: task.sourceGroup,
       });
     }
 
@@ -885,14 +1054,14 @@ export async function runLivingEvolutionStep(options: {
         if (!snap.isLocalRepair && snap.changedFiles.length > 0 && snap.snapshotDir) {
           publishCandidateChanges(domainRoot, snap.snapshotDir, snap.changedFiles, snap.deletedFiles);
         }
-        const creditedIds = [
-          ...snap.newlyAddedKbRecords.map((r) => r.recordId),
-          ...snap.retryApplied,
-        ];
-        if (creditedIds.length > 0 && snap.admittedLift > 0) {
-          recordKbOutcomesAcrossDomain(domainRoot, snap.mountedNames, creditedIds, snap.admittedLift, {
+        // Credit only pre-existing lessons transferred from DIFFERENT tasks; never self-grade newly created
+        // lessons on the origin task (`task.id`) that authored them.
+        if (snap.retryApplied.length > 0 && snap.admittedLift > 0) {
+          recordKbOutcomesAcrossDomain(domainRoot, snap.mountedNames, snap.retryApplied, snap.admittedLift, {
             queryText: task.prompt.slice(0, 480),
             heldExcluded: !elig.canLearn,
+            taskId: task.id,
+            sourceGroup: task.sourceGroup,
           });
         }
         if (elig.canLearn && snap.admittedLift > 0 && snap.newlyAddedKbRecords.length > 0) {
@@ -1645,6 +1814,12 @@ export function consolidateDomainWorkspace(
   const pkgSkillById = new Map<string, string>(
     packages.map((p) => [p.id, p.skillPath ?? join(p.root, 'SKILL.md')]),
   );
+  const kernelExports = collectPackageExportedHelpers(join(root, 'kernel'));
+  const pkgExportsById = new Map<string, Set<string>>(
+    packages.map((p) => [p.id, new Set([...kernelExports, ...collectPackageExportedHelpers(p.root)])]),
+  );
+  const allDomainExports = new Set<string>(kernelExports);
+  for (const s of pkgExportsById.values()) for (const h of s) allDomainExports.add(h);
   const domainFallbackScope = options.domain
     ? (`domain:${options.domain}` as ExperienceScope)
     : undefined;
@@ -1676,16 +1851,20 @@ export function consolidateDomainWorkspace(
     const entries = targetMemory.listLessons();
     if (!entries.length) continue;
 
-    // Only graduate substantive repair/guidance/doc or cross-task lessons (never raw single-task diaries),
+    // Only graduate substantive lessons that have proven transfer across DIFFERENT tasks (never single-task
+    // self-graded lessons, raw task solution code, hardcoded task paths, or nonexistent helper calls),
     // and route `pkg:<id>` lessons to their owning package's `SKILL.md` rather than dumping into domain root.
     const toGraduate = entries
-      .filter(
-        (e) =>
-          e.uses >= minUses &&
-          e.observedLift >= minLift &&
-          !isTaskDiaryNoise(e.text) &&
-          (e.kind !== 'success' || e.taskIds.length >= 2),
-      )
+      .filter((e) => {
+        if (e.uses < minUses || e.observedLift < minLift || isTaskDiaryNoise(e.text)) return false;
+        const distinctTasks = new Set(e.taskIds.filter(Boolean));
+        // Any task-originated lesson MUST show transfer credit on at least one DIFFERENT task before graduation.
+        if (distinctTasks.size === 1) return false;
+        if (e.kind === 'success' && distinctTasks.size < 2) return false;
+        const pkgId = e.scope.startsWith('pkg:') ? e.scope.slice('pkg:'.length) : undefined;
+        const allowedExports = (pkgId && pkgExportsById.get(pkgId)) || allDomainExports;
+        return checkLessonGraduationHygiene(e.text, allowedExports).ok;
+      })
       .sort((a, b) => b.observedLift * Math.log2(b.uses + 1) - a.observedLift * Math.log2(a.uses + 1))
       .slice(0, 6);
 

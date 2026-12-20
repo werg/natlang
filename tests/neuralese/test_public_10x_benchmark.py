@@ -219,6 +219,16 @@ def test_oolong_verifier_all_answer_types(tmp_path: Path) -> None:
 def test_load_held_exclusions_merges_public_10x_exclusions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_repo = tmp_path / "repo"
     (fake_repo / "training").mkdir(parents=True)
+    res_excl = fake_repo / "training" / "source-split-reservations.json"
+    res_excl.write_text(
+        json.dumps(
+            {
+                "schema": "natlang.source-split-reservations/1",
+                "records": [{"id": "res_hash_1", "split": "test", "source_ids": ["jeff/test/sample-1"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
     pub_excl = fake_repo / "training" / "public-10x-benchmark-exclusions.json"
     pub_excl.write_text(
         json.dumps(
@@ -340,3 +350,42 @@ def test_scorecard_mcnemar_gap_closed_and_aggregates(tmp_path: Path) -> None:
     assert "bird_sql_dev" in md_text
     assert "100.0%" in md_text
     assert "50.0%" in md_text
+
+
+def test_merge_public_10x_exclusions_preserves_other_suites_and_fails_closed(tmp_path: Path) -> None:
+    excl_path = tmp_path / "public-10x-benchmark-exclusions.json"
+    # 1. Initial write with two suites
+    payload1 = ingest10x.merge_public_10x_exclusions(
+        excl_path,
+        {
+            "bird_sql_dev": {"db_ids": ["california_schools"], "excluded_ids": ["bird-dev:california_schools"]},
+            "bigcodebench_hard": {"excluded_ids": ["BigCodeBench/100", "BigCodeBench/101"]},
+        },
+        seed=1,
+    )
+    assert set(payload1["benchmarks"].keys()) == {"bird_sql_dev", "bigcodebench_hard"}
+    assert "BigCodeBench/100" in payload1["excludedIds"]
+
+    # 2. Single-suite update MUST merge without wiping bigcodebench_hard!
+    payload2 = ingest10x.merge_public_10x_exclusions(
+        excl_path,
+        {
+            "bird_sql_dev": {"db_ids": ["california_schools", "financial"], "excluded_ids": ["bird-dev:financial"]},
+        },
+        seed=2,
+    )
+    assert set(payload2["benchmarks"].keys()) == {"bird_sql_dev", "bigcodebench_hard"}
+    assert "BigCodeBench/100" in payload2["excludedIds"]
+    assert "BigCodeBench/101" in payload2["excludedIds"]
+    assert "bird-dev:financial" in payload2["excludedIds"]
+    assert "financial" in payload2["excludedIds"]
+
+    # 3. Corrupt existing exclusions file MUST fail closed (refuse to overwrite)
+    corrupt_path = tmp_path / "corrupt_exclusions.json"
+    corrupt_path.write_text("{broken json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Corrupt existing exclusions file"):
+        ingest10x.merge_public_10x_exclusions(
+            corrupt_path,
+            {"bird_sql_dev": {"excluded_ids": ["x"]}},
+            seed=3,
+        )

@@ -293,28 +293,53 @@ const server = createServer(async (req, res) => {
   )
   if (req.headers.host !== origin.slice(7)) return send({}, 403)
   if (req.method === 'GET') {
-    if (/^\/voice\/\d+$/.test(req.url)) {
-      const line = state.player.heard.find((v) => v.audio?.id === Number(req.url.slice(7)))
-      if (!line?.understood) return send({}, 404)
-      const audio = await synthesize(line)
-      if (!audio.length) return send({ error: 'Install the local voices.' }, 503)
-      res.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' })
-      return res.end(audio)
+    const rawUrl = typeof req.url === 'string' ? req.url : ''
+    if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || rawUrl.includes('\0')) {
+      return send({ error: 'Malformed request URL.' }, 400)
     }
-    if (req.url === '/field') return send(outside())
-    if (req.url.startsWith('/why/')) {
-      const found = why(decodeURIComponent(req.url.slice(5)))
-      return found ? send(found) : send({ error: 'They are out of sight.' }, 404)
+    let parsedUrl
+    try {
+      parsedUrl = new URL(rawUrl, origin)
+    } catch {
+      return send({ error: 'Malformed request URL.' }, 400)
     }
-    if (req.url === '/roll') {
-      if (!atYard(state)) return send({ error: 'Read the roll at the parade yard.' }, 403)
-      const { local, books, workshops, chronicle, gold, food, levy } = view(state)
-      return send({ local, books, workshops, chronicle, gold, food, levy })
+    const pathname = parsedUrl.pathname
+    try {
+      if (/^\/voice\/\d+$/.test(pathname)) {
+        const line = state.player.heard.find((v) => v.audio?.id === Number(pathname.slice(7)))
+        if (!line?.understood) return send({}, 404)
+        const audio = await synthesize(line)
+        if (!audio.length) return send({ error: 'Install the local voices.' }, 503)
+        res.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' })
+        return res.end(audio)
+      }
+      if (pathname === '/field') return send(outside())
+      if (pathname.startsWith('/why/')) {
+        let targetId
+        try {
+          targetId = decodeURIComponent(pathname.slice(5))
+        } catch {
+          return send({ error: 'Malformed request URL.' }, 400)
+        }
+        if (!targetId || targetId.includes('/') || targetId.includes('\0')) {
+          return send({ error: 'Malformed request URL.' }, 400)
+        }
+        const found = why(targetId)
+        return found ? send(found) : send({ error: 'They are out of sight.' }, 404)
+      }
+      if (pathname === '/roll') {
+        if (!atYard(state)) return send({ error: 'Read the roll at the parade yard.' }, 403)
+        const { local, books, workshops, chronicle, gold, food, levy } = view(state)
+        return send({ local, books, workshops, chronicle, gold, food, levy })
+      }
+      const path = asset(pathname)
+      if (!path || !existsSync(path)) return send({}, 404)
+      res.setHeader('Content-Type', mime[extname(path)])
+      return res.end(readFileSync(path))
+    } catch (e) {
+      console.error('Greyvale · GET · ' + (e instanceof Error ? e.message : String(e)))
+      return send({ error: 'Malformed request.' }, 400)
     }
-    const path = asset(req.url)
-    if (!path || !existsSync(path)) return send({}, 404)
-    res.setHeader('Content-Type', mime[extname(path)])
-    return res.end(readFileSync(path))
   }
   if (
     req.method !== 'POST' ||

@@ -19,7 +19,12 @@ export {
   resolveWorkspacePath,
 } from './security.js';
 export type { CommandPolicyOptions } from './security.js';
-export { GitWorktreeEnvironment } from './git-worktree.js';
+export {
+  GitWorktreeEnvironment,
+  HARDENED_GIT_FLAGS,
+  scrubGitHooks,
+  scrubUntrustedPythonStartupFiles,
+} from './git-worktree.js';
 export type { GitWorktreeEnvironmentOptions } from './git-worktree.js';
 export { DockerSandboxEnvironment } from './docker-sandbox.js';
 export type { DockerSandboxEnvironmentOptions } from './docker-sandbox.js';

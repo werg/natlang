@@ -134,7 +134,11 @@ for every role. Forward the driver's optional `AbortSignal` to its transport.
 Inspect JSON/Markdown reports for quality, gates, coverage gaps, local metrics,
 instruction changes, usage, failures and holdout status. Resume requires compatible
 fingerprints and restores the last committed decision boundary. Preserve ledgers from
-interrupted requests. A retained baseline is valid; do not promise improvement.
+interrupted requests. A retained baseline is valid; do not promise improvement —
+`natlang improve` / `improveDirectory` requires measurable gain by default
+(`requireImprovement: true`; pass `requireImprovement: false` to opt out), and
+`natlang kb graduate` removes the graduated lesson from the KB by default (`--keep-in-kb`
+or `removeFromKb: false` opts out).
 Repeat fresh baseline/finalist evaluations to report sample counts and uncertainty.
 Validation may select a candidate; the locked test cannot trigger reselection.
 `selected.json` is written after the required holdout completes and passes gates;

@@ -17,6 +17,7 @@ import { openUnifiedMemory } from '../memory/unified-store.js';
 import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang, invokeAt } from '../runtime/callable.js';
+import { hexDigest } from '../native/hash.js';
 import { isNeuraleseRef, NeuraleseUnsupportedError, supportsNeuralese } from '../native/neuralese.js';
 import { readNeuraleseForCurrentTask } from '../neuralese/combinators.js';
 import { prepareFusion } from '../fusion/prepare.js';
@@ -375,6 +376,7 @@ async function acquireRuntime(
     compiler?: NatlangRuntimeOptions['compiler'];
     trace: (tr: InvocationTrace) => void;
     capturedTurns: Record<string, unknown>[];
+    onCompaction?: () => void;
   },
 ): Promise<AcquiredRuntime> {
   const callsOption = config.callStoreDir ? openMachineStore(resolve(config.callStoreDir)) : (false as const);
@@ -388,6 +390,9 @@ async function acquireRuntime(
           ...(extra.phase && request.x_natlang_phase === undefined ? { x_natlang_phase: extra.phase } : {}),
         };
         const response = await inner(effReq, signal);
+        if (response.calls?.some(([toolName]) => toolName === 'compact_history')) {
+          extra.onCompaction?.();
+        }
         extra.capturedTurns.push(trajectoryTurn(effReq, response));
         return response;
       },
@@ -425,28 +430,58 @@ async function acquireRuntime(
       trace: extra.trace,
     });
     ensureDomainJitSupportStore(runtime);
+    const rawFusionEnv = process.env.NATLANG_FUSION?.trim().toLowerCase();
+    if (
+      rawFusionEnv !== undefined
+      && rawFusionEnv !== ''
+      && !['0', '1', 'true', 'false', 'yes', 'no', 'on', 'off', 'shadow'].includes(rawFusionEnv)
+    ) {
+      throw new TypeError(`NATLANG_FUSION must be "on", "off", "shadow", "1", or "0" (received ${JSON.stringify(process.env.NATLANG_FUSION)})`);
+    }
     const noFusionEnv = ['1', 'true', 'yes', 'on'].includes(process.env.NATLANG_NO_FUSION?.trim().toLowerCase() ?? '')
-      || ['0', 'off', 'false'].includes(process.env.NATLANG_FUSION?.trim().toLowerCase() ?? '');
+      || ['0', 'off', 'false'].includes(rawFusionEnv ?? '');
     if (config.fusion !== false && !noFusionEnv && existsSync(extra.programRoot)) {
-      try {
-        let fusionSetting: FusionSettings = { mode: 'on', planner: 'crisp' };
-        if (config.fusion && typeof config.fusion === 'object') {
-          fusionSetting = config.fusion;
-        } else {
-          const manifestPath = join(extra.programRoot, 'natlang.json');
-          if (existsSync(manifestPath)) {
-            const rawFusion = (JSON.parse(readFileSync(manifestPath, 'utf8')) as { fusion?: unknown }).fusion;
-            if (rawFusion !== undefined) fusionSetting = parseFusionSettings(rawFusion);
+      let fusionSetting: FusionSettings = { mode: rawFusionEnv === 'shadow' ? 'shadow' : 'on', planner: 'crisp' };
+      let explicitManifestFusion = false;
+      if (config.fusion && typeof config.fusion === 'object') {
+        fusionSetting = parseFusionSettings(config.fusion);
+        explicitManifestFusion = true;
+      } else {
+        const manifestPath = join(extra.programRoot, 'natlang.json');
+        if (existsSync(manifestPath)) {
+          let parsedManifest: { fusion?: unknown };
+          try {
+            parsedManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { fusion?: unknown };
+          } catch (err) {
+            throw new SyntaxError(`Invalid JSON in ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (parsedManifest.fusion !== undefined) {
+            fusionSetting = parseFusionSettings(parsedManifest.fusion);
+            explicitManifestFusion = true;
           }
         }
-        if (fusionSetting.mode !== 'off') {
+      }
+      if (fusionSetting.mode !== 'off') {
+        if (fusionSetting.certificate) {
+          const certPath = resolve(extra.programRoot, fusionSetting.certificate);
+          if (!existsSync(certPath)) {
+            throw new Error(`Configured fusion certificate not found: ${certPath}`);
+          }
+          try {
+            JSON.parse(readFileSync(certPath, 'utf8'));
+          } catch (err) {
+            throw new SyntaxError(`Invalid JSON in fusion certificate ${certPath}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        try {
           const preparedFusion = await prepareFusion(runtime, extra.programRoot, fusionSetting);
-          if (preparedFusion && preparedFusion.edges.length > 0) {
+          if (preparedFusion && (preparedFusion.edges.length > 0 || explicitManifestFusion)) {
             (runtime.options as { fusion?: typeof preparedFusion }).fusion = preparedFusion;
           }
+        } catch (err) {
+          if (explicitManifestFusion) throw err;
+          // Auto-discovered directories without a fusible call graph stay text.
         }
-      } catch {
-        // Directories without fusible call graphs never fail executor startup.
       }
     }
     return {
@@ -722,16 +757,24 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       workspaceFiles: string[],
     ) => Promise<string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }>;
 
-    // No-progress loop breaker: stop 100-turn identical read/list/failing-exec spin loops on the 3rd repeat.
-    const repeatCounts = new Map<string, number>();
-    const resetLoopTracker = () => repeatCounts.clear();
-    const recordRepeat = (key: string, toolLabel: string): void => {
-      const next = (repeatCounts.get(key) ?? 0) + 1;
-      repeatCounts.set(key, next);
-      if (next >= 3) {
-        throw new Error(
-          `Loop detected: you already ran ${toolLabel} repeatedly with no workspace changes; write/edit the required artifact, change your command, or return your summary now.`,
-        );
+    // No-progress loop breaker: stop identical unchanged read/list/failing-exec spin loops on the 3rd repeat,
+    // WITHOUT killing legitimate status polls (where external state/output changes) or post-compaction re-reads.
+    const repeatState = new Map<string, { count: number; lastSignature: string }>();
+    const resetLoopTracker = () => repeatState.clear();
+    const recordRepeat = (key: string, toolLabel: string, outputSignature: string): void => {
+      const sigHash = hexDigest(outputSignature);
+      const prev = repeatState.get(key);
+      if (prev && prev.lastSignature === sigHash) {
+        const next = prev.count + 1;
+        repeatState.set(key, { count: next, lastSignature: sigHash });
+        if (next >= 3) {
+          throw new Error(
+            `Loop detected: you already ran ${toolLabel} repeatedly with no workspace changes; write/edit the required artifact, change your command, or return your summary now.`,
+          );
+        }
+      } else {
+        // First observation or external state/output changed (e.g. live status poll) — reset counter cleanly.
+        repeatState.set(key, { count: 1, lastSignature: sigHash });
       }
     };
 
@@ -843,8 +886,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
               : ((await resolveTextBoundaryArg(relDir)) as string | { dir?: string; path?: string }))
           : (relDir as string | { dir?: string; path?: string } | undefined);
         const key = `listFiles:${JSON.stringify(resolvedDir ?? '.')}`;
-        recordRepeat(key, `env.listFiles(${JSON.stringify(resolvedDir ?? '.')})`);
         const res = await rawService.listFiles(resolvedDir);
+        recordRepeat(key, `env.listFiles(${JSON.stringify(resolvedDir ?? '.')})`, JSON.stringify(res));
         actions.push({ tool: 'env.listFiles', args: { relDir: resolvedDir }, ok: true });
         return res;
       },
@@ -853,15 +896,19 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           ? await resolveTextBoundaryString(relPath)
           : String(relPath ?? '');
         const key = `readFile:${resolvedPath}`;
-        recordRepeat(key, `env.readFile(${JSON.stringify(resolvedPath)})`);
         try {
           const res = await rawService.readFile(resolvedPath);
+          recordRepeat(key, `env.readFile(${JSON.stringify(resolvedPath)})`, `ok:${String(res)}`);
           actions.push({ tool: 'env.readFile', args: { relPath: resolvedPath }, ok: true });
           return res;
         } catch (err) {
+          const errMsg = String(err instanceof Error ? err.message : err);
+          if (!errMsg.startsWith('Loop detected:')) {
+            recordRepeat(key, `env.readFile(${JSON.stringify(resolvedPath)})`, `err:${errMsg.slice(0, 240)}`);
+          }
           actions.push({
             tool: 'env.readFile',
-            args: { relPath: resolvedPath, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
+            args: { relPath: resolvedPath, error: errMsg.slice(0, 240) },
             ok: false,
           });
           throw err;
@@ -892,8 +939,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ? {
             mkdir: async (relPath: unknown) => {
               const resolvedPath = containsNeuraleseRef(relPath) ? await resolveTextBoundaryString(relPath) : String(relPath ?? '');
-              recordRepeat(`mkdir:${resolvedPath}`, `env.mkdir(${JSON.stringify(resolvedPath)})`);
               const res = await rawService.mkdir!(resolvedPath);
+              recordRepeat(`mkdir:${resolvedPath}`, `env.mkdir(${JSON.stringify(resolvedPath)})`, 'ok');
               actions.push({ tool: 'env.mkdir', args: { relPath: resolvedPath }, ok: true });
               return res;
             },
@@ -1013,15 +1060,16 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           ok,
         });
         const trimmedCmd = resolvedCommand.trim();
+        const execSig = `${res.exitCode}\0${String(res.stdout ?? '')}\0${stderrText}`;
         if (!ok) {
-          recordRepeat(`exec:${trimmedCmd}`, `failing env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`);
+          recordRepeat(`exec:${trimmedCmd}`, `failing env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
         } else {
           const firstToken = trimmedCmd.split(/\s+/)[0]?.replace(/^.*\//, '') ?? '';
           const isReadOnlyInspect = /^(ls|cat|head|tail|stat|pwd|id|whoami|find|grep|egrep|fgrep|rg|wc|file|du|df|ps|env|printenv|which|type|test|\[|mkdir)$/.test(
             firstToken,
           ) && !/[>|&;]/.test(trimmedCmd);
           if (isReadOnlyInspect) {
-            recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`);
+            recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
           } else {
             resetLoopTracker();
           }
@@ -1355,7 +1403,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
       trace: (tr) => {
         traces.push(tr);
+        if (tr.events.some((ev) => ev.kind === 'compaction')) {
+          resetLoopTracker();
+        }
       },
+      onCompaction: resetLoopTracker,
       capturedTurns,
     });
     runtimeRef = acquired.runtime;

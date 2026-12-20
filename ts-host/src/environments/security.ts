@@ -112,9 +112,33 @@ export function assertEffectAllowed(effectClass: EffectClass, policy: SecurityPo
 
 const NETWORK_COMMAND_RE = /\b(?:curl|wget|nc|netcat|ssh|scp|rsync|ftp|sftp|telnet)\b/;
 
+/** Sensitive host-side verifier / held-out path indicators blocked during host-executed git-mode commands. */
+const HOST_VERIFIER_OR_HOLDOUT_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\s"'=:(])\/verifier(?:\/|[\s"'`):;]|$)/,
+  /\bNATLANG_VERIFIER_DIR\b/,
+  /(?:^|[\s"'=:(])\/proc\/(?:self|\d+)\/environ\b/,
+  /(?:^|[\s"'=:(])\/(?:[^\s"'`]*\/)?(?:verifier|verifiers|heldout|held_out|holdout|test_fixtures|ground_truth|answer_key|answers|exclusions\.json)(?:\/|\.|\s|["'`)]|$)/i,
+];
+
+function extractAbsolutePaths(command: string): string[] {
+  const matches = command.match(/(?:^|[\s"'=:(])(\/[^\s"'`;|&<>)]+)/g) ?? [];
+  return matches.map((m) => m.replace(/^[\s"'=:(]+/, '').trim()).filter(Boolean);
+}
+
+function isWithinDirectory(targetPath: string, rootDir: string): boolean {
+  const rel = relative(resolve(rootDir), resolve(targetPath));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
 export type CommandPolicyOptions = {
   /** True when OS/container isolation (e.g. Docker `--network none`) enforces network denial at the kernel boundary. */
   kernelNetworkIsolated?: boolean;
+  /** True when execution runs inside an isolated container filesystem rather than directly on the host. */
+  containerIsolated?: boolean;
+  /** Workspace root allowed for host-side git-mode commands. */
+  workspaceRoot?: string;
+  /** Explicit host paths (such as `verifierDir`, `sourceDir`, or held-out directories) that git-mode commands may never read or access. */
+  protectedHostPaths?: readonly string[];
 };
 
 /** Inspect a shell command against policy before running it. Returns a block reason or `null` if allowed. */
@@ -133,6 +157,38 @@ export function checkCommandPolicy(
   for (const pattern of policy.blockedCommandPatterns) {
     if (pattern.test(command)) {
       return `Command matched blocked security pattern: ${pattern.source}`;
+    }
+  }
+  if (!options.containerIsolated) {
+    const protectedDirs = (options.protectedHostPaths ?? []).filter((p): p is string => Boolean(p && p.trim())).map((p) => resolve(p));
+    for (const dir of protectedDirs) {
+      if (command.includes(dir)) {
+        return `Command references protected host path outside the task workspace ("${dir}").`;
+      }
+    }
+    const workspaceRoot = options.workspaceRoot ? resolve(options.workspaceRoot) : undefined;
+    const absPaths = extractAbsolutePaths(command);
+    for (const absPath of absPaths) {
+      const resolvedAbs = resolve(absPath);
+      if (workspaceRoot && isWithinDirectory(resolvedAbs, workspaceRoot)) continue;
+      for (const dir of protectedDirs) {
+        if (isWithinDirectory(resolvedAbs, dir) || isWithinDirectory(dir, resolvedAbs)) {
+          return `Command accesses protected host path "${absPath}" outside the task workspace.`;
+        }
+      }
+    }
+    for (const pat of HOST_VERIFIER_OR_HOLDOUT_PATTERNS) {
+      const m = pat.exec(command);
+      if (!m) continue;
+      const matchedAbs = extractAbsolutePaths(m[0]);
+      if (workspaceRoot && matchedAbs.length > 0 && matchedAbs.every((p) => isWithinDirectory(p, workspaceRoot))) {
+        continue;
+      }
+      return 'Command attempts to read verifier, held-out, or host environment paths outside the task repository.';
+    }
+    // Block parent-directory traversal aimed at verifier/held-out/sibling host directories in git mode.
+    if (/(?:^|[\s"'=:(])(?:\.\.\/)+(?:[^\s"'`]*(?:verifier|heldout|held_out|holdout|test_fixtures|ground_truth|answers|exclusions)|etc\/|proc\/)/i.test(command)) {
+      return 'Command attempts parent-directory traversal outside the task workspace.';
     }
   }
   return null;

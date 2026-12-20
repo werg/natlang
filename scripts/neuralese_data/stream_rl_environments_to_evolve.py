@@ -84,22 +84,23 @@ DEFAULT_QUOTAS: dict[str, int] = {
     "repo_impact_triage": 25,
     "real_repo_tracing": 35,
     "terminal_lego": 35,
-    "openthoughts_pymethods2test": 40,
+    "openthoughts_pymethods2test": 45,
     "openthoughts_nl2bash": 30,
-    "bigcodebench_nonhard": 45,
-    "dolci_instruct_code": 35,
-    "dolci_think_math": 35,
-    "ds1000_datascience": 45,
-    "bird_sql_train": 80,
-    "contractnli_train": 40,
-    "scifact_train": 35,
+    "bigcodebench_nonhard": 55,
+    "dolci_instruct_code": 45,
+    "dolci_think_math": 45,
+    "bird_sql_train": 95,
+    "contractnli_train": 44,
+    "scifact_train": 38,
     "deep_research": 20,
     "strict_multidoc": 20,
     "entity_matching": 30,
-    "oolong_val": 12,
     "allenai_if_multi": 38,
 }
-DS1000_ALLOWED_LIBRARIES = ("Pandas", "Numpy", "Scipy", "Sklearn", "Matplotlib")
+DISALLOWED_BENCHMARK_SOURCES: frozenset[str] = frozenset({
+    "oolong_val",
+    "ds1000_datascience",
+})
 
 
 def _utc_now() -> str:
@@ -180,66 +181,279 @@ def _build_bcb_solution_stub(code_prompt: str, entry_point: str) -> str:
 # --------------------------------------------------------------------------- Fail-Closed Exclusions & Seen Ledger
 
 
-class ExclusionIndex:
-    """Fail-closed decontamination index across all held manifests & public benchmarks."""
+def _norm_decontam_text(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(text or "").lower())).strip()
 
-    def __init__(self, extra_manifests: list[str] | None = None) -> None:
-        raw_ids, sources = evolve_ingest.load_held_exclusions(extra_manifests)
+
+def _strip_wrapper_boilerplate(text: str) -> str:
+    """Strip our own Markdown title header and ``## Output Contract`` footer so only upstream problem text is indexed."""
+    s = str(text or "").strip()
+    if s.startswith("# "):
+        s = s.split("\n", 1)[1].strip() if "\n" in s else ""
+    marker = "\n## Output Contract"
+    if marker in s:
+        s = s.split(marker, 1)[0].strip()
+    return s
+
+
+def _prompt_word_ngrams(text: str, n: int = 12, max_ngrams: int = 12) -> list[str]:
+    words = _norm_decontam_text(text).split()
+    if len(words) < n:
+        return []
+    step = max(1, (len(words) - n) // max(1, max_ngrams - 1))
+    out: list[str] = []
+    for i in range(0, len(words) - n + 1, step):
+        out.append(" ".join(words[i : i + n]))
+        if len(out) >= max_ngrams:
+            break
+    return out
+
+
+class ExclusionIndex:
+    """Fail-closed decontamination index across all held manifests, reservations, holdout pools, & public benchmarks."""
+
+    def __init__(
+        self,
+        extra_manifests: list[str] | None = None,
+        *,
+        pub_excl_path: Path | None = None,
+        reservations_path: Path | None = None,
+    ) -> None:
+        raw_ids, sources = evolve_ingest.load_held_exclusions(
+            extra_manifests,
+            reservations_path=reservations_path,
+            pub_excl_path=pub_excl_path,
+        )
         self.ids: set[str] = {str(x).strip() for x in raw_ids if str(x).strip()}
         self.sources: list[str] = list(sources)
+        self.reservation_specs: list[dict[str, Any]] = evolve_ingest.load_held_reservation_specs(extra_manifests)
+        self._compiled_patterns: list[tuple[str, re.Pattern[str]]] = []
+        for spec in self.reservation_specs:
+            for pat in spec.get("patterns") or ():
+                if isinstance(pat, str) and pat:
+                    self._compiled_patterns.append((pat, re.compile(pat)))
         self.bird_dev_dbs: set[str] = set(broad.BIRD_DEV_EXCLUDED_DBS)
         self.bcb_hard_ids: set[str] = set()
         self.oolong_test_ids: set[str] = set()
         self.oolong_test_windows: set[str] = set()
         self.contractnli_test_doc_ids: set[int] = set()
         self.scifact_dev_doc_ids: set[int] = set()
+        self.benchmark_prompt_hashes: dict[str, str] = {}
+        self.benchmark_ngrams: dict[str, str] = {}
 
-        pub_path = REPO_ROOT / "training" / "public-10x-benchmark-exclusions.json"
-        if pub_path.is_file():
+        pub_path = (
+            Path(pub_excl_path).resolve()
+            if pub_excl_path is not None
+            else (REPO_ROOT / "training" / "public-10x-benchmark-exclusions.json")
+        )
+        if not pub_path.is_file():
+            raise FileNotFoundError(f"Public 10x benchmark exclusions file not found (fail-closed): {pub_path}")
+        try:
             pub = json.loads(pub_path.read_text(encoding="utf-8"))
-            bmap = pub.get("benchmarks") or {}
-            bird_info = bmap.get("bird_sql_dev") or {}
-            self.bird_dev_dbs.update(str(x) for x in (bird_info.get("db_ids") or []) if x)
+        except Exception as exc:
+            raise ValueError(f"Corrupt public 10x benchmark exclusions JSON ({pub_path}): {exc}") from exc
+        if not isinstance(pub, dict) or not isinstance(pub.get("benchmarks"), dict):
+            raise ValueError(f"Invalid public 10x benchmark exclusions schema in {pub_path}")
+        bmap = pub["benchmarks"]
+        bird_info = bmap.get("bird_sql_dev") or {}
+        self.bird_dev_dbs.update(str(x) for x in (bird_info.get("db_ids") or []) if x)
 
-            bcb_info = bmap.get("bigcodebench_hard") or {}
-            for x in bcb_info.get("excluded_ids") or []:
-                sx = str(x).strip()
-                if sx:
-                    self.bcb_hard_ids.add(sx)
-                    if sx.startswith("BigCodeBench/"):
-                        self.bcb_hard_ids.add(sx.split("/", 1)[1])
+        bcb_info = bmap.get("bigcodebench_hard") or {}
+        for x in bcb_info.get("excluded_ids") or []:
+            sx = str(x).strip()
+            if sx:
+                self.bcb_hard_ids.add(sx)
+                if sx.startswith("BigCodeBench/"):
+                    self.bcb_hard_ids.add(sx.split("/", 1)[1])
 
-            ol_info = bmap.get("oolong_synth_test") or {}
-            for x in (ol_info.get("excluded_ids") or []) + (ol_info.get("task_ids") or []) + (ol_info.get("source_groups") or []):
-                sx = str(x).strip()
-                if not sx:
+        ol_info = bmap.get("oolong_synth_test") or {}
+        for x in (ol_info.get("excluded_ids") or []) + (ol_info.get("task_ids") or []) + (ol_info.get("source_groups") or []):
+            sx = str(x).strip()
+            if not sx:
+                continue
+            self.oolong_test_ids.add(sx)
+            m_tid = re.search(r"oolong_test_(\d+)", sx)
+            if m_tid:
+                self.oolong_test_ids.add(m_tid.group(1))
+            m_win = re.search(r":win:(\d+)", sx)
+            if m_win:
+                self.oolong_test_windows.add(m_win.group(1))
+            m_tail = re.search(r":(\d{6,})$", sx)
+            if m_tail:
+                self.oolong_test_ids.add(m_tail.group(1))
+
+        cs_info = bmap.get("contractnli_scifact_test") or {}
+        for x in (cs_info.get("doc_ids") or []) + (cs_info.get("excluded_ids") or []):
+            sx = str(x).strip()
+            m_cnli = re.search(r"contractnli:[^:]+:doc:(\d+)", sx)
+            if m_cnli:
+                self.contractnli_test_doc_ids.add(int(m_cnli.group(1)))
+            m_sf = re.search(r"scifact:[^:]+:doc:(\d+)", sx)
+            if m_sf:
+                self.scifact_dev_doc_ids.add(int(m_sf.group(1)))
+
+        # Fail-closed domain exclusions.json & materialized software-engineering / multi-domain holdout pools.
+        dom_excl_path = REPO_ROOT / "domains" / "software-engineering" / ".natlang" / "exclusions.json"
+        if dom_excl_path.is_file():
+            dom_data = json.loads(dom_excl_path.read_text(encoding="utf-8"))
+            if not isinstance(dom_data, dict) or not isinstance(dom_data.get("excludedIds"), list):
+                raise ValueError(f"Corrupt domain exclusions JSON: {dom_excl_path}")
+            self.ids.update(str(x).strip() for x in dom_data["excludedIds"] if str(x or "").strip())
+            self.sources.append(str(dom_excl_path))
+
+        self._load_evolve_holdout_pools()
+        self._load_benchmark_prompt_fingerprints()
+
+        self.normalized_ids: set[str] = {x.lower() for x in self.ids}
+        self.normalized_ids.update(x.lower() for x in self.bcb_hard_ids)
+
+    def _load_evolve_holdout_pools(self) -> None:
+        """Exclude every non-train (holdout/sanity) task ID & sourceGroup from existing evolve pools."""
+        try:
+            data_nvme = resolve_logical_path("data_nvme")
+        except Exception:
+            return
+        if not data_nvme.is_dir():
+            return
+        holdout_globs = [
+            data_nvme / "evolve-terminal-lego-20261215" / "tasks.json",
+            *sorted((data_nvme / "evolve-terminal-lego-20261215").glob("holdout-*/tasks*.json")),
+            *sorted((data_nvme / "evolve-terminal-lego-20261215").glob("batch*/tasks*.json")),
+            *sorted((data_nvme / "evolve-terminal-lego-20261215").glob("online-rl-pool-*/tasks*.json")),
+            data_nvme / "evolve-broad-domains-20261220" / "tasks_holdout.json",
+            data_nvme / "evolve-context-folding-20261220" / "tasks_holdout.json",
+            data_nvme / "evolve-knowledge-ops-20261220" / "tasks_holdout_20.json",
+            data_nvme / "evolve-knowledge-ops-20261220" / "tasks_all.json",
+        ]
+        seen_files: set[Path] = set()
+        for tf in holdout_globs:
+            if not tf.is_file():
+                continue
+            rtf = tf.resolve()
+            if rtf in seen_files:
+                continue
+            seen_files.add(rtf)
+            arr = json.loads(rtf.read_text(encoding="utf-8"))
+            if not isinstance(arr, list):
+                continue
+            for item in arr:
+                if not isinstance(item, dict):
                     continue
-                self.oolong_test_ids.add(sx)
-                m_tid = re.search(r"oolong_test_(\d+)", sx)
-                if m_tid:
-                    self.oolong_test_ids.add(m_tid.group(1))
-                m_win = re.search(r":win:(\d+)", sx)
-                if m_win:
-                    self.oolong_test_windows.add(m_win.group(1))
-                m_tail = re.search(r":(\d{6,})$", sx)
-                if m_tail:
-                    self.oolong_test_ids.add(m_tail.group(1))
+                sp = str(item.get("split") or "").strip().lower()
+                if sp in ("", "train"):
+                    continue
+                tid = str(item.get("id") or "").strip()
+                sg = str(item.get("sourceGroup") or "").strip()
+                if tid:
+                    self.ids.add(tid)
+                if sg:
+                    self.ids.add(sg)
 
-            cs_info = bmap.get("contractnli_scifact_test") or {}
-            for x in (cs_info.get("doc_ids") or []) + (cs_info.get("excluded_ids") or []):
-                sx = str(x).strip()
-                m_cnli = re.search(r"contractnli:[^:]+:doc:(\d+)", sx)
-                if m_cnli:
-                    self.contractnli_test_doc_ids.add(int(m_cnli.group(1)))
-                m_sf = re.search(r"scifact:[^:]+:doc:(\d+)", sx)
-                if m_sf:
-                    self.scifact_dev_doc_ids.add(int(m_sf.group(1)))
+    def _index_benchmark_text(self, label: str, text: str) -> None:
+        cleaned = _strip_wrapper_boilerplate(text)
+        norm = _norm_decontam_text(cleaned)
+        if len(norm) < 32:
+            return
+        self.benchmark_prompt_hashes[hashlib.sha256(norm.encode("utf-8")).hexdigest()] = label
+        self.benchmark_prompt_hashes[evolve_ingest.source_split_text_hash(cleaned)] = label
+        for ng in _prompt_word_ngrams(cleaned, n=12, max_ngrams=8):
+            self.benchmark_ngrams.setdefault(ng, label)
+
+    def _load_benchmark_prompt_fingerprints(self) -> None:
+        """Index normalized prompt hashes & 12-word n-grams from materialized Public 10x benchmark problem texts."""
+        try:
+            pub_bench_dir = resolve_logical_path("data_nvme", "public-10x-benchmark-20261220")
+        except Exception:
+            return
+        all_tasks_path = pub_bench_dir / "all_tasks.json"
+        if not all_tasks_path.is_file():
+            return
+        arr = json.loads(all_tasks_path.read_text(encoding="utf-8"))
+        if not isinstance(arr, list):
+            raise ValueError(f"Invalid public benchmark tasks JSON: {all_tasks_path}")
+        for item in arr:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or item.get("sourceGroup") or "public_10x").strip()
+            fam = str(item.get("taskFamily") or "").lower()
+            ws_dir = item.get("sourceDir")
+            indexed_file = False
+            if ws_dir:
+                for fname in ("INSTRUCTIONS.md", "prompt.md", "question.md", "BRIEF.md", "instruction.md", "problem.md", "nda.txt"):
+                    fp = Path(str(ws_dir)) / fname
+                    if fp.is_file():
+                        try:
+                            self._index_benchmark_text(tid, fp.read_text(encoding="utf-8", errors="replace")[:8000])
+                            indexed_file = True
+                        except OSError:
+                            pass
+                claims_fp = Path(str(ws_dir)) / "claims.json"
+                if claims_fp.is_file():
+                    try:
+                        c_data = json.loads(claims_fp.read_text(encoding="utf-8"))
+                        c_items = c_data if isinstance(c_data, list) else (c_data.get("claims") if isinstance(c_data, dict) else [])
+                        for ci in (c_items or []):
+                            ctext = ci.get("claim") or ci.get("text") if isinstance(ci, dict) else str(ci)
+                            if ctext:
+                                self._index_benchmark_text(tid, str(ctext))
+                        indexed_file = True
+                    except Exception:
+                        pass
+            if not indexed_file and fam.startswith("terminal-bench"):
+                prompt = str(item.get("prompt") or "").strip()
+                if prompt:
+                    self._index_benchmark_text(tid, prompt)
 
     def match(self, *keys: str) -> str | None:
+        from natlang_neuralese.rl.held_eval import reservation_share_held
+
         for k in keys:
             sk = str(k or "").strip()
-            if sk and sk in self.ids:
+            if not sk:
+                continue
+            if sk in self.ids:
                 return sk
+            for pat_str, pat_re in self._compiled_patterns:
+                if pat_re.search(sk):
+                    return f"reservation_pattern:{pat_str}"
+            for spec in self.reservation_specs:
+                for rule in spec.get("share_rules") or ():
+                    if re.search(rule["pattern"], sk) and reservation_share_held(rule, sk):
+                        return f"reservation_share:{sk}"
+        return None
+
+    def match_normalized_id(self, *keys: str) -> str | None:
+        for k in keys:
+            sk = str(k or "").strip()
+            if not sk:
+                continue
+            if sk in self.ids or sk in self.bcb_hard_ids:
+                return sk
+            low = sk.lower()
+            if low in self.normalized_ids:
+                return low
+        return None
+
+    def match_prompt(self, text: str) -> str | None:
+        if not text or not text.strip():
+            return None
+        ss_hash = evolve_ingest.source_split_text_hash(text)
+        if ss_hash in self.ids:
+            return f"source_split_sha256:{ss_hash}"
+        if ss_hash in self.benchmark_prompt_hashes:
+            return f"benchmark_sha256:{self.benchmark_prompt_hashes[ss_hash]}"
+        norm = _norm_decontam_text(text)
+        if len(norm) >= 32:
+            nh = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+            if nh in self.benchmark_prompt_hashes:
+                return f"benchmark_norm_sha256:{self.benchmark_prompt_hashes[nh]}"
+            for ng in _prompt_word_ngrams(text, n=12, max_ngrams=12):
+                hit = self.benchmark_ngrams.get(ng)
+                if hit is not None:
+                    return f"benchmark_12gram:{hit}"
+        for pat_str, pat_re in self._compiled_patterns:
+            if pat_re.search(text):
+                return f"reservation_pattern:{pat_str}"
         return None
 
 
@@ -276,12 +490,9 @@ class SeenLedger:
         for tf in task_files:
             if not tf.is_file():
                 continue
-            try:
-                arr = json.loads(tf.read_text(encoding="utf-8"))
-            except Exception:
-                continue
+            arr = json.loads(tf.read_text(encoding="utf-8"))
             if not isinstance(arr, list):
-                continue
+                raise ValueError(f"Expected JSON list in prior pool file {tf}")
             for item in arr:
                 if not isinstance(item, dict):
                     continue
@@ -792,86 +1003,6 @@ with tempfile.TemporaryDirectory(prefix="bcb_v_") as td:
     sys.exit(0 if proc.returncode == 0 else 1)
 '''
 
-VERIFY_DS1000_SCRIPT = r'''#!/usr/bin/env python3
-"""External oracle verifier for DS-1000 data-science tasks (runs inside Docker)."""
-import json
-import os
-import subprocess
-import sys
-import tempfile
-import textwrap
-from pathlib import Path
-
-oracle_path = Path(sys.argv[1]).resolve()
-solution_path = Path(sys.argv[2]).resolve()
-timeout_s = float(sys.argv[3]) if len(sys.argv) > 3 else 30.0
-
-if not solution_path.is_file():
-    print(json.dumps({"passed": False, "error": f"missing {solution_path.name}"}))
-    sys.exit(1)
-
-sol_code = solution_path.read_text(encoding="utf-8").strip()
-if not sol_code:
-    print(json.dumps({"passed": False, "error": "empty solution.py"}))
-    sys.exit(1)
-
-oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
-code_context = str(oracle["code_context"])
-
-runner = textwrap.dedent("""
-import json, sys, traceback
-from pathlib import Path
-
-ctx_code = Path(sys.argv[1]).read_text(encoding="utf-8")
-sol_code = Path(sys.argv[2]).read_text(encoding="utf-8")
-
-ns = {"__name__": "__main__"}
-try:
-    exec(compile(ctx_code, "code_context.py", "exec"), ns)
-    ns["test_execution"](sol_code)
-    if "test_string" in ns and callable(ns["test_string"]):
-        ns["test_string"](sol_code)
-    print(json.dumps({"passed": True}))
-    sys.exit(0)
-except Exception as exc:
-    tb = traceback.format_exc().strip().splitlines()[-3:]
-    print(json.dumps({"passed": False, "error": f"{type(exc).__name__}: {exc}", "tail": tb}))
-    sys.exit(1)
-""").strip() + "\n"
-
-with tempfile.TemporaryDirectory(prefix="ds1000_v_") as td:
-    td_path = Path(td)
-    work_dir = td_path / "work"
-    work_dir.mkdir()
-    (td_path / "ctx.py").write_text(code_context, encoding="utf-8")
-    (td_path / "sol.py").write_text(sol_code, encoding="utf-8")
-    (td_path / "runner.py").write_text(runner, encoding="utf-8")
-    env = dict(os.environ)
-    env["MPLBACKEND"] = "Agg"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["OMP_NUM_THREADS"] = "1"
-    env["OPENBLAS_NUM_THREADS"] = "1"
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(td_path / "runner.py"), str(td_path / "ctx.py"), str(td_path / "sol.py")],
-            cwd=str(work_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        print(json.dumps({"passed": False, "error": f"timeout after {timeout_s:.0f}s"}))
-        sys.exit(1)
-    out = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
-    if out:
-        print(out)
-    else:
-        print(json.dumps({"passed": False, "error": (proc.stderr or "verifier crashed")[-400:]}))
-    sys.exit(0 if proc.returncode == 0 else 1)
-'''
-
 VERIFY_ENTITY_MATCHING_SCRIPT = r'''#!/usr/bin/env python3
 """External oracle verifier for entity-matching batches (exact F1 >= min_f1)."""
 import json
@@ -927,127 +1058,6 @@ print(json.dumps({"passed": passed, "f1": round(f1, 4), "precision": round(prec,
 sys.exit(0 if passed else 1)
 '''
 
-VERIFY_OOLONG_VAL_SCRIPT = r'''#!/usr/bin/env python3
-"""External oracle verifier for OOLONG-Synth validation context-folding tasks."""
-import ast
-import datetime
-import json
-import math
-import re
-import sys
-from pathlib import Path
-
-MONTH_NAMES = {
-    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
-    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
-    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
-    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
-}
-
-def norm_ws(s: str) -> str:
-    return re.sub(r"\s+", " ", str(s or "")).strip()
-
-def strip_wrapper(raw: str) -> str:
-    txt = str(raw or "").strip()
-    if txt.startswith("```"):
-        txt = "\n".join(ln for ln in txt.splitlines() if not ln.strip().startswith("```")).strip()
-    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-    if not lines:
-        return ""
-    chosen = lines[-1]
-    for ln in reversed(lines):
-        if re.match(r"^(?:final\s+answer|answer|label|user|date|result)\s*:", ln, flags=re.I):
-            chosen = ln
-            break
-    chosen = re.sub(r"^(?:final\s+answer|answer|label|user|date|result)\s*:\s*", "", chosen, flags=re.I)
-    return norm_ws(chosen.strip("*`\"' ").rstrip("."))
-
-def parse_gold(raw_ans: str):
-    txt = str(raw_ans or "").strip()
-    if not txt:
-        return None
-    m = re.fullmatch(r"\[datetime\.date\((\d{4}),\s*(\d{1,2}),\s*(\d{1,2})\)\]", txt)
-    if m:
-        return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    try:
-        parsed = ast.literal_eval(txt)
-    except Exception:
-        parsed = txt
-    if isinstance(parsed, list):
-        return parsed[0] if len(parsed) == 1 else (parsed if parsed else None)
-    return parsed
-
-def parse_date(s: str):
-    s = norm_ws(s.replace(",", " "))
-    m = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
-    if m:
-        try:
-            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError:
-            return None
-    m = re.fullmatch(r"([A-Za-z]+)\.?\s+(\d{1,2})\s+(\d{4})", s)
-    if m and m.group(1).lower() in MONTH_NAMES:
-        try:
-            return datetime.date(int(m.group(3)), MONTH_NAMES[m.group(1).lower()], int(m.group(2)))
-        except ValueError:
-            return None
-    m = re.fullmatch(r"(\d{1,2})\s+([A-Za-z]+)\.?\s+(\d{4})", s)
-    if m and m.group(2).lower() in MONTH_NAMES:
-        try:
-            return datetime.date(int(m.group(3)), MONTH_NAMES[m.group(2).lower()], int(m.group(1)))
-        except ValueError:
-            return None
-    return None
-
-def parse_month_year(s: str):
-    s = norm_ws(s.replace(",", " "))
-    m = re.fullmatch(r"([A-Za-z]+)\.?\s+(\d{4})", s)
-    if m and m.group(1).lower() in MONTH_NAMES:
-        return (int(m.group(2)), MONTH_NAMES[m.group(1).lower()])
-    m = re.fullmatch(r"(\d{4})[-/](\d{1,2})", s)
-    if m:
-        return (int(m.group(1)), int(m.group(2)))
-    return None
-
-def parse_num(s: str):
-    c = norm_ws(s).replace(",", "")
-    if re.fullmatch(r"-?\d+(?:\.\d+)?", c):
-        return float(c)
-    m = re.search(r"-?\d+(?:\.\d+)?", c)
-    return float(m.group(0)) if (m and len(c) <= 40) else None
-
-oracle = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-ans_path = Path(sys.argv[2])
-if not ans_path.is_file():
-    print(json.dumps({"passed": False, "error": f"missing {ans_path.name}"}))
-    sys.exit(1)
-
-pred = strip_wrapper(ans_path.read_text(encoding="utf-8"))
-gold = parse_gold(oracle["answer"])
-atype = str(oracle.get("answer_type") or "")
-
-if not pred or gold is None:
-    print(json.dumps({"passed": False, "pred": pred, "answer_type": atype}))
-    sys.exit(1)
-
-if atype == "ANSWER_TYPE.NUMERIC":
-    g = float(gold) if isinstance(gold, (int, float)) else parse_num(str(gold))
-    p = parse_num(pred)
-    ok = g is not None and p is not None and math.isclose(p, g, rel_tol=1e-6, abs_tol=1e-4)
-elif atype == "ANSWER_TYPE.DATE":
-    gd = gold if isinstance(gold, datetime.date) else parse_date(str(gold))
-    pd = parse_date(pred)
-    ok = (gd == pd) if (gd and pd) else (pred.lower() == norm_ws(str(gold)).lower())
-elif atype == "ANSWER_TYPE.MONTH_YEAR":
-    gm, pm = parse_month_year(str(gold)), parse_month_year(pred)
-    ok = (gm == pm) if (gm and pm) else (pred.lower() == norm_ws(str(gold)).lower())
-else:
-    ok = pred.lower() == norm_ws(str(gold)).lower()
-
-print(json.dumps({"passed": ok, "answer_type": atype, "pred": pred[:80]}))
-sys.exit(0 if ok else 1)
-'''
-
 
 VERIFY_OT_NL2BASH_SCRIPT = r'''#!/usr/bin/env python3
 """External oracle verifier for OpenThoughts-Agent-v1-RL terminal automation tasks."""
@@ -1089,9 +1099,7 @@ def _write_shared_verifiers(verifiers_dir: Path) -> dict[str, Path]:
         "multidoc_qa": ("verify_multidoc_qa.py", VERIFY_MULTIDOC_QA_SCRIPT),
         "bird_sql": ("verify_bird_sql.py", VERIFY_BIRD_EX_SCRIPT),
         "bcb": ("verify_bcb.py", VERIFY_BCB_SCRIPT),
-        "ds1000": ("verify_ds1000.py", VERIFY_DS1000_SCRIPT),
         "entity_matching": ("verify_entity_matching.py", VERIFY_ENTITY_MATCHING_SCRIPT),
-        "oolong_val": ("verify_oolong_val.py", VERIFY_OOLONG_VAL_SCRIPT),
         "ot_nl2bash": ("verify_ot_nl2bash.py", VERIFY_OT_NL2BASH_SCRIPT),
     }
     out = {
@@ -1427,22 +1435,23 @@ def stream_terminal_lego(
     from huggingface_hub import hf_hub_download, snapshot_download
 
     tl_excl = set(excl.ids)
-    try:
-        excl_file = hf_hub_download(
-            repo_id,
-            "prime-data-excluded-tasks.jsonl",
-            repo_type="dataset",
-            local_dir=str(hf_tmp / "tl_meta"),
-        )
-        for line in Path(excl_file).read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            for k in ("task_id", "id", "name"):
-                if row.get(k):
-                    tl_excl.add(str(row[k]))
-    except Exception:
-        pass
+    # Fail-closed: prime-data-excluded-tasks.jsonl MUST load cleanly before admitting any Terminal-Lego task.
+    excl_file = hf_hub_download(
+        repo_id,
+        "prime-data-excluded-tasks.jsonl",
+        repo_type="dataset",
+        local_dir=str(hf_tmp / "tl_meta"),
+    )
+    excl_path = Path(excl_file)
+    if not excl_path.is_file():
+        raise FileNotFoundError(f"Terminal-Lego prime-data-excluded-tasks.jsonl missing: {excl_path}")
+    for line in excl_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        for k in ("task_id", "id", "name"):
+            if row.get(k):
+                tl_excl.add(str(row[k]))
 
     installed_pkgs = evolve_ingest.query_docker_image_packages(docker_image)
     installed_py = evolve_ingest.query_docker_python_packages(docker_image)
@@ -1544,8 +1553,18 @@ def stream_terminal_lego(
                 continue
 
             src_group = str(meta.get("source_url") or f"terminal-lego:{tid}")
-            if excl.match(tid, src_group) or seen.is_seen(tid, src_group, f"terminal_lego:{tid}"):
+            if (
+                tid in tl_excl
+                or src_group in tl_excl
+                or excl.match(tid, src_group, f"terminal_lego:{tid}")
+                or excl.match_prompt(inst_text)
+                or seen.is_seen(tid, src_group, f"terminal_lego:{tid}")
+            ):
                 skipped["seen_or_excluded"] += 1
+                continue
+            # Enforce deterministic split parity with ingest_evolve_tasks.py so holdout/sanity tasks NEVER enter train.
+            if evolve_ingest.assign_group_split(src_group, tid, tl_excl, sanity_ratio=0.1, holdout_ratio=0.1) != "train":
+                skipped["non_train_split"] += 1
                 continue
 
             ws = ws_root / tid
@@ -2270,224 +2289,7 @@ def stream_bigcodebench_nonhard(
     }
 
 
-# --------------------------------------------------------------------------- Adapter 5: DS-1000 Deduplicated Data Science (Docker-Verified)
-
-
-def _batch_verify_ds1000_in_docker(
-    candidates: list[dict[str, Any]],
-    docker_image: str,
-    tmp_dir: Path,
-) -> set[int]:
-    if not candidates:
-        return set()
-    work = tmp_dir / "ds1000_batch_verify"
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
-    _save_json(
-        work / "candidates.json",
-        [
-            {
-                "problem_id": c["problem_id"],
-                "code_context": c["code_context"],
-                "reference_code": c["reference_code"],
-            }
-            for c in candidates
-        ],
-    )
-    (work / "verify_ds1000.py").write_text(VERIFY_DS1000_SCRIPT.lstrip(), encoding="utf-8")
-    driver = r'''
-import json, subprocess, sys, tempfile
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-
-items = json.loads(Path("/work/candidates.json").read_text(encoding="utf-8"))
-
-def check_one(item):
-    with tempfile.TemporaryDirectory(prefix="dschk_") as td:
-        td_p = Path(td)
-        op = td_p / "oracle.json"
-        op.write_text(json.dumps({"code_context": item["code_context"]}), encoding="utf-8")
-        gp = td_p / "gold.py"
-        gp.write_text(item["reference_code"], encoding="utf-8")
-        p_gold = subprocess.run([sys.executable, "/work/verify_ds1000.py", str(op), str(gp), "10"], capture_output=True, text=True)
-        if p_gold.returncode != 0:
-            return None
-        sp = td_p / "stub.py"
-        sp.write_text("raise NotImplementedError('stub')\n", encoding="utf-8")
-        p_stub = subprocess.run([sys.executable, "/work/verify_ds1000.py", str(op), str(sp), "5"], capture_output=True, text=True)
-        if p_stub.returncode == 0:
-            return None
-        return int(item["problem_id"])
-
-with ThreadPoolExecutor(max_workers=8) as ex:
-    passed = [x for x in ex.map(check_one, items) if x is not None]
-Path("/work/passed.json").write_text(json.dumps(passed), encoding="utf-8")
-'''
-    (work / "driver.py").write_text(driver.lstrip(), encoding="utf-8")
-    proc = subprocess.run(
-        ["docker", "run", "--rm", "--network=none", "-v", f"{work}:/work", docker_image, "python3", "/work/driver.py"],
-        capture_output=True,
-        text=True,
-        timeout=240,
-        check=False,
-    )
-    if proc.returncode != 0 or not (work / "passed.json").is_file():
-        return set()
-    return {int(x) for x in json.loads((work / "passed.json").read_text(encoding="utf-8"))}
-
-
-def stream_ds1000_datascience(
-    *,
-    quota: int,
-    ws_root: Path,
-    oracle_dir: Path,
-    verify_ds1000_py: Path,
-    excl: ExclusionIndex,
-    seen: SeenLedger,
-    docker_image: str,
-    rng: random.Random,
-    hf_tmp: Path,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    if quota <= 0:
-        return [], [], {"available": False, "emitted": 0}
-    jsonl_path = _download_file(
-        "https://huggingface.co/datasets/xlangai/DS-1000/resolve/main/test.jsonl",
-        hf_tmp / "ds1000.jsonl",
-    )
-    # Deduplicate strictly by (library, perturbation_origin_id) so ZERO repetitive perturbations enter!
-    by_origin: dict[tuple[str, int], dict[str, Any]] = {}
-    skipped = Counter()
-    with jsonl_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            meta = row.get("metadata") or {}
-            lib = str(meta.get("library") or "")
-            if lib not in DS1000_ALLOWED_LIBRARIES:
-                skipped["unsupported_library"] += 1
-                continue
-            pid = int(meta["problem_id"])
-            origin_id = int(meta.get("perturbation_origin_id", pid))
-            origin_key = f"ds1000:{lib.lower()}:origin:{origin_id}"
-            tid = f"da_ds1000_{lib.lower()}_{pid}"
-            if excl.match(tid, origin_key, f"ds1000:{pid}"):
-                skipped["excluded"] += 1
-                continue
-            if seen.is_seen(tid, origin_key, f"ds1000:{pid}"):
-                skipped["seen"] += 1
-                continue
-            key = (lib, origin_id)
-            # Prefer non-trivial Surface/Semantic or Origin deterministically; keep 1 per origin!
-            if key not in by_origin or str(meta.get("perturbation_type")) == "Origin":
-                by_origin[key] = {
-                    "problem_id": pid,
-                    "origin_id": origin_id,
-                    "origin_key": origin_key,
-                    "library": lib,
-                    "tid": tid,
-                    "prompt": str(row.get("prompt") or "").strip(),
-                    "code_context": str(row.get("code_context") or ""),
-                    "reference_code": str(row.get("reference_code") or ""),
-                }
-
-    by_lib: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for item in by_origin.values():
-        by_lib[item["library"]].append(item)
-    for grp in by_lib.values():
-        grp.sort(key=lambda x: x["problem_id"])
-        rng.shuffle(grp)
-
-    probe_pool: list[dict[str, Any]] = []
-    lkeys = sorted(by_lib.keys())
-    pos = {k: 0 for k in lkeys}
-    probe_limit = min(len(by_origin), max(quota * 2, quota + 45))
-    while len(probe_pool) < probe_limit:
-        progressed = False
-        for k in lkeys:
-            if pos[k] < len(by_lib[k]):
-                probe_pool.append(by_lib[k][pos[k]])
-                pos[k] += 1
-                progressed = True
-                if len(probe_pool) >= probe_limit:
-                    break
-        if not progressed:
-            break
-
-    passed_pids = _batch_verify_ds1000_in_docker(probe_pool, docker_image, hf_tmp)
-    verified = [c for c in probe_pool if c["problem_id"] in passed_pids][:quota]
-
-    tasks: list[dict[str, Any]] = []
-    ledger_entries: list[dict[str, Any]] = []
-    lib_counts = Counter()
-    for item in verified:
-        tid = item["tid"]
-        lib = item["library"]
-        ws = ws_root / tid
-        if ws.exists():
-            shutil.rmtree(ws)
-        ws.mkdir(parents=True, exist_ok=True)
-        (ws / "BRIEF.md").write_text(
-            f"# DS-1000 Data Science Task ({lib}, problem_id={item['problem_id']})\n\n"
-            f"{item['prompt']}\n\n"
-            "## Output Contract\n\n"
-            "Write ONLY the replacement Python snippet that fills the `BEGIN SOLUTION` / `[insert]` block "
-            "into `solution.py` (do NOT wrap in markdown code fences). Your snippet will be inserted directly "
-            "into the execution context and evaluated on hidden test cases.\n",
-            encoding="utf-8",
-        )
-        (ws / "solution.py").write_text("# Write your Python solution snippet here\nraise NotImplementedError('stub')\n", encoding="utf-8")
-        broad._git_init_workspace(ws, f"init ds1000 task {tid}")
-
-        ver_dir = oracle_dir / tid
-        if ver_dir.exists():
-            shutil.rmtree(ver_dir)
-        ver_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(verify_ds1000_py, ver_dir / "verify_ds1000.py")
-        _save_json(
-            ver_dir / "oracle.json",
-            {"problem_id": item["problem_id"], "library": lib, "code_context": item["code_context"]},
-        )
-        lib_counts[lib] += 1
-        tasks.append(
-            {
-                "id": tid,
-                "domain": "data-analytics",
-                "taskFamily": f"ds1000:{lib.lower()}",
-                "sourceGroup": item["origin_key"],
-                "split": "train",
-                "difficulty": "medium",
-                "sandbox": "docker",
-                "dockerImage": docker_image,
-                "containerWorkdir": "/app",
-                "sourceDir": str(ws),
-                "verifierDir": str(ver_dir),
-                "verifierCommand": shlex.join(["python3", "/verifier/verify_ds1000.py", "/verifier/oracle.json", "/app/solution.py"]),
-                "prompt": (
-                    f"DS-1000 Data Science task ({lib}, id={item['problem_id']}): Read `BRIEF.md`, inspect the problem "
-                    "and edge cases carefully, test your logic with Python inside `/app`, and write the clean replacement "
-                    "code snippet into `/app/solution.py`."
-                ),
-                "tags": ["data-analytics", "data-science", "ds1000", lib.lower(), "python"],
-                "packages": ["data-spreadsheet-finance"],
-            }
-        )
-        ledger_entries.append(
-            {"task_id": tid, "source_group": item["origin_key"], "canonical_key": item["origin_key"], "source": "ds1000_datascience"}
-        )
-
-    return tasks, ledger_entries, {
-        "available": True,
-        "unique_origins": len(by_origin),
-        "docker_gold_verified": len(passed_pids),
-        "emitted": len(tasks),
-        "by_library": dict(lib_counts),
-        "skipped": dict(skipped),
-    }
-
-
-# --------------------------------------------------------------------------- Adapter 6: BIRD-SQL Train (Symlinked DBs!)
+# --------------------------------------------------------------------------- Adapter 5: BIRD-SQL Train (Symlinked DBs!)
 
 
 def _bird_sql_complexity_score(sql: str) -> int:
@@ -3396,141 +3198,6 @@ def stream_entity_matching(
     return tasks, ledger_entries, {"available": True, "emitted": len(tasks), "by_dataset": dict(ds_counts)}
 
 
-def stream_oolong_validation(
-    *,
-    quota: int,
-    ws_root: Path,
-    oracle_dir: Path,
-    verify_oolong_py: Path,
-    excl: ExclusionIndex,
-    seen: SeenLedger,
-    rng: random.Random,
-    hf_tmp: Path,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Stream strictly from `oolongbench/oolong-synth` `validation-*.parquet` ONLY (ZERO test shards!)."""
-    if quota <= 0:
-        return [], [], {"available": False, "emitted": 0}
-    import pyarrow.parquet as pq
-
-    by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    skipped = Counter()
-    for idx in range(4):
-        fname = f"data/validation-{idx:05d}-of-00009.parquet"
-        pq_path = _download_file(
-            f"https://huggingface.co/datasets/oolongbench/oolong-synth/resolve/main/{fname}",
-            hf_tmp / f"oolong_val_{idx}.parquet",
-        )
-        t = pq.read_table(pq_path)
-        for i in range(t.num_rows):
-            oid = str(t["id"][i].as_py() or "").strip()
-            win_id = str(t["context_window_id"][i].as_py() or "").strip()
-            ds = str(t["dataset"][i].as_py() or "").strip()
-            ctx_len = int(t["context_len"][i].as_py() or 0)
-            ctx_text = str(t["context_window_text"][i].as_py() or "")
-            question = str(t["question"][i].as_py() or "").strip()
-            answer = str(t["answer"][i].as_py() or "").strip()
-            answer_type = str(t["answer_type"][i].as_py() or "").strip()
-            task_type = str(t["task"][i].as_py() or "").strip()
-            if not oid or not ctx_text or not question or not answer:
-                continue
-            if ctx_len > 32768 or len(ctx_text) > 140_000:
-                skipped["oversize_ctx"] += 1
-                continue
-            tid = f"ko_oolong_val_{oid}"
-            sg = f"oolong-val:{ds}:win:{win_id}:{oid}"
-            if (
-                oid in excl.oolong_test_ids
-                or win_id in excl.oolong_test_windows
-                or excl.match(oid, tid, sg, f"oolong_test_{oid}")
-            ):
-                skipped["excluded_test"] += 1
-                continue
-            if seen.is_seen(tid, sg, f"oolong_val:{oid}"):
-                skipped["seen"] += 1
-                continue
-            by_bucket[f"{ds}:{task_type}"].append(
-                {
-                    "oid": oid,
-                    "win_id": win_id,
-                    "ds": ds,
-                    "ctx_len": ctx_len,
-                    "ctx_text": ctx_text,
-                    "question": question,
-                    "answer": answer,
-                    "answer_type": answer_type,
-                    "task_type": task_type,
-                    "tid": tid,
-                    "sg": sg,
-                }
-            )
-
-    for grp in by_bucket.values():
-        rng.shuffle(grp)
-    bkeys = sorted(by_bucket.keys())
-    pos = {k: 0 for k in bkeys}
-    selected: list[dict[str, Any]] = []
-    used_wins: set[str] = set()
-    while len(selected) < quota:
-        progressed = False
-        for k in bkeys:
-            while pos[k] < len(by_bucket[k]):
-                item = by_bucket[k][pos[k]]
-                pos[k] += 1
-                if item["win_id"] in used_wins:
-                    continue
-                used_wins.add(item["win_id"])
-                selected.append(item)
-                progressed = True
-                break
-            if len(selected) >= quota:
-                break
-        if not progressed:
-            break
-
-    tasks: list[dict[str, Any]] = []
-    ledger_entries: list[dict[str, Any]] = []
-    for item in selected:
-        tid = item["tid"]
-        ws = ws_root / tid
-        if ws.exists():
-            shutil.rmtree(ws)
-        ws.mkdir(parents=True, exist_ok=True)
-        (ws / "context.txt").write_text(item["ctx_text"] + "\n", encoding="utf-8")
-        (ws / "question.txt").write_text(item["question"] + "\n", encoding="utf-8")
-        (ws / "README.md").write_text(
-            f"# Long-Document Context-Folding Task (OOLONG-Val {item['ds']}, ctx_len={item['ctx_len']})\n\n"
-            "Programmatically analyze `context.txt` to answer `question.txt` accurately without truncating rows.\n"
-            "Write your exact final answer to `answer.txt`.\n",
-            encoding="utf-8",
-        )
-        broad._git_init_workspace(ws, f"init oolong val {tid}")
-        oracle_file = oracle_dir / f"{tid}.json"
-        _save_json(oracle_file, {"id": item["oid"], "answer": item["answer"], "answer_type": item["answer_type"], "task": item["task_type"]})
-        tasks.append(
-            {
-                "id": tid,
-                "domain": "knowledge-operations",
-                "taskFamily": f"oolong_val:{item['ds']}:{item['task_type']}",
-                "sourceGroup": item["sg"],
-                "split": "train",
-                "difficulty": "hard",
-                "sandbox": "git",
-                "sourceDir": str(ws),
-                "verifierCommand": shlex.join([sys.executable, str(verify_oolong_py), str(oracle_file), "answer.txt"]),
-                "prompt": (
-                    f"Long-document context-folding task (OOLONG-Val {item['ds']}, id={item['oid']}): "
-                    "Read `question.txt` and programmatically inspect/aggregate `context.txt` across all entries "
-                    "using code and semantic classification where needed. Write the exact final answer to `answer.txt`."
-                ),
-                "tags": ["context-folding", "oolong-val", item["ds"], "long-context"],
-                "packages": ["data-catalog-curation"],
-            }
-        )
-        ledger_entries.append({"task_id": tid, "source_group": item["sg"], "canonical_key": f"oolong_val:{item['oid']}", "source": "oolong_val"})
-
-    return tasks, ledger_entries, {"available": True, "emitted": len(tasks), "skipped": dict(skipped)}
-
-
 # --------------------------------------------------------------------------- Cold-Workspace Preflight Checker
 
 
@@ -3650,6 +3317,12 @@ def materialize_next_batch(
     verifiers = _write_shared_verifiers(verifiers_dir)
     q = dict(DEFAULT_QUOTAS)
     if quotas:
+        for k, v in quotas.items():
+            if k in DISALLOWED_BENCHMARK_SOURCES and int(v) > 0:
+                raise ValueError(
+                    f"Source {k!r} is disallowed from training streams (benchmark-scored / test-only split): "
+                    "shift quota to verified train-only pools."
+                )
         q.update(quotas)
     rng = random.Random(seed + next_seq * 9973)
 
@@ -3759,24 +3432,7 @@ def materialize_next_batch(
         source_stats["bigcodebench_nonhard"] = st
         print(f"[stream] bigcodebench_nonhard: {len(t)} tasks", flush=True)
 
-        # 5. DS-1000 Deduplicated Data Science (Docker reference-verified!)
-        t, l, st = stream_ds1000_datascience(
-            quota=q.get("ds1000_datascience", 0),
-            ws_root=ws_root,
-            oracle_dir=oracle_dir,
-            verify_ds1000_py=verifiers["ds1000"],
-            excl=excl,
-            seen=seen,
-            docker_image=docker_image,
-            rng=rng,
-            hf_tmp=hf_tmp,
-        )
-        all_tasks.extend(t)
-        all_ledger.extend(l)
-        source_stats["ds1000_datascience"] = st
-        print(f"[stream] ds1000_datascience: {len(t)} tasks", flush=True)
-
-        # 6. BIRD-SQL Train (real human queries + symlinked DBs across ~68 non-dev DBs!)
+        # 5. BIRD-SQL Train (real human queries + symlinked DBs across ~68 non-dev DBs!)
         t, l, st = stream_bird_sql_train(
             quota=q.get("bird_sql_train", 0),
             ws_root=ws_root,
@@ -3852,23 +3508,7 @@ def materialize_next_batch(
         source_stats["entity_matching"] = st
         print(f"[stream] entity_matching: {len(t)} tasks", flush=True)
 
-        # 12. OOLONG-Synth Validation ONLY
-        t, l, st = stream_oolong_validation(
-            quota=q.get("oolong_val", 0),
-            ws_root=ws_root,
-            oracle_dir=oracle_dir,
-            verify_oolong_py=verifiers["oolong_val"],
-            excl=excl,
-            seen=seen,
-            rng=rng,
-            hf_tmp=hf_tmp,
-        )
-        all_tasks.extend(t)
-        all_ledger.extend(l)
-        source_stats["oolong_val"] = st
-        print(f"[stream] oolong_val: {len(t)} tasks", flush=True)
-
-        # 13. AllenAI Dolci-Instruct-RL (Python code with exact assert suites)
+        # 12. AllenAI Dolci-Instruct-RL (Python code with exact assert suites)
         t, l, st = allenai.stream_dolci_instruct_code(
             quota=q.get("dolci_instruct_code", 0),
             ws_root=ws_root,
@@ -3929,6 +3569,9 @@ def materialize_next_batch(
         )
         assert task.get("split") == "train", f"Batch emitted non-train split on {tid}"
         assert excl.match(tid, sg) is None, f"Contamination leaked into batch: {tid} / {sg}"
+        assert excl.match_prompt(str(task.get("prompt") or "")) is None, f"Prompt contamination leaked into batch: {tid}"
+        tfam = str(task.get("taskFamily") or "").lower()
+        assert "oolong" not in tfam and "ds1000" not in tfam, f"Disallowed benchmark family leaked into batch: {tid} ({tfam})"
 
     rng.shuffle(all_tasks)
     tasks_path = batch_dir / "tasks.json"

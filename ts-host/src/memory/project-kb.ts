@@ -10,7 +10,14 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fingerprint } from '../adaptation/identity.js';
-import { isExperienceScope, type ExperienceScope, type RetrievedExperience } from './experience-kb.js';
+import {
+  formatStageADemonstrationsWithApplied,
+  isExperienceScope,
+  type ExperienceScope,
+  type RetrievedExperience,
+} from './experience-kb.js';
+import { isNeuraleseRef, neuraleseRef, neuraleseRefSentinel, type NeuraleseRef } from '../native/neuralese.js';
+import { pluggable, suppliedNl, type PluggableSetting } from '../runtime/pluggable.js';
 
 export const PROJECT_KB_SCHEMA = 'natlang.project-kb/1' as const;
 export const PROJECT_KB_RELATIVE_PATH = '.natlang/kb/store.json' as const;
@@ -31,8 +38,110 @@ export type ProjectKbEntry = {
   observedLift: number;
   createdAt: string;
   updatedAt: string;
-  /** Optional caller-supplied dense embedding vector for semantic retrieval fusion. */
+  /** Optional caller-supplied or service-computed dense neural embedding vector. */
   embedding?: number[];
+  /** Identifier of the neural embedding model that produced `embedding`. */
+  embeddingModel?: string;
+  /** Content digest of `text` when `embedding` was computed, so text edits invalidate stale vectors. */
+  embeddingTextSha256?: string;
+};
+
+/** Configuration for real neural embeddings via any OpenAI-compatible `/v1/embeddings` service. */
+export type ProjectKbEmbeddingConfig = {
+  /** Base URL (e.g. `http://127.0.0.1:8080/v1`) or full `/v1/embeddings` URL. */
+  endpoint: string;
+  /** Embedding model identifier forwarded in the request body. */
+  model?: string;
+  /** Optional Bearer API key. */
+  apiKey?: string;
+  /** Optional extra HTTP headers. */
+  headers?: Readonly<Record<string, string>>;
+  /** Request timeout in milliseconds (default 15_000). */
+  timeoutMs?: number;
+  /** Maximum texts per batched `/v1/embeddings` call (default 32). */
+  batchSize?: number;
+  /** Optional custom fetch implementation (for tests or custom transports). */
+  fetchImpl?: typeof fetch;
+};
+
+/** Result of async neural retrieval with explicit provenance on whether neural embeddings or fallback ran. */
+export type ProjectKbRetrieveAsyncResult = {
+  hits: RetrievedExperience[];
+  retrievalMode: 'neural' | 'hybrid-fallback';
+  embeddingModel?: string;
+  embeddedEntries: number;
+  fallbackReason?: string;
+};
+
+/** Minimal Neuralese capability surface required to prime retrieved KB lessons into latent state. */
+export type ProjectKbNeuraleseBackend = {
+  readonly store?: {
+    hasNativeState?(id: string): Promise<boolean>;
+  };
+  readonly port?: {
+    write(
+      value: unknown,
+      options: { type: string; context?: Record<string, unknown>; producer?: { kind: 'write' | 'capture' } },
+    ): Promise<NeuraleseRef | { readonly id: string }>;
+  };
+  readonly prime?: (
+    call: { messages: unknown[]; tools: unknown[] },
+    placeholder: string,
+    text: string,
+    type: string,
+  ) => Promise<{ id: string }>;
+  readonly callContext?: { messages: unknown[]; tools: unknown[] };
+};
+
+export type ProjectKbInjectedLessons =
+  | {
+      mode: 'neuralese';
+      ref: NeuraleseRef;
+      sentinel: string;
+      text: string;
+      applied: RetrievedExperience[];
+    }
+  | {
+      mode: 'text';
+      text: string;
+      applied: RetrievedExperience[];
+    };
+
+export type ProjectKbCurationCandidate = {
+  scope: ExperienceScope;
+  kind?: ProjectKbKind;
+  text: string;
+  targetRecordId?: string;
+  taskIds?: readonly string[];
+  sourceGroups?: readonly string[];
+  reason?: string;
+  excludeTasks?: readonly string[];
+  excludeSourceGroups?: readonly string[];
+};
+
+export type ProjectKbCurationContext = {
+  candidate: ProjectKbCurationCandidate;
+  existingMatches: readonly ProjectKbEntry[];
+};
+
+export type ProjectKbCurationDecision = {
+  action: 'SKIP' | 'ADD_NEW' | 'MERGE' | 'REPLACE';
+  scope?: ExperienceScope;
+  kind?: ProjectKbKind;
+  text?: string;
+  targetRecordId?: string;
+  reason?: string;
+};
+
+export type ProjectKbCurationPolicy = (
+  context: ProjectKbCurationContext,
+) => Promise<ProjectKbCurationDecision>;
+
+export type ProjectKbStoreOptions = {
+  /** Default OpenAI-compatible neural embedding service config (falls back to env when omitted). */
+  embedding?: ProjectKbEmbeddingConfig;
+  /** Optional default pluggable curation policy hook (crisp or natural-language Librarian). */
+  curationPolicy?: ProjectKbCurationPolicy;
 };
 
 export type ProjectKbHistorySnapshot = {
@@ -68,6 +177,8 @@ export type ProjectKbRetrieveOptions = {
   minSimilarity?: number;
   /** Optional caller-supplied dense query embedding vector paired with `entry.embedding`. */
   queryEmbedding?: readonly number[];
+  /** Optional neural embedding endpoint override for `retrieveAsync` / `retrieveNeural`. */
+  embedding?: ProjectKbEmbeddingConfig;
 };
 
 export type ProjectKbCurateRequest = {
@@ -80,6 +191,7 @@ export type ProjectKbCurateRequest = {
   sourceGroups?: readonly string[];
   reason?: string;
   embedding?: readonly number[];
+  embeddingModel?: string;
 };
 
 export type ProjectKbCurateResult = {
@@ -125,6 +237,11 @@ const DEFAULT_BROAD_SCOPE_MIN_SIMILARITY = 0.14;
 const SEMANTIC_SKETCH_DIM = 256;
 const HYBRID_IDF_WEIGHT = 0.6;
 const HYBRID_SEMANTIC_WEIGHT = 0.4;
+const NEURAL_DENSE_WEIGHT = 0.72;
+const NEURAL_IDF_WEIGHT = 0.28;
+const DEFAULT_EMBEDDING_MODEL = 'text-embedding-3-small';
+const DEFAULT_EMBEDDING_TIMEOUT_MS = 15_000;
+const DEFAULT_EMBEDDING_BATCH_SIZE = 32;
 
 const STEM_RULES: ReadonlyArray<readonly [string, string, number]> = [
   ['ational', 'ate', 3],
@@ -448,6 +565,281 @@ function normalizeEmbedding(raw: unknown): number[] | undefined {
   return out;
 }
 
+function l2NormalizeVector(vec: readonly number[]): number[] {
+  let normSq = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const v = vec[i]!;
+    normSq += v * v;
+  }
+  if (normSq <= 0 || !Number.isFinite(normSq)) return [...vec];
+  const inv = 1 / Math.sqrt(normSq);
+  return vec.map((v) => v * inv);
+}
+
+function embeddingTextDigest(text: string): string {
+  return fingerprint(String(text ?? '').trim(), 'natlang.kb-embed-text/1');
+}
+
+function resolveEmbeddingsUrl(endpoint: string): string {
+  const trimmed = endpoint.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/\/embeddings$/i.test(trimmed)) return trimmed;
+  if (/\/v1$/i.test(trimmed)) return `${trimmed}/embeddings`;
+  return `${trimmed}/v1/embeddings`;
+}
+
+/**
+ * Resolve OpenAI-compatible neural embedding endpoint configuration from explicit options or
+ * standard environment variables (`NATLANG_EMBEDDING_URL`, `NATLANG_KB_EMBEDDING_URL`,
+ * `OPENAI_EMBEDDING_URL`, or `OPENAI_BASE_URL` when paired with `NATLANG_EMBEDDING_MODEL`).
+ */
+export function resolveProjectKbEmbeddingConfig(
+  explicit?: ProjectKbEmbeddingConfig,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ProjectKbEmbeddingConfig | undefined {
+  if (explicit?.endpoint?.trim()) {
+    return {
+      ...explicit,
+      endpoint: explicit.endpoint.trim(),
+      model: explicit.model?.trim() || env.NATLANG_EMBEDDING_MODEL?.trim() || DEFAULT_EMBEDDING_MODEL,
+      apiKey: explicit.apiKey ?? env.NATLANG_EMBEDDING_API_KEY ?? env.OPENAI_API_KEY,
+    };
+  }
+  const envEndpoint =
+    env.NATLANG_EMBEDDING_URL?.trim() ||
+    env.NATLANG_KB_EMBEDDING_URL?.trim() ||
+    env.OPENAI_EMBEDDING_URL?.trim() ||
+    (env.NATLANG_EMBEDDING_MODEL?.trim() ? env.OPENAI_BASE_URL?.trim() : undefined);
+  if (!envEndpoint) return undefined;
+  return {
+    endpoint: envEndpoint,
+    model: env.NATLANG_EMBEDDING_MODEL?.trim() || env.NATLANG_KB_EMBEDDING_MODEL?.trim() || DEFAULT_EMBEDDING_MODEL,
+    apiKey: env.NATLANG_EMBEDDING_API_KEY ?? env.OPENAI_API_KEY,
+    ...(explicit?.headers ? { headers: explicit.headers } : {}),
+    ...(explicit?.timeoutMs !== undefined ? { timeoutMs: explicit.timeoutMs } : {}),
+    ...(explicit?.batchSize !== undefined ? { batchSize: explicit.batchSize } : {}),
+    ...(explicit?.fetchImpl ? { fetchImpl: explicit.fetchImpl } : {}),
+  };
+}
+
+/**
+ * Compute L2-normalized dense neural embeddings for one or more texts via an OpenAI-compatible
+ * `/v1/embeddings` endpoint (local llama-server / vLLM / SGLang / Ollama / hosted provider).
+ */
+export async function embedTextsWithEndpoint(
+  texts: readonly string[],
+  config: ProjectKbEmbeddingConfig,
+): Promise<{ vectors: number[][]; model: string }> {
+  if (!texts.length) return { vectors: [], model: config.model?.trim() || DEFAULT_EMBEDDING_MODEL };
+  const url = resolveEmbeddingsUrl(config.endpoint);
+  if (!url) throw new Error('ProjectKb embedding endpoint URL is empty.');
+  const model = config.model?.trim() || DEFAULT_EMBEDDING_MODEL;
+  const fetchFn = config.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    throw new Error('fetch is unavailable in this runtime for neural KB embeddings.');
+  }
+  const batchSize = Math.max(1, Math.min(256, Math.floor(config.batchSize ?? DEFAULT_EMBEDDING_BATCH_SIZE)));
+  const timeoutMs = Math.max(500, Math.floor(config.timeoutMs ?? DEFAULT_EMBEDDING_TIMEOUT_MS));
+  const out: number[][] = [];
+  let resolvedModel = model;
+
+  for (let start = 0; start < texts.length; start += batchSize) {
+    const chunk = texts.slice(start, start + batchSize).map((t) => String(t ?? '').trim() || ' ');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`embedding request timed out after ${timeoutMs}ms`)), timeoutMs);
+    try {
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}),
+        ...(config.headers ?? {}),
+      };
+      const resp = await fetchFn(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model, input: chunk }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '');
+        throw new Error(`Embedding endpoint ${url} returned HTTP ${resp.status}: ${body.slice(0, 240)}`);
+      }
+      const parsed = (await resp.json()) as {
+        model?: unknown;
+        data?: Array<{ index?: unknown; embedding?: unknown }>;
+      };
+      if (typeof parsed.model === 'string' && parsed.model.trim()) {
+        resolvedModel = parsed.model.trim();
+      }
+      if (!Array.isArray(parsed.data) || parsed.data.length !== chunk.length) {
+        throw new Error(`Embedding endpoint ${url} returned ${Array.isArray(parsed.data) ? parsed.data.length : 0} vectors for ${chunk.length} inputs.`);
+      }
+      const sorted = [...parsed.data].sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0));
+      for (const item of sorted) {
+        const vec = normalizeEmbedding(item.embedding);
+        if (!vec) throw new Error(`Embedding endpoint ${url} returned a non-finite or empty embedding vector.`);
+        out.push(l2NormalizeVector(vec));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { vectors: out, model: resolvedModel };
+}
+
+/**
+ * Prime retrieved verified KB lessons into a Neuralese latent state when the active backend
+ * supports Neuralese (`port.write` and/or in-context `prime`), falling back cleanly to formatted
+ * Stage-A text on text-only backends.
+ */
+export async function primeRetrievedLessonsAsNeuralese(
+  items: readonly RetrievedExperience[],
+  options: {
+    backend?: ProjectKbNeuraleseBackend;
+    maxChars?: number;
+    cache?: Map<string, NeuraleseRef>;
+    type?: string;
+  } = {},
+): Promise<ProjectKbInjectedLessons> {
+  const maxChars = options.maxChars ?? 2400;
+  const formatted = formatStageADemonstrationsWithApplied(items, maxChars);
+  if (!formatted.text || !formatted.applied.length) {
+    return { mode: 'text', text: formatted.text, applied: formatted.applied };
+  }
+  const backend = options.backend;
+  if (!backend || (!backend.port && !backend.prime)) {
+    return { mode: 'text', text: formatted.text, applied: formatted.applied };
+  }
+  const type = options.type ?? 'Neuralese<string>';
+  const cacheKey = fingerprint(
+    { type, text: formatted.text, ids: formatted.applied.map((a) => a.recordId) },
+    'natlang.kb-neuralese-prime/1',
+  );
+  let ref = options.cache?.get(cacheKey);
+  if (ref && backend.store?.hasNativeState) {
+    const alive = await backend.store.hasNativeState(ref.$neuralese.id).catch(() => false);
+    if (!alive) {
+      options.cache?.delete(cacheKey);
+      ref = undefined;
+    }
+  }
+  if (!ref) {
+    try {
+      if (backend.port) {
+        const written = await backend.port.write(formatted.text, {
+          type,
+          ...(backend.callContext ? { context: backend.callContext } : {}),
+          producer: { kind: 'write' },
+        });
+        const writtenRef = isNeuraleseRef(written) ? written : neuraleseRef(type, written.id);
+        if (backend.prime && backend.callContext) {
+          const primed = await backend.prime(backend.callContext, writtenRef.$neuralese.id, formatted.text, type);
+          ref = neuraleseRef(type, primed.id);
+        } else {
+          ref = writtenRef;
+        }
+      } else if (backend.prime && backend.callContext) {
+        const primed = await backend.prime(backend.callContext, '', formatted.text, type);
+        ref = neuraleseRef(type, primed.id);
+      }
+      if (ref) options.cache?.set(cacheKey, ref);
+    } catch {
+      return { mode: 'text', text: formatted.text, applied: formatted.applied };
+    }
+  }
+  if (!ref) {
+    return { mode: 'text', text: formatted.text, applied: formatted.applied };
+  }
+  const stateId = ref.$neuralese.id;
+  const applied = formatted.applied.map((entry) => ({
+    ...entry,
+    compactedStateId: stateId,
+  }));
+  return {
+    mode: 'neuralese',
+    ref,
+    sentinel: neuraleseRefSentinel(ref),
+    text: formatted.text,
+    applied,
+  };
+}
+
+/** Deterministic crisp curation policy: enforces held-out hygiene, noise filtering, and near-duplicate merging. */
+export function curateProjectKbCrisp(context: ProjectKbCurationContext): ProjectKbCurationDecision {
+  const { candidate, existingMatches } = context;
+  const text = String(candidate.text ?? '').trim();
+  if (!text || isTaskDiaryNoise(text)) {
+    return { action: 'SKIP', reason: 'empty or task-diary noise' };
+  }
+  const excludedTasks = new Set((candidate.excludeTasks ?? []).map(String).filter(Boolean));
+  const excludedGroups = new Set((candidate.excludeSourceGroups ?? []).map(String).filter(Boolean));
+  if (
+    (candidate.taskIds ?? []).some((id) => excludedTasks.has(String(id))) ||
+    (candidate.sourceGroups ?? []).some((grp) => excludedGroups.has(String(grp)))
+  ) {
+    return { action: 'SKIP', reason: 'held-out excluded task or source group' };
+  }
+  if (candidate.targetRecordId?.trim()) {
+    return {
+      action: 'REPLACE',
+      scope: candidate.scope,
+      kind: candidate.kind ?? 'repair',
+      text,
+      targetRecordId: candidate.targetRecordId.trim(),
+      reason: candidate.reason ?? 'explicit target replacement',
+    };
+  }
+  let bestMatch: ProjectKbEntry | null = null;
+  let bestSim = 0;
+  for (const existing of existingMatches) {
+    if (existing.scope !== candidate.scope) continue;
+    const sim = lexicalSimilarity(existing.text, text);
+    if (sim > bestSim) {
+      bestSim = sim;
+      bestMatch = existing;
+    }
+  }
+  if (bestMatch && bestSim >= 0.78) {
+    return {
+      action: 'MERGE',
+      scope: candidate.scope,
+      kind: candidate.kind ?? bestMatch.kind,
+      text,
+      targetRecordId: bestMatch.recordId,
+      reason: candidate.reason ?? `merged near-duplicate (sim=${bestSim.toFixed(2)})`,
+    };
+  }
+  return {
+    action: 'ADD_NEW',
+    scope: candidate.scope,
+    kind: candidate.kind ?? 'repair',
+    text,
+    reason: candidate.reason ?? 'novel verified lesson',
+  };
+}
+
+/**
+ * Pluggable Layer-1 KB curation policy hook (`runtime/pluggable.ts`): supports crisp default
+ * curation and natural-language Librarian curation (`mode: 'nl' | 'shadow'`).
+ */
+export function createProjectKbCurationPolicy(
+  options: {
+    mode?: PluggableSetting;
+    nl?: (context: ProjectKbCurationContext) => Promise<ProjectKbCurationDecision> | ProjectKbCurationDecision;
+  } = {},
+): ProjectKbCurationPolicy {
+  return pluggable(
+    {
+      crisp: curateProjectKbCrisp,
+      nl: suppliedNl(options.nl, options.mode, 'crisp', 'kb:curateProjectKb'),
+    },
+    options.mode,
+    {
+      default: 'crisp',
+      name: 'kb:curateProjectKb',
+    },
+  );
+}
+
 const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*(?:working commands|summary)\s*:/i;
 
 export function isTaskDiaryNoise(text: string): boolean {
@@ -546,6 +938,8 @@ function cloneEntries(entries: readonly ProjectKbEntry[]): ProjectKbEntry[] {
     taskIds: [...entry.taskIds],
     sourceGroups: [...entry.sourceGroups],
     ...(entry.embedding ? { embedding: [...entry.embedding] } : {}),
+    ...(entry.embeddingModel ? { embeddingModel: entry.embeddingModel } : {}),
+    ...(entry.embeddingTextSha256 ? { embeddingTextSha256: entry.embeddingTextSha256 } : {}),
   }));
 }
 
@@ -569,6 +963,10 @@ function normalizeEntry(raw: unknown): ProjectKbEntry | null {
   const uses = typeof obj.uses === 'number' && Number.isFinite(obj.uses) && obj.uses >= 0 ? Math.floor(obj.uses) : 0;
   const observedLift = typeof obj.observedLift === 'number' && Number.isFinite(obj.observedLift) ? obj.observedLift : 0;
   const embedding = normalizeEmbedding(obj.embedding);
+  const embeddingModel = typeof obj.embeddingModel === 'string' && obj.embeddingModel.trim() ? obj.embeddingModel.trim() : undefined;
+  const embeddingTextSha256 = typeof obj.embeddingTextSha256 === 'string' && obj.embeddingTextSha256.trim()
+    ? obj.embeddingTextSha256.trim()
+    : undefined;
   const now = new Date().toISOString();
   return {
     recordId: obj.recordId.trim(),
@@ -583,6 +981,8 @@ function normalizeEntry(raw: unknown): ProjectKbEntry | null {
     createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : now,
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
     ...(embedding ? { embedding } : {}),
+    ...(embedding && embeddingModel ? { embeddingModel } : {}),
+    ...(embedding && embeddingTextSha256 ? { embeddingTextSha256 } : {}),
   };
 }
 
@@ -623,9 +1023,11 @@ export function retrieveFromProjectKbEntries(
       queryEmbedding && entry.embedding && queryEmbedding.length === entry.embedding.length
         ? cosineSimilarityPositive(queryEmbedding, entry.embedding)
         : null;
-    const semanticSim = denseSim !== null ? denseSim : sparseSim;
-    const blendedSim = HYBRID_IDF_WEIGHT * idfSim + HYBRID_SEMANTIC_WEIGHT * semanticSim;
-    const sim = Math.min(1, Math.max(idfSim, blendedSim));
+    const blendedSim =
+      denseSim !== null
+        ? NEURAL_DENSE_WEIGHT * denseSim + NEURAL_IDF_WEIGHT * idfSim
+        : HYBRID_IDF_WEIGHT * idfSim + HYBRID_SEMANTIC_WEIGHT * sparseSim;
+    const sim = denseSim !== null ? Math.min(1, Math.max(blendedSim, 0.85 * denseSim)) : Math.min(1, Math.max(idfSim, blendedSim));
     const minSim =
       typeof options.minSimilarity === 'number' && Number.isFinite(options.minSimilarity)
         ? Math.max(0, options.minSimilarity)
@@ -791,15 +1193,20 @@ function writeAtomicJson(filePath: string, data: unknown): void {
   renameSync(tempPath, filePath);
 }
 
-/** Persistent file-backed project KB with atomic saves, history rollback, and skill graduation. */
+/** Persistent file-backed project KB with neural embeddings, atomic saves, rollback history, Neuralese priming, and skill graduation. */
 export class ProjectKbStore {
   readonly root: string;
   readonly path: string;
   private state: ProjectKbFile;
+  private readonly embeddingConfig?: ProjectKbEmbeddingConfig;
+  private readonly curationPolicy?: ProjectKbCurationPolicy;
+  private readonly neuralesePrimeCache = new Map<string, NeuraleseRef>();
 
-  constructor(projectRoot: string) {
+  constructor(projectRoot: string, options: ProjectKbStoreOptions = {}) {
     this.root = resolve(projectRoot);
     this.path = projectKbPath(this.root);
+    this.embeddingConfig = options.embedding;
+    this.curationPolicy = options.curationPolicy;
     this.state = loadProjectKb(this.root) ?? {
       schema: PROJECT_KB_SCHEMA,
       updatedAt: new Date().toISOString(),
@@ -830,6 +1237,222 @@ export class ProjectKbStore {
 
   retrieve(options: ProjectKbRetrieveOptions): RetrievedExperience[] {
     return retrieveFromProjectKbEntries(this.state.entries, options);
+  }
+
+  /**
+   * Lazily compute and persist neural embeddings for entries missing a fresh vector for the
+   * configured `/v1/embeddings` endpoint. Returns how many entries were embedded and persisted.
+   */
+  async ensureEmbeddings(
+    explicitConfig?: ProjectKbEmbeddingConfig,
+    filterRecordIds?: ReadonlySet<string>,
+  ): Promise<{ embedded: number; model?: string; skipped: boolean; reason?: string }> {
+    const cfg = resolveProjectKbEmbeddingConfig(explicitConfig ?? this.embeddingConfig);
+    if (!cfg) return { embedded: 0, skipped: true, reason: 'no embedding endpoint configured' };
+    const targetModel = cfg.model?.trim() || DEFAULT_EMBEDDING_MODEL;
+    const pendingIndices: number[] = [];
+    for (let i = 0; i < this.state.entries.length; i++) {
+      const entry = this.state.entries[i]!;
+      if (filterRecordIds && !filterRecordIds.has(entry.recordId)) continue;
+      const digest = embeddingTextDigest(entry.text);
+      const fresh =
+        Array.isArray(entry.embedding) &&
+        entry.embedding.length > 0 &&
+        (!entry.embeddingModel || entry.embeddingModel === targetModel) &&
+        (!entry.embeddingTextSha256 || entry.embeddingTextSha256 === digest);
+      if (!fresh) pendingIndices.push(i);
+    }
+    if (!pendingIndices.length) return { embedded: 0, model: targetModel, skipped: false };
+    try {
+      const texts = pendingIndices.map((idx) => this.state.entries[idx]!.text);
+      const { vectors, model } = await embedTextsWithEndpoint(texts, cfg);
+      for (let j = 0; j < pendingIndices.length; j++) {
+        const entry = this.state.entries[pendingIndices[j]!]!;
+        this.state.entries[pendingIndices[j]!] = {
+          ...entry,
+          embedding: vectors[j]!,
+          embeddingModel: model,
+          embeddingTextSha256: embeddingTextDigest(entry.text),
+        };
+      }
+      this.save();
+      return { embedded: pendingIndices.length, model, skipped: false };
+    } catch (err) {
+      return {
+        embedded: 0,
+        skipped: true,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * Neural-first semantic retrieval: embeds the query and any uncached KB entries via the configured
+   * OpenAI-compatible `/v1/embeddings` service (persisting cached vectors in `.natlang/kb/store.json`),
+   * falling back cleanly to lexical IDF + hash sketch ONLY when no embedding server is reachable.
+   */
+  async retrieveAsync(options: ProjectKbRetrieveOptions): Promise<ProjectKbRetrieveAsyncResult> {
+    if (options.queryEmbedding?.length) {
+      return {
+        hits: this.retrieve(options),
+        retrievalMode: 'neural',
+        embeddedEntries: 0,
+      };
+    }
+    const cfg = resolveProjectKbEmbeddingConfig(options.embedding ?? this.embeddingConfig);
+    if (!cfg) {
+      return {
+        hits: this.retrieve(options),
+        retrievalMode: 'hybrid-fallback',
+        embeddedEntries: 0,
+        fallbackReason: 'no embedding endpoint configured',
+      };
+    }
+    const scopeSet = options.scopes?.length ? new Set(options.scopes) : null;
+    const excludeTasks = new Set((options.excludeTasks ?? []).map(String));
+    const excludeGroups = new Set((options.excludeSourceGroups ?? []).map(String));
+    const eligibleIds = new Set<string>();
+    for (const entry of this.state.entries) {
+      if (scopeSet) {
+        if (!scopeSet.has(entry.scope)) continue;
+      } else {
+        if (!entryMatchesMountedContext(entry, { domain: options.domain, packages: options.activePackages })) continue;
+        if (options.repoSha && entry.scope.startsWith('repo:') && entry.scope !== `repo:${options.repoSha}`) continue;
+      }
+      if (excludeTasks.size && entry.taskIds.some((id) => excludeTasks.has(id))) continue;
+      if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
+      eligibleIds.add(entry.recordId);
+    }
+    const sync = await this.ensureEmbeddings(cfg, eligibleIds);
+    if (sync.skipped) {
+      return {
+        hits: this.retrieve(options),
+        retrievalMode: 'hybrid-fallback',
+        embeddedEntries: 0,
+        fallbackReason: sync.reason,
+      };
+    }
+    try {
+      const { vectors, model } = await embedTextsWithEndpoint([options.query], cfg);
+      const hits = this.retrieve({ ...options, queryEmbedding: vectors[0] });
+      return {
+        hits,
+        retrievalMode: 'neural',
+        embeddingModel: model,
+        embeddedEntries: sync.embedded,
+      };
+    } catch (err) {
+      return {
+        hits: this.retrieve(options),
+        retrievalMode: 'hybrid-fallback',
+        embeddedEntries: sync.embedded,
+        fallbackReason: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /** Retrieve neural-ranked hits and prime them into a Neuralese latent state when `backend` supports Neuralese. */
+  async retrieveAndPrime(
+    options: ProjectKbRetrieveOptions & {
+      neuralese?: ProjectKbNeuraleseBackend;
+      maxChars?: number;
+    },
+  ): Promise<ProjectKbRetrieveAsyncResult & { injected: ProjectKbInjectedLessons }> {
+    const retrieved = await this.retrieveAsync(options);
+    const injected = await primeRetrievedLessonsAsNeuralese(retrieved.hits, {
+      backend: options.neuralese,
+      maxChars: options.maxChars,
+      cache: this.neuralesePrimeCache,
+    });
+    return { ...retrieved, injected };
+  }
+
+  /**
+   * Async curation helper that computes and caches a neural embedding from `/v1/embeddings`
+   * when configured and reachable before committing atomically to `.natlang/kb/store.json`.
+   */
+  async curateAsync(
+    request: ProjectKbCurateRequest,
+    explicitConfig?: ProjectKbEmbeddingConfig,
+  ): Promise<ProjectKbCurateResult & { embedded: boolean; embeddingModel?: string }> {
+    if (request.action === 'SKIP' || request.embedding?.length) {
+      return { ...this.curate(request), embedded: Boolean(request.embedding?.length), embeddingModel: request.embeddingModel };
+    }
+    const cfg = resolveProjectKbEmbeddingConfig(explicitConfig ?? this.embeddingConfig);
+    if (!cfg) return { ...this.curate(request), embedded: false };
+    try {
+      const { vectors, model } = await embedTextsWithEndpoint([request.text], cfg);
+      const res = this.curate({ ...request, embedding: vectors[0], embeddingModel: model });
+      return { ...res, embedded: true, embeddingModel: model };
+    } catch {
+      return { ...this.curate(request), embedded: false };
+    }
+  }
+
+  /**
+   * Run the pluggable curation policy hook (crisp default or natural-language Librarian `.nl` policy),
+   * enforce fail-closed held-out & schema invariants, optionally embed via `/v1/embeddings`, and commit.
+   */
+  async curateWithPolicy(
+    candidate: ProjectKbCurationCandidate,
+    options: {
+      policy?: ProjectKbCurationPolicy;
+      embedding?: ProjectKbEmbeddingConfig;
+    } = {},
+  ): Promise<{
+    decision: ProjectKbCurationDecision;
+    result: ProjectKbCurateResult;
+    embedded: boolean;
+    embeddingModel?: string;
+  }> {
+    const policy = options.policy ?? this.curationPolicy ?? createProjectKbCurationPolicy();
+    const existingMatches = this.state.entries.filter((entry) => entry.scope === candidate.scope);
+    const decision = await policy({ candidate, existingMatches });
+
+    // Fail-closed crisp safety invariants regardless of whether crisp or NL policy decided.
+    const excludedTasks = new Set((candidate.excludeTasks ?? []).map(String).filter(Boolean));
+    const excludedGroups = new Set((candidate.excludeSourceGroups ?? []).map(String).filter(Boolean));
+    const hitsExcluded =
+      (candidate.taskIds ?? []).some((id) => excludedTasks.has(String(id))) ||
+      (candidate.sourceGroups ?? []).some((grp) => excludedGroups.has(String(grp)));
+    const nextScope = decision.scope ?? candidate.scope;
+    const nextText = String(decision.text ?? candidate.text ?? '').trim();
+    if (decision.action === 'SKIP' || hitsExcluded || !isValidScope(nextScope) || !nextText) {
+      const safeDecision: ProjectKbCurationDecision = {
+        action: 'SKIP',
+        reason: hitsExcluded ? 'blocked by fail-closed held-out guard' : decision.reason,
+      };
+      return {
+        decision: safeDecision,
+        result: { action: 'SKIP', recordId: null, entryCount: this.state.entries.length, digest: this.digest() },
+        embedded: false,
+      };
+    }
+
+    const res = await this.curateAsync(
+      {
+        action: decision.action,
+        scope: nextScope,
+        kind: decision.kind ?? candidate.kind ?? 'repair',
+        text: nextText,
+        targetRecordId: decision.targetRecordId ?? candidate.targetRecordId,
+        taskIds: candidate.taskIds,
+        sourceGroups: candidate.sourceGroups,
+        reason: decision.reason ?? candidate.reason,
+      },
+      options.embedding,
+    );
+    return {
+      decision,
+      result: {
+        action: res.action,
+        recordId: res.recordId,
+        entryCount: res.entryCount,
+        digest: res.digest,
+      },
+      embedded: res.embedded,
+      embeddingModel: res.embeddingModel,
+    };
   }
 
   private pushHistory(reason: string): void {
@@ -865,6 +1488,7 @@ export class ProjectKbStore {
     const taskIds = [...new Set((request.taskIds ?? []).map(String).filter(Boolean))];
     const sourceGroups = [...new Set((request.sourceGroups ?? []).map(String).filter(Boolean))];
     const embedding = normalizeEmbedding(request.embedding);
+    const embeddingModel = request.embeddingModel?.trim() || undefined;
 
     this.pushHistory(request.reason ?? `curate:${request.action}`);
 
@@ -876,9 +1500,18 @@ export class ProjectKbStore {
       if (idx >= 0) {
         const prev = this.state.entries[idx]!;
         const mergedText = request.action === 'MERGE' && !prev.text.includes(text) ? `${prev.text}\n${text}` : text;
-        const nextEmbedding = embedding ?? prev.embedding;
+        const textChanged = mergedText !== prev.text;
+        const nextEmbedding = embedding ?? (textChanged ? undefined : prev.embedding);
+        const nextEmbeddingModel = embedding ? embeddingModel : (textChanged ? undefined : prev.embeddingModel);
+        const nextEmbeddingSha = nextEmbedding ? embeddingTextDigest(mergedText) : undefined;
+        const {
+          embedding: _prevEmb,
+          embeddingModel: _prevEmbModel,
+          embeddingTextSha256: _prevEmbSha,
+          ...prevClean
+        } = prev;
         this.state.entries[idx] = {
-          ...prev,
+          ...prevClean,
           scope: request.scope,
           kind,
           text: mergedText,
@@ -887,6 +1520,8 @@ export class ProjectKbStore {
           weight: request.action === 'MERGE' ? Math.min(4, prev.weight + 0.5) : prev.weight,
           updatedAt: now,
           ...(nextEmbedding ? { embedding: [...nextEmbedding] } : {}),
+          ...(nextEmbedding && nextEmbeddingModel ? { embeddingModel: nextEmbeddingModel } : {}),
+          ...(nextEmbeddingSha ? { embeddingTextSha256: nextEmbeddingSha } : {}),
         };
         this.save();
         return {
@@ -916,15 +1551,27 @@ export class ProjectKbStore {
     }
     if (existingIdx >= 0) {
       const prev = this.state.entries[existingIdx]!;
-      const nextEmbedding = embedding ?? prev.embedding;
+      const nextText = text.length > prev.text.length && kind === 'repair' ? text : prev.text;
+      const textChanged = nextText !== prev.text;
+      const nextEmbedding = embedding ?? (textChanged ? undefined : prev.embedding);
+      const nextEmbeddingModel = embedding ? embeddingModel : (textChanged ? undefined : prev.embeddingModel);
+      const nextEmbeddingSha = nextEmbedding ? embeddingTextDigest(nextText) : undefined;
+      const {
+        embedding: _prevEmb,
+        embeddingModel: _prevEmbModel,
+        embeddingTextSha256: _prevEmbSha,
+        ...prevClean
+      } = prev;
       this.state.entries[existingIdx] = {
-        ...prev,
-        text: text.length > prev.text.length && kind === 'repair' ? text : prev.text,
+        ...prevClean,
+        text: nextText,
         kind: prev.kind === 'repair' || kind === 'repair' ? 'repair' : kind,
         taskIds: [...new Set([...prev.taskIds, ...taskIds])],
         sourceGroups: [...new Set([...prev.sourceGroups, ...sourceGroups])],
         updatedAt: now,
         ...(nextEmbedding ? { embedding: [...nextEmbedding] } : {}),
+        ...(nextEmbedding && nextEmbeddingModel ? { embeddingModel: nextEmbeddingModel } : {}),
+        ...(nextEmbeddingSha ? { embeddingTextSha256: nextEmbeddingSha } : {}),
       };
       this.save();
       return {
@@ -947,6 +1594,8 @@ export class ProjectKbStore {
         createdAt: now,
         updatedAt: now,
         ...(embedding ? { embedding } : {}),
+        ...(embedding && embeddingModel ? { embeddingModel } : {}),
+        ...(embedding ? { embeddingTextSha256: embeddingTextDigest(text) } : {}),
       });
     }
     this.save();
@@ -1312,6 +1961,6 @@ export class ProjectKbStore {
   }
 }
 
-export function openProjectKb(projectRoot: string): ProjectKbStore {
-  return new ProjectKbStore(projectRoot);
+export function openProjectKb(projectRoot: string, options?: ProjectKbStoreOptions): ProjectKbStore {
+  return new ProjectKbStore(projectRoot, options);
 }

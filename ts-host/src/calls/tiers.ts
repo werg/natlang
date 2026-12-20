@@ -14,6 +14,7 @@ import { canonicalValue } from '../native/refinement.js';
 import { crispPolicy, failureKind, foldEvent, moveTier, newTierEvidence, ruleOf, setTierState, summaryOfTier, type Evidence, type EvidenceRule,
   type EvidenceState, type PromotionDecision, type TierEvidence } from './evidence.js';
 import { DEFAULT_SETTINGS, type CallStoreSettings } from '../native/call-records.js';
+import type { SoftPromptConfig } from './moe-routing.js';
 
 /**
  * 0 the teacher model, 1 the student model, 2 specialized natural language (trace-specialized guidance for the student),
@@ -33,6 +34,12 @@ export type TierAttempt = {
   model?: string;
   /** Specialized guidance for the model, added to its system prompt for this attempt (tier 2). */
   guidance?: string;
+  /** Per-call / per-package MoE adapter stack attached for this attempt (tier 4). */
+  adapters?: { id: string; scale: number }[];
+  /** Active package ID routed for this attempt (tier 4). */
+  packageId?: string;
+  /** Optional trained soft prompts bound for this attempt (tier 4). */
+  softPrompts?: SoftPromptConfig;
   /** A tier's own crisp case, tried before stored compilations; admitted by the tier's guard already. */
   cases?: LoadedCase[];
   /** Set by a tier's case when it declined the call after running (its output check failed): why. */
@@ -171,13 +178,86 @@ export class ImplementationTier implements Tier {
   verify(): Verdict { return true; }
 }
 
-/** Tier 4: a Neuralese soft program or adapter. Interface only: it never serves until a learning-continuum artifact exists. */
+export type NeuraleseTierConfig = {
+  /** Custom tier identifier (defaults to `'tier4'` or `'tier4:<packageId>'`). */
+  id?: string;
+  /** Optional model profile (`options.models`) for this tier. */
+  model?: string;
+  /** Package ID bound to this Tier-4 adapter / soft-prompt artifact. */
+  packageId?: string;
+  /** Per-call adapter stack attached when this Tier-4 artifact serves. */
+  adapters?: readonly { readonly id: string; readonly scale?: number }[];
+  /** Optional trained soft prompts attached when this Tier-4 artifact serves. */
+  softPrompts?: SoftPromptConfig;
+  /** Optional guard over inputs before serving at Tier 4. */
+  canServe?: (input: TierInput) => boolean | Promise<boolean>;
+  /** Output verifier; failure deoptimizes cleanly to lower tiers. */
+  verify?: Check;
+  /** Allow shadow comparison against lower tiers. */
+  shadow?: boolean;
+};
+
+/**
+ * Tier 4: a Neuralese soft program, soft-prompt bundle, or per-package MoE adapter.
+ * When constructed with no config (zero artifacts), stays dormant (`canServe() === false`);
+ * when bound with adapters, soft prompts, or a package route, serves via the kernel's
+ * TierAttempt plan and deoptimizes cleanly on guard/verification failure.
+ */
 export class NeuraleseTier implements Tier {
-  readonly id = 'tier4';
-  readonly level = 4;
-  canServe(): boolean { return false; }
-  async serve(): Promise<unknown> { throw new Error('tier 4 (Neuralese soft program) is not implemented'); }
-  verify(): Verdict { return true; }
+  readonly id: string;
+  readonly level = 4 as const;
+  readonly packageId?: string;
+  readonly adapters: readonly { id: string; scale: number }[];
+  readonly softPrompts?: SoftPromptConfig;
+  readonly model?: string;
+  private readonly guard?: (input: TierInput) => boolean | Promise<boolean>;
+  private readonly check?: Check;
+  shadow?: (input: TierInput) => Promise<unknown>;
+
+  constructor(config?: NeuraleseTierConfig) {
+    this.packageId = config?.packageId;
+    this.adapters = (config?.adapters ?? []).map((a) => ({ id: a.id, scale: a.scale ?? 1.0 }));
+    this.softPrompts = config?.softPrompts;
+    this.model = config?.model;
+    this.guard = config?.canServe;
+    this.check = config?.verify;
+    this.id = config?.id ?? (this.packageId ? `tier4:${this.packageId}` : 'tier4');
+    if (config?.shadow && this.isConfigured()) {
+      this.shadow = (input) => input.run(this.plan());
+    }
+  }
+
+  private isConfigured(): boolean {
+    return this.adapters.length > 0 || Boolean(this.softPrompts) || Boolean(this.packageId);
+  }
+
+  private plan(): Omit<TierAttempt, 'tier'> {
+    return {
+      strict: false,
+      compiled: false,
+      ...(this.model ? { model: this.model } : {}),
+      ...(this.adapters.length ? { adapters: this.adapters.map((a) => ({ ...a })) } : {}),
+      ...(this.packageId ? { packageId: this.packageId } : {}),
+      ...(this.softPrompts ? { softPrompts: this.softPrompts } : {}),
+    };
+  }
+
+  canServe(input: TierInput): boolean | Promise<boolean> {
+    if (!this.isConfigured()) return false;
+    if (this.model && !input.hasModel(this.model)) return false;
+    return this.guard ? this.guard(input) : true;
+  }
+
+  async serve(input: TierInput): Promise<unknown> {
+    if (!this.isConfigured()) {
+      throw new Error('tier 4 (Neuralese soft program) has no configured adapters or soft prompts');
+    }
+    return input.run(this.plan());
+  }
+
+  verify(input: TierInput, output: unknown): Verdict | Promise<Verdict> {
+    return this.check ? this.check(input.args, output) : true;
+  }
 }
 
 // --- Configuration ---------------------------------------------------------------------------------------------------

@@ -35,6 +35,7 @@ def _make_domain(tmp_path: Path) -> Path:
                 'schema': 'natlang.package/v2',
                 'name': f'sw-{pkg}',
                 'version': '0.1.0',
+                'include': ['SKILL.md'],
                 'domainPackage': {'domain': 'software-engineering', 'provides': [pkg], 'skill': 'SKILL.md'},
             }),
             encoding='utf-8',
@@ -51,8 +52,8 @@ def _make_domain(tmp_path: Path) -> Path:
                     'scope': 'pkg:lang-python',
                     'kind': 'repair',
                     'text': 'Use multiprocessing pool.starmap instead of pool.map for tuple arguments.',
-                    'taskIds': ['py_task_0'],
-                    'sourceGroups': ['grp_py_0'],
+                    'taskIds': ['py_task_0', 'py_task_2'],
+                    'sourceGroups': ['grp_py_0', 'grp_py_2'],
                     'weight': 1.2,
                     'uses': 3,
                     'observedLift': 0.75,
@@ -310,6 +311,7 @@ def test_sleep_compiler_end_to_end_isolation_hkb_and_consolidation(tmp_path: Pat
         '--lora-rank', '48',
         '--dry-run-train',
         '--refresh-hkb',
+        '--test-trigram-encoder',
         '--node-bin', _find_node(),
         '--report-out', str(report_path),
     ])
@@ -366,7 +368,7 @@ def test_sleep_compiler_end_to_end_isolation_hkb_and_consolidation(tmp_path: Pat
     q_key, _, _ = enc('multiprocessing pool starmap tuple arguments')
     kb = ScopedExperienceKB(
         overlay_path,
-        admission=HeldAdmission(known=frozenset({'py_task_0'}), excluded=frozenset({'held_excl_task'})),
+        admission=HeldAdmission(known=frozenset({'py_task_0', 'py_task_2'}), excluded=frozenset({'held_excl_task'})),
         readonly=True,
     )
     try:
@@ -514,6 +516,7 @@ def test_sleep_compiler_retriggers_on_episode_growth_and_updates_manifest_on_tra
             domain_root=domain,
             run_dirs=[run_dir],
             train_adapters=True,
+            hkb_test_trigram_encoder=True,
             run_consolidate=False,
         )
 
@@ -533,6 +536,7 @@ def test_sleep_compiler_retriggers_on_episode_growth_and_updates_manifest_on_tra
             base_model='models/base',
             checkpoint='models/ckpt.pt',
             base_native_identity=identity,
+            hkb_test_trigram_encoder=True,
             run_consolidate=False,
         )
     assert m_run.call_count == 1
@@ -564,6 +568,7 @@ def test_sleep_compiler_retriggers_on_episode_growth_and_updates_manifest_on_tra
     report2 = sleep_compiler.run_sleep_compile(
         domain_root=domain,
         run_dirs=[run_dir],
+        hkb_test_trigram_encoder=True,
         run_consolidate=False,
     )
     assert report2['packages_ready_for_lora'] == []
@@ -605,6 +610,7 @@ def test_sleep_compiler_failed_trainer_preserves_previous_count_fail_closed(tmp_
                 train_adapters=True,
                 base_model='models/base',
                 checkpoint='models/ckpt.pt',
+                hkb_test_trigram_encoder=True,
                 run_consolidate=False,
             )
 
@@ -821,6 +827,7 @@ def test_sleep_compiler_work_dir_keeps_weights_dir_lean_and_cleans_scratch(tmp_p
         '--run-dir', str(run_dir),
         '--work-dir', str(work_dir),
         '--dry-run-train',
+        '--test-trigram-encoder',
         '--skip-consolidate',
         '--report-out', str(report_path),
     ])
@@ -857,7 +864,144 @@ def test_sleep_compiler_work_dir_keeps_weights_dir_lean_and_cleans_scratch(tmp_p
     assert not (weights_dir / 'package_train_episodes.jsonl').exists()
     assert not (weights_dir / 'chains_train.pkl').exists()
     assert ext_factors.is_dir() and (ext_factors / 'policy_manifest.json').is_file()
-    assert sorted(p.name for p in weights_dir.iterdir()) == ['artifacts', 'manifest.json', 'result.json', 'sleep_state.json']
+    assert sorted(p.name for p in weights_dir.iterdir()) == [
+        'artifacts',
+        'manifest.json',
+        'result.json',
+        'sleep_state.json',
+        'trainable_rows_fp32.safetensors',
+    ]
+
+
+def test_export_lora_preserves_peft_keys_scales_trainable_rows_and_sglang_cores(tmp_path: Path):
+    """Verify zero silent weight dropping across PEFT keys, missing .weight suffixes, per-matrix scales,
+    trainable_rows, AND exact SGLang FP32 `{module}.C` safetensors round-trip in Meta-Bank export.
+    """
+    import torch
+    from safetensors.torch import load_file, save_file
+    from natlang_neuralese.model.native_artifact import decode_native_tensor_artifact
+
+    domain = _make_domain(tmp_path)
+    identity = {
+        'architecture': 'lfm3-test',
+        'checkpoint_sha256': 'a' * 64,
+        'embedding_weight_sha256': 'b' * 64,
+        'tokenizer_fingerprint': 'c' * 64,
+    }
+
+    # Package 1: PEFT-style keys without .weight suffix + per-matrix scale override + trainable_rows
+    fdir1 = tmp_path / 'factors_peft'
+    fdir1.mkdir()
+    gen = torch.Generator().manual_seed(11)
+    q_a1 = torch.randn((4, 16), generator=gen, dtype=torch.float32)
+    q_b1 = torch.randn((16, 4), generator=gen, dtype=torch.float32)
+    k_a1 = torch.randn((4, 16), generator=gen, dtype=torch.float32)
+    k_b1 = torch.randn((8, 4), generator=gen, dtype=torch.float32)
+    v_a1 = torch.randn((4, 16), generator=gen, dtype=torch.float32)
+    v_b1 = torch.randn((8, 4), generator=gen, dtype=torch.float32)
+    rows_t = torch.randn((4, 16), generator=gen, dtype=torch.float32)
+    ids_t = torch.tensor([100, 101, 102, 103], dtype=torch.int64)
+    save_file(
+        {
+            'base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight': q_a1,
+            'base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight': q_b1,
+            'lora_A.model.layers.0.self_attn.k_proj': k_a1,
+            'lora_B.model.layers.0.self_attn.k_proj': k_b1,
+            'lora_A.model.layers.0.self_attn.v_proj.weight': v_a1,
+            'lora_B.model.layers.0.self_attn.v_proj.weight': v_b1,
+            'trainable_rows.rows': rows_t,
+            'trainable_rows.token_ids': ids_t,
+        },
+        str(fdir1 / 'adapter_factors_fp32.safetensors'),
+    )
+    (fdir1 / 'policy_manifest.json').write_text(
+        json.dumps({
+            'adapter_factors_file': 'adapter_factors_fp32.safetensors',
+            'adapter_spec': {'rank': 4, 'alpha': 4.0},
+            'scales': {'model.layers.0.self_attn.k_proj': 2.5},
+        }),
+        encoding='utf-8',
+    )
+    wdir1 = domain / 'packages' / 'lang-python' / '.natlang' / 'weights'
+    rel1 = sleep_compiler.export_lora_factors_to_weight_release(
+        factors_dir=fdir1,
+        weights_dir=wdir1,
+        package_id='lang-python',
+        domain='software-engineering',
+        base_native_identity=identity,
+        trained_episode_count=12,
+    )
+    assert rel1['parameter_count'] == 3
+    assert rel1['weight_preservation_max_error'] < 1e-5
+    assert rel1['trainable_rows_preserved'] is True
+    tr_loaded = load_file(rel1['trainable_rows_path'])
+    assert torch.allclose(tr_loaded['trainable_rows.rows'], rows_t)
+    assert torch.equal(tr_loaded['trainable_rows.token_ids'], ids_t)
+    art1, _ = decode_native_tensor_artifact(Path(rel1['artifact_path']).read_bytes())
+    assert set(art1.provenance['adapter_spec']['parameter_names']) == {
+        'port.hf.model.layers.0.self_attn.q_proj.weight',
+        'port.hf.model.layers.0.self_attn.k_proj.weight',
+        'port.hf.model.layers.0.self_attn.v_proj.weight',
+    }
+    # Verify per-matrix scale (2.5) was preserved into exported k_proj factors
+    k_delta_in = 2.5 * (k_b1 @ k_a1)
+    k_delta_out = art1.tensors['lora_B.port.hf.model.layers.0.self_attn.k_proj.weight'] @ art1.tensors['lora_A.port.hf.model.layers.0.self_attn.k_proj.weight']
+    assert torch.allclose(k_delta_in, k_delta_out, atol=1e-5)
+
+    # Package 2 -> build Meta-Bank -> verify SGLang shared_basis_fp32.safetensors + shared_basis_core_fp32.safetensors!
+    fdir2 = tmp_path / 'factors_pkg2'
+    fdir2.mkdir()
+    save_file(
+        {
+            'lora_A.model.layers.0.self_attn.q_proj.weight': torch.randn((4, 16), generator=gen, dtype=torch.float32),
+            'lora_B.model.layers.0.self_attn.q_proj.weight': torch.randn((16, 4), generator=gen, dtype=torch.float32),
+            'lora_A.model.layers.0.self_attn.k_proj.weight': torch.randn((4, 16), generator=gen, dtype=torch.float32),
+            'lora_B.model.layers.0.self_attn.k_proj.weight': torch.randn((8, 4), generator=gen, dtype=torch.float32),
+            'lora_A.model.layers.0.self_attn.v_proj.weight': torch.randn((4, 16), generator=gen, dtype=torch.float32),
+            'lora_B.model.layers.0.self_attn.v_proj.weight': torch.randn((8, 4), generator=gen, dtype=torch.float32),
+        },
+        str(fdir2 / 'adapter_factors_fp32.safetensors'),
+    )
+    wdir2 = domain / 'packages' / 'net-http-tls' / '.natlang' / 'weights'
+    sleep_compiler.export_lora_factors_to_weight_release(
+        factors_dir=fdir2,
+        weights_dir=wdir2,
+        package_id='net-http-tls',
+        domain='software-engineering',
+        base_native_identity=identity,
+        trained_episode_count=12,
+    )
+    mb = sleep_compiler.build_or_update_domain_meta_bank(domain_root=domain, basis_rank=6)
+    assert mb['built'] is True
+    assert mb['shared_basis_verified_max_error'] < 1e-4
+    assert Path(mb['shared_basis_path']).is_file()
+    for pkg in ('lang-python', 'net-http-tls'):
+        core_info = mb['shared_basis_cores'][pkg]
+        assert core_info['sglang_ready'] is True
+        st_path = Path(core_info['safetensors_path'])
+        assert st_path.name == 'shared_basis_core_fp32.safetensors' and st_path.is_file()
+        c_tensors = load_file(str(st_path))
+        assert 'layers.0.qkv_proj.C' in c_tensors
+        assert c_tensors['layers.0.qkv_proj.C'].dtype == torch.float32
+
+    # Unrecognized lora_* key must fail closed rather than silently dropping trained weights!
+    bad_dir = tmp_path / 'factors_bad'
+    bad_dir.mkdir()
+    save_file(
+        {
+            'lora_A.model.layers.0.self_attn.q_proj.weight': q_a1,
+            'lora_B.model.layers.0.self_attn.q_proj.weight': q_b1,
+            'weird_lora_extra_tensor': torch.ones((2, 2)),
+        },
+        str(bad_dir / 'adapter_factors_fp32.safetensors'),
+    )
+    with pytest.raises(ValueError, match='silently drop unrecognized LoRA'):
+        sleep_compiler.export_lora_factors_to_weight_release(
+            factors_dir=bad_dir,
+            weights_dir=tmp_path / 'bad_out',
+            package_id='bad',
+            base_native_identity=identity,
+        )
 
 
 def test_sleep_compiler_contains_no_machine_paths():

@@ -16,6 +16,8 @@ export type {
   TaskEligibilityResult,
 } from './exporter.js';
 export {
+  checkLessonGraduationHygiene,
+  collectPackageExportedHelpers,
   consolidateDomainWorkspace,
   createTaskEnvironment,
   normalizeVerifierCommand,

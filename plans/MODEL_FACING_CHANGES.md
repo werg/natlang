@@ -3,6 +3,15 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-20 — Default-on return-contract hoisting, default-on learned compaction + logged Neuralese sentinels, and epoch-scoped loop-breaker
+
+Two model-facing prompt/rendering upgrades became default-on on first principles, paired with a loop-breaker false-positive fix:
+
+- **Default-on first-pass structural return-contract hoisting (`hoistContracts`)** (`ts-host/src/native/contract-hoist.ts`, `ts-host/src/native/agent.ts`, `ts-host/src/teacher/serving-request.ts`). Deterministic structural return-type directives are now hoisted into the call's opening notes on pass 1 by default across both live serving and teacher prompt rebuild (`servingRequest`) so train and serve prompts stay symmetric. Opt-out via `hoistContracts: false`, `NATLANG_HOIST_CONTRACTS=0`, `NATLANG_PROMPT_REVISION=2026-11-22`, or `NATLANG_MODEL_FACING=none`.
+- **Default-on learned Neuralese compaction, `Logged Neuralese:` sentinel surfacing, and progressive skill disclosure** (`ts-host/src/native/agent.ts`, `ts-host/src/native/runtime.ts`, `ts-host/src/native/realm.ts`, `ts-host/src/skills/disclosure.ts`). `compaction` now defaults to `'nl'` automatically whenever `neuralese.capture` is configured and `supportsNeuralese(driver)` is true (`compaction: 'crisp'` or `NATLANG_NEURALESE_COMPACTION=crisp` opts out, and operator failures fall back cleanly to crisp cuts). When `console.log` inside `eval` receives a `NeuraleseRef` not already rendered in the return value or stored locals, `NativeSession` appends a `Logged Neuralese:` line carrying the sentinel and `await read(name)` guidance. Mounted domain playbooks exceeding the inline disclosure budget progressively defer overflow skills to `readSkill("<name>")` / `read_code`.
+- **Epoch-scoped loop-breaker** (`ts-host/src/native/agent.ts`, `ts-host/src/evolution/agent-runner.ts`). Hard-stop duplicate counts (`visibleHits >= 5`) and periodic cycle detection are now strictly scoped to the current uncompacted `compactionEpoch`, and sandbox repeat tracking checks whether external state/output actually changed before incrementing — preventing false kills on live status polls and post-compaction file re-reads.
+- **Verification.** Covered in `ts-host/test/ts-default-on-flags.test.mjs`, `ts-host/test/ts-host-unification.test.mjs`, `ts-host/test/return-status.test.mjs`, and `ts-host/test/adversarial-hardening.test.mjs`.
+
 ### 2026-12-19 — Runtime loop-breaker notice on repeated identical tool calls
 
 In `ts-host/src/native/agent.ts`, repeated identical successful tool calls (`hits >= 2` in the 24-turn window) and

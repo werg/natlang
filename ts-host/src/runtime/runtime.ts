@@ -171,6 +171,12 @@ export type CompiledCrispFastPath = {
   readonly siteId: string;
   readonly digest: string;
   readonly sourceDigest?: string;
+  /** Repo/program-relative path of the target `.nl` function (e.g. `a/classify.nl`). */
+  readonly targetPath?: string;
+  /** Exact 16-char content revision (`hexDigest(nlSource).slice(0, 16)`) of the target `.nl` function when compiled. */
+  readonly targetRevision?: string;
+  /** Full content digest (`fingerprint(nlSource)`) of the target `.nl` function when compiled. */
+  readonly targetSourceDigest?: string;
   readonly fn: (...args: unknown[]) => { hit: true; value: unknown } | { hit: false } | Promise<{ hit: true; value: unknown } | { hit: false }>;
 };
 

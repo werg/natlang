@@ -44,7 +44,7 @@ def verify(expected: dict[str, Any], output: Any, item: dict[str, Any] | None = 
     status = output.get("status")
     violations = output.get("invariant_violations")
     schema_errors: list[str] = []
-    if status not in VALID_STATUSES:
+    if not isinstance(status, str) or status not in VALID_STATUSES:
         schema_errors.append(f"Invalid status: {status!r}")
     if not isinstance(violations, list) or not all(isinstance(v, str) and v in VALID_VIOLATIONS for v in violations):
         schema_errors.append(f"Invalid invariant_violations: {violations!r}")
@@ -54,8 +54,9 @@ def verify(expected: dict[str, Any], output: Any, item: dict[str, Any] | None = 
             schema_errors.append(f"Normalized record has invalid sku: {output.get('sku')!r}")
         if not isinstance(output.get("title"), str) or not output["title"].strip():
             schema_errors.append("Normalized record missing non-empty title")
-        if output.get("category") not in VALID_CATEGORIES:
-            schema_errors.append(f"Normalized record invalid category: {output.get('category')!r}")
+        cat = output.get("category")
+        if not isinstance(cat, str) or cat not in VALID_CATEGORIES:
+            schema_errors.append(f"Normalized record invalid category: {cat!r}")
         pq = output.get("pack_quantity")
         if not isinstance(pq, int) or isinstance(pq, bool) or pq < 1:
             schema_errors.append(f"Normalized record invalid pack_quantity: {pq!r}")

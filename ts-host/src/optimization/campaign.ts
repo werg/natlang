@@ -96,8 +96,8 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
     gateway,
   );
 
-  const methods: Readonly<Record<string, TeachingMethod>> = options.methods ?? {};
-  const availableMethods = Object.keys(methods);
+  const availableMethods = lesson.registeredMethods();
+  const hasRegisteredMethod = (name: string): boolean => availableMethods.includes(name);
   const loadedBundles: SkillBundle[] = [
     ...(options.skillBundles ?? []),
     ...(options.skillBundleIndexDir ? listSkillBundles(options.skillBundleIndexDir) : []),
@@ -212,8 +212,7 @@ export function adapt(prepared: PreparedSuite, options: AdaptCampaignOptions) {
   }
 
   async function runMethod(name: string) {
-    const method = Object.hasOwn(methods, name) ? methods[name] : undefined;
-    if (!method) {
+    if (!hasRegisteredMethod(name)) {
       throw new Error(
         `Adaptation method ${name} is not registered. Available: ${availableMethods.join(', ') || 'none'}.`,
       );

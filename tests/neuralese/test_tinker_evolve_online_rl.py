@@ -611,7 +611,7 @@ def test_parse_args_evolve_flags_and_defaults():
     assert args.evolve_domain == 'domains/software-engineering'
     assert args.evolve_image == 'natlang-swe-py312:v4'
     assert args.evolve_max_seconds == 240
-    assert args.max_epochs == 2
+    assert args.max_epochs == trl.DEFAULT_EVOLVE_MAX_EPOCHS
 
     args2 = trl.parse_args([
         '--work', '/tmp/w',
@@ -658,6 +658,44 @@ def test_score_evolve_architect_and_nested_kb_bonuses():
         assert sc.passed is False
 
     # End-to-end Architect repair + admission + modular .ts helper + applied KB + transfer lift.
+    # Direct solve MUST STRICTLY dominate fail-then-repair on EVERY combination (with or without transfer).
+    sc_direct_no_transfer = tr.score_evolve_architect_rubric(
+        initial_passed=True,
+        final_passed=True,
+        initial_score=1.0,
+        final_score=1.0,
+        transfer_passed=False,
+        completion_tokens=12000,
+        token_budget=12000,
+        model_calls=30,
+        call_budget=30,
+    )
+    sc_direct_with_transfer = tr.score_evolve_architect_rubric(
+        initial_passed=True,
+        final_passed=True,
+        initial_score=1.0,
+        final_score=1.0,
+        transfer_passed=True,
+        completion_tokens=12000,
+        token_budget=12000,
+        model_calls=30,
+        call_budget=30,
+    )
+    sc_lift_no_transfer = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=True,
+        initial_score=0.0,
+        final_score=1.0,
+        architect_intervened=True,
+        architect_admitted=True,
+        changed_files=['packages/sys-archives/tar.ts', '.natlang/kb/store.json'],
+        applied_kb_count=2,
+        transfer_passed=False,
+        completion_tokens=500,
+        token_budget=12000,
+        model_calls=2,
+        call_budget=30,
+    )
     sc_lift = tr.score_evolve_architect_rubric(
         initial_passed=False,
         final_passed=True,
@@ -668,15 +706,66 @@ def test_score_evolve_architect_and_nested_kb_bonuses():
         changed_files=['packages/sys-archives/tar.ts', '.natlang/kb/store.json'],
         applied_kb_count=2,
         transfer_passed=True,
+        completion_tokens=500,
+        token_budget=12000,
         model_calls=6,
         call_budget=30,
     )
     assert sc_lift.passed is True
-    assert sc_lift.components['retry_lift'] == pytest.approx(1.0)
-    assert sc_lift.components['admitted'] == pytest.approx(0.25)
+    assert sc_lift.components['retry_lift'] == pytest.approx(0.60)
+    assert sc_lift.components['admitted'] == pytest.approx(0.15)
     assert sc_lift.components['transfer'] == pytest.approx(0.35)
-    assert sc_lift.components['architecture'] == pytest.approx(0.15)
-    assert sc_lift.reward > 1.75
+    assert sc_lift.components['architecture'] == pytest.approx(0.10)
+    assert sc_lift.components['kb_used'] == pytest.approx(0.04)
+    assert sc_lift_no_transfer.reward < 0.95 < 1.0 <= sc_direct_no_transfer.reward
+    assert sc_lift.reward < sc_direct_with_transfer.reward
+
+    # Even with an inflated efficiency_bonus_cap, direct pass still strictly dominates fail-then-repair!
+    sc_lift_huge_eff = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=True,
+        architect_intervened=True,
+        architect_admitted=True,
+        changed_files=['a.ts'],
+        applied_kb_count=3,
+        transfer_passed=True,
+        completion_tokens=100,
+        token_budget=12000,
+        efficiency_bonus_cap=0.50,
+    )
+    assert sc_lift_huge_eff.reward < sc_direct_with_transfer.reward
+
+    # KB credit bonus MUST NOT be awarded on a failing run (even with partial score lift).
+    sc_fail_kb = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=False,
+        initial_score=0.0,
+        final_score=0.4,
+        architect_intervened=True,
+        architect_admitted=False,
+        changed_files=['packages/sys-archives/tar.ts'],
+        applied_kb_count=4,
+    )
+    assert sc_fail_kb.passed is False
+    assert sc_fail_kb.components['kb_used'] == 0.0
+    assert sc_fail_kb.components['architecture'] == 0.0
+
+    # Efficiency bonus rewards completion tokens (primary) with model calls secondary.
+    sc_short = tr.score_evolve_swe_rubric(
+        passed=True,
+        completion_tokens=1000,
+        token_budget=10000,
+        model_calls=10,
+        call_budget=30,
+    )
+    sc_long = tr.score_evolve_swe_rubric(
+        passed=True,
+        completion_tokens=9000,
+        token_budget=10000,
+        model_calls=2,
+        call_budget=30,
+    )
+    assert sc_short.components['efficiency'] > sc_long.components['efficiency']
 
     # Nested procedure + KB + transfer bonuses in evolve_swe are strictly pass-only.
     sc_pass = tr.score_evolve_swe_rubric(
@@ -914,7 +1003,8 @@ def test_run_evolve_architect_end_to_end_transfer_and_verified_kb(tmp_path: Path
     assert ep_ok['nested_child_calls'] == 1
     assert ep_ok['active_weight_adapters'] == ['domain_swe_lora_v1']
     assert ep_ok['active_soft_states'] == ['soft_skill_tar']
-    assert ep_ok['reward'] > 1.7
+    # Fail-then-repair + admitted + modular + KB + transfer + eff: strictly below direct solve with transfer (1.35)!
+    assert 1.20 <= ep_ok['reward'] < 1.35
     assert ep_reg['sanity_regressed'] is True
     assert ep_reg['reward'] == 0.0
 
@@ -1362,11 +1452,11 @@ def test_evolve_swe_task2_subprocess_timeout_does_not_erase_verified_task1_retry
         evolve_cli_path=tmp_path / 'main.js',
         subprocess_run_fn=_fake_sub,
     )
-    # Sample 0's verified retry pass on Task 1 survives Task 2's subprocess timeout!
+    # Sample 0's verified retry pass on Task 1 survives Task 2's subprocess timeout (strictly < 0.95 direct solve)!
     assert eps[0]['initial_passed'] is False
     assert eps[0]['passed'] is True
     assert eps[0]['timed_out'] is False
-    assert eps[0]['reward'] >= 1.25
+    assert 0.80 <= eps[0]['reward'] < 0.95
     assert eps[1]['passed'] is False
     assert eps[1]['timed_out'] is True
     assert eps[1]['reward'] == 0.0
@@ -1385,21 +1475,21 @@ def test_merge_fb_metrics_sums_colon_sum_and_weights_scalar_means():
     assert merged['loss:mean'] == pytest.approx((2.0 * 1000.0 + 6.0 * 100.0) / 1100.0)
 
 
-def test_parse_inkling_fallback_repairs_all_missing_closing_braces_and_prefix_json():
+def test_parse_inkling_fallback_rejects_missing_closing_braces_and_parses_complete_prefix_json():
+    # Cut-off JSON missing closing braces MUST NOT be silently repaired into rewarded tool_calls!
     raw_all_missing = (
         '<|message_model|><|content_invoke_tool_json|>'
         '{"name":"bash","args":{"cmd":"ls"<|end_message|>'
     )
     parsed = trl._parse_inkling_raw_text_fallback(raw_all_missing)
-    assert parsed is not None
-    assert parsed['tool_calls'][0]['function']['name'] == 'bash'
-    assert json.loads(parsed['tool_calls'][0]['function']['arguments']) == {'cmd': 'ls'}
+    assert parsed is None or not parsed.get('tool_calls')
 
-    raw_prefix_only = (
+    # Complete, balanced JSON with recipient prefix parses cleanly without brace fabrication.
+    raw_prefix_complete = (
         '<|message_model|>return_result<|content_invoke_tool_json|>'
-        '{"status":"success","value":{"ok":true}<|end_message|>'
+        '{"status":"success","value":{"ok":true}}<|end_message|>'
     )
-    parsed2 = trl._parse_inkling_raw_text_fallback(raw_prefix_only)
+    parsed2 = trl._parse_inkling_raw_text_fallback(raw_prefix_complete)
     assert parsed2 is not None
     assert parsed2['tool_calls'][0]['function']['name'] == 'return_result'
     assert json.loads(parsed2['tool_calls'][0]['function']['arguments']) == {'status': 'success', 'value': {'ok': True}}
@@ -1453,3 +1543,98 @@ def test_scheduler_max_epochs_caps_cognitive_contrasts_and_resets_visits_on_load
     sched.load_state_dict(saved_empty)
     assert sched.task_visits['natlang_grpo'] == {}
     assert sched.task_visits['cognitive_contrasts'] == {}
+
+
+def test_evolve_architect_keeps_neuralese_active_and_architect_turns_trainable_with_populated_hint_bank(tmp_path: Path):
+    from tml_renderers import chat as tr_chat, tinker as tr_tinker
+    from tml_renderers.renderers import Inkling2
+
+    domain_dir = tmp_path / 'domain'
+    (domain_dir / '.natlang').mkdir(parents=True)
+    task_row = {
+        'id': 'arch_live_1',
+        'rubric_kind': 'evolve_architect',
+        'family': 'lang-python',
+        'source_groups': ['sg_arch_live_1'],
+        'evolve_spec': {
+            'id': 'arch_live_1',
+            'domain': 'software-engineering',
+            'split': 'train',
+            'prompt': 'Fix module',
+            'sourceDir': str(tmp_path / 'src1'),
+        },
+    }
+    renderer = Inkling2()
+    arch_msgs = [
+        {'role': 'system', 'content': 'You are inside this call: evolveDomainArchitect(taskPrompt)'},
+        {'role': 'user', 'content': 'Inspect the failed attempt and edit KB.'},
+    ]
+    full_ml = tr_chat.MessageList.from_openai_chat_dicts(arch_msgs + [{'role': 'assistant', 'content': 'done'}])
+    ex = renderer.render_for_sft(full_ml)[0]
+    mi_full, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(ex)
+    full_toks = [int(t) for c in mi_full.chunks for t in c.tokens]
+    _, p_ids, _ = trl.render_oai_request_to_inkling(arch_msgs, None, renderer)
+    comp_toks = full_toks[len(p_ids):]
+
+    class _FakeSampler:
+        def sample(self, _mi, num_samples=1, sampling_params=None):
+            _ = (num_samples, sampling_params)
+            seq = SimpleNamespace(tokens=comp_toks, logprobs=[-0.1] * len(comp_toks), stop_reason='stop')
+            return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[seq]))
+
+    proxy = trl.TinkerSamplingProxy(
+        _FakeSampler(),
+        renderer,
+        renderer.tokenizer,
+        model_label='tinker://test',
+        native_state_endpoint='http://127.0.0.1:9999',
+    )
+    proxy.port = 18080
+    observed_configs: list[dict] = []
+
+    def _fake_run(cmd, *, cwd=None, env=None, capture_output=True, text=True, timeout=None):
+        _ = (cwd, capture_output, text, timeout)
+        cfg_file = Path(env['NATLANG_CONFIG_HOME']) / 'config.json'
+        assert cfg_file.is_file(), 'Expected config.json enabling neuraleseServer when proxy has native_state_endpoint'
+        observed_configs.append(json.loads(cfg_file.read_text(encoding='utf-8')))
+        # Simulate an on-policy evolveDomainArchitect turn hitting the proxy while hindsight_hints is populated!
+        ep_key = env['NATLANG_SERVER'].rsplit('/ep/', 1)[1]
+        proxy._handle_chat_completion(ep_key, {'messages': arch_msgs})
+        out_dir = Path(cmd[cmd.index('--out') + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({
+                'results': [{
+                    'taskId': 'arch_live_1',
+                    'initialPassed': False,
+                    'finalPassed': True,
+                    'initialScore': 0.0,
+                    'finalScore': 1.0,
+                    'architectIntervened': True,
+                    'architectAdmitted': True,
+                }],
+            }),
+            stderr='',
+        )
+
+    fake_cli = tmp_path / 'cli.js'
+    fake_cli.write_text('', encoding='utf-8')
+    grpo_turns, eps = trl.run_evolve_swe_group(
+        task_row,
+        group_id='g_arch_train',
+        group_size=1,
+        work_dir=tmp_path / 'work',
+        proxy=proxy,
+        rubric_kind='evolve_architect',
+        enable_architect=True,
+        evolve_domain=domain_dir,
+        evolve_cli_path=fake_cli,
+        hindsight_hints=[{'hint_text': 'Check imports before running pytest.'}],
+        subprocess_run_fn=_fake_run,
+    )
+    assert len(observed_configs) == 1
+    assert observed_configs[0]['profiles']['tinker-native']['neuraleseServer'] is True
+    # Architect turn MUST remain trainable in grpo_turns even with populated hindsight hints!
+    assert len(grpo_turns) == 1
+    assert len(eps) == 1 and eps[0]['passed'] is True

@@ -110,12 +110,29 @@ def _efficiency_bonus(
     used: float | None,
     budget: float | None,
     max_bonus: float,
+    *,
+    secondary_used: float | None = None,
+    secondary_budget: float | None = None,
+    primary_weight: float = 0.75,
 ) -> float:
-    """Pass-only efficiency bonus in ``[0, max_bonus]`` rewarding lower token/call/size usage."""
-    if max_bonus <= 0.0 or used is None or budget is None or budget <= 0.0:
+    """Pass-only efficiency bonus in ``[0, max_bonus]`` rewarding lower completion tokens (primary)
+    with model calls / size secondary."""
+    if max_bonus <= 0.0:
         return 0.0
-    frac_saved = _clamp01(1.0 - (float(used) / float(budget)))
-    return float(max_bonus) * frac_saved
+    has_primary = used is not None and budget is not None and float(budget) > 0.0
+    has_secondary = secondary_used is not None and secondary_budget is not None and float(secondary_budget) > 0.0
+    if has_primary and has_secondary:
+        w = _clamp01(primary_weight)
+        p_saved = _clamp01(1.0 - (float(used) / float(budget)))
+        s_saved = _clamp01(1.0 - (float(secondary_used) / float(secondary_budget)))
+        return float(max_bonus) * (w * p_saved + (1.0 - w) * s_saved)
+    if has_primary:
+        frac_saved = _clamp01(1.0 - (float(used) / float(budget)))
+        return float(max_bonus) * frac_saved
+    if has_secondary:
+        frac_saved = _clamp01(1.0 - (float(secondary_used) / float(secondary_budget)))
+        return float(max_bonus) * frac_saved
+    return 0.0
 
 
 def parse_rubric_mix(spec: str | Mapping[str, float] | None) -> dict[str, float]:
@@ -706,6 +723,8 @@ def score_repo_swe_rubric(
     regressed_tests: int = 0,
     model_calls: int | None = None,
     call_budget: int | None = None,
+    completion_tokens: int | None = None,
+    token_budget: int | None = None,
     max_partial_credit: float = 0.4,
     efficiency_bonus_cap: float = 0.05,
 ) -> RubricScore:
@@ -725,7 +744,13 @@ def score_repo_swe_rubric(
             components={'base': 0.0, 'partial': 0.0, 'efficiency': 0.0},
         )
     if all_tests_passed and int(regressed_tests) == 0:
-        eff = _efficiency_bonus(model_calls, call_budget, efficiency_bonus_cap)
+        eff = _efficiency_bonus(
+            completion_tokens,
+            token_budget,
+            efficiency_bonus_cap,
+            secondary_used=model_calls,
+            secondary_budget=call_budget,
+        )
         return RubricScore(
             family='repo_swe',
             reward=1.0 + eff,
@@ -942,6 +967,8 @@ def score_evolve_swe_rubric(
     max_partial_credit: float = 0.4,
     model_calls: int | None = None,
     call_budget: int | None = None,
+    completion_tokens: int | None = None,
+    token_budget: int | None = None,
     efficiency_bonus_cap: float = 0.05,
     nested_child_calls: int = 0,
     called_procedures: int = 0,
@@ -974,7 +1001,13 @@ def score_evolve_swe_rubric(
             },
         )
     if passed:
-        eff = _efficiency_bonus(model_calls, call_budget, efficiency_bonus_cap)
+        eff = _efficiency_bonus(
+            completion_tokens,
+            token_budget,
+            efficiency_bonus_cap,
+            secondary_used=model_calls,
+            secondary_budget=call_budget,
+        )
         nested_bonus = 0.04 if (int(called_procedures) > 0 or int(nested_child_calls) > 0) else 0.0
         kb_bonus = 0.02 if int(applied_kb_count) > 0 else 0.0
         transfer_bonus = 0.15 if transfer_passed is True else 0.0
@@ -1038,18 +1071,23 @@ def score_evolve_architect_rubric(
     critical_failure: bool = False,
     model_calls: int | None = None,
     call_budget: int | None = None,
+    completion_tokens: int | None = None,
+    token_budget: int | None = None,
     efficiency_bonus_cap: float = 0.05,
 ) -> RubricScore:
     """Rubric 6: True end-to-end ``natlang evolve run --architect`` counterfactual-lift rubric.
 
-    Trains a single unified policy across the entire living-domain loop:
-      - Solve directly on attempt 0 -> ``1.0`` + pass-only efficiency/nested/KB/transfer bonuses.
+    Trains a single unified policy across the entire living-domain loop while strictly enforcing
+    that solving directly on attempt 0 ALWAYS dominates failing first and repairing later:
+      - Solve directly on attempt 0 -> ``1.0`` + pass-only efficiency/nested/KB/transfer bonuses
+        (``>= 1.0`` without transfer; ``>= 1.35`` with transfer).
       - Fail attempt 0 -> Architect edits KB / crisp ``.ts`` helper / callable ``.nl`` folder -> retry + sanity + transfer:
         * Timeout, truncation, critical failure, or sanity regression -> ``0.0`` (strictly penalized in GRPO).
-        * Counterfactual lift ``max(0, final_score - initial_score)`` (up to ``1.0`` when retry passes),
-          plus ``+0.25`` when admitted past sanity gate, ``+0.35`` when a paired sibling transfer task passes
-          on the evolved domain, and up to ``+0.15`` architecture bonus for crisp ``.ts``/``.nl`` structure
-          or retrieved KB lessons that actually fired on retry/transfer.
+        * Verified 0->1 retry pass: ``retry_lift = 0.60``, ``admitted_bonus = 0.15`` when admitted past sanity gate,
+          ``arch_bonus <= 0.10`` (``0.06`` modular ``.ts``/``.nl`` + ``0.04`` KB used on verified pass), plus
+          pass-only efficiency capped so total pre-transfer repair reward is strictly ``< 0.95`` (capped at ``0.94``)
+          and strictly below direct pass both with and without ``transfer_bonus`` (``+0.35``).
+        * KB credit is awarded ONLY when KB actually contributed to a verified pass (never on a failing run).
     """
     is_to = bool(timed_out or truncated)
     is_crit = bool(critical_failure)
@@ -1065,12 +1103,20 @@ def score_evolve_architect_rubric(
                 'admitted': 0.0,
                 'transfer': 0.0,
                 'architecture': 0.0,
+                'kb_used': 0.0,
+                'efficiency': 0.0,
                 'sanity_regressed': 1.0 if sanity_regressed else 0.0,
                 'critical_failure': 1.0 if is_crit else 0.0,
             },
         )
 
-    eff = _efficiency_bonus(model_calls, call_budget, efficiency_bonus_cap)
+    eff = _efficiency_bonus(
+        completion_tokens,
+        token_budget,
+        efficiency_bonus_cap,
+        secondary_used=model_calls,
+        secondary_budget=call_budget,
+    )
     nested_bonus = 0.04 if (int(called_procedures) > 0 or int(nested_child_calls) > 0) else 0.0
     transfer_bonus = 0.35 if transfer_passed is True else 0.0
 
@@ -1087,48 +1133,68 @@ def score_evolve_architect_rubric(
                 'admitted': 0.0,
                 'transfer': transfer_bonus,
                 'architecture': nested_bonus + kb_bonus,
+                'kb_used': kb_bonus,
                 'efficiency': eff,
             },
         )
 
-    lift = max(0.0, float(final_score) - float(initial_score))
     if final_passed and not initial_passed:
-        lift = max(lift, 1.0)
-    admitted_bonus = 0.25 if (architect_admitted and final_passed) else 0.0
-
-    arch_bonus = 0.0
-    if final_passed or lift > 0.0:
+        lift = 0.60
+        admitted_bonus = 0.15 if architect_admitted else 0.0
         has_modular_code = any(
             str(f).endswith('.ts') or str(f).endswith('.nl')
             for f in (changed_files or ())
         )
-        if has_modular_code or int(called_procedures) > 0 or int(nested_child_calls) > 0:
-            arch_bonus += 0.08
-        if int(applied_kb_count) > 0:
-            arch_bonus += 0.07
+        mod_bonus = 0.06 if (has_modular_code or int(called_procedures) > 0 or int(nested_child_calls) > 0) else 0.0
+        kb_bonus = 0.04 if int(applied_kb_count) > 0 else 0.0
+        arch_bonus = mod_bonus + kb_bonus
+        # Cap pre-transfer fail-then-repair reward strictly below 0.95 (and strictly below 1.0 direct-pass baseline).
+        max_repair_pre_transfer = 0.94
+        raw_pre_transfer = lift + admitted_bonus + arch_bonus + eff
+        eff_applied = max(0.0, min(eff, max_repair_pre_transfer - (lift + admitted_bonus + arch_bonus)))
+        pre_transfer = min(max_repair_pre_transfer, raw_pre_transfer)
+        return RubricScore(
+            family='evolve_architect',
+            reward=pre_transfer + transfer_bonus,
+            passed=True,
+            timed_out=False,
+            components={
+                'base': 0.0,
+                'retry_lift': lift,
+                'admitted': admitted_bonus,
+                'transfer': transfer_bonus,
+                'transfer_repair': 0.0,
+                'architecture': arch_bonus,
+                'kb_used': kb_bonus,
+                'efficiency': eff_applied,
+            },
+        )
 
-    base_reward = lift + admitted_bonus + (transfer_bonus if (final_passed or architect_admitted) else 0.0) + arch_bonus
+    # Failing run (final_passed is False): no KB bonus, no architecture bonus, no full transfer bonus.
+    partial_lift = min(0.35, max(0.0, float(final_score) - float(initial_score)) * 0.60)
+    base_reward = partial_lift
     transfer_repair_credit = 0.0
     if base_reward <= 0.0 and transfer_passed is True and transfer_architect_admitted:
         # Verified 0->1 Architect repair admitted on the paired Task 2 inside a sequential episode:
-        # earn partial end-to-end credit (0.625) strictly below solving Task 1 (>= 1.0) and above 0.0.
+        # earn partial end-to-end credit (0.625) strictly below solving Task 1 (>= 1.0) and admitted Task-1 repair (>= 0.75).
         transfer_repair_credit = 0.625
         base_reward = transfer_repair_credit
     elif base_reward <= 0.0 and architect_intervened and not changed_files:
         base_reward = 0.02
     return RubricScore(
         family='evolve_architect',
-        reward=base_reward + (eff if final_passed else 0.0),
-        passed=bool(final_passed),
+        reward=base_reward,
+        passed=False,
         timed_out=False,
         components={
             'base': 0.0,
-            'retry_lift': lift,
-            'admitted': admitted_bonus,
-            'transfer': transfer_bonus if (final_passed or architect_admitted) else 0.0,
+            'retry_lift': partial_lift,
+            'admitted': 0.0,
+            'transfer': 0.0,
             'transfer_repair': transfer_repair_credit,
-            'architecture': arch_bonus,
-            'efficiency': eff if final_passed else 0.0,
+            'architecture': 0.0,
+            'kb_used': 0.0,
+            'efficiency': 0.0,
         },
     )
 
@@ -1175,6 +1241,8 @@ def score_episode_by_rubric(
     max_partial_credit: float = 0.4,
     model_calls: int | None = None,
     call_budget: int | None = None,
+    completion_tokens: int | None = None,
+    token_budget: int | None = None,
     inkling_tokens: int | None = None,
     inkling_token_budget: int | None = None,
     worker_tokens: int | None = None,
@@ -1191,6 +1259,8 @@ def score_episode_by_rubric(
     """Dispatch episode scoring to the requested canonical Tinker rubric and return ``(outcome, RubricScore)``."""
     canon = _RUBRIC_ALIASES.get(str(rubric_kind or 'natlang_grpo').strip().lower(), 'natlang_grpo')
     outcome, _quality, graded, passed, is_to = _extract_outcome_fields(scored_row, any_truncated=any_truncated)
+    eff_comp_tokens = completion_tokens if completion_tokens is not None else inkling_tokens
+    eff_tok_budget = token_budget if token_budget is not None else inkling_token_budget
 
     if canon == 'evolve_swe':
         sc = scored_row or {}
@@ -1205,6 +1275,8 @@ def score_episode_by_rubric(
             max_partial_credit=max_partial_credit,
             model_calls=model_calls,
             call_budget=call_budget,
+            completion_tokens=eff_comp_tokens,
+            token_budget=eff_tok_budget,
             nested_child_calls=int(sc.get('nested_child_calls') or sc.get('nestedChildCalls') or 0),
             called_procedures=int(sc.get('called_procedures_count') or len(sc.get('calledProcedures') or ())),
             applied_kb_count=int(sc.get('applied_kb_count') or len(sc.get('appliedKbIds') or ())),
@@ -1234,6 +1306,8 @@ def score_episode_by_rubric(
             critical_failure=crit,
             model_calls=model_calls,
             call_budget=call_budget,
+            completion_tokens=eff_comp_tokens,
+            token_budget=eff_tok_budget,
         )
         return outcome, score
 
@@ -1261,6 +1335,8 @@ def score_episode_by_rubric(
             regressed_tests=regressed,
             model_calls=model_calls,
             call_budget=call_budget,
+            completion_tokens=eff_comp_tokens,
+            token_budget=eff_tok_budget,
             max_partial_credit=max_partial_credit,
         )
         return outcome, score

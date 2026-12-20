@@ -260,24 +260,120 @@ export async function reconstructCandidateFromArchitectRecord(
     exists: async () => false,
   };
 
-  const sandboxCtx = vm.createContext({
-    domainFs,
-    kb,
-    workspace,
-    console: { log: () => {}, warn: () => {}, error: () => {} },
-    JSON,
-    Math,
-    Array,
-    Object,
-    String,
-    Number,
-    Boolean,
-    RegExp,
-    Map,
-    Set,
-    Promise,
-    Error,
+  const services: Record<string, Record<string, (...args: unknown[]) => unknown>> = {
+    domainFs: domainFs as unknown as Record<string, (...args: unknown[]) => unknown>,
+    kb: kb as unknown as Record<string, (...args: unknown[]) => unknown>,
+    workspace: workspace as unknown as Record<string, (...args: unknown[]) => unknown>,
+  };
+
+  // Create a strictly isolated null-prototype VM context with dynamic codegen disabled (`eval`/`new Function` blocked)
+  // and NO host globals (`process`, `require`, host `Object`/`Function`, etc.). Every bridge method is installed inside
+  // the VM realm and exchanges only JSON-serialized primitives so untrusted trajectories can never touch a host
+  // object/function/Promise/Error prototype or escape via `.constructor.constructor("return process")()`.
+  const sandboxBase = Object.create(null) as Record<string, unknown>;
+  const sandboxCtx = vm.createContext(sandboxBase, {
+    codeGeneration: { strings: false, wasm: false },
   });
+
+  const dispatchSync = (serviceName: string, methodName: string, argsJson: string): string => {
+    const svc = services[serviceName];
+    const fn = svc?.[methodName];
+    if (typeof fn !== 'function') throw new Error(`Unknown salvage method ${serviceName}.${methodName}`);
+    const parsedArgs = JSON.parse(argsJson) as unknown[];
+    const result = fn(...parsedArgs);
+    return JSON.stringify(result === undefined ? null : result);
+  };
+
+  const dispatchAsync = (
+    serviceName: string,
+    methodName: string,
+    argsJson: string,
+    onResolve: (json: string) => void,
+    onReject: (errMsg: string) => void,
+  ): void => {
+    const svc = services[serviceName];
+    const fn = svc?.[methodName];
+    if (typeof fn !== 'function') {
+      onReject(`Unknown salvage method ${serviceName}.${methodName}`);
+      return;
+    }
+    let parsedArgs: unknown[];
+    try {
+      parsedArgs = JSON.parse(argsJson) as unknown[];
+    } catch (err) {
+      onReject(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    Promise.resolve()
+      .then(() => fn(...parsedArgs))
+      .then(
+        (res) => {
+          try {
+            onResolve(JSON.stringify(res === undefined ? null : res));
+          } catch (err) {
+            onReject(err instanceof Error ? err.message : String(err));
+          }
+        },
+        (err) => {
+          onReject(err instanceof Error ? err.message : String(err));
+        },
+      );
+  };
+
+  const bootstrap = vm.runInContext(
+    `(function(__sync, __async) {
+      const makeAsync = (svc, method) => (...args) => new Promise((resolve, reject) => {
+        let argsJson;
+        try { argsJson = JSON.stringify(args); } catch (e) { reject(new Error(String(e))); return; }
+        __async(svc, method, argsJson, (outJson) => {
+          try { resolve(JSON.parse(outJson)); } catch (e) { reject(new Error(String(e))); }
+        }, (errMsg) => reject(new Error(String(errMsg))));
+      });
+      const makeSync = (svc, method) => (...args) => {
+        const argsJson = JSON.stringify(args);
+        try {
+          return JSON.parse(__sync(svc, method, argsJson));
+        } catch (e) {
+          throw new Error(e && typeof e.message === 'string' ? e.message : String(e));
+        }
+      };
+      const mkObj = (entries) => {
+        const o = Object.create(null);
+        for (const [k, v] of entries) o[k] = v;
+        return Object.freeze(o);
+      };
+      globalThis.domainFs = mkObj([
+        ['listFiles', makeAsync('domainFs', 'listFiles')],
+        ['readFile', makeAsync('domainFs', 'readFile')],
+        ['writeFile', makeAsync('domainFs', 'writeFile')],
+        ['deleteFile', makeAsync('domainFs', 'deleteFile')],
+        ['scaffoldPackage', makeAsync('domainFs', 'scaffoldPackage')],
+        ['checkDomain', makeAsync('domainFs', 'checkDomain')],
+      ]);
+      globalThis.kb = mkObj([
+        ['list', makeSync('kb', 'list')],
+        ['add', makeSync('kb', 'add')],
+        ['replace', makeSync('kb', 'replace')],
+        ['remove', makeSync('kb', 'remove')],
+      ]);
+      globalThis.workspace = mkObj([
+        ['listFiles', makeAsync('workspace', 'listFiles')],
+        ['readFile', makeAsync('workspace', 'readFile')],
+        ['exists', makeAsync('workspace', 'exists')],
+      ]);
+      globalThis.console = mkObj([
+        ['log', () => {}],
+        ['warn', () => {}],
+        ['error', () => {}],
+      ]);
+    })`,
+    sandboxCtx,
+    { timeout: 1_000 },
+  ) as (
+    syncFn: typeof dispatchSync,
+    asyncFn: typeof dispatchAsync,
+  ) => void;
+  bootstrap(dispatchSync, dispatchAsync);
 
   // Replay ALL Architect eval turns in order, transpiling TypeScript -> JS and persisting
   // top-level declarations across turns on `sandboxCtx` (matching NatLang's persistent REPL).

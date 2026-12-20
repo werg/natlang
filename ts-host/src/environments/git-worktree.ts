@@ -6,7 +6,7 @@
  * counterfactual worlds for causal swaps, retries, and RL rollouts.
  */
 import { spawn } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { untrusted, type Untrusted } from '../runtime/surface.js';
@@ -111,13 +111,127 @@ function runSubprocess(
   });
 }
 
+/** Git config overrides applied to every host-side git invocation so planted hooks/fsmonitor/filters can never execute on the host. */
+export const HARDENED_GIT_FLAGS: readonly string[] = [
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.sshCommand=/bin/false',
+  '-c', 'protocol.ext.allow=never',
+  '-c', 'diff.external=',
+  '-c', 'core.pager=cat',
+  '-c', 'filter.lfs.smudge=',
+  '-c', 'filter.lfs.clean=',
+  '-c', 'filter.lfs.process=',
+];
+
+/** Remove any `.git/hooks` directory or symlink inside `workspaceRoot` so planted hooks can never execute on the host. */
+export function scrubGitHooks(workspaceRoot: string): void {
+  const hooksPath = join(workspaceRoot, '.git', 'hooks');
+  try {
+    lstatSync(hooksPath);
+    rmSync(hooksPath, { recursive: true, force: true });
+  } catch {
+    // `.git/hooks` absent.
+  }
+}
+
+const UNTRUSTED_PYTHON_STARTUP_FILES = new Set(['sitecustomize.py', 'usercustomize.py']);
+
+/**
+ * Remove agent-planted Python startup hijack files (`sitecustomize.py`, `usercustomize.py`, `*.pth`,
+ * and their compiled `__pycache__` bytecode) from `workspaceRoot` before running any verifier.
+ * Files already present in `baselineFiles` are preserved.
+ */
+export function scrubUntrustedPythonStartupFiles(
+  workspaceRoot: string,
+  baselineFiles?: ReadonlySet<string>,
+): string[] {
+  const removed: string[] = [];
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const full = join(dir, entry.name);
+      const rel = relative(workspaceRoot, full).split(sep).join('/');
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        walk(full);
+        continue;
+      }
+      const lower = entry.name.toLowerCase();
+      const isPyStartup =
+        UNTRUSTED_PYTHON_STARTUP_FILES.has(lower)
+        || lower.endsWith('.pth')
+        || (/^(?:sitecustomize|usercustomize)(?:\.[^.]+)?\.pyc$/.test(lower));
+      if (isPyStartup && !baselineFiles?.has(rel)) {
+        try {
+          rmSync(full, { recursive: true, force: true });
+          removed.push(rel);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    }
+  };
+  walk(workspaceRoot);
+  return removed;
+}
+
+function listBaselineRelativeFiles(root: string): Set<string> {
+  const out = new Set<string>();
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory() && !entry.isSymbolicLink()) walk(full);
+      else out.add(relative(root, full).split(sep).join('/'));
+    }
+  };
+  walk(root);
+  return out;
+}
+
+const TRUSTED_VERIFIER_SITECUSTOMIZE = [
+  'import os, sys',
+  '_ws = os.environ.get("NATLANG_WORKSPACE")',
+  'if _ws:',
+  '    _norm = os.path.realpath(_ws)',
+  '    sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != _norm]',
+  '    sys.path.append(_ws)',
+  '',
+].join('\n');
+
+/**
+ * Create an isolated read-only Python bootstrap directory whose trusted `sitecustomize.py` strips any
+ * untrusted cwd/workspace prefix from `sys.path` and appends `NATLANG_WORKSPACE` ONLY after stdlib
+ * and site-packages so verifier imports (`import calc`) still work while workspace files can NEVER
+ * hijack Python startup or shadow stdlib modules.
+ */
+export function createTrustedPythonVerifierBootstrap(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'natlang-py-bootstrap-'));
+  const file = join(dir, 'sitecustomize.py');
+  writeFileSync(file, TRUSTED_VERIFIER_SITECUSTOMIZE, { encoding: 'utf8', mode: 0o444 });
+  return dir;
+}
+
+const DANGEROUS_GIT_CONFIG_RE = /\b(?:hooksPath|fsmonitor|sshCommand|external|smudge|clean|process|pager|editor|credential|askpass)\b/i;
+
 async function runGit(cwd: string, args: readonly string[]): Promise<string> {
-  const res = await runSubprocess('git', args, {
+  scrubGitHooks(cwd);
+  const res = await runSubprocess('git', [...HARDENED_GIT_FLAGS, ...args], {
     cwd,
     timeoutMs: 30_000,
     maxOutputBytes: 1024 * 1024,
     env: {
       ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
       GIT_AUTHOR_NAME: 'natlang-sandbox',
       GIT_AUTHOR_EMAIL: 'sandbox@natlang.local',
       GIT_COMMITTER_NAME: 'natlang-sandbox',
@@ -137,6 +251,9 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
   readonly security: SecurityPolicy;
 
   private readonly baseCommit: string;
+  private readonly sourceDir: string;
+  private readonly baselineGitConfig: string;
+  readonly baselineFiles: ReadonlySet<string>;
   private readonly verifierCommand?: string;
   private readonly verifierDir?: string;
   private readonly verifierFn?: GitWorktreeEnvironmentOptions['verifierFn'];
@@ -146,17 +263,50 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
   private constructor(
     id: string,
     workspaceRoot: string,
+    sourceDir: string,
     baseCommit: string,
+    baselineGitConfig: string,
+    baselineFiles: ReadonlySet<string>,
     security: SecurityPolicy,
     options: Pick<GitWorktreeEnvironmentOptions, 'verifierCommand' | 'verifierDir' | 'verifierFn'>,
   ) {
     this.id = id;
     this.workspaceRoot = workspaceRoot;
+    this.sourceDir = sourceDir;
     this.baseCommit = baseCommit;
+    this.baselineGitConfig = baselineGitConfig;
+    this.baselineFiles = baselineFiles;
     this.security = security;
     this.verifierCommand = options.verifierCommand;
     this.verifierDir = options.verifierDir ? resolve(options.verifierDir) : undefined;
     this.verifierFn = options.verifierFn;
+  }
+
+  private sanitizeGitMetadata(forceRestoreConfig = false): void {
+    scrubGitHooks(this.workspaceRoot);
+    const gitConfigPath = join(this.workspaceRoot, '.git', 'config');
+    try {
+      const isSymlink = lstatSync(gitConfigPath).isSymbolicLink();
+      if (isSymlink) {
+        rmSync(gitConfigPath, { force: true });
+        writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
+        return;
+      }
+      if (forceRestoreConfig) {
+        writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
+        return;
+      }
+      const current = readFileSync(gitConfigPath, 'utf8');
+      if (DANGEROUS_GIT_CONFIG_RE.test(current)) {
+        writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
+      }
+    } catch {
+      try {
+        writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
+      } catch {
+        // Ignore if `.git` was removed by untrusted code.
+      }
+    }
   }
 
   static async create(options: GitWorktreeEnvironmentOptions): Promise<GitWorktreeEnvironment> {
@@ -176,12 +326,15 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     });
 
     await runGit(workspaceRoot, ['init', '-q']);
+    scrubGitHooks(workspaceRoot);
+    const baselineGitConfig = readFileSync(join(workspaceRoot, '.git', 'config'), 'utf8');
+    const baselineFiles = listBaselineRelativeFiles(workspaceRoot);
     // Force-add all copied files (including .gitignore'd fixtures/deps) so reset() restores the exact initial state.
     await runGit(workspaceRoot, ['add', '-A', '-f']);
     await runGit(workspaceRoot, ['commit', '-q', '--allow-empty', '-m', 'natlang-sandbox-baseline']);
     const baseCommit = await runGit(workspaceRoot, ['rev-parse', 'HEAD']);
     const security = mergeSecurityPolicy(options.security);
-    const env = new GitWorktreeEnvironment(id, workspaceRoot, baseCommit, security, {
+    const env = new GitWorktreeEnvironment(id, workspaceRoot, src, baseCommit, baselineGitConfig, baselineFiles, security, {
       verifierCommand: options.verifierCommand,
       verifierDir: options.verifierDir,
       verifierFn: options.verifierFn,
@@ -197,16 +350,21 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
 
   async reset(): Promise<void> {
     this.assertActive();
+    this.sanitizeGitMetadata(true);
     await runGit(this.workspaceRoot, ['reset', '--hard', this.baseCommit]);
     await runGit(this.workspaceRoot, ['clean', '-fdx']);
+    scrubGitHooks(this.workspaceRoot);
   }
 
   async snapshot(label?: string): Promise<string> {
     this.assertActive();
+    this.sanitizeGitMetadata(false);
     // Write full working tree (including untracked files) to a detached git tree/commit without moving HEAD.
     const tmpIndex = join(this.workspaceRoot, '.git', `natlang-snap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.idx`);
     const env = {
       ...process.env,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
       GIT_INDEX_FILE: tmpIndex,
       GIT_AUTHOR_NAME: 'natlang-sandbox',
       GIT_AUTHOR_EMAIL: 'sandbox@natlang.local',
@@ -214,14 +372,14 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
       GIT_COMMITTER_EMAIL: 'sandbox@natlang.local',
     };
     try {
-      const addRes = await runSubprocess('git', ['add', '-A', '-f'], {
+      const addRes = await runSubprocess('git', [...HARDENED_GIT_FLAGS, 'add', '-A', '-f'], {
         cwd: this.workspaceRoot,
         timeoutMs: 30_000,
         maxOutputBytes: 1024 * 1024,
         env,
       });
       if (addRes.exitCode !== 0) throw new Error(`snapshot git add failed: ${addRes.stderr}`);
-      const treeRes = await runSubprocess('git', ['write-tree'], {
+      const treeRes = await runSubprocess('git', [...HARDENED_GIT_FLAGS, 'write-tree'], {
         cwd: this.workspaceRoot,
         timeoutMs: 30_000,
         maxOutputBytes: 64 * 1024,
@@ -229,7 +387,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
       });
       if (treeRes.exitCode !== 0) throw new Error(`snapshot write-tree failed: ${treeRes.stderr}`);
       const treeSha = treeRes.stdout.trim();
-      const commitRes = await runSubprocess('git', ['commit-tree', treeSha, '-p', this.baseCommit, '-m', label ?? 'snapshot'], {
+      const commitRes = await runSubprocess('git', [...HARDENED_GIT_FLAGS, 'commit-tree', treeSha, '-p', this.baseCommit, '-m', label ?? 'snapshot'], {
         cwd: this.workspaceRoot,
         timeoutMs: 30_000,
         maxOutputBytes: 64 * 1024,
@@ -249,8 +407,10 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     this.assertActive();
     const target = this.snapshots.get(snapshotId);
     if (!target) throw new Error(`Unknown snapshot id "${snapshotId}" in environment "${this.id}".`);
+    this.sanitizeGitMetadata(true);
     await runGit(this.workspaceRoot, ['reset', '--hard', target]);
     await runGit(this.workspaceRoot, ['clean', '-fdx']);
+    scrubGitHooks(this.workspaceRoot);
   }
 
   async readFile(relPath: string): Promise<Untrusted<string>> {
@@ -387,7 +547,13 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
   async exec(command: string, options: ExecOptions = {}): Promise<EnvironmentObservation> {
     this.assertActive();
     const effectClass = options.effectClass ?? 'workspace_write';
-    const blockReason = checkCommandPolicy(command, effectClass, this.security);
+    const protectedHostPaths: string[] = [this.sourceDir];
+    if (this.verifierDir) protectedHostPaths.push(this.verifierDir);
+    const blockReason = checkCommandPolicy(command, effectClass, this.security, {
+      containerIsolated: false,
+      workspaceRoot: this.workspaceRoot,
+      protectedHostPaths,
+    });
     if (blockReason) {
       return {
         exitCode: 126,
@@ -405,6 +571,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
       HOME: this.workspaceRoot,
       LANG: process.env.LANG ?? 'C.UTF-8',
       PYTHONDONTWRITEBYTECODE: '1',
+      PYTHONNOUSERSITE: '1',
       ...(options.env ?? {}),
     };
     const res = await runSubprocess('bash', ['-c', command], {
@@ -424,34 +591,44 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
 
   async verify(verifierCommand?: string): Promise<EnvironmentVerifierResult> {
     this.assertActive();
+    scrubGitHooks(this.workspaceRoot);
+    scrubUntrustedPythonStartupFiles(this.workspaceRoot, this.baselineFiles);
     if (this.verifierFn) return await this.verifierFn(this.workspaceRoot);
     const cmd = verifierCommand ?? this.verifierCommand;
     if (!cmd) throw new Error(`No verifierCommand or verifierFn configured for environment "${this.id}".`);
-    const env: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
-      HOME: this.workspaceRoot,
-      NATLANG_WORKSPACE: this.workspaceRoot,
-      PYTHONPATH: this.workspaceRoot,
-      PYTHONDONTWRITEBYTECODE: '1',
-      ...(this.verifierDir ? { NATLANG_VERIFIER_DIR: this.verifierDir } : {}),
-    };
-    const res = await runSubprocess('bash', ['-c', cmd], {
-      cwd: this.workspaceRoot,
-      timeoutMs: this.security.maxCommandTimeoutMs,
-      maxOutputBytes: this.security.maxOutputBytes,
-      env,
-    });
-    const passed = res.exitCode === 0 && !res.timedOut;
-    return {
-      passed,
-      score: passed ? 1 : 0,
-      summary: passed
-        ? 'Independent verifier passed.'
-        : `Independent verifier failed (exit ${res.exitCode}${res.timedOut ? ', timed out' : ''}).`,
-      exitCode: res.exitCode,
-      stdout: res.stdout,
-      stderr: res.stderr,
-    };
+    const isolatedHome = mkdtempSync(join(tmpdir(), 'natlang-verifier-home-'));
+    const pyBootstrapDir = createTrustedPythonVerifierBootstrap();
+    try {
+      const env: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+        HOME: isolatedHome,
+        NATLANG_WORKSPACE: this.workspaceRoot,
+        PYTHONPATH: pyBootstrapDir,
+        PYTHONDONTWRITEBYTECODE: '1',
+        PYTHONNOUSERSITE: '1',
+        ...(this.verifierDir ? { NATLANG_VERIFIER_DIR: this.verifierDir } : {}),
+      };
+      const res = await runSubprocess('bash', ['-c', cmd], {
+        cwd: this.workspaceRoot,
+        timeoutMs: this.security.maxCommandTimeoutMs,
+        maxOutputBytes: this.security.maxOutputBytes,
+        env,
+      });
+      const passed = res.exitCode === 0 && !res.timedOut;
+      return {
+        passed,
+        score: passed ? 1 : 0,
+        summary: passed
+          ? 'Independent verifier passed.'
+          : `Independent verifier failed (exit ${res.exitCode}${res.timedOut ? ', timed out' : ''}).`,
+        exitCode: res.exitCode,
+        stdout: res.stdout,
+        stderr: res.stderr,
+      };
+    } finally {
+      rmSync(isolatedHome, { recursive: true, force: true });
+      rmSync(pyBootstrapDir, { recursive: true, force: true });
+    }
   }
 
   async dispose(): Promise<void> {

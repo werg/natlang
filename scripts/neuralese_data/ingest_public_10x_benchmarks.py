@@ -2382,6 +2382,56 @@ def materialize_contractnli_scifact_test(
 # --------------------------------------------------------------------------- Main Orchestration
 
 
+def merge_public_10x_exclusions(
+    exclusions_out: Path,
+    new_benchmarks: dict[str, dict[str, Any]],
+    *,
+    seed: int,
+) -> dict[str, Any]:
+    """Merge ``new_benchmarks`` into an existing ``exclusions_out`` JSON file without wiping other suites.
+
+    Fails closed if an existing ``exclusions_out`` file cannot be read or parsed as a valid exclusions object.
+    """
+    exclusions_out = exclusions_out.resolve()
+    merged_benchmarks: dict[str, dict[str, Any]] = {}
+    if exclusions_out.exists():
+        if not exclusions_out.is_file():
+            raise OSError(f"Existing exclusions path is not a regular file: {exclusions_out}")
+        try:
+            existing = json.loads(exclusions_out.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupt existing exclusions file (refusing to overwrite): {exclusions_out}: {exc}") from exc
+        if not isinstance(existing, dict) or not isinstance(existing.get("benchmarks"), dict):
+            raise ValueError(f"Invalid existing exclusions schema (expected object with 'benchmarks' dict): {exclusions_out}")
+        for suite_name, suite_payload in existing["benchmarks"].items():
+            if isinstance(suite_payload, dict):
+                merged_benchmarks[str(suite_name)] = dict(suite_payload)
+
+    for suite_name, suite_payload in new_benchmarks.items():
+        merged_benchmarks[str(suite_name)] = dict(suite_payload)
+
+    merged_excluded_ids: set[str] = set()
+    for suite_payload in merged_benchmarks.values():
+        for key in ("excluded_ids", "task_ids", "slugs", "db_ids", "source_groups", "doc_ids", "question_ids"):
+            vals = suite_payload.get(key)
+            if isinstance(vals, list):
+                merged_excluded_ids.update(str(v).strip() for v in vals if str(v or "").strip())
+
+    exclusions_payload = {
+        "schema": "natlang.public-10x-benchmark-exclusions/v1",
+        "generated_at": _utc_timestamp(),
+        "seed": seed,
+        "count": len(merged_excluded_ids),
+        "excludedIds": sorted(merged_excluded_ids),
+        "benchmarks": merged_benchmarks,
+    }
+    exclusions_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = exclusions_out.with_suffix(exclusions_out.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(exclusions_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_path, exclusions_out)
+    return exclusions_payload
+
+
 def materialize_public_10x_suite(
     *,
     out_dir: Path,
@@ -2496,15 +2546,7 @@ def materialize_public_10x_suite(
     _save_json(out_dir / "knowledge_work_tasks.json", knowledge_tasks)
 
     exclusions_out = exclusions_out.resolve()
-    exclusions_payload = {
-        "schema": "natlang.public-10x-benchmark-exclusions/v1",
-        "generated_at": _utc_timestamp(),
-        "seed": seed,
-        "count": len(global_excluded_ids),
-        "excludedIds": sorted(global_excluded_ids),
-        "benchmarks": excl_benchmarks,
-    }
-    _save_json(exclusions_out, exclusions_payload)
+    merge_public_10x_exclusions(exclusions_out, excl_benchmarks, seed=seed)
 
     manifest = {
         "schema": "natlang.public-10x-benchmark-manifest/v1",

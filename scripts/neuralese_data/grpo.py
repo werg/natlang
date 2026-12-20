@@ -6461,7 +6461,8 @@ def actor_command(args, work, source_sha):
                '--port', str(args.actor_port), '--prompt-rendering', 'full', *engine,
                '--hf-export-dir', str(export_dir),
                *(['--sglang-memory-saver'] if args.actor_release else []),
-               *(['--sglang-overlap-schedule'] if actor_overlap(args) else []), *args.actor_arg]
+               '--sglang-overlap-schedule' if actor_overlap(args) else '--no-sglang-overlap-schedule',
+               *args.actor_arg]
     return command, f'http://127.0.0.1:{args.actor_port}'
 
 

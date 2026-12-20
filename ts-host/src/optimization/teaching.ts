@@ -39,6 +39,17 @@ import {
   type ProbeLocalWeaknessesOptions,
 } from './causal.js';
 import { ParetoLedger, pairedBootstrapCI, selectScreenCases, type InterventionKind } from './pareto.js';
+import {
+  createNativeTuneMethod,
+  createWeightFitMethod,
+  type NativeTuneMethodOptions,
+  type WeightFitMethodOptions,
+} from './methods.js';
+import {
+  wrapDriverWithPackageMoERouting,
+  type PackageMoERoute,
+  type SoftPromptConfig,
+} from '../calls/moe-routing.js';
 import type { OptimizationOptions, SearchCandidate } from './types.js';
 
 // Invocation ids are allocated afresh in each worker. Compare the rest of the wire request exactly.
@@ -96,6 +107,17 @@ export type TeachingOptions = Pick<
   teacher: ModelDriver;
   teacherIdentity: ExecutorIdentity;
   methods?: Readonly<Record<string, TeachingMethod>>;
+  /** Optional native LoRA / soft-prompt tuning options automatically registered as `'native-tune'` and `'weight-fit'`. */
+  tune?: NativeTuneMethodOptions;
+  /** Optional weight-fitting method options automatically registered as `'weight-fit'` (and `'native-tune'` if absent). */
+  weightFit?: Omit<WeightFitMethodOptions, 'baseStudent' | 'baseIdentity'> & {
+    baseStudent?: ModelDriver;
+    baseIdentity?: ExecutorIdentity;
+  };
+  /** Optional trained soft prompts attached to the student via normal API config (no env vars needed). */
+  softPrompts?: SoftPromptConfig;
+  /** Optional per-package MoE adapter routes attached to the student via normal API config. */
+  packageRoutes?: readonly PackageMoERoute[];
   screening?: TeachingScreeningOptions;
   exportTraining?: boolean;
 };
@@ -171,8 +193,30 @@ export function teach(base: PreparedSuite, options: TeachingOptions, gateway = n
   });
   const descriptors = base.program.components.filter((d) => base.components.includes(d.key));
   const baseline: Candidate = Object.fromEntries(descriptors.map((d) => [d.key, d.baseline]));
-  const original: Student = { driver: options.student, identity: base.suite.executorIdentity };
-  const methods = options.methods ?? {};
+  const baseStudentDriver =
+    options.softPrompts || options.packageRoutes?.length
+      ? wrapDriverWithPackageMoERouting(options.student, {
+          ...(options.packageRoutes?.length ? { routes: options.packageRoutes } : {}),
+          ...(options.softPrompts ? { softPrompts: options.softPrompts } : {}),
+        })
+      : options.student;
+  const original: Student = { driver: baseStudentDriver, identity: base.suite.executorIdentity };
+  const methods: Record<string, TeachingMethod> = { ...(options.methods ?? {}) };
+  if (options.tune && !Object.hasOwn(methods, 'native-tune')) {
+    methods['native-tune'] = createNativeTuneMethod(options.tune);
+  }
+  if (options.weightFit && !Object.hasOwn(methods, 'weight-fit')) {
+    methods['weight-fit'] = createWeightFitMethod({
+      ...options.weightFit,
+      baseStudent: options.weightFit.baseStudent ?? baseStudentDriver,
+      baseIdentity: options.weightFit.baseIdentity ?? base.suite.executorIdentity,
+    });
+  }
+  if (Object.hasOwn(methods, 'native-tune') && !Object.hasOwn(methods, 'weight-fit')) {
+    methods['weight-fit'] = methods['native-tune']!;
+  } else if (Object.hasOwn(methods, 'weight-fit') && !Object.hasOwn(methods, 'native-tune')) {
+    methods['native-tune'] = methods['weight-fit']!;
+  }
   for (const method of Object.values(methods))
     if (!method.identity?.trim()) throw Error('Pin each fitting method identity.');
   const manifest = {
@@ -898,6 +942,7 @@ export function teach(base: PreparedSuite, options: TeachingOptions, gateway = n
   }
   return {
     directory: store.directory,
+    registeredMethods: () => Object.keys(methods),
     review: () => cloneData(history),
     pareto: () => pareto.snapshot(),
     paretoTable: () => pareto.formatTable(),

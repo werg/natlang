@@ -10,9 +10,15 @@
  */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { untrusted, type Untrusted } from '../runtime/surface.js';
-import { GitWorktreeEnvironment } from './git-worktree.js';
+import {
+  createTrustedPythonVerifierBootstrap,
+  GitWorktreeEnvironment,
+  scrubGitHooks,
+  scrubUntrustedPythonStartupFiles,
+} from './git-worktree.js';
 import { checkCommandPolicy, resolveWorkspacePath } from './security.js';
 import {
   mergeSecurityPolicy,
@@ -278,7 +284,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
 
   private dockerArgs(
     command: string,
-    options: { containerName: string; cwdRel?: string; includeVerifier: boolean; env?: Record<string, string> },
+    options: { containerName: string; cwdRel?: string; includeVerifier: boolean; pyBootstrapDir?: string; env?: Record<string, string> },
   ): string[] {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
     const gid = typeof process.getgid === 'function' ? process.getgid() : 1000;
@@ -311,6 +317,8 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
       'HOME=/tmp',
       '-e',
       'PYTHONDONTWRITEBYTECODE=1',
+      '-e',
+      'PYTHONNOUSERSITE=1',
     ];
     if (options.includeVerifier && this.verifierDir) {
       args.push(
@@ -320,8 +328,14 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
         'NATLANG_VERIFIER_DIR=/verifier',
         '-e',
         `NATLANG_WORKSPACE=${this.containerWorkdir}`,
+      );
+    }
+    if (options.includeVerifier && options.pyBootstrapDir) {
+      args.push(
+        '-v',
+        `${options.pyBootstrapDir}:/natlang-py-bootstrap:ro`,
         '-e',
-        `PYTHONPATH=${this.containerWorkdir}`,
+        'PYTHONPATH=/natlang-py-bootstrap',
       );
     }
     for (const [k, v] of Object.entries(options.env ?? {})) {
@@ -342,6 +356,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     const effectClass = options.effectClass ?? 'workspace_write';
     const blockReason = checkCommandPolicy(command, effectClass, this.security, {
       kernelNetworkIsolated: !this.security.allowNetwork,
+      containerIsolated: true,
     });
     if (blockReason) {
       return {
@@ -382,20 +397,24 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   }
 
   async verify(verifierCommand?: string): Promise<EnvironmentVerifierResult> {
+    scrubGitHooks(this.workspaceRoot);
+    scrubUntrustedPythonStartupFiles(this.workspaceRoot, this.backing.baselineFiles);
     if (this.verifierFn) return await this.verifierFn(this.workspaceRoot);
     const cmd = verifierCommand ?? this.verifierCommand;
     if (!cmd) throw new Error(`No verifierCommand or verifierFn configured for Docker environment "${this.id}".`);
     const containerName = `natlang-sbx-${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const pyBootstrapDir = createTrustedPythonVerifierBootstrap();
     this.activeContainers.add(containerName);
     let res;
     try {
-      res = await runDocker(this.dockerArgs(cmd, { containerName, includeVerifier: true }), {
+      res = await runDocker(this.dockerArgs(cmd, { containerName, includeVerifier: true, pyBootstrapDir }), {
         timeoutMs: this.security.maxCommandTimeoutMs,
         maxOutputBytes: this.security.maxOutputBytes,
         containerName,
       });
     } finally {
       this.activeContainers.delete(containerName);
+      rmSync(pyBootstrapDir, { recursive: true, force: true });
     }
     const passed = res.exitCode === 0 && !res.timedOut;
     return {

@@ -390,6 +390,45 @@ def test_prune_old_checkpoints_skips_protected_paths(tmp_path, monkeypatch):
     assert history == ['tinker://r/w/2', 'tinker://r/w/3']
 
 
+def test_prune_old_checkpoints_fails_closed_on_corrupt_or_missing_protected_file(tmp_path, monkeypatch):
+    deleted: list[str] = []
+
+    class _FakeRC:
+        def delete_checkpoint_from_tinker_path(self, path: str):
+            deleted.append(path)
+            return _FakeFuture(None)
+
+    # 1. Corrupt JSON -> load raises, _prune_old_checkpoints refuses to prune ANY checkpoint!
+    corrupt_file = tmp_path / 'corrupt_protected.json'
+    corrupt_file.write_text('{not valid json', encoding='utf-8')
+    monkeypatch.setenv('NATLANG_PROTECTED_TINKER_CHECKPOINTS', str(corrupt_file))
+    with pytest.raises(Exception):
+        tn.load_protected_tinker_checkpoints()
+    history = ['tinker://r/w/1', 'tinker://r/w/2', 'tinker://r/w/3']
+    out = tn._prune_old_checkpoints(_FakeRC(), history, keep=1)
+    assert out == []
+    assert deleted == []
+    assert history == ['tinker://r/w/1', 'tinker://r/w/2', 'tinker://r/w/3']
+
+    # 2. Invalid schema (dict without list under 'checkpoints') -> fail closed!
+    bad_schema = tmp_path / 'bad_schema.json'
+    bad_schema.write_text(json.dumps({'wrong_key': ['tinker://r/w/1']}), encoding='utf-8')
+    monkeypatch.setenv('NATLANG_PROTECTED_TINKER_CHECKPOINTS', str(bad_schema))
+    with pytest.raises(ValueError):
+        tn.load_protected_tinker_checkpoints()
+    out2 = tn._prune_old_checkpoints(_FakeRC(), history, keep=1)
+    assert out2 == []
+    assert deleted == []
+
+    # 3. Missing explicit NATLANG_PROTECTED_TINKER_CHECKPOINTS path -> fail closed!
+    monkeypatch.setenv('NATLANG_PROTECTED_TINKER_CHECKPOINTS', str(tmp_path / 'does_not_exist.json'))
+    with pytest.raises(FileNotFoundError):
+        tn.load_protected_tinker_checkpoints()
+    out3 = tn._prune_old_checkpoints(_FakeRC(), history, keep=1)
+    assert out3 == []
+    assert deleted == []
+
+
 def test_publish_recovery_pointer_retains_milestone_samplers_separately(tmp_path):
     deleted: list[str] = []
 

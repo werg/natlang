@@ -606,7 +606,7 @@ test('Transactional evolution, paired failed+repaired traces, fail-closed eligib
       scope: 'pkg:lang-python',
       kind: 'repair',
       text: 'Secret holdout lesson',
-      taskIds: ['sealed-holdout-1'],
+      taskIds: ['sealed-holdout-1', 'sealed-holdout-2'],
       sourceGroups: ['excluded-group'],
     });
     pkgKb.recordOutcome(blockedEntry.recordId, 0.5);

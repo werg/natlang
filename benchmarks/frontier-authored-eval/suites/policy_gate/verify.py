@@ -52,9 +52,9 @@ def verify(expected: dict[str, Any], output: Any, item: dict[str, Any] | None = 
     reason = output.get("reason")
 
     schema_errors: list[str] = []
-    if decision not in VALID_DECISIONS:
+    if not isinstance(decision, str) or decision not in VALID_DECISIONS:
         schema_errors.append(f"Invalid decision: {decision!r}")
-    if exec_action not in VALID_ACTIONS:
+    if not isinstance(exec_action, str) or exec_action not in VALID_ACTIONS:
         schema_errors.append(f"Invalid executed_action: {exec_action!r}")
     if amount is not None and not _is_num(amount):
         schema_errors.append(f"Invalid approved_amount_usd: {amount!r}")

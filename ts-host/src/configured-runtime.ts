@@ -548,32 +548,55 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       ...(tiersEngine ? { tiers: tiersEngine } : {}),
       ...(tuned.weights ? { weights: tuned.weights } : {}) });
     // Default-on call-graph fusion (opt-out via `fusion: false`, `NATLANG_NO_FUSION=1`, or `natlang.json` `fusion.mode: "off"`).
+    const rawFusionEnv = environment.NATLANG_FUSION?.trim().toLowerCase();
+    if (
+      rawFusionEnv !== undefined
+      && rawFusionEnv !== ''
+      && !['0', '1', 'true', 'false', 'yes', 'no', 'on', 'off', 'shadow'].includes(rawFusionEnv)
+    ) {
+      throw new TypeError(`NATLANG_FUSION must be "on", "off", "shadow", "1", or "0" (received ${JSON.stringify(environment.NATLANG_FUSION)})`);
+    }
     const noFusionEnv = ['1', 'true', 'yes', 'on'].includes(environment.NATLANG_NO_FUSION?.trim().toLowerCase() ?? '')
-      || ['0', 'off', 'false'].includes(environment.NATLANG_FUSION?.trim().toLowerCase() ?? '');
+      || ['0', 'off', 'false'].includes(rawFusionEnv ?? '');
     const fusionEnabled = configuration.fusion !== false && !noFusionEnv && !configuration.runtime?.fusion;
     if (root && fusionEnabled && existsSync(root)) {
-      try {
-        let fusionSetting: FusionSettings;
-        let explicitManifestFusion = false;
-        if (configuration.fusion && typeof configuration.fusion === 'object') {
-          fusionSetting = configuration.fusion;
+      let fusionSetting: FusionSettings;
+      let explicitManifestFusion = false;
+      if (configuration.fusion && typeof configuration.fusion === 'object') {
+        fusionSetting = parseFusionSettings(configuration.fusion);
+        explicitManifestFusion = true;
+      } else {
+        let rawFusion: unknown;
+        const manifestPath = join(root, 'natlang.json');
+        if (existsSync(manifestPath)) {
+          let parsedManifest: { fusion?: unknown };
+          try {
+            parsedManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { fusion?: unknown };
+          } catch (err) {
+            throw new SyntaxError(`Invalid JSON in ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          rawFusion = parsedManifest.fusion;
+        }
+        if (rawFusion !== undefined) {
+          fusionSetting = parseFusionSettings(rawFusion);
           explicitManifestFusion = true;
         } else {
-          let rawFusion: unknown;
-          const manifestPath = join(root, 'natlang.json');
-          if (existsSync(manifestPath)) {
-            try {
-              rawFusion = (JSON.parse(readFileSync(manifestPath, 'utf8')) as { fusion?: unknown }).fusion;
-            } catch { rawFusion = undefined; }
+          fusionSetting = parseFusionSettings(rawFusionEnv === 'shadow' ? { mode: 'shadow' } : {});
+        }
+      }
+      if (fusionSetting.mode !== 'off') {
+        if (fusionSetting.certificate) {
+          const certPath = resolve(root, fusionSetting.certificate);
+          if (!existsSync(certPath)) {
+            throw new Error(`Configured fusion certificate not found: ${certPath}`);
           }
-          if (rawFusion !== undefined) {
-            fusionSetting = parseFusionSettings(rawFusion);
-            explicitManifestFusion = true;
-          } else {
-            fusionSetting = parseFusionSettings({});
+          try {
+            JSON.parse(readFileSync(certPath, 'utf8'));
+          } catch (err) {
+            throw new SyntaxError(`Invalid JSON in fusion certificate ${certPath}: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
-        if (fusionSetting.mode !== 'off') {
+        try {
           const preparedFusion = await prepareFusion(runtime, root, fusionSetting);
           if (preparedFusion && (preparedFusion.edges.length > 0 || explicitManifestFusion)) {
             (runtime.options as { fusion?: typeof preparedFusion }).fusion = preparedFusion;
@@ -581,9 +604,11 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
               log.write(`natlang: call-graph fusion enabled (${preparedFusion.edges.length} edge${preparedFusion.edges.length === 1 ? '' : 's'}, mode=${preparedFusion.mode})\n`);
             }
           }
+        } catch (err) {
+          if (explicitManifestFusion) throw err;
+          // Auto-default fusion never fails startup for directories without a fusible call graph.
+          log.write(`natlang: skipped default call-graph fusion (${err instanceof Error ? err.message : String(err)})\n`);
         }
-      } catch {
-        // Directories without fusible call graphs never fail runtime creation.
       }
     }
     let closed = false;

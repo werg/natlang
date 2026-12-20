@@ -8,13 +8,15 @@
  * in-NatLang Supervisor Workbench (`live-supervisor.ts`) so every promoted optimization
  * executes identically in development and production.
  */
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { fingerprint } from '../adaptation/identity.js';
 import type { DecisionCalibration } from '../adaptation/weights/manifest.js';
 import { checkConstrainedSource } from '../compiler/policy.js';
+import { compiledFastPathKey, nlSourceRevision, normalizeArtifactPath } from './source-path.js';
+export { compiledFastPathKey, nlSourceRevision, normalizeArtifactPath };
 import {
   entryMatchesSite,
   loadProjectKb,
@@ -36,6 +38,12 @@ export type CompiledCrispManifest = {
   exportName?: string;
   sourceDigest: string;
   digest: string;
+  /** Full repo/program-relative path of the target `.nl` function (e.g. `a/classify.nl`). */
+  targetPath?: string;
+  /** 16-char `hexDigest(nlSource).slice(0, 16)` revision of the target `.nl` function when compiled. */
+  targetRevision?: string;
+  /** Full `fingerprint(nlSource)` content hash of the target `.nl` function when compiled. */
+  targetSourceDigest?: string;
   partitionScope?: string;
   devFit?: { total: number; hits: number; correctHits: number; falsePositives: number; errors: number; coverage: number };
   devCanary?: { total: number; hits: number; correctHits: number; falsePositives: number; errors: number; coverage: number };
@@ -82,24 +90,59 @@ export type LoadedProjectCompiledArtifacts = {
   warnings: string[];
 };
 
+/**
+ * Stamp the target `.nl` function's repo-relative path and content hashes onto a persisted crisp manifest
+ * on disk so edits to the `.nl` source immediately invalidate the compiled fast path and sibling filenames
+ * in different directories (`a/classify.nl` vs `b/classify.nl`) can never collide.
+ */
+export function stampCrispManifestTarget(
+  projectRoot: string,
+  manifestRelPath: string,
+  targetNlRelPath: string,
+): { targetPath: string; targetRevision: string; targetSourceDigest: string } | null {
+  const root = resolve(projectRoot);
+  const targetPath = normalizeArtifactPath(targetNlRelPath, root);
+  const nlAbs = resolve(root, targetPath);
+  const manifestAbs = resolve(root, manifestRelPath);
+  if (!existsSync(nlAbs) || !existsSync(manifestAbs)) return null;
+  const nlText = readFileSync(nlAbs, 'utf8');
+  const targetRevision = nlSourceRevision(nlText);
+  const targetSourceDigest = fingerprint(nlText);
+  const parsed = JSON.parse(readFileSync(manifestAbs, 'utf8')) as Record<string, unknown>;
+  parsed.targetPath = targetPath;
+  parsed.targetRevision = targetRevision;
+  parsed.targetSourceDigest = targetSourceDigest;
+  writeFileSync(manifestAbs, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8');
+  return { targetPath, targetRevision, targetSourceDigest };
+}
+
+/**
+ * Compute non-colliding lookup aliases for a compiled artifact `siteId`.
+ * Path-qualified sites (e.g. `a/classify.nl`) NEVER emit bare basename aliases (`classify` / `classify.nl`),
+ * preventing `b/classify.nl` from ever colliding with `a/classify.nl`.
+ */
 function siteAliases(siteId: string): string[] {
   const out = new Set<string>();
-  const trimmed = siteId.trim();
+  const trimmed = normalizeArtifactPath(siteId);
   if (!trimmed) return [];
   out.add(trimmed);
   const noExt = trimmed.replace(/\.nl$/, '');
   out.add(noExt);
   if (!trimmed.endsWith('.nl') && !trimmed.includes('::')) out.add(`${noExt}.nl`);
+  if (!trimmed.includes('::')) {
+    out.add(`nl:${trimmed.endsWith('.nl') ? trimmed : `${noExt}.nl`}`);
+  }
   const parts = trimmed.split('::');
   if (parts.length >= 2) {
-    const mid = parts[1]!;
-    out.add(mid);
-    out.add(mid.replace(/\.nl$/, ''));
-    const stem = mid.replace(/\.nl$/, '').split('/').pop();
-    if (stem) out.add(stem);
+    const mid = normalizeArtifactPath(parts[1]!);
+    if (mid) {
+      out.add(mid);
+      const midNoExt = mid.replace(/\.nl$/, '');
+      out.add(midNoExt);
+      if (!mid.endsWith('.nl')) out.add(`${midNoExt}.nl`);
+      out.add(`nl:${mid.endsWith('.nl') ? mid : `${midNoExt}.nl`}`);
+    }
   }
-  const base = noExt.split('/').pop();
-  if (base) out.add(base);
   return [...out];
 }
 
@@ -228,6 +271,12 @@ export function loadCompiledArtifactsFromFiles(
   let decisionCount = 0;
   let crispCount = 0;
 
+  // Normalize file lookup map once so `.nl` target sources can be resolved reliably.
+  const normalizedFiles = new Map<string, string>();
+  for (const [relPath, text] of Object.entries(files)) {
+    normalizedFiles.set(normalizeArtifactPath(relPath), text);
+  }
+
   for (const [relPath, text] of Object.entries(files)) {
     const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
     if (normalized.startsWith('.natlang/compiled/decisions/') && normalized.endsWith('.json')) {
@@ -263,7 +312,7 @@ export function loadCompiledArtifactsFromFiles(
           continue;
         }
         const modRel = manifest.modulePath.replace(/\\/g, '/').replace(/^\/+/, '');
-        const sourceCode = files[modRel] ?? files[manifest.modulePath];
+        const sourceCode = files[modRel] ?? files[manifest.modulePath] ?? normalizedFiles.get(normalizeArtifactPath(modRel));
         if (typeof sourceCode !== 'string') {
           warnings.push(`crisp fast-path module missing for ${normalized}: ${modRel}`);
           continue;
@@ -272,19 +321,49 @@ export function loadCompiledArtifactsFromFiles(
           warnings.push(`crisp fast-path digest mismatch for ${normalized}; re-verify with \`natlang compile crisp\``);
           continue;
         }
+        const rawTarget = manifest.targetPath ?? manifest.siteId;
+        const normTarget = normalizeArtifactPath(rawTarget);
+        const candidateNlPath = normTarget.endsWith('.nl') ? normTarget : `${normTarget}.nl`;
+        const targetNlText = normalizedFiles.get(candidateNlPath);
+        if (manifest.targetSourceDigest !== undefined || manifest.targetRevision !== undefined) {
+          if (typeof targetNlText !== 'string') {
+            warnings.push(`crisp fast-path target .nl file missing for ${normalized}: ${candidateNlPath}`);
+            continue;
+          }
+          if (manifest.targetSourceDigest && fingerprint(targetNlText) !== manifest.targetSourceDigest) {
+            warnings.push(`crisp fast-path stale for ${candidateNlPath}: target .nl source changed; re-verify with \`natlang compile crisp\``);
+            continue;
+          }
+          if (manifest.targetRevision && nlSourceRevision(targetNlText) !== manifest.targetRevision) {
+            warnings.push(`crisp fast-path stale for ${candidateNlPath}: target .nl revision changed; re-verify with \`natlang compile crisp\``);
+            continue;
+          }
+        }
         const loaded = instantiateCrispFastPathSource(manifest.siteId, sourceCode, manifest.exportName);
         if (!loaded.ok) {
           warnings.push(`crisp fast-path ${normalized} failed to load: ${loaded.reason}`);
           continue;
         }
         crispCount++;
+        const resolvedTargetPath = manifest.targetPath
+          ? normalizeArtifactPath(manifest.targetPath)
+          : (typeof targetNlText === 'string' ? candidateNlPath : (normTarget.includes('/') ? candidateNlPath : undefined));
+        const resolvedTargetRevision =
+          manifest.targetRevision ?? (manifest.targetSourceDigest && typeof targetNlText === 'string' ? nlSourceRevision(targetNlText) : undefined);
         const entry: CompiledCrispFastPath = {
           siteId: manifest.siteId,
           digest: manifest.digest ?? manifest.sourceDigest,
           sourceDigest: manifest.sourceDigest,
+          ...(resolvedTargetPath ? { targetPath: resolvedTargetPath } : {}),
+          ...(resolvedTargetRevision ? { targetRevision: resolvedTargetRevision } : {}),
+          ...(manifest.targetSourceDigest ? { targetSourceDigest: manifest.targetSourceDigest } : {}),
           fn: loaded.fn,
         };
-        for (const alias of siteAliases(manifest.siteId)) {
+        if (resolvedTargetPath && resolvedTargetRevision) {
+          crispFastPaths.set(compiledFastPathKey(resolvedTargetPath, resolvedTargetRevision), entry);
+        }
+        const keySource = resolvedTargetPath ?? manifest.siteId;
+        for (const alias of siteAliases(keySource)) {
           crispFastPaths.set(alias, entry);
         }
       } catch (err) {
@@ -331,7 +410,25 @@ export function loadProjectCompiledArtifacts(projectRoot: string): LoadedProject
   if (existsSync(crispDir)) {
     for (const entry of readdirSync(crispDir).sort()) {
       if (!entry.endsWith('.json') && !entry.endsWith('.ts')) continue;
-      files[`.natlang/compiled/crisp/${entry}`] = readFileSync(join(crispDir, entry), 'utf8');
+      const content = readFileSync(join(crispDir, entry), 'utf8');
+      files[`.natlang/compiled/crisp/${entry}`] = content;
+      if (entry.endsWith('.json')) {
+        try {
+          const manifest = JSON.parse(content) as Partial<CompiledCrispManifest>;
+          const rawTarget = manifest.targetPath ?? manifest.siteId;
+          if (typeof rawTarget === 'string' && rawTarget.trim()) {
+            const normTarget = normalizeArtifactPath(rawTarget, root);
+            const candidateNl = normTarget.endsWith('.nl') ? normTarget : `${normTarget}.nl`;
+            const nlAbs = resolve(root, candidateNl);
+            const relCheck = relative(root, nlAbs);
+            if (!relCheck.startsWith('..') && !isAbsolute(relCheck) && existsSync(nlAbs)) {
+              files[candidateNl] = readFileSync(nlAbs, 'utf8');
+            }
+          }
+        } catch {
+          // Leave malformed JSON for loadCompiledArtifactsFromFiles warning path.
+        }
+      }
     }
   }
 
@@ -398,6 +495,23 @@ export function inspectProjectCompiledArtifacts(projectRoot: string): ProjectCom
           const code = readFileSync(modAbs, 'utf8');
           if (fingerprint(code) !== manifest.sourceDigest) {
             reason = 'source digest mismatch';
+          } else if (manifest.targetSourceDigest !== undefined || manifest.targetRevision !== undefined) {
+            const rawTarget = manifest.targetPath ?? manifest.siteId;
+            const normTarget = normalizeArtifactPath(rawTarget, root);
+            const candidateNl = normTarget.endsWith('.nl') ? normTarget : `${normTarget}.nl`;
+            const nlAbs = resolve(root, candidateNl);
+            if (!existsSync(nlAbs)) {
+              reason = `missing target .nl file ${candidateNl}`;
+            } else {
+              const nlText = readFileSync(nlAbs, 'utf8');
+              if (manifest.targetSourceDigest && fingerprint(nlText) !== manifest.targetSourceDigest) {
+                reason = `target .nl source changed (${candidateNl})`;
+              } else if (manifest.targetRevision && nlSourceRevision(nlText) !== manifest.targetRevision) {
+                reason = `target .nl revision changed (${candidateNl})`;
+              } else {
+                valid = true;
+              }
+            }
           } else {
             valid = true;
           }

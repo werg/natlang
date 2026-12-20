@@ -192,3 +192,57 @@ def test_from_jsonl_maps_non_train_splits_fail_closed_to_holdout(tmp_path: Path)
         't_eval': 'holdout',
         't_val': 'holdout',
     }
+
+
+def test_load_held_exclusions_parses_reservations_and_fails_closed(tmp_path: Path) -> None:
+    import json
+    import pytest
+
+    # 1. Parses source-split-reservations.json AND natlang.rl-held-reservations/1 (groups/design_briefs/applications)
+    res_json = tmp_path / 'source-split-reservations.json'
+    res_json.write_text(
+        json.dumps({
+            'schema': 'natlang.source-split-reservations/1',
+            'records': [
+                {'id': 'hash_test_1', 'split': 'test', 'source_ids': ['jeff/test/emotion-1/q']},
+                {'id': 'hash_omitted_split', 'source_groups': ['sg_reserved_1']},
+                {'id': 'hash_train_only', 'split': 'train', 'source_ids': ['should_not_exclude']},
+            ],
+        }),
+        encoding='utf-8',
+    )
+    pub_json = tmp_path / 'public-10x.json'
+    pub_json.write_text(json.dumps({'excludedIds': ['pub_1'], 'benchmarks': {'s1': {'excluded_ids': ['pub_1']}}}), encoding='utf-8')
+    v4_res = tmp_path / 'reservations.json'
+    v4_res.write_text(
+        json.dumps({
+            'schema': 'natlang.rl-held-reservations/1',
+            'groups': ['design-brief-app-004', 'design-brief-app-005'],
+            'patterns': ['design-briefs-v3:004:'],
+            'design_briefs': {'chosen': ['brief_chosen_004']},
+            'applications': {'chosen': ['app_chosen_004']},
+        }),
+        encoding='utf-8',
+    )
+    ids, _ = _MOD.load_held_exclusions([str(v4_res)], reservations_path=res_json, pub_excl_path=pub_json)
+    assert 'hash_test_1' in ids
+    assert 'jeff/test/emotion-1/q' in ids
+    assert 'hash_omitted_split' in ids
+    assert 'sg_reserved_1' in ids
+    assert 'hash_train_only' not in ids
+    assert 'design-brief-app-004' in ids
+    assert 'brief_chosen_004' in ids
+    assert 'app_chosen_004' in ids
+    assert 'pub_1' in ids
+
+    # 2. Fail-closed on missing or corrupt exclusion files!
+    with pytest.raises(FileNotFoundError):
+        _MOD.load_held_exclusions([], reservations_path=tmp_path / 'missing.json', pub_excl_path=pub_json)
+    corrupt = tmp_path / 'corrupt.json'
+    corrupt.write_text('{bad json', encoding='utf-8')
+    with pytest.raises(ValueError):
+        _MOD.load_held_exclusions([], reservations_path=corrupt, pub_excl_path=pub_json)
+    with pytest.raises(FileNotFoundError):
+        _MOD.load_held_exclusions([], reservations_path=res_json, pub_excl_path=tmp_path / 'missing_pub.json')
+    with pytest.raises(ValueError):
+        _MOD.load_held_exclusions([], reservations_path=res_json, pub_excl_path=corrupt)

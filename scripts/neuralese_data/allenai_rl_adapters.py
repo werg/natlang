@@ -491,6 +491,80 @@ def write_allenai_verifiers(verifiers_dir: Path) -> dict[str, Path]:
     return out
 
 
+def _normalize_decontam_id(raw: str) -> list[str]:
+    """Produce normalized candidate ID forms for benchmark decontamination."""
+    s = str(raw or "").strip()
+    if not s:
+        return []
+    out = [s]
+    low = s.lower()
+    if low != s:
+        out.append(low)
+    # Strip common dataset prefixes (e.g. `code_bigcodebench_123`, `humaneval_42`, `math:123`)
+    for sep in (":", "/", "::"):
+        if sep in s:
+            tail = s.rsplit(sep, 1)[-1].strip()
+            if tail:
+                out.append(tail)
+                if tail.lower() != tail:
+                    out.append(tail.lower())
+    m_bcb = re.search(r"bigcodebench[\s/_:-]*(\d+)", s, flags=re.I)
+    if m_bcb:
+        out.extend([f"BigCodeBench/{m_bcb.group(1)}", m_bcb.group(1)])
+    return list(dict.fromkeys(out))
+
+
+def _extract_benchmark_id_refs(text: str) -> list[str]:
+    """Extract explicit benchmark identifiers embedded in prompt or source metadata."""
+    refs: list[str] = []
+    for m in re.finditer(r"\bBigCodeBench[/:\s_-]+(\d+)\b", text, flags=re.I):
+        refs.append(f"BigCodeBench/{m.group(1)}")
+        refs.append(m.group(1))
+    return list(dict.fromkeys(refs))
+
+
+def decontaminate_allenai_item(
+    excl: Any,
+    *,
+    prompt: str,
+    raw_ids: list[str] | tuple[str, ...] = (),
+    extra_texts: list[str] | tuple[str, ...] = (),
+) -> str | None:
+    """Fail-closed benchmark decontamination across normalized IDs, prompt hashes, n-grams, and reservation patterns.
+
+    Returns the matched exclusion key/reason if contaminated, or ``None`` if clean.
+    """
+    if excl is None or not hasattr(excl, "match"):
+        raise ValueError("ExclusionIndex is required for fail-closed AllenAI decontamination")
+
+    candidate_keys: list[str] = []
+    for rid in raw_ids:
+        candidate_keys.extend(_normalize_decontam_id(rid))
+    for txt in (prompt, *extra_texts):
+        if txt:
+            candidate_keys.extend(_extract_benchmark_id_refs(txt))
+            # Exact natlang.source-split-reservations/1 SHA-256 of normalized model-visible text
+            candidate_keys.append(evolve_ingest.source_split_text_hash(txt))
+
+    hit = excl.match(*candidate_keys)
+    if hit is not None:
+        return f"id:{hit}"
+
+    if hasattr(excl, "match_normalized_id"):
+        nhit = excl.match_normalized_id(*candidate_keys)
+        if nhit is not None:
+            return f"norm_id:{nhit}"
+
+    if hasattr(excl, "match_prompt"):
+        for txt in (prompt, *extra_texts):
+            if txt:
+                phit = excl.match_prompt(txt)
+                if phit is not None:
+                    return f"prompt:{phit}"
+
+    return None
+
+
 # --------------------------------------------------------------------------- Adapter A: allenai/Dolci-Instruct-RL (Code)
 
 
@@ -561,10 +635,16 @@ def stream_dolci_instruct_code(
             skipped["live_network"] += 1
             continue
 
+        ds_src = str(table["dataset_source"][i].as_py() or "").strip()
         h = hashlib.sha1(prompt_raw.encode()).hexdigest()[:10]
         tid = f"se_dolci_code_{h}"
         sg = f"dolci-instruct-code:{h}"
-        if excl.match(tid, sg, f"dolci_code:{h}"):
+        if decontaminate_allenai_item(
+            excl,
+            prompt=prompt_raw,
+            raw_ids=[tid, sg, f"dolci_code:{h}", ds_src],
+            extra_texts=[joined_asserts],
+        ):
             skipped["excluded"] += 1
             continue
         if seen.is_seen(tid, sg, f"dolci_code:{h}"):
@@ -677,7 +757,11 @@ def stream_dolci_think_math(
         h = hashlib.sha1((cid or prompt_raw).encode()).hexdigest()[:10]
         tid = f"da_dolci_math_{h}"
         sg = f"dolci-think-math:{cid or h}"
-        if excl.match(tid, sg, cid):
+        if decontaminate_allenai_item(
+            excl,
+            prompt=prompt_raw,
+            raw_ids=[tid, sg, cid],
+        ):
             skipped["excluded"] += 1
             continue
         if seen.is_seen(tid, sg, cid or h):
@@ -816,7 +900,11 @@ def stream_if_multi_constraints(
         h = hashlib.sha1((key + ":" + user_msg[:120]).encode()).hexdigest()[:10]
         tid = f"ko_ifmulti_{h}"
         sg = f"allenai-if-multi:{key or h}"
-        if excl.match(tid, sg, key):
+        if decontaminate_allenai_item(
+            excl,
+            prompt=user_msg,
+            raw_ids=[tid, sg, key],
+        ):
             skipped["excluded"] += 1
             continue
         if seen.is_seen(tid, sg, key or h):

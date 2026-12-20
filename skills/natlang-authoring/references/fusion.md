@@ -50,8 +50,10 @@ observation (below).
 
 ## Observed readers
 
+Call-graph fusion and observed-reader discovery are **enabled by default** (`mode: "on"`, `observed: true`) for programs launched via `natlangRuntime` / `natlang run` (opt out with `"fusion": false` or `"fusion": { "mode": "off" }` in `natlang.json`, `fusion: false` in runtime config, or `NATLANG_NO_FUSION=1`; disable observed readers alone with `"observed": false`).
+
 A chain the prose only implies can still be proven from what orchestrating models actually ran: with
-`"fusion": { "observed": true }` (or `{ "minRuns": 20, "store": "path" }`) in natlang.json, `natlang check` also reads the eval
+observed readers enabled (default, or explicit `"fusion": { "observed": { "minRuns": 20, "store": "path" } }` in `natlang.json`), `natlang check` also reads the eval
 code recorded in the call store for the orchestrator as it is now. A hand-off fuses on that evidence only when at least
 `minRuns` model-driven runs passed the value from the first stage to the second and to nothing else, and no run read it
 anywhere else. The plan records the run count and the store revision; `natlang check --fusion` shows `readers observed`.

@@ -150,6 +150,7 @@ def test_evolve_adaptation_pipeline_end_to_end(tmp_path: Path):
         out_dir=out_dir,
         exclusion_paths=[excl],
         sync_priors_to=[sync_dom],
+        test_trigram_encoder=True,
     )
 
     c = summary['counts']
@@ -243,3 +244,145 @@ def test_evolve_adaptation_pipeline_drops_unverified_retry_turns_fail_closed(tmp
         (0, False, [3]),
         (1, True, [8]),
     ]
+
+
+def test_live_default_selects_real_neural_pplx_writer_not_trigram(tmp_path: Path, monkeypatch):
+    """Default live HKB writer MUST use real neural PPLXBlockEncoder / warmstart weights (never trigram)."""
+    import types
+    import torch
+    import evolve_adaptation_pipeline as eap
+    from natlang_neuralese.compiler import hkb_dependency
+
+    # Verify real local cache discovery finds the pinned pplx-embed-v2-late-0.6b snapshot if cached
+    cached = eap.discover_cached_pplx_revision()
+    if cached is not None:
+        assert len(cached) >= 12
+
+    # Mock PPLXBlockEncoder to verify live default wiring end-to-end without spending 1.2GB RAM in unit test
+    class _FakeBlock:
+        def __init__(self, text: str):
+            seed = sum(ord(ch) for ch in text) % 97
+            g = torch.Generator().manual_seed(seed)
+            self.keys = torch.randn((3, 128), generator=g, dtype=torch.float32)
+            self.values = torch.randn((3, 256), generator=g, dtype=torch.float32)
+
+    class _FakePPLX(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = torch.nn.Linear(64, 128)
+
+        def encode_blocks(self, texts, mode):
+            assert mode == 'full'
+            return [_FakeBlock(t) for t in texts]
+
+        @classmethod
+        def from_pretrained(cls, **kwargs):
+            return cls()
+
+    fake_mod = types.ModuleType('hindsight_kb.integrations.pplx')
+    fake_mod.PPLXBlockEncoder = _FakePPLX
+    monkeypatch.setattr(hkb_dependency, 'require', lambda: None)
+    monkeypatch.setitem(sys.modules, 'hindsight_kb', types.ModuleType('hindsight_kb'))
+    monkeypatch.setitem(sys.modules, 'hindsight_kb.integrations', types.ModuleType('hindsight_kb.integrations'))
+    monkeypatch.setitem(sys.modules, 'hindsight_kb.integrations.pplx', fake_mod)
+
+    encode_fn, wid, meta = eap.resolve_hkb_writer(pplx_revision='8fc2de24534aa3610d85fa59c463313a5f096455', encoder_device='cpu')
+    assert wid == 'pplx-embed-v2-late-0.6b:8fc2de24534a'
+    assert meta['backend'] == 'pplx-block-encoder'
+    assert 'trigram' not in wid
+
+    k, mu, ls = encode_fn('Always validate nginx config with nginx -t before reload.')
+    assert tuple(k.shape) == (128,)
+    assert tuple(mu.shape) == (256,)
+    assert tuple(ls.shape) == (256,)
+    assert abs(float(k.norm().item()) - 1.0) < 1e-4
+    assert torch.isfinite(mu).all() and torch.isfinite(ls).all()
+
+    # Build a full overlay using the real neural writer path (no test_trigram_encoder flag!)
+    run_dir = tmp_path / 'run-neural'
+    kb_dir = run_dir / 'domain' / '.natlang' / 'kb'
+    kb_dir.mkdir(parents=True)
+    (kb_dir / 'store.json').write_text(
+        json.dumps({
+            'schema': 'natlang.project-kb/1',
+            'updatedAt': '2026-12-20T00:00:00Z',
+            'entries': [{
+                'recordId': 'kb_neural_1',
+                'scope': 'pkg:net-http-tls',
+                'kind': 'repair',
+                'text': 'Always validate nginx config with nginx -t before reload.',
+                'taskIds': ['t_neural_1'],
+                'sourceGroups': ['grp_neural_1'],
+                'weight': 1.0,
+                'uses': 2,
+                'observedLift': 0.7,
+            }],
+            'history': [],
+        }),
+        encoding='utf-8',
+    )
+    out_dir = tmp_path / 'out-neural'
+    summary = build_evolve_adaptation_artifacts(
+        run_dirs=[run_dir],
+        out_dir=out_dir,
+        pplx_revision='8fc2de24534aa3610d85fa59c463313a5f096455',
+        encoder_device='cpu',
+    )
+    assert summary['hkb_writer_identity'] == 'pplx-embed-v2-late-0.6b:8fc2de24534a'
+    assert summary['hkb_encoder']['backend'] == 'pplx-block-encoder'
+    assert summary['counts']['hkb_overlay_entries'] == 1
+
+
+def test_restored_split_straddle_guard_and_view_extract(tmp_path: Path):
+    """Verify restored audit_neuralese_recurrence.py, splits.py, and view_extract.py work end-to-end."""
+    import subprocess
+    from neuralese_data import splits, view_extract
+
+    # 1. splits.close + check_closed prevents split-group straddling
+    recs = [
+        {'id': 'r1', 'split': 'train', 'split_groups': ['grp_shared'], 'family': 'view_json'},
+        {'id': 'r2', 'split': 'test', 'split_groups': ['grp_shared'], 'family': 'view_json'},
+        {'id': 'r3', 'split': 'train', 'split_groups': ['grp_other'], 'family': 'view_json'},
+    ]
+    report = splits.close(recs)
+    assert splits.check_closed(recs) == []
+    assert recs[0]['split'] == 'test' and recs[1]['split'] == 'test'
+    assert recs[2]['split'] == 'train'
+    assert report['moved']['train->test'] == 1
+
+    # 2. audit_neuralese_recurrence catches producer/consumer straddling train vs test
+    rows = [
+        {
+            'id': 'prod_1',
+            'split': 'train',
+            'source_groups': ['g1'],
+            'messages': [],
+            'target': {'$write': {'name': 'blk_alpha'}},
+        },
+        {
+            'id': 'cons_1',
+            'split': 'test',
+            'source_groups': ['g2'],
+            'messages': [{'role': 'user', 'content': {'type': 'read', 'name': 'blk_alpha'}}],
+            'target': {},
+        },
+    ]
+    inp = tmp_path / 'pairs.jsonl'
+    out = tmp_path / 'audit.json'
+    inp.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / 'scripts' / 'audit_neuralese_recurrence.py'), str(inp), '--out', str(out)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    audit = json.loads(out.read_text(encoding='utf-8'))
+    assert audit['structurally_closed'] is False
+    assert len(audit['failures']['cross_split_edges']) == 1
+    assert audit['failures']['cross_split_edges'][0]['name'] == 'blk_alpha'
+
+    # 3. view_extract deterministic JSON & HTML extraction
+    walked = dict(view_extract.walk({'services': [{'name': 'api', 'port': 8080}]}))
+    assert walked['$.services[0].port'] == 8080
+    html = view_extract.HtmlDoc('<div id="main"><span class="port">8080</span></div>')
+    assert [n.text() for n in html.select('#main .port')] == ['8080']

@@ -197,13 +197,18 @@ def _try_decode_tool_json_with_missing_braces(
     return obj, len(text)
 
 
-def _extract_bare_tool_calls_from_text(text: str) -> tuple[list[dict[str, Any]], str]:
+def _extract_bare_tool_calls_from_text(
+    text: str,
+    *,
+    allow_missing_brace_repair: bool = False,
+) -> tuple[list[dict[str, Any]], str]:
     """Extract bare ``tool_name{"name":"...","args":{...}}`` or ``{"name":"...","args":{...}}`` tool calls from text.
 
     Inkling occasionally drops the ``<|content_invoke_tool_json|>`` channel marker and emits
     ``return_result{"name":"return_result","args":{"status":"success",...}}`` in plain text.
-    Only extracts JSON objects that explicitly carry both ``"name"`` (valid tool identifier)
-    and one of ``"args"`` / ``"arguments"`` / ``"parameters"``, so normal prose is never misparsed.
+    Only extracts complete, valid JSON objects that explicitly carry both ``"name"`` (valid tool identifier)
+    and one of ``"args"`` / ``"arguments"`` / ``"parameters"``. Missing-brace repair is disabled by default
+    so cut-off/truncated outputs are never silently repaired into rewarded tool calls.
     """
     if '{' not in text or '"name"' not in text:
         return [], text
@@ -220,7 +225,11 @@ def _extract_bare_tool_calls_from_text(text: str) -> tuple[list[dict[str, Any]],
         try:
             obj, end = dec.raw_decode(text, brace)
         except Exception:
-            repaired = _try_decode_tool_json_with_missing_braces(text, brace)
+            repaired = (
+                _try_decode_tool_json_with_missing_braces(text, brace)
+                if allow_missing_brace_repair
+                else None
+            )
             if repaired is None:
                 keep_spans.append((pos, brace + 1))
                 pos = brace + 1
@@ -261,13 +270,18 @@ def _extract_bare_tool_calls_from_text(text: str) -> tuple[list[dict[str, Any]],
     return tool_calls, remaining
 
 
-def _parse_inkling_raw_text_fallback(text: str) -> dict[str, Any] | None:
+def _parse_inkling_raw_text_fallback(
+    text: str,
+    *,
+    allow_missing_brace_repair: bool = False,
+) -> dict[str, Any] | None:
     """Fallback parser for Inkling channel blocks when ``tml_renderers`` rejects minor syntax drift.
 
     Handles outputs like ``<|message_model|><|content_thinking|>...<|end_message|><|message_model|>return_result
     <|content_invoke_tool_json|>{"name":"return_result","args":{...}}<|end_message|><|content_model_end_sampling|>``
     where a tool-name prefix or ``"args"`` key causes strict renderer parsing to raise and otherwise leak raw
-    special tokens into ``content`` with zero ``tool_calls``.
+    special tokens into ``content`` with zero ``tool_calls``. Missing-brace repair is disabled by default so
+    truncated/cut-off outputs are never fabricated into rewarded tool calls.
     """
     if '<|message_model|>' not in text and '<|content_invoke_tool_json|>' not in text and '<|content_thinking|>' not in text:
         return None
@@ -292,7 +306,7 @@ def _parse_inkling_raw_text_fallback(text: str) -> dict[str, Any] | None:
             try:
                 obj = json.loads(payload_str)
             except Exception:
-                # Try balanced JSON object slice in case trailing garbage appeared, then missing-brace repair.
+                # Try balanced JSON object slice in case trailing garbage appeared.
                 start = payload_str.find('{')
                 end = payload_str.rfind('}')
                 obj = None
@@ -301,7 +315,7 @@ def _parse_inkling_raw_text_fallback(text: str) -> dict[str, Any] | None:
                         obj = json.loads(payload_str[start:end + 1])
                     except Exception:
                         obj = None
-                if obj is None and start >= 0:
+                if obj is None and allow_missing_brace_repair and start >= 0:
                     repaired = _try_decode_tool_json_with_missing_braces(
                         payload_str,
                         start,
@@ -350,9 +364,27 @@ def parse_inkling_tokens_to_oai_message(
     comp_tokens: Sequence[int],
     parser: Any,
     tokenizer: Any,
+    *,
+    truncated: bool = False,
+    allow_missing_brace_repair: bool = False,
 ) -> dict[str, Any]:
-    """Parse sampled Inkling token IDs back into an OpenAI-compatible assistant message dict."""
+    """Parse sampled Inkling token IDs back into an OpenAI-compatible assistant message dict.
+
+    When ``truncated=True``, never repairs incomplete JSON and never emits ``tool_calls`` so cut-off
+    outputs cannot execute or earn rewards.
+    """
     from tml_renderers import chat as tr_chat
+
+    eff_repair = bool(allow_missing_brace_repair and not truncated)
+    if truncated:
+        text = tokenizer.decode([int(t) for t in comp_tokens]) if hasattr(tokenizer, 'decode') else ''
+        fb = _parse_inkling_raw_text_fallback(text, allow_missing_brace_repair=False)
+        if fb is not None:
+            fb.pop('tool_calls', None)
+            if fb.get('content') is None and text:
+                fb['content'] = text
+            return fb
+        return {'role': 'assistant', 'content': text}
 
     try:
         parsed = parser.parse_tokens([int(t) for t in comp_tokens])
@@ -377,7 +409,10 @@ def parse_inkling_tokens_to_oai_message(
             if tool_calls:
                 merged['tool_calls'] = tool_calls
             elif merged.get('content'):
-                bare_calls, remaining = _extract_bare_tool_calls_from_text(str(merged['content']))
+                bare_calls, remaining = _extract_bare_tool_calls_from_text(
+                    str(merged['content']),
+                    allow_missing_brace_repair=eff_repair,
+                )
                 if bare_calls:
                     merged['tool_calls'] = bare_calls
                     merged['content'] = remaining or None
@@ -387,15 +422,18 @@ def parse_inkling_tokens_to_oai_message(
     except Exception:
         pass
     text = tokenizer.decode([int(t) for t in comp_tokens]) if hasattr(tokenizer, 'decode') else ''
-    fb = _parse_inkling_raw_text_fallback(text)
+    fb = _parse_inkling_raw_text_fallback(text, allow_missing_brace_repair=eff_repair)
     if fb is not None:
         if not fb.get('tool_calls') and fb.get('content'):
-            bare_calls, remaining = _extract_bare_tool_calls_from_text(str(fb['content']))
+            bare_calls, remaining = _extract_bare_tool_calls_from_text(
+                str(fb['content']),
+                allow_missing_brace_repair=eff_repair,
+            )
             if bare_calls:
                 fb['tool_calls'] = bare_calls
                 fb['content'] = remaining or None
         return fb
-    bare_calls, remaining = _extract_bare_tool_calls_from_text(text)
+    bare_calls, remaining = _extract_bare_tool_calls_from_text(text, allow_missing_brace_repair=eff_repair)
     if bare_calls:
         return {'role': 'assistant', 'content': remaining or None, 'tool_calls': bare_calls}
     return {'role': 'assistant', 'content': text}
@@ -889,6 +927,7 @@ def _wait_for_tinker_sampler_ready(
     attempt = 0
     while True:
         attempt += 1
+        client: Any = None
         try:
             created = create_client_fn()
             client = await_tinker_future(created, timeout_s=float(probe_timeout_s), op_name='create_sampling_client')
@@ -902,6 +941,7 @@ def _wait_for_tinker_sampler_ready(
             )
             return client
         except Exception as exc:
+            close_tinker_client(client)
             remaining = deadline - monotonic_fn()
             print(
                 json.dumps(
@@ -1210,12 +1250,17 @@ class TinkerSamplingProxy:
             return cnt
 
     def set_sampling_client(self, sampling_client: Any, *, model_label: str | None = None) -> None:
+        old_client = None
         with self._lock:
+            if self._sampling_client is not sampling_client:
+                old_client = self._sampling_client
             self._sampling_client = sampling_client
             self._client_generation += 1
             self._consecutive_timeouts = 0
             if model_label is not None:
                 self.model_label = str(model_label)
+        if old_client is not None:
+            close_tinker_client(old_client)
 
     def get_sampling_client(self) -> tuple[Any, str]:
         with self._lock:
@@ -1797,12 +1842,29 @@ class TinkerSamplingProxy:
         else:
             comp_logprobs = []
 
-        assistant_msg = parse_inkling_tokens_to_oai_message(comp_tokens, parser, self.tokenizer)
         native_stop = getattr(seq, 'stop_reason', None)
-        finish_reason = 'tool_calls' if assistant_msg.get('tool_calls') else (
-            native_stop if native_stop in ('length', 'stop') else
-            'length' if len(comp_tokens) >= eff_max_tokens else 'stop'
+        is_length_truncated = bool(
+            native_stop == 'length'
+            or (native_stop != 'stop' and len(comp_tokens) >= eff_max_tokens)
         )
+        try:
+            assistant_msg = parse_inkling_tokens_to_oai_message(
+                comp_tokens,
+                parser,
+                self.tokenizer,
+                truncated=is_length_truncated,
+            )
+        except TypeError:
+            # Backward compatibility with monkeypatched 3-arg test doubles.
+            assistant_msg = parse_inkling_tokens_to_oai_message(comp_tokens, parser, self.tokenizer)
+        if is_length_truncated:
+            assistant_msg = dict(assistant_msg)
+            assistant_msg.pop('tool_calls', None)
+            finish_reason = 'length'
+        else:
+            finish_reason = 'tool_calls' if assistant_msg.get('tool_calls') else (
+                native_stop if native_stop in ('length', 'stop') else 'stop'
+            )
         recorded_messages = student_messages if (inject_hindsight or stripped_inbound) else messages
         turn_rec = {
             'turn_index': turn_index,
@@ -2679,7 +2741,12 @@ def _should_inject_privileged_hindsight(
     messages: Sequence[Mapping[str, Any]],
     ep_cfg: Mapping[str, Any],
 ) -> bool:
-    """Return True iff this request is a privileged teacher/architect retry turn eligible for hindsight hints."""
+    """Return True iff this request is an explicitly privileged teacher/retry turn eligible for hindsight hints.
+
+    On-policy ``evolve_architect`` Architect calls are NEVER auto-flagged as privileged so architect turns
+    always remain trainable in GRPO even after the hindsight hint bank fills.
+    """
+    _ = messages
     jolt_role = str(body.get('jolt_role') or '').strip().lower()
     if jolt_role == 'student':
         return False
@@ -2692,8 +2759,6 @@ def _should_inject_privileged_hindsight(
         return True
     if not bool(ep_cfg.get('hindsight_retry_only', True)):
         return True
-    if str(ep_cfg.get('rubric_kind') or '') == 'evolve_architect':
-        return _is_evolve_architect_system_message(messages)
     return False
 
 
@@ -3693,19 +3758,47 @@ def _case_outcome(row):
 
 
 def export_case_kb_samples(row, path, workflow_id, case_id, jobs):
-    from natlang_neuralese.compiler.kb_overlay import SeesawKBRolloutExporter
+    import inspect
+    from natlang_neuralese.compiler.kb_overlay import (
+        SeesawKBRolloutExporter,
+        export_seesaw_kb_rl_rollout,
+        training_split,
+    )
     from natlang_neuralese.rl.workflow_rubric import CaseResult, score_workflow_executor_case
-    exporter = SeesawKBRolloutExporter(path)
     from natlang_neuralese.common.jsonio import read_jsonl
+
+    # Fail closed on hidden/eval splits before inspecting trace entries.
+    norm_split = training_split(row.get('split'))
+    exporter = SeesawKBRolloutExporter(path)
     traces = list(jobs.glob('*.trace.jsonl'))
     if len(traces) > 1:
         raise ValueError('Expected one execution trace per scored student case.')
+    allowed_keys = set(inspect.signature(export_seesaw_kb_rl_rollout).parameters) - {
+        'workflow_id', 'group', 'split', 'reward',
+    }
+    reward_val = score_workflow_executor_case(CaseResult(case_id, workflow_id, **_case_outcome(row)))
     for event in read_jsonl(traces[0]) if traces else ():
         if event.get('kind') != 'jit_compile_bound':
             continue
-        for entry in (event.get('variational_rollout') or {}).get('entries', ()):
-            exporter.append(**entry, workflow_id=workflow_id, group=case_id, split=row.get('split'),
-                            reward=score_workflow_executor_case(CaseResult(case_id, workflow_id, **_case_outcome(row))))
+        vroll = event.get('variational_rollout') or event.get('variationalRollout')
+        if not isinstance(vroll, Mapping):
+            continue
+        for entry in vroll.get('entries') or ():
+            if not isinstance(entry, Mapping):
+                continue
+            filtered = {k: v for k, v in entry.items() if k in allowed_keys}
+            sample_var = bool(filtered.get('sample_variational', True))
+            if sample_var and filtered.get('old_log_q') is None:
+                continue
+            if not sample_var and filtered.get('old_ret_log_p') is None:
+                continue
+            exporter.append(
+                **filtered,
+                workflow_id=workflow_id,
+                group=case_id,
+                split=norm_split,
+                reward=reward_val,
+            )
     return exporter.exported_count
 
 
@@ -4823,6 +4916,7 @@ def run_evolve_swe_group(
     concise_all_pass: bool = False,
     budget_exhaustion_penalty: float = 0.10,
     max_model_requests: int = 30,
+    inkling_token_budget: int = 12000,
     hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
     node_bin: str = 'node',
     evolve_cli_path: str | os.PathLike[str] | None = None,
@@ -4949,12 +5043,33 @@ def run_evolve_swe_group(
             'NATLANG_MODEL_CONTEXT_TOKENS',
         ):
             sub_env.pop(strip_key, None)
+        ep_server_root = proxy.episode_server_root(ep_key)
+        # Keep Neuralese active in evolve rollouts whenever the proxy supports a native-state endpoint.
+        if getattr(proxy, 'native_state_endpoint', None):
+            (attempt_cfg / 'config.json').write_text(
+                json.dumps(
+                    {
+                        'defaultProfile': 'tinker-native',
+                        'profiles': {
+                            'tinker-native': {
+                                'endpoint': ep_server_root,
+                                'model': str(model_label),
+                                'apiKeyEnv': 'NATLANG_API_KEY',
+                                'neuraleseServer': True,
+                            },
+                        },
+                    },
+                    indent=2,
+                ) + '\n',
+                encoding='utf-8',
+            )
+        has_compile_site = bool(evolve_compile_site_url or sub_env.get('NATLANG_COMPILE_SITE_URL'))
         sub_env.update({
-            'NATLANG_SERVER': proxy.episode_server_root(ep_key),
+            'NATLANG_SERVER': ep_server_root,
             'NATLANG_MODEL': str(model_label),
             'NATLANG_API_KEY': 'tinker-proxy',
             'NATLANG_CONFIG_HOME': str(attempt_cfg),
-            'NATLANG_COMPILE_SITE': '1' if evolve_compile_site_url else '0',
+            'NATLANG_COMPILE_SITE': '1' if has_compile_site else '0',
             'NATLANG_DECISION_HEAD': '0',
             'NATLANG_ESCALATION_EXAMPLES': 'off',
         })
@@ -5257,6 +5372,8 @@ def run_evolve_swe_group(
             'transfer_passed': transfer_passed,
             'transfer_architect_admitted': transfer_architect_admitted,
         }
+        p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ())) for t in rec_turns)
+        c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ())) for t in rec_turns)
         outcome, rubric_score = score_episode_by_rubric(
             eff_rubric,
             scored_row=scored_stub,
@@ -5265,10 +5382,10 @@ def run_evolve_swe_group(
             max_partial_credit=max_partial_credit,
             model_calls=len(rec_turns),
             call_budget=int(max_model_requests),
+            completion_tokens=c_toks,
+            token_budget=int(inkling_token_budget),
         )
         idiomatic_sig = extract_idiomatic_signals(rec_turns, scored_row=scored_stub)
-        p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ())) for t in rec_turns)
-        c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ())) for t in rec_turns)
 
         ep_record: dict[str, Any] = {
             'task_id': task_id,
@@ -5751,6 +5868,7 @@ def run_task_group(
             concise_all_pass=concise_all_pass,
             budget_exhaustion_penalty=budget_exhaustion_penalty,
             max_model_requests=max_model_requests,
+            inkling_token_budget=int(inkling_token_budget),
             hindsight_hints=hindsight_hints,
             evolve_cli_path=evolve_cli_path,
             subprocess_run_fn=evolve_subprocess_fn,
@@ -6717,6 +6835,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     local_native_server: LocalNativeStateServer | None = None
     proxy: TinkerSamplingProxy | None = None
     sc: Any = None
+    sampler_sc: Any = None
+    rc: Any = None
     prev_sigterm: Any = None
     installed_sigterm = False
     if threading.current_thread() is threading.main_thread():
@@ -6769,6 +6889,42 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
         train_timeout_s = float(getattr(args, 'train_timeout_s', DEFAULT_TINKER_OP_TIMEOUT_S))
         rc = tinker.RestClient()
+        sampler_sc: Any = None
+        sampler_sc_lock = threading.Lock()
+
+        def _create_sampling_client_managed(
+            model_path: str | None,
+            *,
+            reset_session: bool = False,
+            op_name: str = 'create_sampling_client',
+            timeout_s: float = 60.0,
+        ) -> Any:
+            """Reuse one dedicated Tinker ServiceClient for sampling to prevent per-step session leaks.
+
+            On ``reset_session=True`` or if the cached session fails, closes the previous ServiceClient
+            before opening a replacement.
+            """
+            nonlocal sampler_sc
+            with sampler_sc_lock:
+                if reset_session and sampler_sc is not None:
+                    close_tinker_client(sampler_sc)
+                    sampler_sc = None
+                if sampler_sc is None:
+                    sampler_sc = tinker.ServiceClient()
+                cur_sampler_sc = sampler_sc
+            try:
+                if model_path and str(model_path).startswith('tinker://'):
+                    created = cur_sampler_sc.create_sampling_client(model_path=str(model_path))
+                else:
+                    created = cur_sampler_sc.create_sampling_client(base_model=args.base_model)
+                return await_tinker_future(created, timeout_s=float(timeout_s), op_name=op_name)
+            except Exception:
+                with sampler_sc_lock:
+                    if sampler_sc is cur_sampler_sc:
+                        close_tinker_client(sampler_sc)
+                        sampler_sc = None
+                raise
+
         if args.resume_state:
             sc, tc = _create_training_client_with_clean_retry(
                 tinker.ServiceClient,
@@ -6799,7 +6955,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             op_name='init_save_weights_for_sampler',
         ).path
         sampling_client = _retry_tinker_op(
-            lambda: sc.create_sampling_client(model_path=init_sampler_path),
+            lambda: _create_sampling_client_managed(
+                init_sampler_path,
+                reset_session=False,
+                op_name='init_create_sampling_client',
+                timeout_s=min(120.0, train_timeout_s),
+            ),
             timeout_s=min(120.0, train_timeout_s),
             op_name='init_create_sampling_client',
         )
@@ -6820,13 +6981,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         cur_state_path = args.resume_state
 
         def _refresh_rl_sampling_client() -> Any:
-            fresh_sc = tinker.ServiceClient()
             _, label = proxy.get_sampling_client()
-            if label.startswith('tinker://'):
-                created = fresh_sc.create_sampling_client(model_path=label)
-            else:
-                created = fresh_sc.create_sampling_client(base_model=args.base_model)
-            return await_tinker_future(created, timeout_s=60.0, op_name='refresh_rl_sampling_client')
+            return _create_sampling_client_managed(
+                label if label.startswith('tinker://') else None,
+                reset_session=True,
+                op_name='refresh_rl_sampling_client',
+                timeout_s=60.0,
+            )
 
         proxy = TinkerSamplingProxy(
             sampling_client,
@@ -7001,7 +7162,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     'sampler_path': cur_sampler_path,
                 }, sort_keys=True), flush=True)
                 refreshed = _wait_for_tinker_sampler_ready(
-                    lambda: tinker.ServiceClient().create_sampling_client(model_path=cur_sampler_path),
+                    lambda: _create_sampling_client_managed(
+                        cur_sampler_path,
+                        reset_session=True,
+                        op_name='empty_step_refresh_sampling_client',
+                        timeout_s=20.0,
+                    ),
                     max_wait_s=1800.0,
                     probe_timeout_s=20.0,
                     initial_backoff_s=15.0,
@@ -7158,23 +7324,46 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     max_datums=int(getattr(args, 'fb_chunk_datums', 24)),
                     max_tokens=int(getattr(args, 'fb_chunk_tokens', 200000)),
                 )
-                can_recover_tc = bool(cur_state_path and last_state_step == last_updated_step)
+                # Training-client recovery MUST work on EVERY step (not only 1 step in 5):
+                # - If cur_state_path matches pre-step weights, rebuild from cur_state_path.
+                # - On step 1 of a fresh run (no prior updates and no resume_state), rebuild the fresh LoRA client.
+                # - Otherwise (e.g. --save-state-every 0 with an older state), still recover from cur_state_path.
+                _state_to_recover = str(cur_state_path) if cur_state_path else None
+                _is_fresh_initial = (_state_to_recover is None and last_updated_step == int(args.start_step))
                 recover_tc_fn: Callable[[], tuple[Any, Any]] | None = None
-                if can_recover_tc:
-                    _state_to_recover = str(cur_state_path)
-
-                    def _recover_tc() -> tuple[Any, Any]:
+                if _state_to_recover is not None or _is_fresh_initial:
+                    def _recover_tc(
+                        _recover_path: str | None = _state_to_recover,
+                    ) -> tuple[Any, Any]:
                         nonlocal sc
                         close_tinker_client(sc)
                         sc = None
-                        fresh_sc, fresh_tc = _create_training_client_with_clean_retry(
-                            tinker.ServiceClient,
-                            lambda client: client.create_training_client_from_state_with_optimizer(_state_to_recover),
-                            timeout_s=train_timeout_s,
-                            op_name='recover_training_client_from_state',
-                            max_attempts=6,
-                            backoff_s=20.0,
-                        )
+                        if _recover_path is not None:
+                            fresh_sc, fresh_tc = _create_training_client_with_clean_retry(
+                                tinker.ServiceClient,
+                                lambda client: client.create_training_client_from_state_with_optimizer(_recover_path),
+                                timeout_s=train_timeout_s,
+                                op_name='recover_training_client_from_state',
+                                max_attempts=6,
+                                backoff_s=20.0,
+                            )
+                        else:
+                            fresh_sc, fresh_tc = _create_training_client_with_clean_retry(
+                                tinker.ServiceClient,
+                                lambda client: client.create_lora_training_client(
+                                    base_model=args.base_model,
+                                    rank=int(args.lora_rank),
+                                    seed=int(args.seed),
+                                    train_attn=True,
+                                    train_mlp=True,
+                                    train_unembed=True,
+                                    user_metadata={'project': 'natlang', 'mode': 'online_grpo', 'commit': _git_commit()},
+                                ),
+                                timeout_s=train_timeout_s,
+                                op_name='recover_fresh_lora_training_client',
+                                max_attempts=6,
+                                backoff_s=20.0,
+                            )
                         sc = fresh_sc
                         return fresh_sc, fresh_tc
 
@@ -7213,18 +7402,22 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 else:
                     saved_samplers.append(cur_sampler_path)
 
-                def _create_step_sampler() -> Any:
-                    fresh_sc = tinker.ServiceClient()
-                    return fresh_sc.create_sampling_client(model_path=cur_sampler_path)
-
                 new_client = _retry_tinker_op(
-                    _create_step_sampler,
+                    lambda: _create_sampling_client_managed(
+                        cur_sampler_path,
+                        reset_session=False,
+                        op_name=f'create_sampling_client_step{step}',
+                        timeout_s=min(120.0, train_timeout_s),
+                    ),
                     timeout_s=min(120.0, train_timeout_s),
                     op_name=f'create_sampling_client_step{step}',
                 )
                 proxy.set_sampling_client(new_client, model_label=cur_sampler_path)
 
-                if is_state_milestone:
+                # Save rolling optimizer recovery state on EVERY updated step (pruned to keep_checkpoints by
+                # publish_recovery) so training-client error recovery has exact pre-step weights on every step,
+                # while keeping external HF weight exports & milestone snapshots on the save_state_every cadence.
+                if int(args.save_state_every) > 0:
                     cur_state_path = _retry_tinker_op(
                         lambda: tc.save_state(f'rl-state-{step:06d}'),
                         timeout_s=train_timeout_s,
@@ -7232,6 +7425,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     ).path
                     last_state_step = step
                     saved_states.append(cur_state_path)
+                if is_state_milestone:
                     if bool(getattr(args, 'save_external_milestones', True)) and hasattr(tc, 'save_weights_external'):
                         try:
                             cur_external_path = _retry_tinker_op(
@@ -7316,7 +7510,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             proxy.stop()
         if local_native_server is not None:
             local_native_server.stop()
+        close_tinker_client(sampler_sc)
         close_tinker_client(sc)
+        close_tinker_client(rc)
         if installed_sigterm:
             signal.signal(signal.SIGTERM, prev_sigterm)
 

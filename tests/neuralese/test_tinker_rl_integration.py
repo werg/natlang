@@ -860,18 +860,20 @@ def test_zero_privileged_hindsight_leakage_into_student_turns_and_grpo_exact_tur
     # Explicit student role always stays False even with extra flags
     assert trl._should_inject_privileged_hindsight({'jolt_role': 'student', 'is_retry': True}, tricky_student_msgs, ep_cfg) is False
 
-    # Explicit structured phase markers & architect system prompt MUST inject hindsight
+    # Explicit structured phase markers inject hindsight when explicitly tagged as privileged teacher/retry
     assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'architect'}, tricky_student_msgs, ep_cfg) is True
     assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'retry_executor'}, tricky_student_msgs, ep_cfg) is True
     assert trl._should_inject_privileged_hindsight({'jolt_role': 'architect'}, tricky_student_msgs, ep_cfg) is True
     assert trl._should_inject_privileged_hindsight({'jolt_role': 'teacher'}, tricky_student_msgs, ep_cfg) is True
     assert trl._should_inject_privileged_hindsight({'is_retry': True}, tricky_student_msgs, ep_cfg) is True
     assert trl._should_inject_privileged_hindsight({'hindsight_privileged': True}, tricky_student_msgs, ep_cfg) is True
+    # On-policy evolveDomainArchitect turns MUST NOT auto-inject privileged hindsight when hint bank fills,
+    # otherwise extract_evolve_exact_id_turns drops every Architect turn from GRPO training!
     arch_sys_msgs = [
         {'role': 'system', 'content': 'You are inside this call: evolveDomainArchitect(taskPrompt)'},
         {'role': 'user', 'content': 'Inspect the failed attempt.'},
     ]
-    assert trl._should_inject_privileged_hindsight({}, arch_sys_msgs, ep_cfg) is True
+    assert trl._should_inject_privileged_hindsight({}, arch_sys_msgs, ep_cfg) is False
 
     # extract_evolve_exact_id_turns MUST exclude privileged turns from GRPO exact_turns (both proxy & exec_row paths)
     # while preserving student_prompt_ids on rec_turns for OPSD!

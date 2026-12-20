@@ -168,10 +168,10 @@ projects with `natlang build` (or `natlang run`) so `nl` is lowered. Inline call
    `natlang profile .` reports latency, tokens, failures, silent failures, active compiled artifacts, and the
    recommended next optimization; `natlang diagnose .` probes local stability (add `--teacher PROFILE` for causal
    attribution); `natlang kb add|list|rollback|graduate` curates scoped lessons (or graduates proven lessons into
-   `<fn>/skills/<name>/SKILL.md`); `natlang compile status|decisions|crisp .` calibrates decisions and verifies 0-FP
-   crisp fast paths (auto-loaded by normal runs; `--no-compiled` opts out); `natlang specialize` mines call-store fast
-   paths; `natlang supervise .` runs the 5-verb Supervisor Workbench; `natlang improve DIR --model MODEL` rewrites
-   instructions under dev/confirmation gates; and `natlang tune` adapts local model weights.
+   `<fn>/skills/<name>/SKILL.md`, deleting the graduated lesson from the KB by default; pass `--keep-in-kb` to keep it); `natlang compile status|decisions|crisp .` calibrates decisions and verifies 0-FP
+   crisp fast paths keyed by relative path and `.nl` content hash (auto-loaded by normal runs; `--no-compiled` opts out, and `test`-split examples are never fitted); `natlang specialize` mines call-store fast
+   paths; `natlang supervise .` runs the 5-verb Supervisor Workbench (train/dev splits only, requiring verified dev gain); `natlang improve DIR --model MODEL` rewrites
+   instructions under dev/confirmation gates and requires measurable gain by default (`requireImprovement: false` opts out); and `natlang tune` adapts local model weights.
 
 ## Authoring and improving NatLang codebases from inside NatLang
 

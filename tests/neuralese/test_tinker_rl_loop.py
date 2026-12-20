@@ -1830,26 +1830,17 @@ def test_extract_bare_tool_calls_from_text_handles_missing_invoke_marker_without
     assert tasks[-1]['split'] == 'holdout'
 
 
-def test_extract_bare_and_fallback_tool_calls_repair_missing_trailing_brace():
-    # Exact live failure mode from Tinker online evolve RL Step 10 (s0010-t01):
-    # 3-deep nested return_result dropped its single final closing `}`.
+def test_extract_bare_and_fallback_tool_calls_never_repair_truncated_missing_brace():
+    # Cut-off / truncated JSON missing its final closing `}` MUST NOT be silently repaired into a rewarded tool call!
     missing_one = (
         'return_result{"name":"return_result","args":{"status":"success","value":'
         '{"editedFiles":["/app/task_file/oob_analysis.py"],"summary":"All checks passed."}}'
     )
     calls, rem = trl._extract_bare_tool_calls_from_text(missing_one)
-    assert rem == ''
-    assert len(calls) == 1
-    assert calls[0]['function']['name'] == 'return_result'
-    assert json.loads(calls[0]['function']['arguments']) == {
-        'status': 'success',
-        'value': {
-            'editedFiles': ['/app/task_file/oob_analysis.py'],
-            'summary': 'All checks passed.',
-        },
-    }
+    assert calls == []
+    assert rem == missing_one
 
-    # Same missing closing brace inside <|content_invoke_tool_json|> channel block.
+    # Same missing closing brace inside <|content_invoke_tool_json|> channel block MUST NOT fabricate tool_calls.
     channel_missing = (
         '<|message_model|><|content_thinking|>Done.<|end_message|>'
         '<|message_model|>return_result<|content_invoke_tool_json|>'
@@ -1858,15 +1849,128 @@ def test_extract_bare_and_fallback_tool_calls_repair_missing_trailing_brace():
     )
     fb = trl._parse_inkling_raw_text_fallback(channel_missing)
     assert fb is not None
-    assert len(fb['tool_calls']) == 1
-    assert fb['tool_calls'][0]['function']['name'] == 'return_result'
-    assert json.loads(fb['tool_calls'][0]['function']['arguments'])['value']['summary'] == 'ok'
+    assert not fb.get('tool_calls')
 
     # Mid-string truncated JSON (unclosed quote) must NOT be falsely repaired.
     mid_string_trunc = 'return_result{"name":"return_result","args":{"status":"succ'
     calls_t, rem_t = trl._extract_bare_tool_calls_from_text(mid_string_trunc)
     assert calls_t == []
     assert rem_t == mid_string_trunc
+
+    # Explicit truncated=True in parse_inkling_tokens_to_oai_message MUST NEVER emit tool_calls even if JSON happened to balance.
+    class FakeTokenizer:
+        def decode(self, _tokens):
+            return 'return_result{"name":"return_result","args":{"status":"success","value":"ok"}}'
+
+    msg_trunc = trl.parse_inkling_tokens_to_oai_message([1, 2, 3], object(), FakeTokenizer(), truncated=True)
+    assert not msg_trunc.get('tool_calls')
+
+
+def test_export_case_kb_samples_handles_real_per_call_hkb_entries_and_fails_closed(tmp_path):
+    # Real per_call_hkb.py variational_rollout entries carry extra `entry_ids` and deterministic entries lack old_log_q.
+    trace_lines = [
+        {
+            'kind': 'jit_compile_bound',
+            'variational_rollout': {
+                'entries': [
+                    {
+                        'scope': 'fn:orders',
+                        'record_id': 'rec_var_1',
+                        'sample_variational': True,
+                        'z_sample': [0.1, 0.2],
+                        'old_log_q': -1.25,
+                        'query_key': [0.5, 0.5],
+                        'query_text': 'parse order',
+                        'entry_ids': ['rec_var_1', 'rec_det_2'],
+                    },
+                    {
+                        # Deterministic capture_rollout_meta entry (no old_log_q or old_ret_log_p): must skip cleanly, not crash!
+                        'scope': 'fn:orders',
+                        'record_id': 'rec_det_2',
+                        'sample_variational': False,
+                        'z_sample': [0.3, 0.4],
+                        'old_log_q': None,
+                        'query_key': [0.5, 0.5],
+                        'query_text': 'parse order',
+                        'entry_ids': ['rec_var_1', 'rec_det_2'],
+                    },
+                ],
+            },
+        },
+        {
+            # camelCase variationalRollout from ts-host traces must also export cleanly!
+            'kind': 'jit_compile_bound',
+            'variationalRollout': {
+                'entries': [
+                    {
+                        'scope': 'fn:orders',
+                        'record_id': 'rec_camel_3',
+                        'sample_variational': True,
+                        'z_sample': [0.7, 0.8],
+                        'old_log_q': -0.9,
+                        'entry_ids': ['rec_camel_3'],
+                    },
+                ],
+            },
+        },
+    ]
+    (tmp_path / 'real.trace.jsonl').write_text(
+        '\n'.join(json.dumps(x) for x in trace_lines) + '\n',
+        encoding='utf-8',
+    )
+    out_path = tmp_path / 'kb_samples.jsonl'
+    row = {'outcome': 'task_success', 'split': 'student_train'}
+    exported = trl.export_case_kb_samples(row, out_path, 'orders', 'case_1', tmp_path)
+    assert exported == 2
+    rows_out = [json.loads(ln) for ln in out_path.read_text(encoding='utf-8').splitlines() if ln.strip()]
+    assert [r['record_id'] for r in rows_out] == ['rec_var_1', 'rec_camel_3']
+    # Confirm/hidden split MUST still fail closed even before reading trace entries.
+    with pytest.raises(ValueError, match='hidden/eval'):
+        trl.export_case_kb_samples({'outcome': 'task_success', 'split': 'confirm'}, out_path, 'orders', 'case_1', tmp_path)
+
+
+def test_proxy_set_sampling_client_closes_previous_and_truncation_keeps_finish_reason_length():
+    from types import SimpleNamespace
+    from tml_renderers import chat as tr_chat, tinker as tr_tinker
+    from tml_renderers.renderers import Inkling2
+
+    closed: list[str] = []
+
+    class _TrackedSampler:
+        def __init__(self, name: str, tokens: list[int], stop_reason: str = 'length'):
+            self.name = name
+            self._tokens = tokens
+            self._stop_reason = stop_reason
+
+        def sample(self, _mi, num_samples=1, sampling_params=None):
+            _ = (num_samples, sampling_params)
+            seq = SimpleNamespace(tokens=self._tokens, logprobs=[-0.1] * len(self._tokens), stop_reason=self._stop_reason)
+            return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[seq]))
+
+        def close(self):
+            closed.append(self.name)
+
+    renderer = Inkling2()
+    msgs = [{'role': 'user', 'content': 'Hi'}]
+    full_ml = tr_chat.MessageList.from_openai_chat_dicts(msgs + [{'role': 'assistant', 'content': 'ok'}])
+    ex = renderer.render_for_sft(full_ml)[0]
+    mi_full, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(ex)
+    full_toks = [int(t) for c in mi_full.chunks for t in c.tokens]
+    _, p_ids, _ = trl.render_oai_request_to_inkling(msgs, None, renderer)
+    comp_toks = full_toks[len(p_ids):]
+
+    s1 = _TrackedSampler('s1', comp_toks, stop_reason='length')
+    s2 = _TrackedSampler('s2', comp_toks, stop_reason='length')
+    proxy = trl.TinkerSamplingProxy(s1, renderer, renderer.tokenizer, model_label='tinker://m1')
+    proxy.set_sampling_client(s2, model_label='tinker://m2')
+    assert closed == ['s1']
+
+    proxy.configure_episode('ep_trunc')
+    resp = proxy._handle_chat_completion('ep_trunc', {'messages': msgs})
+    assert resp['choices'][0]['finish_reason'] == 'length'
+    assert not resp['choices'][0]['message'].get('tool_calls')
+    turns = proxy.pop_captures('ep_trunc')
+    assert len(turns) == 1 and turns[0]['truncated'] is True
 
 
 def test_load_extra_rubric_tasks_drops_non_train_splits(tmp_path):

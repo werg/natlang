@@ -188,3 +188,53 @@ def test_verifiers_cold_fail_and_gold_pass(tmp_path: Path) -> None:
     assert _run(cmd8, ws8).returncode not in (0, 127)
     (ws8 / "command_capture.txt").write_text("line1\nline2\n", encoding="utf-8")
     assert _run(cmd8, ws8).returncode == 0
+
+
+def test_disallowed_oolong_val_and_ds1000_removed_and_allenai_decontam_real(tmp_path: Path) -> None:
+    import pytest
+    import ingest_evolve_tasks as iet
+
+    # 1. OOLONG-Val and DS-1000 are completely removed from DEFAULT_QUOTAS and refused if passed explicitly.
+    assert "oolong_val" not in stream.DEFAULT_QUOTAS
+    assert "ds1000_datascience" not in stream.DEFAULT_QUOTAS
+    for banned in ("oolong_val", "ds1000_datascience"):
+        with pytest.raises(ValueError, match="disallowed"):
+            stream.materialize_next_batch(
+                stream_root=tmp_path / f"s_{banned}",
+                quotas={banned: 5},
+                seed_prior_pools=False,
+                preflight_per_family=0,
+            )
+
+    # 2. ExclusionIndex fails closed on missing/corrupt public exclusions file.
+    with pytest.raises(FileNotFoundError):
+        stream.ExclusionIndex(pub_excl_path=tmp_path / "missing_pub.json")
+
+    # 3. AllenAI decontamination catches real benchmark IDs, normalized IDs, source-split hashes, and prompt n-grams!
+    excl = stream.ExclusionIndex()
+    assert allenai.decontaminate_allenai_item(
+        excl,
+        prompt="Solve BigCodeBench/100 cleanly in Python.",
+        raw_ids=["se_dolci_code_fakehash"],
+    ) is not None
+    # Exact source-split-reservations.json SHA-256 text match
+    res_data = json.loads((REPO_ROOT / "training" / "source-split-reservations.json").read_text(encoding="utf-8"))
+    sample_res_hash = res_data["records"][0]["id"]
+    assert excl.match(sample_res_hash) == sample_res_hash
+    # Synthesize a benchmark prompt into excl and verify prompt-level decontamination catches paraphrased wrapper!
+    bench_prompt = "Implement a deterministic sliding window median calculator over floating point arrays with odd and even lengths"
+    excl._index_benchmark_text("bench_test_item", bench_prompt)
+    assert allenai.decontaminate_allenai_item(
+        excl,
+        prompt=f"Please help: {bench_prompt} in Python 3.",
+        raw_ids=["unmatched_synthetic_id_xyz"],
+    ) is not None
+    # Clean unrelated prompt passes
+    assert allenai.decontaminate_allenai_item(
+        excl,
+        prompt="Compute the greatest common divisor of two positive integers using Euclid's algorithm.",
+        raw_ids=["clean_unique_id_999"],
+    ) is None
+    # Fail closed when excl is None
+    with pytest.raises(ValueError, match="ExclusionIndex is required"):
+        allenai.decontaminate_allenai_item(None, prompt="anything")

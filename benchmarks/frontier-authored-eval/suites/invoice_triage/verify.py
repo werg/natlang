@@ -44,7 +44,7 @@ def verify(expected: dict[str, Any], output: Any, item: dict[str, Any] | None = 
     rationale = output.get("rationale")
 
     schema_errors: list[str] = []
-    if action not in VALID_ACTIONS:
+    if not isinstance(action, str) or action not in VALID_ACTIONS:
         schema_errors.append(f"Invalid action: {action!r}")
     if not _is_number(computed_total):
         schema_errors.append(f"Invalid computed_total: {computed_total!r}")

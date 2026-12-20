@@ -3248,12 +3248,18 @@ export class NativeToolAgent {
         if (n < p * repeats) continue;
         let matched = true;
         let distinct = false;
-        const newest = recentTurnSigs[n - 1]!.hash;
+        const newest = recentTurnSigs[n - 1]!;
+        if (newest.epoch !== compactionEpoch) continue;
         for (let k = 0; k < p; k++) {
-          const cur = recentTurnSigs[n - 1 - k]!.hash;
-          if (cur !== newest) distinct = true;
+          const cur = recentTurnSigs[n - 1 - k]!;
+          if (cur.epoch !== compactionEpoch) {
+            matched = false;
+            break;
+          }
+          if (cur.hash !== newest.hash) distinct = true;
           for (let r = 1; r < repeats; r++) {
-            if (cur !== recentTurnSigs[n - 1 - k - r * p]!.hash) {
+            const prior = recentTurnSigs[n - 1 - k - r * p]!;
+            if (prior.epoch !== compactionEpoch || cur.hash !== prior.hash) {
               matched = false;
               break;
             }
@@ -3941,13 +3947,15 @@ export class NativeToolAgent {
         const n = recentTurnSigs.length;
         const cyclePeriod = detectPeriodicCycle(3);
         const cycle2Period = detectPeriodicCycle(2);
-        if (hits >= 5 || cyclePeriod > 0) {
+        // Scope hard-stop duplicate detection to the current uncompacted conversation epoch so
+        // legitimate re-reads after `compact_history` (or auto-compaction) never trigger a false kill.
+        if (visibleHits >= 5 || cyclePeriod > 0) {
           const evidence = cyclePeriod > 0 ? `periodic_${cyclePeriod}_turn_tool_cycle` : 'five_identical_tool_calls_in_recent_window';
           session.runtime.trace.emit('model_incomplete', { call_id: session.runtime.currentCallId ?? null, turn: turns,
             reason: 'repeated_failed_action', evidence });
           const detail = cyclePeriod > 0
             ? `the exact same ${cyclePeriod}-turn tool cycle repeated 3 times in a row`
-            : `the exact same tool call returned the exact same output ${hits} times within the last ${n} turns`;
+            : `the exact same tool call returned the exact same output ${visibleHits} times within the last ${n} turns`;
           const msg = `model_incomplete: repeated_failed_action (${detail}: ${okFull.slice(0, 200)})`;
           const failure = handoffStuck(msg);
           if (failure) return failure;

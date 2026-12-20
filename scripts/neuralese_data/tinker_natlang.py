@@ -1012,19 +1012,35 @@ def iter_shuffled_rows(
 
 
 def load_protected_tinker_checkpoints(path: str | os.PathLike[str] | None = None) -> set[str]:
-    """Load Tinker checkpoint paths pinned against automatic pruning (e.g. promoted live-served weights)."""
+    """Load Tinker checkpoint paths pinned against automatic pruning (fail-closed on unreadable/corrupt files)."""
     env_override = os.environ.get('NATLANG_PROTECTED_TINKER_CHECKPOINTS')
+    explicit = path is not None or bool(env_override)
     cfg_path = Path(path) if path is not None else (
         Path(env_override) if env_override else (Path.home() / '.config' / 'natlang' / 'protected-tinker-checkpoints.json')
     )
+    if not cfg_path.exists():
+        if explicit:
+            raise FileNotFoundError(f'Protected Tinker checkpoints file not found: {cfg_path}')
+        return set()
     if not cfg_path.is_file():
-        return set()
-    try:
-        raw = json.loads(cfg_path.read_text(encoding='utf-8'))
-    except Exception:
-        return set()
-    items = raw.get('checkpoints', []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
-    return {str(x).strip() for x in items if isinstance(x, str) and str(x).strip()}
+        raise OSError(f'Protected Tinker checkpoints path is not a regular file: {cfg_path}')
+    raw = json.loads(cfg_path.read_text(encoding='utf-8'))
+    if isinstance(raw, dict):
+        items = raw.get('checkpoints')
+        if not isinstance(items, list):
+            raise ValueError(f'Protected Tinker checkpoints JSON dict must contain a list under "checkpoints": {cfg_path}')
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError(f'Protected Tinker checkpoints JSON must be a list or dict: {cfg_path}')
+    out: set[str] = set()
+    for x in items:
+        if not isinstance(x, str):
+            raise ValueError(f'Protected Tinker checkpoints entry must be a string, got {type(x).__name__}: {cfg_path}')
+        s = x.strip()
+        if s:
+            out.add(s)
+    return out
 
 
 def _prune_old_checkpoints(
@@ -1034,10 +1050,24 @@ def _prune_old_checkpoints(
     *,
     protected: Iterable[str] | None = None,
 ) -> list[str]:
-    """Delete oldest unprotected Tinker checkpoint paths in ``history`` beyond ``keep`` (returns deleted paths)."""
+    """Delete oldest unprotected Tinker checkpoint paths in ``history`` beyond ``keep`` (fail-closed if pins unreadable)."""
     if keep < 0 or len(history) <= keep:
         return []
-    pinned = load_protected_tinker_checkpoints()
+    try:
+        pinned = load_protected_tinker_checkpoints()
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    'event': 'tinker_prune_refused_protected_checkpoints_unreadable',
+                    'error': f'{type(exc).__name__}: {exc}',
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+        return []
     if protected is not None:
         pinned.update(str(p).strip() for p in protected if p)
     deleted: list[str] = []

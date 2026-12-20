@@ -34,92 +34,207 @@ if str(NEURALESE_SRC) not in sys.path:
     sys.path.insert(0, str(NEURALESE_SRC))
 
 
-def load_held_exclusions(manifest_paths: list[str] | None = None) -> tuple[set[str], list[str]]:
+def normalize_source_split_text(text: str) -> str:
+    """Exact ``natlang.source-split-reservations/1`` normalization:
+    replace backslashes with spaces, collapse whitespace, trim, preserve case."""
+    return re.sub(r'\s+', ' ', str(text or '').replace('\\', ' ')).strip()
+
+
+def source_split_text_hash(text: str) -> str:
+    """Compute the SHA-256 reservation ID for ``text`` under ``natlang.source-split-reservations/1``."""
+    return hashlib.sha256(normalize_source_split_text(text).encode('utf-8')).hexdigest()
+
+
+def _extract_reservation_manifest_ids(res_data: dict[str, Any]) -> set[str]:
+    """Extract every reserved ID / group / chosen application key from a ``natlang.rl-held-reservations/1`` file."""
+    out: set[str] = set()
+    for key in ('groups', 'excluded_split_groups', 'split_groups', 'task_ids', 'source_ids', 'ids'):
+        vals = res_data.get(key)
+        if isinstance(vals, list):
+            out.update(str(v).strip() for v in vals if str(v or '').strip())
+    for nested_key in ('design_briefs', 'applications'):
+        section = res_data.get(nested_key)
+        if isinstance(section, dict):
+            chosen = section.get('chosen')
+            if isinstance(chosen, list):
+                for item in chosen:
+                    if isinstance(item, str) and item.strip():
+                        out.add(item.strip())
+                    elif isinstance(item, dict):
+                        for f in ('id', 'group', 'slug', 'name'):
+                            if item.get(f):
+                                out.add(str(item[f]).strip())
+    return out
+
+
+def load_source_split_reservations(
+    reservations_path: Path | None = None,
+) -> tuple[set[str], Path]:
+    """Fail-closed loader for ``training/source-split-reservations.json`` (``natlang.source-split-reservations/1``)."""
+    path = Path(reservations_path).resolve() if reservations_path is not None else (
+        REPO_ROOT / 'training' / 'source-split-reservations.json'
+    )
+    if not path.is_file():
+        raise FileNotFoundError(f'Source-split reservations file not found (fail-closed): {path}')
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except Exception as exc:
+        raise ValueError(f'Failed to parse source-split reservations JSON ({path}): {exc}') from exc
+    if not isinstance(data, dict) or not isinstance(data.get('records'), list):
+        raise ValueError(f'Invalid source-split reservations schema in {path}: expected dict with list "records"')
+    if data.get('schema') and data.get('schema') != 'natlang.source-split-reservations/1':
+        raise ValueError(f'Unsupported source-split reservations schema in {path}: {data.get("schema")!r}')
+
+    ids: set[str] = set()
+    for rec in data['records']:
+        if not isinstance(rec, dict):
+            raise ValueError(f'Invalid non-object record in {path}')
+        rec_split = str(rec.get('split') or '').strip().lower()
+        if rec_split == 'train':
+            continue
+        for single_key in ('id', 'task_id', 'source_id', 'source_group', 'split_group'):
+            val = rec.get(single_key)
+            if val is not None and str(val).strip():
+                ids.add(str(val).strip())
+        for list_key in ('source_ids', 'source_groups', 'split_groups', 'excluded_split_groups', 'ids'):
+            vals = rec.get(list_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    if item is not None and str(item).strip():
+                        ids.add(str(item).strip())
+    return ids, path
+
+
+def _load_public_10x_exclusions(pub_excl_path: Path | None = None) -> tuple[set[str], Path]:
+    """Fail-closed loader for ``training/public-10x-benchmark-exclusions.json``."""
+    path = Path(pub_excl_path).resolve() if pub_excl_path is not None else (
+        REPO_ROOT / 'training' / 'public-10x-benchmark-exclusions.json'
+    )
+    if not path.is_file():
+        raise FileNotFoundError(f'Public 10x benchmark exclusions file not found (fail-closed): {path}')
+    try:
+        pub_data = json.loads(path.read_text(encoding='utf-8'))
+    except Exception as exc:
+        raise ValueError(f'Failed to parse public 10x benchmark exclusions JSON ({path}): {exc}') from exc
+    if not isinstance(pub_data, dict):
+        raise ValueError(f'Invalid public 10x benchmark exclusions JSON (expected object): {path}')
+    ids: set[str] = set()
+    for key in ('excludedIds', 'excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups'):
+        vals = pub_data.get(key)
+        if isinstance(vals, list):
+            ids.update(str(v).strip() for v in vals if str(v or '').strip())
+    benchmarks_map = pub_data.get('benchmarks')
+    if not isinstance(benchmarks_map, dict):
+        raise ValueError(f'Invalid public 10x benchmark exclusions JSON (missing "benchmarks" dict): {path}')
+    for binfo in benchmarks_map.values():
+        if not isinstance(binfo, dict):
+            continue
+        for key in ('excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups', 'doc_ids', 'question_ids'):
+            vals = binfo.get(key)
+            if isinstance(vals, list):
+                ids.update(str(v).strip() for v in vals if str(v or '').strip())
+    return ids, path
+
+
+def _discover_held_manifest_paths(manifest_paths: list[str] | None = None) -> list[Path]:
+    """Discover explicit or registry/ops held-eval manifests and reservation files."""
+    if manifest_paths:
+        return [Path(p).resolve() for p in manifest_paths]
+    candidates: list[Path] = []
+    from natlang_neuralese.rl.held_eval import held_manifests  # type: ignore
+
+    for item in held_manifests():
+        p = Path(item[1] if isinstance(item, tuple) else item)
+        if p.is_dir():
+            p = p / 'manifest.json'
+        if not p.is_file():
+            raise FileNotFoundError(f'Registered held manifest missing (fail-closed): {p}')
+        candidates.append(p.resolve())
+    for base in [REPO_ROOT / 'ops']:
+        if base.is_dir():
+            candidates.extend(sorted(base.glob('held*/manifest.json')))
+            candidates.extend(sorted(base.glob('held*/reservations.json')))
+    from natlang_neuralese.common import paths as nl_paths  # type: ignore
+
+    for key in ('data_nvme', 'data_hdd'):
+        try:
+            root = nl_paths.root(key)
+        except Exception:
+            continue
+        for sub in (root / 'ops', root):
+            if sub.is_dir():
+                candidates.extend(sorted(sub.glob('held*/manifest.json')))
+                candidates.extend(sorted(sub.glob('held*/reservations.json')))
+    seen: set[Path] = set()
+    deduped: list[Path] = []
+    for p in candidates:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            deduped.append(rp)
+    return deduped
+
+
+def load_held_reservation_specs(manifest_paths: list[str] | None = None) -> list[dict[str, Any]]:
+    """Return parsed ``natlang.rl-held-reservations/1`` dicts (with ``groups``, ``patterns``, ``share_rules``)."""
+    specs: list[dict[str, Any]] = []
+    for mpath in _discover_held_manifest_paths(manifest_paths):
+        if not mpath.is_file():
+            raise FileNotFoundError(f'Held manifest not found: {mpath}')
+        raw = json.loads(mpath.read_text(encoding='utf-8'))
+        if isinstance(raw, dict) and (
+            raw.get('schema') == 'natlang.rl-held-reservations/1'
+            or 'patterns' in raw
+            or 'share_rules' in raw
+        ):
+            specs.append(raw)
+    return specs
+
+
+def load_held_exclusions(
+    manifest_paths: list[str] | None = None,
+    *,
+    reservations_path: Path | None = None,
+    pub_excl_path: Path | None = None,
+) -> tuple[set[str], list[str]]:
+    """Fail-closed union of source-split reservations, Public 10x exclusions, and held_eval manifests."""
     ids: set[str] = set()
     sources: list[str] = []
 
-    # 1. Tracked source-split test reservations in-repo
-    reservations_path = REPO_ROOT / 'training' / 'source-split-reservations.json'
-    if reservations_path.is_file():
-        data = json.loads(reservations_path.read_text(encoding='utf-8'))
-        for rec in data.get('records', []):
-            rec_split = str(rec.get('split') or '').strip().lower()
-            if rec_split not in ('', 'train'):
-                if rec.get('id'):
-                    ids.add(str(rec['id']))
-                for sid in rec.get('source_ids') or []:
-                    if sid:
-                        ids.add(str(sid))
-        sources.append(str(reservations_path))
+    # 1. Tracked source-split test reservations in-repo (fail-closed)
+    res_ids, res_path = load_source_split_reservations(reservations_path)
+    ids.update(res_ids)
+    sources.append(str(res_path))
 
     # 1b. Tracked Public 10x Externalization Benchmark exclusions (fail-closed across all training pipelines)
-    pub_excl_path = REPO_ROOT / 'training' / 'public-10x-benchmark-exclusions.json'
-    if pub_excl_path.is_file():
-        pub_data = json.loads(pub_excl_path.read_text(encoding='utf-8'))
-        for key in ('excludedIds', 'excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups'):
-            vals = pub_data.get(key)
-            if isinstance(vals, list):
-                ids.update(str(v) for v in vals if v)
-        benchmarks_map = pub_data.get('benchmarks')
-        if isinstance(benchmarks_map, dict):
-            for binfo in benchmarks_map.values():
-                if not isinstance(binfo, dict):
-                    continue
-                for key in ('excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups', 'doc_ids', 'question_ids'):
-                    vals = binfo.get(key)
-                    if isinstance(vals, list):
-                        ids.update(str(v) for v in vals if v)
-        sources.append(str(pub_excl_path))
+    pub_ids, pub_path = _load_public_10x_exclusions(pub_excl_path)
+    ids.update(pub_ids)
+    sources.append(str(pub_path))
 
-    # 2. Explicit or discovered held_eval manifests (e.g. ops/held-v3/manifest.json)
-    candidates: list[Path] = [Path(p).resolve() for p in (manifest_paths or [])]
-    if not candidates:
-        try:
-            from natlang_neuralese.rl.held_eval import held_manifests  # type: ignore
+    # 2. Explicit or discovered held_eval manifests & reservation manifests (e.g. ops/held-v3/manifest.json)
+    candidates = _discover_held_manifest_paths(manifest_paths)
 
-            for item in held_manifests():
-                p = Path(item[1] if isinstance(item, tuple) else item)
-                if p.is_dir():
-                    p = p / 'manifest.json'
-                if p.is_file():
-                    candidates.append(p.resolve())
-        except Exception:
-            pass
-        for base in [REPO_ROOT / 'ops']:
-            if base.is_dir():
-                candidates.extend(sorted(base.glob('held*/manifest.json')))
-        try:
-            from natlang_neuralese.common import paths as nl_paths  # type: ignore
+    from natlang_neuralese.rl.held_eval import exclusion_ids, held_source_groups  # type: ignore
 
-            for key in ('data_nvme', 'data_hdd'):
-                root = nl_paths.root(key)
-                for sub in (root / 'ops', root):
-                    if sub.is_dir():
-                        candidates.extend(sorted(sub.glob('held*/manifest.json')))
-        except Exception:
-            pass
-
-    seen_paths: set[Path] = set()
     for mpath in candidates:
-        if mpath in seen_paths:
-            continue
-        seen_paths.add(mpath)
         if not mpath.is_file():
             raise FileNotFoundError(f'Held manifest not found: {mpath}')
-        from natlang_neuralese.rl.held_eval import exclusion_ids  # type: ignore
-
         try:
             found = exclusion_ids(mpath)
             ids.update(str(x) for x in found if x)
+            try:
+                sgs = held_source_groups(mpath)
+                ids.update(str(x) for x in sgs if x)
+            except Exception:
+                pass
         except ValueError as exc:
             if 'reservation' not in str(exc).lower():
                 raise
-            # Reservation manifests list excluded split_groups/task_ids/source_ids directly.
+            # Reservation manifests (natlang.rl-held-reservations/1) list groups, patterns, design_briefs/applications.
             res_data = json.loads(mpath.read_text(encoding='utf-8'))
-            for key in ('excluded_split_groups', 'split_groups', 'task_ids', 'source_ids', 'ids'):
-                vals = res_data.get(key)
-                if isinstance(vals, list):
-                    ids.update(str(v) for v in vals if v)
+            if not isinstance(res_data, dict):
+                raise ValueError(f'Invalid reservation manifest JSON (expected object): {mpath}') from exc
+            ids.update(_extract_reservation_manifest_ids(res_data))
         sources.append(str(mpath))
 
     return ids, sources

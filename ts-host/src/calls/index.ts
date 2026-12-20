@@ -7,5 +7,32 @@ export { CompilationCache, specializerOutput, caseHashes, caseServices, caseSour
 export { Deopt, isDeopt, admit, handoffNote } from './dispatch.js';
 export { hostCaptures, type HostCapture, type CaptureSource } from './host-capture.js';
 export { TierEngine, TierLedger, ModelTier, SpecializedTier, CrispTier, ImplementationTier, NeuraleseTier, ladderOf, runTiered, type Tier, type TierInput,
-  type TierSettings, type TierAttempt, type TierEvent, type CrispImplementation, type SpecializerOutput } from './tiers.js';
+  type TierSettings, type TierAttempt, type TierEvent, type CrispImplementation, type SpecializerOutput, type NeuraleseTierConfig } from './tiers.js';
+export {
+  PerCallPackageAdapterRouter,
+  wrapDriverWithPackageMoERouting,
+  buildSoftPromptBank,
+  mergeSoftPromptBanks,
+  parseDomainPackageAdapterConfig,
+  inferPackageAndSiteFromRequest,
+  type PackageAdapterEntry,
+  type PackageMoERoute,
+  type PackageMoERoutingStats,
+  type ResolvedPackageRoute,
+  type SoftPromptConfig,
+  type SoftPromptPieceSpec,
+  type MoERoutedDriver,
+} from './moe-routing.js';
+export {
+  DEFAULT_COMPACTION_MAX_CHARS,
+  ensureNeuraleseCompactionCapture,
+  windowOversizedText,
+  compactOversizedValue,
+  wrapDriverWithLearnedCompaction,
+  type CompactionMode,
+  type CompactedValueResult,
+  type LearnedCompactionDriver,
+  type LearnedCompactionStats,
+  type OffloadedOutputStore,
+} from './compaction.js';
 export * from './evidence.js';

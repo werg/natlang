@@ -26,6 +26,7 @@ import { kernelHooks } from './hooks.js';
 import { protectedSources } from './loader.js';
 import { checkItems } from './ensures.js';
 import { checkEnsures, measureOf } from './contracts.js';
+import { compiledFastPathKey, normalizeArtifactPath } from './source-path.js';
 import { engageFusion } from './fusion.js';
 import { FILE_CONTEXT, graphManifest, graphNode, invocationNodeId, producerScopeForTrace, registerTrace, releaseTrace, traceFor } from '../native/graph.js';
 import { CallCapture, definitionKey, interfaceHash, type CallStoreLike } from '../calls/recorder.js';
@@ -889,7 +890,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   // Project-local verified crisp fast paths (`.natlang/compiled/crisp/`): run before any model turn, falling through on miss/error.
   const promotedCrisp = !options.manifest?.internal && !task.auditOf && !folder && attempt?.compiled !== false
     && task.runtime.options.specialization !== 'off'
-    ? lookupSiteArtifact(task.runtime.options.compiler?.crispFastPaths, definition)
+    ? lookupCrispFastPath(task.runtime.options.compiler?.crispFastPaths, definition, task.runtime.options.programRoot)
     : undefined;
   if (promotedCrisp) {
     const crispHit = await runPromotedCrispFastPath({ task, frame, childFrame, callId, definition, options, inputs, capture, fastPath: promotedCrisp, siblingOrdinal });
@@ -1002,7 +1003,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     guidance: model.guidance, structuredGrammar: model.structuredGrammar, promptRendering: model.promptRendering,
     ...(task.runtime.options.hostTools?.length ? { hostTools: task.runtime.options.hostTools } : {}),
     ...(() => {
-      const fromOpts = lookupSiteArtifact(compilerOpts?.compiledDecisions, definition);
+      const fromOpts = lookupSiteArtifact(compilerOpts?.compiledDecisions, definition, task.runtime.options.programRoot);
       let fromManifest: import('../adaptation/weights/manifest.js').DecisionCalibration | undefined;
       for (const binding of task.weights ?? []) {
         const hit = binding.manifest.decisionCalibration?.[definition.id]
@@ -1607,22 +1608,76 @@ async function runCrispCase(input: { task: Frame['task']; frame: Frame; childFra
     effects: effects.map(effect => ({ effect, args: valueOf(effect.args), result: effect.result ? valueOf(effect.result) : undefined })) }) };
 }
 
-/** Resolve a compiled site artifact by definition ID, source path, name, or normalized filename stem. */
+/** Resolve a compiled site artifact strictly by repo/program-relative path (never collapsing path-qualified sites to bare basenames). */
 function lookupSiteArtifact<T>(
   map: ReadonlyMap<string, T> | undefined,
   definition: Pick<CallableDefinition, 'id' | 'name' | 'source'>,
+  programRoot?: string,
 ): T | undefined {
   if (!map || !map.size) return undefined;
-  const direct = map.get(definition.id) ?? (definition.source ? map.get(definition.source) : undefined) ?? map.get(definition.name);
-  if (direct !== undefined) return direct;
-  if (definition.source) {
-    const noExt = definition.source.replace(/\.nl$/, '');
-    const stem = noExt.split('/').pop();
-    const bySource = map.get(noExt) ?? (stem ? map.get(stem) : undefined);
-    if (bySource !== undefined) return bySource;
+  const rawSource = definition.source;
+  const isFileSource = Boolean(rawSource && !rawSource.startsWith('defined:') && !rawSource.startsWith('inline:'));
+  const relSource = isFileSource && rawSource ? normalizeArtifactPath(rawSource, programRoot) : undefined;
+  const isNestedSource = Boolean(relSource && relSource.includes('/'));
+
+  // 1. Exact ID or normalized repo-relative source path match
+  const exactId = map.get(definition.id);
+  if (exactId !== undefined) return exactId;
+  if (relSource) {
+    const byRel = map.get(relSource) ?? map.get(relSource.replace(/\.nl$/, '')) ?? map.get(`nl:${relSource}`);
+    if (byRel !== undefined) return byRel;
+    if (rawSource && rawSource !== relSource) {
+      const byRaw = map.get(rawSource) ?? map.get(rawSource.replace(/\.nl$/, ''));
+      if (byRaw !== undefined) return byRaw;
+    }
   }
-  const nameStem = definition.name.replace(/\.nl$/, '').split('/').pop();
-  return nameStem ? map.get(nameStem) : undefined;
+  // 2. For path-qualified nested `.nl` files (e.g. `b/classify.nl`), NEVER fall back to bare filename/basename!
+  if (isNestedSource) return undefined;
+  // 3. Root-level or inline definitions may match by bare name.
+  const byName = map.get(definition.name);
+  if (byName !== undefined) return byName;
+  const nameNoExt = definition.name.replace(/\.nl$/, '');
+  return nameNoExt !== definition.name ? map.get(nameNoExt) : undefined;
+}
+
+/**
+ * Resolve a compiled crisp fast path keyed by full repo/program-relative path + `.nl` content hash.
+ * Guarantees `b/classify.nl` NEVER hits `a/classify.nl`'s fast path and editing `a/classify.nl`
+ * immediately invalidates any previously compiled fast path.
+ */
+function lookupCrispFastPath(
+  map: ReadonlyMap<string, import('./runtime.js').CompiledCrispFastPath> | undefined,
+  definition: Pick<CallableDefinition, 'id' | 'name' | 'source' | 'revision'>,
+  programRoot?: string,
+): import('./runtime.js').CompiledCrispFastPath | undefined {
+  if (!map || !map.size) return undefined;
+  const rawSource = definition.source;
+  const isFileSource = Boolean(rawSource && !rawSource.startsWith('defined:') && !rawSource.startsWith('inline:'));
+  const relSource = isFileSource && rawSource ? normalizeArtifactPath(rawSource, programRoot) : undefined;
+
+  let candidate: import('./runtime.js').CompiledCrispFastPath | undefined;
+  // 1. Prefer exact `(relativePath, contentHash)` key first.
+  if (relSource && definition.revision) {
+    candidate = map.get(compiledFastPathKey(relSource, definition.revision));
+  }
+  if (!candidate) {
+    candidate = lookupSiteArtifact(map, definition, programRoot);
+  }
+  if (!candidate) return undefined;
+
+  // 2. Enforce path identity when targetPath is known on the artifact or source is a file path.
+  if (candidate.targetPath && relSource) {
+    if (normalizeArtifactPath(candidate.targetPath, programRoot) !== relSource) {
+      return undefined;
+    }
+  }
+  // 3. Enforce `.nl` content hash match when targetRevision is recorded on the artifact.
+  if (candidate.targetRevision) {
+    if (!definition.revision || definition.revision !== candidate.targetRevision) {
+      return undefined;
+    }
+  }
+  return candidate;
 }
 
 /** Run a promoted project-local crisp fast path (`.natlang/compiled/crisp/`), falling through on miss/error/contract violation. */

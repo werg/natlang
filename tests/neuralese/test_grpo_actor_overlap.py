@@ -40,6 +40,26 @@ def test_overlap_is_on_unless_held_evals_measure_on_the_training_actor(monkeypat
     assert grpo.actor_overlap(parsed(monkeypatch, '--actor-overlap', 'on'))
 
 
+def test_actor_command_explicitly_disables_overlap_when_off(tmp_path, monkeypatch):
+    import json
+
+    held_dir = tmp_path / 'held'
+    held_dir.mkdir()
+    (held_dir / 'engine.json').write_text(json.dumps({'serve_args': ['--engine', 'sglang']}), encoding='utf-8')
+    manifest = held_dir / 'manifest.json'
+    manifest.write_text('{}', encoding='utf-8')
+
+    off_args = parsed(monkeypatch, '--held-manifest', str(manifest), '--actor-overlap', 'off')
+    off_cmd, _ = grpo.actor_command(off_args, tmp_path / 'work_off', 'a' * 64)
+    assert '--no-sglang-overlap-schedule' in off_cmd
+    assert '--sglang-overlap-schedule' not in off_cmd
+
+    on_args = parsed(monkeypatch, '--held-manifest', str(manifest), '--actor-overlap', 'on')
+    on_cmd, _ = grpo.actor_command(on_args, tmp_path / 'work_on', 'a' * 64)
+    assert '--sglang-overlap-schedule' in on_cmd
+    assert '--no-sglang-overlap-schedule' not in on_cmd
+
+
 def test_mismatch_counts_tokens_far_from_the_actors_law_apart_from_consumer_calls():
     log_rho = torch.tensor([0.01, -23.8, 6.0, -5.5, -4.9, 0.0])
     consumer = torch.tensor([False, False, False, True, False, False])

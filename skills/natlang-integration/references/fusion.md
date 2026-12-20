@@ -6,14 +6,14 @@ reads it. It is a compilation decision: declared types stay `T`. Design and gate
 ## Settings (`natlang.json`)
 
 ```json
-"fusion": { "mode": "off", "planner": "crisp", "certificate": "fusion-certificate.json", "weights": "<sha256 of served weights>" }
+"fusion": { "mode": "on", "planner": "crisp", "certificate": "fusion-certificate.json", "weights": "<sha256 of served weights>" }
 ```
 
-- `mode`: `off` (default; nothing changes, nothing is traced), `shadow` (text is served; the fused producer runs beside
-  it and `fusion_shadow` records agreement), `on` (fused where certified, text otherwise).
+- **Default-on:** `natlangRuntime()` / `natlang run` enables call-graph fusion automatically (`mode: "on"`, `observed: true`) when a program directory has fusible edges. Opt out via `fusion: false`, `NATLANG_NO_FUSION=1`, `NATLANG_FUSION=off`, or `"fusion": false` / `"fusion": { "mode": "off" }` in `natlang.json`. Invalid `fusion` settings, malformed `natlang.json`, or missing/invalid explicit `certificate` files fail loudly at startup.
+- `mode`: `on` (default for `natlangRuntime` and any `"fusion": { ... }` object block; fused where certified, text otherwise), `shadow` (text is served; the fused producer runs beside it and `fusion_shadow` records agreement), `off` (nothing changes, nothing is traced).
 - `planner`: `crisp` (default, exact rules, no model), `nl` (the `applications/fusion-planner` program decides, a crisp
   verifier checks), `shadow` (both, crisp is served). `NATLANG_FUSION_PLANNER` points at another planner program.
-- `observed` (absent = off): `true` or `{ "minRuns": 20, "store": "<path>" }`. Readers the source does not prove are also read
+- `observed` (default `true` when `mode !== "off"`; `"observed": false` opts out): `true` or `{ "minRuns": 20, "store": "<path>" }`. Readers the source does not prove are also read
   from the eval code orchestrating models ran, as the call store (default: the machine's) recorded it for the orchestrator
   exactly as it is now (same instructions, model-driven runs only). An edge fuses on that evidence only with at least
   `minRuns` supporting runs and none that read the value elsewhere. Plans carry `evidence` (runs, minimum, store revision).

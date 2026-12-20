@@ -62,6 +62,7 @@ admits the call's arguments serves it, with the function's own context items and
   the tiered engine's tiers (below) are judged by the same rule and settings; `promotionPolicy=crisp|nl|shadow`
   (default `crisp`) chooses who decides: the fixed rule as evidence arrives, the natural-language policy
   (`applications/specializer/promote.nl`) from the specializer loop, or both with the crisp one applied.
+  Active tiered serving shadows 10% of calls by default (`TierSettings.shadowRate` defaults to `0.1`; pass `shadowRate: 0` or `NATLANG_FAST_SHADOW_RATE=0` to opt out).
 - A case that uses a service the calling task does not provide is not considered for that call.
 - Settings: `natlang traces config specialization=off|shadow|on auditRate=0.05 ...`, `NATLANG_SPECIALIZATION`, a
   program's `"specialization"` in `natlang.json`, and `createNatlangRuntime({ specialization })`; the lowest wins.

@@ -120,9 +120,8 @@ def build_parser():
                              'leaves FP32 logits, as the native engine and the learner read them) or bf16 (rounded to '
                              'BF16: a logit near |20| moves in steps of 0.125, per-token log-probs by up to ~0.06 nats)')
     parser.add_argument('--sglang-overlap-schedule', action=argparse.BooleanOptionalAction, default=None,
-                        help="SGLang's overlapped scheduler: auto-enabled on SGLang when --transport-scope is NOT set "
-                             '(interactive/evolve serving), strictly OFF for pinned --transport-scope actors '
-                             '(--no-sglang-overlap-schedule opts out)')
+                        help="SGLang's overlapped scheduler: strictly OFF by default (overlapped scheduling corrupted "
+                             '2-6%% of RL turns); enabled ONLY when explicitly requested via --sglang-overlap-schedule')
     # Hybrid SWA KV (fork NATLANG_HYBRID_SWA_KV): LFM3's 5 sliding layers keep only their 256-token window in SGLang's
     # SWA pool, the 6 full layers every token (12 of 22 KB a token in BF16). The SWA pool holds swa-ratio x the full
     # pool's tokens: the running requests' windows, prefill chunks in flight and the radix cache's window tails.
@@ -200,11 +199,16 @@ def build_parser():
     parser.add_argument('--position-memory-strict-identity', action='store_true', default=False,
                         help='refuse --position-memory-dir when its decoder_identity does not match --checkpoint-sha256')
     parser.add_argument('--auto-discover-adaptation', action=argparse.BooleanOptionalAction, default=None,
-                        help='auto-discover T3 JIT, HKB overlay, seed KB, native query projector, position-memory, '
-                             'and calibrated decision head (default: ON when --transport-scope is unset, STRICTLY OFF '
-                             'when --transport-scope is set; --no-auto-discover-adaptation opts out)')
+                        help='explicitly opt in to auto-discovering T3 JIT, HKB overlay, seed KB, native query projector, '
+                             'position-memory, and calibrated decision head from the filesystem (default: STRICTLY OFF so '
+                             'held evaluations and unadorned baseline runs never silently load arbitrary alphabetical '
+                             'artifacts; pass --adaptation-manifest PATH for pinned adaptation stacks or explicit CLI flags)')
+    parser.add_argument('--adaptation-manifest', type=Path, default=None,
+                        help='explicit pinned JSON manifest specifying exact adaptation artifact paths '
+                             '(t3_compiler_state, t3_kb, t3_seed_kb, t3_native_query_projector, t3_kb_rollout_log, '
+                             'sglang_shared_basis, position_memory_dir, decision_head); fails closed if unreadable')
     parser.add_argument('--adaptation-domain-dir', type=Path, default=None,
-                        help='optional living domain directory inspected by --auto-discover-adaptation')
+                        help='optional living domain directory inspected when --auto-discover-adaptation is explicitly set')
     parser.add_argument('--no-t3', action='store_true', default=False,
                         help='opt out of T3 Compile-Site JIT & HKB (overrides --auto-discover-adaptation / --t3-*)')
     parser.add_argument('--no-position-memory', action='store_true', default=False,
@@ -217,17 +221,15 @@ def build_parser():
 def resolve_auto_discover_adaptation(args) -> bool:
     """Resolve effective ``--auto-discover-adaptation``.
 
-    Explicit ``--auto-discover-adaptation`` / ``--no-auto-discover-adaptation`` always takes precedence.
-    When omitted (``None``): STRICTLY OFF whenever ``--transport-scope`` is set (pinned ``held_eval`` / GRPO RL
-    actors so policy SHA identity is never polluted), and ON otherwise (interactive/evolve serving, or whenever
-    ``--adaptation-domain-dir`` is passed without ``--transport-scope``).
+    Strictly OFF by default so held evaluations and unadorned baseline runs NEVER silently load
+    arbitrary alphabetical filesystem artifacts. Enabled ONLY when explicitly opted in via
+    ``--auto-discover-adaptation`` (use ``--adaptation-manifest PATH`` or explicit CLI flags for
+    reproducible pinned adaptation stacks).
     """
     explicit = getattr(args, 'auto_discover_adaptation', None)
     if explicit is not None:
         return bool(explicit)
-    if getattr(args, 'transport_scope', None):
-        return False
-    return True
+    return False
 
 
 def resolve_sglang_shared_basis_slots(args) -> int:
@@ -254,14 +256,12 @@ def resolve_t3_share_sglang_engine(args) -> bool:
 
 
 def resolve_sglang_overlap_schedule(args) -> bool:
-    """Resolve effective ``--sglang-overlap-schedule``: explicit flag wins; otherwise auto-ON on SGLang when
-    ``--transport-scope`` is NOT set, and strictly OFF when ``--transport-scope`` IS set."""
+    """Resolve effective ``--sglang-overlap-schedule``: strictly OFF by default (only ON when
+    explicitly requested via ``--sglang-overlap-schedule``)."""
     explicit = getattr(args, 'sglang_overlap_schedule', None)
     if explicit is not None:
         return bool(explicit)
-    if getattr(args, 'transport_scope', None):
-        return False
-    return bool(getattr(args, 'engine', 'native') == 'sglang')
+    return False
 
 
 def torch_memory_saver_available(python: str | Path | None = None) -> bool:
@@ -292,14 +292,56 @@ def resolve_sglang_memory_saver(args, *, python: str | Path | None = None) -> bo
     return torch_memory_saver_available(python=python)
 
 
+def _load_pinned_adaptation_manifest(manifest_path: Path) -> dict[str, Path | None]:
+    """Load an explicit pinned ``--adaptation-manifest`` JSON file (fail-closed if missing or invalid)."""
+    mpath = Path(manifest_path).expanduser().resolve()
+    if not mpath.is_file():
+        raise FileNotFoundError(f'Pinned adaptation manifest not found: {mpath}')
+    raw = json.loads(mpath.read_text(encoding='utf-8'))
+    if not isinstance(raw, dict):
+        raise ValueError(f'Pinned adaptation manifest must be a JSON object: {mpath}')
+    section = raw.get('artifacts') if isinstance(raw.get('artifacts'), dict) else raw
+    keys = (
+        't3_compiler_state',
+        't3_kb',
+        't3_seed_kb',
+        't3_native_query_projector',
+        't3_kb_rollout_log',
+        'sglang_shared_basis',
+        'position_memory_dir',
+        'decision_head',
+    )
+    resolved: dict[str, Path | None] = {}
+    for k in keys:
+        val = section.get(k)
+        if val is None or str(val).strip() == '':
+            resolved[k] = None
+            continue
+        p = Path(str(val)).expanduser()
+        if not p.is_absolute():
+            p = (mpath.parent / p).resolve()
+        else:
+            p = p.resolve()
+        if k != 't3_kb_rollout_log' and not p.exists():
+            raise FileNotFoundError(f'Pinned adaptation artifact {k!r} in {mpath} does not exist: {p}')
+        resolved[k] = p
+    return resolved
+
+
 def apply_adaptation_auto_discovery(args, checkpoint=None, *, data_nvme_root=None):
-    """Apply `--auto-discover-adaptation` and `--no-t3` / `--no-position-memory` / `--no-decision-head` opt-outs."""
+    """Apply pinned ``--adaptation-manifest`` or explicit ``--auto-discover-adaptation`` opt-in and opt-out switches.
+
+    Unadorned baseline runs and held evaluations NEVER silently scan the filesystem for alphabetical artifacts.
+    """
     no_t3 = bool(getattr(args, 'no_t3', False))
     no_pm = bool(getattr(args, 'no_position_memory', False))
     no_dh = bool(getattr(args, 'no_decision_head', False))
     discovered = None
 
-    if resolve_auto_discover_adaptation(args):
+    manifest_path = getattr(args, 'adaptation_manifest', None)
+    if manifest_path is not None:
+        discovered = _load_pinned_adaptation_manifest(Path(manifest_path))
+    elif resolve_auto_discover_adaptation(args):
         script_dir = str(Path(__file__).resolve().parent)
         if script_dir not in sys.path:
             sys.path.insert(0, script_dir)
@@ -313,23 +355,25 @@ def apply_adaptation_auto_discovery(args, checkpoint=None, *, data_nvme_root=Non
             no_position_memory=no_pm,
             no_decision_head=no_dh,
         )
+
+    if discovered is not None:
         if not no_t3:
             if getattr(args, 't3_compiler_state', None) is None:
-                args.t3_compiler_state = discovered['t3_compiler_state']
+                args.t3_compiler_state = discovered.get('t3_compiler_state')
             if getattr(args, 't3_kb', None) is None:
-                args.t3_kb = discovered['t3_kb']
+                args.t3_kb = discovered.get('t3_kb')
             if getattr(args, 't3_seed_kb', None) is None:
-                args.t3_seed_kb = discovered['t3_seed_kb']
+                args.t3_seed_kb = discovered.get('t3_seed_kb')
             if getattr(args, 't3_native_query_projector', None) is None:
-                args.t3_native_query_projector = discovered['t3_native_query_projector']
+                args.t3_native_query_projector = discovered.get('t3_native_query_projector')
             if getattr(args, 't3_kb_rollout_log', None) is None:
                 args.t3_kb_rollout_log = discovered.get('t3_kb_rollout_log')
         if getattr(args, 'sglang_shared_basis', None) is None and discovered.get('sglang_shared_basis') is not None:
             args.sglang_shared_basis = str(discovered['sglang_shared_basis'])
         if not no_pm and getattr(args, 'position_memory_dir', None) is None:
-            args.position_memory_dir = discovered['position_memory_dir']
+            args.position_memory_dir = discovered.get('position_memory_dir')
         if not no_dh and getattr(args, 'decision_head', None) is None:
-            args.decision_head = discovered['decision_head']
+            args.decision_head = discovered.get('decision_head')
 
     if no_t3:
         args.t3_compiler_state = None

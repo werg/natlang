@@ -254,12 +254,35 @@ def test_serve_native_checkpoint_defaults_opt_outs_and_transport_scope_guardrail
     parser = snc.build_parser()
     base_argv = ['--checkpoint', str(tmp_path / 'ckpt.pt'), '--checkpoint-sha256', 'a' * 64]
 
-    # Interactive serving (no --transport-scope): auto-discover ON, overlap ON on SGLang, t3-kb-index='auto'
+    # Unadorned serving (no --transport-scope, no explicit opt-in): BOTH auto-discover AND overlap are STRICTLY OFF
+    # so held evaluations and unadorned baseline runs never silently load arbitrary alphabetical artifacts or corrupt turns!
     interactive_sglang = parser.parse_args([*base_argv, '--engine', 'sglang'])
-    assert snc.resolve_auto_discover_adaptation(interactive_sglang) is True
-    assert snc.resolve_sglang_overlap_schedule(interactive_sglang) is True
+    assert snc.resolve_auto_discover_adaptation(interactive_sglang) is False
+    assert snc.resolve_sglang_overlap_schedule(interactive_sglang) is False
     assert interactive_sglang.t3_kb_index == 'auto'
     assert snc.resolve_sglang_shared_basis_slots(interactive_sglang) == 0
+
+    # Unadorned apply_adaptation_auto_discovery MUST NOT load filesystem artifacts silently!
+    fake_nvme = tmp_path / 'nvme_trap'
+    (fake_nvme / 'hindsight-kb-000000002').mkdir(parents=True)
+    (fake_nvme / 'hindsight-kb-000000002' / 'knowledge.sqlite').write_bytes(b'trap')
+    assert snc.apply_adaptation_auto_discovery(interactive_sglang, data_nvme_root=fake_nvme) is None
+    assert interactive_sglang.t3_seed_kb is None
+    assert interactive_sglang.t3_compiler_state is None
+    assert interactive_sglang.position_memory_dir is None
+    assert interactive_sglang.decision_head is None
+
+    # Explicit pinned --adaptation-manifest loads exact pinned artifacts (and fails closed if missing/corrupt)
+    pinned_seed = tmp_path / 'pinned_seed.sqlite'
+    pinned_seed.write_bytes(b'pinned')
+    manifest_file = tmp_path / 'adaptation_manifest.json'
+    manifest_file.write_text(f'{{"artifacts": {{"t3_seed_kb": "{pinned_seed}"}}}}\n', encoding='utf-8')
+    with_manifest = parser.parse_args([*base_argv, '--adaptation-manifest', str(manifest_file)])
+    snc.apply_adaptation_auto_discovery(with_manifest, data_nvme_root=fake_nvme)
+    assert with_manifest.t3_seed_kb == pinned_seed.resolve()
+    bad_manifest = parser.parse_args([*base_argv, '--adaptation-manifest', str(tmp_path / 'missing_manifest.json')])
+    with pytest.raises(FileNotFoundError):
+        snc.apply_adaptation_auto_discovery(bad_manifest)
 
     # STRICT GUARDRAIL: whenever --transport-scope IS set (held_eval / GRPO RL actors),
     # BOTH auto-discover-adaptation AND sglang-overlap-schedule are STRICTLY OFF!
@@ -272,7 +295,7 @@ def test_serve_native_checkpoint_defaults_opt_outs_and_transport_scope_guardrail
         assert snc.resolve_auto_discover_adaptation(pinned) is False, f'must stay OFF under --transport-scope {scope}'
         assert snc.resolve_sglang_overlap_schedule(pinned) is False, f'overlap must stay OFF under --transport-scope {scope}'
 
-    # Explicit overrides still work
+    # Explicit opt-in flags still work
     pinned_explicit_on = parser.parse_args([
         *base_argv, '--engine', 'sglang', '--transport-scope', 'rl-controller-pin',
         '--auto-discover-adaptation', '--sglang-overlap-schedule',

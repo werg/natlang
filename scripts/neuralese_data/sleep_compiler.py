@@ -74,6 +74,9 @@ META_BANK_MANIFEST_FILENAME = 'meta_bank_manifest.json'
 META_BANK_SHARED_BASIS_FILENAME = 'shared_basis_fp32.safetensors'
 SHARED_BASIS_CORE_SCHEMA = 'natlang.shared-basis-core/1'
 SHARED_BASIS_CORE_FILENAME = 'shared_basis_core.pt'
+SHARED_BASIS_CORE_SAFETENSORS_SCHEMA = 'natlang.sglang-shared-basis-core/1'
+SHARED_BASIS_CORE_SAFETENSORS_FILENAME = 'shared_basis_core_fp32.safetensors'
+TRAINABLE_ROWS_FILENAME = 'trainable_rows_fp32.safetensors'
 NATIVE_IDENTITY_KEYS = (
     'architecture',
     'checkpoint_sha256',
@@ -492,17 +495,62 @@ def _resolve_base_native_identity(
     return identity
 
 
+_PEFT_LORA_KEY_RE = re.compile(
+    r'^(?:base_model\.model\.)?(.+?)\.lora_(A|B)(?:\.[^.]+)?(?:\.weight)?$'
+)
+
+
 def _normalize_adapter_param_name(raw_name: str) -> str:
     name = raw_name.strip()
+    if name.startswith('base_model.model.'):
+        name = name[len('base_model.model.'):]
     if name.startswith('port.hf.') and '.layers.' in name:
-        return name
-    if name.startswith('model.layers.'):
-        return 'port.hf.' + name
-    if name.startswith('layers.'):
-        return 'port.hf.model.' + name
-    raise ValueError(
-        f'Unsupported LoRA parameter name {raw_name!r}; expected model.layers.* or port.hf.model.layers.*'
-    )
+        norm = name
+    elif name.startswith('model.layers.'):
+        norm = 'port.hf.' + name
+    elif name.startswith('layers.'):
+        norm = 'port.hf.model.' + name
+    else:
+        raise ValueError(
+            f'Unsupported LoRA parameter name {raw_name!r}; expected model.layers.* or port.hf.model.layers.*'
+        )
+    if not norm.endswith(('.weight', '.experts.gate_up', '.experts.down')):
+        norm = norm + '.weight'
+    return norm
+
+
+def _parse_lora_factor_key(key: str) -> tuple[str, str] | None:
+    """Parse native (`lora_A.<param>`) or PEFT (`[base_model.model.]<param>.lora_A[.adapter][.weight]`) factor keys."""
+    if key.startswith('lora_A.'):
+        return 'A', key[len('lora_A.'):]
+    if key.startswith('lora_B.'):
+        return 'B', key[len('lora_B.'):]
+    m = _PEFT_LORA_KEY_RE.fullmatch(key)
+    if m is not None:
+        return m.group(2), m.group(1)
+    return None
+
+
+def _lookup_matrix_scale(
+    scales: Mapping[str, float],
+    raw_name: str,
+    norm_name: str,
+    default_scale: float,
+) -> float:
+    candidates = [raw_name, norm_name]
+    if norm_name.startswith('port.hf.'):
+        candidates.append(norm_name[len('port.hf.'):])
+    if norm_name.startswith('port.hf.model.'):
+        candidates.append(norm_name[len('port.hf.model.'):])
+    for base in list(candidates):
+        if base.endswith('.weight'):
+            candidates.append(base[:-len('.weight')])
+        else:
+            candidates.append(base + '.weight')
+    for key in candidates:
+        if key in scales:
+            return float(scales[key])
+    return float(default_scale)
 
 
 def _load_factor_tensors(
@@ -642,16 +690,31 @@ def export_lora_factors_to_weight_release(
 
     pair_a: dict[str, tuple[str, torch.Tensor]] = {}
     pair_b: dict[str, tuple[str, torch.Tensor]] = {}
+    trainable_rows_tensors: dict[str, torch.Tensor] = {}
+    unrecognized_lora_keys: list[str] = []
     for key, tensor in raw_tensors.items():
-        if key.startswith('lora_A.'):
-            raw_name = key[len('lora_A.'):]
+        if key in ('trainable_rows.rows', 'trainable_rows.token_ids'):
+            trainable_rows_tensors[key] = tensor.detach().to(device='cpu').contiguous()
+            continue
+        parsed_key = _parse_lora_factor_key(key)
+        if parsed_key is not None:
+            side, raw_name = parsed_key
             norm_name = _normalize_adapter_param_name(raw_name)
-            pair_a[norm_name] = (raw_name, tensor)
-        elif key.startswith('lora_B.'):
-            raw_name = key[len('lora_B.'):]
-            norm_name = _normalize_adapter_param_name(raw_name)
-            pair_b[norm_name] = (raw_name, tensor)
+            if side == 'A':
+                if norm_name in pair_a:
+                    raise ValueError(f'Duplicate lora_A factor for {norm_name} (key={key!r})')
+                pair_a[norm_name] = (raw_name, tensor)
+            else:
+                if norm_name in pair_b:
+                    raise ValueError(f'Duplicate lora_B factor for {norm_name} (key={key!r})')
+                pair_b[norm_name] = (raw_name, tensor)
+        elif 'lora_' in key.lower():
+            unrecognized_lora_keys.append(key)
 
+    if unrecognized_lora_keys:
+        raise ValueError(
+            f'Refusing to silently drop unrecognized LoRA factor keys in {factors_path}: {sorted(unrecognized_lora_keys)[:5]}'
+        )
     if set(pair_a.keys()) != set(pair_b.keys()):
         only_a = sorted(set(pair_a) - set(pair_b))
         only_b = sorted(set(pair_b) - set(pair_a))
@@ -686,14 +749,18 @@ def export_lora_factors_to_weight_release(
     target_scale = alpha / float(rank)
 
     nnt_tensors: dict[str, torch.Tensor] = {}
+    max_preservation_err = 0.0
+    probe_gen = torch.Generator(device='cpu').manual_seed(0)
     for name in param_names:
         raw_name, a_raw = pair_a[name]
         _, b_raw = pair_b[name]
-        a_t = a_raw.detach().to(device='cpu', dtype=torch.float32).contiguous()
-        b_t = b_raw.detach().to(device='cpu', dtype=torch.float32).contiguous()
-        if not bool(torch.isfinite(a_t).all()) or not bool(torch.isfinite(b_t).all()):
+        a_in = a_raw.detach().to(device='cpu', dtype=torch.float32).contiguous()
+        b_in = b_raw.detach().to(device='cpu', dtype=torch.float32).contiguous()
+        if not bool(torch.isfinite(a_in).all()) or not bool(torch.isfinite(b_in).all()):
             raise ValueError(f'Non-finite LoRA factor tensor for {name}')
-        mat_scale = scales.get(raw_name, scales.get(name, target_scale))
+        mat_scale = _lookup_matrix_scale(scales, raw_name, name, target_scale)
+        a_t = a_in
+        b_t = b_in
         if abs(float(mat_scale) - target_scale) > 1e-12:
             b_t = (b_t * (float(mat_scale) / target_scale)).contiguous()
         cur_rank = int(a_t.shape[-2])
@@ -703,8 +770,19 @@ def export_lora_factors_to_weight_release(
             b_pad = torch.zeros((*b_t.shape[:-1], rank), dtype=torch.float32)
             b_pad[..., :, :cur_rank] = b_t
             a_t, b_t = a_pad, b_pad
+        # Verify exact scaled-delta preservation via O(r*(out+in)) probe contraction (zero dense materialization).
+        probe = torch.randn((*a_in.shape[:-2], a_in.shape[-1], 2), generator=probe_gen, dtype=torch.float32)
+        expected_y = float(mat_scale) * (b_in @ (a_in @ probe))
+        exported_y = float(target_scale) * (b_t @ (a_t @ probe))
+        err = float((expected_y - exported_y).abs().max().item())
+        if err > max_preservation_err:
+            max_preservation_err = err
+        if err > 1e-4 * max(1.0, float(expected_y.abs().max().item())):
+            raise RuntimeError(f'LoRA weight preservation check failed for {name}: max_abs_err={err}')
         nnt_tensors[f'lora_A.{name}'] = a_t
         nnt_tensors[f'lora_B.{name}'] = b_t
+
+    assert len(nnt_tensors) == 2 * len(param_names), 'Every input LoRA factor pair must be preserved in .nnt output'
 
     adapter_spec: dict[str, Any] = {
         'schema': ADAPTER_SCHEMA,
@@ -736,15 +814,35 @@ def export_lora_factors_to_weight_release(
     )
     artifact_id = native_tensor_artifact_id(artifact)
     artifact_bytes = encode_native_tensor_artifact(artifact)
-    _, verified_id = decode_native_tensor_artifact(artifact_bytes)
+    decoded_art, verified_id = decode_native_tensor_artifact(artifact_bytes)
     if verified_id != artifact_id:
         raise RuntimeError(f'Encoded .nnt artifact ID mismatch: {verified_id} != {artifact_id}')
+    if set(decoded_art.tensors.keys()) != set(nnt_tensors.keys()):
+        raise RuntimeError('Decoded .nnt artifact tensor inventory differs from exported factors')
 
     artifacts_dir = wdir / 'artifacts'
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     artifact_path = artifacts_dir / f'{artifact_id}.nnt'
     write_bytes_durable(artifact_path, artifact_bytes)
     artifact_file_sha = sha256_hex(artifact_bytes)
+
+    trainable_rows_path: Path | None = None
+    trainable_rows_sha: str | None = None
+    if 'trainable_rows.rows' in trainable_rows_tensors and 'trainable_rows.token_ids' in trainable_rows_tensors:
+        from safetensors.torch import save_file
+
+        trainable_rows_path = wdir / TRAINABLE_ROWS_FILENAME
+        tr_tmp = trainable_rows_path.with_name(f'.{trainable_rows_path.name}.{os.getpid()}.tmp')
+        save_file(
+            {
+                'trainable_rows.rows': trainable_rows_tensors['trainable_rows.rows'].to(dtype=torch.float32).contiguous(),
+                'trainable_rows.token_ids': trainable_rows_tensors['trainable_rows.token_ids'].to(dtype=torch.int64).contiguous(),
+            },
+            str(tr_tmp),
+            metadata={'format': 'pt', 'package_id': pkg},
+        )
+        os.replace(tr_tmp, trainable_rows_path)
+        trainable_rows_sha = sha256_file_hex(trainable_rows_path)
 
     prev_sleep_state = _read_json_if_exists(wdir / SLEEP_STATE_FILENAME) or {}
     eff_dataset_sha = dataset_sha256 or prev_sleep_state.get('dataset_sha256')
@@ -797,7 +895,12 @@ def export_lora_factors_to_weight_release(
         'lora_rank': int(rank),
         'lora_alpha': _json_number(alpha),
         'trained_episode_count': int(eff_trained_count),
+        'weight_preservation_max_error': _json_number(round(float(max_preservation_err), 8)),
+        'trainable_rows_preserved': trainable_rows_path is not None,
     }
+    if trainable_rows_path is not None and trainable_rows_sha is not None:
+        receipts['trainable_rows_file'] = TRAINABLE_ROWS_FILENAME
+        receipts['trainable_rows_sha256'] = trainable_rows_sha
     if domain:
         receipts['domain'] = str(domain)
     if eff_dataset_sha:
@@ -900,6 +1003,9 @@ def export_lora_factors_to_weight_release(
         'lora_alpha': _json_number(alpha),
         'parameter_count': len(param_names),
         'trained_episode_count': int(eff_trained_count),
+        'weight_preservation_max_error': _json_number(round(float(max_preservation_err), 8)),
+        'trainable_rows_preserved': trainable_rows_path is not None,
+        **({'trainable_rows_path': str(trainable_rows_path), 'trainable_rows_sha256': trainable_rows_sha} if trainable_rows_path is not None else {}),
         'base_native_identity': dict(identity),
         'cleaned_scratch': cleaned_scratch,
     }
@@ -1312,7 +1418,10 @@ def _write_package_shared_basis_core(
     basis_content_sha256: str | None = None,
     shared_basis_layout: Mapping[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Atomically write compact `[R, R]` C-cores to `packages/<pkg>/.natlang/weights/shared_basis_core.pt`."""
+    """Atomically write compact `[R, R]` C-cores in BOTH Python metadata (`shared_basis_core.pt`) and
+    exact SGLang safetensors format (`shared_basis_core_fp32.safetensors` containing `{module}.C` FP32
+    tensors directly consumable by `sglang_actor._sglang_shared_basis_file`).
+    """
     import torch
 
     wdir = Path(weights_dir).resolve()
@@ -1325,6 +1434,27 @@ def _write_package_shared_basis_core(
         _pack_cores_for_sglang_layout(cpu_cores, shared_basis_layout)
         if shared_basis_layout else {}
     )
+    safetensors_path: Path | None = None
+    safetensors_sha: str | None = None
+    if packed_cores:
+        from safetensors.torch import save_file
+
+        safetensors_path = wdir / SHARED_BASIS_CORE_SAFETENSORS_FILENAME
+        st_tmp = safetensors_path.with_name(f'.{safetensors_path.name}.{os.getpid()}.tmp')
+        st_meta = {
+            'format': 'pt',
+            'natlang_schema': SHARED_BASIS_CORE_SAFETENSORS_SCHEMA,
+            'package_id': str(package_id),
+            'domain': str(domain),
+        }
+        if meta_bank_sha256:
+            st_meta['meta_bank_sha256'] = str(meta_bank_sha256)
+        if basis_content_sha256:
+            st_meta['basis_content_sha256'] = str(basis_content_sha256)
+        save_file({k: v.contiguous() for k, v in packed_cores.items()}, str(st_tmp), metadata=st_meta)
+        os.replace(st_tmp, safetensors_path)
+        safetensors_sha = sha256_file_hex(safetensors_path)
+
     core_path = wdir / SHARED_BASIS_CORE_FILENAME
     core_tmp = core_path.with_name(f'.{core_path.name}.{os.getpid()}.tmp')
     payload: dict[str, Any] = {
@@ -1337,18 +1467,83 @@ def _write_package_shared_basis_core(
         'cores': cpu_cores,
         'packed_cores': packed_cores,
         **(
+            {'safetensors_file': SHARED_BASIS_CORE_SAFETENSORS_FILENAME, 'safetensors_sha256': safetensors_sha}
+            if safetensors_path is not None and safetensors_sha is not None else {}
+        ),
+        **(
             {'coefficients': coefficients.detach().to(device='cpu', dtype=torch.float32).contiguous()}
             if coefficients is not None and torch.is_tensor(coefficients) else {}
         ),
     }
     torch.save(payload, core_tmp)
     os.replace(core_tmp, core_path)
-    return {
+    out: dict[str, Any] = {
         'path': str(core_path),
         'sha256': sha256_file_hex(core_path),
         'parameter_count': len(cpu_cores),
         'packed_modules': sorted(packed_cores.keys()),
+        'sglang_ready': safetensors_path is not None,
     }
+    if safetensors_path is not None and safetensors_sha is not None:
+        out['safetensors_path'] = str(safetensors_path)
+        out['safetensors_sha256'] = safetensors_sha
+    return out
+
+
+def _verify_sglang_shared_basis_roundtrip(
+    *,
+    sb_path: Path,
+    layout: Mapping[str, list[dict[str, Any]]],
+    u_shared: Mapping[str, Any],
+    v_shared: Mapping[str, Any],
+    exported_cores: Mapping[str, Mapping[str, Any]],
+    cores_by_pkg: Mapping[str, Mapping[str, Any]],
+) -> float:
+    """Verify that exported `shared_basis_fp32.safetensors` + per-package `shared_basis_core_fp32.safetensors`
+    reproduce `sum_p U_p C_p V_p^T` on every packed SGLang module with zero silent weight drop.
+    """
+    import torch
+    from safetensors.torch import load_file
+
+    sb_tensors = load_file(str(sb_path))
+    max_err = 0.0
+    gen = torch.Generator(device='cpu').manual_seed(17)
+    for pkg, info in exported_cores.items():
+        st_path = info.get('safetensors_path')
+        if not st_path:
+            continue
+        c_tensors = load_file(str(st_path))
+        pkg_cores = cores_by_pkg.get(pkg) or {}
+        for mod, parts in layout.items():
+            u_key, v_key, c_key = f'{mod}.U', f'{mod}.V', f'{mod}.C'
+            if c_key not in c_tensors:
+                raise RuntimeError(f'SGLang core safetensors for {pkg} missing packed module {c_key}')
+            u_mod = sb_tensors[u_key].float()
+            v_mod = sb_tensors[v_key].float()
+            c_mod = c_tensors[c_key].float()
+            in_dim = int(v_mod.shape[0])
+            x = torch.randn((2, in_dim), generator=gen, dtype=torch.float32)
+            # Packed SGLang forward: x @ V @ C^T @ U^T
+            y_packed = ((x @ v_mod) @ c_mod.transpose(0, 1)) @ u_mod.transpose(0, 1)
+            y_ref = torch.zeros((2, int(u_mod.shape[0])), dtype=torch.float32)
+            for p in parts:
+                tname = p['target']
+                if tname not in pkg_cores:
+                    continue
+                off = int(p['offset'])
+                out_w = int(p['out'])
+                u_p = u_shared[tname].detach().to(device='cpu', dtype=torch.float32)
+                v_p = v_shared[tname].detach().to(device='cpu', dtype=torch.float32)
+                c_p = pkg_cores[tname].detach().to(device='cpu', dtype=torch.float32)
+                y_ref[:, off:off + out_w] = y_ref[:, off:off + out_w] + ((x @ v_p) @ c_p.transpose(0, 1)) @ u_p.transpose(0, 1)
+            err = float((y_packed - y_ref).abs().max().item())
+            if err > max_err:
+                max_err = err
+            if err > 1e-4 * max(1.0, float(y_ref.abs().max().item())):
+                raise RuntimeError(
+                    f'SGLang shared-basis contraction mismatch for {pkg}/{mod}: max_abs_err={err}'
+                )
+    return max_err
 
 
 def _export_sglang_meta_bank_artifacts(
@@ -1402,12 +1597,21 @@ def _export_sglang_meta_bank_artifacts(
         'shared_basis_cores': exported_cores,
     }
     if sb_info is not None and sb_path is not None and sb_sha is not None:
+        verified_err = _verify_sglang_shared_basis_roundtrip(
+            sb_path=sb_path,
+            layout=sb_info['layout'],
+            u_shared=sglang_u,
+            v_shared=sglang_v,
+            exported_cores=exported_cores,
+            cores_by_pkg=cores_by_pkg,
+        )
         out.update({
             'shared_basis_safetensors': META_BANK_SHARED_BASIS_FILENAME,
             'shared_basis_path': str(sb_path),
             'shared_basis_sha256': sb_sha,
             'shared_basis_content_sha256': basis_content_sha,
             'shared_basis_modules': list(sb_info['modules']),
+            'shared_basis_verified_max_error': round(float(verified_err), 8),
         })
     if skipped_targets:
         out['shared_basis_skipped_targets'] = skipped_targets
@@ -1997,6 +2201,11 @@ def run_sleep_compile(
     train_adapters: bool | None = None,
     dry_run_train: bool = False,
     refresh_hkb: bool = True,
+    hkb_test_trigram_encoder: bool = False,
+    hkb_pplx_revision: str | None = None,
+    hkb_warmstart_dir: Path | None = None,
+    hkb_writer_checkpoint: Path | None = None,
+    hkb_encoder_device: str = 'auto',
     run_consolidate: bool = True,
     build_meta_bank: bool = True,
     meta_bank_rank: int = 32,
@@ -2382,6 +2591,11 @@ def run_sleep_compile(
             manifest_paths=manifest_paths,
             exclusion_paths=all_excl_paths,
             sync_priors_to=[domain_root],
+            test_trigram_encoder=hkb_test_trigram_encoder,
+            pplx_revision=hkb_pplx_revision,
+            warmstart_dir=hkb_warmstart_dir,
+            writer_checkpoint=hkb_writer_checkpoint,
+            encoder_device=hkb_encoder_device,
         )
         hkb_entries = int(hkb_summary['counts']['hkb_overlay_entries'])
 
@@ -2510,6 +2724,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--refresh-hkb', action=argparse.BooleanOptionalAction, default=True,
                         help='Refresh domains/<domain>/.natlang/hkb/hkb_overlay.sqlite and adaptation-priors.json '
                              'whenever run dirs or domain KB exist (default: on; --no-refresh-hkb opts out)')
+    parser.add_argument('--test-trigram-encoder', action='store_true',
+                        help='Explicitly opt into the toy trigram HKB encoder for offline unit tests only')
+    parser.add_argument('--hkb-pplx-revision', default=None, help='Pinned HF revision SHA for PPLXBlockEncoder HKB writer')
+    parser.add_argument('--hkb-warmstart-dir', type=Path, default=None, help='Optional hindsight-kb warmstart dir for HKB writer')
+    parser.add_argument('--hkb-writer-checkpoint', type=Path, default=None, help='Optional trained Position-Memory/HKB writer checkpoint')
+    parser.add_argument('--hkb-encoder-device', default='auto', help='Device for neural HKB writer (auto, cpu, cuda)')
     parser.add_argument('--no-meta-bank', action='store_true', help='Opt out of default-on domain SVD Meta-Bank extraction across trained package .nnt LoRAs')
     parser.add_argument('--meta-bank-rank', type=int, default=32, help='Shared SVD basis rank for domain meta-bank extraction (default 32)')
     parser.add_argument('--skip-consolidate', action='store_true', help='Skip running `node ts-host/dist/cli/main.js evolve consolidate <domain> --prune --json`')
@@ -2571,6 +2791,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_adapters=args.train_adapters,
         dry_run_train=args.dry_run_train,
         refresh_hkb=args.refresh_hkb,
+        hkb_test_trigram_encoder=args.test_trigram_encoder,
+        hkb_pplx_revision=args.hkb_pplx_revision,
+        hkb_warmstart_dir=args.hkb_warmstart_dir,
+        hkb_writer_checkpoint=args.hkb_writer_checkpoint,
+        hkb_encoder_device=args.hkb_encoder_device,
         run_consolidate=not args.skip_consolidate,
         build_meta_bank=not args.no_meta_bank,
         meta_bank_rank=args.meta_bank_rank,

@@ -33,11 +33,11 @@ def verify(expected: dict[str, Any], output: Any, item: dict[str, Any] | None = 
     cause = output.get("suspected_root_cause")
 
     schema_errors: list[str] = []
-    if cls not in VALID_CLASSES:
+    if not isinstance(cls, str) or cls not in VALID_CLASSES:
         schema_errors.append(f"Invalid classification: {cls!r}")
-    if team not in VALID_TEAMS:
+    if not isinstance(team, str) or team not in VALID_TEAMS:
         schema_errors.append(f"Invalid owner_team: {team!r}")
-    if action not in VALID_ACTIONS:
+    if not isinstance(action, str) or action not in VALID_ACTIONS:
         schema_errors.append(f"Invalid recommended_action: {action!r}")
     if not isinstance(blocking, bool):
         schema_errors.append(f"Invalid blocking boolean: {blocking!r}")

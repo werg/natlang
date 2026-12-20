@@ -668,7 +668,16 @@ def evaluate_pack(
                         "diagnostics": [parse_err],
                     }
                 else:
-                    verdict = verifier.verify(item["expected"], exec_res.get("output"), item)
+                    try:
+                        verdict = verifier.verify(item["expected"], exec_res.get("output"), item)
+                    except TypeError as exc:
+                        verdict = {
+                            "passed": False,
+                            "silent_failure": False,
+                            "failure_category": "schema_type_rejection",
+                            "checks": {"schema_valid": False},
+                            "diagnostics": [f"Malformed output shape rejected by verifier: {exc}"],
+                        }
 
                 return {
                     "suite": sname,

@@ -41,6 +41,8 @@ import { machineStoreRoot, openMachineStore } from '../platform/machine-store.js
 import {
   clearProjectCompiledArtifacts,
   inspectProjectCompiledArtifacts,
+  normalizeArtifactPath,
+  stampCrispManifestTarget,
 } from '../runtime/compiled-artifacts.js';
 import type { CrispTraceCase } from '../tune/crisp-promote.js';
 import type { DecisionCalibrationSample } from '../tune/decision-compile.js';
@@ -121,6 +123,165 @@ function stableJson(value: unknown): string {
       ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, (v as Record<string, unknown>)[k]]))
       : v,
   );
+}
+
+const SEALED_EXAMPLE_SPLITS = new Set([
+  'test',
+  'holdout',
+  'heldout',
+  'held-out',
+  'held_out',
+  'locked',
+  'confirmation',
+  'eval',
+  'final',
+  'sealed',
+]);
+
+/**
+ * Return true ONLY for labeled examples permitted during fitting/compilation/supervision (train/dev splits).
+ * Never permits `protected: true` or held-out/test-split examples to leak into `natlang supervise` or `natlang compile`.
+ */
+export function isAdaptableExample(example: SavedExample): boolean {
+  if (!('expected' in example) || example.expected === undefined) return false;
+  if (example.protected === true) return false;
+  const rawSplit = typeof example.split === 'string' ? example.split.trim().toLowerCase() : '';
+  if (rawSplit && SEALED_EXAMPLE_SPLITS.has(rawSplit)) return false;
+  return true;
+}
+
+/**
+ * Evaluate whether a `natlang supervise` run achieved meaningful, non-regressing dev improvement
+ * before adopting its edits on disk. Rejects partial/regressing edits where only 1 dev case passes
+ * while others fail or regress.
+ */
+export function evaluateSuperviseAdoption(result: {
+  accepted: boolean;
+  finalCheck: { ok: boolean };
+  finalDevRun: {
+    casesRun: number;
+    passRate: number;
+    devFitPassRate: number | null;
+    devCanaryPassRate: number | null;
+    silentFailureRate: number;
+    criticalViolations: number;
+    servingCostMultiplier: number;
+    perCase: readonly { passed: boolean; timedOut?: boolean; failureCategory?: string }[];
+  } | null;
+  pareto?: {
+    entries?: readonly {
+      label?: string;
+      passRate?: number;
+      devCanaryPassRate?: number | null;
+      silentFailureRate?: number;
+      servingCostMultiplier?: number;
+    }[];
+  };
+}): { adopt: boolean; reason: string } {
+  if (!result.accepted || !result.finalCheck.ok || !result.finalDevRun) {
+    return { adopt: false, reason: 'proposal failed checkProject or did not pass workbench verification' };
+  }
+  const finalRun = result.finalDevRun;
+  if (finalRun.criticalViolations > 0) {
+    return { adopt: false, reason: `proposal introduced ${finalRun.criticalViolations} critical violation(s)` };
+  }
+  if (finalRun.casesRun <= 0) {
+    return { adopt: false, reason: 'no dev cases executed' };
+  }
+  const passedCount = finalRun.perCase.filter((c) => c.passed && !c.timedOut && c.failureCategory !== 'timeout_crash').length;
+  if (passedCount <= 0) {
+    return { adopt: false, reason: '0 dev cases passed' };
+  }
+
+  const entries = result.pareto?.entries ?? [];
+  const baseline = entries.length >= 2 ? entries[0] : undefined;
+  if (baseline && typeof baseline.passRate === 'number') {
+    const basePass = baseline.passRate;
+    const baseCanary = typeof baseline.devCanaryPassRate === 'number' ? baseline.devCanaryPassRate : null;
+    const baseSilent = typeof baseline.silentFailureRate === 'number' ? baseline.silentFailureRate : 1;
+    const baseCost = typeof baseline.servingCostMultiplier === 'number' ? baseline.servingCostMultiplier : 1;
+    if (finalRun.passRate < basePass) {
+      return {
+        adopt: false,
+        reason: `dev pass rate regressed (${(basePass * 100).toFixed(1)}% -> ${(finalRun.passRate * 100).toFixed(1)}%)`,
+      };
+    }
+    if (baseCanary !== null && finalRun.devCanaryPassRate !== null && finalRun.devCanaryPassRate < baseCanary) {
+      return {
+        adopt: false,
+        reason: `dev canary pass rate regressed (${(baseCanary * 100).toFixed(1)}% -> ${(finalRun.devCanaryPassRate * 100).toFixed(1)}%)`,
+      };
+    }
+    if (finalRun.silentFailureRate > baseSilent) {
+      return {
+        adopt: false,
+        reason: `silent failure rate regressed (${(baseSilent * 100).toFixed(1)}% -> ${(finalRun.silentFailureRate * 100).toFixed(1)}%)`,
+      };
+    }
+    const improvedQuality = finalRun.passRate > basePass || finalRun.silentFailureRate < baseSilent;
+    const improvedCost = finalRun.passRate === basePass && finalRun.servingCostMultiplier < baseCost - 0.01;
+    if (!improvedQuality && !improvedCost) {
+      return {
+        adopt: false,
+        reason: `no meaningful dev improvement over baseline (passRate=${(finalRun.passRate * 100).toFixed(1)}%, cost=${finalRun.servingCostMultiplier.toFixed(2)}x)`,
+      };
+    }
+  } else {
+    // No earlier baseline run recorded: refuse partial changes where only a single case passes while the rest fail.
+    if (finalRun.casesRun >= 2 && passedCount < Math.ceil(finalRun.casesRun / 2)) {
+      return {
+        adopt: false,
+        reason: `insufficient dev pass rate (${passedCount}/${finalRun.casesRun} passed); refusing partial adoption`,
+      };
+    }
+    if (finalRun.devCanaryPassRate !== null && finalRun.devCanaryPassRate === 0 && (finalRun.devFitPassRate ?? 0) < 1) {
+      return {
+        adopt: false,
+        reason: 'dev canary pass rate is 0% without full dev_fit pass; refusing partial adoption',
+      };
+    }
+  }
+  return { adopt: true, reason: 'verified dev improvement without regressions' };
+}
+
+/** Persist curated lessons from the in-memory supervisor KB back into the project's durable UnifiedMemory store. */
+export function persistSuperviseKbLessons(
+  projectRoot: string,
+  curatedEntries: readonly {
+    recordId: string;
+    scope: ExperienceScope;
+    kind?: ProjectKbKind;
+    text: string;
+    taskIds?: readonly string[];
+    sourceGroups?: readonly string[];
+    weight?: number;
+  }[],
+): { added: number; updated: number; total: number } {
+  if (!curatedEntries.length) {
+    const existing = openUnifiedMemory(projectRoot).listLessons();
+    return { added: 0, updated: 0, total: existing.length };
+  }
+  const memory = openUnifiedMemory(projectRoot);
+  const now = new Date().toISOString();
+  const existingById = new Map(memory.listLessons().map((e) => [e.recordId, e]));
+  const normalized: ProjectKbEntry[] = curatedEntries.map((entry) => {
+    const prev = existingById.get(entry.recordId);
+    return {
+      recordId: entry.recordId,
+      scope: entry.scope,
+      kind: entry.kind ?? prev?.kind ?? 'repair',
+      text: entry.text,
+      taskIds: [...new Set([...(prev?.taskIds ?? []), ...(entry.taskIds ?? [])])],
+      sourceGroups: [...new Set([...(prev?.sourceGroups ?? []), ...(entry.sourceGroups ?? [])])],
+      weight: typeof entry.weight === 'number' && entry.weight > 0 ? entry.weight : (prev?.weight ?? 1),
+      uses: prev?.uses ?? 0,
+      observedLift: prev?.observedLift ?? 0,
+      createdAt: prev?.createdAt ?? now,
+      updatedAt: now,
+    };
+  });
+  const merged = memory.mergeLessonsFrom(normalized, { reason: 'supervise:adopt' });
+  return { added: merged.added, updated: merged.updated, total: merged.entryCount };
 }
 
 // --- `natlang kb` ---------------------------------------------------------------------------------------------------
@@ -312,11 +473,14 @@ function collectDecisionCalibrationFromStore(
   storePath: string | undefined,
   siteFilter: string | undefined,
 ): Map<string, { siteId: string; labels: string[]; samples: DecisionCalibrationSample[] }> {
-  const examples = readExamples(projectRoot).filter((ex) => 'expected' in ex && ex.expected !== undefined && ex.protected !== true);
+  const examples = readExamples(projectRoot).filter(isAdaptableExample);
   const expectedByKey = new Map<string, unknown>();
   for (const ex of examples) {
-    expectedByKey.set(`${ex.function}|${stableJson(ex.inputs)}`, ex.expected);
-    expectedByKey.set(`${basename(ex.function, '.nl')}|${stableJson(ex.inputs)}`, ex.expected);
+    const normFn = normalizeArtifactPath(ex.function, projectRoot);
+    expectedByKey.set(`${normFn}|${stableJson(ex.inputs)}`, ex.expected);
+    if (!normFn.includes('/')) {
+      expectedByKey.set(`${basename(normFn, '.nl')}|${stableJson(ex.inputs)}`, ex.expected);
+    }
   }
 
   const root = storePath ? resolve(storePath) : machineStoreRoot();
@@ -327,8 +491,14 @@ function collectDecisionCalibrationFromStore(
     const rows = store.calls({ program: projectRoot, limit: 10_000 });
     for (const row of rows) {
       if (row.outcome !== 'done') continue;
-      const siteId = row.definition_source ?? row.definition_name;
-      if (siteFilter && siteId !== siteFilter && row.definition_name !== siteFilter && basename(siteId, '.nl') !== siteFilter) {
+      const siteId = row.definition_source ? normalizeArtifactPath(row.definition_source, projectRoot) : row.definition_name;
+      const normFilter = siteFilter ? normalizeArtifactPath(siteFilter, projectRoot) : undefined;
+      if (
+        normFilter
+        && siteId !== normFilter
+        && siteId.replace(/\.nl$/, '') !== normFilter.replace(/\.nl$/, '')
+        && (siteId.includes('/') || row.definition_name !== normFilter)
+      ) {
         continue;
       }
       const events = store.events(row.call_id) ?? [];
@@ -390,12 +560,13 @@ function collectDecisionCalibrationFromStore(
           const inputObj = Object.fromEntries(
             Object.entries(rec.inputs ?? {}).map(([k, ref]) => [k, store.value(ref)]),
           );
-          const keyA = `${row.definition_source ?? ''}|${stableJson(inputObj)}`;
+          const normDefSource = row.definition_source ? normalizeArtifactPath(row.definition_source, projectRoot) : '';
+          const keyA = `${normDefSource}|${stableJson(inputObj)}`;
           const keyB = `${row.definition_name}|${stableJson(inputObj)}`;
           if (expectedByKey.has(keyA)) {
             expected = expectedByKey.get(keyA);
             hasExpected = true;
-          } else if (expectedByKey.has(keyB)) {
+          } else if (!normDefSource.includes('/') && expectedByKey.has(keyB)) {
             expected = expectedByKey.get(keyB);
             hasExpected = true;
           }
@@ -412,7 +583,7 @@ function collectDecisionCalibrationFromStore(
         : (scored.probabilities as number[]).map((p) => Math.log(Math.max(1e-9, Number(p))));
       if (logits.length !== options.length || logits.some((v) => !Number.isFinite(v))) continue;
 
-      const canonicalSite = row.definition_source ? basename(row.definition_source, '.nl') : row.definition_name;
+      const canonicalSite = row.definition_source ? normalizeArtifactPath(row.definition_source, projectRoot) : row.definition_name;
       let bucket = bySite.get(canonicalSite);
       if (!bucket) {
         bucket = { siteId: canonicalSite, labels: options, samples: [] };
@@ -547,18 +718,26 @@ export async function compileCommand(argv: readonly string[]): Promise<number> {
   }
 
   if (action === 'crisp') {
-    const siteId = values.get('--site');
+    const rawSiteId = values.get('--site');
     const filePath = values.get('--file');
-    if (!siteId || !filePath) {
+    if (!rawSiteId || !filePath) {
       throw usageError('natlang compile crisp [DIR] --site SITE --file FASTPATH.ts [--min-coverage N]');
     }
+    const normSite = normalizeArtifactPath(rawSiteId, dir);
+    const normSiteNl = normSite.endsWith('.nl') ? normSite : `${normSite}.nl`;
+    const siteId = existsSync(resolve(dir, normSiteNl)) ? normSiteNl : normSite;
+    const isNestedSite = siteId.includes('/');
     const sourceCode = readFileSync(resolve(filePath), 'utf8');
     const examples = readExamples(dir).filter((ex) => {
-      if (!('expected' in ex) || ex.expected === undefined || ex.protected === true) return false;
-      return ex.function === siteId || basename(ex.function, '.nl') === siteId || ex.function === `${siteId}.nl`;
+      if (!isAdaptableExample(ex)) return false;
+      const exPath = normalizeArtifactPath(ex.function, dir);
+      if (exPath === siteId || exPath === normSiteNl || exPath.replace(/\.nl$/, '') === normSite.replace(/\.nl$/, '')) {
+        return true;
+      }
+      return !isNestedSite && !exPath.includes('/') && basename(exPath, '.nl') === normSite.replace(/\.nl$/, '');
     });
     if (examples.length < 2) {
-      throw new Error(`need at least 2 labeled examples for "${siteId}" in examples.json (spanning at least 2 groups) to verify a crisp fast path`);
+      throw new Error(`need at least 2 labeled train/dev examples for "${siteId}" in examples.json (spanning at least 2 groups) to verify a crisp fast path`);
     }
     const devCases: SupervisorDevCase<SavedExample, unknown>[] = examples.map((ex, i) => ({
       id: `${ex.name ?? 'ex'}-${i + 1}`,
@@ -588,6 +767,9 @@ export async function compileCommand(argv: readonly string[]): Promise<number> {
       devCanary: toTraceCases(devCanary),
       minCoverage,
     });
+    if (result.promoted && result.manifestPath) {
+      stampCrispManifestTarget(dir, result.manifestPath, normSiteNl);
+    }
     writeOut(result, json, () =>
       result.promoted
         ? `promoted crisp fast path for ${siteId}: dev=${(result.report.dev.coverage * 100).toFixed(0)}%, canary=${(result.report.confirmation.coverage * 100).toFixed(0)}%, 0 FP -> ${result.modulePath}`
@@ -806,7 +988,7 @@ export async function superviseCommand(argv: readonly string[]): Promise<number>
 
   // Default: compact 5-verb In-NatLang Supervisor Workbench on a project directory.
   const files = collectProjectFiles(abs);
-  const examples = readExamples(abs).filter((ex) => 'expected' in ex && ex.expected !== undefined && ex.protected !== true);
+  const examples = readExamples(abs).filter(isAdaptableExample);
   const inspected = inspectProjectCompiledArtifacts(abs);
   const check = buildProject({ project: abs, emit: false, write: false });
   if (!check.ok) throw new Error(formatDiagnostics(check.diagnostics));
@@ -908,37 +1090,59 @@ export async function superviseCommand(argv: readonly string[]): Promise<number>
       },
     });
 
+    const adoption = evaluateSuperviseAdoption(result);
+    const finalAccepted = adoption.adopt;
     let rollbackRecordPath: string | null = null;
-    if (result.accepted && result.changedPaths.length) {
-      const before: Record<string, string | null> = {};
-      const after: Record<string, string | null> = {};
+    let kbPersisted: { added: number; updated: number; total: number } | null = null;
+    if (finalAccepted) {
       const finalSnapshot = folder.snapshot();
       const fileSet = new Set(finalSnapshot.filePaths());
-      for (const relPath of result.changedPaths) {
-        const dest = resolve(abs, relPath);
-        before[relPath] = existsSync(dest) ? readFileSync(dest, 'utf8') : null;
-        const text = fileSet.has(relPath) ? new TextDecoder().decode(finalSnapshot.readBytesSync(relPath)) : null;
-        after[relPath] = text;
-        if (text !== null) {
-          mkdirSync(dirname(dest), { recursive: true });
-          writeFileSync(dest, text, 'utf8');
-        }
+      const pathsToWrite = new Set(result.changedPaths);
+      // Preserve accepted KB serving bundle written to `folder` even when not listed in `changedPaths`.
+      if (fileSet.has('.natlang/kb/lessons.json')) {
+        pathsToWrite.add('.natlang/kb/lessons.json');
       }
-      const recordDir = join(abs, '.natlang', 'supervise');
-      mkdirSync(recordDir, { recursive: true });
-      rollbackRecordPath = join(recordDir, `rollback-${Date.now()}.json`);
-      writeFileSync(
-        rollbackRecordPath,
-        `${JSON.stringify({ schema: 'natlang.supervise-adoption/1', createdAt: new Date().toISOString(), before, after, digest: fingerprint(after) }, null, 2)}\n`,
-        'utf8',
-      );
+      if (pathsToWrite.size > 0) {
+        const before: Record<string, string | null> = {};
+        const after: Record<string, string | null> = {};
+        for (const relPath of pathsToWrite) {
+          const dest = resolve(abs, relPath);
+          before[relPath] = existsSync(dest) ? readFileSync(dest, 'utf8') : null;
+          const text = fileSet.has(relPath) ? new TextDecoder().decode(finalSnapshot.readBytesSync(relPath)) : null;
+          after[relPath] = text;
+          if (text !== null) {
+            mkdirSync(dirname(dest), { recursive: true });
+            writeFileSync(dest, text, 'utf8');
+          }
+        }
+        const recordDir = join(abs, '.natlang', 'supervise');
+        mkdirSync(recordDir, { recursive: true });
+        rollbackRecordPath = join(recordDir, `rollback-${Date.now()}.json`);
+        writeFileSync(
+          rollbackRecordPath,
+          `${JSON.stringify({ schema: 'natlang.supervise-adoption/1', createdAt: new Date().toISOString(), before, after, digest: fingerprint(after) }, null, 2)}\n`,
+          'utf8',
+        );
+      }
+      // Persist any lessons curated in the local transactional KB back into `.natlang/kb/store.json`.
+      if (!values.get('--kb-url') && localKb.snapshotEntries) {
+        const curated = await localKb.snapshotEntries();
+        kbPersisted = persistSuperviseKbLessons(abs, curated);
+      }
     }
 
-    const payload = { mode: 'workbench', ...result, rollbackRecord: rollbackRecordPath };
+    const payload = {
+      mode: 'workbench',
+      ...result,
+      accepted: finalAccepted,
+      adoptionReason: adoption.reason,
+      ...(kbPersisted ? { kbPersisted } : {}),
+      rollbackRecord: rollbackRecordPath,
+    };
     writeOut(payload, json, () =>
-      `supervise ${result.accepted ? 'accepted' : 'stopped without adoption'}: ${result.changedPaths.length} changed file(s), ${result.supervisorModelCalls} supervisor call(s)${rollbackRecordPath ? `, rollback: ${rollbackRecordPath}` : ''}`,
+      `supervise ${finalAccepted ? 'accepted' : `stopped without adoption (${adoption.reason})`}: ${result.changedPaths.length} changed file(s), ${result.supervisorModelCalls} supervisor call(s)${rollbackRecordPath ? `, rollback: ${rollbackRecordPath}` : ''}`,
     );
-    return result.accepted ? 0 : 1;
+    return finalAccepted ? 0 : 1;
   } finally {
     if (supervisorSession !== executorSession) await supervisorSession.close();
     await executorSession.close();

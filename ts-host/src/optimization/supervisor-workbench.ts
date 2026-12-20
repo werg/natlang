@@ -13,6 +13,7 @@ import { fingerprint } from '../adaptation/identity.js';
 import type { EvaluationBatch, EvaluationCase, EvaluationResult } from '../evaluation/types.js';
 import type { ExperienceScope, RetrievedExperience } from '../memory/experience-kb.js';
 import type { Folder, FolderSnapshot } from '../native/scoped-fs.js';
+import type { PackageAdapterEntry, SoftPromptConfig } from '../calls/moe-routing.js';
 import type { CrispFastPathFn, CrispTraceCase } from '../tune/crisp-promote.js';
 import type { DecisionCalibrationSample } from '../tune/decision-compile.js';
 import {
@@ -70,6 +71,37 @@ export type DevCaseRunOutcome = {
   diagnostic?: string;
   traces?: readonly DevCaseExecutionTrace[];
 };
+
+export type SupervisorWeightFitRequest = {
+  /** Package ID receiving fitted weights (defaults to `'default'`). */
+  packageId?: string;
+  /** Optional site IDs bound to this package's fitted adapter. */
+  sites?: readonly string[];
+  /** Optional runId whose `dev_fit` traces seed weight fitting (strictly excluding `dev_canary`). */
+  runId?: string;
+  /** Optional LoRA rank hint. */
+  loraRank?: number;
+  /** Optional soft-prompt config override or additions. */
+  softPrompts?: SoftPromptConfig;
+  /** Reason recorded in the weight routing manifest. */
+  reason?: string;
+};
+
+export type SupervisorWeightFitResult = {
+  fitted: boolean;
+  packageId: string;
+  adapters: readonly PackageAdapterEntry[];
+  softPrompts?: SoftPromptConfig;
+  releaseDigest: string;
+  artifactPath?: string;
+  reason?: string;
+};
+
+export type SupervisorWeightFitter = (args: {
+  request: SupervisorWeightFitRequest;
+  devFitCases: readonly { caseId: string; group: string; traces: readonly DevCaseExecutionTrace[] }[];
+  folder: WritableFolderTarget;
+}) => Promise<Omit<SupervisorWeightFitResult, 'artifactPath'>>;
 
 export type ProjectDiagnostic = {
   file: string;
@@ -480,6 +512,8 @@ export type SupervisorWorkbenchOptions<I = unknown, E = unknown> = {
   diagnoseCausal?: (failingCaseIds: readonly string[]) => Promise<unknown>;
   /** Optional KB client (defaults to Layer-1 local transactional KB; pass `createHttpKBOverlayClient(url)` for Layer-2 `ScopedExperienceKB`). */
   kb?: SupervisorKBClient;
+  /** Optional weight-fitting callback registered as `compile.fitWeights` (receives strictly `dev_fit` traces). */
+  fitWeights?: SupervisorWeightFitter;
 };
 
 export function createSupervisorWorkbench<I = unknown, E = unknown>(options: SupervisorWorkbenchOptions<I, E>) {
@@ -783,6 +817,52 @@ export function createSupervisorWorkbench<I = unknown, E = unknown>(options: Sup
       }
       return res;
     },
+    async fitWeights(
+      folder: WritableFolderTarget,
+      opts: SupervisorWeightFitRequest = {},
+    ): Promise<SupervisorWeightFitResult> {
+      if (!options.fitWeights) {
+        throw new Error(
+          'Weight fitting is not configured for this supervisor run; pass `fitWeights` or `tuneOptions` to supervise.',
+        );
+      }
+      const sourceRun = opts.runId ? runs.get(opts.runId) : [...runs.values()].at(-1);
+      if (opts.runId && !sourceRun) {
+        throw new Error(`Unknown dev runId "${opts.runId}"; call runDevSuite first.`);
+      }
+      // Strictly isolate dev_fit traces from dev_canary so canary stays unseen for regression checking.
+      const devFitCases = (sourceRun?.perCase ?? [])
+        .filter((r) => r.partition === 'dev_fit')
+        .map((r) => ({ caseId: r.caseId, group: r.group, traces: r.traces ?? [] }));
+      const raw = await options.fitWeights({ request: opts, devFitCases, folder });
+      const packageId = raw.packageId?.trim() || opts.packageId?.trim() || 'default';
+      if (!raw.fitted) {
+        return { ...raw, packageId };
+      }
+      const artifactPath = `.natlang/weights/${packageId.replace(/[^A-Za-z0-9_.-]/g, '_')}.routing.json`;
+      const routingPayload = {
+        schema: 'natlang.package-moe-routing/1',
+        packageId,
+        adapters: raw.adapters,
+        ...(raw.softPrompts ? { softPrompts: raw.softPrompts } : {}),
+        ...(opts.sites?.length ? { sites: [...opts.sites] } : {}),
+        releaseDigest: raw.releaseDigest,
+        ...(opts.reason ? { reason: opts.reason } : {}),
+      };
+      const serialized = `${JSON.stringify(routingPayload, null, 2)}\n`;
+      if (typeof (folder as { writeText?: (p: string, t: string) => void }).writeText === 'function') {
+        (folder as { writeText: (p: string, t: string) => void }).writeText(artifactPath, serialized);
+      } else if ((folder as { folder?: Folder }).folder) {
+        (folder as { folder: Folder }).folder.writeText(artifactPath, serialized);
+      }
+      const digest = fingerprint(routingPayload);
+      compilationArtifacts = { ...compilationArtifacts, [artifactPath]: digest };
+      return {
+        ...raw,
+        packageId,
+        artifactPath,
+      };
+    },
     artifacts(): Readonly<Record<string, string>> {
       return { ...compilationArtifacts };
     },
@@ -820,6 +900,6 @@ Author and adapt a clean multi-file NatLang codebase in this folder that solves 
 4. Run \`runDevSuite({ tier: 'screen' | 'full' | 'canary', caseIds?, label? }, folder)\` (starting with \`tier: 'screen'\` after edits, then \`tier: 'full'\`) and inspect failures with \`inspectTrace(runId, { onlyFailures?, caseIds?, runCausal? })\` to pinpoint causal functions, silent failures, and high-cost calls.
 5. Follow Solve -> Absorb -> Compress:
    - Use \`kb.retrieve(...)\` and \`kb.curateWithCanaryGuard({ action, scope, text, taskIds, recordId?, targetRecordId?, siteId?, sourceGroup? }, folder)\` (ADD_NEW / MERGE / REPLACE / SKIP) only for generalizable contrastive lessons tagged to \`repo:\` / \`fn:<siteId>\` scopes. Each edit takes a savepoint and rolls back only that edit if \`dev_canary\` regresses; use \`kb.graduate({ recordId, functionFile, skillName }, folder)\` to promote a proven lesson into a readable \`SKILL.md\`.
-   - Use \`compile.compileDecisionFromRun(runId, { siteId }, folder)\` (or \`compile.compileDecision\`) to calibrate finite decisions and \`compile.promoteCrispFromRun(runId, { siteId, sourceCode }, folder)\` (or \`compile.promoteCrisp\`) to promote verified 0-FP guarded crisp fast paths over disjoint \`dev_fit\` + \`dev_canary\` traces.
+   - Use \`compile.compileDecisionFromRun(runId, { siteId }, folder)\` (or \`compile.compileDecision\`) to calibrate finite decisions, \`compile.promoteCrispFromRun(runId, { siteId, sourceCode }, folder)\` (or \`compile.promoteCrisp\`) to promote verified 0-FP guarded crisp fast paths over disjoint \`dev_fit\` + \`dev_canary\` traces, and \`compile.fitWeights({ packageId?, sites?, runId?, loraRank? }, folder)\` to fit per-package LoRA / soft-prompt weights when configured.
 6. Return the final summary with measured \`devPassRate\` and \`devCanaryPassRate\` once \`checkProject(folder)\` passes and the Pareto tradeoff is strong.
 `;

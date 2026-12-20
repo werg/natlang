@@ -13,8 +13,9 @@ fail-closed held-out exclusion, producing:
    verified passing retry is paired with the initial attempt's non-answer failure diagnosis, directly
    consumable by `scripts/neuralese_data/tinker_segmented_distill.py`.
 3. `hkb_overlay.sqlite` — dual-view `ScopedExperienceKB` SQLite overlay built via
-   `TransactionalKBOverlay` (Stage-A text + deterministic Stage-C key/mu/log_sigma vectors), keeping
-   only scope-valid, holdout-cleared, non-negative-lift lessons for HKB / memetic KB guidance.
+   `TransactionalKBOverlay` (Stage-A text + real neural `PPLXBlockEncoder` / Hindsight-KB writer
+   key/mu/log_sigma vectors by default; trigram encoder ONLY under explicit `--test-trigram-encoder`),
+   keeping only scope-valid, holdout-cleared, non-negative-lift lessons for HKB / memetic KB guidance.
 4. `librarian_curation_sft.jsonl` (`natlang.librarian-sft/1`) — structured KB curation decisions
    (`ADD`, `GRADUATE`, `RETIRE`) for training the Librarian / KB curator.
 5. `adaptation-priors.json` — empirical per-method ROI priors (`admissionRate`, `meanPassLift`,
@@ -27,10 +28,11 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in (str(REPO_ROOT / 'training' / 'neuralese'), str(REPO_ROOT / 'scripts'), str(REPO_ROOT)):
@@ -45,7 +47,239 @@ from natlang_neuralese.compiler.kb_overlay import (  # noqa: E402
 )
 from natlang_neuralese.rl.opsd_privileged import OPSD_FACT_KINDS  # noqa: E402
 
+DEFAULT_PPLX_MODEL_ID = 'perplexity-ai/pplx-embed-v2-late-0.6b'
 _ANSWER_LEAK_RE = re.compile(r'(?i)\b(expected_answer|gold_solution|ground_truth_patch)\b')
+
+
+def _hf_hub_cache_roots() -> list[Path]:
+    roots: list[Path] = []
+    for env_key, suffix in (('HF_HUB_CACHE', ''), ('HF_HOME', 'hub')):
+        val = os.environ.get(env_key, '').strip()
+        if val:
+            p = Path(val) / suffix if suffix else Path(val)
+            if p not in roots:
+                roots.append(p)
+    default_hub = Path.home() / '.cache' / 'huggingface' / 'hub'
+    if default_hub not in roots:
+        roots.append(default_hub)
+    return roots
+
+
+def discover_cached_pplx_revision(model_id: str = DEFAULT_PPLX_MODEL_ID) -> str | None:
+    """Return a locally cached Hugging Face snapshot revision SHA for ``model_id``, or None if absent."""
+    repo_dir_name = f"models--{model_id.replace('/', '--')}"
+    for hub_root in _hf_hub_cache_roots():
+        snaps = hub_root / repo_dir_name / 'snapshots'
+        if not snaps.is_dir():
+            continue
+        candidates = sorted(
+            (p for p in snaps.iterdir() if p.is_dir() and (p / 'config.json').is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0].name
+    return None
+
+
+def _resolve_encoder_device(device: str = 'auto') -> str:
+    if device and device != 'auto':
+        return str(device)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return 'cuda'
+    except Exception:
+        pass
+    return 'cpu'
+
+
+def build_neural_hkb_encoder(
+    *,
+    key_dim: int = 128,
+    value_dim: int = 256,
+    pplx_model_id: str = DEFAULT_PPLX_MODEL_ID,
+    pplx_revision: str | None = None,
+    warmstart_dir: Path | None = None,
+    writer_checkpoint: Path | None = None,
+    device: str = 'auto',
+    init_log_sigma: float = -1.4,
+) -> tuple[Callable[[str], Any], str, dict[str, Any]]:
+    """Construct the live neural Hindsight-KB writer (`PPLXBlockEncoder` + optional trained warmstart/Position-Memory weights).
+
+    Returns ``(encode_fn, writer_identity, meta)`` where ``encode_fn(text) -> (key [Dk], mu [Dv], log_sigma [Dv])``
+    in CPU FP32 with L2-normalized ``key`` and unit-RMS ``mu``.
+    """
+    import torch
+    import torch.nn.functional as F
+    from natlang_neuralese.compiler import hkb_dependency
+    from natlang_neuralese.compiler.variational_kb import clamp_log_sigma, rms_normalize_slots
+
+    hkb_dependency.require()
+    from hindsight_kb.integrations.pplx import PPLXBlockEncoder
+
+    resolved_rev = pplx_revision or discover_cached_pplx_revision(pplx_model_id)
+    if not resolved_rev:
+        raise RuntimeError(
+            f'No local cached Hugging Face snapshot found for {pplx_model_id!r} and no --pplx-revision was supplied. '
+            'Cache the model locally, pass --pplx-revision, or pass --test-trigram-encoder for offline unit tests only.'
+        )
+
+    eff_device = _resolve_encoder_device(device)
+    eff_dtype = torch.bfloat16 if eff_device.startswith('cuda') else torch.float32
+    use_hf_kernels = eff_device.startswith('cuda')
+
+    writer_enc = PPLXBlockEncoder.from_pretrained(
+        revision=resolved_rev,
+        model_id=pplx_model_id,
+        writer=True,
+        value_dim=int(value_dim),
+        device=eff_device,
+        dtype=eff_dtype,
+        use_hf_kernels=use_hf_kernels,
+    )
+    writer_enc.eval()
+    for p in writer_enc.parameters():
+        p.requires_grad_(False)
+
+    projection = getattr(writer_enc, 'projection', None)
+    if projection is not None and int(projection.out_features) != int(key_dim):
+        raise ValueError(
+            f'PPLXBlockEncoder key projection is {projection.out_features}-d; overlay requires key_dim={key_dim}'
+        )
+
+    log_sigma_head: torch.nn.Module | None = None
+    backend = 'pplx-block-encoder'
+    writer_identity = f'pplx-embed-v2-late-0.6b:{resolved_rev[:12]}'
+    extra_meta: dict[str, Any] = {
+        'model_id': pplx_model_id,
+        'revision': resolved_rev,
+        'device': eff_device,
+        'dtype': str(eff_dtype).replace('torch.', ''),
+    }
+
+    ckpt_path: Path | None = None
+    if writer_checkpoint is not None:
+        p = Path(writer_checkpoint).resolve()
+        if p.is_dir():
+            for cand in ('writer_H.pt', 'position-memory.pt'):
+                if (p / cand).is_file():
+                    ckpt_path = p / cand
+                    break
+        elif p.is_file():
+            ckpt_path = p
+        if ckpt_path is None:
+            raise FileNotFoundError(f'Writer checkpoint not found at {writer_checkpoint}')
+    elif warmstart_dir is not None:
+        cand = Path(warmstart_dir).resolve() / 'writer_H.pt'
+        if not cand.is_file():
+            raise FileNotFoundError(f'Warmstart writer_H.pt not found in {warmstart_dir}')
+        ckpt_path = cand
+
+    if ckpt_path is not None:
+        loaded = torch.load(str(ckpt_path), map_location='cpu', weights_only=False)
+        state_dict: Mapping[str, Any] | None = None
+        if isinstance(loaded, Mapping):
+            if isinstance(loaded.get('writer_state_dict'), Mapping):
+                state_dict = loaded['writer_state_dict']
+            elif isinstance(loaded.get('writer_encoder'), Mapping):
+                state_dict = loaded['writer_encoder']
+            elif isinstance(loaded.get('writer'), Mapping):
+                state_dict = loaded['writer']
+            elif all(isinstance(v, torch.Tensor) for v in loaded.values()):
+                state_dict = loaded
+            if isinstance(loaded.get('log_sigma_head'), Mapping):
+                head = torch.nn.Linear(int(value_dim), int(value_dim), dtype=torch.float32)
+                head.load_state_dict(loaded['log_sigma_head'], strict=True)
+                head.to(eff_device).eval()
+                log_sigma_head = head
+        if state_dict is not None:
+            writer_enc.load_state_dict(state_dict, strict=True)
+            ckpt_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+            backend = 'hkb-position-memory-writer' if 'position-memory' in ckpt_path.name else 'pplx-warmstart-writer'
+            writer_identity = f'{backend}:{ckpt_sha[:12]}'
+            extra_meta['checkpoint_path'] = str(ckpt_path)
+            extra_meta['checkpoint_sha256'] = ckpt_sha
+
+    @torch.no_grad()
+    def _encode_neural(text: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        clean = str(text or '').strip() or ' '
+        blocks = writer_enc.encode_blocks([clean], 'full')
+        ks_list = [b.keys.float() for b in blocks if len(b.keys)]
+        vs_list = [b.values.float() for b in blocks if b.values is not None and len(b.keys)]
+        if not ks_list or not vs_list:
+            key = torch.zeros(int(key_dim), dtype=torch.float32)
+            key[0] = 1.0
+            mu = torch.zeros(int(value_dim), dtype=torch.float32)
+            mu[0] = 1.0
+            return key, mu, torch.full((int(value_dim),), float(init_log_sigma), dtype=torch.float32)
+        ks = torch.cat(ks_list, dim=0)
+        vs = torch.cat(vs_list, dim=0)
+        salience = torch.linalg.vector_norm(ks, dim=-1).clamp_min(1e-6).log()
+        weights = salience.softmax(dim=0)
+        k_pooled = F.normalize((weights[:, None] * ks).sum(dim=0), dim=-1)
+        v_pooled = (weights[:, None] * vs).sum(dim=0)
+        mu = rms_normalize_slots(v_pooled.unsqueeze(0)).squeeze(0)
+        if log_sigma_head is not None:
+            ls = clamp_log_sigma(log_sigma_head(mu.to(eff_device))).squeeze(0)
+        else:
+            ls = torch.full((int(value_dim),), float(init_log_sigma), dtype=torch.float32)
+        return (
+            k_pooled.detach().to(device='cpu', dtype=torch.float32).contiguous(),
+            mu.detach().to(device='cpu', dtype=torch.float32).contiguous(),
+            ls.detach().to(device='cpu', dtype=torch.float32).contiguous(),
+        )
+
+    return _encode_neural, writer_identity, {'backend': backend, **extra_meta}
+
+
+def resolve_hkb_writer(
+    *,
+    key_dim: int = 128,
+    value_dim: int = 256,
+    encoder_mode: str = 'auto',
+    test_trigram_encoder: bool = False,
+    pplx_model_id: str = DEFAULT_PPLX_MODEL_ID,
+    pplx_revision: str | None = None,
+    warmstart_dir: Path | None = None,
+    writer_checkpoint: Path | None = None,
+    encoder_device: str = 'auto',
+    encode_fn: Callable[[str], Any] | None = None,
+    writer_identity: str | None = None,
+) -> tuple[Callable[[str], Any], str, dict[str, Any]]:
+    """Resolve the Stage-C HKB overlay writer. Live runs default to real neural `PPLXBlockEncoder` / Hindsight-KB
+    weights; the toy trigram encoder is permitted ONLY when explicitly opted in via ``test_trigram_encoder=True``
+    or ``encoder_mode='trigram'``.
+    """
+    if encode_fn is not None:
+        wid = str(writer_identity or 'custom-hkb-writer/v1')
+        return encode_fn, wid, {'backend': 'custom', 'writer_identity': wid}
+
+    norm_mode = str(encoder_mode or 'auto').strip().lower()
+    if test_trigram_encoder or norm_mode == 'trigram':
+        wid = str(writer_identity or 'evolve-stage-a-trigram-v1')
+        return (
+            default_deterministic_text_encoder(key_dim=key_dim, value_dim=value_dim),
+            wid,
+            {'backend': 'trigram-test-only', 'writer_identity': wid},
+        )
+
+    if norm_mode not in ('auto', 'neural', 'pplx', 'position-memory'):
+        raise ValueError(
+            f'Unsupported HKB encoder_mode {encoder_mode!r}; expected auto, neural, pplx, position-memory, or trigram'
+        )
+
+    fn, resolved_id, meta = build_neural_hkb_encoder(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        pplx_model_id=pplx_model_id,
+        pplx_revision=pplx_revision,
+        warmstart_dir=warmstart_dir,
+        writer_checkpoint=writer_checkpoint,
+        device=encoder_device,
+    )
+    wid = str(writer_identity or resolved_id)
+    return fn, wid, {**meta, 'writer_identity': wid}
 
 
 def _iter_jsonl(path: Path):
@@ -103,6 +337,15 @@ def build_evolve_adaptation_artifacts(
     exclusion_paths: Sequence[Path] = (),
     sync_priors_to: Sequence[Path] = (),
     min_kb_lift_for_overlay: float = -0.15,
+    encoder_mode: str = 'auto',
+    test_trigram_encoder: bool = False,
+    pplx_model_id: str = DEFAULT_PPLX_MODEL_ID,
+    pplx_revision: str | None = None,
+    warmstart_dir: Path | None = None,
+    writer_checkpoint: Path | None = None,
+    encoder_device: str = 'auto',
+    encode_fn: Callable[[str], Any] | None = None,
+    writer_identity: str | None = None,
 ) -> dict[str, Any]:
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -397,20 +640,50 @@ def build_evolve_adaptation_artifacts(
         excluded=frozenset(excluded),
         excluded_source_groups=frozenset(excluded),
     )
+    eligible_overlay_entries = [
+        entry
+        for entry in best_entries.values()
+        if not (entry['uses'] >= 2 and entry['observed_lift'] < min_kb_lift_for_overlay)
+    ]
+    counts['hkb_skipped_negative_lift'] += len(best_entries) - len(eligible_overlay_entries)
+    if eligible_overlay_entries or encode_fn is not None or test_trigram_encoder or encoder_mode == 'trigram':
+        resolved_encode_fn, resolved_writer_identity, hkb_encoder_meta = resolve_hkb_writer(
+            key_dim=128,
+            value_dim=256,
+            encoder_mode=encoder_mode,
+            test_trigram_encoder=test_trigram_encoder,
+            pplx_model_id=pplx_model_id,
+            pplx_revision=pplx_revision,
+            warmstart_dir=warmstart_dir,
+            writer_checkpoint=writer_checkpoint,
+            encoder_device=encoder_device,
+            encode_fn=encode_fn,
+            writer_identity=writer_identity,
+        )
+    else:
+        cached_rev = pplx_revision or discover_cached_pplx_revision(pplx_model_id)
+        resolved_writer_identity = str(
+            writer_identity
+            or (f'pplx-embed-v2-late-0.6b:{cached_rev[:12]}' if cached_rev else 'pplx-embed-v2-late-0.6b:unloaded-empty')
+        )
+        resolved_encode_fn = default_deterministic_text_encoder(key_dim=128, value_dim=256)
+        hkb_encoder_meta = {
+            'backend': 'pplx-block-encoder-deferred-empty',
+            'writer_identity': resolved_writer_identity,
+            'model_id': pplx_model_id,
+            'revision': cached_rev,
+        }
     overlay = TransactionalKBOverlay(
         parent_kb=None,
         admission=admission,
-        writer_identity='evolve-stage-a-trigram-v1',
-        encode_fn=default_deterministic_text_encoder(key_dim=128, value_dim=256),
+        writer_identity=resolved_writer_identity,
+        encode_fn=resolved_encode_fn,
         allow_shared_scope_writes=True,
         require_task_ids=False,
         work_dir=out_dir,
     )
     try:
-        for entry in best_entries.values():
-            if entry['uses'] >= 2 and entry['observed_lift'] < min_kb_lift_for_overlay:
-                counts['hkb_skipped_negative_lift'] += 1
-                continue
+        for entry in eligible_overlay_entries:
             overlay.curate(
                 action='ADD_NEW',
                 scope=entry['scope'],
@@ -494,6 +767,8 @@ def build_evolve_adaptation_artifacts(
         'out_dir': str(out_dir),
         'exclusion_sources': excl_sources,
         'exclusion_count': len(excluded),
+        'hkb_writer_identity': resolved_writer_identity,
+        'hkb_encoder': hkb_encoder_meta,
         'counts': counts,
         'adaptation_priors': priors_payload,
     }
@@ -510,6 +785,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--manifest', action='append', default=[], help='Held-out manifest.json path(s)')
     parser.add_argument('--exclusions', action='append', type=Path, default=[], help='Additional exclusions.json path(s)')
     parser.add_argument('--sync-priors-to', action='append', type=Path, default=[], help='Domain dir(s) to receive .natlang/adaptation-priors.json')
+    parser.add_argument(
+        '--encoder-mode',
+        choices=('auto', 'neural', 'pplx', 'position-memory', 'trigram'),
+        default='auto',
+        help='HKB overlay writer backend (default: auto -> real neural PPLXBlockEncoder / Position-Memory writer)',
+    )
+    parser.add_argument(
+        '--test-trigram-encoder',
+        action='store_true',
+        help='Explicitly opt into the toy deterministic trigram encoder for offline unit tests only',
+    )
+    parser.add_argument('--pplx-model-id', default=DEFAULT_PPLX_MODEL_ID, help='HF model id for PPLXBlockEncoder')
+    parser.add_argument('--pplx-revision', default=None, help='Pinned HF revision SHA for PPLXBlockEncoder (auto-discovered from local HF cache when omitted)')
+    parser.add_argument('--warmstart-dir', type=Path, default=None, help='Optional hindsight-kb warmstart directory containing writer_H.pt')
+    parser.add_argument('--writer-checkpoint', type=Path, default=None, help='Optional trained Position-Memory / HKB writer checkpoint (.pt or dir)')
+    parser.add_argument('--encoder-device', default='auto', help='Device for neural HKB writer (auto, cpu, cuda)')
     args = parser.parse_args(argv)
 
     summary = build_evolve_adaptation_artifacts(
@@ -518,6 +809,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         manifest_paths=args.manifest,
         exclusion_paths=args.exclusions,
         sync_priors_to=args.sync_priors_to,
+        encoder_mode=args.encoder_mode,
+        test_trigram_encoder=args.test_trigram_encoder,
+        pplx_model_id=args.pplx_model_id,
+        pplx_revision=args.pplx_revision,
+        warmstart_dir=args.warmstart_dir,
+        writer_checkpoint=args.writer_checkpoint,
+        encoder_device=args.encoder_device,
     )
     print(json.dumps(summary, indent=2))
     return 0

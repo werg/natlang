@@ -27,6 +27,12 @@ import {
 } from '../tune/decision-compile.js';
 import { tuneProgram, type TuneOptions, type TuneReport } from '../tune/pipeline.js';
 import { readRelease, releaseFile } from '../adaptation/weights/release.js';
+import {
+  wrapDriverWithPackageMoERouting,
+  type PackageAdapterEntry,
+  type PackageMoERoute,
+  type SoftPromptConfig,
+} from '../calls/moe-routing.js';
 import type { TeachingMethod, TeachingStudent } from './teaching.js';
 
 export type MemoryProbeMethodOptions = {
@@ -471,6 +477,118 @@ export function createStructuralRefactorMethod(options: StructuralRefactorMethod
   };
 }
 
+export type WeightFitAdapterOutcome = {
+  /** Package ID bound to the fitted adapter (defaults to `'default'`). */
+  packageId?: string;
+  /** Fitted adapter handle(s) attached per request via `request.adapters`. */
+  adapters: readonly PackageAdapterEntry[];
+  /** Optional trained soft prompts reachable cleanly via API/package config (no env vars). */
+  softPrompts?: SoftPromptConfig;
+  /** Optional site IDs routed to this package's adapter. */
+  sites?: readonly string[];
+  /** Optional release digest identifying this weight fit. */
+  releaseDigest?: string;
+  /** Optional evaluation weights handle (when backed by a native `natlang.adapters/v1` release). */
+  weights?: TeachingStudent['weights'];
+  /** Optional custom driver replacing `baseStudent` (otherwise `baseStudent` is wrapped with per-call MoE routing). */
+  driver?: ModelDriver;
+  close?: () => Promise<void>;
+  meta?: Readonly<Record<string, unknown>>;
+};
+
+export type WeightFitMethodOptions = {
+  identity?: string;
+  interventionKind?: 'adapter' | 'soft-prompt';
+  baseStudent: ModelDriver;
+  baseIdentity: ExecutorIdentity;
+  /** Full native tuning options (`ts-host/src/tune/pipeline.ts`), used when no custom `fitAdapter` is supplied. */
+  tuneOptions?: TuneOptions;
+  /** Optional override runner for `tuneOptions` (defaults to `tuneProgram`). */
+  runTune?: (opts: TuneOptions) => Promise<TuneReport>;
+  /** Custom or sleep-compiler weight-fitting callback producing per-package adapters and/or soft prompts. */
+  fitAdapter?: (data: Parameters<TeachingMethod['fit']>[0]) => Promise<WeightFitAdapterOutcome>;
+  /** Optional default package routes merged alongside the fitted adapter. */
+  existingRoutes?: readonly PackageMoERoute[];
+};
+
+/**
+ * First-class weight-fitting method for `teach()`, `adapt()`, and `supervise`.
+ *
+ * Bridges EITHER:
+ *  - `tuneOptions` (`ts-host/src/tune/pipeline.ts` full native LoRA / soft-prompt build), OR
+ *  - `fitAdapter` (fast per-package LoRA / meta-bank / soft-prompt fit attached via per-call MoE routing).
+ */
+export function createWeightFitMethod(options: WeightFitMethodOptions): TeachingMethod {
+  const kind = options.interventionKind ?? 'adapter';
+  if (options.tuneOptions && !options.fitAdapter) {
+    return createNativeTuneMethod({
+      identity: options.identity ?? `natlang.method.weight-fit.${kind}/v1`,
+      interventionKind: kind,
+      tuneOptions: options.tuneOptions,
+      runTune: options.runTune,
+    });
+  }
+  return {
+    identity: options.identity ?? `natlang.method.weight-fit.${kind}/v1`,
+    interventionKind: kind,
+    async fit(data): Promise<TeachingStudent> {
+      if (!options.fitAdapter) {
+        throw new Error(
+          'Weight fitting requires either `tuneOptions` (native LoRA/soft-prompt build) or a `fitAdapter` callback.',
+        );
+      }
+      const outcome = await options.fitAdapter(data);
+      const packageId = outcome.packageId?.trim() || 'default';
+      if (!outcome.adapters.length && !outcome.softPrompts && !outcome.driver) {
+        throw new Error('Weight fit produced neither adapters, soft prompts, nor a fitted driver.');
+      }
+      const route: PackageMoERoute = {
+        packageId,
+        adapters: outcome.adapters,
+        ...(outcome.softPrompts ? { softPrompts: outcome.softPrompts } : {}),
+        ...(outcome.sites?.length ? { sites: outcome.sites } : {}),
+      };
+      const driver =
+        outcome.driver ??
+        wrapDriverWithPackageMoERouting(options.baseStudent, {
+          routes: [...(options.existingRoutes ?? []), route],
+          defaultPackageId: packageId,
+          ...(outcome.softPrompts ? { softPrompts: outcome.softPrompts } : {}),
+        });
+      const digest =
+        outcome.releaseDigest?.trim() ||
+        fingerprint({
+          method: 'weight-fit',
+          packageId,
+          adapters: outcome.adapters,
+          softPrompts: outcome.softPrompts ?? null,
+          corrections: data.corrections.length,
+        });
+      return {
+        driver,
+        ...(outcome.weights ? { weights: outcome.weights } : {}),
+        identity: {
+          id: `${options.baseIdentity.id}+weights:${digest.slice(0, 16)}`,
+          configuration: {
+            ...options.baseIdentity.configuration,
+            weightFitDigest: digest,
+            packageId,
+            adapters: outcome.adapters.map((a) => ({ id: a.id, scale: a.scale ?? 1.0 })),
+            ...(outcome.softPrompts ? { hasSoftPrompts: true } : {}),
+          },
+        },
+        ...(outcome.close ? { close: outcome.close } : {}),
+        meta: {
+          packageId,
+          releaseDigest: digest,
+          adapters: outcome.adapters,
+          ...(outcome.meta ?? {}),
+        },
+      };
+    },
+  };
+}
+
 /**
  * Convenience builder that wires any subset of the unified Solve-Absorb-Compress silos into a
  * `methods` map ready for `teach()` or `adapt()`.
@@ -478,6 +596,7 @@ export function createStructuralRefactorMethod(options: StructuralRefactorMethod
 export function createBuiltInTeachingMethods(config: {
   memoryProbe?: MemoryProbeMethodOptions;
   nativeTune?: NativeTuneMethodOptions;
+  weightFit?: WeightFitMethodOptions;
   decisionCompile?: DecisionCompileMethodOptions;
   crispPromote?: CrispPromoteMethodOptions<any, any>;
   structuralRefactor?: StructuralRefactorMethodOptions;
@@ -485,7 +604,14 @@ export function createBuiltInTeachingMethods(config: {
   const out: Record<string, TeachingMethod> = {};
   if (config.memoryProbe) out['memory-probe'] = createMemoryProbeMethod(config.memoryProbe);
   if (config.structuralRefactor) out['structural-refactor'] = createStructuralRefactorMethod(config.structuralRefactor);
-  if (config.nativeTune) out['native-tune'] = createNativeTuneMethod(config.nativeTune);
+  if (config.nativeTune) {
+    out['native-tune'] = createNativeTuneMethod(config.nativeTune);
+    if (!config.weightFit) out['weight-fit'] = out['native-tune'];
+  }
+  if (config.weightFit) {
+    out['weight-fit'] = createWeightFitMethod(config.weightFit);
+    if (!out['native-tune']) out['native-tune'] = out['weight-fit'];
+  }
   if (config.decisionCompile) out['decision-compile'] = createDecisionCompileMethod(config.decisionCompile);
   if (config.crispPromote) out['crisp-promote'] = createCrispPromoteMethod(config.crispPromote);
   return out;
