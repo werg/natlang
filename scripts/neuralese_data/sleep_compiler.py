@@ -2085,7 +2085,6 @@ def _build_ledgered_lora_train_command(
 ) -> list[str]:
     unit_suffix = dataset_sha256[:8]
     safe_pkg = ''.join(ch if (ch.isalnum() or ch == '-') else '-' for ch in pkg.lower()).strip('-') or 'pkg'
-    unit_name = f'sleep-lora-{safe_pkg}-{unit_suffix}-{uuid.uuid4().hex[:6]}'
     work_root = scratch_dir or weights_dir
     adapter_out = work_root / 'adapter'
     factors_out = work_root / 'factors'
@@ -2094,6 +2093,9 @@ def _build_ledgered_lora_train_command(
     # overflows a 42 GiB ledger unit and triggers SIGTERM), and skip compiler_joint during
     # --factors-only package LoRA builds since bottleneck weights are discarded anyway (~4x faster).
     activation_gb = round(max(8.0, min(28.0, float(budget_gb) * 0.50)), 1)
+    # Scope the ledger family by the bounded activation recipe so historical unbounded-memory peaks
+    # do not poison admission after tightening --activation-gb / --no-compiler-joint.
+    unit_name = f'sleep-lora-a{int(round(activation_gb))}g-{safe_pkg}-{unit_suffix}-{uuid.uuid4().hex[:6]}'
     cmd: list[str] = [
         python_bin,
         str(REPO_ROOT / 'scripts' / 'memory_ledger.py'),
