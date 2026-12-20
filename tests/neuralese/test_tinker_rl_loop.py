@@ -2140,3 +2140,65 @@ def test_tinker_sampling_proxy_auto_refreshes_after_consecutive_timeouts():
     assert len(res3['results'][0]['log_probs']) == 2
 
 
+def test_wait_for_tinker_sampler_ready_backs_off_until_probe_succeeds():
+    created_clients: list[object] = []
+    sleeps: list[float] = []
+    now = [0.0]
+
+    def _monotonic() -> float:
+        return now[0]
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    def _create() -> object:
+        c = object()
+        created_clients.append(c)
+        return c
+
+    calls = [0]
+
+    def _probe(client: object, timeout_s: float) -> None:
+        calls[0] += 1
+        assert timeout_s == 5.0
+        if calls[0] < 3:
+            raise TimeoutError('upstream tinker outage')
+
+    ready = trl._wait_for_tinker_sampler_ready(
+        _create,
+        max_wait_s=100.0,
+        probe_timeout_s=5.0,
+        initial_backoff_s=10.0,
+        max_backoff_s=30.0,
+        sleep_fn=_sleep,
+        monotonic_fn=_monotonic,
+        probe_fn=_probe,
+    )
+    assert ready is created_clients[-1]
+    assert len(created_clients) == 3
+    assert sleeps == [10.0, 20.0]
+
+    # When deadline expires before recovery, returns None cleanly without looping forever.
+    sleeps2: list[float] = []
+    now2 = [0.0]
+
+    def _sleep2(sec: float) -> None:
+        sleeps2.append(sec)
+        now2[0] += sec
+
+    never = trl._wait_for_tinker_sampler_ready(
+        lambda: object(),
+        max_wait_s=25.0,
+        probe_timeout_s=5.0,
+        initial_backoff_s=10.0,
+        max_backoff_s=30.0,
+        sleep_fn=_sleep2,
+        monotonic_fn=lambda: now2[0],
+        probe_fn=lambda _c, _t: (_ for _ in ()).throw(TimeoutError('still down')),
+    )
+    assert never is None
+    assert sleeps2 == [10.0, 15.0]
+
+
+

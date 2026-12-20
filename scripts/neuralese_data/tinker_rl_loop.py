@@ -764,6 +764,77 @@ def _executor_tags(source: Mapping[str, Any]) -> dict[str, str]:
     return {k: str(source[k]) for k in ('executor_case_id', 'executor_split') if source.get(k) is not None}
 
 
+def _wait_for_tinker_sampler_ready(
+    create_client_fn: Callable[[], Any],
+    *,
+    max_wait_s: float = 1800.0,
+    probe_timeout_s: float = 20.0,
+    initial_backoff_s: float = 15.0,
+    max_backoff_s: float = 120.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    probe_fn: Callable[[Any, float], Any] | None = None,
+) -> Any | None:
+    """Wait until a fresh Tinker SamplingClient answers a minimal 1-token probe, with bounded backoff.
+
+    Prevents spinning up 16 Docker/episode workers repeatedly into an upstream Tinker outage.
+    Returns the verified working ``SamplingClient``, or ``None`` if ``max_wait_s`` elapses.
+    """
+    def _default_probe(client: Any, timeout_s: float) -> Any:
+        import tinker
+
+        mi = tinker.ModelInput.from_ints([1, 2, 3])
+        fut = client.sample(
+            mi,
+            num_samples=1,
+            sampling_params=tinker.types.SamplingParams(max_tokens=1, temperature=0.0),
+        )
+        fut_getter = getattr(fut, 'future', None)
+        wait_target = fut_getter() if callable(fut_getter) else fut
+        if hasattr(wait_target, 'result'):
+            return wait_target.result(timeout=timeout_s)
+        return wait_target
+
+    run_probe = probe_fn or _default_probe
+    deadline = monotonic_fn() + max(0.0, float(max_wait_s))
+    backoff = max(0.0, float(initial_backoff_s))
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            created = create_client_fn()
+            client = created.result() if hasattr(created, 'result') else created
+            run_probe(client, float(probe_timeout_s))
+            print(
+                json.dumps(
+                    {'event': 'tinker_sampler_probe_ready', 'attempt': attempt},
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            return client
+        except Exception as exc:
+            remaining = deadline - monotonic_fn()
+            print(
+                json.dumps(
+                    {
+                        'event': 'tinker_sampler_probe_waiting',
+                        'attempt': attempt,
+                        'error': f'{type(exc).__name__}: {exc}',
+                        'remaining_s': round(max(0.0, remaining), 1),
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            if remaining <= 0.0:
+                return None
+            wait_now = min(backoff, remaining)
+            if wait_now > 0.0:
+                sleep_fn(wait_now)
+            backoff = min(float(max_backoff_s), max(backoff * 2.0, 1.0))
+
+
 class TinkerSamplingProxy:
     """Thread-safe local ``127.0.0.1`` OpenAI chat proxy recording exact Tinker token IDs & logprobs per episode.
 
@@ -5281,7 +5352,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 )
 
             task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
-            max_attempts = 1 if bool(getattr(args, 'no_retry_empty_step', False)) else 2
+            max_attempts = 1 if bool(getattr(args, 'no_retry_empty_step', False)) else 4
             for attempt in range(max_attempts):
                 all_turns = []
                 all_eps = []
@@ -5294,11 +5365,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 print(json.dumps({
                     'event': 'tinker_empty_step_retry',
                     'step': step,
+                    'attempt': attempt + 1,
+                    'max_attempts': max_attempts,
                     'sampler_path': cur_sampler_path,
                 }, sort_keys=True), flush=True)
-                time.sleep(10.0)
-                refreshed_fut = tinker.ServiceClient().create_sampling_client(model_path=cur_sampler_path)
-                refreshed = refreshed_fut.result() if hasattr(refreshed_fut, 'result') else refreshed_fut
+                refreshed = _wait_for_tinker_sampler_ready(
+                    lambda: tinker.ServiceClient().create_sampling_client(model_path=cur_sampler_path),
+                    max_wait_s=1800.0,
+                    probe_timeout_s=20.0,
+                    initial_backoff_s=15.0,
+                    max_backoff_s=120.0,
+                )
+                if refreshed is None:
+                    break
                 proxy.set_sampling_client(refreshed, model_label=cur_sampler_path)
 
             if not all_turns:
