@@ -10,3 +10,6 @@
 
 <!-- kb:kb_cf860cc6ba14 -->
 - **[pkg:lang-python | lift=0.50]** Plot pre-computed histogram data using Matplotlib: creating a histogram visualization from bin centers and counts requires a working Matplotlib interpreter before saving the figure as PNG. Check python3 -c "import matplotlib" and existing virtualenvs/local wheels. Try pip install matplotlib only once; DNS failure is not repaired by --user. If no working interpreter or local dependency exists, report execution blocked, but still write the complete script with bin edges, bars, labels and title. Never repeat missing-image reads or fabricate output.
+
+<!-- kb:kb_d5b565693b88 -->
+- **[pkg:lang-python | lift=0.50]** Python stdout buffering with tee: use python3 -u client.py | tee logfile for the command solution; use print(..., flush=True) on every print for the code solution. Pipes normally block-buffer stdout; tee cannot flush the producer. PYTHONUNBUFFERED=1 is another option. flush is not a valid reconfigure or TextIOWrapper keyword; reconfigure(line_buffering=True) is valid. Test a bounded run and inspect both captured output and logfile.
