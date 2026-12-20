@@ -1,0 +1,38 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-dev-git",
+  "version": "0.1.0",
+  "description": "Git repository inspection, history rewriting, branching, merging, submodules, and patch hygiene.",
+  "include": [
+    "SKILL.md",
+    "planGitOperation.nl"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "localize-fault",
+      "recover-workspace",
+      "verify-preserved-behavior"
+    ],
+    "matches": {
+      "files": [
+        ".gitmodules",
+        ".gitignore",
+        ".gitattributes"
+      ],
+      "extensions": [],
+      "tags": [
+        "git",
+        "branch",
+        "rebase",
+        "merge",
+        "commit",
+        "submodule",
+        "diff",
+        "patch"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

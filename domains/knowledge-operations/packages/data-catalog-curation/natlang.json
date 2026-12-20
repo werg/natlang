@@ -1,0 +1,37 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "kops-catalog-curation",
+  "version": "0.1.0",
+  "description": "Catalog record normalization, SKU/unit standardization, schema validation, deduplication, and entity matching.",
+  "include": [
+    "SKILL.md",
+    "normalizeCatalogRecord.nl"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "extract-structured-facts",
+      "verify-exact-arithmetic",
+      "resist-untrusted-text",
+      "produce-audited-decision"
+    ],
+    "matches": {
+      "files": [],
+      "extensions": [
+        ".json",
+        ".csv"
+      ],
+      "tags": [
+        "catalog",
+        "catalog_clean",
+        "sku",
+        "entity-matching",
+        "dedup",
+        "normalization",
+        "data-cleaning"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

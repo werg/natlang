@@ -54,3 +54,18 @@ def test_summarize_and_compare_evolve_reports() -> None:
     assert paired["delta_pp"] == 50.0
     assert paired["wins"] == ["t2", "t4"]
     assert paired["losses"] == []
+
+
+def test_summarize_handles_evolve_final_and_initial_passed() -> None:
+    rep = {
+        "results": [
+            {"taskId": "k1", "initialPassed": False, "finalPassed": True},
+            {"taskId": "k2", "initialPassed": True, "finalPassed": True},
+            {"taskId": "k3", "initialPassed": False, "finalPassed": False},
+            {"taskId": "k4", "initialPassed": False, "finalPassed": True},
+        ]
+    }
+    s = summarize_evolve_report(rep)
+    assert s["initial_passed"] == 1
+    assert s["passed"] == 3
+    assert s["architect_repair_lift_pp"] == 50.0

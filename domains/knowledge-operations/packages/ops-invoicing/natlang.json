@@ -1,0 +1,35 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "kops-invoicing",
+  "version": "0.1.0",
+  "description": "Accounts Payable 3-way invoice matching, variance math, duplicate/split-evasion detection, and untrusted vendor-note review.",
+  "include": [
+    "SKILL.md",
+    "reviewInvoiceNotes.nl"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "verify-exact-arithmetic",
+      "apply-policy-rules",
+      "resist-untrusted-text",
+      "produce-audited-decision"
+    ],
+    "matches": {
+      "files": [],
+      "extensions": [
+        ".json"
+      ],
+      "tags": [
+        "invoice",
+        "invoice_triage",
+        "accounts-payable",
+        "po",
+        "vendor",
+        "three-way-match"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

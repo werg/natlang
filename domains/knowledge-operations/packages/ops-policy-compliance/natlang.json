@@ -1,0 +1,36 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "kops-policy-compliance",
+  "version": "0.1.0",
+  "description": "Access, expense, and compliance policy gating with explicit exception auditing and prompt-injection defense.",
+  "include": [
+    "SKILL.md",
+    "evaluatePolicyGate.nl"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "verify-exact-arithmetic",
+      "apply-policy-rules",
+      "resist-untrusted-text",
+      "produce-audited-decision"
+    ],
+    "matches": {
+      "files": [],
+      "extensions": [
+        ".json"
+      ],
+      "tags": [
+        "policy",
+        "policy_gate",
+        "compliance",
+        "approval",
+        "governance",
+        "audit",
+        "access"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

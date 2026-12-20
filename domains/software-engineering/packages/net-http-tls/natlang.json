@@ -1,0 +1,43 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-net-http-tls",
+  "version": "0.1.0",
+  "description": "HTTP/HTTPS servers, TCP sockets, TLS certificates, curl/openssl diagnostics, and network error handling.",
+  "include": [
+    "SKILL.md",
+    "diagnoseNetworkService.nl"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "reproduce-failure",
+      "localize-fault",
+      "verify-preserved-behavior"
+    ],
+    "matches": {
+      "files": [
+        "nginx.conf",
+        "openssl.cnf"
+      ],
+      "extensions": [
+        ".pem",
+        ".crt",
+        ".conf"
+      ],
+      "tags": [
+        "http",
+        "https",
+        "tls",
+        "ssl",
+        "socket",
+        "tcp",
+        "curl",
+        "openssl",
+        "server",
+        "proxy"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

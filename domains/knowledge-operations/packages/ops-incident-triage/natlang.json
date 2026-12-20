@@ -1,0 +1,36 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "kops-incident-triage",
+  "version": "0.1.0",
+  "description": "Operational incident severity classification, SLA escalation, dependency impact analysis, and noisy-alert deduplication.",
+  "include": [
+    "SKILL.md",
+    "triageIncident.nl"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "extract-structured-facts",
+      "apply-policy-rules",
+      "resist-untrusted-text",
+      "produce-audited-decision"
+    ],
+    "matches": {
+      "files": [],
+      "extensions": [
+        ".json"
+      ],
+      "tags": [
+        "incident",
+        "incident_triage",
+        "sla",
+        "pager",
+        "alert",
+        "severity",
+        "sre"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

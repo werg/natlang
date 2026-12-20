@@ -1,0 +1,39 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-lang-bash",
+  "version": "0.1.0",
+  "description": "Shell scripting, POSIX/Bash quoting, process pools, pipes, awk/sed, and CLI diagnostics.",
+  "include": [
+    "SKILL.md",
+    "verifyShellScript.nl"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "reproduce-failure",
+      "minimal-patch",
+      "verify-preserved-behavior"
+    ],
+    "matches": {
+      "files": [
+        "Makefile"
+      ],
+      "extensions": [
+        ".sh",
+        ".bash",
+        ".awk"
+      ],
+      "tags": [
+        "bash",
+        "shell",
+        "sh",
+        "awk",
+        "sed",
+        "cli",
+        "posix"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

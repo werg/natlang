@@ -1,0 +1,48 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-build-c-cpp",
+  "version": "0.1.0",
+  "description": "C/C++ compilation, CMake/Make builds, header/linker diagnostics, memory safety, and binary verification.",
+  "include": [
+    "SKILL.md",
+    "diagnoseNativeBuild.nl"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "reproduce-failure",
+      "localize-fault",
+      "minimal-patch",
+      "verify-preserved-behavior"
+    ],
+    "matches": {
+      "files": [
+        "CMakeLists.txt",
+        "Makefile",
+        "meson.build"
+      ],
+      "extensions": [
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hpp"
+      ],
+      "tags": [
+        "c",
+        "cpp",
+        "c++",
+        "gcc",
+        "g++",
+        "clang",
+        "cmake",
+        "make",
+        "linker",
+        "binary"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

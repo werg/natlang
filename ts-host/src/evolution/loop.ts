@@ -33,7 +33,7 @@ import {
 } from '../environments/index.js';
 import { checkProject } from '../compiler/node-project.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
-import { openProjectKb, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
+import { isTaskDiaryNoise, openProjectKb, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
 import {
   discoverDomainPackages,
   loadCapabilityGraph,
@@ -340,6 +340,18 @@ export async function preflightDomainTask(
   }
 }
 
+const TRIVIAL_EXPLORATION_CMD_RE =
+  /^(?:ls|ll|la|pwd|cat|head|tail|echo|printf|uname|find|cd|tree|file|wc|which|type|stat|env|id|whoami|grep|rg|du|df|date|true)\b/;
+
+function isSubstantiveReusableCommand(cmd: string): boolean {
+  const parts = cmd
+    .split(/\s*(?:&&|\|\||;)\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (!parts.length) return false;
+  return parts.some((p) => !TRIVIAL_EXPLORATION_CMD_RE.test(p));
+}
+
 function extractSuccessKbLesson(options: {
   task: DomainTaskSpec;
   mountedPackages: readonly string[];
@@ -354,26 +366,31 @@ function extractSuccessKbLesson(options: {
     if (rec.ok !== true) continue;
     if (rec.tool === 'env.exec' && rec.args && typeof rec.args === 'object') {
       const cmd = String((rec.args as { command?: unknown }).command ?? '').trim().replace(/\s+/g, ' ');
-      if (cmd.length >= 6 && cmd.length <= 160 && !cmd.includes('\n')) {
-        // Strip transient paths/tokens that are overly task-specific.
-        const cleaned = cmd.replace(/\/tmp\/[^\s'"]+/g, '<tmp>');
+      if (cmd.length >= 10 && cmd.length <= 160 && !cmd.includes('\n') && isSubstantiveReusableCommand(cmd)) {
+        const cleaned = cmd
+          .replace(/\/tmp\/[^\s'"]+/g, '<tmp>')
+          .replace(/\/app\/task_file\/[^\s'"]+/g, '<task-file>');
         if (!okCommands.includes(cleaned)) okCommands.push(cleaned);
       }
     }
   }
-  const summary = String(options.summary ?? '').trim().replace(/\s+/g, ' ');
-  if (!okCommands.length && summary.length < 40) return null;
+  const rawSummary = String(options.summary ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/\/app\/task_file\/[^\s'"]+/g, '<task-file>');
+  // Require substantive reusable engineering signal; never dump raw exploration command diaries into the KB.
+  if (rawSummary.length < 70 || (!okCommands.length && rawSummary.length < 110)) return null;
 
-  // Pick a concise topic title from the task prompt's first sentence (keywords for retrieval).
   const firstLine = options.task.prompt
     .split(/[\n.!?]/)
     .map((s) => s.trim())
     .find((s) => s.length >= 16);
-  const topic = (firstLine ?? options.task.taskFamily ?? options.task.domain).slice(0, 140);
-  const cmdPart = okCommands.length ? ` Working commands: ${okCommands.slice(0, 3).join(' ; ')}.` : '';
-  const summaryPart = summary ? ` Summary: ${summary.slice(0, 200)}` : '';
-  const text = `${topic}.${cmdPart}${summaryPart}`.trim().slice(0, 560);
-  if (text.length < 50) return null;
+  const topic = (firstLine ?? options.task.taskFamily ?? options.task.domain)
+    .replace(/^#+\s*task\s*:\s*/i, '')
+    .slice(0, 120);
+  const cmdPart = okCommands.length ? ` Pattern: ${okCommands.slice(0, 2).join(' ; ')}.` : '';
+  const text = `${topic} — ${rawSummary.slice(0, 260)}${cmdPart}`.trim().slice(0, 520);
+  if (text.length < 70 || isTaskDiaryNoise(text)) return null;
 
   const primaryPkg = options.mountedPackages.find((p) => p !== 'platform-linux-docker') ?? options.mountedPackages[0];
   const scope = (primaryPkg ? `pkg:${primaryPkg}` : `domain:${options.task.domain}`) as ExperienceScope;
@@ -1275,21 +1292,68 @@ export function consolidateDomainWorkspace(
     ...packages.map((p) => ({ name: `pkg:${p.id}`, dir: p.root, skillPath: p.skillPath ?? join(p.root, 'SKILL.md') })),
   ];
 
+  const validPackageIds = packages.map((p) => p.id);
+  const pkgSkillById = new Map<string, string>(
+    packages.map((p) => [p.id, p.skillPath ?? join(p.root, 'SKILL.md')]),
+  );
+  const domainFallbackScope = options.domain
+    ? (`domain:${options.domain}` as ExperienceScope)
+    : undefined;
+
   for (const target of targets) {
     if (!existsSync(target.dir)) continue;
     const kb = openProjectKb(target.dir);
+    const minUses = options.minUses ?? 2;
+    const minLift = options.minLift ?? 0.05;
+    const maxLift = options.maxLiftToPrune ?? -0.05;
+
+    // Compact first: deduplicate near-identical entries, drop raw task-diary noise, and re-home phantom scopes.
+    const compactStats = kb.compact({
+      dropTaskDiaries: true,
+      pruneNegativeLift: false,
+      validPackages: target.name === 'domain-root' ? validPackageIds : undefined,
+      domainFallbackScope: target.name === 'domain-root' ? domainFallbackScope : undefined,
+    });
+    if (compactStats.droppedDiaries > 0 || compactStats.deduped > 0) {
+      pruned.push({
+        target: target.name,
+        removedCount: compactStats.droppedDiaries + compactStats.deduped,
+      });
+    }
+
     const entries = kb.list();
     if (!entries.length) continue;
 
-    const minUses = options.minUses ?? 2;
-    const minLift = options.minLift ?? 0.05;
-    const existingSkill = existsSync(target.skillPath) ? readFileSync(target.skillPath, 'utf8') : '';
-    const toGraduate = entries.filter(
-      (e) => e.uses >= minUses && e.observedLift >= minLift && !existingSkill.includes(`<!-- kb:${e.recordId} -->`),
-    );
+    // Only graduate substantive repair/guidance/doc or cross-task lessons (never raw single-task diaries),
+    // and route `pkg:<id>` lessons to their owning package's `SKILL.md` rather than dumping into domain root.
+    const toGraduate = entries
+      .filter(
+        (e) =>
+          e.uses >= minUses &&
+          e.observedLift >= minLift &&
+          !isTaskDiaryNoise(e.text) &&
+          (e.kind !== 'success' || e.taskIds.length >= 2),
+      )
+      .sort((a, b) => b.observedLift * Math.log2(b.uses + 1) - a.observedLift * Math.log2(a.uses + 1))
+      .slice(0, 6);
 
-    if (toGraduate.length) {
-      const additions = toGraduate.map(
+    const bySkillPath = new Map<string, { label: string; items: ProjectKbEntry[] }>();
+    for (const entry of toGraduate) {
+      const pkgId = entry.scope.startsWith('pkg:') ? entry.scope.slice('pkg:'.length) : undefined;
+      const destSkillPath = (pkgId && pkgSkillById.get(pkgId)) || target.skillPath;
+      const existingSkill = existsSync(destSkillPath) ? readFileSync(destSkillPath, 'utf8') : '';
+      if (existingSkill.includes(`<!-- kb:${entry.recordId} -->`)) continue;
+      const bucket = bySkillPath.get(destSkillPath) ?? {
+        label: pkgId && pkgSkillById.has(pkgId) ? `pkg:${pkgId}` : target.name,
+        items: [],
+      };
+      bucket.items.push(entry);
+      bySkillPath.set(destSkillPath, bucket);
+    }
+
+    for (const [skillPath, bucket] of bySkillPath) {
+      const existingSkill = existsSync(skillPath) ? readFileSync(skillPath, 'utf8') : '';
+      const additions = bucket.items.map(
         (e) => `\n<!-- kb:${e.recordId} -->\n- **[${e.scope} | lift=${e.observedLift.toFixed(2)}]** ${e.text}\n`,
       );
       const hasGraduatedHeader = existingSkill.includes('## Graduated Experience');
@@ -1297,11 +1361,11 @@ export function consolidateDomainWorkspace(
         ? hasGraduatedHeader
           ? `${existingSkill.trimEnd()}\n`
           : `${existingSkill.trimEnd()}\n\n## Graduated Experience\n`
-        : `# ${target.name} Playbook\n\n## Graduated Experience\n`;
-      mkdirSync(dirname(target.skillPath), { recursive: true });
-      writeFileSync(target.skillPath, `${header}${additions.join('')}`, 'utf8');
-      graduated.push({ target: target.name, count: toGraduate.length, skillPath: target.skillPath });
-      for (const entry of toGraduate) {
+        : `# ${bucket.label} Playbook\n\n## Graduated Experience\n`;
+      mkdirSync(dirname(skillPath), { recursive: true });
+      writeFileSync(skillPath, `${header}${additions.join('')}`, 'utf8');
+      graduated.push({ target: bucket.label, count: bucket.items.length, skillPath });
+      for (const entry of bucket.items) {
         options.exporter?.recordKbCuration({
           domain: options.domain ?? 'unknown',
           action: 'GRADUATE',
@@ -1312,13 +1376,12 @@ export function consolidateDomainWorkspace(
           text: entry.text,
           uses: entry.uses,
           observedLift: entry.observedLift,
-          reason: `Graduated to ${target.skillPath}`,
+          reason: `Graduated to ${skillPath}`,
         });
       }
     }
 
     if (options.prune) {
-      const maxLift = options.maxLiftToPrune ?? -0.05;
       const toPrune = kb.list().filter((e) => e.uses >= minUses && e.observedLift <= maxLift);
       if (toPrune.length) {
         for (const entry of toPrune) {

@@ -59,6 +59,7 @@ def summarize_evolve_report(report: dict[str, Any], task_difficulties: dict[str,
     diff_map = task_difficulties or {}
     results = report.get("taskResults") or report.get("results") or report.get("tasks") or []
     passed = 0
+    initial_passed = 0
     total = 0
     by_diff: dict[str, dict[str, int]] = {}
     failures: Counter[str] = Counter()
@@ -71,11 +72,19 @@ def summarize_evolve_report(report: dict[str, Any], task_difficulties: dict[str,
         if not isinstance(row, dict):
             continue
         tid = str(row.get("taskId") or row.get("task_id") or row.get("id") or f"task_{total}")
-        ok = bool(row.get("passed") or row.get("success") or row.get("status") == "passed")
+        if "finalPassed" in row:
+            ok = bool(row.get("finalPassed"))
+        elif "passed" in row:
+            ok = bool(row.get("passed"))
+        else:
+            ok = bool(row.get("success") or row.get("status") == "passed")
+        init_ok = bool(row["initialPassed"]) if "initialPassed" in row else ok
         total += 1
         per_task[tid] = ok
         if ok:
             passed += 1
+        if init_ok:
+            initial_passed += 1
         diff = str(row.get("difficulty") or diff_map.get(tid) or "unspecified").lower()
         bucket = by_diff.setdefault(diff, {"passed": 0, "total": 0})
         bucket["total"] += 1
@@ -114,8 +123,11 @@ def summarize_evolve_report(report: dict[str, Any], task_difficulties: dict[str,
     }
     return {
         "passed": passed,
+        "initial_passed": initial_passed,
         "total": total,
         "pass_rate": round(passed / max(1, total), 4),
+        "initial_pass_rate": round(initial_passed / max(1, total), 4),
+        "architect_repair_lift_pp": round(100.0 * (passed - initial_passed) / max(1, total), 2),
         "wilson_95_ci": [round(lo, 4), round(hi, 4)],
         "by_difficulty": by_diff_rates,
         "mean_tokens_per_episode": round(total_tokens / max(1, total), 1),
@@ -184,10 +196,10 @@ def materialize_stratified_holdout(
     merged_tasks: list[dict[str, Any]] = []
     seen_local: set[str] = set()
     specs = (
-        ("medium", medium_count, 13107, 7, 1200),
-        ("hard", hard_count, 2003, 13, 6000),
+        ("medium", medium_count, 10000, 1, 5000, medium_count * 6),
+        ("hard", hard_count, 0, 1, 15000, hard_count * 8),
     )
-    for diff, target_n, offset, stride, scan_n in specs:
+    for diff, target_n, offset, stride, scan_n, fetch_n in specs:
         sub_out = out_dir / f"raw_{diff}.json"
         cmd = [
             py,
@@ -206,7 +218,7 @@ def materialize_stratified_holdout(
             "--stride",
             str(stride),
             "--count",
-            str(target_n * 2),
+            str(fetch_n),
             "--min-difficulty",
             diff,
             "--scan-count",

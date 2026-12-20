@@ -1,0 +1,20 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "domain-knowledge-operations",
+  "version": "0.1.0",
+  "description": "Living general knowledge-work and operations superagent kernel with composable invoicing, incident triage, policy compliance, and catalog curation packages.",
+  "include": [
+    "kernel",
+    "packages"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "extract-structured-facts",
+      "verify-exact-arithmetic",
+      "apply-policy-rules",
+      "resist-untrusted-text",
+      "produce-audited-decision"
+    ]
+  }
+}

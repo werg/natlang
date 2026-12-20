@@ -559,3 +559,71 @@ kb.add({ action: "REPLACE", targetRecordId: r.recordId, scope: "domain:software-
     rmSync(cand, { recursive: true, force: true });
   }
 });
+
+test('ProjectKbStore.curate deduplicates ADD and compact drops task diaries, prunes negative lift, and re-homes phantom scopes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'natlang-kb-compact-'));
+  try {
+    const kb = openProjectKb(dir);
+    kb.curate({
+      action: 'ADD',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'Use pytest -q --tb=short with explicit PYTHONPATH when local package is not installed.',
+      taskIds: ['t1'],
+    });
+    // Exact duplicate ADD should merge taskIds rather than creating a second entry.
+    kb.curate({
+      action: 'ADD',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'Use pytest -q --tb=short with explicit PYTHONPATH when local package is not installed.',
+      taskIds: ['t2'],
+    });
+    kb.curate({
+      action: 'ADD',
+      scope: 'pkg:lang-python',
+      kind: 'success',
+      text: '# Task: Foo bar. Working commands: ls -la /app/task_file/ ; cat /app/task_file/a.txt.',
+      taskIds: ['t3'],
+    });
+    kb.curate({
+      action: 'ADD',
+      scope: 'pkg:phantom-pkg',
+      kind: 'repair',
+      text: 'Always bind loopback servers to 127.0.0.1 in containers.',
+      taskIds: ['t4'],
+    });
+    const bad = kb.curate({
+      action: 'ADD',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'Harmful bad suggestion that always breaks tests.',
+      taskIds: ['t5'],
+    });
+    kb.recordOutcomesBatch([
+      { recordId: bad.recordId, lift: -0.5 },
+      { recordId: bad.recordId, lift: -0.5 },
+    ]);
+
+    const res = kb.compact({
+      dropTaskDiaries: true,
+      pruneNegativeLift: true,
+      minUsesToPrune: 2,
+      maxLiftToPrune: -0.05,
+      validPackages: ['lang-python'],
+      domainFallbackScope: 'domain:software-engineering',
+    });
+    assert.equal(res.droppedDiaries, 1);
+    assert.equal(res.prunedNegative, 1);
+    assert.equal(res.rehomedPhantomScopes, 1);
+    const remaining = kb.list();
+    assert.equal(remaining.length, 2);
+    const pyEntry = remaining.find((e) => e.scope === 'pkg:lang-python');
+    assert.ok(pyEntry);
+    assert.deepEqual(pyEntry.taskIds.sort(), ['t1', 't2']);
+    assert.ok(remaining.some((e) => e.scope === 'domain:software-engineering'));
+    assert.ok(kb.historyDepth() <= 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

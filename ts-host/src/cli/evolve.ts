@@ -1,9 +1,11 @@
 /**
  * `natlang evolve`: inspect, route, preflight, consolidate, and run living domain-expert NatLang codebases.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { output, usageError } from './args.js';
+import { checkProject } from '../compiler/node-project.js';
 import {
   consolidateDomainWorkspace,
   createNatlangDomainArchitect,
@@ -18,7 +20,7 @@ import {
   type DomainTaskSpec,
   type QuickSanityCheckContext,
 } from '../evolution/index.js';
-import { retrieveFromProjectKbEntries } from '../memory/project-kb.js';
+import { openProjectKb, retrieveFromProjectKbEntries } from '../memory/project-kb.js';
 import {
   discoverDomainPackages,
   loadCapabilityGraph,
@@ -33,6 +35,7 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve route [DOMAIN_DIR] [--workspace DIR] [--domain NAME] [--tag TAG] [--text PROMPT] [--json]
   natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
   natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune] [--exclusions FILE] [--out DIR] [--json]
+  natlang evolve promote SOURCE_DOMAIN_DIR --into TARGET_DOMAIN_DIR [--exclusions FILE] [--json]
   natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect-profile NAME] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
@@ -597,9 +600,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         measuredSanityBaseline.set(task.id, true);
         sanityPackagesById.set(task.id, step.mountedPackages);
       }
+      const archConsolidateEvery = Math.max(2, Math.floor(consolidateEvery / 2));
       if (step.architectAdmitted) {
         admissionsSinceConsolidation++;
-        if (consolidator && admissionsSinceConsolidation >= consolidateEvery) {
+        if (consolidator && consolidateEvery > 0 && admissionsSinceConsolidation >= archConsolidateEvery) {
           admissionsSinceConsolidation = 0;
           const consReport = await runArchitecturalConsolidation({
             domainRoot,
@@ -623,6 +627,17 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       }
     }
     if (results.length > 0 && useArchitect) {
+      if (consolidator && admissionsSinceConsolidation > 0) {
+        admissionsSinceConsolidation = 0;
+        const consReport = await runArchitecturalConsolidation({
+          domainRoot,
+          domain: results[0]?.domain ?? 'unknown',
+          consolidator,
+          quickSanityCheck,
+          exporter,
+        });
+        consolidations.push(consReport);
+      }
       consolidateDomainWorkspace(domainRoot, {
         minUses: 2,
         minLift: 0.25,
@@ -721,5 +736,117 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     return 0;
   }
 
-  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, run, or salvage`);
+  if (sub === 'promote') {
+    const asJson = takeBool(args, '--json');
+    const intoFlag = takeFlag(args, '--into') ?? takeFlag(args, '--dir');
+    const exclusionsFile = takeFlag(args, '--exclusions');
+    const sourceArg = args.find((a) => !a.startsWith('-'));
+    if (!sourceArg || !intoFlag) {
+      throw usageError('natlang evolve promote SOURCE_DOMAIN_DIR --into TARGET_DOMAIN_DIR [--exclusions FILE] [--json]');
+    }
+    const sourceRoot = resolve(sourceArg);
+    const targetRoot = resolve(intoFlag);
+    if (!existsSync(sourceRoot) || !existsSync(targetRoot)) {
+      throw usageError(`Both source (${sourceRoot}) and target (${targetRoot}) domain directories must exist.`);
+    }
+    const excludedIds = resolveExclusions(targetRoot, exclusionsFile);
+
+    // Allowed living-codebase files only (blocks leaked task files like task_file/demo.py or root diary SKILL.md dumps).
+    const isAllowedDomainFile = (rel: string): boolean => {
+      if (rel === 'natlang.json') return true;
+      if (rel.startsWith('kernel/') && /\.(?:nl|ts|md|json)$/.test(rel)) return true;
+      if (rel.startsWith('packages/') && /\.(?:nl|ts|md|json)$/.test(rel)) return true;
+      return false;
+    };
+
+    const sourceFiles = listRelativeFiles(sourceRoot, 2000).filter(
+      (rel) => !rel.startsWith('.natlang/') && isAllowedDomainFile(rel),
+    );
+    const changedCodeFiles: string[] = [];
+    for (const rel of sourceFiles) {
+      const srcPath = join(sourceRoot, rel);
+      const dstPath = join(targetRoot, rel);
+      const srcBuf = readFileSync(srcPath);
+      const dstSame = existsSync(dstPath) && readFileSync(dstPath).equals(srcBuf);
+      if (!dstSame) changedCodeFiles.push(rel);
+    }
+
+    let codePromoted: string[] = [];
+    let codeRejectedReason: string | undefined;
+    if (changedCodeFiles.length > 0) {
+      const stageDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-promote-'));
+      try {
+        cpSync(targetRoot, stageDir, { recursive: true });
+        for (const rel of changedCodeFiles) {
+          const dst = join(stageDir, rel);
+          mkdirSync(dirname(dst), { recursive: true });
+          cpSync(join(sourceRoot, rel), dst);
+        }
+        discoverDomainPackages(stageDir);
+        const check = checkProject(stageDir);
+        if (check.diagnostics.some((d) => d.severity === 'error')) {
+          codeRejectedReason = check.diagnostics
+            .filter((d) => d.severity === 'error')
+            .slice(0, 5)
+            .map((d) => `${d.file ?? ''}: ${d.message}`)
+            .join('; ');
+        } else {
+          for (const rel of changedCodeFiles) {
+            const dst = join(targetRoot, rel);
+            mkdirSync(dirname(dst), { recursive: true });
+            cpSync(join(sourceRoot, rel), dst);
+          }
+          codePromoted = changedCodeFiles;
+        }
+      } catch (err) {
+        codeRejectedReason = err instanceof Error ? err.message : String(err);
+      } finally {
+        rmSync(stageDir, { recursive: true, force: true });
+      }
+    }
+
+    // Merge and compact KB (dropping task diaries, deduplicating, re-homing phantom scopes).
+    const srcKb = openProjectKb(sourceRoot);
+    const dstKb = openProjectKb(targetRoot);
+    const mergedKb = dstKb.mergeFrom(srcKb.list(), {
+      excludeTasks: [...excludedIds],
+      excludeSourceGroups: [...excludedIds],
+      reason: `evolve:promote:${sourceRoot}`,
+    });
+    const validPackages = discoverDomainPackages(targetRoot).map((p) => p.id);
+    const targetManifest = existsSync(join(targetRoot, 'natlang.json'))
+      ? (JSON.parse(readFileSync(join(targetRoot, 'natlang.json'), 'utf8')) as { name?: string })
+      : {};
+    const domainName = String(targetManifest.name ?? 'software-engineering').replace(/^@[^/]+\//, '');
+    const compacted = dstKb.compact({
+      dropTaskDiaries: true,
+      pruneNegativeLift: true,
+      minUsesToPrune: 2,
+      maxLiftToPrune: -0.05,
+      validPackages,
+      domainFallbackScope: `domain:${domainName}`,
+    });
+
+    const report = {
+      sourceRoot,
+      targetRoot,
+      codePromoted,
+      ...(codeRejectedReason ? { codeRejectedReason } : {}),
+      kbMerged: mergedKb,
+      kbCompacted: compacted,
+    };
+    if (asJson) {
+      output(JSON.stringify(report, null, 2), false);
+      return 0;
+    }
+    output(
+      `Promoted into ${targetRoot}: ${codePromoted.length} codebase files` +
+        (codeRejectedReason ? ` (code skipped: ${codeRejectedReason})` : '') +
+        `, KB +${mergedKb.added}/~${mergedKb.updated} -> ${compacted.afterCount} clean entries.`,
+      false,
+    );
+    return 0;
+  }
+
+  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, promote, run, or salvage`);
 }

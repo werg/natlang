@@ -115,8 +115,20 @@ export type GraduateSkillResult = {
   removedFromKb: boolean;
 };
 
-const MAX_HISTORY_SNAPSHOTS = 8;
+const MAX_HISTORY_SNAPSHOTS = 2;
 const DEFAULT_BROAD_SCOPE_MIN_SIMILARITY = 0.14;
+
+const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*working commands\s*:/i;
+
+export function isTaskDiaryNoise(text: string): boolean {
+  const t = String(text ?? '').trim();
+  if (!t) return true;
+  if (TASK_DIARY_NOISE_RE.test(t)) return true;
+  if (/working commands:\s*(?:ls|cat|head|tail|pwd|echo|find|uname)\b/i.test(t) && t.includes('/app/task_file')) {
+    return true;
+  }
+  return false;
+}
 
 const STOP_WORDS = new Set([
   'a', 'an', 'as', 'at', 'be', 'by', 'do', 'go', 'he', 'if', 'in', 'is', 'it', 'me', 'my', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
@@ -541,15 +553,34 @@ export class ProjectKbStore {
       }
     }
 
-    const recordId = `kb_${fingerprint({ scope: request.scope, kind, text, idx: this.state.entries.length }).slice(0, 12)}`;
-    const existingIdx = this.state.entries.findIndex((e) => e.recordId === recordId);
+    const normText = text.replace(/\s+/g, ' ').trim().toLowerCase();
+    const recordId = `kb_${fingerprint({ scope: request.scope, kind, text: normText }).slice(0, 12)}`;
+    let existingIdx = this.state.entries.findIndex(
+      (e) =>
+        e.recordId === recordId ||
+        (e.scope === request.scope && e.text.replace(/\s+/g, ' ').trim().toLowerCase() === normText),
+    );
+    if (existingIdx < 0) {
+      existingIdx = this.state.entries.findIndex(
+        (e) => e.scope === request.scope && lexicalSimilarity(e.text, text) >= 0.82,
+      );
+    }
     if (existingIdx >= 0) {
       const prev = this.state.entries[existingIdx]!;
       this.state.entries[existingIdx] = {
         ...prev,
+        text: text.length > prev.text.length && kind === 'repair' ? text : prev.text,
+        kind: prev.kind === 'repair' || kind === 'repair' ? 'repair' : kind,
         taskIds: [...new Set([...prev.taskIds, ...taskIds])],
         sourceGroups: [...new Set([...prev.sourceGroups, ...sourceGroups])],
         updatedAt: now,
+      };
+      this.save();
+      return {
+        action: request.action,
+        recordId: prev.recordId,
+        entryCount: this.state.entries.length,
+        digest: this.digest(),
       };
     } else {
       this.state.entries.push({
@@ -661,7 +692,13 @@ export class ProjectKbStore {
       const key = normKey(raw.scope, text);
       const idIdx = raw.recordId ? byId.get(raw.recordId) : undefined;
       const matchedIdIdx = idIdx !== undefined && this.state.entries[idIdx]?.scope === raw.scope ? idIdx : undefined;
-      const existingIdx = matchedIdIdx ?? byNorm.get(key);
+      let existingIdx = matchedIdIdx ?? byNorm.get(key);
+      if (existingIdx === undefined) {
+        const nearIdx = this.state.entries.findIndex(
+          (e) => e.scope === raw.scope && lexicalSimilarity(e.text, text) >= 0.82,
+        );
+        if (nearIdx >= 0) existingIdx = nearIdx;
+      }
       if (existingIdx !== undefined) {
         const prev = this.state.entries[existingIdx]!;
         const mergedTasks = [...new Set([...prev.taskIds, ...taskIds])];
@@ -729,6 +766,134 @@ export class ProjectKbStore {
       updated,
       skippedExcluded,
       entryCount: this.state.entries.length,
+      digest: this.digest(),
+    };
+  }
+
+  /**
+   * Compact the store in place: deduplicate exact & near-duplicate entries (unioning `taskIds`,
+   * `sourceGroups`, and usage/lift stats), optionally drop raw task-diary noise and proven
+   * negative-lift entries, re-home phantom `pkg:*` scopes, and bound rollback history.
+   */
+  compact(
+    options: {
+      dropTaskDiaries?: boolean;
+      pruneNegativeLift?: boolean;
+      minUsesToPrune?: number;
+      maxLiftToPrune?: number;
+      validPackages?: readonly string[];
+      domainFallbackScope?: ExperienceScope;
+      similarityThreshold?: number;
+      reason?: string;
+    } = {},
+  ): {
+    beforeCount: number;
+    afterCount: number;
+    deduped: number;
+    droppedDiaries: number;
+    prunedNegative: number;
+    rehomedPhantomScopes: number;
+    trimmedHistory: number;
+    digest: string;
+  } {
+    const beforeCount = this.state.entries.length;
+    const simThreshold = options.similarityThreshold ?? 0.82;
+    const minUses = options.minUsesToPrune ?? 2;
+    const maxLift = options.maxLiftToPrune ?? -0.05;
+    const validPkgSet = options.validPackages ? new Set(options.validPackages) : null;
+    const fallbackScope = options.domainFallbackScope;
+
+    let deduped = 0;
+    let droppedDiaries = 0;
+    let prunedNegative = 0;
+    let rehomedPhantomScopes = 0;
+    const kept: ProjectKbEntry[] = [];
+    const byNorm = new Map<string, number>();
+    const normKey = (scope: string, text: string): string =>
+      `${scope}\u0000${String(text || '').replace(/\s+/g, ' ').trim().toLowerCase()}`;
+
+    for (const raw of this.state.entries) {
+      if (options.dropTaskDiaries && raw.kind === 'success' && isTaskDiaryNoise(raw.text)) {
+        droppedDiaries += 1;
+        continue;
+      }
+      if (options.pruneNegativeLift && raw.uses >= minUses && raw.observedLift <= maxLift) {
+        prunedNegative += 1;
+        continue;
+      }
+      let scope = raw.scope;
+      if (validPkgSet && fallbackScope && scope.startsWith('pkg:')) {
+        const pkgId = scope.slice('pkg:'.length);
+        if (!validPkgSet.has(pkgId)) {
+          scope = fallbackScope;
+          rehomedPhantomScopes += 1;
+        }
+      }
+      const entry: ProjectKbEntry = { ...raw, scope };
+      const key = normKey(entry.scope, entry.text);
+      let idx = byNorm.get(key);
+      if (idx === undefined) {
+        const nearIdx = kept.findIndex(
+          (k) => k.scope === entry.scope && lexicalSimilarity(k.text, entry.text) >= simThreshold,
+        );
+        if (nearIdx >= 0) idx = nearIdx;
+      }
+      if (idx !== undefined) {
+        const prev = kept[idx]!;
+        const totalUses = prev.uses + entry.uses;
+        const mergedLift =
+          totalUses > 0
+            ? (prev.observedLift * prev.uses + entry.observedLift * entry.uses) / totalUses
+            : Math.max(prev.observedLift, entry.observedLift);
+        const preferEntryText =
+          (entry.kind === 'repair' && prev.kind !== 'repair') ||
+          (entry.kind === prev.kind && entry.text.length > prev.text.length);
+        kept[idx] = {
+          ...prev,
+          kind: prev.kind === 'repair' || entry.kind === 'repair' ? 'repair' : prev.kind,
+          text: preferEntryText ? entry.text : prev.text,
+          taskIds: [...new Set([...prev.taskIds, ...entry.taskIds])],
+          sourceGroups: [...new Set([...prev.sourceGroups, ...entry.sourceGroups])],
+          weight: Math.max(prev.weight, entry.weight),
+          uses: totalUses,
+          observedLift: mergedLift,
+          updatedAt: entry.updatedAt > prev.updatedAt ? entry.updatedAt : prev.updatedAt,
+        };
+        byNorm.set(normKey(kept[idx]!.scope, kept[idx]!.text), idx);
+        deduped += 1;
+      } else {
+        byNorm.set(key, kept.length);
+        kept.push(entry);
+      }
+    }
+
+    const histBefore = this.state.history.length;
+    if (this.state.history.length > MAX_HISTORY_SNAPSHOTS) {
+      this.state.history.splice(0, this.state.history.length - MAX_HISTORY_SNAPSHOTS);
+    }
+    const trimmedHistory = histBefore - this.state.history.length;
+    const changed =
+      kept.length !== beforeCount ||
+      deduped > 0 ||
+      droppedDiaries > 0 ||
+      prunedNegative > 0 ||
+      rehomedPhantomScopes > 0 ||
+      trimmedHistory > 0;
+    if (changed) {
+      this.state.entries = kept;
+      if (this.state.history.length > MAX_HISTORY_SNAPSHOTS) {
+        this.state.history.splice(0, this.state.history.length - MAX_HISTORY_SNAPSHOTS);
+      }
+      this.save();
+    }
+    return {
+      beforeCount,
+      afterCount: this.state.entries.length,
+      deduped,
+      droppedDiaries,
+      prunedNegative,
+      rehomedPhantomScopes,
+      trimmedHistory,
       digest: this.digest(),
     };
   }
