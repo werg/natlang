@@ -18,6 +18,7 @@ Bridges Natlang's real ``ts-host`` / ``task_rollouts`` / exact-oracle harness to
 from __future__ import annotations
 
 import argparse
+import collections
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
@@ -2683,13 +2684,35 @@ class HindsightHintBank:
         p = Path(path)
         if not p.is_file():
             return 0
-        recent: list[dict[str, Any]] = []
+        # Stream one row at a time so multi-GB recorded-rollouts.jsonl never materializes
+        # token-id/logprob arrays in RAM; keep only the compact extracted hints.
+        recent_hints: collections.deque[dict[str, Any]] = (
+            collections.deque(maxlen=max_rows) if max_rows > 0 else collections.deque()
+        )
         for row in iter_jsonl_rows([p]):
-            if isinstance(row, dict) and row.get('passed') is True:
-                recent.append(row)
-        if max_rows > 0 and len(recent) > max_rows:
-            recent = recent[-max_rows:]
-        return self.record_episodes(recent, excluded=excluded, step=0)
+            if not isinstance(row, dict) or row.get('passed') is not True:
+                continue
+            if self._is_excluded(row, excluded):
+                continue
+            hint = extract_hindsight_hint_from_episode(row, max_chars=self.max_hint_chars, step=0)
+            if hint is not None and hint.get('task_id'):
+                recent_hints.append(hint)
+        added = 0
+        for hint in recent_hints:
+            fam = hint['family']
+            tid = hint['task_id']
+            fam_map = self.by_family.setdefault(fam, {})
+            prev = fam_map.get(tid)
+            if prev is None or int(hint['size']) <= int(prev.get('size', 1 << 30)):
+                fam_map[tid] = hint
+                added += 1
+            if len(fam_map) > self.max_per_family:
+                ordered = sorted(
+                    fam_map.values(),
+                    key=lambda h: (-int(h.get('step', 0)), int(h.get('size', 1 << 30)), str(h.get('task_id', ''))),
+                )[: self.max_per_family]
+                self.by_family[fam] = {h['task_id']: h for h in ordered}
+        return added
 
     def hints_for_task(
         self,
@@ -2854,13 +2877,46 @@ class WeaknessReplayTracker:
         p = Path(path)
         if not p.is_file():
             return 0
-        rows: list[dict[str, Any]] = []
+        # Stream rows into a bounded deque of compact outcome tuples so multi-GB
+        # recorded-rollouts.jsonl never accumulates raw token/logprob arrays in RAM.
+        btwr = _btwr_module()
+        eff_excl = self.excluded | excluded
+        recent: collections.deque[tuple[str, str, bool, list[str]]] = (
+            collections.deque(maxlen=max_rows) if max_rows > 0 else collections.deque()
+        )
         for row in iter_jsonl_rows([p]):
-            if isinstance(row, dict):
-                rows.append(row)
-        if max_rows > 0 and len(rows) > max_rows:
-            rows = rows[-max_rows:]
-        return self.record_episodes(rows, excluded=excluded)
+            if not isinstance(row, dict):
+                continue
+            if row_is_held(row, eff_excl, check_split=False) or _evolve_row_is_held(row, eff_excl):
+                continue
+            tid = str(row.get('task_id') or row.get('id') or '')
+            fam = str(
+                row.get('task_family')
+                or btwr.get_episode_family(row)
+                or 'unknown'
+            ).strip() or 'unknown'
+            passed = bool(row.get('passed')) and not bool(row.get('timed_out'))
+            modes = self._classify_failure_modes(row, fam, tid)
+            recent.append((tid, fam, passed, modes))
+        recorded = 0
+        for tid, fam, passed, modes in recent:
+            hist = self.family_outcomes.setdefault(fam, [])
+            hist.append(passed)
+            if len(hist) > self.window:
+                del hist[:-self.window]
+            for mode in modes:
+                mhist = self.mode_outcomes.setdefault(mode, [])
+                mhist.append(passed)
+                if len(mhist) > self.window:
+                    del mhist[:-self.window]
+            if not passed and tid:
+                if tid in self.recent_failed_ids:
+                    self.recent_failed_ids.remove(tid)
+                self.recent_failed_ids.append(tid)
+                if len(self.recent_failed_ids) > 128:
+                    del self.recent_failed_ids[:-128]
+            recorded += 1
+        return recorded
 
     def weak_families(self, *, min_fail_rate: float = 0.5, min_attempts: int = 1) -> dict[str, float]:
         weak: dict[str, float] = {}
