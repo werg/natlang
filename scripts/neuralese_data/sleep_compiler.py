@@ -10,9 +10,12 @@ Implements the Disk-Backed MoE + Sleep Consolidation loop with strict fail-close
   3. Identifies every package with `>= --min-package-episodes` (default 10) verified episodes that
      lacks fresh package weights or whose verified episode count grew by `>= --growth-threshold`
      (default 10) since the last trained build; atomically writes per-package datasets to
-     `packages/<pkg>/.natlang/weights/package_train_episodes.jsonl` + `manifest.json`; and
-     optionally invokes fast rank-32/48 LoRA training (`--train-adapters`) or emits exact
-     memory-ledgered training commands (`--dry-run-train`).
+     `packages/<pkg>/.natlang/weights/package_train_episodes.jsonl` + `sleep_state.json`; and
+     optionally invokes fast rank-32/48 LoRA training (`--train-adapters`) — automatically packaging
+     exported LoRA factors into servable `natlang.adapters/v1` `manifest.json` + `result.json`
+     (`natlang.tune.build-result/1`) + `artifacts/nnt1_*.nnt` — or emits exact memory-ledgered
+     training commands (`--dry-run-train`). Can also package an already-trained factor directory
+     standalone via `--package-factors-dir`.
   4. Optionally refreshes the domain's differentiable Hindsight KB overlay
      (`domains/<domain>/.natlang/hkb/hkb_overlay.sqlite`) and `adaptation-priors.json` via
      `evolve_adaptation_pipeline.py` (`--refresh-hkb`).
@@ -28,10 +31,11 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import gc
 import glob
-import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -49,6 +53,33 @@ for _p in (
         sys.path.insert(0, _p)
 
 from ingest_evolve_tasks import load_held_exclusions  # noqa: E402
+from natlang_neuralese.common.hashing import (  # noqa: E402
+    sha256_file_hex,
+    sha256_file_hex_cached,
+    sha256_hex,
+)
+from natlang_neuralese.common.jsonio import (  # noqa: E402
+    canonical_json_bytes,
+    write_bytes_durable,
+)
+
+WEIGHTS_MANIFEST_SCHEMA = 'natlang.adapters/v1'
+TUNE_BUILD_RESULT_SCHEMA = 'natlang.tune.build-result/1'
+SLEEP_STATE_SCHEMA = 'natlang.sleep-compiler-state/1'
+SLEEP_STATE_FILENAME = 'sleep_state.json'
+NATIVE_IDENTITY_KEYS = (
+    'architecture',
+    'checkpoint_sha256',
+    'embedding_weight_sha256',
+    'tokenizer_fingerprint',
+)
+_SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}$')
+FACTOR_EXPORT_FILENAMES = (
+    'adapter_factors_fp32.safetensors',
+    'lora_factors.pt',
+    'adapter_model.safetensors',
+    'adapter_model.bin',
+)
 
 ADAPTER_ARTIFACT_FILENAMES = (
     'adapter.safetensors',
@@ -343,15 +374,528 @@ def _normalize_opsd_repair_row(
     }
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open('rb') as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+def _json_number(value: int | float) -> int | float:
+    f = float(value)
+    if not math.isfinite(f):
+        raise ValueError(f'non-finite numeric value: {value!r}')
+    return int(f) if f.is_integer() else f
+
+
+def _validate_native_identity(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        raise ValueError('base_native_identity must be a mapping with exact 4 native model identity keys')
+    if set(raw.keys()) != set(NATIVE_IDENTITY_KEYS):
+        missing = sorted(set(NATIVE_IDENTITY_KEYS) - set(raw.keys()))
+        extra = sorted(set(raw.keys()) - set(NATIVE_IDENTITY_KEYS))
+        raise ValueError(
+            f'base_native_identity must contain exact keys {NATIVE_IDENTITY_KEYS} '
+            f'(missing={missing}, extra={extra})'
+        )
+    arch = raw.get('architecture')
+    if not isinstance(arch, str) or not arch.strip():
+        raise ValueError('base_native_identity.architecture must be a non-empty string')
+    out: dict[str, str] = {'architecture': arch}
+    for key in ('checkpoint_sha256', 'embedding_weight_sha256', 'tokenizer_fingerprint'):
+        val = raw.get(key)
+        if not isinstance(val, str) or not _SHA256_HEX_RE.fullmatch(val):
+            raise ValueError(f'base_native_identity.{key} must be a 64-character lowercase SHA-256 hex digest')
+        out[key] = val
+    return out
+
+
+def _load_base_identity_from_json(path: Path) -> dict[str, str]:
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    if not isinstance(data, Mapping):
+        raise ValueError(f'{path}: expected JSON object containing NativeModelIdentity')
+    for candidate in (
+        data,
+        data.get('base'),
+        data.get('base_native_identity'),
+        data.get('native_identity'),
+        data.get('lineage'),
+        (data.get('receipt') or {}).get('base_native_identity') if isinstance(data.get('receipt'), Mapping) else None,
+    ):
+        if isinstance(candidate, Mapping) and set(candidate.keys()) == set(NATIVE_IDENTITY_KEYS):
+            return _validate_native_identity(candidate)
+    raise ValueError(f'{path}: no valid 4-field NativeModelIdentity found')
+
+
+def _resolve_base_native_identity(
+    *,
+    base_native_identity: Mapping[str, Any] | None = None,
+    base_identity_json: Path | None = None,
+    policy_manifest: Mapping[str, Any] | None = None,
+    checkpoint: str | Path | None = None,
+    base_model: str | Path | None = None,
+) -> dict[str, str]:
+    """Resolve an exact 4-field NativeModelIdentity without ever fabricating hashes."""
+    identity: dict[str, str] | None = None
+    if base_native_identity is not None:
+        identity = _validate_native_identity(base_native_identity)
+    elif base_identity_json is not None:
+        identity = _load_base_identity_from_json(Path(base_identity_json))
+    elif isinstance(policy_manifest, Mapping) and isinstance(policy_manifest.get('base_native_identity'), Mapping):
+        identity = _validate_native_identity(policy_manifest['base_native_identity'])
+    else:
+        ckpt_candidate: Path | None = None
+        if checkpoint:
+            p = Path(checkpoint)
+            if p.is_file():
+                ckpt_candidate = p
+        if ckpt_candidate is None and isinstance(policy_manifest, Mapping):
+            src_ckpt = policy_manifest.get('source_checkpoint_id')
+            if isinstance(src_ckpt, str) and src_ckpt.strip():
+                p = Path(src_ckpt)
+                if p.is_file():
+                    ckpt_candidate = p
+        if ckpt_candidate is None:
+            raise ValueError(
+                'Cannot seal natlang.adapters/v1 release without an exact 4-field base NativeModelIdentity '
+                '(pass base_native_identity, --base-identity-json, or an existing --checkpoint).'
+            )
+        from natlang_neuralese.model.native_model import load_native_checkpoint, native_identity as compute_native_identity
+
+        ckpt_sha = sha256_file_hex_cached(ckpt_candidate)
+        model, _tok, _roles, config, _state = load_native_checkpoint(
+            str(ckpt_candidate),
+            base=str(base_model) if base_model else None,
+            device='cpu',
+            allow_weights_only=True,
+        )
+        try:
+            identity = _validate_native_identity(compute_native_identity(model, config, checkpoint_sha256=ckpt_sha))
+        finally:
+            del model
+            gc.collect()
+
+    expected_ckpt_sha = (
+        policy_manifest.get('base_checkpoint_sha256')
+        if isinstance(policy_manifest, Mapping)
+        else None
+    )
+    if (
+        isinstance(expected_ckpt_sha, str)
+        and _SHA256_HEX_RE.fullmatch(expected_ckpt_sha)
+        and identity['checkpoint_sha256'] != expected_ckpt_sha
+    ):
+        raise ValueError(
+            f"base_native_identity.checkpoint_sha256 ({identity['checkpoint_sha256']}) != "
+            f"policy_manifest.base_checkpoint_sha256 ({expected_ckpt_sha})"
+        )
+    return identity
+
+
+def _normalize_adapter_param_name(raw_name: str) -> str:
+    name = raw_name.strip()
+    if name.startswith('port.hf.') and '.layers.' in name:
+        return name
+    if name.startswith('model.layers.'):
+        return 'port.hf.' + name
+    if name.startswith('layers.'):
+        return 'port.hf.model.' + name
+    raise ValueError(
+        f'Unsupported LoRA parameter name {raw_name!r}; expected model.layers.* or port.hf.model.layers.*'
+    )
+
+
+def _load_factor_tensors(
+    factors_dir: Path,
+    policy_manifest: Mapping[str, Any],
+) -> tuple[Path, dict[str, Any], dict[str, float]]:
+    import torch
+
+    explicit_name = policy_manifest.get('adapter_factors_file')
+    candidates: list[Path] = []
+    if isinstance(explicit_name, str) and explicit_name.strip():
+        candidates.append(factors_dir / explicit_name)
+    for fname in FACTOR_EXPORT_FILENAMES:
+        p = factors_dir / fname
+        if p not in candidates:
+            candidates.append(p)
+    factors_path = next((p for p in candidates if p.is_file()), None)
+    if factors_path is None:
+        raise FileNotFoundError(
+            f'No LoRA factor artifact found in {factors_dir} '
+            f'(checked {[p.name for p in candidates]})'
+        )
+    expected_sha = policy_manifest.get('adapter_factors_sha256')
+    if isinstance(expected_sha, str) and expected_sha.strip():
+        actual_sha = sha256_file_hex(factors_path)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f'Factor checksum mismatch for {factors_path.name}: {actual_sha} != {expected_sha}'
+            )
+
+    scales: dict[str, float] = {}
+    if isinstance(policy_manifest.get('scales'), Mapping):
+        for k, v in policy_manifest['scales'].items():
+            scales[str(k)] = float(v)
+
+    tensors: dict[str, torch.Tensor] = {}
+    if factors_path.suffix == '.safetensors':
+        from safetensors import safe_open
+
+        with safe_open(str(factors_path), framework='pt', device='cpu') as handle:
+            for key in handle.keys():
+                tensors[key] = handle.get_tensor(key)
+    else:
+        loaded = torch.load(str(factors_path), map_location='cpu', weights_only=True)
+        if not isinstance(loaded, Mapping):
+            raise ValueError(f'{factors_path}: expected a mapping of LoRA tensors')
+        raw_tensors = loaded.get('tensors') if isinstance(loaded.get('tensors'), Mapping) else loaded
+        if isinstance(loaded.get('scales'), Mapping):
+            for k, v in loaded['scales'].items():
+                scales.setdefault(str(k), float(v))
+        for key, val in raw_tensors.items():
+            if isinstance(val, torch.Tensor):
+                tensors[str(key)] = val
+    return factors_path, tensors, scales
+
+
+def _seal_weights_manifest(manifest_body: Mapping[str, Any]) -> dict[str, Any]:
+    """Compute exact `natlang.adapters/v1` digest matching `ts-host/src/adaptation/weights/manifest.ts`."""
+    body = {k: v for k, v in manifest_body.items() if k != 'digest'}
+    digest = sha256_hex(
+        f'{WEIGHTS_MANIFEST_SCHEMA}\0'.encode('utf-8')
+        + canonical_json_bytes(body, allow_nan=False)
+    )
+    return {**body, 'digest': digest}
+
+
+def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding='utf-8'))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def export_lora_factors_to_weight_release(
+    *,
+    factors_dir: Path,
+    weights_dir: Path,
+    package_id: str,
+    domain: str | None = None,
+    base_native_identity: Mapping[str, Any] | None = None,
+    base_identity_json: Path | None = None,
+    base_model: str | Path | None = None,
+    checkpoint: str | Path | None = None,
+    lora_rank: int | None = None,
+    lora_alpha: float | None = None,
+    trained_episode_count: int | None = None,
+    dataset_sha256: str | None = None,
+    extra_sleep_state: Mapping[str, Any] | None = None,
+    cleanup_weights_scratch: bool = True,
+) -> dict[str, Any]:
+    """Bridge `exp0_sft.py --export-factors-dir` outputs into a servable `natlang.adapters/v1` + `.nnt` release.
+
+    Writes:
+      - `<weights_dir>/artifacts/<nnt1_id>.nnt` (native `adapter-coefficients` `free-lora` tensor artifact)
+      - `<weights_dir>/manifest.json` (sealed `natlang.adapters/v1` manifest accepted by `ts-host` `validateManifest`)
+      - `<weights_dir>/result.json` (`natlang.tune.build-result/1` accepted by `loadProgramWeights` & `serve_native_checkpoint.py --adapter-release`)
+      - `<weights_dir>/sleep_state.json` (Sleep Compiler bookkeeping, kept separate from `manifest.json`)
+    """
+    import torch
+    from natlang_neuralese.model.native_adapters import SCHEMA as ADAPTER_SCHEMA
+    from natlang_neuralese.model.native_artifact import (
+        NativeTensorArtifact,
+        decode_native_tensor_artifact,
+        encode_native_tensor_artifact,
+        native_tensor_artifact_id,
+    )
+
+    fdir = Path(factors_dir).resolve()
+    if not fdir.is_dir():
+        raise FileNotFoundError(f'Factors directory not found: {fdir}')
+    wdir = Path(weights_dir).resolve()
+    wdir.mkdir(parents=True, exist_ok=True)
+    pkg = str(package_id or '').strip()
+    if not pkg:
+        raise ValueError('package_id must be a non-empty string')
+
+    policy_manifest_path = fdir / 'policy_manifest.json'
+    policy_manifest: dict[str, Any] = {}
+    if policy_manifest_path.is_file():
+        loaded_pm = json.loads(policy_manifest_path.read_text(encoding='utf-8'))
+        if not isinstance(loaded_pm, dict):
+            raise ValueError(f'{policy_manifest_path}: expected JSON object')
+        policy_manifest = loaded_pm
+
+    identity = _resolve_base_native_identity(
+        base_native_identity=base_native_identity,
+        base_identity_json=base_identity_json,
+        policy_manifest=policy_manifest,
+        checkpoint=checkpoint,
+        base_model=base_model,
+    )
+
+    factors_path, raw_tensors, scales = _load_factor_tensors(fdir, policy_manifest)
+
+    pair_a: dict[str, tuple[str, torch.Tensor]] = {}
+    pair_b: dict[str, tuple[str, torch.Tensor]] = {}
+    for key, tensor in raw_tensors.items():
+        if key.startswith('lora_A.'):
+            raw_name = key[len('lora_A.'):]
+            norm_name = _normalize_adapter_param_name(raw_name)
+            pair_a[norm_name] = (raw_name, tensor)
+        elif key.startswith('lora_B.'):
+            raw_name = key[len('lora_B.'):]
+            norm_name = _normalize_adapter_param_name(raw_name)
+            pair_b[norm_name] = (raw_name, tensor)
+
+    if set(pair_a.keys()) != set(pair_b.keys()):
+        only_a = sorted(set(pair_a) - set(pair_b))
+        only_b = sorted(set(pair_b) - set(pair_a))
+        raise ValueError(f'Unmatched LoRA factor pairs in {factors_path}: only_A={only_a[:5]}, only_B={only_b[:5]}')
+    if not pair_a:
+        raise ValueError(f'No lora_A.*/lora_B.* factor pairs found in {factors_path}')
+
+    param_names = sorted(pair_a.keys())
+    inferred_ranks: list[int] = []
+    for name in param_names:
+        a_t = pair_a[name][1]
+        b_t = pair_b[name][1]
+        if a_t.ndim < 2 or b_t.ndim < 2 or a_t.shape[:-2] != b_t.shape[:-2] or a_t.shape[-2] != b_t.shape[-1]:
+            raise ValueError(
+                f'Incompatible LoRA factor shapes for {name}: A={tuple(a_t.shape)}, B={tuple(b_t.shape)}'
+            )
+        inferred_ranks.append(int(a_t.shape[-2]))
+
+    adapter_spec_src = policy_manifest.get('adapter_spec') if isinstance(policy_manifest.get('adapter_spec'), Mapping) else {}
+    max_inferred_rank = max(inferred_ranks)
+    rank = int(lora_rank if lora_rank is not None else (adapter_spec_src.get('rank') or max_inferred_rank))
+    if rank < max_inferred_rank:
+        raise ValueError(f'Declared lora_rank ({rank}) is smaller than factor rank ({max_inferred_rank})')
+    raw_alpha = (
+        lora_alpha
+        if lora_alpha is not None
+        else (adapter_spec_src.get('alpha') if adapter_spec_src.get('alpha') is not None else float(rank))
+    )
+    alpha = float(raw_alpha)
+    if not math.isfinite(alpha) or alpha <= 0:
+        raise ValueError(f'lora_alpha must be positive and finite, got {raw_alpha!r}')
+    target_scale = alpha / float(rank)
+
+    nnt_tensors: dict[str, torch.Tensor] = {}
+    for name in param_names:
+        raw_name, a_raw = pair_a[name]
+        _, b_raw = pair_b[name]
+        a_t = a_raw.detach().to(device='cpu', dtype=torch.float32).contiguous()
+        b_t = b_raw.detach().to(device='cpu', dtype=torch.float32).contiguous()
+        if not bool(torch.isfinite(a_t).all()) or not bool(torch.isfinite(b_t).all()):
+            raise ValueError(f'Non-finite LoRA factor tensor for {name}')
+        mat_scale = scales.get(raw_name, scales.get(name, target_scale))
+        if abs(float(mat_scale) - target_scale) > 1e-12:
+            b_t = (b_t * (float(mat_scale) / target_scale)).contiguous()
+        cur_rank = int(a_t.shape[-2])
+        if cur_rank < rank:
+            a_pad = torch.zeros((*a_t.shape[:-2], rank, a_t.shape[-1]), dtype=torch.float32)
+            a_pad[..., :cur_rank, :] = a_t
+            b_pad = torch.zeros((*b_t.shape[:-1], rank), dtype=torch.float32)
+            b_pad[..., :, :cur_rank] = b_t
+            a_t, b_t = a_pad, b_pad
+        nnt_tensors[f'lora_A.{name}'] = a_t
+        nnt_tensors[f'lora_B.{name}'] = b_t
+
+    adapter_spec: dict[str, Any] = {
+        'schema': ADAPTER_SCHEMA,
+        'kind': 'free-lora',
+        'rank': int(rank),
+        'seed': 0,
+        'alpha': float(alpha),
+        'parameter_names': param_names,
+        'bases': 'free-lora-v1',
+    }
+    artifact_provenance: dict[str, Any] = {
+        'adapter_spec': adapter_spec,
+        'source': 'sleep_compiler',
+        'package_id': pkg,
+    }
+    if domain:
+        artifact_provenance['domain'] = str(domain)
+    if isinstance(policy_manifest.get('effective_policy_sha256'), str) and policy_manifest['effective_policy_sha256']:
+        artifact_provenance['effective_policy_sha256'] = policy_manifest['effective_policy_sha256']
+    if policy_manifest.get('learner_step') is not None:
+        artifact_provenance['learner_step'] = int(policy_manifest['learner_step'])
+
+    artifact = NativeTensorArtifact(
+        kind='adapter-coefficients',
+        native_identity=dict(identity),
+        tensors=nnt_tensors,
+        source_artifact_id=None,
+        provenance=artifact_provenance,
+    )
+    artifact_id = native_tensor_artifact_id(artifact)
+    artifact_bytes = encode_native_tensor_artifact(artifact)
+    _, verified_id = decode_native_tensor_artifact(artifact_bytes)
+    if verified_id != artifact_id:
+        raise RuntimeError(f'Encoded .nnt artifact ID mismatch: {verified_id} != {artifact_id}')
+
+    artifacts_dir = wdir / 'artifacts'
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    artifact_path = artifacts_dir / f'{artifact_id}.nnt'
+    write_bytes_durable(artifact_path, artifact_bytes)
+    artifact_file_sha = sha256_hex(artifact_bytes)
+
+    prev_sleep_state = _read_json_if_exists(wdir / SLEEP_STATE_FILENAME) or {}
+    eff_dataset_sha = dataset_sha256 or prev_sleep_state.get('dataset_sha256')
+    if not eff_dataset_sha and (wdir / 'package_train_episodes.jsonl').is_file():
+        eff_dataset_sha = sha256_file_hex(wdir / 'package_train_episodes.jsonl')
+    eff_trained_count = (
+        int(trained_episode_count)
+        if trained_episode_count is not None
+        else (
+            int(prev_sleep_state['episode_count'])
+            if isinstance(prev_sleep_state.get('episode_count'), (int, float))
+            else (
+                int(prev_sleep_state['trained_episode_count'])
+                if isinstance(prev_sleep_state.get('trained_episode_count'), (int, float))
+                else 0
+            )
+        )
+    )
+
+    program_id = f'pkg:{domain}/{pkg}' if domain else f'pkg:{pkg}'
+    build_hash = (
+        str(policy_manifest.get('effective_policy_sha256') or '').strip()
+        or str(eff_dataset_sha or '').strip()
+        or artifact_file_sha
+    )
+
+    tree = [{'id': 'tree:', 'level': 'tree', 'path': '', 'parent': None}]
+    bindings = [{
+        'id': 'program',
+        'component': f'{program_id}::program',
+        'definitionId': 'tree:',
+        'contextId': None,
+        'origin': 'named',
+        'ancestry': ['tree:'],
+        'semanticHash': build_hash,
+    }]
+    artifacts_entries = [{
+        'node': 'tree:',
+        'artifact': artifact_id,
+        'rank': int(rank),
+        'parameterization': 'free-lora',
+        'requires': [],
+    }]
+    receipts: dict[str, Any] = {
+        'source': 'sleep_compiler',
+        'package_id': pkg,
+        'artifact_file': f'artifacts/{artifact_id}.nnt',
+        'artifact_sha256': artifact_file_sha,
+        'parameter_count': len(param_names),
+        'lora_rank': int(rank),
+        'lora_alpha': _json_number(alpha),
+        'trained_episode_count': int(eff_trained_count),
+    }
+    if domain:
+        receipts['domain'] = str(domain)
+    if eff_dataset_sha:
+        receipts['dataset_sha256'] = str(eff_dataset_sha)
+    if isinstance(policy_manifest.get('effective_policy_sha256'), str) and policy_manifest['effective_policy_sha256']:
+        receipts['effective_policy_sha256'] = policy_manifest['effective_policy_sha256']
+    if policy_manifest.get('learner_step') is not None:
+        receipts['learner_step'] = int(policy_manifest['learner_step'])
+
+    manifest_payload = _seal_weights_manifest({
+        'schema': WEIGHTS_MANIFEST_SCHEMA,
+        'program': {'id': program_id, 'buildHash': build_hash},
+        'base': dict(identity),
+        'tree': tree,
+        'bindings': bindings,
+        'artifacts': artifacts_entries,
+        'families': [],
+        'memberships': [],
+        'softStates': [],
+        'scales': {},
+        'validatedReductions': [],
+        'fallback': 'base',
+        'receipts': receipts,
+    })
+    manifest_path = wdir / 'manifest.json'
+    _atomic_write_json(manifest_path, manifest_payload)
+
+    result_payload = {
+        'schema': TUNE_BUILD_RESULT_SCHEMA,
+        'program': manifest_payload['program'],
+        'tree': tree,
+        'bindings': bindings,
+        'artifacts': artifacts_entries,
+        'families': [],
+        'memberships': [],
+        'softStates': [],
+        'softStateFiles': {},
+        'scales': {},
+        'receipt': {
+            'base_native_identity': dict(identity),
+            'manifest_digest': manifest_payload['digest'],
+            **receipts,
+        },
+    }
+    result_path = wdir / 'result.json'
+    _atomic_write_json(result_path, result_payload)
+
+    sleep_state_payload = {
+        **prev_sleep_state,
+        **(dict(extra_sleep_state) if extra_sleep_state else {}),
+        'schema': SLEEP_STATE_SCHEMA,
+        'package_id': pkg,
+        **({'domain': str(domain)} if domain else {}),
+        'updated_at': _utc_now_iso(),
+        'status': 'trained',
+        'trained_episode_count': int(eff_trained_count),
+        **({'dataset_sha256': str(eff_dataset_sha)} if eff_dataset_sha else {}),
+        'lora_rank': int(rank),
+        'lora_alpha': _json_number(alpha),
+        'parameter_count': len(param_names),
+        'artifact_id': artifact_id,
+        'artifact_path': f'artifacts/{artifact_id}.nnt',
+        'manifest_path': manifest_path.name,
+        'result_path': result_path.name,
+        'manifest_digest': manifest_payload['digest'],
+        'factors_source_file': factors_path.name,
+    }
+    sleep_state_path = wdir / SLEEP_STATE_FILENAME
+    _atomic_write_json(sleep_state_path, sleep_state_payload)
+
+    cleaned_scratch: list[str] = []
+    if cleanup_weights_scratch:
+        # Keep `packages/<pkg>/.natlang/weights/` lean (no multi-hundred-MB scratch copied by RL `shutil.copytree`).
+        for fname in (
+            'package_train_episodes.jsonl',
+            '.package_train_episodes.jsonl.tmp',
+            'chains_train.pkl',
+            'chains_train.pkl.tmp',
+        ):
+            target = wdir / fname
+            if target.is_file():
+                target.unlink()
+                cleaned_scratch.append(fname)
+        for dname in ('adapter', 'factors'):
+            target_dir = wdir / dname
+            if target_dir.is_dir():
+                shutil.rmtree(target_dir)
+                cleaned_scratch.append(f'{dname}/')
+
+    return {
+        'package_id': pkg,
+        'domain': domain,
+        'artifact_id': artifact_id,
+        'artifact_path': str(artifact_path),
+        'manifest_path': str(manifest_path),
+        'result_path': str(result_path),
+        'sleep_state_path': str(sleep_state_path),
+        'manifest_digest': manifest_payload['digest'],
+        'lora_rank': int(rank),
+        'lora_alpha': _json_number(alpha),
+        'parameter_count': len(param_names),
+        'trained_episode_count': int(eff_trained_count),
+        'base_native_identity': dict(identity),
+        'cleaned_scratch': cleaned_scratch,
+    }
 
 
 def _tokenize_package_jsonl_to_chains(
@@ -513,17 +1057,49 @@ def _collect_verified_episodes_by_package(
     return by_pkg, dict(sorted(unmatched_counts.items())), dropped_excluded
 
 
-def _has_fresh_weights(weights_dir: Path, manifest: Mapping[str, Any] | None) -> tuple[bool, int]:
-    """Return `(has_weights_artifact, trained_episode_count)` for a package weights directory."""
+def _has_fresh_weights(
+    weights_dir: Path,
+    manifest: Mapping[str, Any] | None = None,
+    *,
+    sleep_state: Mapping[str, Any] | None = None,
+    result: Mapping[str, Any] | None = None,
+) -> tuple[bool, int]:
+    """Return `(has_weights_artifact, trained_episode_count)` for a package weights directory.
+
+    Checks BOTH the servable `natlang.adapters/v1` `manifest.json` / `natlang.tune.build-result/1`
+    `result.json` + `artifacts/<nnt1_id>.nnt` release files AND Sleep Compiler's separate
+    `sleep_state.json` bookkeeping (with legacy raw adapter filename fallback).
+    """
     if not weights_dir.is_dir():
         return False, 0
+
+    def _artifact_file_exists(aid: Any) -> bool:
+        return isinstance(aid, str) and bool(aid.strip()) and (weights_dir / 'artifacts' / f'{aid}.nnt').is_file()
+
     adapter_exists = False
-    if isinstance(manifest, Mapping):
-        explicit = manifest.get('adapter_path')
-        if isinstance(explicit, str) and explicit.strip():
-            ap = (weights_dir / explicit).resolve() if not Path(explicit).is_absolute() else Path(explicit)
-            if ap.exists():
-                adapter_exists = True
+    # 1. Preferred: servable `.nnt` release referenced by `manifest.json` (`natlang.adapters/v1`) or `result.json`.
+    for doc in (manifest, result):
+        if not isinstance(doc, Mapping):
+            continue
+        arts = doc.get('artifacts')
+        if isinstance(arts, list) and any(isinstance(a, Mapping) and _artifact_file_exists(a.get('artifact')) for a in arts):
+            adapter_exists = True
+            break
+    if not adapter_exists and isinstance(sleep_state, Mapping):
+        if _artifact_file_exists(sleep_state.get('artifact_id')) and (
+            (weights_dir / 'manifest.json').is_file() or (weights_dir / 'result.json').is_file()
+        ):
+            adapter_exists = True
+    # 2. Legacy explicit `adapter_path` or raw weight file fallback.
+    if not adapter_exists:
+        for doc in (sleep_state, manifest):
+            if isinstance(doc, Mapping):
+                explicit = doc.get('adapter_path')
+                if isinstance(explicit, str) and explicit.strip():
+                    ap = (weights_dir / explicit).resolve() if not Path(explicit).is_absolute() else Path(explicit)
+                    if ap.exists():
+                        adapter_exists = True
+                        break
     if not adapter_exists:
         for fname in ADAPTER_ARTIFACT_FILENAMES:
             if (weights_dir / fname).is_file() or (weights_dir / 'adapter' / fname).is_file():
@@ -531,12 +1107,25 @@ def _has_fresh_weights(weights_dir: Path, manifest: Mapping[str, Any] | None) ->
                 break
     if not adapter_exists:
         return False, 0
+
+    # Resolve trained_episode_count from sleep_state.json first, then release receipts, then legacy manifest.
+    candidates: list[Any] = []
+    if isinstance(sleep_state, Mapping):
+        candidates.append(sleep_state.get('trained_episode_count'))
+        if sleep_state.get('status') == 'trained':
+            candidates.append(sleep_state.get('episode_count'))
     if isinstance(manifest, Mapping):
-        trained_count = manifest.get('trained_episode_count')
-        if trained_count is None and manifest.get('status') == 'trained':
-            trained_count = manifest.get('episode_count')
-        if isinstance(trained_count, (int, float)) and trained_count >= 0:
-            return True, int(trained_count)
+        if isinstance(manifest.get('receipts'), Mapping):
+            candidates.append(manifest['receipts'].get('trained_episode_count'))
+        candidates.append(manifest.get('trained_episode_count'))
+        if manifest.get('status') == 'trained':
+            candidates.append(manifest.get('episode_count'))
+    if isinstance(result, Mapping) and isinstance(result.get('receipt'), Mapping):
+        candidates.append(result['receipt'].get('trained_episode_count'))
+
+    for val in candidates:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return True, int(val)
     return True, 0
 
 
@@ -551,12 +1140,15 @@ def _build_ledgered_lora_train_command(
     python_bin: str,
     base_model: str | None,
     checkpoint: str | None,
+    scratch_dir: Path | None = None,
 ) -> list[str]:
     unit_suffix = dataset_sha256[:8]
     safe_pkg = ''.join(ch if (ch.isalnum() or ch == '-') else '-' for ch in pkg.lower()).strip('-') or 'pkg'
     unit_name = f'sleep-lora-{safe_pkg}-{unit_suffix}'
-    adapter_out = weights_dir / 'adapter'
-    chains_path = weights_dir / 'chains_train.pkl'
+    work_root = scratch_dir or weights_dir
+    adapter_out = work_root / 'adapter'
+    factors_out = work_root / 'factors'
+    chains_path = work_root / 'chains_train.pkl'
     cmd: list[str] = [
         python_bin,
         str(REPO_ROOT / 'scripts' / 'memory_ledger.py'),
@@ -586,7 +1178,7 @@ def _build_ledgered_lora_train_command(
         '--out-dir',
         str(adapter_out),
         '--export-factors-dir',
-        str(weights_dir),
+        str(factors_out),
         '--factors-only',
         '--epochs',
         '2',
@@ -664,6 +1256,9 @@ def run_sleep_compile(
     run_consolidate: bool = True,
     base_model: str | None = None,
     checkpoint: str | None = None,
+    base_native_identity: Mapping[str, Any] | None = None,
+    base_identity_json: Path | None = None,
+    work_dir: Path | None = None,
     train_budget_gb: float = 48.0,
     node_bin: str | None = None,
     python_bin: str | None = None,
@@ -723,7 +1318,7 @@ def run_sleep_compile(
             spool_dir=spool_dir,
         )
 
-        # 3. Identify packages ready for LoRA / soft-prompt weight build & write datasets + manifests
+        # 3. Identify packages ready for LoRA / soft-prompt weight build & write datasets + sleep_state.json
         packages_ready_for_lora: list[dict[str, Any]] = []
         package_summaries: dict[str, dict[str, Any]] = {}
 
@@ -735,14 +1330,18 @@ def run_sleep_compile(
             pkg_dir = domain_root / 'packages' / pkg
             weights_dir = pkg_dir / '.natlang' / 'weights'
             manifest_path = weights_dir / 'manifest.json'
-            prev_manifest: dict[str, Any] | None = None
-            if manifest_path.is_file():
-                try:
-                    prev_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-                except Exception:
-                    prev_manifest = None
+            result_path = weights_dir / 'result.json'
+            sleep_state_path = weights_dir / SLEEP_STATE_FILENAME
+            prev_manifest = _read_json_if_exists(manifest_path)
+            prev_result = _read_json_if_exists(result_path)
+            prev_sleep_state = _read_json_if_exists(sleep_state_path)
 
-            has_weights, prev_trained_count = _has_fresh_weights(weights_dir, prev_manifest)
+            has_weights, prev_trained_count = _has_fresh_weights(
+                weights_dir,
+                prev_manifest,
+                sleep_state=prev_sleep_state,
+                result=prev_result,
+            )
             episode_growth = verified_count - prev_trained_count
             needs_build = verified_count >= min_package_episodes and (
                 (not has_weights) or (episode_growth >= growth_threshold)
@@ -766,16 +1365,18 @@ def run_sleep_compile(
             }
 
             if needs_build:
-                dataset_path = weights_dir / 'package_train_episodes.jsonl'
+                pkg_work_dir = (Path(work_dir).resolve() / domain_name / pkg) if work_dir is not None else weights_dir
+                dataset_path = pkg_work_dir / 'package_train_episodes.jsonl'
                 weights_dir.mkdir(parents=True, exist_ok=True)
+                pkg_work_dir.mkdir(parents=True, exist_ok=True)
                 spooled = spool_dir / f'{pkg}.jsonl'
-                tmp_dst = weights_dir / '.package_train_episodes.jsonl.tmp'
+                tmp_dst = pkg_work_dir / '.package_train_episodes.jsonl.tmp'
                 if spooled.is_file():
                     shutil.copyfile(spooled, tmp_dst)
                     os.replace(tmp_dst, dataset_path)
                 else:
                     _atomic_write_text(dataset_path, '')
-                dataset_sha256 = _sha256_file(dataset_path)
+                dataset_sha256 = sha256_file_hex(dataset_path)
 
                 train_cmd = _build_ledgered_lora_train_command(
                     pkg=pkg,
@@ -787,59 +1388,16 @@ def run_sleep_compile(
                     python_bin=py_exe,
                     base_model=base_model,
                     checkpoint=checkpoint,
+                    scratch_dir=pkg_work_dir,
                 )
 
                 status = 'dry_run' if dry_run_train else 'dataset_ready'
                 trained_count_out = prev_trained_count
                 train_exit_code: int | None = None
+                release_info: dict[str, Any] | None = None
 
-                if train_adapters and not dry_run_train:
-                    if not base_model or not checkpoint:
-                        raise ValueError(
-                            '--train-adapters requires both --base-model and --checkpoint (or pass --dry-run-train).'
-                        )
-                    chains_path = weights_dir / 'chains_train.pkl'
-                    if Path(base_model).exists():
-                        _tokenize_package_jsonl_to_chains(
-                            dataset_path=dataset_path,
-                            chains_out=chains_path,
-                            base_model=str(base_model),
-                        )
-                    proc = subprocess.run(train_cmd, capture_output=True, text=True, check=False)
-                    train_exit_code = proc.returncode
-                    if proc.returncode != 0:
-                        status = 'train_failed'
-                        manifest_payload = {
-                            'schema': 'natlang.package-weights-manifest/1',
-                            'package_id': pkg,
-                            'domain': domain_name,
-                            'updated_at': _utc_now_iso(),
-                            'episode_count': verified_count,
-                            'verified_pass_count': pass_count,
-                            'opsd_repair_count': repair_count,
-                            'previous_trained_episode_count': prev_trained_count,
-                            'trained_episode_count': prev_trained_count,
-                            'episode_growth': episode_growth,
-                            'lora_rank': lora_rank,
-                            'dataset_path': dataset_path.name,
-                            'dataset_sha256': dataset_sha256,
-                            'reason': reason,
-                            'status': status,
-                            'train_exit_code': train_exit_code,
-                            'train_command': train_cmd,
-                            'task_ids': sorted({ep['task_id'] for ep in episodes}),
-                            'source_groups': sorted({ep['source_group'] for ep in episodes}),
-                        }
-                        _atomic_write_json(manifest_path, manifest_payload)
-                        raise RuntimeError(
-                            f'Adapter training failed for package {pkg} (exit {proc.returncode}): '
-                            f'{proc.stderr.strip() or proc.stdout.strip()}'
-                        )
-                    status = 'trained'
-                    trained_count_out = verified_count
-
-                manifest_payload = {
-                    'schema': 'natlang.package-weights-manifest/1',
+                base_sleep_fields = {
+                    'schema': SLEEP_STATE_SCHEMA,
                     'package_id': pkg,
                     'domain': domain_name,
                     'updated_at': _utc_now_iso(),
@@ -850,7 +1408,8 @@ def run_sleep_compile(
                     'trained_episode_count': trained_count_out,
                     'episode_growth': episode_growth,
                     'lora_rank': lora_rank,
-                    'dataset_path': dataset_path.name,
+                    'dataset_path': str(dataset_path) if work_dir is not None else dataset_path.name,
+                    **({'work_dir': str(pkg_work_dir)} if work_dir is not None else {}),
                     'dataset_sha256': dataset_sha256,
                     'reason': reason,
                     'status': status,
@@ -858,11 +1417,86 @@ def run_sleep_compile(
                     'task_ids': sorted({ep['task_id'] for ep in episodes}),
                     'source_groups': sorted({ep['source_group'] for ep in episodes}),
                 }
-                if train_exit_code is not None:
-                    manifest_payload['train_exit_code'] = train_exit_code
-                _atomic_write_json(manifest_path, manifest_payload)
 
-                ready_entry = {
+                if train_adapters and not dry_run_train:
+                    if not base_model or not checkpoint:
+                        raise ValueError(
+                            '--train-adapters requires both --base-model and --checkpoint (or pass --dry-run-train).'
+                        )
+                    chains_path = pkg_work_dir / 'chains_train.pkl'
+                    if Path(base_model).exists():
+                        _tokenize_package_jsonl_to_chains(
+                            dataset_path=dataset_path,
+                            chains_out=chains_path,
+                            base_model=str(base_model),
+                        )
+                    proc = subprocess.run(train_cmd, capture_output=True, text=True, check=False)
+                    train_exit_code = proc.returncode
+                    if proc.returncode != 0:
+                        status = 'train_failed'
+                        failed_state = {
+                            **(prev_sleep_state or {}),
+                            **base_sleep_fields,
+                            'status': status,
+                            'trained_episode_count': prev_trained_count,
+                            'train_exit_code': train_exit_code,
+                        }
+                        _atomic_write_json(sleep_state_path, failed_state)
+                        raise RuntimeError(
+                            f'Adapter training failed for package {pkg} (exit {proc.returncode}): '
+                            f'{proc.stderr.strip() or proc.stdout.strip()}'
+                        )
+                    factors_dir = pkg_work_dir / 'factors'
+                    try:
+                        release_info = export_lora_factors_to_weight_release(
+                            factors_dir=factors_dir,
+                            weights_dir=weights_dir,
+                            package_id=pkg,
+                            domain=domain_name,
+                            base_native_identity=base_native_identity,
+                            base_identity_json=base_identity_json,
+                            base_model=base_model,
+                            checkpoint=checkpoint,
+                            lora_rank=lora_rank,
+                            trained_episode_count=verified_count,
+                            dataset_sha256=dataset_sha256,
+                            extra_sleep_state={
+                                **base_sleep_fields,
+                                'status': 'trained',
+                                'trained_episode_count': verified_count,
+                                'train_exit_code': train_exit_code,
+                            },
+                        )
+                    except Exception as exc:
+                        status = 'train_failed'
+                        failed_state = {
+                            **(prev_sleep_state or {}),
+                            **base_sleep_fields,
+                            'status': status,
+                            'trained_episode_count': prev_trained_count,
+                            'train_exit_code': train_exit_code,
+                            'packaging_error': str(exc),
+                        }
+                        _atomic_write_json(sleep_state_path, failed_state)
+                        raise RuntimeError(
+                            f'Adapter factor packaging failed for package {pkg}: {exc}'
+                        ) from exc
+                    status = 'trained'
+                    trained_count_out = verified_count
+                else:
+                    # Never overwrite an existing servable `manifest.json` during dry-run or dataset prep;
+                    # record Sleep Compiler bookkeeping solely in `sleep_state.json`.
+                    sleep_state_payload = {
+                        **(prev_sleep_state or {}),
+                        **base_sleep_fields,
+                        'status': status,
+                        'trained_episode_count': trained_count_out,
+                    }
+                    if train_exit_code is not None:
+                        sleep_state_payload['train_exit_code'] = train_exit_code
+                    _atomic_write_json(sleep_state_path, sleep_state_payload)
+
+                ready_entry: dict[str, Any] = {
                     'package_id': pkg,
                     'verified_episodes': verified_count,
                     'verified_pass_episodes': pass_count,
@@ -871,16 +1505,27 @@ def run_sleep_compile(
                     'reason': reason,
                     'lora_rank': lora_rank,
                     'dataset_path': str(dataset_path),
-                    'manifest_path': str(manifest_path),
+                    'sleep_state_path': str(sleep_state_path),
                     'dataset_sha256': dataset_sha256,
                     'status': status,
                     'train_command': train_cmd,
                 }
+                if release_info is not None:
+                    ready_entry.update({
+                        'artifact_id': release_info['artifact_id'],
+                        'artifact_path': release_info['artifact_path'],
+                        'manifest_path': release_info['manifest_path'],
+                        'result_path': release_info['result_path'],
+                        'manifest_digest': release_info['manifest_digest'],
+                    })
+                elif manifest_path.is_file():
+                    ready_entry['manifest_path'] = str(manifest_path)
                 packages_ready_for_lora.append(ready_entry)
                 pkg_summary.update({
                     'dataset_path': str(dataset_path),
-                    'manifest_path': str(manifest_path),
+                    'sleep_state_path': str(sleep_state_path),
                     'status': status,
+                    **({'artifact_id': release_info['artifact_id'], 'manifest_path': release_info['manifest_path'], 'result_path': release_info['result_path']} if release_info is not None else {}),
                 })
 
             package_summaries[pkg] = pkg_summary
@@ -990,6 +1635,14 @@ def run_sleep_compile(
     return report
 
 
+def _infer_package_id_from_weights_dir(weights_dir: Path) -> str | None:
+    parts = Path(weights_dir).resolve().parts
+    for idx in range(len(parts) - 3):
+        if parts[idx] == 'packages' and parts[idx + 2] == '.natlang' and parts[idx + 3] == 'weights':
+            return parts[idx + 1]
+    return None
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description='Autonomous background Sleep Compiler for Disk-Backed MoE package LoRAs, HKB overlay, and Layer-1 KB consolidation.'
@@ -1003,10 +1656,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--min-package-episodes', type=int, default=10, help='Minimum verified episodes per package to prepare LoRA training (default 10)')
     parser.add_argument('--growth-threshold', type=int, default=10, help='Minimum new verified episodes since last weight build to trigger rebuild (default 10)')
     parser.add_argument('--lora-rank', type=int, default=32, help='LoRA rank for fast per-package adapters (e.g., 32 or 48; default 32)')
+    parser.add_argument('--lora-alpha', type=float, default=None, help='Optional LoRA alpha override when packaging factors')
     parser.add_argument('--train-adapters', action='store_true', help='Invoke memory-ledgered LoRA adapter training for ready packages')
     parser.add_argument('--dry-run-train', action='store_true', help='Emit exact ledgered LoRA training commands without executing training')
+    parser.add_argument('--package-factors-dir', type=Path, default=None, help='Standalone mode: package an already-trained exp0_sft.py --export-factors-dir directory into a servable natlang.adapters/v1 + .nnt release')
+    parser.add_argument('--weights-out', type=Path, default=None, help='Output weights directory for --package-factors-dir (defaults to <domain>/packages/<package-id>/.natlang/weights)')
+    parser.add_argument('--package-id', default=None, help='Package identifier for --package-factors-dir (inferred from --weights-out when omitted)')
+    parser.add_argument('--base-identity-json', type=Path, default=None, help='JSON file containing exact 4-field base NativeModelIdentity')
+    parser.add_argument('--trained-episode-count', type=int, default=None, help='Optional trained episode count recorded in sleep_state.json for --package-factors-dir')
+    parser.add_argument('--dataset-sha256', default=None, help='Optional dataset SHA-256 recorded in sleep_state.json for --package-factors-dir')
     parser.add_argument('--base-model', default=None, help='Base model path passed to exp0_sft.py --base')
     parser.add_argument('--checkpoint', default=None, help='Starting checkpoint path passed to exp0_sft.py --checkpoint')
+    parser.add_argument('--work-dir', type=Path, default=None, help='Scratch directory for per-package datasets, chains, and factor exports (keeps packages/<pkg>/.natlang/weights lean)')
     parser.add_argument('--train-budget-gb', type=float, default=48.0, help='Memory ledger budget (GiB) for emitted/invoked LoRA training commands')
     parser.add_argument('--refresh-hkb', action='store_true', help='Refresh domains/<domain>/.natlang/hkb/hkb_overlay.sqlite and adaptation-priors.json')
     parser.add_argument('--skip-consolidate', action='store_true', help='Skip running `node ts-host/dist/cli/main.js evolve consolidate <domain> --prune --json`')
@@ -1014,13 +1675,47 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--python-bin', default=None, help='Explicit python binary for emitted/invoked training commands')
     parser.add_argument('--report-out', type=Path, default=None, help='Output path for the JSON sleep-pass report')
     args = parser.parse_args(argv)
-    if not (args.domain_flag or args.domain_pos):
+    if args.package_factors_dir is not None:
+        if args.weights_out is None and not ((args.domain_flag or args.domain_pos) and args.package_id):
+            parser.error('--package-factors-dir requires --weights-out or both --domain and --package-id')
+    elif not (args.domain_flag or args.domain_pos):
         parser.error('domain directory is required (pass positional DOMAIN or --domain PATH)')
     return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.package_factors_dir is not None:
+        domain_arg = args.domain_flag or args.domain_pos
+        domain_root = _resolve_domain_root(domain_arg) if domain_arg else None
+        domain_name = domain_root.name if domain_root is not None else None
+        weights_out = args.weights_out
+        pkg_id = args.package_id
+        if weights_out is None:
+            assert domain_root is not None and pkg_id
+            weights_out = domain_root / 'packages' / pkg_id / '.natlang' / 'weights'
+        if not pkg_id:
+            pkg_id = _infer_package_id_from_weights_dir(weights_out)
+        if not pkg_id:
+            raise ValueError('--package-id is required when it cannot be inferred from --weights-out')
+        raw_argv = list(argv) if argv is not None else sys.argv[1:]
+        explicit_rank = any(a == '--lora-rank' or a.startswith('--lora-rank=') for a in raw_argv)
+        summary = export_lora_factors_to_weight_release(
+            factors_dir=args.package_factors_dir,
+            weights_dir=weights_out,
+            package_id=pkg_id,
+            domain=domain_name,
+            base_identity_json=args.base_identity_json,
+            base_model=args.base_model,
+            checkpoint=args.checkpoint,
+            lora_rank=args.lora_rank if explicit_rank else None,
+            lora_alpha=args.lora_alpha,
+            trained_episode_count=args.trained_episode_count,
+            dataset_sha256=args.dataset_sha256,
+        )
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
     domain_root = _resolve_domain_root(args.domain_flag or args.domain_pos)
     run_dirs = _discover_run_dirs(args.run_dir, args.runs_glob)
     report = run_sleep_compile(
@@ -1037,6 +1732,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_consolidate=not args.skip_consolidate,
         base_model=args.base_model,
         checkpoint=args.checkpoint,
+        base_identity_json=args.base_identity_json,
+        work_dir=args.work_dir,
         train_budget_gb=args.train_budget_gb,
         node_bin=args.node_bin,
         python_bin=args.python_bin,

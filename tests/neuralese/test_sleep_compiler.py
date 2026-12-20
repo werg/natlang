@@ -334,11 +334,14 @@ def test_sleep_compiler_end_to_end_isolation_hkb_and_consolidation(tmp_path: Pat
     assert report['package_summaries']['dev-git']['reason'] == 'insufficient_episodes'
     assert report['dropped_excluded'] >= 3
 
-    # Verify per-package JSONL dataset & manifest contents
+    # Verify per-package JSONL dataset & sleep_state.json contents (manifest.json must NOT be clobbered on dry-run)
     ds_path = domain / 'packages' / 'lang-python' / '.natlang' / 'weights' / 'package_train_episodes.jsonl'
+    state_path = domain / 'packages' / 'lang-python' / '.natlang' / 'weights' / 'sleep_state.json'
     mf_path = domain / 'packages' / 'lang-python' / '.natlang' / 'weights' / 'manifest.json'
     assert ds_path.is_file()
-    assert mf_path.is_file()
+    assert state_path.is_file()
+    assert not mf_path.exists(), 'dry_run must not write a fake manifest.json'
+    assert str(domain / 'packages' / 'lang-python' / '.natlang' / 'weights' / 'factors') in py_ready['train_command']
     ds_rows = [json.loads(line) for line in ds_path.read_text(encoding='utf-8').splitlines() if line.strip()]
     assert len(ds_rows) == 11
     assert all(r['split'] == 'train' and r['passed'] is True for r in ds_rows)
@@ -350,8 +353,9 @@ def test_sleep_compiler_end_to_end_isolation_hkb_and_consolidation(tmp_path: Pat
     assert len(twin_rows[0]['turns']) == 1
     assert twin_rows[0]['turns'][0]['verified'] is True
 
-    manifest_data = json.loads(mf_path.read_text(encoding='utf-8'))
-    assert manifest_data['trained_episode_count'] == 0, 'dry_run must not falsely mark weights as trained'
+    state_data = json.loads(state_path.read_text(encoding='utf-8'))
+    assert state_data['schema'] == 'natlang.sleep-compiler-state/1'
+    assert state_data['trained_episode_count'] == 0, 'dry_run must not falsely mark weights as trained'
 
     # 2. Verify HKB overlay and adaptation-priors.json refresh
     assert report['hkb_refreshed'] is True
@@ -392,15 +396,89 @@ def test_sleep_compiler_end_to_end_isolation_hkb_and_consolidation(tmp_path: Pat
     assert 'pytest' in cluster_by_id['pkg:lang-python']['top_capabilities']
 
 
+def _sample_native_identity() -> dict[str, str]:
+    import hashlib
+
+    return {
+        'architecture': 'lfm3',
+        'checkpoint_sha256': hashlib.sha256(b'test-lfm3-checkpoint').hexdigest(),
+        'embedding_weight_sha256': hashlib.sha256(b'test-lfm3-embedding').hexdigest(),
+        'tokenizer_fingerprint': hashlib.sha256(b'test-lfm3-tokenizer').hexdigest(),
+    }
+
+
+def _write_synthetic_factors_dir(
+    factors_dir: Path,
+    *,
+    base_identity: dict[str, str],
+    rank: int = 4,
+    alpha: float = 4.0,
+    as_pt: bool = False,
+) -> tuple[dict, dict[str, float]]:
+    import hashlib
+    import torch
+    from safetensors.torch import save_file
+
+    factors_dir.mkdir(parents=True, exist_ok=True)
+    gen = torch.Generator().manual_seed(17)
+    raw_tensors = {
+        'lora_A.model.layers.0.self_attn.q_proj.weight': torch.randn((rank, 16), generator=gen, dtype=torch.float32),
+        'lora_B.model.layers.0.self_attn.q_proj.weight': torch.randn((32, rank), generator=gen, dtype=torch.float32) * 0.05,
+        'lora_A.model.layers.0.feed_forward.w2.weight': torch.randn((rank, 24), generator=gen, dtype=torch.float32),
+        'lora_B.model.layers.0.feed_forward.w2.weight': torch.randn((16, rank), generator=gen, dtype=torch.float32) * 0.05,
+        # Trainable Neuralese rows may accompany exp0_sft factor exports and must be ignored by free-lora packaging
+        'trainable_rows.rows': torch.zeros((4, 16), dtype=torch.float32),
+        'trainable_rows.token_ids': torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+    }
+    scales = {
+        'model.layers.0.self_attn.q_proj.weight': alpha / float(rank),
+        'model.layers.0.feed_forward.w2.weight': alpha / float(rank),
+    }
+    if as_pt:
+        fname = 'lora_factors.pt'
+        fpath = factors_dir / fname
+        torch.save(raw_tensors, fpath)
+    else:
+        fname = 'adapter_factors_fp32.safetensors'
+        fpath = factors_dir / fname
+        save_file(raw_tensors, str(fpath), metadata={'format': 'pt'})
+
+    file_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+    eff_sha = hashlib.sha256(f'{base_identity["checkpoint_sha256"]}:{file_sha}'.encode('utf-8')).hexdigest()
+    policy_manifest = {
+        'schema': 'natlang.lfm3-adapter-factors/1',
+        'learner_step': 12,
+        'base_checkpoint_sha256': base_identity['checkpoint_sha256'],
+        'effective_policy_sha256': eff_sha,
+        'adapter_factors_file': fname,
+        'adapter_factors_sha256': file_sha,
+        'adapter_spec': {
+            'target_families': ['self_attn.q_proj', 'feed_forward.w2'],
+            'rank': rank,
+            'alpha': alpha,
+            'dropout': 0.0,
+            'gate_rank': None,
+            'dtype': 'float32',
+            'trainable_rows': True,
+        },
+        'scales': scales,
+        'objective_version': 'sft_ambient_v1',
+        'has_trainable_rows': True,
+    }
+    (factors_dir / 'policy_manifest.json').write_text(json.dumps(policy_manifest, indent=2), encoding='utf-8')
+    return raw_tensors, scales
+
+
 def test_sleep_compiler_retriggers_on_episode_growth_and_updates_manifest_on_train(tmp_path: Path):
     domain = _make_domain(tmp_path)
+    identity = _sample_native_identity()
     # Existing weights trained on 10 episodes; new run has 20 verified episodes -> growth == 10 triggers rebuild
     weights_dir = domain / 'packages' / 'net-http-tls' / '.natlang' / 'weights'
     weights_dir.mkdir(parents=True)
     (weights_dir / 'adapter.safetensors').write_bytes(b'v1')
-    (weights_dir / 'manifest.json').write_text(
+    (weights_dir / 'sleep_state.json').write_text(
         json.dumps({
-            'schema': 'natlang.package-weights-manifest/1',
+            'schema': 'natlang.sleep-compiler-state/1',
             'package_id': 'net-http-tls',
             'trained_episode_count': 10,
             'status': 'trained',
@@ -439,31 +517,50 @@ def test_sleep_compiler_retriggers_on_episode_growth_and_updates_manifest_on_tra
             run_consolidate=False,
         )
 
-    # Successful mocked trainer updates status='trained' and trained_episode_count=20
-    with mock.patch.object(
-        sleep_compiler.subprocess,
-        'run',
-        return_value=subprocess.CompletedProcess(args=['train'], returncode=0, stdout='ok', stderr=''),
-    ) as m_run:
+    # Mocked trainer exports factors into `--export-factors-dir` -> automatic packaging into `.nnt` + `manifest.json` + `result.json` + `sleep_state.json`
+    def _fake_train(cmd, **kwargs):
+        idx = cmd.index('--export-factors-dir')
+        fdir = Path(cmd[idx + 1])
+        _write_synthetic_factors_dir(fdir, base_identity=identity, rank=4, alpha=4.0, as_pt=False)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout='ok', stderr='')
+
+    with mock.patch.object(sleep_compiler.subprocess, 'run', side_effect=_fake_train) as m_run:
         report = sleep_compiler.run_sleep_compile(
             domain_root=domain,
             run_dirs=[run_dir],
             train_adapters=True,
+            lora_rank=4,
             base_model='models/base',
             checkpoint='models/ckpt.pt',
+            base_native_identity=identity,
             run_consolidate=False,
         )
     assert m_run.call_count == 1
     assert [p['package_id'] for p in report['packages_ready_for_lora']] == ['net-http-tls']
-    assert report['packages_ready_for_lora'][0]['reason'] == 'episode_growth'
-    assert report['packages_ready_for_lora'][0]['episode_growth'] == 10
-    assert report['packages_ready_for_lora'][0]['status'] == 'trained'
+    ready = report['packages_ready_for_lora'][0]
+    assert ready['reason'] == 'episode_growth'
+    assert ready['episode_growth'] == 10
+    assert ready['status'] == 'trained'
+    assert ready['artifact_id'].startswith('nnt1_')
+    assert (weights_dir / 'artifacts' / f"{ready['artifact_id']}.nnt").is_file()
 
     mf = json.loads((weights_dir / 'manifest.json').read_text(encoding='utf-8'))
-    assert mf['status'] == 'trained'
-    assert mf['trained_episode_count'] == 20
+    assert mf['schema'] == 'natlang.adapters/v1'
+    assert mf['artifacts'][0]['artifact'] == ready['artifact_id']
+    res = json.loads((weights_dir / 'result.json').read_text(encoding='utf-8'))
+    assert res['schema'] == 'natlang.tune.build-result/1'
+    assert res['artifacts'][0]['artifact'] == ready['artifact_id']
+    st = json.loads((weights_dir / 'sleep_state.json').read_text(encoding='utf-8'))
+    assert st['status'] == 'trained'
+    assert st['trained_episode_count'] == 20
+    assert st['artifact_id'] == ready['artifact_id']
+    # Post-release scratch cleanup: weights_dir must NOT retain bulky training datasets, chains, or raw factors
+    assert not (weights_dir / 'package_train_episodes.jsonl').exists()
+    assert not (weights_dir / 'chains_train.pkl').exists()
+    assert not (weights_dir / 'factors').exists()
+    assert not (weights_dir / 'adapter').exists()
 
-    # Immediate re-run with same 20 episodes sees weights_fresh and does NOT retrigger
+    # Immediate re-run with same 20 episodes sees weights_fresh (checking sleep_state.json + manifest/result + .nnt) and does NOT retrigger
     report2 = sleep_compiler.run_sleep_compile(
         domain_root=domain,
         run_dirs=[run_dir],
@@ -511,9 +608,256 @@ def test_sleep_compiler_failed_trainer_preserves_previous_count_fail_closed(tmp_
                 run_consolidate=False,
             )
 
-    mf = json.loads((domain / 'packages' / 'dev-git' / '.natlang' / 'weights' / 'manifest.json').read_text(encoding='utf-8'))
-    assert mf['status'] == 'train_failed'
-    assert mf['trained_episode_count'] == 0
+    wdir = domain / 'packages' / 'dev-git' / '.natlang' / 'weights'
+    assert not (wdir / 'manifest.json').exists(), 'failed train must never write a broken manifest.json'
+    st = json.loads((wdir / 'sleep_state.json').read_text(encoding='utf-8'))
+    assert st['status'] == 'train_failed'
+    assert st['trained_episode_count'] == 0
+
+
+def test_export_lora_factors_to_weight_release_cross_language_roundtrip(tmp_path: Path):
+    """Real cross-language round-trip: Python `.nnt` + `manifest.json` + `result.json` -> native_adapters + Node ts-host."""
+    import torch
+    from natlang_neuralese.export.native_hf import packed_slot_rank
+    from natlang_neuralese.model.native_adapters import lowrank_factors, resolve_adapters
+    from natlang_neuralese.model.native_artifact import decode_native_tensor_artifact
+    from natlang_neuralese.serve.store import TensorStore
+
+    domain = _make_domain(tmp_path)
+    identity = _sample_native_identity()
+
+    # 1. Fail-closed checks: never fabricate NativeModelIdentity hashes, reject checksum or checkpoint mismatch
+    pt_factors_dir = tmp_path / 'exported-pt-factors'
+    raw_tensors, _ = _write_synthetic_factors_dir(pt_factors_dir, base_identity=identity, rank=4, alpha=8.0, as_pt=True)
+    py_weights_dir = domain / 'packages' / 'lang-python' / '.natlang' / 'weights'
+
+    with pytest.raises(ValueError, match='NativeModelIdentity'):
+        sleep_compiler.export_lora_factors_to_weight_release(
+            factors_dir=pt_factors_dir,
+            weights_dir=py_weights_dir,
+            package_id='lang-python',
+            domain='software-engineering',
+        )
+
+    wrong_identity = {**identity, 'checkpoint_sha256': 'f' * 64}
+    with pytest.raises(ValueError, match='checkpoint_sha256'):
+        sleep_compiler.export_lora_factors_to_weight_release(
+            factors_dir=pt_factors_dir,
+            weights_dir=py_weights_dir,
+            package_id='lang-python',
+            domain='software-engineering',
+            base_native_identity=wrong_identity,
+        )
+
+    # 2. Export real `.nnt` + sealed `manifest.json` + `result.json` + `sleep_state.json` from `lora_factors.pt`
+    exported = sleep_compiler.export_lora_factors_to_weight_release(
+        factors_dir=pt_factors_dir,
+        weights_dir=py_weights_dir,
+        package_id='lang-python',
+        domain='software-engineering',
+        base_native_identity=identity,
+        trained_episode_count=14,
+        dataset_sha256='a' * 64,
+    )
+    artifact_id = exported['artifact_id']
+    assert artifact_id.startswith('nnt1_')
+    artifact_path = py_weights_dir / 'artifacts' / f'{artifact_id}.nnt'
+    manifest_path = py_weights_dir / 'manifest.json'
+    result_path = py_weights_dir / 'result.json'
+    sleep_state_path = py_weights_dir / 'sleep_state.json'
+    assert artifact_path.is_file()
+    assert manifest_path.is_file()
+    assert result_path.is_file()
+    assert sleep_state_path.is_file()
+
+    # 3. Verify Python serving contract (`decode_native_tensor_artifact`, `resolve_adapters`, `lowrank_factors`, `packed_slot_rank`)
+    decoded_art, decoded_id = decode_native_tensor_artifact(artifact_path.read_bytes())
+    assert decoded_id == artifact_id
+    assert decoded_art.kind == 'adapter-coefficients'
+    spec = decoded_art.provenance['adapter_spec']
+    assert spec['kind'] == 'free-lora'
+    assert spec['rank'] == 4
+    assert spec['alpha'] == 8.0
+    assert packed_slot_rank([spec]) == 4
+
+    store = TensorStore()
+    store.put_native_tensor_artifact(decoded_art)
+
+    class _StubEngine:
+        native_identity = identity
+        native_target_shapes = {
+            'port.hf.model.layers.0.self_attn.q_proj.weight': (32, 16),
+            'port.hf.model.layers.0.feed_forward.w2.weight': (16, 24),
+        }
+
+    _StubEngine.store = store
+    resolved = resolve_adapters(_StubEngine(), [{'id': artifact_id, 'scale': 1.0}])
+    lr = lowrank_factors(resolved)
+    b_q, a_q = lr['port.hf.model.layers.0.self_attn.q_proj.weight']
+    expected_delta_q = (8.0 / 4.0) * (
+        raw_tensors['lora_B.model.layers.0.self_attn.q_proj.weight']
+        @ raw_tensors['lora_A.model.layers.0.self_attn.q_proj.weight']
+    )
+    assert torch.allclose(b_q @ a_q, expected_delta_q, atol=1e-5)
+
+    # 4. Also verify standalone CLI `--package-factors-dir` on safetensors export into `net-http-tls`
+    st_factors_dir = tmp_path / 'exported-st-factors'
+    _write_synthetic_factors_dir(st_factors_dir, base_identity=identity, rank=4, alpha=4.0, as_pt=False)
+    id_json = tmp_path / 'base_identity.json'
+    id_json.write_text(json.dumps(identity), encoding='utf-8')
+    rc = sleep_compiler.main([
+        '--package-factors-dir', str(st_factors_dir),
+        '--domain', str(domain),
+        '--package-id', 'net-http-tls',
+        '--base-identity-json', str(id_json),
+        '--trained-episode-count', '18',
+    ])
+    assert rc == 0
+    net_weights_dir = domain / 'packages' / 'net-http-tls' / '.natlang' / 'weights'
+    assert (net_weights_dir / 'manifest.json').is_file()
+    assert (net_weights_dir / 'result.json').is_file()
+    assert (net_weights_dir / 'sleep_state.json').is_file()
+
+    # Create a pending-only package dir (sleep_state.json only) to confirm resolveAutoWeightsPath skips it
+    git_weights_dir = domain / 'packages' / 'dev-git' / '.natlang' / 'weights'
+    git_weights_dir.mkdir(parents=True)
+    (git_weights_dir / 'sleep_state.json').write_text(
+        json.dumps({'schema': 'natlang.sleep-compiler-state/1', 'package_id': 'dev-git', 'status': 'dry_run', 'trained_episode_count': 0}),
+        encoding='utf-8',
+    )
+
+    # 5. Real Node cross-language verification: `validateManifest`, `parseManifest`, `loadProgramWeights` + `.nnt` hydration, and `resolveAutoWeightsPath`
+    node_script = r"""
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const [repoRoot, domainRoot, weightsDir, manifestPath, artifactId] = process.argv.slice(1);
+const mod = (rel) => import(pathToFileURL(`${repoRoot}/${rel}`).href);
+
+const { parseManifest, validateManifest } = await mod('ts-host/dist/adaptation/weights/manifest.js');
+const { loadProgramWeights } = await mod('ts-host/dist/adaptation/weights/program-weights.js');
+const { MemoryNeuraleseStore } = await mod('ts-host/dist/native/neuralese-store.js');
+const { resolveAutoWeightsPath } = await mod('ts-host/dist/evolution/agent-runner.js');
+
+// A. Exact manifest.json validation (including cross-language SHA-256 digest verification)
+const rawManifest = readFileSync(manifestPath, 'utf8');
+const parsed = JSON.parse(rawManifest);
+validateManifest(parsed);
+const sealed = parseManifest(rawManifest);
+assert.equal(sealed.schema, 'natlang.adapters/v1');
+assert.equal(sealed.artifacts.length, 1);
+assert.equal(sealed.artifacts[0].artifact, artifactId);
+assert.equal(sealed.artifacts[0].parameterization, 'free-lora');
+assert.equal(sealed.artifacts[0].rank, 4);
+
+// B. loadProgramWeights from weightsDir (result.json) AND manifestPath (manifest.json) hydrates & verifies `.nnt` in store
+for (const source of [weightsDir, manifestPath]) {
+  const store = new MemoryNeuraleseStore();
+  const binding = await loadProgramWeights(source, { store, executor: sealed.base, strict: true });
+  assert.equal(binding.isProgramWide, true);
+  assert.equal(await store.hasNativeTensorArtifact(artifactId), true, `store must hydrate ${artifactId} from ${source}`);
+  const storedArt = await store.getNativeTensorArtifact(artifactId);
+  assert.equal(storedArt.id, artifactId);
+  assert.equal(storedArt.metadata.kind, 'adapter-coefficients');
+  const stack = binding.resolve('evolveDomainExecutor', undefined, null);
+  assert.equal(stack.status, 'ready');
+  assert.equal(stack.binding, 'program');
+  assert.deepEqual(stack.effective.map((e) => ({ id: e.id, scale: e.scale, node: e.node })), [
+    { id: artifactId, scale: 1, node: 'tree:' },
+  ]);
+}
+
+// C. agent-runner.ts resolveAutoWeightsPath selects the packaged weights dir and skips pending-only packages
+assert.equal(resolveAutoWeightsPath(domainRoot, ['lang-python']), weightsDir);
+assert.equal(resolveAutoWeightsPath(domainRoot, ['dev-git']), undefined);
+assert.equal(resolveAutoWeightsPath(domainRoot, ['dev-git', 'lang-python']), weightsDir);
+assert.equal(resolveAutoWeightsPath(domainRoot, ['lang-python'], '/explicit/override'), undefined);
+console.log(JSON.stringify({ ok: true, artifactId, digest: sealed.digest }));
+"""
+    proc = subprocess.run(
+        [_find_node(), '--input-type=module', '-e', node_script, str(REPO_ROOT), str(domain), str(py_weights_dir), str(manifest_path), artifact_id],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f'Node cross-language verification failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}'
+    node_out = json.loads(proc.stdout.strip())
+    assert node_out['ok'] is True
+    assert node_out['artifactId'] == artifact_id
+    assert node_out['digest'] == exported['manifest_digest']
+
+
+def test_sleep_compiler_work_dir_keeps_weights_dir_lean_and_cleans_scratch(tmp_path: Path):
+    domain = _make_domain(tmp_path)
+    work_dir = tmp_path / 'sleep-work'
+    identity = _sample_native_identity()
+
+    run_dir = tmp_path / 'run-work'
+    run_dir.mkdir(parents=True)
+    rows = [
+        {
+            'schema': 'natlang.rollout/1',
+            'episode_id': f'py_ep_{i}',
+            'task_id': f'py_t_{i}',
+            'source_group': f'py_sg_{i}',
+            'domain': 'software-engineering',
+            'split': 'train',
+            'passed': True,
+            'mounted_packages': ['lang-python'],
+            'turns': [_make_turn(f'py {i}')],
+        }
+        for i in range(10)
+    ]
+    (run_dir / 'executor_rollouts.jsonl').write_text(
+        ''.join(json.dumps(r) + '\n' for r in rows),
+        encoding='utf-8',
+    )
+
+    # 1. Dry-run with --work-dir puts dataset/chains/factors inside work_dir, leaving weights_dir with ONLY sleep_state.json
+    report_path = tmp_path / 'work_dry_report.json'
+    rc = sleep_compiler.main([
+        '--domain', str(domain),
+        '--run-dir', str(run_dir),
+        '--work-dir', str(work_dir),
+        '--dry-run-train',
+        '--skip-consolidate',
+        '--report-out', str(report_path),
+    ])
+    assert rc == 0
+    weights_dir = domain / 'packages' / 'lang-python' / '.natlang' / 'weights'
+    pkg_work = work_dir / 'software-engineering' / 'lang-python'
+    assert (pkg_work / 'package_train_episodes.jsonl').is_file()
+    assert not (weights_dir / 'package_train_episodes.jsonl').exists()
+    assert not (weights_dir / 'chains_train.pkl').exists()
+    assert sorted(p.name for p in weights_dir.iterdir()) == ['sleep_state.json']
+
+    dry_rep = json.loads(report_path.read_text(encoding='utf-8'))
+    train_cmd = dry_rep['packages_ready_for_lora'][0]['train_command']
+    assert str(pkg_work / 'chains_train.pkl') in train_cmd
+    assert str(pkg_work / 'factors') in train_cmd
+    assert str(pkg_work / 'adapter') in train_cmd
+
+    # 2. Pre-seed stray scratch files in weights_dir and verify export_lora_factors_to_weight_release removes them
+    # while leaving an external factors_dir intact
+    (weights_dir / 'package_train_episodes.jsonl').write_text('stray\n', encoding='utf-8')
+    (weights_dir / 'chains_train.pkl').write_bytes(b'stray-pkl')
+    ext_factors = tmp_path / 'ext-factors'
+    _write_synthetic_factors_dir(ext_factors, base_identity=identity, rank=4, alpha=4.0, as_pt=False)
+    exported = sleep_compiler.export_lora_factors_to_weight_release(
+        factors_dir=ext_factors,
+        weights_dir=weights_dir,
+        package_id='lang-python',
+        domain='software-engineering',
+        base_native_identity=identity,
+        trained_episode_count=10,
+    )
+    assert 'package_train_episodes.jsonl' in exported['cleaned_scratch']
+    assert 'chains_train.pkl' in exported['cleaned_scratch']
+    assert not (weights_dir / 'package_train_episodes.jsonl').exists()
+    assert not (weights_dir / 'chains_train.pkl').exists()
+    assert ext_factors.is_dir() and (ext_factors / 'policy_manifest.json').is_file()
+    assert sorted(p.name for p in weights_dir.iterdir()) == ['artifacts', 'manifest.json', 'result.json', 'sleep_state.json']
 
 
 def test_sleep_compiler_contains_no_machine_paths():

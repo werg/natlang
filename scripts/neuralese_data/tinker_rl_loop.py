@@ -3500,7 +3500,7 @@ def _copy_isolated_evolve_domain(domain_src: Path, dst_dir: Path) -> Path:
     shutil.copytree(
         domain_src,
         dst_dir,
-        ignore=shutil.ignore_patterns('.git', 'node_modules', 'dist'),
+        ignore=shutil.ignore_patterns('.git', 'node_modules', 'dist', 'package_train_episodes.jsonl', 'chains_train.pkl', '*.jsonl.tmp'),
     )
     return dst_dir
 

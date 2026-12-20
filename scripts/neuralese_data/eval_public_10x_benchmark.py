@@ -87,7 +87,11 @@ def _prepare_work_domain(
     src_domain = domains_dir / domain_name
     if not src_domain.is_dir():
         raise FileNotFoundError(f"Living domain directory not found: {src_domain}")
-    shutil.copytree(src_domain, work_domain)
+    shutil.copytree(
+        src_domain,
+        work_domain,
+        ignore=shutil.ignore_patterns("package_train_episodes.jsonl", "chains_train.pkl", "*.jsonl.tmp"),
+    )
     if strip_adaptation:
         for sub in ("weights", "compiled", "hkb"):
             target = work_domain / ".natlang" / sub

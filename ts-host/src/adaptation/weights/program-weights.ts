@@ -75,10 +75,12 @@ function isNativeIdentity(value: unknown): value is NativeModelIdentity {
     .every(key => typeof candidate[key] === 'string' && (candidate[key] as string).length > 0);
 }
 
-async function hydrateSoftStates(
+async function hydrateReleaseObjects(
   baseDir: string,
   softStates: readonly SoftState[],
   softStateFiles: Readonly<Record<string, string>> | undefined,
+  artifacts: readonly WeightArtifact[],
+  families: readonly { readonly artifact: string }[],
   store: NeuraleseStore | undefined,
   publishedOnly = false,
 ): Promise<void> {
@@ -88,7 +90,10 @@ async function hydrateSoftStates(
       throw new Error(`program-weights-unpublished: ${state.state}`);
     return;
   }
-  if (!softStates.length || !store?.putNativeStateWire) return;
+  const artifactIds = [...new Set([...artifacts.map(item => item.artifact), ...families.map(item => item.artifact)])];
+  const needsSoft = softStates.length > 0 && Boolean(store?.putNativeStateWire);
+  const needsTensors = artifactIds.length > 0 && Boolean(store?.putNativeTensorArtifact);
+  if ((!needsSoft && !needsTensors) || !store) return;
   const { existsSync, readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const resolveStatePath = (id: string): string | undefined => {
@@ -112,12 +117,24 @@ async function hydrateSoftStates(
       return existsSync(full) ? decodeNativeTensorArtifact(new Uint8Array(readFileSync(full)), id) : undefined;
     },
   };
-  for (const stateId of new Set(softStates.map(item => item.state))) {
-    const full = resolveStatePath(stateId);
-    if (!full) continue;
-    const saved = await archiveNativeArtifactFrom(source, store, stateId);
-    if (saved.id !== stateId) {
-      throw new Error(`neuralese-block-integrity: ${full} does not hold state ${stateId}`);
+  if (needsSoft) {
+    for (const stateId of new Set(softStates.map(item => item.state))) {
+      const full = resolveStatePath(stateId);
+      if (!full) continue;
+      const saved = await archiveNativeArtifactFrom(source, store, stateId);
+      if (saved.id !== stateId) {
+        throw new Error(`neuralese-block-integrity: ${full} does not hold state ${stateId}`);
+      }
+    }
+  }
+  if (needsTensors) {
+    for (const artifactId of artifactIds) {
+      const full = join(baseDir, 'artifacts', `${artifactId}.nnt`);
+      if (!existsSync(full)) continue;
+      const saved = await archiveNativeArtifactFrom(source, store, artifactId);
+      if (saved.id !== artifactId) {
+        throw new Error(`neuralese-block-integrity: ${full} does not hold artifact ${artifactId}`);
+      }
     }
   }
 }
@@ -130,11 +147,18 @@ export async function loadProgramWeights(
   sourcePath: string,
   options: LoadProgramWeightsOptions = {},
 ): Promise<WeightBinding> {
-  const { readFileSync, statSync } = await import('node:fs');
+  const { existsSync, readFileSync, statSync } = await import('node:fs');
   const { dirname, join } = await import('node:path');
   const isDir = statSync(sourcePath).isDirectory();
   const baseDir = isDir ? sourcePath : dirname(sourcePath);
-  const jsonPath = isDir ? join(sourcePath, 'result.json') : sourcePath;
+  const resolveDirJson = (dir: string): string => {
+    for (const name of ['result.json', 'manifest.json', 'natlang.adapters.json']) {
+      const candidate = join(dir, name);
+      if (existsSync(candidate)) return candidate;
+    }
+    return join(dir, 'result.json');
+  };
+  const jsonPath = isDir ? resolveDirJson(sourcePath) : sourcePath;
   const rawText = readFileSync(jsonPath, 'utf8');
   const parsed = JSON.parse(rawText) as Record<string, unknown>;
 
@@ -156,7 +180,7 @@ export async function loadProgramWeights(
         artifacts: kept.map(item => ({ ...item, requires: item.requires.filter(dep => keptIds.has(dep)) })),
       });
     }
-    await hydrateSoftStates(baseDir, manifest.softStates, undefined, options.store, options.publishedOnly);
+    await hydrateReleaseObjects(baseDir, manifest.softStates, undefined, manifest.artifacts, manifest.families, options.store, options.publishedOnly);
     await checkPublished(manifest);
     return new WeightBinding(manifest, {
       ...(options.executor ? { executor: options.executor } : {}),
@@ -266,7 +290,7 @@ export async function loadProgramWeights(
     receipts: {},
   });
 
-  await hydrateSoftStates(baseDir, manifest.softStates, result.softStateFiles, options.store, options.publishedOnly);
+  await hydrateReleaseObjects(baseDir, manifest.softStates, result.softStateFiles, manifest.artifacts, manifest.families, options.store, options.publishedOnly);
   await checkPublished(manifest);
   return new WeightBinding(manifest, {
     ...(options.executor ? { executor: options.executor } : {}),
