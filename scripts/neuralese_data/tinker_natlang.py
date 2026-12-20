@@ -121,7 +121,9 @@ def close_tinker_client(
         except Exception:
             closed_ok = False
     if not closed_ok:
-        for attr in ('_session_holder', '_rest_holder', 'holder'):
+        # Only close holders directly owned by a ServiceClient (_session_holder / _rest_holder);
+        # never close child SamplingClient/TrainingClient `.holder`, which is shared with parent ServiceClient!
+        for attr in ('_session_holder', '_rest_holder'):
             holder = getattr(client, attr, None)
             holder_close = getattr(holder, 'close', None)
             if callable(holder_close):

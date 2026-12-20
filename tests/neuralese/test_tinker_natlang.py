@@ -774,5 +774,20 @@ def test_close_tinker_client_handles_service_client_status_future_and_zero_arg()
     tn.close_tinker_client(_FakeZeroArgClient())
     assert zero_arg_closed == [True]
 
+    # Child SamplingClient/TrainingClient sharing parent ServiceClient's `.holder` must NOT close it!
+    shared_holder_closed = []
+
+    class _SharedHolder:
+        def close(self) -> None:
+            shared_holder_closed.append(True)
+
+    class _FakeSamplingClient:
+        def __init__(self, holder: _SharedHolder) -> None:
+            self.holder = holder
+
+    tn.close_tinker_client(_FakeSamplingClient(_SharedHolder()))
+    assert shared_holder_closed == []
+
+
 
 
