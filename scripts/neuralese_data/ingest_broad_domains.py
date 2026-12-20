@@ -597,15 +597,33 @@ sys.exit(0 if passed else 1)
 # --------------------------------------------------------------------------- 1A. BIRD SQLite Tasks
 
 
+BIRD_DEV_EXCLUDED_DBS: frozenset[str] = frozenset({
+    "california_schools",
+    "card_games",
+    "codebase_community",
+    "debit_card_specializing",
+    "european_football_2",
+    "financial",
+    "formula_1",
+    "student_club",
+    "superhero",
+    "thrombosis_prediction",
+    "toxicology",
+})
+
+
 def _stage_readonly_sqlite(src_db: Path, readonly_dir: Path, split_tag: str, db_id: str) -> Path:
     dest_dir = readonly_dir / split_tag
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{db_id}.sqlite"
-    if not dest.exists():
-        tmp = dest_dir / f".{db_id}.sqlite.tmp"
-        shutil.copy2(src_db, tmp)
-        os.chmod(tmp, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        tmp.replace(dest)
+    target = src_db.resolve()
+    if dest.is_symlink():
+        if dest.resolve() == target:
+            return dest
+        dest.unlink()
+    elif dest.exists():
+        dest.unlink()
+    dest.symlink_to(target)
     return dest
 
 
@@ -895,7 +913,9 @@ def materialize_bird_sql_tasks(
             continue
         out_list = train_tasks if evolve_split == "train" else holdout_tasks
         used_dbs = used_train_dbs if evolve_split == "train" else used_holdout_dbs
-        forbidden_dbs = used_train_dbs if evolve_split == "holdout" else set()
+        forbidden_dbs = (
+            set(BIRD_DEV_EXCLUDED_DBS) if evolve_split == "train" else set(used_train_dbs)
+        )
 
         # Mode A: Explicit BIRD train.json / dev.json present.
         if explicit_rows:
@@ -1403,19 +1423,21 @@ def materialize_contractnli_tasks(
         in_sweet_spot = 0 if 2500 <= text_len <= 18000 else 1
         return (0 if has_contra else 1, in_sweet_spot, int(d["id"]))
 
-    holdout_docs = sorted(test_payload["documents"], key=doc_sort_key)[:n_holdout]
+    all_test_docs = sorted(test_payload["documents"], key=doc_sort_key)
+    holdout_docs = all_test_docs[:n_holdout]
     holdout_ids = {int(d["id"]) for d in holdout_docs}
-    holdout_dedup_meta = [(_norm_prefix(d["text"]), _word_shingles(d["text"])) for d in holdout_docs]
+    all_test_ids = {int(d["id"]) for d in all_test_docs}
+    all_test_dedup_meta = [(_norm_prefix(d["text"]), _word_shingles(d["text"])) for d in all_test_docs]
 
-    # Filter train.json against holdout near-duplicates so zero NDAs leak across splits!
+    # Filter train.json against ALL test.json documents for exact IDs and near-duplicates!
     train_docs: list[dict[str, Any]] = []
     skipped_near_dups = 0
     for d in sorted(train_payload["documents"], key=doc_sort_key):
         if len(train_docs) >= n_train:
             break
-        if int(d["id"]) in holdout_ids:
+        if int(d["id"]) in all_test_ids:
             continue
-        if _is_near_duplicate(d, holdout_dedup_meta):
+        if _is_near_duplicate(d, all_test_dedup_meta):
             skipped_near_dups += 1
             continue
         train_docs.append(d)

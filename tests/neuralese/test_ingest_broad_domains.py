@@ -42,6 +42,7 @@ def _make_sqlite_db(path: Path, dept_names: list[str]) -> None:
     conn.executemany("INSERT INTO sales (sale_id, dept_id, region, amount) VALUES (?, ?, ?, ?);", rows)
     conn.commit()
     conn.close()
+    os.chmod(path, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
 
 
 def _make_contractnli_fixture(root: Path) -> None:
