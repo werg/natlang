@@ -85,17 +85,31 @@ def auto_device(min_free_gb: float = 4.0) -> str:
     return "cuda" if free >= min_free_gb * 2**30 else "cpu"
 
 
+def _configure_cuda_fast_math() -> None:
+    """Enable TF32 Tensor Cores on Ampere/Ada/Hopper/Blackwell GPUs for FP32 matmuls."""
+    if not torch.cuda.is_available():
+        return
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
+
 def resolve_device(device: str | torch.device | None = "auto", *, min_free_gb: float = 4.0) -> torch.device:
     """Resolve a device spec (including ``auto``) and verify its accelerator runtime is available."""
     if device is None or str(device) == "auto":
-        return torch.device(auto_device(min_free_gb=min_free_gb))
+        chosen = torch.device(auto_device(min_free_gb=min_free_gb))
+        if chosen.type == "cuda":
+            _configure_cuda_fast_math()
+        return chosen
     if isinstance(device, torch.device):
         spec = str(device)
     else:
         spec = str(device)
     backend = detect_backend(spec)
-    if backend == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA is unavailable; select cpu, tpu, or use a CUDA-enabled PyTorch runtime")
+    if backend == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is unavailable; select cpu, tpu, or use a CUDA-enabled PyTorch runtime")
+        _configure_cuda_fast_math()
     if backend == "tpu" and not tpu_available():
         raise RuntimeError("TPU is unavailable; use a native TorchTPU runtime or select cpu or cuda")
     return torch.device(spec)
