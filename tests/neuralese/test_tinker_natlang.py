@@ -747,3 +747,32 @@ def test_build_grpo_datums_rejects_nonfinite_and_isolates_gspo_merge_scopes_and_
     assert len(datums) == 4
 
 
+def test_close_tinker_client_handles_service_client_status_future_and_zero_arg() -> None:
+    calls: list[tuple[str, str | None, float | None]] = []
+
+    class _FakeFuture:
+        def __init__(self, status: str, detail: str | None) -> None:
+            self._status = status
+            self._detail = detail
+
+        def result(self, timeout: float | None = None) -> None:
+            calls.append((self._status, self._detail, timeout))
+
+    class _FakeServiceClient:
+        def close(self, status: str, detail: str | None = None) -> _FakeFuture:
+            return _FakeFuture(status, detail)
+
+    zero_arg_closed = []
+
+    class _FakeZeroArgClient:
+        def close(self) -> None:
+            zero_arg_closed.append(True)
+
+    tn.close_tinker_client(_FakeServiceClient(), status='interrupted', detail='timeout', timeout_s=7.5)
+    assert calls == [('interrupted', 'timeout', 7.5)]
+
+    tn.close_tinker_client(_FakeZeroArgClient())
+    assert zero_arg_closed == [True]
+
+
+

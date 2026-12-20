@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -78,16 +79,56 @@ def await_tinker_future(
         raise TimeoutError(f'Tinker {op_name} timed out after {float(timeout_s):.1f}s') from exc
 
 
-def close_tinker_client(client: Any) -> None:
-    """Best-effort close of a Tinker ServiceClient/RestClient so server-side training slots are freed promptly."""
+def close_tinker_client(
+    client: Any,
+    *,
+    status: str = 'interrupted',
+    detail: str | None = 'client closed',
+    timeout_s: float = 15.0,
+) -> None:
+    """Best-effort close of a Tinker ServiceClient/RestClient so server-side training slots & heartbeats stop promptly."""
     if client is None:
         return
+    closed_ok = False
     closer = getattr(client, 'close', None)
     if callable(closer):
         try:
-            closer()
+            try:
+                sig = inspect.signature(closer)
+                params = list(sig.parameters.values())
+                accepts_status = any(
+                    p.name == 'status' or p.kind == inspect.Parameter.VAR_POSITIONAL
+                    for p in params
+                ) or (len(params) >= 1 and params[0].kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                ))
+            except (TypeError, ValueError):
+                accepts_status = False
+            if accepts_status:
+                try:
+                    res = closer(status, detail=detail)
+                except TypeError:
+                    res = closer(status)
+            else:
+                res = closer()
+            if res is not None and hasattr(res, 'result') and callable(res.result):
+                try:
+                    res.result(timeout=float(timeout_s))
+                except TypeError:
+                    res.result()
+            closed_ok = True
         except Exception:
-            pass
+            closed_ok = False
+    if not closed_ok:
+        for attr in ('_session_holder', '_rest_holder', 'holder'):
+            holder = getattr(client, attr, None)
+            holder_close = getattr(holder, 'close', None)
+            if callable(holder_close):
+                try:
+                    holder_close()
+                except Exception:
+                    pass
 
 
 def check_rl_think_weight(value: float) -> float:

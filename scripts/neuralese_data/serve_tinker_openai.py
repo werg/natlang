@@ -23,7 +23,7 @@ for extra in (REPO_ROOT / 'training' / 'neuralese', REPO_ROOT / 'scripts' / 'neu
         sys.path.insert(0, s)
 
 from score_decision_teacher import load_tinker_api_key, load_tinker_renderer_and_tokenizer
-from tinker_natlang import TINKER_FREE_MODEL, await_tinker_future
+from tinker_natlang import TINKER_FREE_MODEL, await_tinker_future, close_tinker_client
 from tinker_rl_loop import TinkerSamplingProxy
 
 
@@ -48,13 +48,26 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = parse_args(argv)
     os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
+    sc_lock = threading.Lock()
+    active_sc: dict[str, object | None] = {'client': None}
+
     def _create_sampling_client() -> object:
         fresh_sc = tinker.ServiceClient()
-        if args.sampler_path:
-            created_client = fresh_sc.create_sampling_client(model_path=args.sampler_path)
-        else:
-            created_client = fresh_sc.create_sampling_client(base_model=args.base_model)
-        return await_tinker_future(created_client, timeout_s=60.0, op_name='create_sampling_client')
+        try:
+            if args.sampler_path:
+                created_client = fresh_sc.create_sampling_client(model_path=args.sampler_path)
+            else:
+                created_client = fresh_sc.create_sampling_client(base_model=args.base_model)
+            client = await_tinker_future(created_client, timeout_s=60.0, op_name='create_sampling_client')
+        except Exception:
+            close_tinker_client(fresh_sc, status='errored', detail='sampling client creation failed')
+            raise
+        with sc_lock:
+            old_sc = active_sc['client']
+            active_sc['client'] = fresh_sc
+        if old_sc is not None and old_sc is not fresh_sc:
+            close_tinker_client(old_sc, status='interrupted', detail='sampling client refreshed')
+        return client
 
     sampling_client = _create_sampling_client()
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(sampling_client, args.base_model)
@@ -99,6 +112,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             stop_event.wait(1.0)
     finally:
         proxy.stop()
+        with sc_lock:
+            sc_to_close = active_sc['client']
+            active_sc['client'] = None
+        close_tinker_client(sc_to_close, status='success', detail='proxy shutdown')
     return 0
 
 
