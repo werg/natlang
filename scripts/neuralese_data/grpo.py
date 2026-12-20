@@ -166,6 +166,40 @@ def default_memetic_tasks():
     return data_registry.role_path('grpo-memetic-tasks')
 
 
+def default_neuralese_variants():
+    """Canonical Neuralese-declaring task variants JSONL from the data registry (or repo runs fallback) when present."""
+    try:
+        for path in data_registry.role_paths('grpo-neuralese-variants'):
+            if Path(path).is_file():
+                return path
+    except Exception:
+        pass
+    try:
+        reg = data_registry.load()
+        entry = reg.git.get('natlang-rl-neuralese-variants-20261113')
+        if entry and not entry.get('retired'):
+            cand = Path(os.path.realpath(data_registry.absolute(entry['path']) / 'cases.jsonl'))
+            if cand.is_file():
+                return str(cand)
+    except Exception:
+        pass
+    fallback = REPO / 'runs' / 'natlang-rl-neuralese-variants-20261113' / 'cases.jsonl'
+    return str(fallback) if fallback.is_file() else None
+
+
+def resolve_neuralese_variants(args):
+    """Effective ``--neuralese-variants`` path: explicit path, or auto-discovered canonical variants when present
+    (skipped when ``--no-neuralese-variants`` or ``--task-ids`` smoke mode is active, or when file is absent)."""
+    if getattr(args, 'no_neuralese_variants', False):
+        return None
+    explicit = getattr(args, 'neuralese_variants', None)
+    if explicit:
+        return str(explicit)
+    if getattr(args, 'task_ids', None):
+        return None
+    return default_neuralese_variants()
+
+
 def default_sd_teacher_sources():
     return data_registry.role_paths('grpo-sd-teacher')
 
@@ -765,8 +799,8 @@ class Collector:
         self.env = pinned_env()
         from natlang_neuralese.rl.held_eval import series
         self.env['NATLANG_MODEL_FACING'] = series()['model_facing']
-        self.soft_instruction_share = check_soft_instruction_share(
-            getattr(args, 'soft_instruction_share', SOFT_INSTRUCTION_SHARE_DEFAULT)
+        self.soft_instruction_share = resolve_soft_instruction_share(
+            args, actor_info=getattr(args, '_actor_info', None)
         )
         if self.soft_instruction_share > 0.0:
             self.env['NATLANG_SOFT_INSTRUCTION_SHARE'] = str(self.soft_instruction_share)
@@ -5421,10 +5455,10 @@ PRIORITY_ADAPTIVE_MIN_GROUPS_DEFAULT = 2
 PRIORITY_ADAPTIVE_HIGH_PASS_DEFAULT = 0.80
 PRIORITY_ADAPTIVE_FLOOR_WEIGHT_DEFAULT = 0.1
 PRIORITY_ADAPTIVE_WINDOW_DEFAULT = 20
-SOFT_INSTRUCTION_SHARE_DEFAULT = 0.0
+SOFT_INSTRUCTION_SHARE_DEFAULT = 0.15
 NEURALESE_PASS_BONUS_DEFAULT = 0.05
 MEMETIC_MAX_BASELINE_DEFAULT = 0.90
-MEMETIC_MIN_BASELINE_DEFAULT = 0.0
+MEMETIC_MIN_BASELINE_DEFAULT = 0.05
 MEMETIC_MAX_NESTED_WORKERS_DEFAULT = 12
 SD_MAX_OWN_TOKENS_DEFAULT = 65536
 GRAD_MASS_SHARE_KEYS = ('think', 'post_think', 'decision_reasoning', 'decision')
@@ -5501,12 +5535,31 @@ def check_memetic_max_nested_workers(value):
 
 
 def check_soft_instruction_share(value):
-    """Validate ``--soft-instruction-share`` in ``[0.0, 1.0]`` (default ``0.0``; ``> 0`` primes that share of live calls'
-    function instructions into soft native states via ``native.init-body``)."""
+    """Validate ``--soft-instruction-share`` in ``[0.0, 1.0]`` (default ``0.15`` when pass-through is enabled;
+    ``0.0`` opts out; ``> 0`` primes that share of live calls' function instructions into soft native states via
+    ``native.init-body``)."""
     s = float(value)
     if not math.isfinite(s) or not (0.0 <= s <= 1.0):
         raise ValueError(f'--soft-instruction-share must be a finite float in [0.0, 1.0], got {value!r}')
     return s
+
+
+def resolve_soft_instruction_share(args, *, actor_info=None):
+    """Effective ``--soft-instruction-share``: default ``0.15`` when Neuralese pass-through is enabled and the actor
+    supports ``native.init-body``; auto-gated to ``0.0`` if ``--no-neuralese-passthrough`` is set or if ``actor_info``
+    lists capabilities without ``native.init-body`` (``--soft-instruction-share 0`` opts out)."""
+    share = check_soft_instruction_share(
+        getattr(args, 'soft_instruction_share', SOFT_INSTRUCTION_SHARE_DEFAULT)
+    )
+    if share <= 0.0:
+        return 0.0
+    if getattr(args, 'no_neuralese_passthrough', False):
+        return 0.0
+    if isinstance(actor_info, dict):
+        caps = actor_info.get('capabilities')
+        if caps is not None and 'native.init-body' not in caps:
+            return 0.0
+    return share
 
 
 def check_neuralese_pass_bonus(value):
@@ -6229,7 +6282,7 @@ def load_tasks(args, work=None):
     eligible = [r for r in rows if r['id'] not in excluded and r['id'] not in errata and r.get('split', 'train') == 'train'
                 and r['id'] not in unqualified and not (broken and broken.search(str(r.get('family') or '')))]
     random.Random(args.seed).shuffle(eligible)
-    if getattr(args, 'explore_order', 'row') == 'family':
+    if getattr(args, 'explore_order', 'family') == 'family':
         eligible = family_round_robin(eligible, random.Random(args.seed))
     if work is not None:
         priority_eligible = [r for r in eligible if r['id'] in priority_seen] if priority_paths else []
@@ -6255,7 +6308,7 @@ def load_tasks(args, work=None):
                   'excluded_errata_ids': len(errata & {r['id'] for r in rows}),
                   'excluded_unqualified_ids': len(unqualified),
                   'selection': {'pass_rates': args.pass_rates, 'band': args.pass_band, 'min_scored': args.pass_min_scored,
-                                'explore': args.explore, 'explore_order': getattr(args, 'explore_order', 'row'),
+                                'explore': args.explore, 'explore_order': getattr(args, 'explore_order', 'family'),
                                 'own_outcomes': 'latest scored group per task replaces its rate'},
                   'episode_budget': {'max_model_requests': args.max_model_requests, 'case_seconds': args.case_seconds,
                                      'generated_tokens': None}}
@@ -6497,6 +6550,8 @@ def train(args):
     args.neuralese_pass_bonus = check_neuralese_pass_bonus(
         getattr(args, 'neuralese_pass_bonus', NEURALESE_PASS_BONUS_DEFAULT)
     )
+    args.neuralese_variants = resolve_neuralese_variants(args)
+    args.soft_instruction_share = resolve_soft_instruction_share(args)
     priority_pool_share = resolve_priority_pool_share(args)
     tasks, excluded = load_tasks(args, work)
     priority_tasks = load_priority_tasks(args, tasks)
@@ -6556,6 +6611,7 @@ def train(args):
                         info = json.loads(response.read())
                     if (info.get('rl_policy_binding') or {}).get('checkpoint_sha256') == source_sha:
                         actor_ready['url'] = url
+                        actor_ready['info'] = info
                         return
                 except OSError:
                     pass
@@ -6760,6 +6816,15 @@ def train(args):
         args.actor = actor_ready['url']
         actor_store = Path(getattr(args, 'actor_store', None) or work / 'actor')
         args.actor_export = args.actor_export or str(actor_store / 'sglang-hf')
+    actor_info = actor_ready.get('info')
+    if actor_info is None and not args.replay and args.actor:
+        try:
+            with urllib.request.urlopen(args.actor.rstrip('/') + '/v1/neuralese/info', timeout=10) as response:
+                actor_info = json.loads(response.read())
+        except (OSError, ValueError):
+            actor_info = None
+    args._actor_info = actor_info
+    args.soft_instruction_share = resolve_soft_instruction_share(args, actor_info=actor_info)
     log_line(log, {'event': 'actor ready', 'actor': args.actor, 'init_s': round(time.time() - t0, 1)})
     sglang_url = args.sglang or args.actor.rsplit(':', 1)[0] + ':' + str(int(args.actor.rsplit(':', 1)[1]) + 1000)
     weights_dir = Path('/dev/shm') / f'natlang-{args.unit_prefix}-actor-weights'   # owned by WeightSync
@@ -8596,10 +8661,10 @@ def build_parser():
                    help='share of groups from unmeasured pool tasks (TASK_SUPPLY_20261113: a learnable-task group leaves '
                         'the band at 0/8 or 8/8 about 22%% of the time and an explored group enters it about 40%%, so '
                         'below ~0.35 the learnable set shrinks)')
-    t.add_argument('--explore-order', choices=('row', 'family'), default='row',
-                   help='order of the unmeasured-task walk: row (the shuffled pool, so a family is explored in proportion '
-                        'to its rows) or family (round robin over families, each in shuffled order; equal exploration per '
-                        'family, so small new families are reached; TASK_SUPPLY_20261117)')
+    t.add_argument('--explore-order', choices=('row', 'family'), default='family',
+                   help='order of the unmeasured-task walk: family (default: round robin over families, each in shuffled '
+                        'order; equal exploration per family, so small new families are reached; TASK_SUPPLY_20261117) '
+                        'or row (opt-out: the shuffled pool, so a family is explored in proportion to its rows)')
     t.add_argument('--explore-wrapper-share', type=float, default=0.15,
                    help='explored groups that are one-function dataset wrappers, at most this share (ExploreWalk; held-v3 '
                         'has 9%% wrappers, a family-ordered walk over the pool ~36%%); 1: no cap')
@@ -8615,12 +8680,16 @@ def build_parser():
                         'Neuralese results/arguments, decide, folder reducers, iterateOn, readouts, call depth >= 3, '
                         'several functions) is explored this many times as readily as one declaring none (ExploreWalk); 1: off')
     t.add_argument('--neuralese-variants', help='Neuralese-declaring variants of pool tasks (cases.jsonl from '
-                   'scripts/rl_tasks/neuralese_variants.py; off by default: a controlled addition)')
+                   'scripts/rl_tasks/neuralese_variants.py; auto-discovered from registry/runs by default unless '
+                   '--no-neuralese-variants or --task-ids is set)')
+    t.add_argument('--no-neuralese-variants', action='store_true', default=False,
+                   help='opt out of default-on --neuralese-variants auto-discovery')
     t.add_argument('--neuralese-variant-share', type=float, default=0.5,
                    help='share of the groups of a task with a variant that run the variant')
     t.add_argument('--soft-instruction-share', type=float, default=SOFT_INSTRUCTION_SHARE_DEFAULT,
                    help='share of live RL calls whose plain-text function instructions are primed into soft native '
-                        'states via native.init-body (NATLANG_SOFT_INSTRUCTION_SHARE; default 0.0, validated in [0.0, 1.0])')
+                        'states via native.init-body (NATLANG_SOFT_INSTRUCTION_SHARE; default 0.15 when pass-through '
+                        'and native.init-body are active, 0.0 opts out, validated in [0.0, 1.0])')
     t.add_argument('--teacher-attempts', type=int, default=2,
                    help='JOLT+: privileged teacher attempts of the same task for a group whose students succeeded at most '
                         '--teacher-max-successes times, trained in student form (async-train §8: default 2; 0 opts out)')
@@ -8644,9 +8713,9 @@ def build_parser():
                    help='attempts per group: crisp (--teacher-attempts each) or the NL planTeacherAttempts')
     t.add_argument('--hindsight-trajectories', help='hindsight index (rl/hindsight.py index): a teacher attempt of a task '
                    'with a verified run is guided by writeHint over that run')
-    t.add_argument('--sd-weight', type=float, default=0.,
+    t.add_argument('--sd-weight', type=float, default=0.1,
                    help='self-distillation: replay recent rare verified successes as a positive-advantage term of this '
-                        'weight (0: off; design 0.1)')
+                        'weight (default 0.1; 0 opts out)')
     t.add_argument('--sd-window', type=int, default=4, help='steps a rare success stays replayable')
     t.add_argument('--sd-episodes', type=int, default=16, help='replayed episodes per step at most')
     t.add_argument('--sd-max-own-tokens', type=int, default=SD_MAX_OWN_TOKENS_DEFAULT,
@@ -8968,9 +9037,10 @@ def build_parser():
                    help="keep the exact learner batch of each of the last N steps in WORK/step-chains/step-N.pkl.zst (chains, "
                         'advantages, roles, row weights, actor logp, per-token loss factor; tens of MB a step) for offline '
                         'per-term diagnostics; 0: off')
-    t.add_argument('--branch-states', type=int, default=0,
+    t.add_argument('--branch-states', type=int, default=2,
                    help='keep the learner state (LoRA factors, rows, AdamW, RNG, ledger; ~0.5 GB at r=32) of each of the '
-                        'last N steps in CHECKPOINT_DIR/state-step-N/, so a control can --resume-state from any of them; 0: off')
+                        'last N steps in CHECKPOINT_DIR/state-step-N/, so a control can --resume-state from any of them '
+                        '(default 2; 0 opts out)')
     t.add_argument('--resume-state', help='with --resume: start from this learner-state directory (learner_manifest.json; '
                    'e.g. a --branch-states directory of another run) instead of STATE_DIR/learner-state')
     t.add_argument('--keep-checkpoints-until', type=int, default=0,
@@ -9079,7 +9149,7 @@ def main():
         args.neuralese_pass_bonus = check_neuralese_pass_bonus(args.neuralese_pass_bonus)
         args.priority_pool_share = resolve_priority_pool_share(args)
         resolve_priority_adaptive_config(args)
-        args.soft_instruction_share = check_soft_instruction_share(args.soft_instruction_share)
+        args.soft_instruction_share = resolve_soft_instruction_share(args)
         disaggregated = bool(getattr(args, 'disaggregated_exchange', None) or getattr(args, 'disaggregated_url', None))
         if not disaggregated and resolve_device(getattr(args, 'device', 'auto')).type == 'cuda':
             from natlang_neuralese.common.cuda_context import ensure_context
@@ -9087,6 +9157,7 @@ def main():
         args.pool = args.pool or default_pools()
         args.held_manifest = args.held_manifest or default_held()
         args.memetic_tasks = args.memetic_tasks or default_memetic_tasks()
+        args.neuralese_variants = resolve_neuralese_variants(args)
         import exp0_sft
         exp0_sft.LAW_BASE['path'] = args.base   # the tokenizer tool-grammar calls are replayed over (exp0_sft.law_mask)
         # a split group (dynamic sampling) holds as few as 2 slots: room for slots / 2 groups in flight

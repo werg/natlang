@@ -23,6 +23,214 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_NEURALESE_ROOT = str(REPO_ROOT / "training" / "neuralese")
+if _NEURALESE_ROOT not in sys.path:
+    sys.path.insert(0, _NEURALESE_ROOT)
+
+from natlang_neuralese.common.paths import root as logical_root  # noqa: E402
+
+COPYTREE_IGNORE_PATTERNS = (
+    "package_train_episodes.jsonl",
+    "chains_train.pkl",
+    "*.jsonl.tmp",
+    "chains_train.pkl.tmp",
+)
+
+
+def _newest_file(candidates: list[Path]) -> Path | None:
+    existing = [p for p in candidates if p.is_file()]
+    if not existing:
+        return None
+    existing.sort(key=lambda p: p.as_posix(), reverse=True)
+    return existing[0]
+
+
+def _is_position_memory_dir(path: Path) -> bool:
+    return path.is_dir() and (path / "position-memory.pt").is_file()
+
+
+def _newest_posmem_dir(candidates: list[Path]) -> Path | None:
+    existing = [p for p in candidates if _is_position_memory_dir(p)]
+    if not existing:
+        return None
+    existing.sort(key=lambda p: p.as_posix(), reverse=True)
+    return existing[0]
+
+
+def auto_discover_adaptation_artifacts(
+    domain_dir: Path | str | None,
+    checkpoint: Path | str | None = None,
+    *,
+    data_nvme_root: Path | str | None = None,
+    no_t3: bool = False,
+    no_position_memory: bool = False,
+    no_decision_head: bool = False,
+    no_adapter_slots: bool = False,
+) -> dict[str, Any]:
+    """Auto-discover all on-disk adaptation artifacts using logical roots (`natlang_neuralese.common.paths`).
+
+    Discovers by default (unless explicitly opted out via `no_*`):
+      - T3 Compile-Site JIT (`t3_compiler_state`, `t3_kb`, `t3_seed_kb`, `t3_native_query_projector`)
+      - Position-Memory + FFN HyperLoRA export (`position_memory_dir`)
+      - Calibrated Decision Head (`decision_head`)
+      - Resident SGLang adapter slots (`adapter_slots=4`, `adapter_rank=48`)
+    """
+    dom = Path(domain_dir).resolve() if domain_dir is not None else None
+    ckpt_path = Path(checkpoint).resolve() if checkpoint is not None else None
+    ckpt_dir = (ckpt_path.parent if ckpt_path.suffix else ckpt_path) if ckpt_path is not None else None
+    nvme = Path(data_nvme_root).expanduser() if data_nvme_root is not None else logical_root("data_nvme")
+
+    t3_compiler_state: Path | None = None
+    t3_kb: Path | None = None
+    t3_seed_kb: Path | None = None
+    t3_native_query_projector: Path | None = None
+    if not no_t3:
+        # 1. T3 compiler state (domain-local -> checkpoint-local -> logical data_nvme)
+        state_direct: list[Path] = []
+        if dom is not None:
+            state_direct.extend([
+                dom / ".natlang" / "t3" / "best-compiler-state.pt",
+                dom / ".natlang" / "t3" / "learner-state.pt",
+            ])
+        if ckpt_dir is not None:
+            state_direct.extend([
+                ckpt_dir / "best-compiler-state.pt",
+                ckpt_dir / "learner-state.pt",
+            ])
+        t3_compiler_state = next((p for p in state_direct if p.is_file()), None)
+        if t3_compiler_state is None and nvme.is_dir():
+            for fname in ("best-compiler-state.pt", "learner-state.pt"):
+                bounded = [
+                    *nvme.glob(f"compiler-t2-*/{fname}"),
+                    *nvme.glob(f"compiler-t2-*/*/{fname}"),
+                ]
+                found = _newest_file(bounded)
+                if found is not None:
+                    t3_compiler_state = found
+                    break
+
+        # 2. Domain HKB overlay
+        if dom is not None:
+            overlay = dom / ".natlang" / "hkb" / "hkb_overlay.sqlite"
+            if overlay.is_file():
+                t3_kb = overlay
+
+        # 3. Spatial seed KB from logical data_nvme
+        if nvme.is_dir():
+            t3_seed_kb = _newest_file(list(nvme.glob("hindsight-kb-*/knowledge.sqlite")))
+
+        # 4. Native query projector (domain-local -> logical data_nvme)
+        if dom is not None:
+            dom_nqp = dom / ".natlang" / "hkb" / "native_query_projector.pt"
+            if dom_nqp.is_file():
+                t3_native_query_projector = dom_nqp
+        if t3_native_query_projector is None and nvme.is_dir():
+            t3_native_query_projector = _newest_file(
+                list(nvme.glob("compiler-t2-*/nqp-*/native_query_projector.pt"))
+            )
+
+    position_memory_dir: Path | None = None
+    if not no_position_memory:
+        pm_direct: list[Path] = []
+        if dom is not None:
+            pm_direct.extend([
+                dom / ".natlang" / "posmem",
+                dom / ".natlang" / "position-memory",
+            ])
+        if ckpt_dir is not None:
+            pm_direct.append(ckpt_dir / "posmem")
+        position_memory_dir = next((p for p in pm_direct if _is_position_memory_dir(p)), None)
+        if position_memory_dir is None and nvme.is_dir():
+            bounded_pm = [
+                *nvme.glob("evolve-seesaw*/posmem"),
+                *nvme.glob("seesaw*/posmem"),
+                *nvme.glob("posmem-*"),
+            ]
+            position_memory_dir = _newest_posmem_dir(bounded_pm)
+
+    decision_head: Path | None = None
+    if not no_decision_head:
+        dh_candidates: list[Path] = []
+        if ckpt_dir is not None:
+            dh_candidates.extend([
+                ckpt_dir / "decision_head.json",
+                ckpt_dir / "decision_head" / "decision_head.json",
+                ckpt_dir / "decision_head.pt",
+            ])
+        if dom is not None:
+            dh_candidates.extend([
+                dom / ".natlang" / "decision_head.json",
+                dom / ".natlang" / "decision_head" / "decision_head.json",
+                dom / ".natlang" / "decision-head" / "decision_head.json",
+                dom / ".natlang" / "decision_head.pt",
+            ])
+        decision_head = next((p for p in dh_candidates if p.is_file()), None)
+
+    return {
+        "t3_compiler_state": t3_compiler_state,
+        "t3_kb": t3_kb,
+        "t3_seed_kb": t3_seed_kb,
+        "t3_native_query_projector": t3_native_query_projector,
+        "position_memory_dir": position_memory_dir,
+        "decision_head": decision_head,
+        "adapter_slots": 0 if no_adapter_slots else 4,
+        "adapter_rank": 48,
+    }
+
+
+def apply_auto_discovery(
+    args: argparse.Namespace,
+    *,
+    data_nvme_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Populate unset adaptation flags on `args` via `auto_discover_adaptation_artifacts` and enforce opt-outs."""
+    no_t3 = bool(getattr(args, "no_t3", False))
+    no_pm = bool(getattr(args, "no_position_memory", False))
+    no_dh = bool(getattr(args, "no_decision_head", False))
+    no_slots = bool(getattr(args, "no_adapter_slots", False))
+
+    discovered = auto_discover_adaptation_artifacts(
+        getattr(args, "domain_dir", None),
+        getattr(args, "checkpoint", None),
+        data_nvme_root=data_nvme_root,
+        no_t3=no_t3,
+        no_position_memory=no_pm,
+        no_decision_head=no_dh,
+        no_adapter_slots=no_slots,
+    )
+
+    if no_t3:
+        args.t3_compiler_state = None
+        args.t3_kb = None
+        args.t3_seed_kb = None
+        args.t3_native_query_projector = None
+    else:
+        if getattr(args, "t3_compiler_state", None) is None:
+            args.t3_compiler_state = discovered["t3_compiler_state"]
+        if getattr(args, "t3_kb", None) is None:
+            args.t3_kb = discovered["t3_kb"]
+        if getattr(args, "t3_seed_kb", None) is None:
+            args.t3_seed_kb = discovered["t3_seed_kb"]
+        if getattr(args, "t3_native_query_projector", None) is None:
+            args.t3_native_query_projector = discovered["t3_native_query_projector"]
+
+    if no_pm:
+        args.position_memory_dir = None
+    elif getattr(args, "position_memory_dir", None) is None:
+        args.position_memory_dir = discovered["position_memory_dir"]
+
+    if no_dh:
+        args.decision_head = None
+    elif getattr(args, "decision_head", None) is None:
+        args.decision_head = discovered["decision_head"]
+
+    if no_slots:
+        args.adapter_slots = 0
+
+    return {
+        k: (str(v) if isinstance(v, Path) else v)
+        for k, v in discovered.items()
+    }
 
 
 def find_dev_node_bin() -> str:
@@ -35,7 +243,17 @@ def find_dev_node_bin() -> str:
 
 def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str]:
     py = sys.executable
-    posmem_dir = getattr(args, "position_memory_dir", None)
+    no_pm = bool(getattr(args, "no_position_memory", False))
+    no_t3 = bool(getattr(args, "no_t3", False))
+    no_dh = bool(getattr(args, "no_decision_head", False))
+    no_slots = bool(getattr(args, "no_adapter_slots", False))
+
+    posmem_dir = None if no_pm else getattr(args, "position_memory_dir", None)
+    decision_head = None if no_dh else getattr(args, "decision_head", None)
+    t3_state = None if no_t3 else getattr(args, "t3_compiler_state", None)
+    adapter_slots = 0 if no_slots else int(getattr(args, "adapter_slots", 4))
+    adapter_rank = int(getattr(args, "adapter_rank", 48))
+
     req_engine = getattr(args, "engine", "auto") or "auto"
     engine_mode = ("native" if posmem_dir else "sglang") if req_engine == "auto" else req_engine
     cmd = [
@@ -69,9 +287,9 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
             "--sglang-context",
             str(args.context),
             "--sglang-adapter-slots",
-            str(args.adapter_slots),
+            str(adapter_slots),
             "--sglang-adapter-rank",
-            str(args.adapter_rank),
+            str(adapter_rank),
             "--hf-export-dir",
             str(actor_store / "sglang-hf"),
         ])
@@ -81,16 +299,24 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
             cmd.extend(["--position-memory-scope", str(args.position_memory_scope)])
         if getattr(args, "position_memory_threshold", None) is not None:
             cmd.extend(["--position-memory-threshold", str(args.position_memory_threshold)])
-    if args.t3_compiler_state:
+    elif no_pm:
+        cmd.append("--no-position-memory")
+    if t3_state:
         if engine_mode == "sglang":
             cmd.append("--t3-share-sglang-engine")
-        cmd.extend(["--t3-compiler-state", str(args.t3_compiler_state)])
-        if args.t3_kb:
-            cmd.extend(["--t3-kb", str(args.t3_kb), "--t3-kb-index", args.t3_kb_index])
-        if args.t3_seed_kb:
+        cmd.extend(["--t3-compiler-state", str(t3_state)])
+        if getattr(args, "t3_kb", None):
+            cmd.extend(["--t3-kb", str(args.t3_kb), "--t3-kb-index", getattr(args, "t3_kb_index", "ivf")])
+        if getattr(args, "t3_seed_kb", None):
             cmd.extend(["--t3-seed-kb", str(args.t3_seed_kb), "--t3-seed-kb-index", "ivf"])
-        if args.t3_native_query_projector:
+        if getattr(args, "t3_native_query_projector", None):
             cmd.extend(["--t3-native-query-projector", str(args.t3_native_query_projector)])
+    elif no_t3:
+        cmd.append("--no-t3")
+    if decision_head:
+        cmd.extend(["--decision-head", str(decision_head)])
+    elif no_dh:
+        cmd.append("--no-decision-head")
     return cmd
 
 
@@ -139,12 +365,23 @@ def build_evolve_command(
         cmd.extend(["--reference-profile", str(args.reference_profile)])
     elif args.no_reference_executor:
         cmd.append("--no-reference-executor")
-    if args.t3_compiler_state:
+    if not bool(getattr(args, "no_t3", False)) and getattr(args, "t3_compiler_state", None):
         cmd.extend(["--compile-site-url", actor_url])
     weights_dir = work_domain / ".natlang" / "weights"
     if weights_dir.is_dir() and ((weights_dir / "manifest.json").is_file() or (weights_dir / "result.json").is_file()):
         cmd.extend(["--weights", str(weights_dir)])
     return cmd
+
+
+def copy_domain_for_run(src_domain: Path, dst_domain: Path) -> None:
+    """Copy a living domain directory into a run scratch workspace, excluding heavy training scratch files."""
+    if dst_domain.exists():
+        shutil.rmtree(dst_domain)
+    shutil.copytree(
+        src_domain,
+        dst_domain,
+        ignore=shutil.ignore_patterns(*COPYTREE_IGNORE_PATTERNS),
+    )
 
 
 def wait_for_health(url: str, timeout_s: int = 240) -> None:
@@ -163,8 +400,10 @@ def wait_for_health(url: str, timeout_s: int = 240) -> None:
     raise TimeoutError(f"Actor did not become healthy at {health_url} within {timeout_s}s")
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Run a local adapted 1.7B evolve batch with HKB, adapter slots, and promotion.")
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Run a local adapted 1.7B evolve batch with auto-discovered HKB, T3 JIT, Position-Memory, Decision Head, adapter slots, and promotion."
+    )
     ap.add_argument("--domain-dir", type=Path, required=True)
     ap.add_argument("--tasks", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
@@ -178,15 +417,25 @@ def main() -> None:
     ap.add_argument("--context", type=int, default=65536)
     ap.add_argument("--adapter-slots", type=int, default=4)
     ap.add_argument("--adapter-rank", type=int, default=48)
+    ap.add_argument("--no-adapter-slots", action="store_true",
+                    help="Opt out of default-on resident SGLang adapter slots (sets --sglang-adapter-slots 0)")
     ap.add_argument("--t3-compiler-state", type=Path, default=None)
     ap.add_argument("--t3-kb", type=Path, default=None)
     ap.add_argument("--t3-kb-index", default="ivf", choices=("exact", "ivf", "hnsw"))
     ap.add_argument("--t3-seed-kb", type=Path, default=None)
     ap.add_argument("--t3-native-query-projector", type=Path, default=None)
+    ap.add_argument("--no-t3", action="store_true",
+                    help="Opt out of default-on auto-discovered T3 Compile-Site JIT & HKB")
     ap.add_argument("--position-memory-dir", type=Path, default=None,
                     help="Optional train_position_memory.py export directory (position-memory.pt + KB SQLite) for live serving")
     ap.add_argument("--position-memory-scope", default=None)
     ap.add_argument("--position-memory-threshold", type=float, default=None)
+    ap.add_argument("--no-position-memory", action="store_true",
+                    help="Opt out of default-on auto-discovered Position-Memory + FFN HyperLoRA serving")
+    ap.add_argument("--decision-head", type=Path, default=None,
+                    help="Optional calibrated Decision Head (decision_head.json / decision_head.pt or run dir)")
+    ap.add_argument("--no-decision-head", action="store_true",
+                    help="Opt out of default-on auto-discovered calibrated Decision Head")
     ap.add_argument("--engine", default="auto", choices=("auto", "native", "sglang"),
                     help="Actor engine (default: auto -> native when --position-memory-dir is set, sglang otherwise)")
     ap.add_argument("--architect-profile", default="tinker-inkling-architect")
@@ -200,7 +449,13 @@ def main() -> None:
     ap.add_argument("--max-seconds", type=int, default=420)
     ap.add_argument("--exclusions", type=Path, default=None)
     ap.add_argument("--dry-run", action="store_true")
+    return ap
+
+
+def main() -> None:
+    ap = build_parser()
     args = ap.parse_args()
+    discovered = apply_auto_discovery(args)
 
     out_dir = args.out_dir.resolve()
     work_domain = out_dir / "domain"
@@ -233,14 +488,17 @@ def main() -> None:
     if args.dry_run:
         import json
 
-        print(json.dumps({"actor_cmd": actor_cmd, "evolve_cmd": evolve_cmd, "promote_cmd": promote_cmd}, indent=2))
+        print(json.dumps({
+            "discovered_adaptation": discovered,
+            "actor_cmd": actor_cmd,
+            "evolve_cmd": evolve_cmd,
+            "promote_cmd": promote_cmd,
+        }, indent=2))
         return
 
     for d in (out_dir, out_dir / "exports", out_dir / "calls", out_dir / "converted", actor_store):
         d.mkdir(parents=True, exist_ok=True)
-    if work_domain.exists():
-        shutil.rmtree(work_domain)
-    shutil.copytree(args.domain_dir.resolve(), work_domain)
+    copy_domain_for_run(args.domain_dir.resolve(), work_domain)
 
     actor_log = (out_dir / "actor.log").open("w", encoding="utf-8")
     actor_env = {**os.environ, "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}

@@ -12,7 +12,7 @@ ADAM = {'name': 'adam', 'learning_rate': 1e-2}
 
 def earlier_fit(engine, parameterization):
     trainer = JointTrainer(engine, manifest_for(engine), rows_for(engine, 'bx', 3) + rows_for(engine, 'by', 3, offset=2),
-                           Recipe(parameterization=parameterization, batch_rows=6, steps=2, optimizer=ADAM))
+                           Recipe(parameterization=parameterization, batch_rows=6, steps=2, optimizer=ADAM, query_gate=False))
     trainer.run()
     return trainer.state
 

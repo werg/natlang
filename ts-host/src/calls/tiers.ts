@@ -182,6 +182,9 @@ export class NeuraleseTier implements Tier {
 
 // --- Configuration ---------------------------------------------------------------------------------------------------
 
+/** Default fraction of served calls that also run shadow/demoted tiers above them (`shadowRate: 0` opts out). */
+export const DEFAULT_TIER_SHADOW_RATE = 0.1;
+
 /**
  * Per function: which model profiles serve, and a few per-tier options. Thresholds are not here: promotion and demotion
  * use the store's settings (`acceptanceBound`, `promotionComparisons`, `promotionLiveComparisons`, `promotionPolicy`),
@@ -201,7 +204,7 @@ export type TierSettings = {
   crisp?: { enabled?: boolean; verify?: Check; implementations?: CrispImplementation[]; start?: TierStateName };
   /** Interface stub. */
   tier4?: Tier;
-  /** Fraction of served calls that also run each shadow/demoted tier above them (default 0). */
+  /** Fraction of served calls that also run each shadow/demoted tier above them (default 0.1; 0 opts out). */
   shadowRate?: number;
   /** Whether two outputs agree for shadow comparison. Default: equal canonical values. */
   same?: (served: unknown, shadow: unknown) => boolean;
@@ -431,7 +434,7 @@ export async function runTiered(engine: TierEngine, settings: TierSettings, host
 /** Run the shadow or demoted tiers above the one that served, on a sampled fraction, and count agreement. */
 async function shadowAbove(engine: TierEngine, settings: TierSettings, ladder: Tier[], served: Tier, input: TierInput, output: unknown,
   note: (ev: Omit<TierEvent, 'fn' | 'state'>) => void, stateOf: (tier: Tier) => TierStateName): Promise<void> {
-  const rate = settings.shadowRate ?? 0;
+  const rate = settings.shadowRate ?? DEFAULT_TIER_SHADOW_RATE;
   if (rate <= 0) return;
   const same = settings.same ?? ((a: unknown, b: unknown) => canonicalValue(a) === canonicalValue(b));
   for (const tier of ladder) {

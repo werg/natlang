@@ -20,3 +20,9 @@ test('unsupported generic materialization fails closed and is absent from the Jo
   assert.match(jobs, /case 'materialize':[\s\S]*?fail\('generic program IR materialization is not available in the Node workbench/);
   assert.doesNotMatch(page, /option value="materialize"/);
 });
+
+test('playground train job invokes exp0_sft.py and publish_browser_model.mjs directly', async () => {
+  const jobs = await read('ts-host/scripts/playground-jobs.mjs');
+  assert.match(jobs, /case 'train':[\s\S]*?scripts\/neuralese_data\/exp0_sft\.py[\s\S]*?scripts\/publish_browser_model\.mjs/);
+  assert.doesNotMatch(jobs, /train_and_publish_browser\.sh|train_lora\.py/);
+});

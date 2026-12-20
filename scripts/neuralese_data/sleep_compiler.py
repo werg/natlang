@@ -67,6 +67,9 @@ WEIGHTS_MANIFEST_SCHEMA = 'natlang.adapters/v1'
 TUNE_BUILD_RESULT_SCHEMA = 'natlang.tune.build-result/1'
 SLEEP_STATE_SCHEMA = 'natlang.sleep-compiler-state/1'
 SLEEP_STATE_FILENAME = 'sleep_state.json'
+META_BANK_SCHEMA = 'natlang.domain-meta-bank/1'
+META_BANK_PT_FILENAME = 'meta_bank.pt'
+META_BANK_MANIFEST_FILENAME = 'meta_bank_manifest.json'
 NATIVE_IDENTITY_KEYS = (
     'architecture',
     'checkpoint_sha256',
@@ -898,6 +901,481 @@ def export_lora_factors_to_weight_release(
     }
 
 
+def _normalize_package_factor_map(
+    raw_factors: Mapping[str, Any],
+) -> dict[str, tuple[Any, Any]]:
+    """Normalize per-package LoRA factors into ``{param_name: (B, A)}`` (FP32 CPU, ``Delta W = B @ A``).
+
+    Accepts either:
+      - ``{param_name: (B, A)}`` tuples (matching ``natlang_neuralese.tune.learned.meta_bank``)
+      - ``{'lora_A.<name>': A, 'lora_B.<name>': B}`` flat factor dicts (``.nnt`` / safetensors layout)
+    """
+    import torch
+
+    if not isinstance(raw_factors, Mapping):
+        raise ValueError('package factors must be a mapping')
+    has_prefixed = any(isinstance(k, str) and (k.startswith('lora_A.') or k.startswith('lora_B.')) for k in raw_factors)
+    if has_prefixed:
+        pair_a: dict[str, torch.Tensor] = {}
+        pair_b: dict[str, torch.Tensor] = {}
+        for k, v in raw_factors.items():
+            if not isinstance(k, str) or not torch.is_tensor(v):
+                continue
+            if k.startswith('lora_A.'):
+                pair_a[k[len('lora_A.'):]] = v.detach().to(device='cpu', dtype=torch.float32).contiguous()
+            elif k.startswith('lora_B.'):
+                pair_b[k[len('lora_B.'):]] = v.detach().to(device='cpu', dtype=torch.float32).contiguous()
+        common = sorted(set(pair_a) & set(pair_b))
+        out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for name in common:
+            b_t, a_t = pair_b[name], pair_a[name]
+            if b_t.shape[-1] != a_t.shape[-2]:
+                raise ValueError(f'Incompatible LoRA factor shapes for {name}: B={tuple(b_t.shape)}, A={tuple(a_t.shape)}')
+            out[name] = (b_t, a_t)
+        return out
+
+    out = {}
+    for name, pair in raw_factors.items():
+        if not (isinstance(pair, (tuple, list)) and len(pair) == 2):
+            raise ValueError(f'Expected (B, A) tensor pair for {name!r}')
+        b_t = pair[0].detach().to(device='cpu', dtype=torch.float32).contiguous()
+        a_t = pair[1].detach().to(device='cpu', dtype=torch.float32).contiguous()
+        if b_t.shape[-1] != a_t.shape[-2]:
+            raise ValueError(f'Incompatible (B, A) shapes for {name!r}: B={tuple(b_t.shape)}, A={tuple(a_t.shape)}')
+        out[str(name)] = (b_t, a_t)
+    return out
+
+
+def load_domain_package_nnt_factors(
+    domain_root: Path,
+) -> tuple[dict[str, dict[str, tuple[Any, Any]]], dict[str, dict[str, Any]]]:
+    """Load trained per-package ``.nnt`` LoRA factor deltas ``{pkg: {param: (B_scaled, A)}}`` from a domain."""
+    domain_root = Path(domain_root).resolve()
+    packages = _discover_domain_packages(domain_root)
+    candidate_nnts: list[tuple[str, Path]] = []
+    for pkg in packages:
+        wdir = domain_root / 'packages' / pkg / '.natlang' / 'weights'
+        if not wdir.is_dir():
+            continue
+        nnt_path: Path | None = None
+        for doc_name in ('manifest.json', 'result.json', SLEEP_STATE_FILENAME):
+            doc = _read_json_if_exists(wdir / doc_name)
+            if not isinstance(doc, Mapping):
+                continue
+            arts = doc.get('artifacts')
+            if isinstance(arts, list):
+                for entry in arts:
+                    aid = entry.get('artifact') if isinstance(entry, Mapping) else None
+                    if isinstance(aid, str) and aid.strip():
+                        cand = wdir / 'artifacts' / f'{aid}.nnt'
+                        if cand.is_file():
+                            nnt_path = cand
+                            break
+            if nnt_path is None and isinstance(doc.get('artifact_id'), str):
+                cand = wdir / 'artifacts' / f"{doc['artifact_id']}.nnt"
+                if cand.is_file():
+                    nnt_path = cand
+            if nnt_path is not None:
+                break
+        if nnt_path is None and (wdir / 'artifacts').is_dir():
+            nnts = sorted((wdir / 'artifacts').glob('*.nnt'))
+            if nnts:
+                nnt_path = nnts[-1]
+        if nnt_path is not None:
+            candidate_nnts.append((pkg, nnt_path))
+
+    if not candidate_nnts:
+        return {}, {}
+
+    from natlang_neuralese.model.native_artifact import decode_native_tensor_artifact
+
+    factors_by_pkg: dict[str, dict[str, tuple[Any, Any]]] = {}
+    meta_by_pkg: dict[str, dict[str, Any]] = {}
+    for pkg, nnt_path in candidate_nnts:
+        artifact, artifact_id = decode_native_tensor_artifact(nnt_path.read_bytes())
+        if artifact.kind != 'adapter-coefficients':
+            continue
+        spec = (artifact.provenance or {}).get('adapter_spec') if isinstance(artifact.provenance, Mapping) else {}
+        if not isinstance(spec, Mapping):
+            spec = {}
+        norm = _normalize_package_factor_map(artifact.tensors)
+        if not norm:
+            continue
+        sample_rank = int(next(iter(norm.values()))[1].shape[-2])
+        rank = int(spec.get('rank') or sample_rank)
+        alpha = float(spec.get('alpha') if spec.get('alpha') is not None else rank)
+        scale = alpha / float(max(rank, 1))
+        if abs(scale - 1.0) > 1e-12:
+            norm = {k: ((b * scale).contiguous(), a) for k, (b, a) in norm.items()}
+        factors_by_pkg[pkg] = norm
+        meta_by_pkg[pkg] = {
+            'artifact_id': artifact_id,
+            'artifact_path': str(nnt_path),
+            'rank': rank,
+            'alpha': alpha,
+            'native_identity': dict(artifact.native_identity),
+        }
+    return factors_by_pkg, meta_by_pkg
+
+
+def build_or_update_domain_meta_bank(
+    domain_root: Path | str,
+    package_factors_by_pkg: Mapping[str, Mapping[str, Any]] | None = None,
+    out_dir: Path | str | None = None,
+    *,
+    basis_rank: int = 32,
+    max_components: int = 32,
+) -> dict[str, Any]:
+    """Compute a Hierarchical Lexical LoRA + SVD shared-basis Meta-Bank across trained domain packages.
+
+    Reuses ``natlang_neuralese.tune.learned.meta_bank._root``, ``bank.orthonormalize``, and ``gates.factor_sq_norm``
+    to extract exact QR-orthonormal left/right principal directions ``(U_shared, V_shared)`` per target matrix
+    from per-package LoRA factors ``(B, A)`` without dense ``[out, in]`` materialization, then decomposes the
+    cross-package projected cores into a low-DOF component basis saved as ``meta_bank.pt`` +
+    ``meta_bank_manifest.json`` under ``<domain_root>/.natlang/meta-bank/``.
+    """
+    dom = Path(domain_root).resolve()
+    target_dir = Path(out_dir).resolve() if out_dir is not None else (dom / '.natlang' / 'meta-bank')
+
+    pkg_meta: dict[str, dict[str, Any]] = {}
+    if package_factors_by_pkg is None:
+        normalized, pkg_meta = load_domain_package_nnt_factors(dom)
+    else:
+        normalized = {
+            str(pkg): _normalize_package_factor_map(fmap)
+            for pkg, fmap in package_factors_by_pkg.items()
+        }
+        normalized = {k: v for k, v in normalized.items() if v}
+
+    sorted_pkgs = sorted(normalized.keys())
+    if len(sorted_pkgs) < 2:
+        return {
+            'built': False,
+            'reason': 'fewer_than_two_packages',
+            'domain': dom.name,
+            'package_count': len(sorted_pkgs),
+            'packages': sorted_pkgs,
+        }
+
+    common_names = sorted(set.intersection(*(set(normalized[p].keys()) for p in sorted_pkgs)))
+    if not common_names:
+        return {
+            'built': False,
+            'reason': 'no_common_parameters',
+            'domain': dom.name,
+            'package_count': len(sorted_pkgs),
+            'packages': sorted_pkgs,
+        }
+
+    import torch
+    from natlang_neuralese.tune.gates import factor_sq_norm
+    from natlang_neuralese.tune.learned.bank import orthonormalize
+    from natlang_neuralese.tune.learned.meta_bank import _root
+
+    u_shared: dict[str, torch.Tensor] = {}
+    v_shared: dict[str, torch.Tensor] = {}
+    basis_ranks: dict[str, int] = {}
+    explained_by_layer: dict[str, float] = {}
+    cores_by_pkg: dict[str, dict[str, torch.Tensor]] = {p: {} for p in sorted_pkgs}
+    total_energy_all = 0.0
+    captured_energy_all = 0.0
+
+    for name in common_names:
+        lefts: list[torch.Tensor] = []
+        rights: list[torch.Tensor] = []
+        layer_total = 0.0
+        for pkg in sorted_pkgs:
+            b_t, a_t = normalized[pkg][name]
+            lefts.append(b_t @ _root(a_t @ a_t.transpose(-2, -1)))
+            rights.append(a_t.transpose(-2, -1) @ _root(b_t.transpose(-2, -1) @ b_t))
+            layer_total += float(factor_sq_norm(b_t, a_t))
+
+        stacked_l = torch.cat(lefts, dim=-1)
+        stacked_r = torch.cat(rights, dim=-1)
+        eff_r = min(
+            int(basis_rank),
+            int(stacked_l.shape[-1]),
+            int(stacked_l.shape[-2]),
+            int(stacked_r.shape[-2]),
+        )
+        if eff_r < 1:
+            raise ValueError(f'{name}: unable to extract positive shared basis rank')
+        u_raw = torch.linalg.svd(stacked_l.double(), full_matrices=False)[0][..., :eff_r].float()
+        v_raw = torch.linalg.svd(stacked_r.double(), full_matrices=False)[0][..., :eff_r].float()
+        u_m = orthonormalize(u_raw)[0].contiguous()
+        v_m = orthonormalize(v_raw)[0].contiguous()
+        u_shared[name] = u_m
+        v_shared[name] = v_m
+        basis_ranks[name] = int(eff_r)
+
+        layer_captured = 0.0
+        for pkg in sorted_pkgs:
+            b_t, a_t = normalized[pkg][name]
+            core = (u_m.transpose(-2, -1) @ b_t) @ (a_t @ v_m)
+            cores_by_pkg[pkg][name] = core.contiguous()
+            layer_captured += float(core.pow(2).sum().item())
+
+        total_energy_all += layer_total
+        captured_energy_all += layer_captured
+        ratio = layer_captured / max(layer_total, 1e-30)
+        explained_by_layer[name] = round(min(1.0, max(0.0, float(ratio))), 6)
+
+    total_explained = round(min(1.0, max(0.0, float(captured_energy_all / max(total_energy_all, 1e-30)))), 6)
+
+    # Cross-package principal directions in shared-basis core coordinates (exact low-DOF subspace).
+    core_shapes = {name: tuple(cores_by_pkg[sorted_pkgs[0]][name].shape) for name in common_names}
+    rows = [
+        torch.cat([cores_by_pkg[pkg][name].reshape(-1) for name in common_names])
+        for pkg in sorted_pkgs
+    ]
+    x_mat = torch.stack(rows, dim=0)
+    _, s_vals, vh = torch.linalg.svd(x_mat.double(), full_matrices=False)
+    s2 = s_vals.pow(2)
+    s2_sum = float(s2.sum().item())
+    comp_shares = [round(float(v), 6) for v in (s2 / max(s2_sum, 1e-30)).tolist()]
+    num_components = max(1, min(int(max_components), int(len(s_vals))))
+
+    component_cores: list[dict[str, torch.Tensor]] = []
+    for k in range(num_components):
+        vec = vh[k].float()
+        offset = 0
+        comp: dict[str, torch.Tensor] = {}
+        for name in common_names:
+            shape = core_shapes[name]
+            numel = int(torch.Size(shape).numel())
+            comp[name] = vec[offset:offset + numel].reshape(shape).contiguous()
+            offset += numel
+        component_cores.append(comp)
+
+    vh_k = vh[:num_components]
+    pkg_coeffs: dict[str, torch.Tensor] = {}
+    for idx, pkg in enumerate(sorted_pkgs):
+        pkg_coeffs[pkg] = (x_mat[idx].double() @ vh_k.transpose(-2, -1)).float().contiguous()
+    mean_coeffs = torch.stack([pkg_coeffs[p] for p in sorted_pkgs], dim=0).mean(dim=0).contiguous()
+
+    identities = [m['native_identity'] for m in pkg_meta.values() if isinstance(m.get('native_identity'), Mapping)]
+    shared_identity = identities[0] if (identities and all(id_ == identities[0] for id_ in identities)) else None
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    pt_path = target_dir / META_BANK_PT_FILENAME
+    pt_tmp = pt_path.with_name(f'.{pt_path.name}.{os.getpid()}.tmp')
+    bank_payload: dict[str, Any] = {
+        'schema': META_BANK_SCHEMA,
+        'domain': dom.name,
+        'packages': sorted_pkgs,
+        'parameter_names': common_names,
+        'basis_rank': int(basis_rank),
+        'basis_ranks': basis_ranks,
+        'num_components': int(num_components),
+        'U_shared': u_shared,
+        'V_shared': v_shared,
+        'component_cores': component_cores,
+        'component_singular_values': s_vals[:num_components].float().contiguous(),
+        'package_coefficients': pkg_coeffs,
+        'mean_coefficients': mean_coeffs,
+        'explained_variance_ratio': explained_by_layer,
+        'total_explained_variance_ratio': total_explained,
+        'native_identity': shared_identity,
+    }
+    torch.save(bank_payload, pt_tmp)
+    os.replace(pt_tmp, pt_path)
+    pt_sha = sha256_file_hex(pt_path)
+
+    manifest_payload: dict[str, Any] = {
+        'schema': META_BANK_SCHEMA,
+        'updated_at': _utc_now_iso(),
+        'domain': dom.name,
+        'package_count': len(sorted_pkgs),
+        'packages': sorted_pkgs,
+        'parameter_names': common_names,
+        'basis_rank': int(basis_rank),
+        'basis_ranks': basis_ranks,
+        'num_components': int(num_components),
+        'explained_variance_ratio': explained_by_layer,
+        'total_explained_variance_ratio': total_explained,
+        'component_variance_share': comp_shares[:num_components],
+        'meta_bank_pt': META_BANK_PT_FILENAME,
+        'meta_bank_sha256': pt_sha,
+        **({'native_identity': shared_identity} if shared_identity is not None else {}),
+        **({'source_artifacts': {p: pkg_meta[p]['artifact_id'] for p in sorted_pkgs if p in pkg_meta}} if pkg_meta else {}),
+    }
+    manifest_path = target_dir / META_BANK_MANIFEST_FILENAME
+    _atomic_write_json(manifest_path, manifest_payload)
+
+    return {
+        'built': True,
+        'meta_bank_path': str(pt_path),
+        'manifest_path': str(manifest_path),
+        **manifest_payload,
+    }
+
+
+def fit_low_dof_package_from_meta_bank(
+    meta_bank_path: Path | str,
+    *,
+    package_id: str,
+    target_factors: Mapping[str, Any] | None = None,
+    package_weights: Mapping[str, float] | None = None,
+    dof: int | None = None,
+    projection_mode: str = 'components',
+    weights_out: Path | str | None = None,
+    domain: str | None = None,
+    base_native_identity: Mapping[str, Any] | None = None,
+    trained_episode_count: int = 0,
+) -> dict[str, Any]:
+    """Initialize or project a low-data package into the shared low-DOF meta-bank subspace (8-32 scalar DOF).
+
+    - When ``target_factors`` is provided, projects the package's LoRA factors onto the shared SVD basis
+      ``(U_shared, V_shared)`` and its top ``dof`` principal components (or direct shared-basis core when
+      ``projection_mode='basis'``), returning denoised reconstructed LoRA factors ``(B_rec, A_rec)`` and
+      exact explained variance ratios.
+    - When ``target_factors`` is omitted, constructs a warm-start prior from ``package_weights`` (or the
+      domain mean coefficients) in the low-DOF meta-bank subspace so low-data packages (<10 episodes) can
+      start adapted immediately instead of waiting for full-rank training.
+    - When ``weights_out`` is given, seals the reconstructed factors into a servable ``natlang.adapters/v1``
+      + ``.nnt`` release.
+    """
+    import torch
+    from natlang_neuralese.tune.gates import factor_sq_norm
+
+    p = Path(meta_bank_path).resolve()
+    pt_path = (p / META_BANK_PT_FILENAME) if p.is_dir() else p
+    if not pt_path.is_file():
+        raise FileNotFoundError(f'Domain meta-bank checkpoint not found at {pt_path}')
+    bank = torch.load(str(pt_path), map_location='cpu', weights_only=True)
+    if not isinstance(bank, Mapping) or bank.get('schema') != META_BANK_SCHEMA:
+        raise ValueError(f'{pt_path}: not a valid {META_BANK_SCHEMA} artifact')
+
+    param_names: list[str] = list(bank['parameter_names'])
+    u_shared: Mapping[str, torch.Tensor] = bank['U_shared']
+    v_shared: Mapping[str, torch.Tensor] = bank['V_shared']
+    component_cores: list[Mapping[str, torch.Tensor]] = list(bank['component_cores'])
+    num_comp_avail = len(component_cores)
+    k_use = max(1, min(num_comp_avail, int(dof))) if dof is not None else num_comp_avail
+
+    basis_explained: float | None = None
+    subspace_explained: float | None = None
+    reconstructed_cores: dict[str, torch.Tensor] = {}
+
+    if target_factors is not None:
+        norm_target = _normalize_package_factor_map(target_factors)
+        target_cores: dict[str, torch.Tensor] = {}
+        total_energy = 0.0
+        basis_energy = 0.0
+        for name in param_names:
+            if name not in norm_target:
+                raise ValueError(f'target_factors missing parameter {name!r} required by meta-bank')
+            b_t, a_t = norm_target[name]
+            u_m, v_m = u_shared[name].float(), v_shared[name].float()
+            core = (u_m.transpose(-2, -1) @ b_t) @ (a_t @ v_m)
+            target_cores[name] = core
+            total_energy += float(factor_sq_norm(b_t, a_t))
+            basis_energy += float(core.pow(2).sum().item())
+
+        coeffs_list: list[float] = []
+        for k in range(k_use):
+            dot = sum(
+                float((target_cores[name] * component_cores[k][name].float()).sum().item())
+                for name in param_names
+            )
+            coeffs_list.append(dot)
+        coeffs = torch.tensor(coeffs_list, dtype=torch.float32)
+
+        if projection_mode == 'basis':
+            for name in param_names:
+                c_m = target_cores[name]
+                if dof is not None and int(dof) < min(c_m.shape[-2], c_m.shape[-1]):
+                    u_c, s_c, vh_c = torch.linalg.svd(c_m.float(), full_matrices=False)
+                    r_keep = max(1, int(dof))
+                    c_m = (u_c[..., :r_keep] * s_c[..., None, :r_keep]) @ vh_c[..., :r_keep, :]
+                reconstructed_cores[name] = c_m.contiguous()
+        elif projection_mode == 'components':
+            for name in param_names:
+                acc = torch.zeros_like(target_cores[name])
+                for k in range(k_use):
+                    acc = acc + coeffs[k] * component_cores[k][name].float()
+                reconstructed_cores[name] = acc.contiguous()
+        else:
+            raise ValueError(f'Unsupported projection_mode {projection_mode!r}; expected components or basis')
+
+        subspace_energy = sum(float(reconstructed_cores[n].pow(2).sum().item()) for n in param_names)
+        basis_explained = round(min(1.0, max(0.0, basis_energy / max(total_energy, 1e-30))), 6)
+        subspace_explained = round(min(1.0, max(0.0, subspace_energy / max(total_energy, 1e-30))), 6)
+    else:
+        pkg_coeffs_map: Mapping[str, torch.Tensor] = bank['package_coefficients']
+        if package_weights:
+            weighted = torch.zeros(k_use, dtype=torch.float32)
+            weight_sum = 0.0
+            for src_pkg, w in package_weights.items():
+                if src_pkg in pkg_coeffs_map and float(w) != 0.0:
+                    weighted = weighted + float(w) * pkg_coeffs_map[src_pkg][:k_use].float()
+                    weight_sum += abs(float(w))
+            coeffs = (weighted / weight_sum) if weight_sum > 0 else bank['mean_coefficients'][:k_use].float()
+        else:
+            coeffs = bank['mean_coefficients'][:k_use].float()
+        for name in param_names:
+            acc = torch.zeros_like(component_cores[0][name].float())
+            for k in range(k_use):
+                acc = acc + coeffs[k] * component_cores[k][name].float()
+            reconstructed_cores[name] = acc.contiguous()
+
+    # Factor each reconstructed core `U_m C_m V_m^T` back into exact `(B_rec, A_rec)` LoRA factors.
+    reconstructed_factors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    lora_tensors: dict[str, torch.Tensor] = {}
+    max_rank = 1
+    for name in param_names:
+        u_m = u_shared[name].float()
+        v_m = v_shared[name].float()
+        c_m = reconstructed_cores[name].float()
+        u_c, s_c, vh_c = torch.linalg.svd(c_m, full_matrices=False)
+        root_s = s_c.clamp_min(0.0).sqrt()
+        b_rec = ((u_m @ u_c) * root_s[..., None, :]).contiguous()
+        a_rec = (root_s[..., :, None] * (vh_c @ v_m.transpose(-2, -1))).contiguous()
+        reconstructed_factors[name] = (b_rec, a_rec)
+        lora_tensors[f'lora_A.{name}'] = a_rec
+        lora_tensors[f'lora_B.{name}'] = b_rec
+        max_rank = max(max_rank, int(a_rec.shape[-2]))
+
+    release_info: dict[str, Any] | None = None
+    if weights_out is not None:
+        identity = base_native_identity or bank.get('native_identity')
+        if identity is None:
+            raise ValueError('weights_out requires base_native_identity or a meta-bank with native_identity')
+        with tempfile.TemporaryDirectory(prefix='natlang-meta-bank-fit-') as tmp_dir:
+            tmp_factors_dir = Path(tmp_dir)
+            torch.save({'tensors': lora_tensors}, tmp_factors_dir / 'lora_factors.pt')
+            release_info = export_lora_factors_to_weight_release(
+                factors_dir=tmp_factors_dir,
+                weights_dir=Path(weights_out),
+                package_id=package_id,
+                domain=domain or bank.get('domain'),
+                base_native_identity=identity,
+                lora_rank=max_rank,
+                lora_alpha=float(max_rank),
+                trained_episode_count=int(trained_episode_count),
+                extra_sleep_state={
+                    'source': 'meta_bank_low_dof',
+                    'meta_bank_path': str(pt_path),
+                    'meta_bank_dof': int(k_use),
+                    'meta_bank_coefficients': [round(float(x), 6) for x in coeffs.tolist()],
+                },
+            )
+
+    return {
+        'package_id': str(package_id),
+        'domain': domain or bank.get('domain'),
+        'meta_bank_path': str(pt_path),
+        'projection_mode': projection_mode,
+        'dof': int(k_use),
+        'coefficients': [float(x) for x in coeffs.tolist()],
+        'factors': reconstructed_factors,
+        'lora_tensors': lora_tensors,
+        'basis_explained_variance': basis_explained,
+        'subspace_explained_variance': subspace_explained,
+        'release': release_info,
+    }
+
+
 def _tokenize_package_jsonl_to_chains(
     *,
     dataset_path: Path,
@@ -1250,10 +1728,12 @@ def run_sleep_compile(
     min_package_episodes: int = 10,
     growth_threshold: int = 10,
     lora_rank: int = 32,
-    train_adapters: bool = False,
+    train_adapters: bool | None = None,
     dry_run_train: bool = False,
-    refresh_hkb: bool = False,
+    refresh_hkb: bool = True,
     run_consolidate: bool = True,
+    build_meta_bank: bool = True,
+    meta_bank_rank: int = 32,
     base_model: str | None = None,
     checkpoint: str | None = None,
     base_native_identity: Mapping[str, Any] | None = None,
@@ -1273,6 +1753,9 @@ def run_sleep_compile(
         raise ValueError('--growth-threshold must be >= 1')
     if lora_rank < 1:
         raise ValueError('--lora-rank must be >= 1')
+    effective_train_adapters = (
+        bool(base_model and checkpoint) if train_adapters is None else bool(train_adapters)
+    )
 
     domain_name = domain_root.name
     py_exe = python_bin or sys.executable
@@ -1418,7 +1901,7 @@ def run_sleep_compile(
                     'source_groups': sorted({ep['source_group'] for ep in episodes}),
                 }
 
-                if train_adapters and not dry_run_train:
+                if effective_train_adapters and not dry_run_train:
                     if not base_model or not checkpoint:
                         raise ValueError(
                             '--train-adapters requires both --base-model and --checkpoint (or pass --dry-run-train).'
@@ -1532,12 +2015,38 @@ def run_sleep_compile(
     finally:
         shutil.rmtree(spool_dir, ignore_errors=True)
 
-    # 4. Optional Hindsight KB overlay (`domains/<domain>/.natlang/hkb/hkb_overlay.sqlite`) + adaptation-priors.json
+    # 3b. Default-on Hierarchical Lexical LoRA + SVD Meta-Bank across trained domain `.nnt` packages (`--no-meta-bank` opts out)
+    if build_meta_bank:
+        meta_bank_summary = build_or_update_domain_meta_bank(
+            domain_root=domain_root,
+            out_dir=domain_root / '.natlang' / 'meta-bank',
+            basis_rank=meta_bank_rank,
+        )
+    else:
+        meta_bank_summary = {'built': False, 'reason': 'opted_out', 'domain': domain_name}
+
+    low_dof_candidates: list[dict[str, Any]] = []
+    if meta_bank_summary.get('built'):
+        for pkg in valid_packages:
+            ps = package_summaries[pkg]
+            if (not ps['has_fresh_weights']) and (0 < ps['verified_episodes'] < min_package_episodes):
+                low_dof_candidates.append({
+                    'package_id': pkg,
+                    'verified_episodes': ps['verified_episodes'],
+                    'meta_bank_path': meta_bank_summary['meta_bank_path'],
+                    'available_dof': meta_bank_summary['num_components'],
+                })
+
+    # 4. Default-on Hindsight KB overlay (`domains/<domain>/.natlang/hkb/hkb_overlay.sqlite`) + adaptation-priors.json
+    #    whenever run_dirs or domain KB exist (`--no-refresh-hkb` opts out).
     hkb_entries = 0
     hkb_overlay_path = domain_root / '.natlang' / 'hkb' / 'hkb_overlay.sqlite'
     adaptation_priors_path = domain_root / '.natlang' / 'adaptation-priors.json'
     hkb_summary: dict[str, Any] | None = None
-    if refresh_hkb:
+    domain_kb_dir = domain_root / '.natlang' / 'kb'
+    domain_kb_exists = (domain_kb_dir.is_dir() and any(domain_kb_dir.iterdir())) or hkb_overlay_path.is_file()
+    do_refresh_hkb = bool(refresh_hkb) and (bool(run_dirs) or domain_kb_exists)
+    if do_refresh_hkb:
         from evolve_adaptation_pipeline import build_evolve_adaptation_artifacts
 
         hkb_dir = domain_root / '.natlang' / 'hkb'
@@ -1619,10 +2128,12 @@ def run_sleep_compile(
         'packages_ready_for_lora': packages_ready_for_lora,
         'package_summaries': package_summaries,
         'unmatched_packages': unmatched_packages,
-        'hkb_refreshed': bool(refresh_hkb),
+        'hkb_refreshed': bool(do_refresh_hkb),
         'hkb_entries': hkb_entries,
         'hkb_overlay_path': str(hkb_overlay_path) if hkb_overlay_path.is_file() else None,
         'adaptation_priors_path': str(adaptation_priors_path) if adaptation_priors_path.is_file() else None,
+        'meta_bank': meta_bank_summary,
+        'low_dof_candidates': low_dof_candidates,
         'kb_compacted': kb_compacted,
         'clusters': clusters,
     }
@@ -1657,7 +2168,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--growth-threshold', type=int, default=10, help='Minimum new verified episodes since last weight build to trigger rebuild (default 10)')
     parser.add_argument('--lora-rank', type=int, default=32, help='LoRA rank for fast per-package adapters (e.g., 32 or 48; default 32)')
     parser.add_argument('--lora-alpha', type=float, default=None, help='Optional LoRA alpha override when packaging factors')
-    parser.add_argument('--train-adapters', action='store_true', help='Invoke memory-ledgered LoRA adapter training for ready packages')
+    parser.add_argument('--train-adapters', action=argparse.BooleanOptionalAction, default=None,
+                        help='Invoke memory-ledgered LoRA adapter training for ready packages '
+                             '(default: auto-on when both --base-model and --checkpoint are supplied; --no-train-adapters opts out)')
     parser.add_argument('--dry-run-train', action='store_true', help='Emit exact ledgered LoRA training commands without executing training')
     parser.add_argument('--package-factors-dir', type=Path, default=None, help='Standalone mode: package an already-trained exp0_sft.py --export-factors-dir directory into a servable natlang.adapters/v1 + .nnt release')
     parser.add_argument('--weights-out', type=Path, default=None, help='Output weights directory for --package-factors-dir (defaults to <domain>/packages/<package-id>/.natlang/weights)')
@@ -1669,7 +2182,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--checkpoint', default=None, help='Starting checkpoint path passed to exp0_sft.py --checkpoint')
     parser.add_argument('--work-dir', type=Path, default=None, help='Scratch directory for per-package datasets, chains, and factor exports (keeps packages/<pkg>/.natlang/weights lean)')
     parser.add_argument('--train-budget-gb', type=float, default=48.0, help='Memory ledger budget (GiB) for emitted/invoked LoRA training commands')
-    parser.add_argument('--refresh-hkb', action='store_true', help='Refresh domains/<domain>/.natlang/hkb/hkb_overlay.sqlite and adaptation-priors.json')
+    parser.add_argument('--refresh-hkb', action=argparse.BooleanOptionalAction, default=True,
+                        help='Refresh domains/<domain>/.natlang/hkb/hkb_overlay.sqlite and adaptation-priors.json '
+                             'whenever run dirs or domain KB exist (default: on; --no-refresh-hkb opts out)')
+    parser.add_argument('--no-meta-bank', action='store_true', help='Opt out of default-on domain SVD Meta-Bank extraction across trained package .nnt LoRAs')
+    parser.add_argument('--meta-bank-rank', type=int, default=32, help='Shared SVD basis rank for domain meta-bank extraction (default 32)')
     parser.add_argument('--skip-consolidate', action='store_true', help='Skip running `node ts-host/dist/cli/main.js evolve consolidate <domain> --prune --json`')
     parser.add_argument('--node-bin', default=None, help='Explicit node binary for evolve consolidate')
     parser.add_argument('--python-bin', default=None, help='Explicit python binary for emitted/invoked training commands')
@@ -1730,6 +2247,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run_train=args.dry_run_train,
         refresh_hkb=args.refresh_hkb,
         run_consolidate=not args.skip_consolidate,
+        build_meta_bank=not args.no_meta_bank,
+        meta_bank_rank=args.meta_bank_rank,
         base_model=args.base_model,
         checkpoint=args.checkpoint,
         base_identity_json=args.base_identity_json,

@@ -204,25 +204,6 @@ def test_port_muon_adamw_state_round_trip_and_added_groups_are_adamw():
     assert any(lora is q for q in oa.auxiliary.param_groups[-1]["params"])
 
 
-@needs_muon
-def test_scripts_muon_with_adamw_first_step_and_routing():
-    from scripts.training_optimizers import MuonWithAdamW
-
-    torch.manual_seed(0)
-    hidden, bias, head = nn.Parameter(torch.randn(6, 4)), nn.Parameter(torch.randn(4)), nn.Parameter(torch.randn(9, 4))
-    g = [torch.randn_like(t) for t in (hidden, bias, head)]
-    p0 = [t.detach().clone() for t in (hidden, bias, head)]
-    opt = MuonWithAdamW([("layer.weight", hidden), ("layer.bias", bias), ("lm_head.weight", head)], lr=0.01)
-    assert {r["name"]: r["optimizer"] for r in opt.schema} == {
-        "layer.weight": "muon", "layer.bias": "adamw", "lm_head.weight": "adamw"}
-    for t, gi in zip((hidden, bias, head), g):
-        t.grad = gi.clone()
-    opt.step()
-    assert torch.allclose(hidden.detach(), muon_first_step(p0[0], g[0], 0.01), atol=1e-3)
-    assert torch.allclose(bias.detach(), adamw_first_step(p0[1], g[1], 0.01), atol=1e-6)
-    assert torch.allclose(head.detach(), adamw_first_step(p0[2], g[2], 0.01), atol=1e-6)
-
-
 # ---------------------------------------------------------------- QAT ramp and STE
 
 @pytest.fixture

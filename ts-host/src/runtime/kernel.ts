@@ -1014,7 +1014,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       return cal ? { compiledDecision: cal } : {};
     })(),
     ...(compilerOpts?.branchSearch ? { branchSearch: compilerOpts.branchSearch } : {}),
-    ...(compilerOpts?.hoistContracts ? { hoistContracts: true } : {}),
+    ...(compilerOpts?.hoistContracts !== undefined ? { hoistContracts: compilerOpts.hoistContracts } : {}),
     // Live events (plans/STREAMING.md §1.6): the call's model deltas, tagged with the call; nothing without a subscriber.
     ...(task.live ? { onDelta: liveDeltas(task.live, { taskId: task.id, callId, parentCallId: frame.parentCallId ?? null,
       definitionId: definition.id, name: definition.name }) } : {}),

@@ -495,11 +495,11 @@ def test_renderer_worker_binds_explicit_profile_and_keeps_default(tmp_path, monk
                 assistants = assistants[-1:]
             return ' '.join(assistants)
 
-    gold = sys.modules.get('build_neuralese_gold_text_delta')
-    if gold is None:
+    tok_mod = sys.modules.get('student_tokenizers')
+    if tok_mod is None:
         import importlib
-        gold = importlib.import_module('build_neuralese_gold_text_delta')
-    monkeypatch.setattr(gold, 'load_pinned_tokenizer', lambda _path: Switchable())
+        tok_mod = importlib.import_module('student_tokenizers')
+    monkeypatch.setattr(tok_mod, 'load_pinned_tokenizer', lambda _path: Switchable())
     renderer._G.clear()
     renderer._init({'lfm25': str(tmp_path)}, {})
     assert renderer._G['tok']['lfm25'].natlang_history_reasoning['policy'] == 'last_turn_only'

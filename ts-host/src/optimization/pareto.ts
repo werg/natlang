@@ -329,3 +329,110 @@ export class ParetoLedger {
     return lines.join('\n');
   }
 }
+
+export type ParetoCandidateMetrics = {
+  id: string;
+  label?: string;
+  quality: number;
+  gatesPassed: boolean;
+  /** Serving cost relative to baseline (e.g. retryTokens / baselineTokens; lower is better). */
+  servingCostMultiplier: number;
+  /** Adaptation/architect token or call spend (lower is better). */
+  frontierSpend?: number;
+  regressions?: number;
+  criticalFailure?: boolean;
+};
+
+export type ParetoCandidateScore = {
+  id: string;
+  label: string;
+  quality: number;
+  gatesPassed: boolean;
+  servingCostMultiplier: number;
+  frontierSpend: number;
+  regressions: number;
+  paretoOptimal: boolean;
+};
+
+/**
+ * Compute the nondominated Pareto front over candidate edits using the exact same dominance relation
+ * as `ParetoLedger`: candidate `b` dominates `a` iff `b.quality >= a.quality`,
+ * `b.servingCostMultiplier <= a.servingCostMultiplier`, and `b.frontierSpend <= a.frontierSpend`
+ * with at least one strict improvement.
+ *
+ * Returns the full scored list, the nondominated frontier, and the recommended winning candidate
+ * (highest quality on the frontier, breaking ties by lowest serving cost multiplier, then lowest spend).
+ */
+export function selectParetoCandidate<T extends ParetoCandidateMetrics>(
+  candidates: readonly T[],
+): {
+  selected: T | null;
+  frontier: T[];
+  scores: ParetoCandidateScore[];
+} {
+  const normalized = candidates.map((cand) => {
+    const quality = Number.isFinite(cand.quality) ? Number(cand.quality.toFixed(4)) : 0;
+    const servingCostMultiplier =
+      Number.isFinite(cand.servingCostMultiplier) && cand.servingCostMultiplier > 0
+        ? Number(cand.servingCostMultiplier.toFixed(4))
+        : 1;
+    const frontierSpend =
+      typeof cand.frontierSpend === 'number' && Number.isFinite(cand.frontierSpend) && cand.frontierSpend >= 0
+        ? cand.frontierSpend
+        : 0;
+    const regressions = typeof cand.regressions === 'number' && Number.isFinite(cand.regressions) ? cand.regressions : 0;
+    const eligible = Boolean(cand.gatesPassed && !cand.criticalFailure && regressions === 0);
+    return { cand, quality, servingCostMultiplier, frontierSpend, regressions, eligible };
+  });
+
+  const optimal = new Set<string>();
+  for (let i = 0; i < normalized.length; i++) {
+    const a = normalized[i]!;
+    if (!a.eligible) continue;
+    let dominated = false;
+    for (let j = 0; j < normalized.length; j++) {
+      if (i === j) continue;
+      const b = normalized[j]!;
+      if (!b.eligible) continue;
+      const geQuality = b.quality >= a.quality;
+      const leCost = b.servingCostMultiplier <= a.servingCostMultiplier;
+      const leSpend = b.frontierSpend <= a.frontierSpend;
+      const strict =
+        b.quality > a.quality ||
+        b.servingCostMultiplier < a.servingCostMultiplier ||
+        b.frontierSpend < a.frontierSpend;
+      if (geQuality && leCost && leSpend && strict) {
+        dominated = true;
+        break;
+      }
+    }
+    if (!dominated) optimal.add(a.cand.id);
+  }
+
+  const scores: ParetoCandidateScore[] = normalized.map((n) => ({
+    id: n.cand.id,
+    label: n.cand.label ?? n.cand.id,
+    quality: n.quality,
+    gatesPassed: n.eligible,
+    servingCostMultiplier: n.servingCostMultiplier,
+    frontierSpend: n.frontierSpend,
+    regressions: n.regressions,
+    paretoOptimal: optimal.has(n.cand.id),
+  }));
+
+  const frontierItems = normalized
+    .filter((n) => optimal.has(n.cand.id))
+    .sort(
+      (a, b) =>
+        b.quality - a.quality ||
+        a.servingCostMultiplier - b.servingCostMultiplier ||
+        a.frontierSpend - b.frontierSpend ||
+        a.cand.id.localeCompare(b.cand.id),
+    );
+
+  return {
+    selected: frontierItems[0]?.cand ?? null,
+    frontier: frontierItems.map((n) => n.cand),
+    scores,
+  };
+}

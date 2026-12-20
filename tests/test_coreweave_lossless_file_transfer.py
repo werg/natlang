@@ -7,9 +7,9 @@ import struct
 import pytest
 import zstandard as zstd
 
-from scripts.coreweave import lossless_file_transfer as codec
+from scripts.coreweave import artifact_delta as codec
 
-assert Path(codec.__file__).resolve()==Path(__file__).resolve().parents[1]/'scripts/coreweave/lossless_file_transfer.py'
+assert Path(codec.__file__).resolve()==Path(__file__).resolve().parents[1]/'scripts/coreweave/artifact_delta.py'
 
 
 def identity(raw):return {'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw)}

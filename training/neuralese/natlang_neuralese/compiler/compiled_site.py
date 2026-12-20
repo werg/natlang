@@ -635,7 +635,7 @@ class CompiledSiteConfig:
     state_residual_scale: float = 0.1  # >0: tanh-bounded KV/conv residual * learnable scale (prevents rollout KV degradation); 0: unbounded legacy
     tap_source: str = 'state'          # 'state': .nzs state rows (default) | 'hidden': LFM3 residual-stream hidden taps
     hidden_tap_dims: tuple = ()        # tap widths when tap_source == 'hidden'
-    variational_kb: bool = False       # True: variational (mu, log_sigma) KB slots + VIB KL; False preserves legacy checkpoints
+    variational_kb: bool = True        # True: variational (mu, log_sigma) KB slots + VIB KL (from_dict keeps legacy False)
     precision_gate: bool = True        # attenuate KB slot evidence weight by Bayesian precision 1/(1 + mean(sigma^2)/ref_sigma^2)
     kb_detach_precision_gate: bool = True  # detach log_sigma inside precision_gate so noisy slots cannot self-mute via CE grad
     kb_kl_beta: float = 1e-3           # VIB KL weight on KB slots

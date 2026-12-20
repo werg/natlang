@@ -6,7 +6,7 @@ import type { FusionPlannerMode } from './planner.js';
 import { DEFAULT_OBSERVED_MIN_RUNS } from './plan.js';
 
 export type FusionSettings = {
-  /** `off` (default): every hand-off is text. `shadow`: text is served, the fused path is measured. `on`: fused where certified. */
+  /** `off`: every hand-off is text. `shadow`: text is served, the fused path is measured. `on` (default for an object block): fused where certified. */
   mode: FusionMode;
   /** Who plans: `crisp` (default), `nl` (applications/fusion-planner, verified) or `shadow` (both, crisp served). */
   planner: FusionPlannerMode;
@@ -15,25 +15,33 @@ export type FusionSettings = {
   /** Digest of the weights the profile serves; the certificate must name the same. */
   weights?: string;
   /**
-   * Off when absent. When present, readers the source does not prove are also read from the eval code recorded in the call
-   * store (`store`, default the machine's store), and an edge fuses on that evidence only with at least `minRuns`
-   * supporting runs and none that contradict it.
+   * Enabled by default (`{ minRuns: DEFAULT_OBSERVED_MIN_RUNS }`) whenever fusion is active unless `observed: false` is
+   * set. Readers the source does not prove are also read from the eval code recorded in the call store (`store`, default
+   * the machine's store), and an edge fuses on that evidence only with at least `minRuns` supporting runs and none that
+   * contradict it.
    */
   observed?: { minRuns: number; store?: string };
 };
 
 export function parseFusionSettings(raw: unknown): FusionSettings {
-  if (raw === undefined) return { mode: 'off', planner: 'crisp' };
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('fusion must be an object');
+  if (raw === undefined || raw === false) return { mode: 'off', planner: 'crisp' };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new TypeError('fusion must be an object or false');
   const fields = raw as Record<string, unknown>;
   for (const key of Object.keys(fields)) if (!['mode', 'planner', 'certificate', 'weights', 'observed'].includes(key)) throw new TypeError(`unknown fusion field: ${key}`);
-  const mode = fields.mode ?? 'off', planner = fields.planner ?? 'crisp';
+  const mode = fields.mode ?? 'on', planner = fields.planner ?? 'crisp';
   if (mode !== 'off' && mode !== 'shadow' && mode !== 'on') throw new TypeError('fusion.mode must be "off", "shadow" or "on"');
   if (planner !== 'crisp' && planner !== 'nl' && planner !== 'shadow') throw new TypeError('fusion.planner must be "crisp", "nl" or "shadow"');
   for (const key of ['certificate', 'weights'] as const)
     if (fields[key] !== undefined && (typeof fields[key] !== 'string' || !fields[key])) throw new TypeError(`fusion.${key} must be a nonempty string`);
+  const observed = fields.observed === false
+    ? undefined
+    : fields.observed !== undefined
+      ? parseObserved(fields.observed)
+      : mode !== 'off'
+        ? { minRuns: DEFAULT_OBSERVED_MIN_RUNS }
+        : undefined;
   return { mode, planner, ...(fields.certificate ? { certificate: fields.certificate as string } : {}),
-    ...(fields.weights ? { weights: fields.weights as string } : {}), ...(fields.observed !== undefined ? { observed: parseObserved(fields.observed) } : {}) };
+    ...(fields.weights ? { weights: fields.weights as string } : {}), ...(observed !== undefined ? { observed } : {}) };
 }
 
 function parseObserved(raw: unknown): NonNullable<FusionSettings['observed']> {

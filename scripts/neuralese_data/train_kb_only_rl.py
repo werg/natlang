@@ -398,8 +398,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='Optional NativeQueryProjector checkpoint (.pt) to update via Plackett-Luce retrieval RL')
     parser.add_argument('--query-projector-out', type=Path, default=None,
                         help='Output path for updated NativeQueryProjector (defaults to updating --query-projector in place)')
-    parser.add_argument('--no-train-retrieval', action='store_true', default=False,
-                        help='Opt-out: disable Plackett-Luce retrieval key/query RL even when rollouts carry candidate_keys')
+    parser.add_argument('--train-retrieval', action=argparse.BooleanOptionalAction, default=True,
+                        help='Plackett-Luce retrieval key/query RL when rollouts carry candidate_keys (default: on; --no-train-retrieval to disable)')
     parser.add_argument('--no-record-outcomes', action='store_true', default=False,
                         help='Opt-out: skip calling kb.record_outcomes(...) on scored rollouts')
     parser.add_argument('--baseline-reward', type=float, default=None,
@@ -454,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
             sigma_lr=args.sigma_lr,
             key_lr=args.key_lr,
             query_lr=args.query_lr,
-            train_retrieval=not bool(args.no_train_retrieval),
+            train_retrieval=bool(args.train_retrieval),
             max_kl_drift=args.max_kl_drift,
             cfg=cfg,
             query_projector=query_projector,

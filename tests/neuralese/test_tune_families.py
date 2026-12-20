@@ -38,7 +38,7 @@ def test_similarity_is_invariant_under_factor_gauge():
 def _release(engine, tmp_path, name, rows, steps=2, base_override=None):
     """A trained program release directory (manifest + artifacts) like `natlang tune` stores."""
     manifest = manifest_for(engine)
-    trainer = JointTrainer(engine, manifest, rows, Recipe(steps=steps, batch_rows=4, seed=hash(name) % 97))
+    trainer = JointTrainer(engine, manifest, rows, Recipe(steps=steps, batch_rows=4, seed=hash(name) % 97, query_gate=False))
     trainer.run()
     release = tmp_path / name
     persist_artifacts(engine, list(trainer.state['node_artifacts'].values()), release / 'artifacts')
@@ -78,7 +78,7 @@ def test_family_fit_trains_only_the_shared_node_and_publishes_a_fixed_amplitude(
     for row in balanced:
         totals[row['binding'].split('/')[0]] = totals.get(row['binding'].split('/')[0], 0) + row['evidence_weight']
     assert totals['p1'] == pytest.approx(totals['p2']), 'each program carries an equal share'
-    recipe = Recipe(steps=3, batch_rows=4, ranks={'tree': 4, 'folder': 0, 'lambda': 0})
+    recipe = Recipe(steps=3, batch_rows=4, ranks={'tree': 4, 'folder': 0, 'lambda': 0}, query_gate=False)
     trainer = JointTrainer(engine, manifest, balanced, recipe)
     initial = dict(trainer.state['node_artifacts'])
     assert list(initial) == [FAMILY_NODE], 'no private program/folder/lambda residual exists in a family fit'

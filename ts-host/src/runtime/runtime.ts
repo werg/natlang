@@ -307,7 +307,7 @@ export type NatlangRuntimeOptions = {
    *   settles without reasoning samples, anything else takes the ordinary reasoned readout.
    * - `branchSearch`: prefix-shared `branch@N` per tool-loop turn, ranked crisp checks first, then the step verifier.
    *   The kept turn is a selection over samples, not one sample of the policy: not for on-policy collection.
-   * - `hoistContracts`: hoist deterministic structural return-type directives into the call's opening notes on pass 1.
+   * - `hoistContracts`: hoist deterministic structural return-type directives into the call's opening notes on pass 1 (default true; set `false` or `NATLANG_HOIST_CONTRACTS=0` to opt out).
    * - `jit`: live Tier-1 JIT compiler controller binding BOTH compiled adapter and compiled soft instruction state
    *   into the invocation frame when no static tuned weight release is already bound.
    * Promoted crisp fast paths emit standard `cases.ts` modules for `runCrispCase` (`tune/crisp-promote.ts`).

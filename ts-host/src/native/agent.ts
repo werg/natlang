@@ -857,8 +857,8 @@ export class NativeToolAgent {
        * How values the runtime would cut off are shown (a pluggable part, runtime/pluggable.ts): `crisp` keeps the text
        * cut; `nl` also shows the learned Neuralese operator's state of the whole value (cut-off tool outputs and
        * argument listings) and carries a compacted history state with `compact_history` notes, when the driver reads
-       * Neuralese and `neuralese.capture` is configured. Default `crisp`; the model-facing variant `learned-compaction`
-       * selects `nl` (plans/neuralese/OPERATORS_RESTORE_20261117.md); env NATLANG_NEURALESE_COMPACTION overrides.
+       * Neuralese and `neuralese.capture` is configured. Defaults to `'nl'` automatically whenever `neuralese.capture`
+       * is present and `supportsNeuralese(driver)` is true (`NATLANG_NEURALESE_COMPACTION=crisp` or `compaction: 'crisp'` opts out).
        */
       compaction?: PluggableSetting;
       /**
@@ -877,7 +877,7 @@ export class NativeToolAgent {
       /** Prefix-shared `branch@N` search with crisp-first + StepVerifierHead ranking (`plans/NATLANG_COMPILER.md` §6.2).
        * The kept turn is a selection over samples, not one policy sample: never set it for on-policy collection. */
       branchSearch?: BranchSearchOptions;
-      /** Hoist deterministic structural return-type directives into the call's opening notes on pass 1 (§6.4). */
+      /** Hoist deterministic structural return-type directives into the call's opening notes on pass 1 (§6.4; default true, opt out via `hoistContracts: false` or `NATLANG_HOIST_CONTRACTS=0`). */
       hoistContracts?: boolean;
       /**
        * Receives the deltas of the call's model turns as they stream (plans/STREAMING.md §1.6), with the turn's number
@@ -908,6 +908,21 @@ export class NativeToolAgent {
    * The learned operator's state of one site (`compaction: nl`, native/operator-frames.ts), or undefined to keep the crisp
    * text cut. A failed operator keeps the cut and is traced; it never fails the call.
    */
+  private hoistContractsEnabled(): boolean {
+    if (this.options.hoistContracts !== undefined) return this.options.hoistContracts;
+    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+    const raw = env?.NATLANG_HOIST_CONTRACTS?.trim().toLowerCase();
+    if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false;
+    if (raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes') return true;
+    // Strict backward-safety for pinned historical prompt revisions / held_eval arms.
+    if (promptRevision() === '2026-11-22' || (env?.NATLANG_MODEL_FACING ?? '').trim() === 'none') return false;
+    return true;
+  }
+
+  private defaultCompactionMode(): 'crisp' | 'nl' {
+    return this.options.neuralese?.capture && supportsNeuralese(this.driver) ? 'nl' : 'crisp';
+  }
+
   private async compactRef(session: NativeSession, site: CompactSite, contextTokens?: number | null): Promise<NeuraleseRef | undefined> {
     if (!this.options.neuralese?.capture || !supportsNeuralese(this.driver)) return undefined;
     const setting = this.compactionSetting();
@@ -923,7 +938,7 @@ export class NativeToolAgent {
             representation: 'text', chars, error: String((error as Error)?.message ?? error).slice(0, 300) });
           return undefined;
         }
-      } }, setting, { default: 'crisp', name: 'compaction', serve: 'nl', same: () => true });
+      } }, setting, { default: this.defaultCompactionMode(), name: 'compaction', serve: 'nl', same: () => true });
     const ref = await run(site);
     if (ref) session.runtime.trace.emit('operator', { call_id: session.runtime.currentCallId ?? null, operator: site.operator,
       representation: 'neuralese', block: ref.$neuralese.id, chars });
@@ -935,7 +950,7 @@ export class NativeToolAgent {
    * run (operator-frames.ts `compactionPageChars`). */
   private pageChars(budget: number | null | undefined): number {
     const learned = this.options.neuralese?.capture && supportsNeuralese(this.driver) &&
-      pluggableMode(this.compactionSetting(), 'crisp') !== 'crisp';
+      pluggableMode(this.compactionSetting(), this.defaultCompactionMode()) !== 'crisp';
     const rawEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_NEURALESE_COMPACTION_CHARS;
     const parsedEnv = rawEnv !== undefined && rawEnv.trim() !== '' ? Number(rawEnv) : NaN;
     const explicit = this.options.compactionChars !== undefined && Number.isFinite(this.options.compactionChars) && this.options.compactionChars > 0
@@ -944,12 +959,18 @@ export class NativeToolAgent {
     return compactionPageChars(budget, learned ? explicit : undefined);
   }
 
-  /** The `compaction` setting: the agent option, the runtime option, NATLANG_NEURALESE_COMPACTION, else `nl` under the
-   * adopted model-facing variant `learned-compaction` (`NATLANG_NEURALESE_COMPACTION=crisp` opts out). */
+  /** The `compaction` setting: the agent option, the runtime option, NATLANG_NEURALESE_COMPACTION, else `'nl'`
+   * automatically when `neuralese.capture` is present and `supportsNeuralese(driver)` is true (`NATLANG_NEURALESE_COMPACTION=crisp` opts out). */
   private compactionSetting(): PluggableSetting | undefined {
-    return this.options.compaction ?? this.options.neuralese?.compaction ??
-      (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_NEURALESE_COMPACTION as PluggableSetting ??
-      (modelFacing('learned-compaction') ? 'nl' : undefined);
+    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+    if (this.options.compaction !== undefined) return this.options.compaction;
+    if (this.options.neuralese?.compaction !== undefined) return this.options.neuralese.compaction;
+    const envSetting = env?.NATLANG_NEURALESE_COMPACTION?.trim() as PluggableSetting | undefined;
+    if (envSetting) return envSetting;
+    const rawModelFacing = (env?.NATLANG_MODEL_FACING ?? '').trim();
+    if (rawModelFacing && !modelFacing('learned-compaction')) return 'crisp';
+    if (this.options.neuralese?.capture && supportsNeuralese(this.driver)) return 'nl';
+    return modelFacing('learned-compaction') ? 'nl' : undefined;
   }
 
   /**
@@ -971,7 +992,7 @@ export class NativeToolAgent {
             representation: 'text', chars: text.length, error: String((error as Error)?.message ?? error).slice(0, 300) });
           return undefined;
         }
-      } }, this.compactionSetting(), { default: 'crisp', name: 'compaction', serve: 'nl', same: () => true });
+      } }, this.compactionSetting(), { default: this.defaultCompactionMode(), name: 'compaction', serve: 'nl', same: () => true });
     const ref = await run(note);
     if (ref) session.runtime.trace.emit('operator', { call_id: session.runtime.currentCallId ?? null, operator: 'compact-history',
       representation: 'neuralese', block: ref.$neuralese.id, chars: note.length });
@@ -3055,7 +3076,7 @@ export class NativeToolAgent {
       typeof this.options.systemPrompt === 'function' ? this.options.systemPrompt() : this.options.systemPrompt ?? SYSTEM_PROMPT;
     const declaredReturns = session.lam.type.kind === 'lambda' ? session.lam.type.returns : undefined;
     let hoistedContractDirective = '';
-    if (this.options.hoistContracts && declaredReturns) {
+    if (this.hoistContractsEnabled() && declaredReturns) {
       try { hoistedContractDirective = hoistReturnContract(declaredReturns, session.env).directive; }
       catch (error) {
         session.runtime.trace.emit('contract_hoist_error', { call_id: session.runtime.currentCallId ?? null, error: String((error as Error)?.message ?? error).slice(0, 300) });
@@ -3489,7 +3510,7 @@ export class NativeToolAgent {
           ...(availableTools !== allTools && currentRendering !== 'program-header' ? { tool_choice: 'required' as const } : {}),
           // The compaction turn's note is captured in place from its exact ids under learned compaction (noteRef).
           ...(nearLimit && !lastTurn && this.options.neuralese?.capture && (currentTemperature ?? 0) > 0 &&
-            pluggableMode(this.compactionSetting(), 'crisp') !== 'crisp' ? { exact_ids: true as const } : {}),
+            pluggableMode(this.compactionSetting(), this.defaultCompactionMode()) !== 'crisp' ? { exact_ids: true as const } : {}),
           ...(currentTemperature === undefined ? {} : { temperature: currentTemperature }),
           seed: session.runtime.seedPolicy.mode === 'backend' ? null :
             deriveSeed(session.runtime.seedPolicy.root!, runSeedKey(session.runtime.options), session.lam.attempts,

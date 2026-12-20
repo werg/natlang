@@ -751,7 +751,7 @@ def test_apply_svd_lora_init_and_cli_flags():
         '--out-dir', '/tmp/out',
     ])
     assert defaults.teacher_distill_alpha == pytest.approx(0.5)
-    assert defaults.hidden_distill_weight == pytest.approx(0.0)
+    assert defaults.hidden_distill_weight == pytest.approx(0.1)
     assert defaults.init_lora_from_diff is None
 
     parsed = tdh.parse_args([

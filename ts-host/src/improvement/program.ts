@@ -245,7 +245,7 @@ export type ImproveDirectoryOptions = {
   recordPath?: string;
   /** Verify without modifying `directory`. */
   dryRun?: boolean;
-  /** Require dev or confirmation pass rate to strictly improve (default false: non-regression passes). */
+  /** Require dev or confirmation pass rate to strictly improve (default true; set false or pass `--allow-no-gain` to allow non-regression). */
   requireImprovement?: boolean;
 };
 
@@ -748,7 +748,9 @@ export async function improveDirectory(options: ImproveDirectoryOptions): Promis
       if (casePack.splits.confirmation.length && confirmation.passRate < baselineConfirmation.passRate) {
         diagnostics.push(`confirmation pass rate dropped from ${(baselineConfirmation.passRate * 100).toFixed(1)}% (${baselineConfirmation.passed}/${baselineConfirmation.total}) to ${(confirmation.passRate * 100).toFixed(1)}% (${confirmation.passed}/${confirmation.total})`);
       }
-      if (options.requireImprovement && dev.passRate <= baselineDev.passRate && confirmation.passRate <= baselineConfirmation.passRate) {
+      const requireImprovement = options.requireImprovement ?? true;
+      const hasEvalSplits = casePack.splits.dev.length > 0 || casePack.splits.confirmation.length > 0;
+      if (requireImprovement && hasEvalSplits && dev.passRate <= baselineDev.passRate && confirmation.passRate <= baselineConfirmation.passRate) {
         diagnostics.push('proposal did not improve dev or confirmation pass rate');
       }
       return { source: manifest.source, valid: diagnostics.length === 0, diagnostics, contract: manifest.contract as never };

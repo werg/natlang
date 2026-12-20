@@ -26,11 +26,18 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for _p in (str(REPO_ROOT / "training" / "neuralese"), str(REPO_ROOT / "scripts"), str(REPO_ROOT)):
+for _p in (
+    str(REPO_ROOT / "training" / "neuralese"),
+    str(REPO_ROOT / "scripts" / "neuralese_data"),
+    str(REPO_ROOT / "scripts"),
+    str(REPO_ROOT),
+):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
 from ingest_evolve_tasks import load_held_exclusions  # noqa: E402
+from launch_evolve_local_adapted import auto_discover_adaptation_artifacts  # noqa: E402
+from natlang_neuralese.common.paths import root as logical_root  # noqa: E402
 
 
 def _load_extra_exclusions(paths: list[Path]) -> set[str]:
@@ -444,8 +451,10 @@ def build_kb_only_rl_command(
     steps_per_entry: int = 4,
     key_lr: float = 0.015,
     query_lr: float = 1e-4,
+    query_projector: Path | None = None,
+    held_manifest: Path | None = None,
 ) -> list[str]:
-    return [
+    cmd = [
         sys.executable,
         "-u",
         str(REPO_ROOT / "scripts" / "neuralese_data" / "train_kb_only_rl.py"),
@@ -460,44 +469,192 @@ def build_kb_only_rl_command(
         "--query-lr",
         str(query_lr),
         "--train-retrieval",
-        "--summary-out",
+        "--out",
         str(out_summary),
     ]
+    if query_projector is not None:
+        cmd.extend(["--query-projector", str(query_projector)])
+    if held_manifest is not None:
+        cmd.extend(["--held-manifest", str(held_manifest)])
+    return cmd
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Evolve Seesaw trainer (Position-Memory + Spatial HKB + KB-Only RL).")
-    ap.add_argument("--run-dir", action="append", default=[], help="Completed evolve run directory (repeatable)")
-    ap.add_argument("--work-dir", type=Path, required=True)
-    ap.add_argument("--checkpoint", type=Path, required=True)
-    ap.add_argument("--hindsight-kb-root", type=Path, default=None)
-    ap.add_argument("--manifest", action="append", default=[])
-    ap.add_argument("--exclusions", action="append", default=[])
-    ap.add_argument("--kb-overlay", type=Path, default=None, help="Optional ScopedExperienceKB SQLite for KB-only RL")
-    ap.add_argument("--variational-rollouts", type=Path, default=None)
-    ap.add_argument("--top-k", type=int, default=16)
-    ap.add_argument("--neg-margin", type=float, default=0.20)
-    ap.add_argument("--swapped-control-prob", type=float, default=0.30)
-    ap.add_argument("--seesaw-steps", type=int, default=96)
-    ap.add_argument("--cycles", type=int, default=2)
-    ap.add_argument("--superposition-compression-ratio", type=float, default=4.0, help="Differentiable neighborhood superposition ratio (<=1 opts out)")
-    ap.add_argument("--ffn-lora-rank", type=int, default=16, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 16, 0 opts out)")
-    ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
+def build_inkling_steering_command(
+    *,
+    traces_paths: list[Path],
+    steering_out: Path,
+    t2_state: Path,
+    lfm_checkpoint: Path,
+    lfm_base: Path,
+    max_steps: int = 100,
+    batch_size: int = 4,
+    num_slots: int = 4,
+    codebook_size: int = 16,
+    min_bank_gain: float = 0.02,
+    held_manifest: Path | None = None,
+    writer_warmstart: Path | None = None,
+    pplx_revision: str | None = None,
+) -> list[str]:
+    if not traces_paths:
+        raise ValueError("build_inkling_steering_command requires at least one traces path")
+    cmd = [
+        sys.executable,
+        "-u",
+        str(REPO_ROOT / "scripts" / "neuralese_data" / "train_inkling_kb_encoder.py"),
+        "--data",
+        *(str(p) for p in traces_paths),
+        "--work",
+        str(steering_out),
+        "--t2-state",
+        str(t2_state),
+        "--lfm-checkpoint",
+        str(lfm_checkpoint),
+        "--lfm-base",
+        str(lfm_base),
+        "--max-steps",
+        str(int(max_steps)),
+        "--batch-size",
+        str(int(batch_size)),
+        "--num-slots",
+        str(int(num_slots)),
+        "--codebook-size",
+        str(int(codebook_size)),
+        "--min-bank-gain",
+        str(float(min_bank_gain)),
+    ]
+    if held_manifest is not None:
+        cmd.extend(["--held-manifest", str(held_manifest)])
+    if writer_warmstart is not None:
+        cmd.extend(["--writer-warmstart", str(writer_warmstart)])
+    if pplx_revision:
+        cmd.extend(["--pplx-revision", str(pplx_revision)])
+    return cmd
 
-    work_dir = args.work_dir.resolve()
-    data_dir = work_dir / "data"
-    posmem_out = work_dir / "posmem"
 
-    data_summary = export_evolve_posmem_splits(
-        run_dirs=[Path(d) for d in args.run_dir],
-        out_dir=data_dir,
-        manifests=args.manifest or None,
-        extra_exclusions=[Path(e) for e in args.exclusions],
+def auto_discover_seesaw_inputs(
+    *,
+    work_dir: Path,
+    domain_dir: Path | None = None,
+    checkpoint: Path | None = None,
+    kb_overlay: Path | None = None,
+    variational_rollouts: Path | None = None,
+    inkling_steering_traces: list[Path] | None = None,
+    t2_state: Path | None = None,
+    lfm_base: Path | None = None,
+    query_projector: Path | None = None,
+    data_nvme_root: Path | None = None,
+) -> dict[str, Any]:
+    """Auto-discover Phase B (Variational KB-Only RL) & Phase C (Tinker->LFM3 KB Steering) inputs."""
+    wdir = Path(work_dir).resolve()
+    dom = Path(domain_dir).resolve() if domain_dir is not None else None
+    ckpt = Path(checkpoint).resolve() if checkpoint is not None else None
+    discovered_adapt = auto_discover_adaptation_artifacts(
+        dom,
+        ckpt,
+        data_nvme_root=data_nvme_root,
     )
 
-    hkb_root = args.hindsight_kb_root or Path(os.environ.get("NATLANG_HINDSIGHT_KB", str(REPO_ROOT.parent / "hindsight-kb")))
-    plan: dict[str, Any] = {"data_summary": data_summary, "commands": []}
+    resolved_kb: Path | None = None
+    if kb_overlay is not None:
+        resolved_kb = Path(kb_overlay).resolve()
+    else:
+        for cand in (
+            *( [dom / ".natlang" / "hkb" / "hkb_overlay.sqlite"] if dom is not None else [] ),
+            wdir / "hkb_overlay.sqlite",
+        ):
+            if cand.is_file():
+                resolved_kb = cand.resolve()
+                break
+
+    resolved_rollouts: Path | None = None
+    if variational_rollouts is not None:
+        resolved_rollouts = Path(variational_rollouts).resolve()
+    else:
+        for cand in (
+            wdir / "variational_rollouts.jsonl",
+            *( [dom / ".natlang" / "hkb" / "variational_rollouts.jsonl"] if dom is not None else [] ),
+        ):
+            if cand.is_file():
+                resolved_rollouts = cand.resolve()
+                break
+
+    resolved_traces: list[Path] = []
+    if inkling_steering_traces:
+        resolved_traces = [Path(p).resolve() for p in inkling_steering_traces]
+    else:
+        for cand in (
+            wdir / "inkling_steering_traces.jsonl",
+            *( [dom / ".natlang" / "hkb" / "inkling_steering_traces.jsonl"] if dom is not None else [] ),
+        ):
+            if cand.is_file():
+                resolved_traces = [cand.resolve()]
+                break
+
+    resolved_t2 = Path(t2_state).resolve() if t2_state is not None else discovered_adapt.get("t3_compiler_state")
+    resolved_nqp = (
+        Path(query_projector).resolve()
+        if query_projector is not None
+        else discovered_adapt.get("t3_native_query_projector")
+    )
+
+    resolved_base: Path | None = None
+    if lfm_base is not None:
+        resolved_base = Path(lfm_base).resolve()
+    else:
+        base_candidates: list[Path] = []
+        if ckpt is not None:
+            ckpt_dir = ckpt.parent if ckpt.suffix else ckpt
+            base_candidates.append(ckpt_dir / "base")
+        if dom is not None:
+            base_candidates.append(dom / ".natlang" / "lfm_base")
+        resolved_base = next((p.resolve() for p in base_candidates if p.is_dir()), None)
+
+    return {
+        "kb_overlay": resolved_kb,
+        "variational_rollouts": resolved_rollouts,
+        "inkling_steering_traces": resolved_traces,
+        "t2_state": resolved_t2,
+        "lfm_base": resolved_base,
+        "query_projector": resolved_nqp,
+    }
+
+
+def build_seesaw_plan(
+    *,
+    args: argparse.Namespace,
+    work_dir: Path,
+    data_dir: Path,
+    data_summary: dict[str, Any],
+    hkb_root: Path,
+    data_nvme_root: Path | None = None,
+) -> dict[str, Any]:
+    """Construct the full Phase A + Phase B + Phase C Seesaw execution plan with auto-discovery."""
+    posmem_out = work_dir / "posmem"
+    discovered = auto_discover_seesaw_inputs(
+        work_dir=work_dir,
+        domain_dir=getattr(args, "domain_dir", None),
+        checkpoint=args.checkpoint,
+        kb_overlay=getattr(args, "kb_overlay", None),
+        variational_rollouts=getattr(args, "variational_rollouts", None),
+        inkling_steering_traces=getattr(args, "inkling_steering_traces", None),
+        t2_state=getattr(args, "t2_state", None),
+        lfm_base=getattr(args, "lfm_base", None),
+        data_nvme_root=data_nvme_root,
+    )
+
+    plan: dict[str, Any] = {
+        "data_summary": data_summary,
+        "discovered_inputs": {
+            "kb_overlay": str(discovered["kb_overlay"]) if discovered["kb_overlay"] else None,
+            "variational_rollouts": str(discovered["variational_rollouts"]) if discovered["variational_rollouts"] else None,
+            "inkling_steering_traces": [str(p) for p in discovered["inkling_steering_traces"]],
+            "t2_state": str(discovered["t2_state"]) if discovered["t2_state"] else None,
+            "lfm_base": str(discovered["lfm_base"]) if discovered["lfm_base"] else None,
+            "query_projector": str(discovered["query_projector"]) if discovered["query_projector"] else None,
+        },
+        "commands": [],
+        "skipped_phases": [],
+    }
 
     posmem_cmd = build_posmem_seesaw_command(
         hindsight_kb_root=hkb_root,
@@ -514,13 +671,130 @@ def main() -> None:
     )
     plan["commands"].append({"phase": "A_posmem_seesaw", "cmd": posmem_cmd})
 
-    if args.kb_overlay and args.variational_rollouts and args.variational_rollouts.is_file():
-        kb_rl_cmd = build_kb_only_rl_command(
-            kb_path=args.kb_overlay.resolve(),
-            rollouts_path=args.variational_rollouts.resolve(),
-            out_summary=work_dir / "kb_only_rl_summary.json",
-        )
-        plan["commands"].append({"phase": "B_variational_kb_rl", "cmd": kb_rl_cmd})
+    held_manifest = Path(args.manifest[0]).resolve() if getattr(args, "manifest", None) else None
+
+    if not bool(getattr(args, "no_kb_rl", False)):
+        kb_ov = discovered["kb_overlay"]
+        var_roll = discovered["variational_rollouts"]
+        if kb_ov is not None and kb_ov.is_file() and var_roll is not None and var_roll.is_file():
+            kb_rl_cmd = build_kb_only_rl_command(
+                kb_path=kb_ov,
+                rollouts_path=var_roll,
+                out_summary=work_dir / "kb_only_rl_summary.json",
+                query_projector=discovered["query_projector"],
+                held_manifest=held_manifest,
+            )
+            plan["commands"].append({"phase": "B_variational_kb_rl", "cmd": kb_rl_cmd})
+        else:
+            missing_b = [
+                name
+                for name, path in (("kb_overlay", kb_ov), ("variational_rollouts", var_roll))
+                if path is None or not path.is_file()
+            ]
+            plan["skipped_phases"].append({"phase": "B_variational_kb_rl", "reason": f"missing:{','.join(missing_b)}"})
+    else:
+        plan["skipped_phases"].append({"phase": "B_variational_kb_rl", "reason": "opted_out"})
+
+    if not bool(getattr(args, "no_inkling_steering", False)):
+        traces = [p for p in discovered["inkling_steering_traces"] if p.is_file()]
+        t2_state = discovered["t2_state"]
+        lfm_base = discovered["lfm_base"]
+        if traces and t2_state is not None and lfm_base is not None:
+            steering_out = (
+                Path(args.steering_out).resolve()
+                if getattr(args, "steering_out", None) is not None
+                else (work_dir / "inkling-steering")
+            )
+            steer_cmd = build_inkling_steering_command(
+                traces_paths=traces,
+                steering_out=steering_out,
+                t2_state=t2_state,
+                lfm_checkpoint=args.checkpoint.resolve(),
+                lfm_base=lfm_base,
+                max_steps=getattr(args, "steering_max_steps", 100),
+                batch_size=getattr(args, "steering_batch_size", 4),
+                num_slots=getattr(args, "steering_num_slots", 4),
+                codebook_size=getattr(args, "steering_codebook_size", 16),
+                min_bank_gain=getattr(args, "steering_min_bank_gain", 0.02),
+                held_manifest=held_manifest,
+                writer_warmstart=getattr(args, "steering_writer_warmstart", None),
+                pplx_revision=getattr(args, "steering_pplx_revision", None),
+            )
+            plan["commands"].append({"phase": "C_inkling_kb_steering", "cmd": steer_cmd})
+        else:
+            missing_c = []
+            if not traces:
+                missing_c.append("inkling_steering_traces")
+            if t2_state is None:
+                missing_c.append("t2_state")
+            if lfm_base is None:
+                missing_c.append("lfm_base")
+            plan["skipped_phases"].append({"phase": "C_inkling_kb_steering", "reason": f"missing:{','.join(missing_c)}"})
+    else:
+        plan["skipped_phases"].append({"phase": "C_inkling_kb_steering", "reason": "opted_out"})
+
+    return plan
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Evolve Seesaw trainer (Phase A: Position-Memory + FFN HyperLoRA, Phase B: Variational KB-Only RL, Phase C: Tinker->LFM3 KB Steering Encoder)."
+    )
+    ap.add_argument("--run-dir", action="append", default=[], help="Completed evolve run directory (repeatable)")
+    ap.add_argument("--domain-dir", type=Path, default=None, help="Optional living domain directory for auto-discovering HKB overlay, rollouts, and T2 compiler state")
+    ap.add_argument("--work-dir", type=Path, required=True)
+    ap.add_argument("--checkpoint", type=Path, required=True)
+    ap.add_argument("--hindsight-kb-root", type=Path, default=None)
+    ap.add_argument("--manifest", action="append", default=[])
+    ap.add_argument("--exclusions", action="append", default=[])
+    ap.add_argument("--kb-overlay", type=Path, default=None, help="Optional ScopedExperienceKB SQLite for Phase B KB-only RL (auto-discovered from --domain-dir if omitted)")
+    ap.add_argument("--variational-rollouts", type=Path, default=None, help="Optional variational rollouts JSONL for Phase B KB-only RL (auto-discovered from --work-dir or --domain-dir if omitted)")
+    ap.add_argument("--no-kb-rl", action="store_true", help="Opt out of Phase B Variational KB-Only RL")
+    ap.add_argument("--inkling-steering-traces", action="append", type=Path, default=[], help="Optional KB-encoding trace JSONL(s) for Phase C Tinker->LFM3 KB Steering Encoder (repeatable)")
+    ap.add_argument("--steering-out", type=Path, default=None, help="Output directory for Phase C Tinker->LFM3 KB Steering Encoder (default: <work-dir>/inkling-steering)")
+    ap.add_argument("--t2-state", type=Path, default=None, help="LFM3 CompiledSiteHead state (.pt) for Phase C (auto-discovered if omitted)")
+    ap.add_argument("--lfm-base", type=Path, default=None, help="LFM3 HF base snapshot directory for Phase C")
+    ap.add_argument("--steering-max-steps", type=int, default=100)
+    ap.add_argument("--steering-batch-size", type=int, default=4)
+    ap.add_argument("--steering-num-slots", type=int, default=4)
+    ap.add_argument("--steering-codebook-size", type=int, default=16)
+    ap.add_argument("--steering-min-bank-gain", type=float, default=0.02)
+    ap.add_argument("--steering-writer-warmstart", type=Path, default=None)
+    ap.add_argument("--steering-pplx-revision", default=None)
+    ap.add_argument("--no-inkling-steering", action="store_true", help="Opt out of Phase C Tinker->LFM3 KB Steering Encoder")
+    ap.add_argument("--top-k", type=int, default=16)
+    ap.add_argument("--neg-margin", type=float, default=0.20)
+    ap.add_argument("--swapped-control-prob", type=float, default=0.30)
+    ap.add_argument("--seesaw-steps", type=int, default=96)
+    ap.add_argument("--cycles", type=int, default=2)
+    ap.add_argument("--superposition-compression-ratio", type=float, default=4.0, help="Differentiable neighborhood superposition ratio (<=1 opts out)")
+    ap.add_argument("--ffn-lora-rank", type=int, default=16, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 16, 0 opts out)")
+    ap.add_argument("--dry-run", action="store_true")
+    return ap
+
+
+def main() -> None:
+    ap = build_parser()
+    args = ap.parse_args()
+
+    work_dir = args.work_dir.resolve()
+    data_dir = work_dir / "data"
+
+    data_summary = export_evolve_posmem_splits(
+        run_dirs=[Path(d) for d in args.run_dir],
+        out_dir=data_dir,
+        manifests=args.manifest or None,
+        extra_exclusions=[Path(e) for e in args.exclusions],
+    )
+
+    hkb_root = args.hindsight_kb_root or logical_root("hindsight_kb")
+    plan = build_seesaw_plan(
+        args=args,
+        work_dir=work_dir,
+        data_dir=data_dir,
+        data_summary=data_summary,
+        hkb_root=hkb_root,
+    )
 
     if args.dry_run:
         print(json.dumps(plan, indent=2))

@@ -133,7 +133,7 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
   const { words, flags, values } = parseSimpleArgs(
     actionArgs,
     {
-      flags: ['--remove'],
+      flags: ['--remove', '--keep-in-kb'],
       values: ['--dir', '--scope', '--site', '--kind', '--action', '--target', '--task', '--group', '--top-k', '--function', '--name', '--description', '--exclusions'],
     },
     usage,
@@ -252,7 +252,7 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
       functionFile,
       skillName,
       description: values.get('--description'),
-      removeFromKb: flags.has('--remove'),
+      removeFromKb: !flags.has('--keep-in-kb'),
     });
     writeOut(result, json, () =>
       `graduated ${result.recordId} -> ${relative(dir, result.skillPath)}${result.removedFromKb ? ' (removed from KB)' : ''}`,

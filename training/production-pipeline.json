@@ -21,12 +21,14 @@
         "ts-host/src/evolution/loop.ts",
         "ts-host/src/evolution/exporter.ts",
         "ts-host/src/memory/project-kb.ts",
+        "ts-host/src/memory/unified-store.ts",
         "ts-host/src/runtime/jit.ts"
       ],
       "role": "Runs living domain evolution loops inside resettable sandboxes with transactional Architect admission, IDF+hybrid Experience KB credit assignment, 4-channel trajectory export, and oracle-verified JIT support feedback.",
       "serving_consumer": "ts-host/src/configured-runtime.ts",
       "integration_checks": [
-        "ts-host/test/evolve-kb-credit.test.mjs"
+        "ts-host/test/evolve-kb-credit.test.mjs",
+        "ts-host/test/ts-host-unification.test.mjs"
       ]
     },
     "base_sft_refresh": {

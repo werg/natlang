@@ -73,23 +73,6 @@ def test_digest_parts_are_rejected_with_their_conversion():
     reject_digest_part({"type": "view", "name": "view:abc"})
 
 
-def test_harness_bench_records_carry_view_parts_for_long_tool_outputs():
-    from natlang_neuralese.harness_bench.openhands import Normalized
-    from natlang_neuralese.harness_bench.records import native_messages
-
-    long = "x" * 50
-    transcript = Normalized(id="t", instance_id="i", repo="r", resolved=True, mapping="pi", goal="g", cwd="/", messages=[
-        {"role": "user", "content": "Fix it."},
-        {"role": "assistant", "content": [{"type": "text", "text": "Look."},
-                                          {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "ls"}}]},
-        {"role": "toolResult", "toolCallId": "c1", "content": [{"type": "text", "text": long}]}])
-    messages, _, views = native_messages(transcript, "prompt:pi", view_chars=10, preview_chars=100)
-    part = messages[-1]["content"][0]
-    assert views == 1 and part["type"] == "view" and part["name"].startswith("view:") and part["source"] == long
-    assert part["note"] == '  // view of the output; recall("c1") returns all of it'
-    assert "bash" in part["instructions"]
-
-
 def test_the_registered_conversion_rewrites_digest_parts_and_the_piece(tmp_path):
     import importlib.util
 

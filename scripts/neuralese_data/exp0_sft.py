@@ -41,6 +41,7 @@ import math
 import os
 import pickle
 import random
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -1572,6 +1573,9 @@ def train(args):
         print(json.dumps({'event': 'role-marker rows initialised from text', **learner.marker_init}), flush=True)
     model.train()
     forward = lfm3_fast_train.hidden
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = Path(args.state_dir) if args.state_dir else out_dir / 'learner-state'
     compiler_hook = None
     if getattr(args, 'compiler_joint', False):
         subspace_k = int(getattr(args, 'compiler_subspace_components', 0))
@@ -1585,16 +1589,28 @@ def train(args):
         from transformers import AutoTokenizer
         from natlang_neuralese.compiler.general_train_hook import GeneralCompilerHook, GeneralCompilerHookConfig
         hook_tok = AutoTokenizer.from_pretrained(args.base, trust_remote_code=False)
-        hook_cfg = GeneralCompilerHookConfig(
-            hidden_dim=int(model.config.hidden_size),
-            compressed_tokens=int(getattr(args, 'compiler_compressed_tokens', 16)),
-            subspace_components=subspace_k,
-            site_drop_prob=float(getattr(args, 'compiler_site_drop', 0.25)),
-            lr=float(getattr(args, 'compiler_lr', 2e-4)),
-            use_positional_encoding=bool(getattr(args, 'compiler_positional_encoding', True)),
-            compress_body_only=bool(getattr(args, 'compiler_compress_body_only', True)),
+        enable_cmp, cmp_detect = resolve_compiler_joint_enable(
+            args,
+            chains,
+            tokenizer=hook_tok,
+            state_dir=state_dir,
+            resume=bool(getattr(args, 'resume', False)),
+            explicit_cli=bool(getattr(args, '_compiler_joint_explicit', False)),
         )
-        compiler_hook = GeneralCompilerHook(hook_cfg, hook_tok, device=model.lm_head.weight.device, seed=args.seed)
+        if enable_cmp:
+            hook_cfg = GeneralCompilerHookConfig(
+                hidden_dim=int(model.config.hidden_size),
+                compressed_tokens=int(getattr(args, 'compiler_compressed_tokens', 16)),
+                subspace_components=subspace_k,
+                site_drop_prob=float(getattr(args, 'compiler_site_drop', 0.25)),
+                lr=float(getattr(args, 'compiler_lr', 2e-4)),
+                use_positional_encoding=bool(getattr(args, 'compiler_positional_encoding', True)),
+                compress_body_only=bool(getattr(args, 'compiler_compress_body_only', True)),
+            )
+            compiler_hook = GeneralCompilerHook(hook_cfg, hook_tok, device=model.lm_head.weight.device, seed=args.seed)
+            print(json.dumps({'event': 'compiler_joint_enabled', **cmp_detect}), flush=True)
+        else:
+            print(json.dumps({'event': 'compiler_joint_auto_skipped', **cmp_detect}), flush=True)
     pack_tokens = args.pack_tokens if args.pack_tokens >= 0 else resident_tokens(model, args.activation_gb)
     ref_bundles, ref_rows = learner.snapshot_reference()
     override_ids = learner.trainable_rows.override_ids if learner.trainable_rows is not None else ()
@@ -1616,9 +1632,6 @@ def train(args):
     parameters = learner.trainable_parameters()
 
     start_step = 0
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    state_dir = Path(args.state_dir) if args.state_dir else out_dir / 'learner-state'
     trainer_state = None
     trained_rounds: list[str] = []
     round_id = getattr(args, 'round_id', None)
@@ -1987,6 +2000,207 @@ def train(args):
     export_round(factors=factors if args.export_factors_dir else None, checkpoint=checkpoint,
                  factors_only=args.factors_only, round_id=None if stopped_early else round_id,
                  mark_trained=lambda: save_state_now(completed_step, mark_round_done=True))
+    if not (args.export_factors_dir and args.factors_only) and out_path.is_file():
+        dh_report = maybe_train_decision_head_for_checkpoint(
+            out_path,
+            args.base,
+            decision_rows_path=getattr(args, 'decision_rows', None),
+            out_dir=out_dir / 'decision-head',
+            enabled=bool(getattr(args, 'train_decision_head', True)),
+        )
+        print(json.dumps({'event': 'decision_head_post_sft', **dh_report}), flush=True)
+
+
+def detect_compiler_joint_eligibility(
+    chains,
+    tokenizer,
+    *,
+    min_header_tokens: int = 24,
+    compress_body_only: bool = True,
+    sample_limit: int = 256,
+) -> dict:
+    """Auto-detect whether training ``chains`` contain compressible Natlang call-site headers for ``--compiler-joint``."""
+    from natlang_neuralese.compiler.general_train_hook import detect_header_span_and_split
+
+    scanned = 0
+    matched = 0
+    for chain in chains:
+        if chain.get('decision_objective'):
+            continue
+        ids = chain.get('ids')
+        if ids is None:
+            continue
+        scanned += 1
+        detected = detect_header_span_and_split(
+            ids,
+            tokenizer,
+            min_header_tokens=int(min_header_tokens),
+            compress_body_only=bool(compress_body_only),
+        )
+        if detected is not None:
+            span = detected[0]
+            first_seg = min((int(s) for s, _, _ in chain.get('segs') or ()), default=0)
+            if first_seg > span[1]:
+                matched += 1
+        if sample_limit > 0 and scanned >= int(sample_limit):
+            break
+    return {
+        'eligible': bool(matched > 0),
+        'matched_chains': int(matched),
+        'scanned_chains': int(scanned),
+        'min_header_tokens': int(min_header_tokens),
+    }
+
+
+def resolve_compiler_joint_enable(
+    args,
+    chains,
+    *,
+    tokenizer,
+    state_dir: Path | None = None,
+    resume: bool = False,
+    explicit_cli: bool = False,
+) -> tuple[bool, dict]:
+    """Safely decide whether to activate ``GeneralCompilerHook`` without breaking warm-start resumes or headerless runs.
+
+    - ``--no-compiler-joint`` always disables.
+    - When resuming a legacy learner state that has no ``compiler-hook-state.pt``, default-on mode cleanly skips
+      initializing a fresh compiler hook (preserving warm-start compatibility), while an explicit ``--compiler-joint``
+      retains the strict fail-closed resume integrity check.
+    - On fresh runs, auto-detects repeated Natlang call-site headers so headerless corpora skip with zero overhead.
+    """
+    if not bool(getattr(args, 'compiler_joint', False)):
+        return False, {'reason': 'disabled_by_flag', 'eligible': False}
+
+    if resume and state_dir is not None:
+        manifest_path = Path(state_dir) / 'learner_manifest.json'
+        if manifest_path.is_file():
+            has_sidecar = (Path(state_dir) / 'compiler-hook-state.pt').is_file()
+            if not has_sidecar:
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+                    tstate = manifest.get('trainer_state') or {}
+                    has_sidecar = isinstance(tstate.get('compiler_hook'), dict) and bool(tstate['compiler_hook'].get('filename'))
+                except Exception:
+                    has_sidecar = False
+            allow_fresh = bool(getattr(args, 'allow_fresh_compiler_on_resume', False))
+            if not has_sidecar and not explicit_cli and not allow_fresh:
+                return False, {
+                    'reason': 'legacy_resume_without_compiler_sidecar',
+                    'state_dir': str(state_dir),
+                    'eligible': False,
+                }
+
+    eligibility = detect_compiler_joint_eligibility(
+        chains,
+        tokenizer,
+        min_header_tokens=24,
+        compress_body_only=bool(getattr(args, 'compiler_compress_body_only', True)),
+    )
+    if not eligibility['eligible'] and not explicit_cli:
+        return False, {'reason': 'no_compressible_headers', **eligibility}
+    return True, {'reason': 'enabled', **eligibility}
+
+
+_DEFAULT_DECISION_ROW_FILENAMES = (
+    'decision-rows.jsonl',
+    'decisions.jsonl',
+    'decision_rows.jsonl',
+)
+
+
+def maybe_train_decision_head_for_checkpoint(
+    checkpoint_path: str | Path,
+    base_path: str | Path,
+    *,
+    decision_rows_path: str | Path | None = None,
+    out_dir: str | Path | None = None,
+    cal_jsonl: str | Path | None = None,
+    min_rows: int = 8,
+    enabled: bool = True,
+    extra_args=(),
+    python_bin: str | None = None,
+    runner=None,
+) -> dict:
+    """Train & calibrate a switchable Decision Head LoRA via ``train_decision_head.py`` when decision rows exist (Item 6).
+
+    Reusable by both ``exp0_sft.py train`` and canonical refresh pipelines. Auto-discovers sibling
+    ``decision-rows.jsonl`` / ``decisions.jsonl`` files beside ``checkpoint_path`` when ``decision_rows_path``
+    is omitted, skips cleanly when absent or below ``min_rows``, and otherwise invokes
+    ``scripts/neuralese_data/train_decision_head.py``.
+    """
+    if not enabled:
+        return {'status': 'skipped', 'reason': 'disabled'}
+
+    ckpt = Path(checkpoint_path)
+    ckpt_dir = ckpt if ckpt.is_dir() else ckpt.parent
+    rows_path: Path | None = Path(decision_rows_path) if decision_rows_path is not None else None
+    if rows_path is None:
+        for fname in _DEFAULT_DECISION_ROW_FILENAMES:
+            cand = ckpt_dir / fname
+            if cand.is_file():
+                rows_path = cand
+                break
+    if rows_path is None or not rows_path.is_file():
+        return {
+            'status': 'skipped',
+            'reason': 'no_decision_rows',
+            'checkpoint': str(ckpt),
+            'searched_dir': str(ckpt_dir),
+        }
+
+    valid_rows = 0
+    with rows_path.open('r', encoding='utf-8', newline='\n') as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get('options'), list) and len(obj['options']) >= 2:
+                valid_rows += 1
+
+    if valid_rows < int(min_rows):
+        return {
+            'status': 'skipped',
+            'reason': 'insufficient_decision_rows',
+            'checkpoint': str(ckpt),
+            'decision_rows': str(rows_path),
+            'rows': int(valid_rows),
+            'min_rows': int(min_rows),
+        }
+
+    target_out = Path(out_dir) if out_dir is not None else (ckpt_dir / 'decision-head')
+    trainer_script = Path(__file__).resolve().parent / 'train_decision_head.py'
+    cmd = [
+        str(python_bin or sys.executable),
+        str(trainer_script),
+        '--checkpoint', str(ckpt),
+        '--base', str(base_path),
+        '--train-jsonl', str(rows_path),
+        '--out-dir', str(target_out),
+    ]
+    if cal_jsonl is not None:
+        cmd.extend(['--cal-jsonl', str(cal_jsonl)])
+    for arg in extra_args:
+        cmd.append(str(arg))
+
+    if runner is not None:
+        runner(cmd)
+    else:
+        subprocess.run(cmd, check=True)
+    return {
+        'status': 'trained',
+        'checkpoint': str(ckpt),
+        'base': str(base_path),
+        'decision_rows': str(rows_path),
+        'rows': int(valid_rows),
+        'out_dir': str(target_out),
+        'decision_head_config': str(target_out / 'decision_head.json'),
+        'command': cmd,
+    }
 
 
 def stopped_round(stopped_early, round_id):
@@ -2073,7 +2287,7 @@ def bench(args):
           flush=True)
 
 
-def main():
+def build_arg_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     for name in ('parity', 'train', 'bench'):
@@ -2195,9 +2409,10 @@ def main():
                    'included) is cut to the steps that fit at the measured rate, keeping --reserve-minutes for eval and save')
     p.add_argument('--replan-step', type=int, default=20)
     p.add_argument('--reserve-minutes', type=float, default=25.)
-    p.add_argument('--compiler-joint', action='store_true', default=False,
-                   help='Opt-in general-training joint compiler hook: jointly train GeneralPromptBottleneck alongside '
-                        'the live LFM3 LoRA on general SFT/EI chains with site-dropout (default: off)')
+    p.add_argument('--compiler-joint', action=argparse.BooleanOptionalAction, default=True,
+                   help='General-training joint compiler hook: jointly train GeneralPromptBottleneck alongside '
+                        'the live LFM3 LoRA when training chains contain repeated Natlang call-site headers '
+                        '(default: on with header auto-detection and legacy-resume safety; --no-compiler-joint opts out)')
     p.add_argument('--compiler-compressed-tokens', type=int, default=16,
                    help='With --compiler-joint: replace repeated header tokens with K compressed latent tokens (default: 16)')
     p.add_argument('--compiler-subspace-components', type=int, default=0,
@@ -2215,7 +2430,21 @@ def main():
                    help='With --compiler-joint: keep short signature line as visible text and compress instructions body only (default: on)')
     p.add_argument('--allow-fresh-compiler-on-resume', action='store_true', default=False,
                    help='Opt-out: allow --resume --compiler-joint when state-dir has no matching compiler-hook-state.pt')
-    args = parser.parse_args()
+    p.add_argument('--train-decision-head', action=argparse.BooleanOptionalAction, default=True,
+                   help='Automatically train & calibrate the switchable Decision Head LoRA after checkpoint export '
+                        'when decision rows exist (default: on; --no-train-decision-head opts out)')
+    p.add_argument('--decision-rows', default=None,
+                   help='Optional verified decision rows JSONL for post-SFT Decision Head training '
+                        '(auto-discovers decision-rows.jsonl beside checkpoint when omitted)')
+    return parser
+
+
+def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(raw_argv)
+    if args.command == 'train':
+        args._compiler_joint_explicit = '--compiler-joint' in raw_argv
     LAW_BASE['path'] = getattr(args, 'base', None)
     resolved_dev = resolve_device(getattr(args, 'device', 'auto'))
     if resolved_dev.type == 'cuda':

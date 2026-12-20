@@ -31,7 +31,33 @@ import { defaultNatlangCacheDirectory, defaultNatlangConfigDirectory, defaultNat
 import { readBuildLock } from '../package/warm.js';
 import { describeArguments, readTargetArguments } from '../runtime/target-arguments.js';
 import type { NatlangPackageManifest } from '../package/manifest.js';
+import { loadProjectKb } from '../memory/project-kb.js';
+import { inspectProjectCompiledArtifacts } from '../runtime/compiled-artifacts.js';
+import { discoverDomainPackages, loadCapabilityGraph, rankWeakCapabilities } from '../package/domain-packages.js';
 import { JobSupervisor, type JobSpec } from './jobs.js';
+
+/** CLI job kinds supported by `POST /api/jobs` and surfaced in `GET /api/status`. */
+export const DASHBOARD_JOB_KINDS = [
+  'run',
+  'call',
+  'ask',
+  'test',
+  'build',
+  'setup',
+  'runtime-build',
+  'tune',
+  'adopt-call',
+  'specialize',
+  'evolve',
+  'kb',
+  'compile',
+  'supervise',
+] as const;
+export type DashboardJobKind = (typeof DASHBOARD_JOB_KINDS)[number];
+
+const EVOLVE_SUBCOMMANDS = new Set(['inspect', 'route', 'preflight', 'consolidate', 'run', 'promote', 'salvage']);
+const KB_SUBCOMMANDS = new Set(['list', 'retrieve', 'add', 'curate', 'merge', 'remove', 'rollback', 'graduate']);
+const COMPILE_SUBCOMMANDS = new Set(['status', 'decisions', 'crisp', 'clear']);
 
 export type DashboardOptions = { host?: string; port?: number; root?: string; version: string; environment?: NodeJS.ProcessEnv;
   log?: NodeJS.WritableStream };
@@ -134,12 +160,73 @@ export async function startDashboard(options: DashboardOptions): Promise<{ url: 
         ...(choice.kind === 'managed-local' && choice.release ? { release: stock(choice.release) } : {}),
         ...(choice.kind === 'external' ? { endpoint: choice.endpoint } : {}), ...(choice.kind === 'pi-provider' ? { provider: choice.provider } : {}) };
     } catch (error) { model = { profile: name, error: (error as Error).message }; }
+    let kbStatus: { entryCount: number; updatedAt: string | null } = { entryCount: 0, updatedAt: null };
+    try {
+      const kbFile = loadProjectKb(root);
+      if (kbFile) kbStatus = { entryCount: kbFile.entries.length, updatedAt: kbFile.updatedAt };
+    } catch { /* ignore unreadable KB */ }
+    let compiledStatus: { decisions: number; crispFastPaths: number; kbEntries: number } = { decisions: 0, crispFastPaths: 0, kbEntries: 0 };
+    try {
+      const inv = inspectProjectCompiledArtifacts(root);
+      compiledStatus = { decisions: inv.decisions.length, crispFastPaths: inv.crispFastPaths.length, kbEntries: inv.kb.entryCount };
+    } catch { /* ignore unreadable compiled inventory */ }
+    let evolveStatus: { packageCount: number; packages: string[]; capabilityCount: number } = { packageCount: 0, packages: [], capabilityCount: 0 };
+    try {
+      const pkgs = discoverDomainPackages(root);
+      const capGraph = loadCapabilityGraph(root);
+      evolveStatus = {
+        packageCount: pkgs.length,
+        packages: pkgs.map(pkg => pkg.id),
+        capabilityCount: Object.keys(capGraph.capabilities).length,
+      };
+    } catch { /* ignore unreadable domain workspace */ }
     return { version: options.version, node: process.version, root, configPath, model, calls,
+      supportedCommands: [...DASHBOARD_JOB_KINDS],
+      kb: kbStatus,
+      compiled: compiledStatus,
+      evolve: evolveStatus,
       runtime: { selected: runtime.selected ? { ...runtime.selected, fork: supportsNativeStates(runtime.selected.path) } : null, recommended: { version: LLAMA_RUNTIME_RELEASE.version, build: LLAMA_RUNTIME_RELEASE.build },
         fork: { repository: LLAMA_FORK_SOURCE.repository, commit: LLAMA_FORK_SOURCE.commit },
         candidates: runtime.candidates.map(item => ({ path: item.path, source: item.source, compatible: item.compatible, reason: item.reason })) },
       machine: { cpus: cpus().length, cpu: cpus()[0]?.model ?? null, memory: totalmem(), free: freemem(), platform: `${process.platform}-${process.arch}` },
       jobs: { running: jobs.running(), total: jobs.list().length } };
+  });
+
+  route('GET', '/api/kb', (_request, _params, query) => {
+    const directory = inside(query.get('path') || '.');
+    const kbFile = loadProjectKb(directory);
+    return {
+      path: relative(root, directory) || '.',
+      entryCount: kbFile?.entries.length ?? 0,
+      updatedAt: kbFile?.updatedAt ?? null,
+      entries: kbFile?.entries ?? [],
+    };
+  });
+  route('GET', '/api/compile', (_request, _params, query) => {
+    const directory = inside(query.get('path') || '.');
+    return { path: relative(root, directory) || '.', ...inspectProjectCompiledArtifacts(directory) };
+  });
+  route('GET', '/api/evolve', (_request, _params, query) => {
+    const directory = inside(query.get('path') || '.');
+    const packages = discoverDomainPackages(directory);
+    const graph = loadCapabilityGraph(directory);
+    return {
+      path: relative(root, directory) || '.',
+      packageCount: packages.length,
+      packages: packages.map(pkg => ({
+        id: pkg.id,
+        name: pkg.name,
+        version: pkg.version,
+        domain: pkg.meta.domain ?? null,
+        provides: pkg.meta.provides ?? [],
+        hasSkill: Boolean(pkg.skillText),
+        nlFiles: pkg.nlFiles.length,
+        tsFiles: pkg.tsFiles.length,
+        kbEntries: pkg.kbEntries.length,
+      })),
+      capabilityCount: Object.keys(graph.capabilities).length,
+      weakCapabilities: rankWeakCapabilities(graph).slice(0, 10),
+    };
   });
 
   // Warm prompt openings the managed server saved (package/warm.ts).
@@ -489,6 +576,71 @@ export async function startDashboard(options: DashboardOptions): Promise<{ url: 
         meta: { call, path: relative(root, directory) || '.' } };
     } else if (kind === 'specialize') {
       spec = { kind, title: 'specialize', cwd: root, argv: ['specialize'] };
+    } else if (kind === 'evolve') {
+      const sub = typeof input.subcommand === 'string' && input.subcommand.trim() ? input.subcommand.trim() : 'inspect';
+      if (!EVOLVE_SUBCOMMANDS.has(sub)) throw new HttpError(400, `unknown evolve subcommand ${sub}`);
+      const path = typeof input.path === 'string' && input.path.trim() ? inside(input.path) : root;
+      const extraArgs = Array.isArray(input.args) ? input.args.map(String) : [];
+      const tasksArg = typeof input.tasks === 'string' && input.tasks.trim() ? ['--tasks', inside(input.tasks)] : [];
+      const strategyArg = typeof input.strategy === 'string' && (input.strategy === 'greedy' || input.strategy === 'pareto')
+        ? ['--strategy', input.strategy]
+        : [];
+      const needsModel = sub === 'run' || sub === 'salvage';
+      spec = {
+        kind,
+        title: `evolve ${sub} ${relative(root, path) || '.'}`,
+        cwd: root,
+        argv: [
+          'evolve',
+          sub,
+          path,
+          ...tasksArg,
+          ...strategyArg,
+          ...(needsModel ? [...selection(input), ...confirmed(input, path)] : []),
+          ...extraArgs,
+        ],
+        meta: { subcommand: sub, path: relative(root, path) || '.' },
+      };
+    } else if (kind === 'kb') {
+      const sub = typeof input.subcommand === 'string' && input.subcommand.trim() ? input.subcommand.trim() : 'list';
+      if (!KB_SUBCOMMANDS.has(sub)) throw new HttpError(400, `unknown kb subcommand ${sub}`);
+      const path = typeof input.path === 'string' && input.path.trim() ? inside(input.path) : root;
+      const extraArgs = Array.isArray(input.args) ? input.args.map(String) : [];
+      spec = {
+        kind,
+        title: `kb ${sub} ${relative(root, path) || '.'}`,
+        cwd: root,
+        argv: ['kb', sub, '--dir', path, ...extraArgs],
+        meta: { subcommand: sub, path: relative(root, path) || '.' },
+      };
+    } else if (kind === 'compile') {
+      const sub = typeof input.subcommand === 'string' && input.subcommand.trim() ? input.subcommand.trim() : 'status';
+      if (!COMPILE_SUBCOMMANDS.has(sub)) throw new HttpError(400, `unknown compile subcommand ${sub}`);
+      const path = typeof input.path === 'string' && input.path.trim() ? inside(input.path) : root;
+      const extraArgs = Array.isArray(input.args) ? input.args.map(String) : [];
+      spec = {
+        kind,
+        title: `compile ${sub} ${relative(root, path) || '.'}`,
+        cwd: root,
+        argv: ['compile', sub, '--dir', path, ...extraArgs],
+        meta: { subcommand: sub, path: relative(root, path) || '.' },
+      };
+    } else if (kind === 'supervise') {
+      const path = typeof input.path === 'string' && input.path.trim() ? inside(input.path) : root;
+      const extraArgs = Array.isArray(input.args) ? input.args.map(String) : [];
+      spec = {
+        kind,
+        title: `supervise ${relative(root, path) || '.'}`,
+        cwd: root,
+        argv: [
+          'supervise',
+          path,
+          ...(input.campaign === true ? ['--campaign'] : []),
+          ...selection(input),
+          ...extraArgs,
+        ],
+        meta: { path: relative(root, path) || '.' },
+      };
     } else throw new HttpError(400, `unknown job kind ${kind}`);
     return jobs.start(spec);
   });

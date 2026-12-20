@@ -72,6 +72,7 @@ function scriptedServer() {
       response.setHeader('content-type', 'application/json');
       if (request.url.endsWith('/props')) return response.end(JSON.stringify({ default_generation_settings: { n_ctx: 32768 } }));
       if (request.url.endsWith('/models')) return response.end(JSON.stringify({ data: [{ id: 'scripted-luna' }] }));
+      if (request.method !== 'POST') { response.statusCode = 404; return response.end('{}'); }
       const { messages } = JSON.parse(body);
       const own = messages.filter(message => message.role === 'assistant' && !(message.tool_calls ?? []).some(call => String(call.id).startsWith('scope_')));
       const message = own.length === 0

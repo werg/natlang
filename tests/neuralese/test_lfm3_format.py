@@ -343,27 +343,6 @@ def test_whole_parameter_producer_under_a_typed_object_schema(tokenizer):
 
 
 @needs_lfm3
-def test_semantic_pair_builder_takes_an_explicit_student_set(tmp_path):
-    """--tokenizer NAME=DIR replaces the LFM2.5/Mellum pair; a declared backbone must match its declaration."""
-    import argparse
-    from scripts.neuralese_data import build_native_semantic_pairs_e2e as builder
-    parser = argparse.ArgumentParser()
-    args = argparse.Namespace(tokenizer=[f'lfm3={LFM3}'], lfm_tokenizer=None, mellum_tokenizer=None)
-    assert builder.students(args, parser) == {'lfm3': LFM3}
-    legacy = argparse.Namespace(tokenizer=[], lfm_tokenizer=Path('a'), mellum_tokenizer=Path('b'))
-    assert builder.students(legacy, parser) == {'lfm25': Path('a'), 'mellum21': Path('b')}
-    with pytest.raises(SystemExit):
-        builder.students(argparse.Namespace(tokenizer=[f'lfm3={LFM3}'], lfm_tokenizer=Path('a'),
-                                            mellum_tokenizer=None), parser)
-    from natlang_neuralese.common import line_backbones
-    declared = line_backbones.backbone('lfm3')
-    builder.check_declared_student('lfm3', line_backbones.model_id('lfm3'), declared['expanded_fingerprint'],
-                                   declared['role_token_ids'])
-    with pytest.raises(ValueError):
-        builder.check_declared_student('lfm3', line_backbones.model_id('lfm3'), 'f' * 64, declared['role_token_ids'])
-
-
-@needs_lfm3
 def test_inline_producer_span_inside_eval_code(tokenizer):
     from natlang_neuralese.model.shared_state import ROLE_MARKERS
     body = 'judge each ticket\'s churn "signal"\nseparately'

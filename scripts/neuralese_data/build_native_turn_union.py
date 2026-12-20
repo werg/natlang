@@ -429,7 +429,7 @@ def main(argv=None):
                     quarantined_groups.update(row['source_groups'])
     print(json.dumps({'held_groups': len(held_groups), 'held_texts': len(held_texts),
                       'seconds': round(time.time() - t0)}), flush=True)
-    from build_neuralese_gold_text_delta import load_pinned_tokenizer
+    from student_tokenizers import load_pinned_tokenizer
     counters = {tok: role_counter(load_pinned_tokenizer(Path(d))) for tok, d in tokenizer_dirs.items()}
     # The union is a streamed, filtered concatenation of its members: bind each member file it read (a compressed
     # member is bound by its file hash; the union is then the only plain copy of it).

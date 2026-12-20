@@ -49,7 +49,7 @@ import { protectedExamples, readRootExamples } from '../tune/collect.js';
 import { runPlacement } from '../tune/placement.js';
 import { runSweep, type SweepSpec } from '../tune/sweep.js';
 import { formatOverview, loadOverview } from '../tune/report.js';
-import { roundsSelector } from '../tune/schedule.js';
+import { roundsSelector, type RoundsSettings } from '../tune/schedule.js';
 import { learnedSelector, readLearnedSettings, scoreProposals } from '../tune/learned.js';
 import { exportDistillation } from '../tune/distill.js';
 import { familyRegistry, familyStore, registerTunedProgram, runFamilies, type FamiliesReport, type FamilyProgram } from '../tune/families.js';
@@ -78,6 +78,45 @@ function formatReport(report: TuneReport): string {
   return lines.join('\n');
 }
 
+/** Read an optional `tune.rounds` block from `<root>/natlang.json` when present. */
+export function readProjectTuneRounds(root: string): RoundsSettings | undefined {
+  const manifestPath = join(root, 'natlang.json');
+  if (!existsSync(manifestPath)) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as { tune?: { rounds?: unknown } };
+    const rounds = raw?.tune?.rounds;
+    if (rounds && typeof rounds === 'object' && !Array.isArray(rounds)) return rounds as RoundsSettings;
+  } catch { /* ignore unreadable manifest */ }
+  return undefined;
+}
+
+/**
+ * Resolve default-on `--incremental` (when an active release exists; `--full` opts out to full refit)
+ * and `--rounds` (when `tune.rounds` is configured in config or `natlang.json`; `--no-rounds` opts out).
+ */
+export function resolveTuneCliDefaults(options: {
+  flags: ReadonlySet<string>;
+  hasActiveRelease: boolean;
+  configuredRounds?: RoundsSettings;
+  hasLearnedSpec: boolean;
+}): { runIncremental: boolean; fullRefit: boolean; useRounds: boolean } {
+  const { flags, hasActiveRelease, configuredRounds, hasLearnedSpec } = options;
+  if (flags.has('--rounds') && flags.has('--no-rounds')) {
+    throw new Error('--rounds and --no-rounds cannot both be passed');
+  }
+  if (hasLearnedSpec && flags.has('--rounds')) {
+    throw new Error('--learned and --rounds select the release differently; pass one');
+  }
+  const useRounds = !hasLearnedSpec && !flags.has('--no-rounds') && (flags.has('--rounds') || configuredRounds !== undefined);
+  const fullRefit = flags.has('--full');
+  const runIncremental =
+    !flags.has('--watch') &&
+    !hasLearnedSpec &&
+    !flags.has('--rounds') &&
+    (flags.has('--incremental') || fullRefit || hasActiveRelease);
+  return { runIncremental, fullRefit, useRounds };
+}
+
 export async function tuneCommand(argv: readonly string[], io: { out: (text: string) => void; err: (text: string) => void } =
   { out: text => process.stdout.write(text + '\n'), err: text => process.stderr.write(text + '\n') }): Promise<number> {
   const valuedNames = ['--examples', '--student', '--teacher', '--evaluate', '--release', '--sweep', '--learned', '--partition', '--export-cases', '--import-cases', '--import-campaign', '--held', '--score-proposals'];
@@ -85,7 +124,7 @@ export async function tuneCommand(argv: readonly string[], io: { out: (text: str
   const value = (name: string) => { const index = argv.indexOf(name); return index >= 0 ? argv[index + 1] : undefined; };
   const valued = new Set(valuedNames.flatMap(name => { const i = argv.indexOf(name); return i >= 0 ? [i, i + 1] : []; }));
   const words = argv.filter((arg, index) => !arg.startsWith('--') && !valued.has(index));
-  const known = new Set(['--incremental', '--watch', '--report', '--rollback', '--families', '--json', '--placement', '--with-teacher', '--calibrate', '--include-confirmation', '--rounds', '--distill', '--full', '--latent-ttt']);
+  const known = new Set(['--incremental', '--watch', '--report', '--rollback', '--families', '--json', '--placement', '--with-teacher', '--calibrate', '--include-confirmation', '--rounds', '--no-rounds', '--distill', '--full', '--latent-ttt']);
   for (const flag of flags) if (!known.has(flag)) throw new Error(`natlang tune: unknown option ${flag}`);
   const root = resolve(words[0] ?? '.');
   if (!existsSync(root)) throw new Error(`natlang tune: ${root} does not exist`);
@@ -184,9 +223,19 @@ export async function tuneCommand(argv: readonly string[], io: { out: (text: str
   };
   const learnedSpec = value('--learned');
   if (value('--release') && !value('--evaluate')) throw new Error('--release requires --evaluate');
+  if (flags.has('--rounds') && flags.has('--no-rounds')) throw new Error('--rounds and --no-rounds cannot both be passed');
   if (learnedSpec && flags.has('--rounds')) throw new Error('--learned and --rounds select the release differently; pass one');
   const once = () => withOptions(async options => {
-    if (!learnedSpec) return tuneProgram(options, flags.has('--rounds') ? roundsSelector(options, options.settings.rounds) : undefined);
+    if (!learnedSpec) {
+      const effectiveRounds = options.settings.rounds ?? readProjectTuneRounds(options.root);
+      const { useRounds } = resolveTuneCliDefaults({
+        flags,
+        hasActiveRelease: Boolean(currentRelease(options.root)?.active),
+        configuredRounds: effectiveRounds,
+        hasLearnedSpec: false,
+      });
+      return tuneProgram(options, useRounds ? roundsSelector(options, effectiveRounds) : undefined);
+    }
     const settings = readLearnedSettings(learnedSpec);
     if (settings.policy === 'crisp-baseline') return tuneProgram(options, learnedSelector(options, settings));
     return withOptions(controller => tuneProgram(options, learnedSelector(options, settings, controller)), settings.controller!.root);
@@ -377,7 +426,13 @@ export async function tuneCommand(argv: readonly string[], io: { out: (text: str
     return runIncrementalBuilds(root, current, program.buildHash, { full: flags.has('--full'), settings: settings.incremental,
       recipe: { seed: 0, ...settings.recipe }, log: io.err }, step => withOptions(options => tuneProgram(options, incrementalSelector(options, step))));
   };
-  if ((flags.has('--incremental') || flags.has('--full')) && !flags.has('--watch')) {
+  const tuneDefaults = resolveTuneCliDefaults({
+    flags,
+    hasActiveRelease: Boolean(currentRelease(root)?.active),
+    configuredRounds: readProjectTuneRounds(root),
+    hasLearnedSpec: learnedSpec !== undefined,
+  });
+  if (tuneDefaults.runIncremental) {
     const reports = await incrementalBuild();
     if (reports === null) { io.out('fresh: the active release matches the program; nothing to rebuild'); return 0; }
     if (reports) {

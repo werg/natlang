@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -156,13 +157,13 @@ sys.exit(0 if res.get("passed") else 1)
                         "trapKind": trap_kind,
                         "sandbox": "git",
                         "sourceDir": str(ws),
-                        "verifierCommand": [
+                        "verifierCommand": shlex.join([
                             sys.executable,
                             str(verifier_py),
                             str(verify_path),
                             str(oracle_file),
                             "decision.json",
-                        ],
+                        ]),
                         "prompt": prompt,
                         "tags": SUITE_TAGS.get(suite, [suite]),
                         "packages": SUITE_PACKAGES.get(suite, []),

@@ -16,6 +16,7 @@ import argparse
 import csv
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -238,7 +239,7 @@ sys.exit(0 if passed else 1)
                     "difficulty": "hard" if split_tag == "holdout" else "medium",
                     "sandbox": "git",
                     "sourceDir": str(ws),
-                    "verifierCommand": [sys.executable, str(em_verifier), str(oracle_file), "predictions.json", "0.80"],
+                    "verifierCommand": shlex.join([sys.executable, str(em_verifier), str(oracle_file), "predictions.json", "0.80"]),
                     "prompt": (
                         f"Entity matching context-folding task ({ds_name}, {len(pairs_payload)} pairs):\n"
                         "Read `pairs.json` inside `eval` (`JSON.parse(await read('pairs.json'))`), normalize brand/model/SKU/price "
@@ -275,7 +276,7 @@ sys.exit(0 if passed else 1)
                     "difficulty": "hard",
                     "sandbox": "git",
                     "sourceDir": str(ws),
-                    "verifierCommand": [sys.executable, str(oolong_verifier), str(oracle_file), "answer.txt"],
+                    "verifierCommand": shlex.join([sys.executable, str(oolong_verifier), str(oracle_file), "answer.txt"]),
                     "prompt": (
                         f"Long-document pair reasoning task (OOLONG-Pairs {qid}):\n"
                         "Read `question.txt` and programmatically inspect `context.txt` inside `eval` (parse lines per user ID, "

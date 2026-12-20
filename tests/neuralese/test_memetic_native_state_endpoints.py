@@ -751,6 +751,9 @@ def test_local_native_state_server_kills_process_group_and_readiness_checks_writ
         trl.launch_local_native_state_server_from_args = _launch_and_sigterm  # type: ignore[assignment]
 
         class _SigtermTinker:
+            def RestClient(self):  # noqa: N802
+                return None
+
             def ServiceClient(self):  # noqa: N802
                 os.kill(os.getpid(), _signal.SIGTERM)
                 raise AssertionError('unreachable')

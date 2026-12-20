@@ -1634,6 +1634,11 @@ def main(argv=None):
                         'Use this for a new data source: --avoid-ids alone resolves groups only for ids that are rows '
                         'of the held set\'s pinned pool, so a new source\'s rows would be checked by id only')
     y.add_argument('--avoid-from', type=Path, action='append', default=[])
+    vw = sub.add_parser('verify-worlds',
+                        help='exact decontamination verifier comparing native training rows against held visible worlds')
+    vw.add_argument('--held', required=True, type=Path)
+    vw.add_argument('--held-seed', default='s61012')
+    vw.add_argument('sources', nargs='+', type=Path)
     m = sub.add_parser('measure', help='standalone: N samples per held task of a served actor or a checkpoint -> result.json')
     m.add_argument('--manifest', type=Path, required=True, help='e.g. ops/held-v2/manifest.json')
     m.add_argument('--out', type=Path, required=True, help='run directory (resumable)')
@@ -1785,6 +1790,11 @@ def main(argv=None):
         print(json.dumps(report, indent=1))
         if report['overlap_ids'] or report['overlap_groups']:
             raise SystemExit(1)
+    elif args.command == 'verify-worlds':
+        receipt = check_world_collisions(args.held, args.sources, held_seed=args.held_seed)
+        print(json.dumps(receipt, indent=1))
+        if receipt['collisions']:
+            raise SystemExit(1)
 
 
 def _avoid_set(args):
@@ -1839,6 +1849,57 @@ def verify(manifest_path, avoid, avoid_groups=(), *, pool_path=None):
                             'sha256': pool_sha, 'relocated': actual_pool != Path(manifest['pool']['path'])},
             'cases_sha256': cases_sha, 'held': len(held), 'avoid_ids': len(avoid), 'avoid_groups': len(groups),
             'overlap_ids': sorted(set(held) & set(avoid)), 'overlap_groups': overlap_groups}
+
+
+def _program_ir_of(row: dict) -> dict | None:
+    task = row.get('task') or {}
+    ir = task.get('program_ir') if isinstance(task, dict) else None
+    if isinstance(ir, dict):
+        return ir
+    return row if 'semantics' in row and 'family' in row else None
+
+
+def check_world_collisions(held, sources, *, held_seed: str = 's61012') -> dict:
+    """Exact decontamination verifier: native training rows against a held task packet's visible worlds.
+
+    A training row collides when it shares any world identity under ``common.custody.world_identities``
+    with a held case or names ``held_seed``.
+    """
+    from ..common.custody import ProtectedWorlds, world_identities
+    held_path = Path(held)
+    held_rows = [json.loads(s) for s in held_path.read_text().splitlines() if s.strip()]
+    protected = ProtectedWorlds.from_cases({str(held_path): ('', held_rows)})
+    receipt = {'held': str(held_path), 'held_cases': len(held_rows), 'sources': {}}
+    bad = 0
+    for src in sources:
+        src_path = Path(src)
+        stats = {'rows': 0, 'programs': 0, 'no_program_ir': 0, 'collisions': [], 'held_seed_mentions': 0}
+        seen = set()
+        with src_path.open() as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                stats['rows'] += 1
+                if held_seed and held_seed in line:
+                    stats['held_seed_mentions'] += 1
+                ir = _program_ir_of(row)
+                if ir is None:
+                    stats['no_program_ir'] += 1
+                    continue
+                pid = ir.get('id') or json.dumps(ir, sort_keys=True)[:200]
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                stats['programs'] += 1
+                shared = world_identities(ir, evidence_items=False) & protected.identities
+                if shared:
+                    stats['collisions'].append([pid, sorted(map(list, shared))])
+        bad += len(stats['collisions']) + stats['held_seed_mentions']
+        receipt['sources'][str(src_path)] = stats
+    receipt['collisions'] = bad
+    return receipt
+
 
 if __name__ == '__main__':
     main()

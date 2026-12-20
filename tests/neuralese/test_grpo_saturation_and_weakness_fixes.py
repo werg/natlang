@@ -640,7 +640,9 @@ def test_memetic_blocks_query_without_saturation_leak_like_g000228(tmp_path: Pat
 def test_memetic_min_baseline_cli_validation_and_floor_gating(tmp_path: Path, capsys):
     parser = grpo.build_parser()
     parsed = parser.parse_args(['train', '--work', '/tmp/w', '--checkpoint', '/tmp/c'])
-    assert parsed.memetic_min_baseline == pytest.approx(0.0)
+    assert parsed.memetic_min_baseline == pytest.approx(0.05)
+    opt_out = parser.parse_args(['train', '--work', '/tmp/w', '--checkpoint', '/tmp/c', '--memetic-min-baseline', '0'])
+    assert opt_out.memetic_min_baseline == 0.0
     assert grpo.check_memetic_min_baseline(0.0, 0.90) == 0.0
     assert grpo.check_memetic_min_baseline(0.05, 0.90) == pytest.approx(0.05)
 

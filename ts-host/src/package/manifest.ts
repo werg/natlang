@@ -35,7 +35,7 @@ export type NatlangPackageManifest = {
   /** How `Is<T, "predicate">` slots are checked: threshold, uncertainty band, policy, mode (plans/REFINEMENT_TYPES.md). */
   refinements?: Record<string, unknown>;
   /** Fused hand-offs between functions: mode, planner, certificate (plans/FUSED_PIPELINES.md); validated by `parseFusionSettings`. */
-  fusion?: Record<string, unknown>;
+  fusion?: Record<string, unknown> | false;
   /** The model the program is built, warmed and run with unless the command selects another (`--profile`, `--provider`,
    * `--model`, NATLANG_PROFILE/SERVER/PROVIDER): a machine profile by name, a stock model, or profile fields. */
   model?: ProgramModel;
@@ -140,8 +140,8 @@ export function parsePackageManifest(value: unknown): NatlangPackageManifest {
     throw new TypeError('refinements must be an object');
   // The fields are validated by parseRefinementSettings where the runtime is configured (native/refinement-settings.ts).
   const refinements = raw.refinements as Record<string, unknown> | undefined;
-  if (raw.fusion !== undefined && (!raw.fusion || typeof raw.fusion !== 'object' || Array.isArray(raw.fusion))) throw new TypeError('fusion must be an object');
-  const fusion = raw.fusion as Record<string, unknown> | undefined;
+  if (raw.fusion !== undefined && raw.fusion !== false && (!raw.fusion || typeof raw.fusion !== 'object' || Array.isArray(raw.fusion))) throw new TypeError('fusion must be an object or false');
+  const fusion = raw.fusion as Record<string, unknown> | false | undefined;
   const model = raw.model === undefined ? undefined : programModel(raw.model);
   let warmup: WarmupCase[] | undefined;
   if (raw.warmup !== undefined) {
@@ -162,7 +162,7 @@ export function parsePackageManifest(value: unknown): NatlangPackageManifest {
   return { ...(model ? { model } : {}), ...(warmup ? { warmup } : {}), ...(domainPackage ? { domainPackage } : {}),
     schema: PACKAGE_SCHEMA, name: raw.name, version: raw.version, include,
     ...(recording ? { recording } : {}),
-    ...(refinements ? { refinements } : {}), ...(fusion ? { fusion } : {}),
+    ...(refinements ? { refinements } : {}), ...(fusion !== undefined ? { fusion } : {}),
     ...(raw.specialization !== undefined ? { specialization: raw.specialization as 'off' | 'shadow' | 'on' } : {}),
     ...(raw.description === undefined ? {} : { description: requireString(raw.description, 'description') }),
     ...(Object.keys(targets).length ? { targets } : {}), ...(exports ? { exports } : {}),

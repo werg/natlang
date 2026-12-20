@@ -52,6 +52,8 @@ from natlang_neuralese.data.decision_graph import (  # noqa: E402
     extract_decision_turn_metadata,
     is_scoring_probe_request,
 )
+from natlang_neuralese.rl import curriculum as rl_curriculum  # noqa: E402
+from natlang_neuralese.rl import hindsight as rl_hindsight  # noqa: E402
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
     DEFAULT_RUBRIC_MIX,
     RubricScore,
@@ -92,6 +94,29 @@ DEFAULT_EVOLVE_DOMAIN = 'domains/software-engineering'
 DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
 DEFAULT_EVOLVE_MAX_SECONDS = 240
 DEFAULT_EVOLVE_MAX_EPOCHS = 2
+DEFAULT_OPSD_MAX_DATUMS_PER_STEP = 8
+DEFAULT_OPSD_ACTION_WEIGHT = 0.35
+DEFAULT_WEAKNESS_REPLAY_SHARE = 0.15
+
+CURRICULUM_V2_BUCKETS = frozenset({
+    'evolve_swe',
+    'evolve_architect',
+    'natlang_grpo',
+    'repo_swe',
+    'program_authoring',
+    'delegation_steering',
+    'counterfactual_lift',
+})
+PRIVILEGED_HINDSIGHT_OPEN = '<|natlang_privileged_hindsight|>'
+PRIVILEGED_HINDSIGHT_CLOSE = '</|natlang_privileged_hindsight|>'
+_PRIVILEGED_HINDSIGHT_RE = re.compile(
+    r'<\|natlang_privileged_hindsight\|>.*?</\|natlang_privileged_hindsight\|>\s*',
+    re.DOTALL,
+)
+_ARCHITECT_RETRY_PHASE_RE = re.compile(
+    r'\b(?:architect|retry|second attempt|previous attempt|verifier failure|diagnose|repair)\b',
+    re.IGNORECASE,
+)
 
 
 # --------------------------------------------------------------------------- Local OpenAI -> Tinker Sampling Proxy
@@ -709,6 +734,46 @@ def launch_local_native_state_server_from_args(
     return server
 
 
+def resolve_rubric_mix(args: argparse.Namespace) -> dict[str, float]:
+    """Resolve effective rubric mix: explicit ``--rubric-mix`` if given, else auto-derive balanced weights across
+    any explicitly supplied specialized task pools (``--evolve-tasks``, ``--swe-tasks``, ``--authoring-tasks``,
+    ``--delegation-tasks``, ``--librarian-tasks``). Returns ``{}`` (legacy ``natlang_grpo``) when none are given."""
+    explicit = parse_rubric_mix(getattr(args, 'rubric_mix', None))
+    if explicit:
+        return explicit
+    pool_to_rubric = (
+        ('evolve_tasks', 'evolve_swe'),
+        ('swe_tasks', 'repo_swe'),
+        ('authoring_tasks', 'program_authoring'),
+        ('delegation_tasks', 'delegation_steering'),
+        ('librarian_tasks', 'counterfactual_lift'),
+    )
+    active = [rubric for attr, rubric in pool_to_rubric if getattr(args, attr, None)]
+    if not active:
+        return {}
+    weight = 1.0 / float(len(active))
+    return {rubric: weight for rubric in active}
+
+
+def resolve_joint_selfplay_ratio(
+    args: argparse.Namespace,
+    rubric_mix: Mapping[str, float] | None = None,
+) -> float:
+    """Resolve effective ``--joint-selfplay-ratio``: explicit value if provided (``0`` opts out); otherwise
+    auto-enable ``0.5`` when ``program_authoring`` or ``delegation_steering`` is active and ``--worker-endpoint``
+    is unset."""
+    explicit = getattr(args, 'joint_selfplay_ratio', None)
+    if explicit is not None:
+        return float(explicit)
+    mix = dict(rubric_mix) if rubric_mix is not None else resolve_rubric_mix(args)
+    if (
+        (float(mix.get('program_authoring', 0.0)) > 0.0 or float(mix.get('delegation_steering', 0.0)) > 0.0)
+        and not getattr(args, 'worker_endpoint', None)
+    ):
+        return 0.5
+    return 0.0
+
+
 def validate_memetic_native_state_args(
     args: argparse.Namespace,
     rubric_mix: Mapping[str, float] | None = None,
@@ -934,13 +999,14 @@ def _execute_tinker_fb_and_optim(
     loss_fn: str,
     adam_params: Any,
     step: int,
+    aux_ce_chunks: Sequence[Sequence[Any]] = (),
     timeout_s: float = DEFAULT_TINKER_OP_TIMEOUT_S,
     recover_tc_fn: Callable[[], tuple[Any, Any]] | None = None,
     max_attempts: int = 3,
     backoff_s: float = 15.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[Any, Any | None, dict[str, Any]]:
-    """Run chunked ``forward_backward`` + ``optim_step`` with explicit timeout and clean state-checkpoint recovery.
+    """Run chunked ``forward_backward`` (RL + optional auxiliary masked CE chunks) + ``optim_step`` with recovery.
 
     When ``recover_tc_fn`` is provided (only when ``cur_state_path`` matches the exact pre-step weights, e.g.
     ``--save-state-every 1``), a stalled HTTP/2 connection or transient error rebuilds a fresh ``ServiceClient`` +
@@ -949,10 +1015,13 @@ def _execute_tinker_fb_and_optim(
     """
     cur_tc = tc
     new_sc: Any | None = None
+    ce_chunks = [list(c) for c in aux_ce_chunks if c]
     attempts = max(1, int(max_attempts)) if recover_tc_fn is not None else 1
     for attempt in range(1, attempts + 1):
         chunk_metrics_list: list[dict[str, Any]] = []
         chunk_weights_list: list[float] = []
+        ce_metrics_list: list[dict[str, Any]] = []
+        ce_weights_list: list[float] = []
         try:
             for c_idx, chunk in enumerate(chunks, 1):
                 c_toks = sum(_datum_token_count(d) for d in chunk)
@@ -979,6 +1048,15 @@ def _execute_tinker_fb_and_optim(
                         ),
                         flush=True,
                     )
+            for ce_idx, ce_chunk in enumerate(ce_chunks, 1):
+                ce_toks = sum(_datum_token_count(d) for d in ce_chunk)
+                fb_ce = await_tinker_future(
+                    cur_tc.forward_backward(ce_chunk, loss_fn='cross_entropy'),
+                    timeout_s=float(timeout_s),
+                    op_name=f'forward_backward_opsd_ce_step{step}_chunk{ce_idx}',
+                )
+                ce_metrics_list.append(dict(getattr(fb_ce, 'metrics', None) or {}))
+                ce_weights_list.append(float(max(1, ce_toks)))
             await_tinker_future(
                 cur_tc.optim_step(adam_params),
                 timeout_s=float(timeout_s),
@@ -986,6 +1064,10 @@ def _execute_tinker_fb_and_optim(
             )
             fb_metrics = _merge_fb_metrics(chunk_metrics_list, chunk_weights=chunk_weights_list)
             fb_metrics['fb_chunks'] = len(chunks)
+            if ce_chunks:
+                fb_metrics['opsd_ce_chunks'] = len(ce_chunks)
+                fb_metrics['opsd_ce_datums'] = sum(len(c) for c in ce_chunks)
+                fb_metrics['opsd_ce_metrics'] = _merge_fb_metrics(ce_metrics_list, chunk_weights=ce_weights_list)
             return cur_tc, new_sc, fb_metrics
         except Exception as exc:
             if recover_tc_fn is None or attempt >= attempts:
@@ -1047,7 +1129,7 @@ class TinkerSamplingProxy:
         max_prompt_tokens: int = 56000,
         worker_endpoint: str | None = None,
         worker_model_id: str | None = None,
-        worker_fallback_to_inkling: bool = False,
+        worker_fallback_to_inkling: bool = True,
         worker_timeout_s: float = 120.0,
         worker_http_fn: Callable[[str, Mapping[str, Any], float], dict[str, Any]] | None = None,
         native_state_endpoint: str | None = None,
@@ -1079,6 +1161,8 @@ class TinkerSamplingProxy:
         self.worker_endpoint = _normalize_chat_url(worker_endpoint) if worker_endpoint else None
         self.worker_model_id = str(worker_model_id) if worker_model_id else None
         self.worker_fallback_to_inkling = bool(worker_fallback_to_inkling)
+        self.worker_fallback_count: int = 0
+        self._step_worker_fallback_count: int = 0
         self.worker_timeout_s = float(worker_timeout_s)
         raw_ns_ep = native_state_endpoint or worker_endpoint
         self.native_state_endpoint = _normalize_server_root_url(raw_ns_ep) if raw_ns_ep else None
@@ -1098,6 +1182,12 @@ class TinkerSamplingProxy:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port: int = 0
+
+    def consume_worker_fallback_count(self) -> int:
+        with self._lock:
+            cnt = int(self._step_worker_fallback_count)
+            self._step_worker_fallback_count = 0
+            return cnt
 
     def set_sampling_client(self, sampling_client: Any, *, model_label: str | None = None) -> None:
         with self._lock:
@@ -1216,6 +1306,25 @@ class TinkerSamplingProxy:
                 'delegate_children': bool(delegate_children),
                 'explicit_child_only': bool(explicit_child_only),
             }
+
+    def set_episode_hindsight_hints(
+        self,
+        episode_key: str,
+        hints: Sequence[Mapping[str, Any] | str],
+        *,
+        inject_on_retry_only: bool = True,
+        rubric_kind: str | None = None,
+    ) -> None:
+        """Attach sanitized, answer-withheld hindsight hints for teacher/architect retry turns on ``episode_key``."""
+        block = format_privileged_hindsight_block(hints)
+        if not block:
+            return
+        with self._lock:
+            cfg = self._episode_configs.setdefault(episode_key, {})
+            cfg['hindsight_block'] = block
+            cfg['hindsight_retry_only'] = bool(inject_on_retry_only)
+            if rubric_kind is not None:
+                cfg['rubric_kind'] = str(rubric_kind)
 
     def pop_captures(self, episode_key: str) -> list[dict[str, Any]]:
         inkling_turns, _worker_turns = self.pop_episode_captures(episode_key)
@@ -1609,6 +1718,9 @@ class TinkerSamplingProxy:
             except Exception:
                 if not self.worker_fallback_to_inkling:
                     raise
+                with self._lock:
+                    self.worker_fallback_count += 1
+                    self._step_worker_fallback_count += 1
 
         temperature = float(body.get('temperature', self.default_temperature))
         top_p = float(body.get('top_p', self.default_top_p))
@@ -1616,7 +1728,18 @@ class TinkerSamplingProxy:
         max_tokens = min(req_max, self.default_max_tokens) if self.cap_max_tokens else req_max
         seed = body.get('seed')
 
-        mi, prompt_ids, parser = render_oai_request_to_inkling(messages, tools, self.renderer)
+        student_messages, stripped_inbound = strip_privileged_hindsight_from_messages(messages)
+        hindsight_block = str(ep_cfg.get('hindsight_block') or '').strip()
+        inject_hindsight = bool(
+            hindsight_block
+            and _should_inject_privileged_hindsight(body, student_messages, ep_cfg)
+        )
+        if inject_hindsight:
+            model_messages = inject_privileged_hindsight_into_messages(student_messages, hindsight_block)
+        else:
+            model_messages = student_messages if stripped_inbound else messages
+
+        mi, prompt_ids, parser = render_oai_request_to_inkling(model_messages, tools, self.renderer)
         if len(prompt_ids) > self.max_prompt_tokens:
             raise ValueError(f'Prompt length {len(prompt_ids)} exceeds max_prompt_tokens {self.max_prompt_tokens}')
         avail = max(64, DEFAULT_MAX_SEQ_LEN - len(prompt_ids))
@@ -1660,6 +1783,7 @@ class TinkerSamplingProxy:
             native_stop if native_stop in ('length', 'stop') else
             'length' if len(comp_tokens) >= eff_max_tokens else 'stop'
         )
+        recorded_messages = student_messages if (inject_hindsight or stripped_inbound) else messages
         turn_rec = {
             'turn_index': turn_index,
             'actor_role': 'inkling',
@@ -1669,13 +1793,17 @@ class TinkerSamplingProxy:
             'sampling_logprobs': comp_logprobs,
             'prompt_tokens': len(prompt_ids),
             'completion_tokens': len(comp_tokens),
-            'messages': messages,
+            'messages': recorded_messages,
             'tools': tools,
             'assistant_message': assistant_msg,
             'truncated': finish_reason == 'length',
         }
+        if inject_hindsight:
+            turn_rec['privileged_hindsight_injected'] = True
+            _, student_prompt_ids, _ = render_oai_request_to_inkling(student_messages, tools, self.renderer)
+            turn_rec['student_prompt_ids'] = student_prompt_ids
         turn_rec.update(_executor_tags(body))
-        decision_meta = extract_decision_turn_metadata(messages, tools, assistant_msg, scored=False)
+        decision_meta = extract_decision_turn_metadata(recorded_messages, tools, assistant_msg, scored=False)
         if decision_meta is not None:
             turn_rec['decision'] = decision_meta
         if self.record_captures:
@@ -2233,13 +2361,650 @@ def partition_tasks_by_rubric(
     return buckets
 
 
+# --------------------------------------------------------------------------- Hindsight Hints, Curriculum v2 & Weakness Replay
+
+
+def _btwr_module() -> Any:
+    """Lazy import of ``build_targeted_weakness_replay`` (reuses canonical weakness classifiers without eager torch load)."""
+    import build_targeted_weakness_replay as btwr
+
+    return btwr
+
+
+def _collect_scalar_answer_leaves(value: Any, *, max_leaves: int = 32) -> list[str]:
+    """Collect non-trivial scalar strings from a terminal ``return_result`` value for answer-withholding scrubs."""
+    out: list[str] = []
+    stack = [value]
+    while stack and len(out) < max_leaves:
+        cur = stack.pop()
+        if cur is None or isinstance(cur, bool):
+            continue
+        if isinstance(cur, (int, float)):
+            s = str(cur)
+            if len(s) >= 2:
+                out.append(s)
+        elif isinstance(cur, str):
+            s = cur.strip()
+            if len(s) >= 3:
+                out.append(s)
+        elif isinstance(cur, Mapping):
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple, set)):
+            stack.extend(cur)
+    return list(dict.fromkeys(out))
+
+
+def _scrub_withheld_values(text: str, withheld: Sequence[str]) -> str:
+    """Redact any withheld answer leaves and guidance self-references so hints stay strictly procedural."""
+    cleaned = str(text or '')
+    for leaf in sorted((str(v).strip() for v in withheld if str(v).strip()), key=len, reverse=True):
+        if len(leaf) < 3:
+            continue
+        cleaned = re.sub(re.escape(leaf), '[redacted]', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(
+        r'\b(?:guidance|training only|the hint|hint says|as hinted|the note says)\b',
+        'procedure',
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned
+
+
+def extract_hindsight_hint_from_episode(
+    episode: Mapping[str, Any],
+    *,
+    max_chars: int = 600,
+    step: int = 0,
+) -> dict[str, Any] | None:
+    """Extract a concise, answer-withheld procedural hint from a verified passing episode via ``rl.hindsight``."""
+    if not bool(episode.get('passed')) or bool(episode.get('timed_out')) or bool(episode.get('critical_failure')):
+        return None
+    turns = episode.get('turns') or ()
+    if not turns:
+        return None
+    try:
+        traj = rl_hindsight.trajectory_value(episode)
+    except ValueError:
+        return None
+
+    import convert_evolve_streams as ces
+
+    steps = list(traj.get('steps') or ())
+    if not steps:
+        return None
+    withheld = _collect_scalar_answer_leaves((traj.get('result') or {}).get('value'))
+    for child in traj.get('children') or ():
+        withheld.extend(_collect_scalar_answer_leaves((child.get('result') or {}).get('value')))
+    withheld = list(dict.fromkeys(withheld))
+
+    procedure_tools: list[str] = []
+    recovery_notes: list[str] = []
+    prev_error_tool: str | None = None
+    for st in steps:
+        tool = str(st.get('tool') or '').strip()
+        if not tool or tool in ('return_result', 'reply'):
+            continue
+        status = str(st.get('status') or 'ok')
+        if status == 'error':
+            prev_error_tool = tool
+            continue
+        if not procedure_tools or procedure_tools[-1] != tool:
+            procedure_tools.append(tool)
+        if prev_error_tool is not None:
+            recovery_notes.append(f'recovered after {prev_error_tool} error using {tool}')
+            prev_error_tool = None
+
+    child_fns = [
+        str(c.get('function') or '').strip()
+        for c in (traj.get('children') or ())
+        if str(c.get('function') or '').strip()
+    ]
+    if not procedure_tools and not child_fns:
+        return None
+
+    family = str(
+        episode.get('task_family')
+        or episode.get('family')
+        or traj.get('function')
+        or 'unspecified'
+    ).strip() or 'unspecified'
+    parts = [f'Family {family} verified workflow:']
+    if procedure_tools:
+        parts.append('tools ' + ' -> '.join(procedure_tools[:8]))
+    if child_fns:
+        parts.append('subcalls ' + ', '.join(dict.fromkeys(child_fns[:4])))
+    if recovery_notes:
+        parts.append('; '.join(dict.fromkeys(recovery_notes[:2])))
+    raw_hint = '; '.join(parts)
+    sanitized = ces._sanitize_diagnostic_text(raw_hint)
+    sanitized = _scrub_withheld_values(sanitized, withheld).strip()
+    if not sanitized:
+        return None
+    if len(sanitized) > int(max_chars):
+        sanitized = sanitized[: max(32, int(max_chars) - 3)].rstrip() + '...'
+    task_id = str(episode.get('task_id') or episode.get('id') or '')
+    sgs = [str(g) for g in (episode.get('source_groups') or ()) if g]
+    return {
+        'task_id': task_id,
+        'family': family,
+        'source_groups': sgs,
+        'hint_text': sanitized,
+        'procedure_tools': procedure_tools[:8],
+        'size': int(rl_hindsight.size_of(episode)),
+        'answers_withheld': True,
+        'step': int(step),
+    }
+
+
+def format_privileged_hindsight_block(hints: Sequence[Mapping[str, Any] | str]) -> str:
+    """Wrap sanitized hindsight hints in a privileged sentinel block stripped before student scoring."""
+    lines: list[str] = []
+    for item in hints:
+        if isinstance(item, Mapping):
+            if item.get('answers_withheld') is False:
+                continue
+            txt = str(item.get('hint_text') or '').strip()
+        else:
+            txt = str(item or '').strip()
+        if txt:
+            lines.append(f'- {txt}')
+    if not lines:
+        return ''
+    body = '\n'.join(lines[:3])
+    return (
+        f'{PRIVILEGED_HINDSIGHT_OPEN}\n'
+        'Procedural diagnostics from recently solved same-family tasks (answers withheld; do not cite verbatim):\n'
+        f'{body}\n'
+        f'{PRIVILEGED_HINDSIGHT_CLOSE}'
+    )
+
+
+def inject_privileged_hindsight_into_messages(
+    messages: Sequence[Mapping[str, Any]],
+    hindsight_block: str,
+) -> list[dict[str, Any]]:
+    """Insert a tagged privileged hindsight message after leading system messages (never mutates input)."""
+    out = [dict(m) for m in messages]
+    if not hindsight_block:
+        return out
+    insert_at = 0
+    while insert_at < len(out) and str(out[insert_at].get('role') or '') == 'system':
+        insert_at += 1
+    out.insert(insert_at, {'role': 'system', 'content': hindsight_block, 'privileged': True})
+    return out
+
+
+def strip_privileged_hindsight_from_messages(
+    messages: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Remove privileged hindsight messages and sentinel spans so student scoring sees zero privileged context."""
+    cleaned: list[dict[str, Any]] = []
+    removed = 0
+    for raw in messages:
+        if not isinstance(raw, Mapping):
+            continue
+        if raw.get('privileged') is True:
+            removed += 1
+            continue
+        msg = dict(raw)
+        content = msg.get('content')
+        if isinstance(content, str) and PRIVILEGED_HINDSIGHT_OPEN in content:
+            stripped = _PRIVILEGED_HINDSIGHT_RE.sub('', content).strip()
+            removed += 1
+            if not stripped and not msg.get('tool_calls') and msg.get('role') == 'system':
+                continue
+            msg['content'] = stripped
+        elif isinstance(content, list):
+            new_parts = []
+            for part in content:
+                if isinstance(part, Mapping) and part.get('privileged') is True:
+                    removed += 1
+                    continue
+                if isinstance(part, Mapping) and isinstance(part.get('text'), str) and PRIVILEGED_HINDSIGHT_OPEN in part['text']:
+                    part_clean = _PRIVILEGED_HINDSIGHT_RE.sub('', part['text']).strip()
+                    removed += 1
+                    if part_clean:
+                        new_parts.append({**dict(part), 'text': part_clean})
+                else:
+                    new_parts.append(part)
+            msg['content'] = new_parts
+        cleaned.append(msg)
+    return cleaned, removed
+
+
+def strip_privileged_hindsight_from_rollout(rollout: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a student-form copy of ``rollout`` with all privileged hindsight hints and JOLT segments stripped."""
+    from natlang_neuralese.rl import jolt as rl_jolt
+
+    row = rl_jolt.student_form(dict(rollout))
+    if isinstance(row.get('turns'), list):
+        clean_turns: list[dict[str, Any]] = []
+        for turn in row['turns']:
+            if not isinstance(turn, Mapping):
+                continue
+            t = dict(turn)
+            if isinstance(t.get('messages'), list):
+                t['messages'], _ = strip_privileged_hindsight_from_messages(t['messages'])
+            if isinstance(t.get('prompt'), list):
+                t['prompt'], _ = strip_privileged_hindsight_from_messages(t['prompt'])
+            if 'student_prompt_ids' in t and isinstance(t['student_prompt_ids'], list):
+                t['prompt_ids'] = list(t['student_prompt_ids'])
+                t['prompt_token_ids'] = list(t['student_prompt_ids'])
+            t.pop('privileged_hindsight_injected', None)
+            clean_turns.append(t)
+        row['turns'] = clean_turns
+    return row
+
+
+def _should_inject_privileged_hindsight(
+    body: Mapping[str, Any],
+    messages: Sequence[Mapping[str, Any]],
+    ep_cfg: Mapping[str, Any],
+) -> bool:
+    """Return True iff this request is a privileged teacher/architect retry turn eligible for hindsight hints."""
+    if str(body.get('jolt_role') or '').strip().lower() == 'student':
+        return False
+    if str(body.get('jolt_role') or '').strip().lower() == 'teacher':
+        return True
+    if bool(body.get('is_retry')) or bool(body.get('hindsight_privileged')):
+        return True
+    if not bool(ep_cfg.get('hindsight_retry_only', True)):
+        return True
+    if str(ep_cfg.get('rubric_kind') or '') == 'evolve_architect':
+        joined = '\n'.join(
+            str(m.get('content') or '')[:600]
+            for m in messages[:3]
+            if isinstance(m, Mapping)
+        )
+        if _ARCHITECT_RETRY_PHASE_RE.search(joined):
+            return True
+    return False
+
+
+class HindsightHintBank:
+    """Bounded per-family bank of concise, answer-withheld procedural hints from verified RL passes."""
+
+    def __init__(
+        self,
+        *,
+        excluded: frozenset[str] = frozenset(),
+        max_per_family: int = 16,
+        max_hint_chars: int = 600,
+    ) -> None:
+        self.excluded: frozenset[str] = frozenset(str(x) for x in excluded if x)
+        self.max_per_family = max(1, int(max_per_family))
+        self.max_hint_chars = max(64, int(max_hint_chars))
+        self.by_family: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def _is_excluded(self, item: Mapping[str, Any], extra_excluded: frozenset[str]) -> bool:
+        eff = self.excluded | extra_excluded
+        if not eff:
+            return False
+        if row_is_held(item, eff, check_split=False) or _evolve_row_is_held(item, eff):
+            return True
+        return False
+
+    def record_episodes(
+        self,
+        episodes: Sequence[Mapping[str, Any]],
+        *,
+        excluded: frozenset[str] = frozenset(),
+        step: int = 0,
+    ) -> int:
+        added = 0
+        for ep in episodes:
+            if self._is_excluded(ep, excluded):
+                continue
+            hint = extract_hindsight_hint_from_episode(ep, max_chars=self.max_hint_chars, step=step)
+            if hint is None or not hint.get('task_id'):
+                continue
+            fam = hint['family']
+            tid = hint['task_id']
+            fam_map = self.by_family.setdefault(fam, {})
+            prev = fam_map.get(tid)
+            if prev is None or int(hint['size']) <= int(prev.get('size', 1 << 30)):
+                fam_map[tid] = hint
+                added += 1
+            if len(fam_map) > self.max_per_family:
+                ordered = sorted(
+                    fam_map.values(),
+                    key=lambda h: (-int(h.get('step', 0)), int(h.get('size', 1 << 30)), str(h.get('task_id', ''))),
+                )[: self.max_per_family]
+                self.by_family[fam] = {h['task_id']: h for h in ordered}
+        return added
+
+    def load_from_recorded_rollouts(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        excluded: frozenset[str] = frozenset(),
+        max_rows: int = 2000,
+    ) -> int:
+        p = Path(path)
+        if not p.is_file():
+            return 0
+        recent: list[dict[str, Any]] = []
+        for row in iter_jsonl_rows([p]):
+            if isinstance(row, dict) and row.get('passed') is True:
+                recent.append(row)
+        if max_rows > 0 and len(recent) > max_rows:
+            recent = recent[-max_rows:]
+        return self.record_episodes(recent, excluded=excluded, step=0)
+
+    def hints_for_task(
+        self,
+        task_row: Mapping[str, Any],
+        *,
+        excluded: frozenset[str] = frozenset(),
+        max_hints: int = 2,
+        allow_same_task: bool = False,
+    ) -> list[dict[str, Any]]:
+        if max_hints <= 0:
+            return []
+        eff_excl = self.excluded | excluded
+        if self._is_excluded(task_row, eff_excl):
+            return []
+        tid = str(task_row.get('id') or task_row.get('task_id') or task_row.get('taskId') or '')
+        fam = str(
+            (task_row.get('curriculum') or {}).get('rl', {}).get('family')
+            or task_row.get('family')
+            or task_row.get('taskFamily')
+            or task_row.get('task_family')
+            or ''
+        ).strip()
+        if not fam or fam not in self.by_family:
+            return []
+        target_sgs = {str(g) for g in (task_row.get('source_groups') or ()) if g}
+        if task_row.get('sourceGroup'):
+            target_sgs.add(str(task_row['sourceGroup']))
+        candidates: list[dict[str, Any]] = []
+        for h in self.by_family[fam].values():
+            if not h.get('answers_withheld'):
+                continue
+            if self._is_excluded(h, eff_excl):
+                continue
+            h_tid = str(h.get('task_id') or '')
+            if not allow_same_task and tid and h_tid == tid:
+                continue
+            h_sgs = {str(g) for g in (h.get('source_groups') or ()) if g}
+            if not allow_same_task and target_sgs and (target_sgs & h_sgs):
+                continue
+            candidates.append(h)
+        candidates.sort(
+            key=lambda h: (-int(h.get('step', 0)), int(h.get('size', 1 << 30)), str(h.get('task_id', ''))),
+        )
+        return [dict(c) for c in candidates[: int(max_hints)]]
+
+    def total_hints(self) -> int:
+        return sum(len(v) for v in self.by_family.values())
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            'by_family': {
+                fam: {tid: dict(h) for tid, h in items.items()}
+                for fam, items in sorted(self.by_family.items())
+            }
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        raw = state.get('by_family')
+        if not isinstance(raw, Mapping):
+            return
+        self.by_family = {}
+        for fam, items in raw.items():
+            if not isinstance(items, Mapping):
+                continue
+            kept: dict[str, dict[str, Any]] = {}
+            for tid, h in items.items():
+                if isinstance(h, Mapping) and h.get('answers_withheld') is True and not self._is_excluded(h, frozenset()):
+                    kept[str(tid)] = dict(h)
+            if kept:
+                self.by_family[str(fam)] = kept
+
+
+class WeaknessReplayTracker:
+    """Online tracker of failing task families & weakness modes (reusing ``build_targeted_weakness_replay.py``).
+
+    Tracks recent failing families and failure modes from ``recorded-rollouts.jsonl`` / live step outcomes
+    and selects verified non-held sibling tasks from the pool to hammer weak failure modes while enforcing
+    fail-closed exclusions (including ``training/public-10x-benchmark-exclusions.json``).
+    """
+
+    def __init__(
+        self,
+        *,
+        excluded: frozenset[str] = frozenset(),
+        window: int = 64,
+    ) -> None:
+        self.excluded: frozenset[str] = frozenset(str(x) for x in excluded if x)
+        self.window = max(4, int(window))
+        self.family_outcomes: dict[str, list[bool]] = {}
+        self.mode_outcomes: dict[str, list[bool]] = {}
+        self.recent_failed_ids: list[str] = []
+
+    def _classify_failure_modes(self, ep: Mapping[str, Any], family: str, task_id: str) -> list[str]:
+        btwr = _btwr_module()
+        modes: list[str] = []
+        if bool(ep.get('timed_out')) or str(ep.get('outcome') or '') in ('timeout', 'timed_out', 'budget_exhaustion', 'truncated'):
+            modes.append('timeout_budget')
+        if btwr.CODEBASE_TOKEN_RE.search(family) or btwr.CODEBASE_TOKEN_RE.search(task_id):
+            modes.append(btwr.BUCKET_B)
+        if btwr.MULTISTAGE_NAME_RE.search(family) or btwr.MULTISTAGE_NAME_RE.search(task_id):
+            modes.append(btwr.BUCKET_C)
+        turns = ep.get('turns') or ()
+        if turns:
+            try:
+                analysis = btwr.analyze_episode(ep)
+                if analysis.get('rr_errors', 0) > 0 or analysis.get('blocked_rr_count', 0) > 0 or analysis.get('bucket_a'):
+                    modes.append(btwr.BUCKET_A)
+                if (analysis.get('scope_errors', 0) > 0 or analysis.get('read_code_calls', 0) > 0) and btwr.BUCKET_B not in modes:
+                    modes.append(btwr.BUCKET_B)
+                if analysis.get('is_native_blind_parent') and btwr.BUCKET_C not in modes:
+                    modes.append(btwr.BUCKET_C)
+            except Exception:
+                pass
+        return list(dict.fromkeys(modes))
+
+    def record_episodes(
+        self,
+        episodes: Sequence[Mapping[str, Any]],
+        *,
+        excluded: frozenset[str] = frozenset(),
+        step: int = 0,
+    ) -> int:
+        _ = step
+        btwr = _btwr_module()
+        eff_excl = self.excluded | excluded
+        recorded = 0
+        for ep in episodes:
+            if row_is_held(ep, eff_excl, check_split=False) or _evolve_row_is_held(ep, eff_excl):
+                continue
+            tid = str(ep.get('task_id') or ep.get('id') or '')
+            fam = str(
+                ep.get('task_family')
+                or btwr.get_episode_family(ep)
+                or 'unknown'
+            ).strip() or 'unknown'
+            passed = bool(ep.get('passed')) and not bool(ep.get('timed_out'))
+            hist = self.family_outcomes.setdefault(fam, [])
+            hist.append(passed)
+            if len(hist) > self.window:
+                del hist[:-self.window]
+            for mode in self._classify_failure_modes(ep, fam, tid):
+                mhist = self.mode_outcomes.setdefault(mode, [])
+                mhist.append(passed)
+                if len(mhist) > self.window:
+                    del mhist[:-self.window]
+            if not passed and tid:
+                if tid in self.recent_failed_ids:
+                    self.recent_failed_ids.remove(tid)
+                self.recent_failed_ids.append(tid)
+                if len(self.recent_failed_ids) > 128:
+                    del self.recent_failed_ids[:-128]
+            recorded += 1
+        return recorded
+
+    def load_from_recorded_rollouts(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        excluded: frozenset[str] = frozenset(),
+        max_rows: int = 2000,
+    ) -> int:
+        p = Path(path)
+        if not p.is_file():
+            return 0
+        rows: list[dict[str, Any]] = []
+        for row in iter_jsonl_rows([p]):
+            if isinstance(row, dict):
+                rows.append(row)
+        if max_rows > 0 and len(rows) > max_rows:
+            rows = rows[-max_rows:]
+        return self.record_episodes(rows, excluded=excluded)
+
+    def weak_families(self, *, min_fail_rate: float = 0.5, min_attempts: int = 1) -> dict[str, float]:
+        weak: dict[str, float] = {}
+        for fam, hist in self.family_outcomes.items():
+            if len(hist) < int(min_attempts):
+                continue
+            fail_rate = sum(1 for ok in hist if not ok) / float(len(hist))
+            if fail_rate >= float(min_fail_rate):
+                weak[fam] = fail_rate
+        return dict(sorted(weak.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    def weak_modes(self, *, min_fail_rate: float = 0.5, min_attempts: int = 1) -> set[str]:
+        modes: set[str] = set()
+        for mode, hist in self.mode_outcomes.items():
+            if len(hist) < int(min_attempts):
+                continue
+            fail_rate = sum(1 for ok in hist if not ok) / float(len(hist))
+            if fail_rate >= float(min_fail_rate):
+                modes.add(mode)
+        return modes
+
+    def has_weaknesses(self) -> bool:
+        return bool(self.weak_families() or self.weak_modes())
+
+    def select_weakness_candidate(
+        self,
+        pool: Sequence[dict[str, Any]],
+        *,
+        kind: str,
+        excluded: frozenset[str] = frozenset(),
+        visits: Mapping[str, int] | None = None,
+        cap: int | None = None,
+        rng: random.Random | None = None,
+    ) -> tuple[int, dict[str, Any]] | None:
+        weak_fams = self.weak_families()
+        weak_ms = self.weak_modes()
+        if not weak_fams and not weak_ms:
+            return None
+        btwr = _btwr_module()
+        eff_excl = self.excluded | excluded
+        failed_set = set(self.recent_failed_ids)
+        scored: list[tuple[float, int, dict[str, Any]]] = []
+        for idx, row in enumerate(pool):
+            if _row_or_nested_is_held(row, eff_excl) or _evolve_row_is_held(row, eff_excl):
+                continue
+            tkey = str(row.get('id') or row.get('task_id') or f'{kind}:{idx}')
+            v_cnt = int((visits or {}).get(tkey, 0))
+            if cap is not None and v_cnt >= int(cap):
+                continue
+            fam = str(
+                ((row.get('curriculum') or {}).get('rl') or {}).get('family')
+                or row.get('family')
+                or row.get('taskFamily')
+                or row.get('task_family')
+                or btwr.get_episode_family(row)
+                or 'unknown'
+            ).strip()
+            score = 0.0
+            if fam in weak_fams:
+                score += 2.0 * weak_fams[fam]
+            if btwr.BUCKET_B in weak_ms and (btwr.CODEBASE_TOKEN_RE.search(fam) or btwr.CODEBASE_TOKEN_RE.search(tkey)):
+                score += 1.0
+            if btwr.BUCKET_C in weak_ms and (btwr.MULTISTAGE_NAME_RE.search(fam) or btwr.MULTISTAGE_NAME_RE.search(tkey)):
+                score += 1.0
+            if score <= 0.0:
+                continue
+            # Prefer verified sibling tasks (distinct from the exact failed task_id) and lower visit counts.
+            if tkey not in failed_set:
+                score += 0.35
+            score /= (1.0 + 0.5 * v_cnt)
+            scored.append((score, idx, row))
+        if not scored:
+            return None
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        top_band = scored[: min(8, len(scored))]
+        if rng is not None and len(top_band) > 1:
+            weights = [max(1e-6, s) for s, _, _ in top_band]
+            chosen = rng.choices(top_band, weights=weights, k=1)[0]
+            return chosen[1], chosen[2]
+        return top_band[0][1], top_band[0][2]
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            'family_outcomes': {k: list(v[-self.window:]) for k, v in sorted(self.family_outcomes.items())},
+            'mode_outcomes': {k: list(v[-self.window:]) for k, v in sorted(self.mode_outcomes.items())},
+            'recent_failed_ids': list(self.recent_failed_ids[-128:]),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        raw_fam = state.get('family_outcomes')
+        self.family_outcomes = (
+            {str(k): [bool(x) for x in v[-self.window:]] for k, v in raw_fam.items() if isinstance(v, list)}
+            if isinstance(raw_fam, Mapping)
+            else {}
+        )
+        raw_mode = state.get('mode_outcomes')
+        self.mode_outcomes = (
+            {str(k): [bool(x) for x in v[-self.window:]] for k, v in raw_mode.items() if isinstance(v, list)}
+            if isinstance(raw_mode, Mapping)
+            else {}
+        )
+        raw_failed = state.get('recent_failed_ids')
+        self.recent_failed_ids = [str(x) for x in raw_failed[-128:] if x] if isinstance(raw_failed, list) else []
+
+
+def _curriculum_case_view(row: Mapping[str, Any], idx: int, kind: str) -> dict[str, Any]:
+    """Adapt any task row (``evolve_swe``, ``repo_swe``, ``natlang_grpo``, etc.) to ``rl.curriculum`` metadata."""
+    tid = str(row.get('id') or row.get('task_id') or f'{kind}:{idx}')
+    raw_curr = row.get('curriculum') if isinstance(row.get('curriculum'), Mapping) else {}
+    raw_rl = raw_curr.get('rl') if isinstance(raw_curr.get('rl'), Mapping) else {}
+    raw_level = raw_rl.get('level', row.get('difficulty_level', row.get('level', 3)))
+    if isinstance(raw_level, bool):
+        level = 3
+    elif isinstance(raw_level, int) and raw_level >= 0:
+        level = raw_level
+    elif isinstance(raw_level, str):
+        lvl_map = {'easy': 1, 'medium': 3, 'hard': 5}
+        level = lvl_map.get(raw_level.strip().lower(), int(raw_level) if raw_level.strip().isdigit() else 3)
+    else:
+        level = 3
+    family = (
+        raw_rl.get('family')
+        or row.get('family')
+        or row.get('taskFamily')
+        or row.get('task_family')
+        or kind
+    )
+    family_str = str(family).strip() if family is not None and str(family).strip() else kind
+    rl_meta: dict[str, Any] = {'level': level, 'family': family_str}
+    mix_class = raw_rl.get('mix_class')
+    if isinstance(mix_class, str) and mix_class.strip():
+        rl_meta['mix_class'] = mix_class.strip()
+    if raw_rl.get('qualification') is not None:
+        rl_meta['qualification'] = raw_rl['qualification']
+    return {'id': tid, 'family': family_str, 'curriculum': {'rl': rl_meta}}
+
+
 class RubricBatchScheduler:
     """Deterministic weighted scheduler picking ``(rubric_kind, task_row)`` batches for each RL step.
 
-    Co-schedules both sides of any cognitive contrast pair inside the same step batch as separate
-    per-prompt GSPO groups (never mixing advantages across different prompts), enforces optional
-    per-bucket ``bucket_max_epochs`` hard caps (e.g. ``max_epochs=2`` on ``evolve_swe``), and persists
-    cursors, per-task visit counts, pending partners, and RNG state in ``state_dict()`` / ``load_state_dict()``.
+    Governs multi-domain buckets (``evolve_swe``, ``evolve_architect``, ``natlang_grpo``, ``repo_swe``, ...)
+    with ``natlang_neuralese.rl.curriculum`` v2 family-frontier & rotating-breadth scheduling (default-on),
+    live targeted weakness replay (default-on), cognitive-contrast co-scheduling, and per-bucket
+    ``bucket_max_epochs`` hard caps. Seamlessly resumes from both legacy and v2 ``scheduler-state-*.json`` files.
     """
 
     def __init__(
@@ -2250,6 +3015,12 @@ class RubricBatchScheduler:
         seed: int = 101,
         cognitive_contrast_share: float = 0.15,
         bucket_max_epochs: Mapping[str, int | None] | None = None,
+        curriculum_v2: bool = True,
+        curriculum_config: Mapping[str, Any] | None = None,
+        curriculum_round_size: int = 4,
+        weakness_replay: bool = True,
+        weakness_replay_share: float = DEFAULT_WEAKNESS_REPLAY_SHARE,
+        excluded: frozenset[str] = frozenset(),
     ) -> None:
         from natlang_neuralese.rl.cognitive_contrasts import extract_contrast_meta
 
@@ -2263,6 +3034,28 @@ class RubricBatchScheduler:
         self.task_visits: dict[str, dict[str, int]] = {k: {} for k in self.buckets}
         self.cognitive_contrast_share = max(0.0, min(1.0, float(cognitive_contrast_share)))
         self.pending_contrast_partners: list[tuple[str, str]] = []  # [(rubric_kind, partner_task_id)]
+
+        # Curriculum v2 frontier & rotating-breadth state (default-on; --no-curriculum-v2 opts out).
+        self.curriculum_v2 = bool(curriculum_v2)
+        self.curriculum_config: dict[str, Any] = rl_curriculum.policy_options(
+            dict(curriculum_config) if curriculum_config is not None else dict(rl_curriculum.DEFAULT)
+        )
+        self.curriculum_round_size = max(2, int(curriculum_round_size))
+        self.curriculum_stats: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in self.buckets}
+        self._curriculum_queues: dict[str, list[tuple[int, bool]]] = {k: [] for k in self.buckets}
+        self._practice_since_breadth: dict[str, int] = {k: 0 for k in self.buckets}
+        self._curriculum_views: dict[str, list[dict[str, Any]]] = {
+            k: [_curriculum_case_view(row, idx, k) for idx, row in enumerate(rows)]
+            for k, rows in self.buckets.items()
+        }
+
+        # Targeted weakness replay tracker (default-on; --no-weakness-replay opts out).
+        self.excluded: frozenset[str] = frozenset(str(x) for x in excluded if x)
+        self.weakness_replay = bool(weakness_replay)
+        self.weakness_replay_share = max(0.0, min(1.0, float(weakness_replay_share)))
+        self.weakness_tracker = WeaknessReplayTracker(excluded=self.excluded)
+        self.weakness_replay_draws: int = 0
+        self.curriculum_breadth_draws: int = 0
 
         # Index all tasks and contrast partners across buckets.
         self._row_by_id: dict[str, dict[str, Any]] = {}
@@ -2333,18 +3126,187 @@ class RubricBatchScheduler:
         visits = self.task_visits.get(kind) or {}
         return sum(max(0, cap - visits.get(self._task_key(kind, idx, row), 0)) for idx, row in enumerate(pool))
 
-    def _draw_from_bucket(self, kind: str) -> dict[str, Any] | None:
+    def record_step_outcomes(
+        self,
+        episodes: Sequence[Mapping[str, Any]],
+        *,
+        step: int = 0,
+    ) -> dict[str, Any]:
+        """Update Curriculum v2 per-task stats (visit decay, frontiers, spread shift) and weakness replay."""
+        by_bucket_task: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+        for ep in episodes:
+            tid = str(ep.get('task_id') or ep.get('id') or '')
+            if not tid:
+                continue
+            bkind = str(ep.get('rubric_kind') or self._bucket_by_id.get(tid) or 'natlang_grpo')
+            if bkind not in self.buckets:
+                bkind = self._bucket_by_id.get(tid, 'natlang_grpo')
+            if bkind in self.buckets:
+                by_bucket_task.setdefault((bkind, tid), []).append(ep)
+
+        touched_buckets: set[str] = set()
+        for (bkind, tid), eps in by_bucket_task.items():
+            scored = len(eps)
+            if scored <= 0:
+                continue
+            passes = [1.0 if (bool(e.get('passed')) and not bool(e.get('timed_out'))) else 0.0 for e in eps]
+            rewards = [float(e.get('reward') or 0.0) for e in eps]
+            mean_val = sum(passes) / float(scored)
+            has_spread = (0.0 < mean_val < 1.0) or ((max(rewards) - min(rewards)) > 1e-4)
+            bstats = self.curriculum_stats.setdefault(bkind, {})
+            visit_info = rl_curriculum.record_visit(bstats.get(tid), int(step))
+            bstats[tid] = {
+                'task_id': tid,
+                'scored': int(scored),
+                'mean': float(mean_val),
+                'spread': bool(has_spread),
+                'observed_round': int(step),
+                **visit_info,
+            }
+            touched_buckets.add(bkind)
+
+        # Invalidate buffered practice selections so next draw immediately reflects updated family frontiers.
+        # Cursors only advance when rotating-breadth items are actually drawn, so no breadth row is skipped.
+        for bkind in touched_buckets:
+            self._curriculum_queues[bkind] = []
+
+        weak_recorded = self.weakness_tracker.record_episodes(episodes, excluded=self.excluded, step=step)
+        return {
+            'updated_tasks': len(by_bucket_task),
+            'touched_buckets': sorted(touched_buckets),
+            'weakness_episodes_recorded': weak_recorded,
+            'weak_families': self.weakness_tracker.weak_families(),
+        }
+
+    def _refill_curriculum_queue(self, kind: str) -> list[tuple[int, bool]]:
+        pool = self.buckets.get(kind) or []
+        views = self._curriculum_views.get(kind) or []
+        if not pool or not views:
+            return []
+        cap = self.bucket_max_epochs.get(kind)
+        visits = self.task_visits.get(kind) or {}
+        exclude_ids: set[str] = set(self.excluded)
+        eligible_count = 0
+        for idx, row in enumerate(pool):
+            tkey = self._task_key(kind, idx, row)
+            if (cap is not None and visits.get(tkey, 0) >= cap) or rl_curriculum.selection_refusal(views[idx]) is not None:
+                exclude_ids.add(views[idx]['id'])
+            else:
+                eligible_count += 1
+        if eligible_count <= 0:
+            return []
+        round_rows = min(eligible_count, max(1, self.curriculum_round_size))
+        budget = {
+            'rows': round_rows,
+            'offset': int(self.cursors[kind]) % len(pool),
+            'group': 2,
+        }
+        stats_list = list((self.curriculum_stats.get(kind) or {}).values())
+        chosen = rl_curriculum.select_tasks(
+            views,
+            stats_list,
+            budget,
+            curriculum=self.curriculum_config,
+            exclude_ids=exclude_ids or None,
+        )
+        if not chosen:
+            return []
+        b_count = min(
+            len(chosen),
+            max(1, math.ceil(len(chosen) * float(self.curriculum_config['breadth_fraction']))),
+        )
+        split_at = len(chosen) - b_count
+        queue = [(int(item['row']), i >= split_at) for i, item in enumerate(chosen)]
+        self._curriculum_queues[kind] = queue
+        return queue
+
+    def _draw_from_bucket_curriculum_v2(self, kind: str) -> dict[str, Any] | None:
         pool = self.buckets.get(kind) or []
         if not pool:
             return None
         n = len(pool)
-        start = self.cursors[kind] % n
         cap = self.bucket_max_epochs.get(kind)
+        visits = self.task_visits.setdefault(kind, {})
+        breadth_frac = float(self.curriculum_config.get('breadth_fraction', 0.25))
+        practice_before_breadth = max(0, int(round(1.0 / max(1e-6, breadth_frac))) - 1)
+
+        for _attempt in range(2):
+            queue = self._curriculum_queues.get(kind) or []
+            if not queue:
+                queue = self._refill_curriculum_queue(kind)
+            if not queue:
+                return None
+            # Enforce rotating-breadth cadence even when a bucket draws 1-2 tasks per step.
+            pick_pos = 0
+            if self._practice_since_breadth.get(kind, 0) >= practice_before_breadth:
+                for q_idx, (_r_idx, is_b) in enumerate(queue):
+                    if is_b:
+                        pick_pos = q_idx
+                        break
+            while queue:
+                if pick_pos >= len(queue):
+                    pick_pos = 0
+                row_idx, is_breadth = queue.pop(pick_pos)
+                pick_pos = 0
+                if not (0 <= row_idx < n):
+                    continue
+                row = pool[row_idx]
+                tkey = self._task_key(kind, row_idx, row)
+                if cap is not None and visits.get(tkey, 0) >= cap:
+                    continue
+                if cap is not None:
+                    visits[tkey] = visits.get(tkey, 0) + 1
+                if is_breadth:
+                    self.cursors[kind] = (row_idx + 1) % n
+                    self._practice_since_breadth[kind] = 0
+                    self.curriculum_breadth_draws += 1
+                else:
+                    self._practice_since_breadth[kind] = self._practice_since_breadth.get(kind, 0) + 1
+                return row
+        return None
+
+    def _draw_from_bucket(self, kind: str) -> dict[str, Any] | None:
+        pool = self.buckets.get(kind) or []
+        if not pool:
+            return None
+        cap = self.bucket_max_epochs.get(kind)
+        visits = self.task_visits.setdefault(kind, {})
+
+        # Targeted weakness replay (Item 4): prioritize verified sibling tasks in weak families/failure modes.
+        if (
+            self.weakness_replay
+            and self.weakness_replay_share > 0.0
+            and kind in CURRICULUM_V2_BUCKETS
+            and self.weakness_tracker.has_weaknesses()
+            and self.rng.random() < self.weakness_replay_share
+        ):
+            weak_pick = self.weakness_tracker.select_weakness_candidate(
+                pool,
+                kind=kind,
+                excluded=self.excluded,
+                visits=visits,
+                cap=cap,
+                rng=self.rng,
+            )
+            if weak_pick is not None:
+                _w_idx, w_row = weak_pick
+                if self._consume_task_visit(kind, w_row):
+                    self.weakness_replay_draws += 1
+                    return w_row
+
+        # Curriculum v2 frontier & rotating-breadth selector (Item 2; default-on across active buckets).
+        if self.curriculum_v2 and kind in CURRICULUM_V2_BUCKETS:
+            picked = self._draw_from_bucket_curriculum_v2(kind)
+            if picked is not None:
+                return picked
+
+        # Legacy sequential cursor draw (used when --no-curriculum-v2 or non-curriculum buckets).
+        n = len(pool)
+        start = self.cursors[kind] % n
         if cap is None:
             chosen = pool[start]
             self.cursors[kind] = (start + 1) % n
             return chosen
-        visits = self.task_visits.setdefault(kind, {})
         for offset in range(n):
             idx = (start + offset) % n
             row = pool[idx]
@@ -2441,7 +3403,7 @@ class RubricBatchScheduler:
             self.next_batch(int(count))
 
     def state_dict(self, *, step: int = 0) -> dict[str, Any]:
-        """Serialize cursors, epoch visit counts, and exact Python ``random.Random`` state for seamless resume."""
+        """Serialize cursors, Curriculum v2 stats/queues, weakness state, visit counts, and exact RNG state."""
         ver, internal, gauss = self.rng.getstate()
         return {
             'schema': 'natlang.tinker-scheduler-state/1',
@@ -2452,11 +3414,25 @@ class RubricBatchScheduler:
             'task_visits': {k: {str(tk): int(cnt) for tk, cnt in v.items()} for k, v in self.task_visits.items() if v},
             'exhausted_buckets': sorted(self.exhausted_buckets()),
             'pending_contrast_partners': [[k, pid] for k, pid in self.pending_contrast_partners],
+            'curriculum_v2': bool(self.curriculum_v2),
+            'curriculum_stats': {
+                k: {tid: dict(obs) for tid, obs in bstats.items()}
+                for k, bstats in self.curriculum_stats.items()
+                if bstats
+            },
+            'curriculum_queues': {
+                k: [[int(r_idx), bool(is_b)] for r_idx, is_b in q]
+                for k, q in self._curriculum_queues.items()
+                if q
+            },
+            'practice_since_breadth': {k: int(v) for k, v in self._practice_since_breadth.items() if v},
+            'weakness_replay': bool(self.weakness_replay),
+            'weakness_state': self.weakness_tracker.state_dict(),
             'rng_state': [int(ver), [int(x) for x in internal], gauss],
         }
 
     def load_state_dict(self, state: Mapping[str, Any]) -> int:
-        """Restore cursors, per-task epoch visit counts, and exact RNG state saved by ``state_dict()``."""
+        """Restore scheduler state, falling back seamlessly on legacy ``scheduler-state-*.json`` files."""
         if state.get('schema') != 'natlang.tinker-scheduler-state/1':
             raise ValueError(f'Unexpected scheduler state schema: {state.get("schema")!r}')
         saved_cursors = state.get('cursors') or {}
@@ -2478,6 +3454,39 @@ class RubricBatchScheduler:
                 for item in saved_partners
                 if isinstance(item, (list, tuple)) and len(item) == 2 and str(item[1]) in self._row_by_id
             ]
+        # Curriculum v2 state (optional for seamless backward-compatible resume from legacy state files).
+        self.curriculum_stats = {k: {} for k in self.buckets}
+        saved_cstats = state.get('curriculum_stats')
+        if isinstance(saved_cstats, Mapping):
+            for k in self.buckets:
+                raw_cs = saved_cstats.get(k)
+                if isinstance(raw_cs, Mapping):
+                    self.curriculum_stats[k] = {
+                        str(tid): dict(obs) for tid, obs in raw_cs.items() if isinstance(obs, Mapping)
+                    }
+        self._curriculum_queues = {k: [] for k in self.buckets}
+        saved_cqueues = state.get('curriculum_queues')
+        if isinstance(saved_cqueues, Mapping):
+            for k in self.buckets:
+                n = len(self.buckets[k])
+                raw_q = saved_cqueues.get(k)
+                if isinstance(raw_q, list):
+                    self._curriculum_queues[k] = [
+                        (int(item[0]), bool(item[1]))
+                        for item in raw_q
+                        if isinstance(item, (list, tuple)) and len(item) == 2 and 0 <= int(item[0]) < n
+                    ]
+        self._practice_since_breadth = {k: 0 for k in self.buckets}
+        saved_psb = state.get('practice_since_breadth')
+        if isinstance(saved_psb, Mapping):
+            for k in self.buckets:
+                if k in saved_psb:
+                    self._practice_since_breadth[k] = max(0, int(saved_psb[k]))
+        saved_weak = state.get('weakness_state')
+        if isinstance(saved_weak, Mapping):
+            self.weakness_tracker.load_state_dict(saved_weak)
+        else:
+            self.weakness_tracker.load_state_dict({})
         rs = state.get('rng_state')
         if isinstance(rs, (list, tuple)) and len(rs) == 3:
             self.rng.setstate((int(rs[0]), tuple(int(x) for x in rs[1]), rs[2]))
@@ -3675,6 +4684,7 @@ def run_evolve_swe_group(
     concise_all_pass: bool = False,
     budget_exhaustion_penalty: float = 0.10,
     max_model_requests: int = 30,
+    hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
     node_bin: str = 'node',
     evolve_cli_path: str | os.PathLike[str] | None = None,
     subprocess_run_fn: Callable[..., Any] = subprocess.run,
@@ -3702,11 +4712,12 @@ def run_evolve_swe_group(
     gdir.mkdir(parents=True, exist_ok=True)
 
     domain_src = Path(evolve_domain)
+    explicit_custom_domain = (str(evolve_domain) != DEFAULT_EVOLVE_DOMAIN)
     if not domain_src.is_absolute():
         domain_src = (REPO / domain_src).resolve()
     raw_task_sp = task_row.get('evolve_spec') if isinstance(task_row.get('evolve_spec'), Mapping) else task_row
     raw_task_domain = str(raw_task_sp.get('domain') or '').strip()
-    if raw_task_domain:
+    if raw_task_domain and (not explicit_custom_domain or not domain_src.is_dir()):
         cand_dom = (REPO / 'domains' / raw_task_domain).resolve()
         if cand_dom.is_dir() and (cand_dom / 'natlang.json').is_file():
             domain_src = cand_dom
@@ -3780,6 +4791,13 @@ def run_evolve_swe_group(
             delegate_children=bool(getattr(proxy, 'worker_endpoint', None)),
             explicit_child_only=True,
         )
+        if hindsight_hints and hasattr(proxy, 'set_episode_hindsight_hints'):
+            proxy.set_episode_hindsight_hints(
+                ep_key,
+                hindsight_hints,
+                inject_on_retry_only=True,
+                rubric_kind=eff_rubric,
+            )
         _, model_label = proxy.get_sampling_client()
         sub_env = dict(os.environ)
         for strip_key in (
@@ -4199,19 +5217,18 @@ def run_evolve_swe_group(
     return grpo_turns, episodes_out
 
 
-def archive_evolve_opsd_twins(
+def collect_evolve_opsd_twins(
     episodes: Sequence[Mapping[str, Any]],
-    out_path: str | os.PathLike[str],
     *,
     excluded: frozenset[str] = frozenset(),
     step: int = 0,
     checkpoint_path: str | None = None,
-) -> int:
-    """Archive ``natlang.opsd-evolve-twin/1`` pairs whenever an ``evolve_swe`` group has BOTH passing & failing attempts.
+) -> list[dict[str, Any]]:
+    """Build ``natlang.opsd-evolve-twin/1`` pairs whenever an ``evolve_swe``/``evolve_architect`` group has BOTH passing & failing attempts.
 
     Fail-closed against ``excluded``. Answers are strictly withheld; failed student attempts always carry
-    ``verified=False`` and verified passing sibling attempts carry ``verified=True`` so ``LFM3-1.7B`` can
-    distill from them safely.
+    ``verified=False`` and verified passing sibling attempts carry ``verified=True`` (with any privileged hindsight
+    segments stripped) so live OPSD training and ``LFM3-1.7B`` distillation stay strictly zero-leakage.
     """
     import convert_evolve_streams as ces
 
@@ -4228,7 +5245,7 @@ def archive_evolve_opsd_twins(
         gid = str(ep.get('group_id') or '0')
         by_group.setdefault((tid, gid), []).append(ep)
 
-    twins_to_write: list[dict[str, Any]] = []
+    twins_out: list[dict[str, Any]] = []
     for (tid, gid), grp in sorted(by_group.items()):
         passing = [
             ep for ep in grp
@@ -4248,18 +5265,20 @@ def archive_evolve_opsd_twins(
                 -int(e.get('model_calls') or 0),
             ),
         )
-        retry_turns = [
-            {
+        retry_turns = []
+        for idx, t in enumerate(best_pass.get('turns') or ()):
+            clean_prompt, _ = strip_privileged_hindsight_from_messages(list(t.get('prompt') or t.get('messages') or ()))
+            p_tok_ids = t.get('student_prompt_ids') or t.get('prompt_token_ids')
+            retry_turns.append({
                 'turn_index': int(t.get('turn_index', idx)),
                 'invocation_id': str(t.get('invocation_id') or f'inv_{idx}'),
                 'verified': True,
-                'prompt': list(t.get('prompt') or t.get('messages') or ()),
+                'prompt': clean_prompt,
+                'tools': list(t.get('tools') or ()),
                 'target': dict(t.get('target') or {}),
-                **({'prompt_token_ids': list(t['prompt_token_ids'])} if t.get('prompt_token_ids') else {}),
+                **({'prompt_token_ids': list(p_tok_ids)} if p_tok_ids else {}),
                 **({'completion_token_ids': list(t['completion_token_ids'])} if t.get('completion_token_ids') else {}),
-            }
-            for idx, t in enumerate(best_pass.get('turns') or ())
-        ]
+            })
         for fail_ep in failing:
             facts: list[dict[str, str]] = []
             vs = ces._sanitize_diagnostic_text(str(fail_ep.get('verifier_summary') or ''))
@@ -4283,7 +5302,7 @@ def archive_evolve_opsd_twins(
                     'turn_index': int(t.get('turn_index', idx)),
                     'invocation_id': str(t.get('invocation_id') or f'inv_{idx}'),
                     'verified': False,
-                    'prompt': list(t.get('prompt') or t.get('messages') or ()),
+                    'prompt': strip_privileged_hindsight_from_messages(list(t.get('prompt') or t.get('messages') or ()))[0],
                     'target': dict(t.get('target') or {}),
                     **({'prompt_token_ids': list(t['prompt_token_ids'])} if t.get('prompt_token_ids') else {}),
                     **({'completion_token_ids': list(t['completion_token_ids'])} if t.get('completion_token_ids') else {}),
@@ -4300,7 +5319,7 @@ def archive_evolve_opsd_twins(
                 'checkpoint_path': checkpoint_path,
                 'evolve_image': fail_ep.get('evolve_image'),
             })
-            twins_to_write.append({
+            twins_out.append({
                 'schema': 'natlang.opsd-evolve-twin/1',
                 'task_id': tid,
                 'source_group': src_group,
@@ -4315,7 +5334,24 @@ def archive_evolve_opsd_twins(
                 'verified_retry_turns': retry_turns,
                 'provenance': prov,
             })
+    return twins_out
 
+
+def archive_evolve_opsd_twins(
+    episodes: Sequence[Mapping[str, Any]],
+    out_path: str | os.PathLike[str],
+    *,
+    excluded: frozenset[str] = frozenset(),
+    step: int = 0,
+    checkpoint_path: str | None = None,
+) -> int:
+    """Archive ``natlang.opsd-evolve-twin/1`` pairs whenever an ``evolve_swe`` group has BOTH passing & failing attempts."""
+    twins_to_write = collect_evolve_opsd_twins(
+        episodes,
+        excluded=excluded,
+        step=step,
+        checkpoint_path=checkpoint_path,
+    )
     if not twins_to_write:
         return 0
     dest = Path(out_path)
@@ -4324,6 +5360,166 @@ def archive_evolve_opsd_twins(
         for twin in twins_to_write:
             fh.write(json.dumps(twin, ensure_ascii=False) + '\n')
     return len(twins_to_write)
+
+
+def build_opsd_twin_ce_datums(
+    twins: Sequence[Mapping[str, Any]],
+    *,
+    renderer: Any | None = None,
+    tokenizer: Any | None = None,
+    excluded: frozenset[str] = frozenset(),
+    max_datums: int = DEFAULT_OPSD_MAX_DATUMS_PER_STEP,
+    action_weight: float = DEFAULT_OPSD_ACTION_WEIGHT,
+    max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
+    tinker_mod: Any | None = None,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Convert verified passing OPSD retry turns into masked action-NLL Tinker CE datums (Item 3).
+
+    Enforces strict invariants:
+      - Fail-closed held-out exclusion (zero held-out leakage).
+      - Requires ``answers_withheld=True`` on every twin and ``verified=True`` on every retry turn.
+      - NEVER trains CE on ``student_turns`` (``verified=False``).
+      - Reuses ``tinker_segmented_distill.extract_segments_from_trajectory`` to strip reasoning from history
+        and mask out broken edit turns (``include_action_nll=False``).
+      - Applies ``0.0`` CE weight on prompt/history tokens and ``action_weight`` ONLY on verified action tokens.
+    """
+    import tinker_segmented_distill as tsd
+
+    stats: dict[str, Any] = {
+        'twins_in': len(twins),
+        'twins_deduped': 0,
+        'skipped_held': 0,
+        'skipped_answers_not_withheld': 0,
+        'skipped_unverified_turns': 0,
+        'masked_broken_turns': 0,
+        'repair_turns_used': 0,
+        'datums_built': 0,
+    }
+    cap = int(max_datums)
+    base_weight = float(action_weight)
+    if not twins or cap <= 0 or base_weight <= 0.0:
+        return [], stats
+    if tinker_mod is None:
+        import tinker as tinker_mod
+
+    candidate_segments: list[tuple[bool, int, Any, Mapping[str, Any]]] = []
+    seen_retry_keys: set[tuple[str, str]] = set()
+    for twin in twins:
+        if not isinstance(twin, Mapping):
+            continue
+        if twin.get('answers_withheld') is not True:
+            stats['skipped_answers_not_withheld'] += 1
+            continue
+        if row_is_held(twin, excluded) or _evolve_row_is_held(twin, excluded):
+            stats['skipped_held'] += 1
+            continue
+        tid = str(twin.get('task_id') or '')
+        retry_id = str(twin.get('verified_retry_attempt_id') or '')
+        dedup_key = (tid, retry_id)
+        if tid and retry_id and dedup_key in seen_retry_keys:
+            stats['twins_deduped'] += 1
+            continue
+        if tid and retry_id:
+            seen_retry_keys.add(dedup_key)
+
+        raw_retry = list(twin.get('verified_retry_turns') or ())
+        verified_turns: list[dict[str, Any]] = []
+        for rt in raw_retry:
+            if not isinstance(rt, Mapping) or rt.get('verified') is not True:
+                stats['skipped_unverified_turns'] += 1
+                continue
+            clean_msgs, _ = strip_privileged_hindsight_from_messages(list(rt.get('prompt') or rt.get('messages') or ()))
+            verified_turns.append({
+                'invocation_role': 'root',
+                'actor_role': 'inkling',
+                'is_decision_score': False,
+                'truncated': False,
+                'messages': clean_msgs,
+                'tools': list(rt.get('tools') or ()),
+                'target': dict(rt.get('target') or {}),
+                'prompt_token_ids': rt.get('prompt_token_ids'),
+                'completion_token_ids': rt.get('completion_token_ids'),
+            })
+        if not verified_turns:
+            continue
+
+        ep_for_seg = {
+            'schema': 'natlang.rollout/1',
+            'id': retry_id or tid or 'opsd_retry',
+            'task_id': tid,
+            'source_group': twin.get('source_group'),
+            'split': twin.get('split', 'train'),
+            'passed': True,
+            'timed_out': False,
+            'reward': 1.0,
+            'turns': verified_turns,
+        }
+        segments = tsd.extract_segments_from_trajectory(ep_for_seg, min_val_score=0.0, excluded=excluded)
+        for seg in segments:
+            if not seg.include_action_nll:
+                stats['masked_broken_turns'] += 1
+                continue
+            src_turn = verified_turns[seg.turn_index] if 0 <= seg.turn_index < len(verified_turns) else {}
+            candidate_segments.append((bool(seg.is_repair_turn), int(seg.turn_index), seg, src_turn))
+
+    # Prioritize verified repair turns first, then later decisive turns, bounded by max_datums.
+    candidate_segments.sort(key=lambda item: (not item[0], -item[1]))
+
+    ce_specs: list[dict[str, Any]] = []
+    for is_repair, _t_idx, seg, src_turn in candidate_segments:
+        if len(ce_specs) >= cap:
+            break
+        prompt_ids: list[int] = []
+        action_ids: list[int] = []
+        if renderer is not None:
+            try:
+                from tml_renderers import chat as tr_chat, tinker as tr_tinker
+                from tinker_natlang import _normalize_target_message
+
+                _, p_ids, _ = render_oai_request_to_inkling(seg.history_messages, seg.tools or None, renderer)
+                norm_msgs = [_normalize_message_for_renderer(m) for m in seg.history_messages]
+                norm_msgs.append(_normalize_target_message(seg.teacher_action))
+                full_ml = tr_chat.MessageList.from_openai_chat_dicts(norm_msgs, tools=list(seg.tools) or None)
+                ex = renderer.render_for_sft(full_ml)[-1]
+                mi_full, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(ex)
+                full_ids = [int(t) for ch in mi_full.chunks for t in ch.tokens]
+                if full_ids[:len(p_ids)] == p_ids and len(full_ids) > len(p_ids):
+                    prompt_ids = p_ids
+                    action_ids = full_ids[len(p_ids):]
+            except Exception:
+                prompt_ids, action_ids = [], []
+        if (not prompt_ids or not action_ids) and tokenizer is not None and hasattr(tokenizer, 'encode'):
+            try:
+                prompt_ids, action_ids, _ = tsd.render_segment_prompt_and_action(seg, renderer=None, tokenizer=tokenizer)
+            except Exception:
+                prompt_ids, action_ids = [], []
+        if (not prompt_ids or not action_ids):
+            raw_p = src_turn.get('prompt_token_ids')
+            raw_c = src_turn.get('completion_token_ids')
+            if isinstance(raw_p, list) and raw_p and isinstance(raw_c, list) and raw_c:
+                prompt_ids = [int(x) for x in raw_p]
+                action_ids = [int(x) for x in raw_c]
+
+        if not prompt_ids or not action_ids:
+            continue
+        full = prompt_ids + action_ids
+        if len(full) < 2 or len(full) > int(max_seq_len):
+            continue
+        n_zero = max(0, len(prompt_ids) - 1)
+        eff_weight = base_weight * (1.25 if is_repair else 1.0)
+        weights = [0.0] * n_zero + [float(eff_weight)] * len(action_ids)
+        ce_specs.append({
+            'input_ids': full[:-1],
+            'target_ids': full[1:],
+            'weights': weights,
+            'role': 'opsd_verified_action_nll',
+        })
+        if is_repair:
+            stats['repair_turns_used'] += 1
+
+    _, ce_datums = tsd.specs_to_tinker_datums([], ce_specs, tinker_mod)
+    stats['datums_built'] = len(ce_datums)
+    return ce_datums, stats
 
 
 def run_task_group(
@@ -4366,6 +5562,7 @@ def run_task_group(
     evolve_compile_site_url: str | None = None,
     verified_kb_out: Path | None = None,
     excluded: frozenset[str] = frozenset(),
+    hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
     evolve_cli_path: str | os.PathLike[str] | None = None,
     evolve_subprocess_fn: Callable[..., Any] = subprocess.run,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -4402,6 +5599,7 @@ def run_task_group(
             concise_all_pass=concise_all_pass,
             budget_exhaustion_penalty=budget_exhaustion_penalty,
             max_model_requests=max_model_requests,
+            hindsight_hints=hindsight_hints,
             evolve_cli_path=evolve_cli_path,
             subprocess_run_fn=evolve_subprocess_fn,
         )
@@ -4488,6 +5686,13 @@ def run_task_group(
     def _run_one(entry: dict[str, Any]) -> tuple[str, int]:
         ep_key = f"{group_id}_{entry['key']}"
         proxy.configure_episode(ep_key, delegate_children=delegate_children)
+        if hindsight_hints and hasattr(proxy, 'set_episode_hindsight_hints'):
+            proxy.set_episode_hindsight_hints(
+                ep_key,
+                hindsight_hints,
+                inject_on_retry_only=True,
+                rubric_kind=rubric_kind,
+            )
         entry = dict(entry)
         entry.update(prompt_rendering='full', context_tokens=60000, request_retries=req_retries)
         if not bool(getattr(proxy, 'score_prompt_logprobs', False)):
@@ -4812,17 +6017,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Opt-out: allow client request max_tokens to exceed --max-tokens-per-call (default: capped)')
     p.add_argument('--seed', type=int, default=101)
 
-    # Reward shaping (default-safe opt-in with explicit opt-out switches)
+    # Reward shaping (default-on with explicit opt-out switches)
     p.add_argument('--reward-mode', default='bounded-graded', choices=('bounded-graded', 'binary'))
     p.add_argument('--max-partial-credit', type=float, default=0.4)
-    p.add_argument('--concise-pass-bonus', type=float, default=0.0,
-                   help='Pass-only tie-breaker bonus for fewer calls & completion tokens (e.g. 0.05; 0.0 opts out)')
+    p.add_argument('--concise-pass-bonus', type=float, default=0.05,
+                   help='Pass-only tie-breaker bonus for fewer calls & completion tokens (default 0.05; 0.0 or --no-concise-pass-bonus opts out)')
     p.add_argument('--no-concise-pass-bonus', action='store_true', default=False,
                    help='Explicit opt-out switch forcing concise-pass-bonus to 0.0')
     p.add_argument('--concise-all-pass', action='store_true', default=False,
                    help='Opt-in to apply concise pass bonus on all-pass groups (default: mixed pass+fail groups only)')
-    p.add_argument('--idiomatic-bonus', type=float, default=0.0,
-                   help='Pass-only capped bonus for idiomatic Natlang / Neuralese / sub-call usage (e.g. 0.05; 0.0 opts out)')
+    p.add_argument('--idiomatic-bonus', type=float, default=0.05,
+                   help='Pass-only capped bonus for idiomatic Natlang / Neuralese / sub-call usage (default 0.05; 0.0 or --no-idiomatic-bonus opts out)')
     p.add_argument('--no-idiomatic-bonus', action='store_true', default=False,
                    help='Explicit opt-out switch forcing idiomatic-bonus to 0.0')
     p.add_argument('--budget-exhaustion-penalty', type=float, default=0.10,
@@ -4860,9 +6065,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         'merged with held-v2/v3/v4 manifests)')
     p.add_argument('--evolve-architect-rounds', type=int, default=1,
                    help='Architect rounds per attempt in evolve_architect end-to-end RL (default 1)')
-    p.add_argument('--evolve-transfer-pairs', action='store_true', default=False,
+    p.add_argument('--evolve-transfer-pairs', action=argparse.BooleanOptionalAction, default=True,
                    help='Pair each evolve_architect task with a same-tag sibling task in the same '
-                        'isolated domain copy to measure and reward cross-task KB/codebase transfer')
+                        'isolated domain copy to measure and reward cross-task KB/codebase transfer '
+                        '(default: on; --no-evolve-transfer-pairs opts out)')
     p.add_argument('--evolve-weights', default=None,
                    help='Optional program weights / LoRA / soft-state directory passed via --weights to evolve run')
     p.add_argument('--evolve-compile-site-url', default=None,
@@ -4879,8 +6085,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         f'(default {DEFAULT_EVOLVE_MAX_EPOCHS}; 0 disables)')
     p.add_argument('--cognitive-contrast-share', type=float, default=0.15,
                    help='Share of natlang_grpo draws sourced from --cognitive-tasks when provided (default 0.15; 0.0 opts out)')
-    p.add_argument('--include-memetic-tasks', action='store_true', default=False,
-                   help='Include default registry memetic counterfactual tasks when counterfactual_lift is active')
+    p.add_argument('--include-memetic-tasks', action=argparse.BooleanOptionalAction, default=True,
+                   help='Include default registry memetic counterfactual tasks when counterfactual_lift is active '
+                        '(default: on, auto-skips if registry file absent; --no-include-memetic-tasks opts out)')
     p.add_argument('--native-state-endpoint', default=None,
                    help='Explicit local native-state server root URL (Python native, SGLang, or llama-server) for '
                         '/v1/neuralese/* reverse-proxy forwarding and memetic guidance binding')
@@ -4904,10 +6111,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Optional OpenAI-compat URL for local LFM3-1.7B child delegation worker')
     p.add_argument('--worker-model-id', default=None,
                    help='Optional model ID sent to --worker-endpoint for child calls')
-    p.add_argument('--worker-fallback-to-inkling', action='store_true', default=False,
-                   help='Fall back to Inkling if --worker-endpoint errors on a delegated child call')
-    p.add_argument('--joint-selfplay-ratio', type=float, default=0.0,
-                   help='Fraction [0..1] of program_authoring/delegation groups run as joint Inkling->Inkling self-play (default 0.0; Stage 3 uses 0.5)')
+    p.add_argument('--worker-fallback-to-inkling', action=argparse.BooleanOptionalAction, default=True,
+                   help='Fall back to Inkling if --worker-endpoint errors on a delegated child call '
+                        '(default: on; --no-worker-fallback-to-inkling opts out)')
+    p.add_argument('--joint-selfplay-ratio', type=float, default=None,
+                   help='Fraction [0..1] of program_authoring/delegation groups run as joint Inkling->Inkling self-play '
+                        '(default: auto 0.5 when program_authoring/delegation_steering active and --worker-endpoint unset; '
+                        '0 opts out)')
     p.add_argument('--joint-supervisor-grad-share', type=float, default=0.5,
                    help='Target gradient mass share for supervisor vs. executor turns in joint self-play episodes (default 0.5)')
     p.add_argument('--kb-consumer-endpoint', default=None,
@@ -4927,6 +6137,30 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--no-score-decisions', action='store_true', default=False,
                    help='Opt-out of Tinker compute_logprobs continuation scoring on /v1/natlang/score (enabled by default)')
 
+    # Integrated RL superpowers (DEFAULT-ON with explicit --no-* opt-outs)
+    p.add_argument('--curriculum-v2', action=argparse.BooleanOptionalAction, default=True,
+                   help='Use Curriculum v2 family-frontier & rotating-breadth task selection across active buckets '
+                        '(default: on; --no-curriculum-v2 opts out)')
+    p.add_argument('--train-opsd-twins', action=argparse.BooleanOptionalAction, default=True,
+                   help='Fold verified passing OPSD retry turns (answers_withheld=True, verified=True) into each step '
+                        'as masked action-NLL Tinker CE datums (default: on; --no-train-opsd-twins opts out)')
+    p.add_argument('--opsd-max-datums-per-step', type=int, default=DEFAULT_OPSD_MAX_DATUMS_PER_STEP,
+                   help=f'Max live OPSD masked action-NLL CE datums folded per RL step '
+                        f'(default {DEFAULT_OPSD_MAX_DATUMS_PER_STEP}; 0 disables)')
+    p.add_argument('--opsd-action-weight', type=float, default=DEFAULT_OPSD_ACTION_WEIGHT,
+                   help=f'Per-token CE weight applied to verified OPSD retry action tokens '
+                        f'(default {DEFAULT_OPSD_ACTION_WEIGHT}; 0.0 disables)')
+    p.add_argument('--hindsight-hints', action=argparse.BooleanOptionalAction, default=True,
+                   help='Extract concise answer-withheld procedural hints from recently solved same-family tasks '
+                        'and inject them as privileged guidance on teacher/architect retries, stripped on student '
+                        'scoring (default: on; --no-hindsight-hints opts out)')
+    p.add_argument('--weakness-replay', action=argparse.BooleanOptionalAction, default=True,
+                   help='Track failing families/failure modes from recorded rollouts and prioritize verified sibling '
+                        'tasks & targeted weakness cases (default: on; --no-weakness-replay opts out)')
+    p.add_argument('--weakness-replay-share', type=float, default=DEFAULT_WEAKNESS_REPLAY_SHARE,
+                   help=f'Share of bucket draws prioritized for active failing families/weakness modes '
+                        f'(default {DEFAULT_WEAKNESS_REPLAY_SHARE}; 0.0 opts out)')
+
     args = p.parse_args(argv)
     if args.no_concise_pass_bonus:
         args.concise_pass_bonus = 0.0
@@ -4940,6 +6174,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--idiomatic-bonus must be >= 0')
     if float(args.budget_exhaustion_penalty) < 0.0:
         p.error('--budget-exhaustion-penalty must be >= 0')
+    # Validate --rubric-mix and resolve auto defaults (balanced specialized pools, joint self-play ratio).
+    resolved_mix = resolve_rubric_mix(args)
+    args.joint_selfplay_ratio = resolve_joint_selfplay_ratio(args, resolved_mix)
     if not (0.0 <= float(args.joint_selfplay_ratio) <= 1.0):
         p.error('--joint-selfplay-ratio must be in [0, 1]')
     if not (0.05 <= float(args.joint_supervisor_grad_share) <= 0.95):
@@ -4948,17 +6185,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--evolve-max-seconds must be > 0')
     if int(args.max_epochs) < 0:
         p.error('--max-epochs must be >= 0')
+    if int(args.opsd_max_datums_per_step) < 0:
+        p.error('--opsd-max-datums-per-step must be >= 0')
+    if not math.isfinite(float(args.opsd_action_weight)) or not (0.0 <= float(args.opsd_action_weight) <= 2.0):
+        p.error('--opsd-action-weight must be finite and in [0, 2]')
+    if not math.isfinite(float(args.weakness_replay_share)) or not (0.0 <= float(args.weakness_replay_share) <= 1.0):
+        p.error('--weakness-replay-share must be finite and in [0, 1]')
     try:
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
     except ValueError as exc:
         p.error(str(exc))
-    # Validate --rubric-mix and mutually exclusive native-state flags eagerly at parse time.
-    parsed_mix = parse_rubric_mix(args.rubric_mix)
     if args.memetic_llama_model and args.memetic_student_checkpoint:
         p.error('Specify at most one of --memetic-llama-model or --memetic-student-checkpoint')
     if args.native_state_endpoint and (args.memetic_llama_model or args.memetic_student_checkpoint):
         p.error('Do not combine --native-state-endpoint with --memetic-llama-model or --memetic-student-checkpoint')
-    _ = parsed_mix
     return args
 
 
@@ -5187,9 +6427,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         auto_resume=bool(getattr(args, 'auto_resume', True)),
     )
 
-    rubric_mix = parse_rubric_mix(args.rubric_mix)
-    if not rubric_mix and args.evolve_tasks:
-        rubric_mix = {'evolve_swe': 1.0}
+    rubric_mix = resolve_rubric_mix(args)
+    args.joint_selfplay_ratio = resolve_joint_selfplay_ratio(args, rubric_mix)
     validate_memetic_native_state_args(args, rubric_mix)
     needs_base_pool = (not rubric_mix) or any(
         k not in ('evolve_swe', 'evolve_architect') and float(w) > 0.0
@@ -5245,7 +6484,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if rubric_mix.get('counterfactual_lift', 0.0) > 0.0 and args.include_memetic_tasks:
         import grpo as grpo_mod
 
-        mem_path = grpo_mod.default_memetic_tasks()
+        try:
+            mem_path = grpo_mod.default_memetic_tasks()
+        except Exception:
+            mem_path = None
         if mem_path and Path(mem_path).is_file():
             lib_extra.extend(
                 load_extra_rubric_tasks([mem_path], excluded=excluded, rubric_kind='counterfactual_lift', seed=int(args.seed) + 5)
@@ -5272,7 +6514,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         seed=int(args.seed),
         cognitive_contrast_share=float(getattr(args, 'cognitive_contrast_share', 0.15)),
         bucket_max_epochs=bucket_max_epochs,
+        curriculum_v2=bool(getattr(args, 'curriculum_v2', True)),
+        curriculum_round_size=max(4, int(args.tasks_per_step)),
+        weakness_replay=bool(getattr(args, 'weakness_replay', True)),
+        weakness_replay_share=float(getattr(args, 'weakness_replay_share', DEFAULT_WEAKNESS_REPLAY_SHARE)),
+        excluded=excluded,
     )
+    hindsight_bank = HindsightHintBank(excluded=excluded)
+    recorded_rollouts_path = work / 'recorded-rollouts.jsonl'
+    if recorded_rollouts_path.is_file():
+        if bool(getattr(args, 'weakness_replay', True)):
+            scheduler.weakness_tracker.load_from_recorded_rollouts(recorded_rollouts_path, excluded=excluded)
+        if bool(getattr(args, 'hindsight_hints', True)):
+            hindsight_bank.load_from_recorded_rollouts(recorded_rollouts_path, excluded=excluded)
     explicit_sched = Path(args.scheduler_state) if getattr(args, 'scheduler_state', None) else None
     step_sched_path = work / f'scheduler-state-{int(args.start_step):06d}.json'
     latest_sched_path = work / 'scheduler-state.json'
@@ -5337,6 +6591,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             'bucket_sizes': {k: len(v) for k, v in buckets.items()},
             'auto_resume': auto_resume_info,
             'scheduler_resumed_from': scheduler_resumed_from,
+            'curriculum_v2': bool(getattr(args, 'curriculum_v2', True)),
+            'train_opsd_twins': bool(getattr(args, 'train_opsd_twins', True)),
+            'opsd_max_datums_per_step': int(getattr(args, 'opsd_max_datums_per_step', DEFAULT_OPSD_MAX_DATUMS_PER_STEP)),
+            'opsd_action_weight': float(getattr(args, 'opsd_action_weight', DEFAULT_OPSD_ACTION_WEIGHT)),
+            'hindsight_hints': bool(getattr(args, 'hindsight_hints', True)),
+            'hindsight_hints_bootstrapped': int(hindsight_bank.total_hints()),
+            'weakness_replay': bool(getattr(args, 'weakness_replay', True)),
+            'weakness_replay_share': float(getattr(args, 'weakness_replay_share', DEFAULT_WEAKNESS_REPLAY_SHARE)),
             'concise_pass_bonus': float(args.concise_pass_bonus),
             'idiomatic_bonus': float(args.idiomatic_bonus),
             'budget_exhaustion_penalty': float(args.budget_exhaustion_penalty),
@@ -5512,6 +6774,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 idx, (r_kind, trow) = idx_item
                 gid = f's{step:04d}-t{idx:02d}'
                 assert proxy is not None
+                task_hindsight_hints = (
+                    hindsight_bank.hints_for_task(trow, excluded=excluded)
+                    if bool(getattr(args, 'hindsight_hints', True))
+                    else None
+                )
                 return run_task_group(
                     trow,
                     group_id=gid,
@@ -5549,13 +6816,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                             evolve_extra,
                             seed=int(args.seed) + step * 31 + idx,
                         )
-                        if (bool(getattr(args, 'evolve_transfer_pairs', False)) and r_kind == 'evolve_architect')
+                        if (bool(getattr(args, 'evolve_transfer_pairs', True)) and r_kind == 'evolve_architect')
                         else None
                     ),
                     evolve_weights=getattr(args, 'evolve_weights', None),
                     evolve_compile_site_url=getattr(args, 'evolve_compile_site_url', None),
                     verified_kb_out=(work / 'evolved-kb' / 'verified_admitted_kb.jsonl'),
                     excluded=excluded,
+                    hindsight_hints=task_hindsight_hints,
                 )
 
             task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
@@ -5672,14 +6940,41 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     idiomatic_signals=ep.get('idiomatic_signals'),
                 )
 
-            step_evolve_twins = archive_evolve_opsd_twins(
+            step_twins_list = collect_evolve_opsd_twins(
                 all_eps,
-                evolve_opsd_twins_path,
                 excluded=excluded,
                 step=step,
                 checkpoint_path=cur_sampler_path,
             )
+            step_evolve_twins = len(step_twins_list)
+            if step_twins_list:
+                evolve_opsd_twins_path.parent.mkdir(parents=True, exist_ok=True)
+                with evolve_opsd_twins_path.open('a', encoding='utf-8', newline='\n') as fh:
+                    for tw in step_twins_list:
+                        fh.write(json.dumps(tw, ensure_ascii=False) + '\n')
             evolve_opsd_twins_total += step_evolve_twins
+
+            opsd_ce_datums: list[Any] = []
+            opsd_ce_stats: dict[str, Any] = {'datums_built': 0}
+            if bool(getattr(args, 'train_opsd_twins', True)) and step_twins_list:
+                opsd_ce_datums, opsd_ce_stats = build_opsd_twin_ce_datums(
+                    step_twins_list,
+                    renderer=renderer,
+                    tokenizer=tokenizer,
+                    excluded=excluded,
+                    max_datums=int(getattr(args, 'opsd_max_datums_per_step', DEFAULT_OPSD_MAX_DATUMS_PER_STEP)),
+                    action_weight=float(getattr(args, 'opsd_action_weight', DEFAULT_OPSD_ACTION_WEIGHT)),
+                    max_seq_len=DEFAULT_MAX_SEQ_LEN,
+                    tinker_mod=tinker,
+                )
+
+            # Update Curriculum v2 frontiers/visit decay, weakness replay tracker, and hindsight hint bank.
+            outcome_sched_summary = scheduler.record_step_outcomes(all_eps, step=step)
+            hindsight_added = (
+                hindsight_bank.record_episodes(all_eps, excluded=excluded, step=step)
+                if bool(getattr(args, 'hindsight_hints', True))
+                else 0
+            )
 
             datums, stats = build_grpo_datums(
                 all_turns,
@@ -5696,9 +6991,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
             fb_metrics: dict[str, Any] = {}
             updated = False
-            if datums:
+            if datums or opsd_ce_datums:
                 chunks = _chunk_datums_for_fb(
                     datums,
+                    max_datums=int(getattr(args, 'fb_chunk_datums', 24)),
+                    max_tokens=int(getattr(args, 'fb_chunk_tokens', 200000)),
+                )
+                aux_ce_chunks = _chunk_datums_for_fb(
+                    opsd_ce_datums,
                     max_datums=int(getattr(args, 'fb_chunk_datums', 24)),
                     max_tokens=int(getattr(args, 'fb_chunk_tokens', 200000)),
                 )
@@ -5733,6 +7033,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         grad_clip_norm=float(args.grad_clip_norm),
                     ),
                     step=step,
+                    aux_ce_chunks=aux_ce_chunks,
                     timeout_s=train_timeout_s,
                     recover_tc_fn=recover_tc_fn,
                 )
@@ -5815,10 +7116,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'mean_budget_exhaustion_penalty': round(
                     sum(float(e.get('budget_exhaustion_penalty') or 0.0) for e in all_eps) / n_eps, 5
                 ),
+                'worker_fallback_count': proxy.consume_worker_fallback_count(),
                 'mean_calls': round(sum(int(e.get('model_calls') or 0) for e in all_eps) / n_eps, 2),
                 'mean_completion_tokens': round(sum(int(e.get('completion_tokens') or 0) for e in all_eps) / n_eps, 1),
                 'worker_calls': sum(int(e.get('worker_calls') or 0) for e in all_eps),
                 'turns_trained': len(datums),
+                'opsd_ce_datums_trained': len(opsd_ce_datums),
+                'opsd_ce_stats': opsd_ce_stats,
+                'hindsight_hints_added': int(hindsight_added),
+                'hindsight_hints_bank_size': int(hindsight_bank.total_hints()),
+                'weakness_replay_draws_total': int(scheduler.weakness_replay_draws),
+                'weak_families_count': len(outcome_sched_summary.get('weak_families') or {}),
+                'curriculum_breadth_draws_total': int(scheduler.curriculum_breadth_draws),
                 'groups_with_spread': stats.get('groups_with_spread', 0),
                 'recorded_total': recorder.written,
                 'evolve_opsd_twins_step': step_evolve_twins,

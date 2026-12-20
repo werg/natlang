@@ -782,3 +782,210 @@ export async function probeLocalWeaknesses(
     boundaryInputs,
   };
 }
+
+export type CausalCulpritKind = 'action' | 'turn' | 'procedure' | 'milestone' | 'kb';
+
+export type CausalCulpritEntry = {
+  rank: number;
+  kind: CausalCulpritKind;
+  label: string;
+  turnIndex?: number;
+  detail: string;
+  score: number;
+};
+
+export type FailedAttemptCausalInput = {
+  taskId?: string;
+  actions?: readonly unknown[];
+  trajectory?: readonly Record<string, unknown>[];
+  executionGraph?: readonly Record<string, unknown>[];
+  calledProcedures?: readonly string[];
+  appliedKbIds?: readonly string[];
+  milestones?: readonly { name?: string; status?: string; detail?: string }[];
+  traceSummary?: string;
+  failureMode?: string;
+  verifierSummary?: string;
+  verifierStderr?: string;
+  maxCulprits?: number;
+};
+
+export type FailedAttemptCausalSummary = {
+  schema: 'natlang.attempt-causal-attribution/v1';
+  culprits: CausalCulpritEntry[];
+  firstFailureTurn?: number;
+  failedActionCount: number;
+  totalActionCount: number;
+  summary: string;
+};
+
+function compactDiagLine(raw: unknown, maxChars = 160): string {
+  const s = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  return s.length <= maxChars ? s : `${s.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Zero-throw, zero-LLM-cost causal culprit attribution for a single failed evolution attempt.
+ *
+ * Inspects failing actions, trajectory turns/tool errors, called procedures, unreached milestones,
+ * and injected KB records to produce a compact ranked culprit summary for the Architect's diagnosis prompt.
+ */
+export function attributeFailedAttemptCausal(input: FailedAttemptCausalInput): FailedAttemptCausalSummary {
+  try {
+    const actions = Array.isArray(input.actions) ? input.actions : [];
+    const trajectory = Array.isArray(input.trajectory) ? input.trajectory : [];
+    const milestones = Array.isArray(input.milestones) ? input.milestones : [];
+    const maxCulprits = Math.max(1, Math.min(8, Math.floor(input.maxCulprits ?? 5)));
+
+    const rawCulprits: Array<Omit<CausalCulpritEntry, 'rank'>> = [];
+    let failedActionCount = 0;
+    let firstFailureTurn: number | undefined;
+    const repeatedToolFailures = new Map<string, number>();
+
+    for (let i = 0; i < actions.length; i++) {
+      const item = actions[i];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { tool?: unknown; ok?: unknown; args?: unknown };
+      if (rec.ok !== false) continue;
+      failedActionCount += 1;
+      const tool = typeof rec.tool === 'string' && rec.tool ? rec.tool : 'action';
+      const argsObj = rec.args && typeof rec.args === 'object' ? (rec.args as Record<string, unknown>) : {};
+      const cmdOrPath =
+        typeof argsObj.command === 'string'
+          ? compactDiagLine(argsObj.command, 80)
+          : typeof argsObj.relPath === 'string'
+            ? compactDiagLine(argsObj.relPath, 80)
+            : '';
+      const errDetail =
+        typeof argsObj.error === 'string'
+          ? compactDiagLine(argsObj.error, 140)
+          : typeof argsObj.stderr === 'string'
+            ? compactDiagLine(argsObj.stderr, 140)
+            : typeof argsObj.exitCode === 'number'
+              ? `exitCode=${argsObj.exitCode}`
+              : 'failed';
+      const key = `${tool}:${cmdOrPath || errDetail.slice(0, 40)}`;
+      const count = (repeatedToolFailures.get(key) ?? 0) + 1;
+      repeatedToolFailures.set(key, count);
+      const isFirst = failedActionCount === 1;
+      const isEvalErr = tool === 'eval';
+      const score = Number(((isFirst ? 0.95 : 0.7) + (isEvalErr ? 0.15 : 0) + Math.min(0.3, (count - 1) * 0.15)).toFixed(3));
+      const detail = [cmdOrPath ? `target=${cmdOrPath}` : '', errDetail, count > 1 ? `(${count}x)` : '']
+        .filter(Boolean)
+        .join(' | ');
+      rawCulprits.push({
+        kind: 'action',
+        label: `${tool}#${i + 1}`,
+        turnIndex: i + 1,
+        detail: compactDiagLine(detail, 170),
+        score,
+      });
+    }
+
+    for (let t = 0; t < trajectory.length; t++) {
+      const turn = trajectory[t];
+      if (!turn || typeof turn !== 'object') continue;
+      const ctx = Array.isArray(turn.context) ? (turn.context as Array<{ role?: string; content?: unknown }>) : [];
+      const assistant = turn.assistant as { calls?: Array<{ tool?: string; arguments?: unknown }> } | undefined;
+      const toolNames = Array.isArray(assistant?.calls)
+        ? assistant!.calls.map((c) => (typeof c?.tool === 'string' ? c.tool : '')).filter(Boolean)
+        : [];
+      for (const msg of ctx) {
+        if (!msg || msg.role !== 'tool') continue;
+        const text = typeof msg.content === 'string' ? msg.content : '';
+        if (!text) continue;
+        if (/(?:Error:|exitCode["']?\s*[:=]\s*[1-9]|unbound-name|typescript-syntax|Loop detected|blocked|ENOENT|Permission denied)/i.test(text)) {
+          if (firstFailureTurn === undefined) firstFailureTurn = t + 1;
+          rawCulprits.push({
+            kind: 'turn',
+            label: `turn ${t + 1}${toolNames.length ? ` (${toolNames.slice(0, 2).join(',')})` : ''}`,
+            turnIndex: t + 1,
+            detail: compactDiagLine(text, 160),
+            score: t === 0 ? 0.85 : 0.75,
+          });
+          break;
+        }
+      }
+    }
+
+    if (firstFailureTurn === undefined && failedActionCount > 0) {
+      const firstFailIdx = actions.findIndex((a) => Boolean(a && typeof a === 'object' && (a as { ok?: unknown }).ok === false));
+      if (firstFailIdx >= 0) firstFailureTurn = firstFailIdx + 1;
+    }
+
+    for (const m of milestones) {
+      if (m && typeof m.name === 'string' && m.status && m.status !== 'reached') {
+        rawCulprits.push({
+          kind: 'milestone',
+          label: `milestone:${m.name}`,
+          detail: `status=${m.status}${m.detail ? ` (${compactDiagLine(m.detail, 100)})` : ''}`,
+          score: 0.65,
+        });
+      }
+    }
+
+    if (input.calledProcedures?.length) {
+      rawCulprits.push({
+        kind: 'procedure',
+        label: `procedures(${input.calledProcedures.slice(0, 4).join(', ')})`,
+        detail: `Invoked during failing attempt (${input.calledProcedures.length} total)`,
+        score: 0.55,
+      });
+    }
+
+    if (input.appliedKbIds?.length) {
+      rawCulprits.push({
+        kind: 'kb',
+        label: `kb(${input.appliedKbIds.slice(0, 4).join(', ')})`,
+        detail: 'Injected KB records did not prevent failure; inspect/refine if incomplete or misleading',
+        score: 0.5,
+      });
+    }
+
+    if (rawCulprits.length === 0 && (input.failureMode || input.verifierSummary || input.verifierStderr)) {
+      rawCulprits.push({
+        kind: 'turn',
+        label: 'attempt-outcome',
+        detail: compactDiagLine(input.failureMode || input.verifierStderr || input.verifierSummary || 'failed attempt', 170),
+        score: 0.6,
+      });
+    }
+
+    // Deduplicate by (kind, label, detail prefix) and keep top-ranked culprits.
+    const seen = new Set<string>();
+    const ranked = rawCulprits
+      .sort((a, b) => b.score - a.score || (a.turnIndex ?? 999) - (b.turnIndex ?? 999) || a.label.localeCompare(b.label))
+      .filter((c) => {
+        const key = `${c.kind}:${c.label}:${c.detail.slice(0, 48)}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .slice(0, maxCulprits)
+      .map((c, idx) => ({ rank: idx + 1, ...c }));
+
+    const header =
+      `Causal culprit attribution (${failedActionCount}/${actions.length} failed actions` +
+      `${firstFailureTurn !== undefined ? `, first failure at step/turn ${firstFailureTurn}` : ''}):`;
+    const lines = ranked.map(
+      (c) => `  ${c.rank}. [${c.kind}] ${c.label}: ${c.detail}`,
+    );
+    const summary = lines.length ? `${header}\n${lines.join('\n')}` : `${header} no failing actions recorded.`;
+
+    return {
+      schema: 'natlang.attempt-causal-attribution/v1',
+      culprits: ranked,
+      ...(firstFailureTurn !== undefined ? { firstFailureTurn } : {}),
+      failedActionCount,
+      totalActionCount: actions.length,
+      summary: summary.slice(0, 900),
+    };
+  } catch {
+    return {
+      schema: 'natlang.attempt-causal-attribution/v1',
+      culprits: [],
+      failedActionCount: 0,
+      totalActionCount: 0,
+      summary: 'Causal culprit attribution unavailable for this attempt.',
+    };
+  }
+}

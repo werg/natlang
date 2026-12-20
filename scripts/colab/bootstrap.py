@@ -200,6 +200,30 @@ def detect_bootstrap_mode(mode: str = 'auto') -> str:
     return 'gpu'
 
 
+# Differentiable FLA / causal-conv1d / Liger kernels for Colab A100 T2 compiler training
+# (installed with --no-build-isolation --no-deps over the active torch/CUDA ABI when --install-kernels is passed).
+PPLX_KERNEL_REQUIREMENTS = (
+    'flash-linear-attention>=0.2.0',
+    'causal-conv1d>=1.4.0',
+    'liger-kernel>=0.5.0',
+)
+
+
+def install_pplx_kernels(venv_dir: Path, *, dry_run: bool = False) -> None:
+    """Install prebuilt/no-build-isolation FLA, causal-conv1d, and Liger kernels into ``venv_dir`` and verify import."""
+    python = str(Path(venv_dir) / 'bin' / 'python')
+    _run([python, '-c',
+          'import torch; print("torch:", torch.__version__, "cuda:", torch.version.cuda, '
+          '"gpu:", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu")'],
+         dry_run=dry_run)
+    _run([python, '-m', 'pip', 'install', '--no-build-isolation', '--no-deps', *PPLX_KERNEL_REQUIREMENTS],
+         dry_run=dry_run)
+    _run([python, '-c',
+          'import fla, causal_conv1d; print("OK: fla =", getattr(fla, "__version__", "installed"), '
+          '"causal_conv1d =", getattr(causal_conv1d, "__version__", "installed"))'],
+         dry_run=dry_run)
+
+
 def build_bootstrap_plan(
     *,
     tailscale_authkey: str,
@@ -212,6 +236,7 @@ def build_bootstrap_plan(
     base_revision: str = DEFAULT_BASE_REVISION,
     ssh_port: int = 22,
     mode: str = 'gpu',
+    install_kernels: bool = False,
 ) -> dict:
     """Return the structured step plan (inspectable and unit-testable without mutating the host; holds no secret)."""
     root = Path(root)
@@ -224,6 +249,8 @@ def build_bootstrap_plan(
         'clone_and_checkout_repo',
         'setup_python_venv',
     ]
+    if not is_tpu and install_kernels:
+        steps.append('install_pplx_kernels')
     if not is_tpu:
         steps.extend(['install_sglang_fork', 'install_node', 'build_ts_host'])
     steps.append('fetch_base_model')
@@ -232,6 +259,7 @@ def build_bootstrap_plan(
     steps.append('probe_hardware_and_write_ready')
     return {
         'mode': mode,
+        'install_kernels': bool(install_kernels and not is_tpu),
         'root': str(root),
         'repo_dir': str(repo_dir),
         'venv_dir': str(repo_dir / '.venv-neuralese'),
@@ -351,6 +379,7 @@ def bootstrap(
     base_revision: str = DEFAULT_BASE_REVISION,
     ssh_port: int = 22,
     mode: str = 'auto',
+    install_kernels: bool = False,
     dry_run: bool = False,
 ) -> dict:
     """Execute the complete Colab GPU or TPU bootstrap and return the ready manifest."""
@@ -362,7 +391,7 @@ def bootstrap(
     plan = build_bootstrap_plan(tailscale_authkey=tailscale_authkey, ssh_authorized_key=ssh_authorized_key,
                                 hostname=hostname, repo_url=repo_url, commit=commit, root=Path(root),
                                 base_model=base_model, base_revision=base_revision, ssh_port=ssh_port,
-                                mode=effective_mode)
+                                mode=effective_mode, install_kernels=install_kernels)
     root_path, repo_dir = Path(plan['root']), Path(plan['repo_dir'])
     venv_dir, base_dir, ts_state = Path(plan['venv_dir']), Path(plan['base_dir']), Path(plan['tailscale_state_dir'])
     sglang_dir, sglang_venv, node_dir = Path(plan['sglang_dir']), Path(plan['sglang_venv']), Path(plan['node_dir'])
@@ -439,6 +468,8 @@ def bootstrap(
     else:
         _run([pip, 'install', '-q', '-r', str(repo_dir / 'training/neuralese/docker/requirements.txt'),
               'huggingface_hub', 'numpy'], dry_run=dry_run)
+        if install_kernels:
+            install_pplx_kernels(venv_dir, dry_run=dry_run)
 
         # 6. The SGLang fork (Liquid LFM3 support + natlang hooks) at its pinned commit, in its own venv, as on the DGX
         # a dry run reads the pin of the checkout it runs from (nothing is cloned)
@@ -529,6 +560,8 @@ def main(argv=None) -> int:
     parser.add_argument('--ssh-port', type=int, default=22)
     parser.add_argument('--mode', choices=('auto', 'gpu', 'tpu'), default='auto',
                         help='auto (default) detects TorchTPU vs CUDA; tpu skips SGLang/Node/MPS')
+    parser.add_argument('--install-kernels', action='store_true',
+                        help='install differentiable FLA / causal-conv1d / Liger kernels into .venv-neuralese (GPU only)')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args(argv)
     # secrets come from the environment only: a command-line flag would show in ps and in shell history
@@ -539,7 +572,7 @@ def main(argv=None) -> int:
         ready = bootstrap(tailscale_authkey=authkey, ssh_authorized_key=ssh_key, hostname=args.hostname,
                           repo_url=args.repo_url, commit=args.commit, root=args.root, base_model=args.base_model,
                           base_revision=args.base_revision, ssh_port=args.ssh_port, mode=args.mode,
-                          dry_run=args.dry_run)
+                          install_kernels=args.install_kernels, dry_run=args.dry_run)
     except RuntimeError as error:
         raise SystemExit(redact(str(error)))
     print(json.dumps(ready, indent=1, sort_keys=True))

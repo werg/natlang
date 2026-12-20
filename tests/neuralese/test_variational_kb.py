@@ -304,9 +304,9 @@ def test_variational_modes_1_2_3a_3b_and_cli(tmp_path):
     spec.loader.exec_module(mod)
     rollout_file = tmp_path / 'kb_rollouts.jsonl'
     rollout_file.write_text('\n'.join([
-        json.dumps({'scope': 'fn:s1', 'record_id': 'e1', 'group': 'task-a', 'reward': 1.0,
+        json.dumps({'scope': 'fn:s1', 'record_id': 'e1', 'group': 'task-a', 'split': 'student_train', 'reward': 1.0,
                     'z_sample': good_z.tolist(), 'old_log_q': rollouts[0]['old_log_q']}),
-        json.dumps({'scope': 'fn:s1', 'record_id': 'e1', 'group': 'task-a', 'reward': 0.0,
+        json.dumps({'scope': 'fn:s1', 'record_id': 'e1', 'group': 'task-a', 'split': 'student_train', 'reward': 0.0,
                     'z_sample': bad_z.tolist(), 'old_log_q': rollouts[1]['old_log_q']}),
     ]) + '\n', encoding='utf-8')
     out_json = tmp_path / 'rl_summary.json'

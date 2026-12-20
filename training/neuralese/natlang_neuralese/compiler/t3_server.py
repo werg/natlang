@@ -1152,6 +1152,35 @@ def query_support_from_body(service: CompiledSiteService, body: dict) -> dict:
     )
 
 
+AUTO_KB_IVF_THRESHOLD = 2000
+
+
+def resolve_t3_kb_index(index: str | None, scoped_kb_path: str | Path | None) -> str:
+    """Resolve ``'auto'`` KB index mode: ``'ivf'`` for >= 2000 SQLite records, else ``'exact'``.
+
+    Explicit modes (``'exact'``, ``'ivf'``, ``'hnsw'``) are preserved verbatim.
+    """
+    mode = str(index or 'auto')
+    if mode != 'auto':
+        return mode
+    if scoped_kb_path is None:
+        return 'exact'
+    p = Path(scoped_kb_path)
+    if not p.is_file():
+        return 'exact'
+    import sqlite3
+    try:
+        conn = sqlite3.connect(f'file:{p.resolve()}?mode=ro', uri=True)
+        try:
+            row = conn.execute('SELECT count(*) FROM records').fetchone()
+            count = int(row[0]) if row else 0
+        finally:
+            conn.close()
+        return 'ivf' if count >= AUTO_KB_IVF_THRESHOLD else 'exact'
+    except Exception:
+        return 'exact'
+
+
 def load_t3_kb_and_projector(
     *,
     scoped_kb_path: str | Path | None = None,
@@ -1160,7 +1189,7 @@ def load_t3_kb_and_projector(
     key_dim: int = 128,
     value_dim: int = 256,
     device: str = 'cpu',
-    index: str = 'exact',
+    index: str = 'auto',
     immutable: bool = False,
 ):
     """Load optional fail-closed ``ScopedExperienceKB`` and ``NativeQueryProjector`` for T3 serving."""
@@ -1171,8 +1200,9 @@ def load_t3_kb_and_projector(
         if kb_admission_rows is None:
             raise ValueError('--scoped-kb / --t3-kb requires admission rows for fail-closed HeldAdmission')
         admission = HeldAdmission.from_rows(kb_admission_rows)
+        resolved_index = resolve_t3_kb_index(index, scoped_kb_path)
         scoped_kb = ScopedExperienceKB(
-            scoped_kb_path, admission=admission, key_dim=int(key_dim), value_dim=int(value_dim), readonly=True, index=index, immutable=immutable,
+            scoped_kb_path, admission=admission, key_dim=int(key_dim), value_dim=int(value_dim), readonly=True, index=resolved_index, immutable=immutable,
         )
     if native_query_projector_path is not None:
         from .native_query import NativeQueryProjector

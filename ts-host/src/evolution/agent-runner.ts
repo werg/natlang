@@ -16,6 +16,9 @@ import { openProjectKb, retrieveFromProjectKbEntries } from '../memory/project-k
 import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang, invokeAt } from '../runtime/callable.js';
+import { NeuraleseUnsupportedError } from '../native/neuralese.js';
+import { prepareFusion } from '../fusion/prepare.js';
+import { parseFusionSettings, type FusionSettings } from '../fusion/settings.js';
 import { iterateOn } from '../runtime/iterate.js';
 import {
   parseDurableSupportStoreEnv,
@@ -57,6 +60,10 @@ export type ModelRunnerConfig = {
   jit?: JitCompilerConfig;
   /** Optional calibrated System-1 Decision Head path/URL. */
   decisionHead?: string;
+  /** Optional explicit Neuralese runtime options (for custom native drivers/tests). */
+  neuralese?: NatlangRuntimeOptions['neuralese'];
+  /** Optional call-graph fusion toggle/settings (default on; `false` or `NATLANG_NO_FUSION=1` opts out). */
+  fusion?: boolean | FusionSettings;
 };
 
 const GRAPH_EVENT_KINDS = new Set(['model_turn', 'block_write', 'block_read']);
@@ -365,12 +372,14 @@ async function acquireRuntime(
   };
 
   if (config.driver) {
+    const driverNeuralese = config.neuralese ?? (await config.driver.neuraleseRuntime?.());
     const runtime = createNatlangRuntime({
       model: {
         driver: attachCapture(config.driver),
         id: config.modelId ?? 'custom-driver',
         ...(config.maxTurns ? { maxTurns: config.maxTurns } : {}),
       },
+      ...(driverNeuralese ? { neuralese: driverNeuralese } : {}),
       programRoot: extra.programRoot,
       services: extra.services,
       ...(extra.hostTools?.length ? { hostTools: extra.hostTools } : {}),
@@ -379,6 +388,30 @@ async function acquireRuntime(
       trace: extra.trace,
     });
     ensureDomainJitSupportStore(runtime);
+    const noFusionEnv = ['1', 'true', 'yes', 'on'].includes(process.env.NATLANG_NO_FUSION?.trim().toLowerCase() ?? '')
+      || ['0', 'off', 'false'].includes(process.env.NATLANG_FUSION?.trim().toLowerCase() ?? '');
+    if (config.fusion !== false && !noFusionEnv && existsSync(extra.programRoot)) {
+      try {
+        let fusionSetting: FusionSettings = { mode: 'on', planner: 'crisp' };
+        if (config.fusion && typeof config.fusion === 'object') {
+          fusionSetting = config.fusion;
+        } else {
+          const manifestPath = join(extra.programRoot, 'natlang.json');
+          if (existsSync(manifestPath)) {
+            const rawFusion = (JSON.parse(readFileSync(manifestPath, 'utf8')) as { fusion?: unknown }).fusion;
+            if (rawFusion !== undefined) fusionSetting = parseFusionSettings(rawFusion);
+          }
+        }
+        if (fusionSetting.mode !== 'off') {
+          const preparedFusion = await prepareFusion(runtime, extra.programRoot, fusionSetting);
+          if (preparedFusion && preparedFusion.edges.length > 0) {
+            (runtime.options as { fusion?: typeof preparedFusion }).fusion = preparedFusion;
+          }
+        }
+      } catch {
+        // Directories without fusible call graphs never fail executor startup.
+      }
+    }
     return {
       runtime,
       modelId: config.modelId ?? 'custom-driver',
@@ -398,6 +431,7 @@ async function acquireRuntime(
       model: config.model,
       environment: envOverride,
       programRoot: extra.programRoot,
+      ...(config.fusion !== undefined ? { fusion: config.fusion } : {}),
       ...(config.compileSiteUrl ? { compileSiteUrl: config.compileSiteUrl } : {}),
       ...(config.decisionHead ? { decisionHead: config.decisionHead } : {}),
       compiled: false, // Domain bundle supplies exact mounted compiled artifacts & scoped KB.
@@ -483,11 +517,13 @@ Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\
 `;
 
 const BATCH_QUERY_NL_SOURCE = `---
-description: Answer one focused sub-query concisely inside an isolated child context window.
+description: Answer one focused sub-query concisely inside an isolated child context window or native Neuralese state.
+generic:
+  R: string | Neuralese<string>
 args:
   prompt: string
   instruction: string
-returns: string
+returns: R
 ---
 Follow \`instruction\` (when non-empty) and answer \`prompt\` concisely, accurately, and directly using only the provided facts. Do not pad or repeat the input.
 `;
@@ -505,17 +541,19 @@ Read \`content\` and compress everything relevant to \`query\` into a dense, fai
 `;
 
 const INSPECTOR_NL_SOURCE = `---
-description: Read-only sub-agent that inspects files and offloaded outputs in an isolated context window and returns a concise structured finding.
+description: Read-only sub-agent that inspects files and offloaded outputs in an isolated context window and returns a concise finding or native Neuralese state.
+generic:
+  R: string | Neuralese<string>
 args:
   question: string
   hintPaths: string[]
-returns: { answer: string; inspectedPaths: string[]; findings: string[] }
+returns: R
 ---
 Investigate \`question\` using ONLY read-only file/output inspection (\`read_file\`, \`list_files\`, \`env.sliceOutput\`, \`env.searchOutput\`). Never modify files or run mutating commands.
 
 1. Start with \`hintPaths\` when provided, or call \`list_files\` to locate relevant files.
 2. Read only the relevant sections (slicing/searching large outputs programmatically).
-3. Return \`{ answer, inspectedPaths, findings }\` with exact line/symbol/value evidence so the parent agent does not have to ingest raw files.
+3. Return a concise finding with exact line/symbol/value evidence so the parent agent does not have to ingest raw files.
 `;
 
 const ARCHITECT_NL_SOURCE = `---
@@ -894,7 +932,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const batchQueryFn = defineNatlang(BATCH_QUERY_NL_SOURCE, {
       name: 'evolveBatchQuery',
-    }) as (prompt: string, instruction: string) => Promise<string>;
+    });
 
     const compressOutputFn = defineNatlang(COMPRESS_OUTPUT_NL_SOURCE, {
       name: 'evolveCompressOutput',
@@ -902,57 +940,102 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const inspectorFn = defineNatlang(INSPECTOR_NL_SOURCE, {
       name: 'evolveReadOnlyInspector',
-    }) as (
-      question: string,
-      hintPaths: string[],
-    ) => Promise<{ answer: string; inspectedPaths: string[]; findings: string[] }>;
+    });
+
+    let runtimeRef: NatlangRuntime | undefined;
+
+    const resolveSubagentRepresentation = (
+      representation?: 'auto' | 'crisp' | 'neuralese',
+    ): {
+      mode: 'auto' | 'crisp' | 'neuralese';
+      useNeuralese: boolean;
+      repr: { kind: 'crisp' } | { kind: 'neuralese' };
+    } => {
+      const mode = representation ?? 'auto';
+      const modelOpt = runtimeRef?.options.model;
+      const driver = (typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver) as
+        | { nativeState?: unknown; neuralese?: unknown }
+        | undefined;
+      const supportsNative = Boolean(driver?.nativeState || driver?.neuralese);
+      const useNeuralese = mode === 'neuralese' || (mode === 'auto' && supportsNative);
+      const repr = useNeuralese ? ({ kind: 'neuralese' } as const) : ({ kind: 'crisp' } as const);
+      return { mode, useNeuralese, repr };
+    };
+
+    const invokeGenericSubagent = async (
+      fn: unknown,
+      args: readonly unknown[],
+      representation?: 'auto' | 'crisp' | 'neuralese',
+    ): Promise<{ value: unknown; useNeuralese: boolean; repr: { kind: 'crisp' } | { kind: 'neuralese' } }> => {
+      const { mode, useNeuralese, repr } = resolveSubagentRepresentation(representation);
+      try {
+        const value = await invokeAt(fn, args, repr);
+        return { value, useNeuralese, repr };
+      } catch (err) {
+        if (mode === 'auto' && useNeuralese && err instanceof NeuraleseUnsupportedError) {
+          const fallbackRepr = { kind: 'crisp' } as const;
+          const value = await invokeAt(fn, args, fallbackRepr);
+          return { value, useNeuralese: false, repr: fallbackRepr };
+        }
+        throw err;
+      }
+    };
 
     const askBatchHelper = async (
       prompts: readonly string[],
-      options?: { concurrency?: number; instruction?: string },
-    ): Promise<string[]> => {
+      options?: { concurrency?: number; instruction?: string; representation?: 'auto' | 'crisp' | 'neuralese' },
+    ): Promise<unknown[]> => {
       const list = Array.isArray(prompts) ? prompts.map((p) => String(p ?? '')) : [];
       if (!list.length) return [];
       const concurrency = Math.max(1, Math.min(8, Math.floor(Number(options?.concurrency) || 4)));
       const instruction = String(options?.instruction ?? '');
-      const results = new Array<string>(list.length);
+      const results = new Array<unknown>(list.length);
       let cursor = 0;
+      let anyNeuralese = false;
+      let lastReprKind: 'crisp' | 'neuralese' = resolveSubagentRepresentation(options?.representation).repr.kind;
       const worker = async (): Promise<void> => {
         while (cursor < list.length) {
           const i = cursor++;
-          results[i] = String(await batchQueryFn(list[i]!, instruction));
+          const invoked = await invokeGenericSubagent(batchQueryFn, [list[i]!, instruction], options?.representation);
+          if (invoked.useNeuralese) anyNeuralese = true;
+          lastReprKind = invoked.repr.kind;
+          results[i] = invoked.useNeuralese ? invoked.value : String(invoked.value ?? '');
         }
       };
       await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, () => worker()));
-      actions.push({ tool: 'askBatch', args: { count: list.length, concurrency }, ok: true });
+      actions.push({
+        tool: 'askBatch',
+        args: { count: list.length, concurrency, representation: anyNeuralese ? 'neuralese' : lastReprKind, neuralese: anyNeuralese },
+        ok: true,
+      });
       return results;
     };
 
     const spawnInspectorHelper = async (
       question: string,
-      options?: { paths?: readonly string[] },
-    ): Promise<{ answer: string; inspectedPaths: string[]; findings: string[] }> => {
+      options?: { paths?: readonly string[]; representation?: 'auto' | 'crisp' | 'neuralese' },
+    ): Promise<unknown> => {
       const hintPaths = Array.isArray(options?.paths) ? options!.paths.map(String) : [];
       inspectorReadOnlyDepth += 1;
-      let res: { answer: string; inspectedPaths: string[]; findings: string[] } | undefined;
+      let invoked: { value: unknown; useNeuralese: boolean; repr: { kind: 'crisp' } | { kind: 'neuralese' } };
       try {
-        res = await inspectorFn(String(question ?? ''), hintPaths);
+        invoked = await invokeGenericSubagent(inspectorFn, [String(question ?? ''), hintPaths], options?.representation);
       } finally {
         inspectorReadOnlyDepth -= 1;
       }
       actions.push({
         tool: 'spawnInspector',
-        args: { question: String(question ?? '').slice(0, 140), hintCount: hintPaths.length },
+        args: {
+          question: String(question ?? '').slice(0, 140),
+          hintCount: hintPaths.length,
+          representation: invoked.repr.kind,
+          neuralese: invoked.useNeuralese,
+        },
         ok: true,
       });
-      return {
-        answer: String(res?.answer ?? ''),
-        inspectedPaths: Array.isArray(res?.inspectedPaths) ? res.inspectedPaths.map(String) : [],
-        findings: Array.isArray(res?.findings) ? res.findings.map(String) : [],
-      };
+      return invoked.useNeuralese ? invoked.value : String(invoked.value ?? '');
     };
 
-    let runtimeRef: NatlangRuntime | undefined;
     const compressOutputHelper = async (
       handleOrText: string,
       query: string,
@@ -960,23 +1043,39 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     ): Promise<unknown> => {
       const raw = offloadedOutputs.get(String(handleOrText)) ?? String(handleOrText ?? '');
       if (!raw) return '';
-      const mode = options?.representation ?? 'auto';
-      const modelOpt = runtimeRef?.options.model;
-      const driver = (typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver) as
-        | { nativeState?: unknown; neuralese?: unknown }
-        | undefined;
-      const supportsNeuralese = Boolean(driver?.nativeState || driver?.neuralese);
-      const useNeuralese = mode === 'neuralese' || (mode === 'auto' && supportsNeuralese);
-      const repr = useNeuralese ? ({ kind: 'neuralese' } as const) : ({ kind: 'crisp' } as const);
       // Bound input per chunk so even multi-MB outputs compress cleanly without blowing sub-agent context.
       const bounded = raw.length > 48_000 ? `${raw.slice(0, 28_000)}\n...\n${raw.slice(-18_000)}` : raw;
-      const res = await invokeAt(compressOutputFn, [bounded, String(query ?? '')], repr);
+      const invoked = await invokeGenericSubagent(compressOutputFn, [bounded, String(query ?? '')], options?.representation);
       actions.push({
         tool: 'compressOutput',
-        args: { chars: raw.length, representation: repr.kind, query: String(query ?? '').slice(0, 100) },
+        args: {
+          chars: raw.length,
+          representation: invoked.repr.kind,
+          neuralese: invoked.useNeuralese,
+          query: String(query ?? '').slice(0, 100),
+        },
         ok: true,
       });
-      return res;
+      return invoked.value;
+    };
+
+    const skillDocuments: Record<string, string> = { ...(bundle.skillDisclosure?.documents ?? {}) };
+    for (const pkg of bundle.mounted) {
+      if (pkg.skillText && !(pkg.id in skillDocuments)) {
+        skillDocuments[pkg.id] = pkg.skillText;
+        skillDocuments[`skills.${pkg.id}`] = pkg.skillText;
+      }
+    }
+    const readSkillHelper = (target: string): string => {
+      const rawKey = String(target ?? '').trim();
+      const stripped = rawKey.startsWith('skills.') ? rawKey.slice('skills.'.length) : rawKey;
+      const found = skillDocuments[rawKey] ?? skillDocuments[stripped] ?? skillDocuments[`skills.${stripped}`];
+      if (found === undefined) {
+        const available = Object.keys(skillDocuments).filter((k) => !k.startsWith('skills.')).sort();
+        throw new Error(`Unknown skill "${rawKey}". Available mounted skills: ${available.join(', ') || 'none'}`);
+      }
+      actions.push({ tool: 'readSkill', args: { target: rawKey }, ok: true });
+      return found;
     };
 
     const acquired = await acquireRuntime(config, {
@@ -988,6 +1087,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           askBatch: askBatchHelper,
           spawnInspector: spawnInspectorHelper,
           compressOutput: compressOutputHelper,
+          readSkill: readSkillHelper,
         },
         milestones: milestonesService,
         sh: auditedEnvService.exec,
@@ -997,6 +1097,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         askBatch: askBatchHelper,
         spawnInspector: spawnInspectorHelper,
         compressOutput: compressOutputHelper,
+        readSkill: readSkillHelper,
         iterateOn,
       },
       hostTools: sandboxHostTools,
@@ -1360,7 +1461,7 @@ export function createNatlangDomainArchitect(
     decisionSummary: string;
   }>;
 
-  return async ({ task, env, candidateDomainRoot, bundle, initialRun, initialVerification, previousRoundFeedback }) => {
+  return async ({ task, env, candidateDomainRoot, bundle, initialRun, initialVerification, previousRoundFeedback, causalSummary }) => {
     const traces: InvocationTrace[] = [];
     const capturedTurns: Record<string, unknown>[] = [];
     const { safeResolve, domainFs } = createCandidateDomainFs(candidateDomainRoot, task.domain);
@@ -1519,7 +1620,7 @@ export function createNatlangDomainArchitect(
       const appliedKbBlock = initialRun.appliedKbIds?.length
         ? `KB records injected during failed attempt: ${initialRun.appliedKbIds.join(', ')} (inspect with kb.list() and REPLACE/MERGE if incomplete or misleading)`
         : '';
-      const enrichedFeedback = [previousRoundFeedback ?? '', appliedKbBlock, priorsBlock].filter(Boolean).join('\n');
+      const enrichedFeedback = [previousRoundFeedback ?? '', causalSummary ?? '', appliedKbBlock, priorsBlock].filter(Boolean).join('\n');
       try {
         out = await acquired.runtime.run(
           () =>

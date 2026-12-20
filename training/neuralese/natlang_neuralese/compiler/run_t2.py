@@ -1617,6 +1617,14 @@ def train(args):
 
     kb_only = bool(getattr(args, 'kb_only', False))
     support_traces_k = max(0, int(getattr(args, 'support_traces', 0) or 0))
+    writer_backend = getattr(args, 'writer_backend', 'pplx')
+    warmstart_dir = getattr(args, 'warmstart_dir', None)
+    has_writer_config = (
+        writer_backend == 'embed'
+        or resumed
+        or (warmstart_dir is not None and bool(getattr(args, 'pplx_revision', None)))
+    )
+    need_writer = bool(args.live_kb) or (support_traces_k > 0 and has_writer_config)
     eff_div_boost = (
         max(1.0, float(getattr(args, 'divergence_boost', 1.0) or 1.0))
         if bool(getattr(args, 'use_divergence_boost', True))
@@ -1659,7 +1667,7 @@ def train(args):
             compressed_tokens=compressed_k,
             subspace_components=subspace_k,
             learn_subspace_components=bool(getattr(args, 'learn_subspace_components', True)),
-            support_conditioning=(support_traces_k > 0),
+            support_conditioning=(support_traces_k > 0 and need_writer),
         )
         learn_basis = bool(args.learn_basis) and not kb_only
         adapter_id = None
@@ -1693,13 +1701,10 @@ def train(args):
     if loaded_subspace is not None and saved is None and int(config.subspace_components) > 0:
         head.load_subspace_basis(loaded_subspace)
     writer = None
-    writer_backend = getattr(args, 'writer_backend', 'pplx')
-    warmstart_dir = getattr(args, 'warmstart_dir', None)
     if warmstart_dir is not None and writer_backend != 'pplx':
         raise ValueError('--warmstart-dir requires --writer-backend pplx (000000002 weights belong to pplx-embed-v2-late-0.6b)')
     init_log_sigma = float(getattr(args, 'kb_init_log_sigma', -1.4))
     max_log_sigma = float(getattr(config, 'kb_max_log_sigma', -0.5))
-    need_writer = bool(args.live_kb) or (support_traces_k > 0)
     if need_writer:
         if writer_backend == 'pplx':
             pplx_rev = getattr(args, 'pplx_revision', None)
@@ -1880,7 +1885,7 @@ def train(args):
             flush=True,
         )
     live_kb_active = bool((writer is not None and args.live_kb) or seed_kb is not None)
-    require_positive_kb_lift = bool(getattr(args, 'require_positive_kb_lift', False))
+    require_positive_kb_lift = bool(getattr(args, 'require_positive_kb_lift', True)) and live_kb_active
 
     # the writer's keys of the train pool: positives are filled by similarity from it (rebuilt on a resume from the
     # restored writer, refreshed every --kb-index-every steps)
@@ -2401,6 +2406,12 @@ def train(args):
         if writer is not None and best_saved.get('writer') is not None:
             writer.load_state_dict(best_saved['writer'])
         release_step = int(best_saved.get('step', step))
+    elif require_positive_kb_lift and live_kb_active and dev_rows and best_dev_step is None:
+        print(
+            f'[t2 dev warning] no dev step beat --require-positive-kb-lift gate; '
+            f'falling back gracefully to final step={step} weights for release export',
+            flush=True,
+        )
 
     release_row = next((row for row in dev_rows if row['split'] == 'dev-seen'), dev_rows[0] if dev_rows else train_rows[0])
     compile_release(
@@ -2680,9 +2691,9 @@ def main(argv=None):
     t.add_argument('--clip', type=float, default=1.)
     t.add_argument('--rank', type=int, default=16)
     t.add_argument('--inner-rank', type=int, default=4)
-    t.add_argument('--compressed-tokens', type=int, default=0,
+    t.add_argument('--compressed-tokens', type=int, default=16,
                    help='Prompt-compression bottleneck: replace repeated N-token header with K<=N synthesized latent '
-                        'state tokens (0: legacy full-length residual with 0 token savings).')
+                        'state tokens (default: 16; 0 opts out to legacy full-length residual).')
     t.add_argument('--subspace-components', type=int, default=0,
                    help='Low-DOF subspace prediction: predict c in R^K over shared [K, r, r] component cores instead '
                         'of raw per-target cores (0: legacy AdapterReader V2).')
@@ -2691,8 +2702,9 @@ def main(argv=None):
                         'LearnedBankBasis and CompiledSiteHead subspace component cores.')
     t.add_argument('--learn-subspace-components', action=argparse.BooleanOptionalAction, default=True,
                    help='Train shared [K, r, r] subspace component cores jointly (--no-learn-subspace-components keeps donor PCA fixed).')
-    t.add_argument('--support-traces', type=int, default=0,
-                   help='Condition compiler on 1..K verified same-site support trace summaries (disjoint task & source_groups; 0: off).')
+    t.add_argument('--support-traces', type=int, default=3,
+                   help='Condition compiler on 1..K verified same-site support trace summaries '
+                        '(disjoint task & source_groups; default: 3, safely no-op without same-site peers; 0 opts out).')
     t.add_argument('--kv-drop', type=float, default=0.1)
     t.add_argument('--adapter-drop', type=float, default=0.1)
     t.add_argument('--state-residual-scale', type=float, default=0.1,
@@ -2832,9 +2844,10 @@ def main(argv=None):
                    help='stop after N consecutive non-improving dev evals post-kb-warmup (0: disable)')
     t.add_argument('--export-best', action=argparse.BooleanOptionalAction, default=True,
                    help='export release/ from best-compiler-state.pt (best held-out rollout/joint dev CE) instead of final step')
-    t.add_argument('--require-positive-kb-lift', action=argparse.BooleanOptionalAction, default=False,
+    t.add_argument('--require-positive-kb-lift', action=argparse.BooleanOptionalAction, default=True,
                    help='when a live KB is attached, only promote best-compiler-state.pt when dev kb_lift_nats > 0 '
-                        'AND shuffled_kb_minus_joint > 0 (default: off; both metrics are always recorded and logged)')
+                        'AND shuffled_kb_minus_joint > 0 (default: on when --live-kb is active, graceful fallback if no '
+                        'step beats gate; --no-require-positive-kb-lift opts out)')
     t.add_argument('--allow-unselective-kb-lift', action='store_true', default=False,
                    help='Opt-out: allow --require-positive-kb-lift to promote when kb_lift_nats > 0 even if shuffled_kb_minus_joint <= 0')
     t.add_argument('--state-every', type=int, default=100)

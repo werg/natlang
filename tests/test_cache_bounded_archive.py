@@ -3,7 +3,7 @@ import io
 import os
 import tarfile
 
-from scripts.coreweave.cache_bounded_archive import CacheBoundedWriter, open_recovery_tar
+from natlang_neuralese.common.files import CacheBoundedWriter, open_recovery_tar
 
 
 def test_archive_write_syncs_bounded_windows_and_final_tail(tmp_path, monkeypatch):

@@ -70,7 +70,8 @@ def metadata(row):
 
 
 def policy_options(value):
-    schema=(value or {}).get('schema',V1_SCHEMA)
+    value=value or {}
+    schema=value.get('schema',V2_SCHEMA)
     if schema==V1_SCHEMA:
         config={**DEFAULT_V1,**value}
         if set(config)-set(DEFAULT_V1):

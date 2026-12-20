@@ -844,7 +844,7 @@ def full_sample(strata: dict, fraction: float) -> list[str] | None:
 # ---------------------------------------------------------------- rendering (workers)
 
 def _init(tokenizers, pieces=None, history_policies=None, serving_entry=None):
-    from build_neuralese_gold_text_delta import load_pinned_tokenizer
+    from student_tokenizers import load_pinned_tokenizer
     _G['serving_entry'] = serving_entry
     from natlang_neuralese.serve.chat import bind_history_reasoning
     from system_tool_sections import strip_row  # legacy strip_row plus the LFM3 closing tool section

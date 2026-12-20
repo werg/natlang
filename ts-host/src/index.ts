@@ -215,6 +215,20 @@ export type {
   ProjectKbRetrieveOptions,
 } from './memory/project-kb.js';
 export {
+  DEFAULT_UNIFIED_JIT_SUPPORT_RELATIVE_PATH,
+  UnifiedMemoryFacade,
+  openUnifiedMemory,
+} from './memory/unified-store.js';
+export type {
+  MirrorLessonInput,
+  MirrorLessonOptions,
+  UnifiedCurateRequest,
+  UnifiedCurateResult,
+  UnifiedMemoryOptions,
+  UnifiedRetrieveOptions,
+  UnifiedRetrieveResult,
+} from './memory/unified-store.js';
+export {
   CRISP_FAST_PATH_SCHEMA,
   buildExperienceKbSource,
   clearProjectCompiledArtifacts,
@@ -309,6 +323,7 @@ export {
   createTaskEnvironment,
   loadExclusionIds,
   loadMountedDomainProcedures,
+  normalizeVerifierCommand,
   preflightDomainTask,
   resolveTaskEligibility,
   runArchitecturalConsolidation,
@@ -325,6 +340,7 @@ export type {
   DomainConsolidatorResult,
   DomainExecutorFn,
   DomainTaskSpec,
+  EvolutionSelectionStrategy,
   EvolutionSplit,
   EvolutionStepResult,
   ExecutorRunOutput,

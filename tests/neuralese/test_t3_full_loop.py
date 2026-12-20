@@ -668,7 +668,7 @@ def test_t3_seed_kb_serving_and_variational_rollout_to_kb_grpo_end_to_end(tmp_pa
             # Assign deterministic reward spread across rollouts (even seeds win, odd seeds lose)
             for ent in vr['entries']:
                 reward = 1.0 if (seed_i % 2 == 0) else 0.0
-                rollout_rows.append({**ent, 'group': 'task_train_1', 'reward': reward})
+                rollout_rows.append({**ent, 'group': 'task_train_1', 'split': 'student_train', 'reward': reward})
     finally:
         svc_rl.close()
         kb_ro.close()

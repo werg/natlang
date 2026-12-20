@@ -34,6 +34,9 @@ import {
 import { checkProject } from '../compiler/node-project.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
 import { isTaskDiaryNoise, openProjectKb, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
+import { openUnifiedMemory } from '../memory/unified-store.js';
+import { attributeFailedAttemptCausal, type FailedAttemptCausalSummary } from '../optimization/causal.js';
+import { selectParetoCandidate, type ParetoCandidateScore } from '../optimization/pareto.js';
 import {
   discoverDomainPackages,
   loadCapabilityGraph,
@@ -71,7 +74,7 @@ export type DomainTaskSpec = {
   sandbox?: 'git' | 'docker';
   dockerImage?: string;
   containerWorkdir?: string;
-  verifierCommand?: string;
+  verifierCommand?: string | readonly string[];
   verifierDir?: string;
   verifierFn?: (workspaceRoot: string) => Promise<EnvironmentVerifierResult> | EnvironmentVerifierResult;
   rubric?: RubricSpec<unknown>;
@@ -146,6 +149,8 @@ export type ArchitectInterventionResult = {
   executionGraph?: readonly Record<string, unknown>[];
 };
 
+export type EvolutionSelectionStrategy = 'greedy' | 'pareto';
+
 export type DomainArchitectFn = (ctx: {
   task: DomainTaskSpec;
   env: ResettableEnvironment;
@@ -160,6 +165,10 @@ export type DomainArchitectFn = (ctx: {
   round?: number;
   /** Concrete failure or sanity-regression feedback from the previous refinement round, if any. */
   previousRoundFeedback?: string;
+  /** Compact causal culprit summary produced by `attributeFailedAttemptCausal`. */
+  causalSummary?: string;
+  /** Structured causal culprit attribution for the failed attempt. */
+  causalAttribution?: FailedAttemptCausalSummary;
 }) => Promise<ArchitectInterventionResult | null> | ArchitectInterventionResult | null;
 
 export type QuickSanityCheckContext = {
@@ -181,6 +190,8 @@ export type EvolutionStepResult = {
   architectIntervened: boolean;
   architectAdmitted: boolean;
   admissionTier?: 'student_verified' | 'reference_verified';
+  selectionStrategy?: EvolutionSelectionStrategy;
+  paretoFrontier?: readonly ParetoCandidateScore[];
   sanityCheckRan: boolean;
   costs: SeparatedLearningCosts;
   milestones: MilestoneEvent[];
@@ -199,14 +210,36 @@ export type PreflightTaskResult = {
   durationMs: number;
 };
 
+/**
+ * Normalize a task's `verifierCommand` defensively: accept either a shell command string or
+ * a JSON string array (`argv`), shell-quoting array elements safely (`shlex`-style single-quote
+ * escaping) instead of letting JS `.toString()` join them with commas.
+ */
+export function normalizeVerifierCommand(command: string | readonly string[] | undefined): string | undefined {
+  if (command === undefined || command === null) return undefined;
+  if (typeof command === 'string') return command;
+  if (Array.isArray(command)) {
+    if (command.length === 0) return undefined;
+    return command
+      .map((raw) => {
+        const s = String(raw);
+        if (s.length > 0 && /^[A-Za-z0-9_@%+=:,./-]+$/.test(s)) return s;
+        return `'${s.replace(/'/g, "'\\''")}'`;
+      })
+      .join(' ');
+  }
+  return String(command);
+}
+
 export async function createTaskEnvironment(task: DomainTaskSpec): Promise<ResettableEnvironment> {
+  const verifierCommand = normalizeVerifierCommand(task.verifierCommand);
   if (task.sandbox === 'docker') {
     return DockerSandboxEnvironment.create({
       id: task.id,
       sourceDir: task.sourceDir,
       image: task.dockerImage,
       containerWorkdir: task.containerWorkdir,
-      verifierCommand: task.verifierCommand,
+      verifierCommand,
       verifierDir: task.verifierDir,
       verifierFn: task.verifierFn,
       security: task.security,
@@ -215,7 +248,7 @@ export async function createTaskEnvironment(task: DomainTaskSpec): Promise<Reset
   return GitWorktreeEnvironment.create({
     id: task.id,
     sourceDir: task.sourceDir,
-    verifierCommand: task.verifierCommand,
+    verifierCommand,
     verifierDir: task.verifierDir,
     verifierFn: task.verifierFn,
     security: task.security,
@@ -285,10 +318,14 @@ function computeCandidateDiffs(
     const prevText = before.get(rel);
     if (prevText !== nextText) {
       changedFiles.push(rel);
+      const bounded =
+        nextText.length <= 4800
+          ? nextText
+          : `${nextText.slice(0, 2000)}\n... [${nextText.length - 4000} chars omitted] ...\n${nextText.slice(-2000)}`;
       const preview =
         prevText === undefined
-          ? `+++ ${rel} (new file, ${nextText.length} chars)\n${nextText.slice(0, 2000)}`
-          : `--- ${rel}\n+++ ${rel}\n[before ${prevText.length} chars -> after ${nextText.length} chars]\n${nextText.slice(0, 2000)}`;
+          ? `+++ ${rel} (new file, ${nextText.length} chars)\n${bounded}`
+          : `--- ${rel}\n+++ ${rel}\n[before ${prevText.length} chars -> after ${nextText.length} chars]\n${bounded}`;
       fileDiffs[rel] = preview;
     }
   }
@@ -448,8 +485,10 @@ export async function runLivingEvolutionStep(options: {
    */
   referenceExecutor?: DomainExecutorFn;
   architect?: DomainArchitectFn;
-  /** Maximum interactive Architect refinement rounds per failing task (default 1). */
+  /** Maximum interactive Architect refinement rounds per failing task (default 2; pass 1 to opt out). */
   maxArchitectRounds?: number;
+  /** Candidate selection strategy: `'pareto'` (default; nondominated Pareto front over quality & serving cost) or `'greedy'` (accept first verified improvement). */
+  strategy?: EvolutionSelectionStrategy;
   /** Sanity check run against the isolated `candidateDomainRoot` before publishing any shared package edit. */
   quickSanityCheck?: (
     candidateDomainRoot: string,
@@ -508,7 +547,7 @@ export async function runLivingEvolutionStep(options: {
       packageVersions,
       environmentKind: env.kind,
       ...(task.dockerImage ? { dockerImage: task.dockerImage } : {}),
-      verifierIdentity: task.verifierCommand ?? (task.verifierFn ? 'custom-fn' : 'none'),
+      verifierIdentity: normalizeVerifierCommand(task.verifierCommand) ?? (task.verifierFn ? 'custom-fn' : 'none'),
     };
 
     // 1. Initial executor attempt
@@ -586,15 +625,15 @@ export async function runLivingEvolutionStep(options: {
       });
       if (candidate) {
         try {
-          const kb = openProjectKb(domainRoot);
-          const nearDup = kb.retrieve({
+          const memory = openUnifiedMemory(domainRoot);
+          const nearDup = memory.projectKb.retrieve({
             query: candidate.text,
             scopes: [candidate.scope],
             topK: 1,
             minSimilarity: 0.55,
           });
           if (nearDup.length === 0) {
-            const added = kb.curate({
+            const added = memory.curate({
               action: 'ADD_NEW',
               scope: candidate.scope,
               kind: 'success',
@@ -602,9 +641,12 @@ export async function runLivingEvolutionStep(options: {
               taskIds: [task.id],
               ...(task.sourceGroup ? { sourceGroups: [task.sourceGroup] } : {}),
               reason: `auto-distilled from clean pass on ${task.id}`,
+              verified: true,
+              observedLift: 0.5,
+              recordOutcome: true,
+              queryText: task.prompt.slice(0, 480),
             });
             if (added.recordId) {
-              kb.recordOutcome(added.recordId, 0.5);
               if (elig.canExport && options.exporter) {
                 options.exporter.recordKbCuration({
                   domain: task.domain,
@@ -681,6 +723,8 @@ export async function runLivingEvolutionStep(options: {
     let architectAdmitted = false;
     let admittedServingTokens: number | undefined;
     let admissionTier: 'student_verified' | 'reference_verified' | undefined;
+    const selectionStrategy: EvolutionSelectionStrategy = options.strategy ?? 'pareto';
+    let paretoFrontier: readonly ParetoCandidateScore[] | undefined;
     let sanityCheckRan = false;
     let strongerModelUsed = Boolean(initialRun.strongerModelAssisted);
     const stepWarnings = [...bundle.warnings];
@@ -723,16 +767,129 @@ export async function runLivingEvolutionStep(options: {
         return added;
       };
 
-      const maxRounds = Math.max(1, Math.min(4, Math.floor(options.maxArchitectRounds ?? 1)));
+      const maxRounds = Math.max(1, Math.min(4, Math.floor(options.maxArchitectRounds ?? 2)));
       const activeRetryExecutor = options.retryExecutor ?? options.executor;
       let previousRoundFeedback: string | undefined;
       let latestFailedRun = initialRun;
       let latestFailedVerification = initialVerification;
       let latestFailedRubric = initialRubric;
       let latestFailedMilestones = first.milestones;
+      type ParetoRoundSnapshot = {
+        id: string;
+        label: string;
+        quality: number;
+        gatesPassed: boolean;
+        servingCostMultiplier: number;
+        frontierSpend: number;
+        regressions: number;
+        criticalFailure: boolean;
+        isBaseline?: boolean;
+        isLocalRepair?: boolean;
+        snapshotDir?: string;
+        changedFiles: string[];
+        deletedFiles: string[];
+        newlyAddedKbRecords: ProjectKbEntry[];
+        mountedNames: string[];
+        admittedLift: number;
+        roundTier?: 'student_verified' | 'reference_verified';
+        servingTokens: number;
+        studentImproved: boolean;
+        retryApplied: string[];
+        secondPassed: boolean;
+        secondScore: number;
+        secondCritical: boolean;
+        secondMilestones: MilestoneEvent[];
+        secondSummary: string;
+        secondRun: ExecutorRunOutput;
+        secondExercised: string[];
+      };
+      const paretoCandidates: ParetoRoundSnapshot[] = selectionStrategy === 'pareto'
+        ? [{
+            id: 'baseline',
+            label: 'baseline',
+            quality: initialScore,
+            gatesPassed: !initialCritical,
+            servingCostMultiplier: 1,
+            frontierSpend: 0,
+            regressions: 0,
+            criticalFailure: initialCritical,
+            isBaseline: true,
+            changedFiles: [],
+            deletedFiles: [],
+            newlyAddedKbRecords: [],
+            mountedNames: bundle.mountedNames,
+            admittedLift: 0,
+            servingTokens: costs.initialTokens,
+            studentImproved: false,
+            retryApplied: [],
+            secondPassed: initialPassed,
+            secondScore: initialScore,
+            secondCritical: initialCritical,
+            secondMilestones: first.milestones,
+            secondSummary: initialVerification.summary,
+            secondRun: initialRun,
+            secondExercised: exercisedFromInitial,
+          }]
+        : [];
+      const paretoSnapshotDirs: string[] = [];
+
+      const applyAdmittedCandidate = (snap: ParetoRoundSnapshot): void => {
+        if (!snap.isLocalRepair && snap.changedFiles.length > 0 && snap.snapshotDir) {
+          publishCandidateChanges(domainRoot, snap.snapshotDir, snap.changedFiles, snap.deletedFiles);
+        }
+        const creditedIds = [
+          ...snap.newlyAddedKbRecords.map((r) => r.recordId),
+          ...snap.retryApplied,
+        ];
+        if (creditedIds.length > 0 && snap.admittedLift > 0) {
+          recordKbOutcomesAcrossDomain(domainRoot, snap.mountedNames, creditedIds, snap.admittedLift);
+        }
+        if (elig.canLearn && snap.admittedLift > 0 && snap.newlyAddedKbRecords.length > 0) {
+          try {
+            const unifiedMemory = openUnifiedMemory(domainRoot);
+            for (const rec of snap.newlyAddedKbRecords) {
+              unifiedMemory.mirrorLessonToJit(
+                { ...rec, observedLift: Math.max(rec.observedLift, snap.admittedLift) },
+                { queryText: task.prompt.slice(0, 480) },
+              );
+            }
+          } catch { /* never fail an admitted edit on JIT support mirroring */ }
+        }
+        architectAdmitted = true;
+        admissionTier = snap.roundTier;
+        admittedServingTokens = snap.servingTokens;
+        if (snap.studentImproved) {
+          finalPassed = snap.secondPassed;
+          finalScore = snap.secondScore;
+          finalCritical = snap.secondCritical;
+          finalMilestones = snap.secondMilestones;
+          finalSummary = snap.secondSummary;
+          finalRun = snap.secondRun;
+          finalExercised = snap.secondExercised;
+        }
+      };
 
       try {
         for (let round = 1; round <= maxRounds; round++) {
+          let causalAttribution: FailedAttemptCausalSummary | undefined;
+          try {
+            causalAttribution = attributeFailedAttemptCausal({
+              taskId: task.id,
+              actions: latestFailedRun.actions,
+              trajectory: latestFailedRun.trajectory,
+              executionGraph: latestFailedRun.executionGraph,
+              calledProcedures: latestFailedRun.calledProcedures,
+              appliedKbIds: latestFailedRun.appliedKbIds,
+              milestones: latestFailedMilestones,
+              traceSummary: latestFailedRun.traceSummary,
+              failureMode: latestFailedRun.failureMode,
+              verifierSummary: latestFailedVerification.summary,
+              verifierStderr: latestFailedVerification.stderr,
+            });
+          } catch {
+            causalAttribution = undefined;
+          }
+
           const intervention = await options.architect({
             task,
             env,
@@ -744,6 +901,7 @@ export async function runLivingEvolutionStep(options: {
             milestones: latestFailedMilestones,
             round,
             ...(previousRoundFeedback ? { previousRoundFeedback } : {}),
+            ...(causalAttribution ? { causalSummary: causalAttribution.summary, causalAttribution } : {}),
           });
 
           if (!intervention) break;
@@ -1013,33 +1171,75 @@ export async function runLivingEvolutionStep(options: {
 
           const roundAdmitted = !effectiveCritical && improved && sanityOk;
           const admittedLift = effectiveAfterScore - initialScore;
+          const retryApplied = studentImproved
+            ? (secondRun.appliedKbIds ?? [])
+            : (referenceRun?.appliedKbIds ?? []);
+          const roundServingTokens = studentImproved ? roundRetryTokens : (referenceRun?.tokens ?? roundRetryTokens);
           if (roundAdmitted) {
-            if (!isLocalRepair && changedFiles.length > 0) {
-              publishCandidateChanges(domainRoot, candidateDomainRoot, changedFiles, deletedFiles);
-            }
-            // Credit-assign counterfactual lift directly onto newly admitted KB entries and any
-            // KB entries injected during the verified passing retry so `uses`/`observedLift` stay live.
-            const retryApplied = studentImproved
-              ? (secondRun.appliedKbIds ?? [])
-              : (referenceRun?.appliedKbIds ?? []);
-            const creditedIds = [
-              ...newlyAddedKbRecords.map((r) => r.recordId),
-              ...retryApplied,
-            ];
-            if (creditedIds.length > 0 && admittedLift > 0) {
-              recordKbOutcomesAcrossDomain(domainRoot, activeCandidateBundle.mountedNames, creditedIds, admittedLift);
-            }
-            architectAdmitted = true;
-            admissionTier = roundTier;
-            admittedServingTokens = studentImproved ? roundRetryTokens : (referenceRun?.tokens ?? roundRetryTokens);
-            if (studentImproved) {
-              finalPassed = secondPassed;
-              finalScore = secondScore;
-              finalCritical = secondCritical;
-              finalMilestones = secondMilestones;
-              finalSummary = secondVerification.summary;
-              finalRun = secondRun;
-              finalExercised = secondExercised;
+            if (selectionStrategy === 'pareto') {
+              let snapDir: string | undefined;
+              if (!isLocalRepair && changedFiles.length > 0) {
+                snapDir = mkdtempSync(join(tmpdir(), 'natlang-pareto-cand-'));
+                cpSync(candidateDomainRoot, snapDir, { recursive: true });
+                paretoSnapshotDirs.push(snapDir);
+              }
+              paretoCandidates.push({
+                id: `round-${round}`,
+                label: `round-${round}:${intervention.actionKind}`,
+                quality: effectiveAfterScore,
+                gatesPassed: sanityOk && !effectiveCritical,
+                servingCostMultiplier: Number((Math.max(1, roundServingTokens) / Math.max(1, costs.initialTokens)).toFixed(4)),
+                frontierSpend: roundDiagTokens + roundArchTokens,
+                regressions: sanityOk ? 0 : 1,
+                criticalFailure: effectiveCritical,
+                isLocalRepair,
+                snapshotDir: snapDir,
+                changedFiles,
+                deletedFiles,
+                newlyAddedKbRecords,
+                mountedNames: activeCandidateBundle.mountedNames,
+                admittedLift,
+                roundTier,
+                servingTokens: roundServingTokens,
+                studentImproved,
+                retryApplied,
+                secondPassed,
+                secondScore,
+                secondCritical,
+                secondMilestones,
+                secondSummary: secondVerification.summary,
+                secondRun,
+                secondExercised,
+              });
+            } else {
+              applyAdmittedCandidate({
+                id: `round-${round}`,
+                label: `round-${round}:${intervention.actionKind}`,
+                quality: effectiveAfterScore,
+                gatesPassed: sanityOk && !effectiveCritical,
+                servingCostMultiplier: Number((Math.max(1, roundServingTokens) / Math.max(1, costs.initialTokens)).toFixed(4)),
+                frontierSpend: roundDiagTokens + roundArchTokens,
+                regressions: 0,
+                criticalFailure: false,
+                isLocalRepair,
+                snapshotDir: candidateDomainRoot,
+                changedFiles,
+                deletedFiles,
+                newlyAddedKbRecords,
+                mountedNames: activeCandidateBundle.mountedNames,
+                admittedLift,
+                roundTier,
+                servingTokens: roundServingTokens,
+                studentImproved,
+                retryApplied,
+                secondPassed,
+                secondScore,
+                secondCritical,
+                secondMilestones,
+                secondSummary: secondVerification.summary,
+                secondRun,
+                secondExercised,
+              });
             }
           } else {
             rejectReason = effectiveCritical
@@ -1184,7 +1384,26 @@ export async function runLivingEvolutionStep(options: {
             });
           }
 
-          if (roundAdmitted || effectiveCritical) break;
+          if (effectiveCritical) break;
+          if (roundAdmitted) {
+            if (selectionStrategy !== 'pareto' || round >= maxRounds) break;
+            // In Pareto mode with remaining rounds, explore an alternative lower-cost or higher-quality candidate
+            // starting cleanly from the live domainRoot unless this candidate already dominates on all axes.
+            const latestCand = paretoCandidates[paretoCandidates.length - 1];
+            if (latestCand && latestCand.quality >= 1 && latestCand.servingCostMultiplier <= 1) break;
+            rmSync(candidateDomainRoot, { recursive: true, force: true });
+            cpSync(domainRoot, candidateDomainRoot, {
+              recursive: true,
+              filter: (p) => {
+                const rel = relative(domainRoot, p).split(sep).join('/');
+                return rel !== '.git' && !rel.startsWith('.git/') && rel !== 'node_modules' && !rel.startsWith('node_modules/');
+              },
+            });
+            previousRoundFeedback =
+              `Pareto exploration: round ${round} reached quality=${effectiveAfterScore.toFixed(3)} with servingCost=${(latestCand?.servingCostMultiplier ?? 1).toFixed(2)}x. ` +
+              `Propose a cleaner or more compact alternative (e.g. crisp TS helper or concise scoped KB lesson) targeting higher quality or lower serving tokens.`;
+            continue;
+          }
 
           // Prepare concrete feedback for the next refinement round (if any).
           if (round < maxRounds) {
@@ -1233,9 +1452,19 @@ export async function runLivingEvolutionStep(options: {
             }
           }
         }
+        if (selectionStrategy === 'pareto' && paretoCandidates.length > 0) {
+          const paretoResult = selectParetoCandidate(paretoCandidates);
+          paretoFrontier = paretoResult.scores;
+          if (paretoResult.selected && !paretoResult.selected.isBaseline) {
+            applyAdmittedCandidate(paretoResult.selected);
+          }
+        }
       } finally {
-        // Transactional guarantee: candidate staging dir is ALWAYS removed; live domainRoot untouched on reject/throw.
+        // Transactional guarantee: candidate staging dirs are ALWAYS removed; live domainRoot untouched on reject/throw.
         rmSync(candidateDomainRoot, { recursive: true, force: true });
+        for (const snapDir of paretoSnapshotDirs) {
+          rmSync(snapDir, { recursive: true, force: true });
+        }
       }
     }
 
@@ -1294,6 +1523,8 @@ export async function runLivingEvolutionStep(options: {
       architectIntervened,
       architectAdmitted,
       ...(admissionTier ? { admissionTier } : {}),
+      selectionStrategy,
+      ...(paretoFrontier ? { paretoFrontier } : {}),
       sanityCheckRan,
       costs,
       milestones: finalMilestones,
@@ -1421,6 +1652,12 @@ export function consolidateDomainWorkspace(
       mkdirSync(dirname(skillPath), { recursive: true });
       writeFileSync(skillPath, `${header}${additions.join('')}`, 'utf8');
       graduated.push({ target: bucket.label, count: bucket.items.length, skillPath });
+      try {
+        const unifiedMemory = openUnifiedMemory(root);
+        for (const entry of bucket.items) {
+          unifiedMemory.mirrorLessonToJit(entry);
+        }
+      } catch { /* never fail consolidation on JIT mirroring */ }
       for (const entry of bucket.items) {
         options.exporter?.recordKbCuration({
           domain: options.domain ?? 'unknown',
@@ -1437,11 +1674,14 @@ export function consolidateDomainWorkspace(
       }
     }
 
-    if (options.prune) {
+    if (options.prune !== false) {
       const toPrune = kb.list().filter((e) => e.uses >= minUses && e.observedLift <= maxLift);
       if (toPrune.length) {
         for (const entry of toPrune) {
           kb.remove(entry.recordId);
+          try {
+            openUnifiedMemory(root).retractLessonFromJit(entry.recordId, { scope: entry.scope });
+          } catch { /* never fail pruning on JIT retraction */ }
           options.exporter?.recordKbCuration({
             domain: options.domain ?? 'unknown',
             action: 'RETIRE',

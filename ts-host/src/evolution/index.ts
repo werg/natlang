@@ -18,6 +18,7 @@ export type {
 export {
   consolidateDomainWorkspace,
   createTaskEnvironment,
+  normalizeVerifierCommand,
   preflightDomainTask,
   runArchitecturalConsolidation,
   runLivingEvolutionStep,
@@ -31,6 +32,7 @@ export type {
   DomainConsolidatorResult,
   DomainExecutorFn,
   DomainTaskSpec,
+  EvolutionSelectionStrategy,
   EvolutionStepResult,
   ExecutorRunOutput,
   PreflightTaskResult,

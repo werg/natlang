@@ -15,6 +15,7 @@ basis. Free-LoRA nodes carry their own factors.
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 from pathlib import Path
@@ -107,17 +108,17 @@ class Recipe:
     # its own state keeps 0 (`resolve_soft_prefix_share`).
     soft_prefix_share: float = .5
     soft_prefix_tokens: list = field(default_factory=lambda: [128, 256])
-    # Few-shot regularization & held-out query gate (off by default so existing callers are unaffected):
+    # Few-shot regularization & held-out query gate (default-on with explicit zero/False opt-outs):
     # - anchor_kl > 0: add anchor_kl * k2_kl(logp_theta, logp_ref) on supervised tokens against the frozen base.
     # - prox_lambda > 0: unnormalized proximal L2 0.5 * prox_lambda * sum(||param - init_param||^2) on adapters & soft states.
     # - episode_balanced: divide each row's evidence_weight by the number of admissible turns in its root episode.
     # - query_gate: when >= 2 distinct tasks/groups exist, hold out a deterministic query split, evaluate query NLL at
     #   step 0 and every eval_every steps, restore the best-query checkpoint at the end, or roll back to step 0
     #   (accepted=False) if query NLL fails to improve by min_query_gain.
-    anchor_kl: float = 0.0
-    prox_lambda: float = 0.0
-    episode_balanced: bool = False
-    query_gate: bool = False
+    anchor_kl: float = 0.02
+    prox_lambda: float = 0.01
+    episode_balanced: bool = True
+    query_gate: bool = True
     eval_every: int = 2
     min_query_gain: float = 2e-4
 
@@ -403,6 +404,17 @@ class JointTrainer:
         if recipe.prox_lambda > 0 or recipe.anchor_kl > 0:
             self.state.setdefault('init_node_artifacts', dict(self.state['node_artifacts']))
             self.state.setdefault('init_soft_states', dict(self.state.get('soft_states', {})))
+        if self.query_rows and 'query_gate' in self.state:
+            qg = self.state['query_gate']
+            if qg.get('finalized') and self.state['step'] < self.total_steps and 'pre_finalize' in qg:
+                pre = qg.pop('pre_finalize')
+                self._restore_snapshot(pre['snapshot'])
+                qg['best_query_nll'] = float(pre['best_query_nll'])
+                qg['best_step'] = int(pre['best_step'])
+                qg['best_snapshot'] = copy.deepcopy(pre['best_snapshot'])
+                qg['history'] = list(qg.get('history', []))[:int(pre['history_len'])]
+                qg['finalized'] = False
+                qg['accepted'] = False
         if self.query_rows and 'query_gate' not in self.state:
             step0_nll = self.evaluate_query_nll()
             snap0 = self._snapshot()
@@ -483,16 +495,30 @@ class JointTrainer:
         return admitted
 
     def _split_query_gate(self, admitted):
-        """Hold out a deterministic group-aware query split when `query_gate` is enabled and >= 2 groups exist."""
+        """Hold out a deterministic binding-stratified, group-aware query split when `query_gate` is enabled.
+
+        Stratifies per binding so no active binding is ever starved of support rows (including incremental
+        fits where sibling bindings are pinned). A binding with < 2 distinct component groups stays in support.
+        """
         if not self.recipe.query_gate or len(admitted) < 2:
             return admitted, []
-        groups = {item['component'] for item in admitted}
-        if len(groups) < 2:
-            return admitted, []
         from .latent_ttt import split_support_and_query
-        tagged = [{'group': item['component'], 'row': item} for item in admitted]
-        support, query = split_support_and_query(tagged)
-        return [item['row'] for item in support], [item['row'] for item in query]
+        by_binding: dict[str, list[dict]] = {}
+        for item in admitted:
+            by_binding.setdefault(item['binding'], []).append(item)
+        support_rows, query_rows = [], []
+        for items in by_binding.values():
+            groups = {item['component'] for item in items}
+            if len(groups) < 2:
+                support_rows.extend(items)
+                continue
+            tagged = [{'group': item['component'], 'row': item} for item in items]
+            sup, qry = split_support_and_query(tagged)
+            support_rows.extend(x['row'] for x in sup)
+            query_rows.extend(x['row'] for x in qry)
+        if not query_rows:
+            return admitted, []
+        return support_rows, query_rows
 
     @property
     def input_sha256(self):
@@ -979,6 +1005,13 @@ class JointTrainer:
         if qg is None:
             return self._query_gate_summary()
         if not qg.get('finalized'):
+            qg['pre_finalize'] = {
+                'snapshot': self._snapshot(),
+                'best_query_nll': float(qg['best_query_nll']),
+                'best_step': int(qg['best_step']),
+                'best_snapshot': copy.deepcopy(qg['best_snapshot']),
+                'history_len': len(qg.get('history', [])),
+            }
             # Ensure the final step's query NLL has been evaluated.
             last_eval_step = qg['history'][-1]['step'] if qg.get('history') else -1
             if self.state['step'] > last_eval_step:
@@ -1214,7 +1247,7 @@ class JointTrainer:
         query_nll = None
         if self.query_rows and 'query_gate' in self.state:
             step_num = self.state['step']
-            if step_num % recipe.eval_every == 0 or step_num >= self.total_steps:
+            if step_num % recipe.eval_every == 0:
                 query_nll = self.evaluate_query_nll()
                 qg = self.state['query_gate']
                 qg['history'].append({'step': step_num, 'query_nll': query_nll})

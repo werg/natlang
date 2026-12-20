@@ -20,6 +20,7 @@ LFM2.5 is historical); a historical twin is requested explicitly (``STUDENTS="lf
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -78,6 +79,86 @@ def model_id(name: str) -> str:
     from natlang_neuralese.common.hashing import canonical_json_sha256_hex
     from natlang_neuralese.model.native_model import base_inventory
     return f"{row['model_type']}:{canonical_json_sha256_hex(base_inventory(row['path']))}"
+
+
+def load_pinned_tokenizer(tokenizer_path):
+    """Load the locally pinned tokenizer, including current tokenizers-only snapshots.
+
+    Some recent model snapshots identify their fast backend as `TokenizersBackend`,
+    which older Transformers releases do not register with AutoTokenizer. Falling
+    back to the serialized tokenizer.json through PreTrainedTokenizerFast preserves
+    the exact backend; the renderer fingerprint check below still has to match.
+    """
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+    path = Path(tokenizer_path)
+    config_path = path / 'tokenizer_config.json'
+    backend_path = path / 'tokenizer.json'
+    config = json.loads(config_path.read_text()) if config_path.is_file() else {}
+    expected_class = config.get('tokenizer_class')
+
+    def verify_backend(tokenizer, name):
+        backend = getattr(tokenizer, 'backend_tokenizer', None)
+        if backend is None or not callable(getattr(backend, 'to_str', None)) or not backend_path.is_file():
+            raise ValueError(f'{name} requires its exact serialized tokenizer.json backend')
+        try:
+            loaded_backend = json.loads(backend.to_str())
+            pinned_backend = json.loads(backend_path.read_text())
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f'{name} serialized backend is invalid') from exc
+        if loaded_backend != pinned_backend:
+            raise ValueError('loaded tokenizer backend differs from pinned tokenizer.json')
+
+    def verify(tokenizer):
+        actual_class = type(tokenizer).__name__
+        if expected_class == 'TokenizersBackend':
+            # Transformers 5.x may materialize this serialized backend through
+            # either its named facade or the generic fast-tokenizer wrapper.
+            # In both cases the loaded backend must be exactly the pinned JSON.
+            if actual_class not in {'TokenizersBackend', 'PreTrainedTokenizerFast'}:
+                raise ValueError(f'tokenizer class mismatch: expected TokenizersBackend, got {actual_class}')
+            verify_backend(tokenizer, 'TokenizersBackend')
+        elif (expected_class == 'PreTrainedTokenizerFast' and actual_class == 'TokenizersBackend'
+              and PreTrainedTokenizerFast.__name__ == 'TokenizersBackend'):
+            # Transformers 5.x defines PreTrainedTokenizerFast as an alias of
+            # TokenizersBackend, so the loaded class carries the alias target's
+            # name. The same class, held to the exact pinned serialized backend.
+            verify_backend(tokenizer, 'PreTrainedTokenizerFast')
+        elif expected_class and actual_class != expected_class:
+            raise ValueError(f'tokenizer class mismatch: config declares {expected_class}, loader returned {actual_class}')
+        # The TokenizersBackend fallback constructs the fast tokenizer from its
+        # serialized backend. That constructor leaves name_or_path empty, but
+        # the shared chat renderer reads config.json through name_or_path to
+        # bind this checkpoint's declared history-reasoning policy.
+        if not getattr(tokenizer, 'name_or_path', None):
+            tokenizer.name_or_path = str(path)
+        return tokenizer
+
+    if expected_class == 'TokenizersBackend' and not backend_path.is_file():
+        # Refuse before loading: Transformers 5 registers TokenizersBackend and would try (and fail) to rebuild the
+        # backend from slow-tokenizer files instead of naming what is missing.
+        raise ValueError('TokenizersBackend requires its exact serialized tokenizer.json backend')
+    try:
+        loaded = AutoTokenizer.from_pretrained(str(path), local_files_only=True)
+    except ValueError as exc:
+        if config.get('tokenizer_class') != 'TokenizersBackend' or 'TokenizersBackend' not in str(exc):
+            raise
+        if not backend_path.is_file():
+            raise
+        kwargs = {key: config[key] for key in (
+            'bos_token', 'eos_token', 'unk_token', 'sep_token', 'pad_token', 'cls_token',
+            'mask_token', 'additional_special_tokens', 'clean_up_tokenization_spaces',
+            'model_max_length') if config.get(key) is not None}
+        template_path = path / 'chat_template.jinja'
+        if config.get('chat_template') is not None:
+            kwargs['chat_template'] = config['chat_template']
+        elif template_path.is_file():
+            kwargs['chat_template'] = template_path.read_text()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_file=str(backend_path), **kwargs)
+        for name in ('padding_side', 'truncation_side', 'legacy', 'spaces_between_special_tokens'):
+            if name in config:
+                setattr(tokenizer, name, config[name])
+        return verify(tokenizer)
+    return verify(loaded)
 
 
 def main(argv):

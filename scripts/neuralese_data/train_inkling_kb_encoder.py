@@ -326,8 +326,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--noise-std', type=float, default=0.01)
     p.add_argument('--inkling-lr', type=float, default=3e-5)
     p.add_argument('--local-lr', type=float, default=1e-3, help='Learning rate for local SteeringCodebook (+ optional head)')
-    p.add_argument('--train-head', action='store_true', default=False,
-                   help='Also update local CompiledSiteHead alongside SteeringCodebook and Inkling')
+    p.add_argument('--train-head', action=argparse.BooleanOptionalAction, default=True,
+                   help='Also update local CompiledSiteHead alongside SteeringCodebook and Inkling (default: on; --no-train-head / --freeze-head opts out)')
+    p.add_argument('--freeze-head', dest='train_head', action='store_false',
+                   help='Alias for --no-train-head: keep local CompiledSiteHead frozen while training SteeringCodebook and Inkling')
     p.add_argument('--batch-size', type=int, default=4)
     p.add_argument('--max-steps', type=int, default=100)
     p.add_argument('--save-every', type=int, default=25)

@@ -74,8 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--kl-weight', type=float, default=DEFAULT_KL_WEIGHT)
     p.add_argument('--ce-weight', type=float, default=DEFAULT_CE_WEIGHT)
     p.add_argument('--adapter-distill-weight', type=float, default=0.0)
-    p.add_argument('--use-topk-tail', action='store_true', default=False,
-                   help='Include teacher tail bucket in sparse KL (requires --temperature 1.0)')
+    p.add_argument('--use-topk-tail', action=argparse.BooleanOptionalAction, default=True,
+                   help='Include teacher tail bucket in sparse KL (default: on at temperature=1.0; --no-use-topk-tail opts out)')
     p.add_argument('--learn-basis', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--kv', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--adapter', action=argparse.BooleanOptionalAction, default=True)

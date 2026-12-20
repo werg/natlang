@@ -9,7 +9,6 @@ import pytest
 from natlang_neuralese.rl.curriculum import metadata
 from natlang_neuralese.rl.task_source import (_ill_posed_port_record_continuation,
     resolve_task_source, validate_current_materialized_task_contract)
-from scripts.neuralese_data.build_rl_task_source_correction import build as build_correction
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -243,46 +242,6 @@ def test_plain_source_with_continuation_tasks_is_refused_and_the_published_corre
                                             if not _ill_posed_port_record_continuation(row)]
     assert resolved['rows'] == 76 and resolved['source_correction_excluded_rows'] == 52
     assert resolved['audit'] == (V2 / 'union-audit.json').resolve()
-
-
-def test_corrected_task_source_is_exact_parent_order_complement_and_keeps_parent_intact(tmp_path):
-    parent = tmp_path / 'parent'
-    shutil.copytree(V2, parent)
-    before = {path.name: path.read_bytes() for path in parent.iterdir()}
-    output = tmp_path / 'corrected'
-    result = build_correction(parent / 'task-source-manifest.json', output)
-    resolved = resolve_task_source(output / 'task-source-manifest.json')
-    parent_rows = read_rows(parent / 'cases.jsonl')
-    corrected_rows = read_rows(resolved['cases'])
-    assert result['rows'] == len(corrected_rows) == 76
-    assert corrected_rows == [row for row in parent_rows if not _ill_posed_port_record_continuation(row)]
-    assert {path.name: path.read_bytes() for path in parent.iterdir()} == before
-    assert json.loads((output / 'task-source-manifest.json').read_text())['parent_manifest'] == \
-        '../parent/task-source-manifest.json'
-    assert resolved['source_correction_excluded_rows'] == 52
-    assert not any(_ill_posed_port_record_continuation(row) for row in corrected_rows)
-
-
-def test_corrected_task_source_rejects_a_changed_parent(tmp_path):
-    parent = tmp_path / 'parent'
-    shutil.copytree(V2, parent)
-    output = tmp_path / 'corrected'
-    build_correction(parent / 'task-source-manifest.json', output)
-    manifest = parent / 'task-source-manifest.json'
-    manifest.write_text(manifest.read_text() + ' ')
-    with pytest.raises(ValueError, match='parent_manifest changed from its manifest binding'):
-        resolve_task_source(output / 'task-source-manifest.json')
-
-
-def test_corrected_task_source_rejects_arbitrary_row_omission(tmp_path):
-    parent = tmp_path / 'parent'
-    shutil.copytree(V2, parent)
-    output = tmp_path / 'corrected'
-    build_correction(parent / 'task-source-manifest.json', output)
-    cases = output / 'cases.jsonl'
-    cases.write_bytes(b''.join(cases.read_bytes().splitlines(keepends=True)[1:]))
-    with pytest.raises(ValueError, match='exact predicate complement|binding'):
-        resolve_task_source(output / 'task-source-manifest.json')
 
 
 def test_declared_oracle_requires_and_uses_actual_runtime(tmp_path, monkeypatch):

@@ -74,6 +74,17 @@ def load_held_exclusions(manifest_paths: list[str] | None = None) -> tuple[set[s
     # 2. Explicit or discovered held_eval manifests (e.g. ops/held-v3/manifest.json)
     candidates: list[Path] = [Path(p).resolve() for p in (manifest_paths or [])]
     if not candidates:
+        try:
+            from natlang_neuralese.rl.held_eval import held_manifests  # type: ignore
+
+            for item in held_manifests():
+                p = Path(item[1] if isinstance(item, tuple) else item)
+                if p.is_dir():
+                    p = p / 'manifest.json'
+                if p.is_file():
+                    candidates.append(p.resolve())
+        except Exception:
+            pass
         for base in [REPO_ROOT / 'ops']:
             if base.is_dir():
                 candidates.extend(sorted(base.glob('held*/manifest.json')))
@@ -97,8 +108,18 @@ def load_held_exclusions(manifest_paths: list[str] | None = None) -> tuple[set[s
             raise FileNotFoundError(f'Held manifest not found: {mpath}')
         from natlang_neuralese.rl.held_eval import exclusion_ids  # type: ignore
 
-        found = exclusion_ids(mpath)
-        ids.update(str(x) for x in found if x)
+        try:
+            found = exclusion_ids(mpath)
+            ids.update(str(x) for x in found if x)
+        except ValueError as exc:
+            if 'reservation' not in str(exc).lower():
+                raise
+            # Reservation manifests list excluded split_groups/task_ids/source_ids directly.
+            res_data = json.loads(mpath.read_text(encoding='utf-8'))
+            for key in ('excluded_split_groups', 'split_groups', 'task_ids', 'source_ids', 'ids'):
+                vals = res_data.get(key)
+                if isinstance(vals, list):
+                    ids.update(str(v) for v in vals if v)
         sources.append(str(mpath))
 
     return ids, sources

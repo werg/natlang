@@ -66,7 +66,8 @@ def test_reward_defaults_to_bounded_graded_with_opt_outs(monkeypatch):
 
 def test_explore_order_defaults_to_rows_and_family_round_robin_visits_families_in_turn(monkeypatch):
     import random
-    assert parsed(monkeypatch).explore_order == 'row'
+    assert parsed(monkeypatch).explore_order == 'family'
+    assert parsed(monkeypatch, '--explore-order', 'row').explore_order == 'row'
     assert parsed(monkeypatch, '--explore-order', 'family').explore_order == 'family'
     rows = [{'id': f'big-{i}', 'family': 'big'} for i in range(20)] + [{'id': 's-0', 'family': 'small'},
                                                                         {'id': 's-1', 'family': 'small'},

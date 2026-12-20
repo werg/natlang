@@ -194,9 +194,13 @@ test('fusion off (the default) changes nothing and traces nothing', async () => 
   assert.equal(plain.edges.length, 1);
 });
 
-test('the CLI helpers: fusion settings validate and default to off with the crisp planner', () => {
+test('the CLI helpers: fusion settings validate, default object blocks to on+observed, and allow false/off opt-outs', () => {
   assert.deepEqual(parseFusionSettings(undefined), { mode: 'off', planner: 'crisp' });
-  assert.deepEqual(parseFusionSettings({ mode: 'shadow', planner: 'nl', certificate: 'cert.json' }), { mode: 'shadow', planner: 'nl', certificate: 'cert.json' });
+  assert.deepEqual(parseFusionSettings(false), { mode: 'off', planner: 'crisp' });
+  assert.deepEqual(parseFusionSettings({}), { mode: 'on', planner: 'crisp', observed: { minRuns: 20 } });
+  assert.deepEqual(parseFusionSettings({ observed: false }), { mode: 'on', planner: 'crisp' });
+  assert.deepEqual(parseFusionSettings({ mode: 'shadow', planner: 'nl', certificate: 'cert.json' }),
+    { mode: 'shadow', planner: 'nl', certificate: 'cert.json', observed: { minRuns: 20 } });
   assert.throws(() => parseFusionSettings({ mode: 'sometimes' }), /fusion.mode/);
   assert.throws(() => parseFusionSettings({ planner: 'x' }), /fusion.planner/);
   assert.throws(() => parseFusionSettings({ other: 1 }), /unknown fusion field/);
@@ -345,8 +349,10 @@ test('observed readers come from the call store: only model-driven runs of the s
   } finally { store.close(); rmSync(storeRoot, { recursive: true, force: true }); }
 });
 
-test('observed settings validate, default to off, and are never applied by a plain facts call', () => {
+test('observed settings validate, default on for active fusion with observed: false opt-out, and are never applied by a plain facts call', () => {
   assert.equal(parseFusionSettings({ mode: 'off' }).observed, undefined);
+  assert.equal(parseFusionSettings({ observed: false }).observed, undefined);
+  assert.deepEqual(parseFusionSettings({}).observed, { minRuns: 20 });
   assert.deepEqual(parseFusionSettings({ observed: true }).observed, { minRuns: 20 });
   assert.deepEqual(parseFusionSettings({ observed: { minRuns: 5, store: 'calls' } }).observed, { minRuns: 5, store: 'calls' });
   assert.throws(() => parseFusionSettings({ observed: { minRuns: 0 } }), /minRuns/);

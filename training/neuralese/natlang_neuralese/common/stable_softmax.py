@@ -665,18 +665,24 @@ def topk_tail_divergence(student_logits, teacher_ids, teacher_logprobs, kind, *,
     else:
         t_tail = teacher_log_tail.float()
     s_head, s_tail = topk_tail_logprobs(student_logits, teacher_ids)
+    # When teacher_ids covers the entire vocabulary, the tail bucket is empty (s_tail == -inf);
+    # floating-point rounding in logsumexp(t_head) must not synthesize spurious tail mass * (+inf).
+    t_tail = torch.where(torch.isneginf(s_tail), torch.full_like(t_tail, float('-inf')), t_tail)
     logp = torch.cat((t_head, t_tail.unsqueeze(-1)), -1)
     logq = torch.cat((s_head, s_tail.unsqueeze(-1)), -1)
     p, q = logp.exp(), logq.exp()
 
     def kl(a_log, a, b_log):
-        # sum a (log a - log b), with 0 log 0 = 0
-        return torch.where(a > 0, a * (a_log - b_log), torch.zeros_like(a)).sum(-1)
+        # sum a (log a - log b), with 0 log 0 = 0 (mask b_log before diff so 0 * (-inf) never yields NaN grad)
+        safe_a_log = torch.where(a > 0, a_log, torch.zeros_like(a_log))
+        safe_b_log = torch.where(a > 0, b_log, torch.zeros_like(b_log))
+        return torch.where(a > 0, a * (safe_a_log - safe_b_log), torch.zeros_like(a)).sum(-1)
 
     if kind == 'forward_kl':
         values = kl(logp, p, logq)
     elif kind == 'soft_ce':
-        values = -torch.where(p > 0, p * logq, torch.zeros_like(p)).sum(-1)
+        safe_q = torch.where(p > 0, logq, torch.zeros_like(logq))
+        values = -torch.where(p > 0, p * safe_q, torch.zeros_like(p)).sum(-1)
     elif kind == 'reverse_kl':
         # Guard against -inf teacher tail log-prob (when teacher mass sits entirely in top-k): floor at -80.0
         # so q_tail * (logq_tail - logp_tail) stays finite and backward never yields NaN.

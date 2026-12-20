@@ -133,7 +133,11 @@ def test_priority_adaptive_cli_defaults_and_validation():
     assert parsed.priority_adaptive_high_pass == pytest.approx(0.80)
     assert parsed.priority_adaptive_floor_weight == pytest.approx(0.1)
     assert parsed.priority_adaptive_window == 20
-    assert parsed.soft_instruction_share == pytest.approx(0.0)
+    assert parsed.soft_instruction_share == pytest.approx(0.15)
+    soft_opt_out = grpo.build_parser().parse_args([
+        'train', '--work', '/tmp/w', '--checkpoint', '/tmp/c', '--soft-instruction-share', '0',
+    ])
+    assert soft_opt_out.soft_instruction_share == 0.0
 
     opt_out = grpo.build_parser().parse_args([
         'train', '--work', '/tmp/w', '--checkpoint', '/tmp/c',

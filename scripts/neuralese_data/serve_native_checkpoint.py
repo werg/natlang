@@ -105,24 +105,23 @@ def build_parser():
     parser.add_argument('--sglang-shared-basis',
                         help='optional shared-basis safetensors ({module}.U, {module}.V) for concurrent [R, R] C-core '
                              'adapter slots on SGLang (requires NATLANG_SHARED_BASIS_BCA)')
-    parser.add_argument('--sglang-shared-basis-slots', type=int, default=0,
-                        help='concurrent [R, R] shared-basis core slots on SGLang (used when --sglang-shared-basis is set)')
+    parser.add_argument('--sglang-shared-basis-slots', type=int, default=None,
+                        help='concurrent [R, R] shared-basis core slots on SGLang (default: max(8, --sglang-adapter-slots) '
+                             'whenever --sglang-shared-basis or SGLang T3 compiler state is active; 0 opts out)')
     parser.add_argument('--sglang-projection', choices=('native', 'vendor'), default='vendor',
                         help="LFM3 projections on SGLang: the learner's invariant native kernel, or one fused vendor "
                              'BF16 GEMM (fp32 accumulate; the learner corrects the gap with importance weights)')
-    parser.add_argument('--sglang-memory-saver', action='store_true',
-                        help="SGLang --enable-memory-saver (torch_memory_saver): the engine's KV cache, weights and "
-                             'CUDA graphs can be released and resumed (/release_memory_occupation, '
-                             '/resume_memory_occupation). The colocated GRPO actor uses it to give the GB10 its memory '
-                             'for each learner phase (grpo.py --actor-release); allocation only, no numerics change')
+    parser.add_argument('--sglang-memory-saver', action=argparse.BooleanOptionalAction, default=None,
+                        help="SGLang --enable-memory-saver (torch_memory_saver): auto-enabled when torch_memory_saver "
+                             'is importable (--no-sglang-memory-saver opts out); allocation only, no numerics change')
     parser.add_argument('--sglang-head-logits', choices=('fp32', 'bf16'), default='fp32',
                         help="LM-head logits precision on SGLang: fp32 (default, --enable-fp32-lm-head: the head GEMM "
                              'leaves FP32 logits, as the native engine and the learner read them) or bf16 (rounded to '
                              'BF16: a logit near |20| moves in steps of 0.125, per-token log-probs by up to ~0.06 nats)')
-    parser.add_argument('--sglang-overlap-schedule', action='store_true',
-                        help="SGLang's overlapped scheduler. Off by default: on DGX GB10 with CUDA graphs it put "
-                             'tokens of a wrong distribution into 2-6%% of real RL turns (up to 24 nats from the '
-                             'learner); without it 0 of 64 (2026-11-03, plans/neuralese/LFM3_RL_ACTOR_ENGINE_20261028.md)')
+    parser.add_argument('--sglang-overlap-schedule', action=argparse.BooleanOptionalAction, default=None,
+                        help="SGLang's overlapped scheduler: auto-enabled on SGLang when --transport-scope is NOT set "
+                             '(interactive/evolve serving), strictly OFF for pinned --transport-scope actors '
+                             '(--no-sglang-overlap-schedule opts out)')
     # Hybrid SWA KV (fork NATLANG_HYBRID_SWA_KV): LFM3's 5 sliding layers keep only their 256-token window in SGLang's
     # SWA pool, the 6 full layers every token (12 of 22 KB a token in BF16). The SWA pool holds swa-ratio x the full
     # pool's tokens: the running requests' windows, prefill chunks in flight and the radix cache's window tails.
@@ -140,16 +139,18 @@ def build_parser():
                              'NATLANG_SPECULATIVE_NGRAM serves without it)')
     parser.add_argument('--sglang-arg', action='append', default=[], help='extra sglang.launch_server argument')
     parser.add_argument('--hf-export-dir', type=Path, help='HF export cache (default: <store-dir or checkpoint dir>/sglang-hf/<sha>)')
-    parser.add_argument('--t3-share-sglang-engine', action='store_true',
-                        help='use SGLang native-state capture and one resident LFM3 for compiler serving')
+    parser.add_argument('--t3-share-sglang-engine', action=argparse.BooleanOptionalAction, default=None,
+                        help='use SGLang native-state capture and one resident LFM3 for compiler serving '
+                             '(default: on when --engine sglang and --t3-compiler-state is active; '
+                             '--no-t3-share-sglang-engine opts out)')
     parser.add_argument('--t3-compiler-state', type=Path, default=None,
                         help='optional T2 learner-state.pt or best-compiler-state.pt to co-host '
                              'POST /v1/natlang/compile-site and GET /v1/natlang/compile-site/health sharing engine.store')
     parser.add_argument('--t3-kb', type=Path, default=None,
                         help='optional ScopedExperienceKB SQLite DB for co-hosted T3 HKB retrieval')
     parser.add_argument('--t3-immutable-kb', action='store_true', help='open published read-only KB snapshots without WAL writes')
-    parser.add_argument('--t3-kb-index', choices=('ivf', 'exact', 'hnsw'), default='exact',
-                        help='scoped experience KB index (large immutable deployments use ivf)')
+    parser.add_argument('--t3-kb-index', choices=('auto', 'ivf', 'exact', 'hnsw'), default='auto',
+                        help='scoped experience KB index (default: auto -> exact for <2000 records, ivf for >=2000)')
     parser.add_argument('--t3-writer-snapshot', type=Path, default=None,
                         help='exact local PPLX writer model snapshot for offline serving')
     parser.add_argument('--t3-kb-admission-rows', type=Path, default=None,
@@ -195,7 +196,197 @@ def build_parser():
                         help='optional KB index override for --position-memory-dir')
     parser.add_argument('--position-memory-strict-identity', action='store_true', default=False,
                         help='refuse --position-memory-dir when its decoder_identity does not match --checkpoint-sha256')
+    parser.add_argument('--auto-discover-adaptation', action=argparse.BooleanOptionalAction, default=None,
+                        help='auto-discover T3 JIT, HKB overlay, seed KB, native query projector, position-memory, '
+                             'and calibrated decision head (default: ON when --transport-scope is unset, STRICTLY OFF '
+                             'when --transport-scope is set; --no-auto-discover-adaptation opts out)')
+    parser.add_argument('--adaptation-domain-dir', type=Path, default=None,
+                        help='optional living domain directory inspected by --auto-discover-adaptation')
+    parser.add_argument('--no-t3', action='store_true', default=False,
+                        help='opt out of T3 Compile-Site JIT & HKB (overrides --auto-discover-adaptation / --t3-*)')
+    parser.add_argument('--no-position-memory', action='store_true', default=False,
+                        help='opt out of Position-Memory + FFN HyperLoRA (overrides --auto-discover-adaptation / --position-memory-dir)')
+    parser.add_argument('--no-decision-head', action='store_true', default=False,
+                        help='opt out of calibrated Decision Head (overrides --auto-discover-adaptation / --decision-head)')
     return parser
+
+
+def resolve_auto_discover_adaptation(args) -> bool:
+    """Resolve effective ``--auto-discover-adaptation``.
+
+    Explicit ``--auto-discover-adaptation`` / ``--no-auto-discover-adaptation`` always takes precedence.
+    When omitted (``None``): STRICTLY OFF whenever ``--transport-scope`` is set (pinned ``held_eval`` / GRPO RL
+    actors so policy SHA identity is never polluted), and ON otherwise (interactive/evolve serving, or whenever
+    ``--adaptation-domain-dir`` is passed without ``--transport-scope``).
+    """
+    explicit = getattr(args, 'auto_discover_adaptation', None)
+    if explicit is not None:
+        return bool(explicit)
+    if getattr(args, 'transport_scope', None):
+        return False
+    return True
+
+
+def resolve_sglang_shared_basis_slots(args) -> int:
+    """Resolve effective ``--sglang-shared-basis-slots``: explicit value (``0`` opts out), or
+    ``max(8, --sglang-adapter-slots)`` whenever ``--sglang-shared-basis`` or SGLang T3 compiler state is active."""
+    explicit = getattr(args, 'sglang_shared_basis_slots', None)
+    if explicit is not None:
+        return max(0, int(explicit))
+    if getattr(args, 'sglang_shared_basis', None) or (
+        getattr(args, 'engine', 'native') == 'sglang' and getattr(args, 't3_compiler_state', None) is not None
+    ):
+        adapter_slots = int(getattr(args, 'sglang_adapter_slots', 4) or 0)
+        return max(8, adapter_slots)
+    return 0
+
+
+def resolve_t3_share_sglang_engine(args) -> bool:
+    """Resolve effective ``--t3-share-sglang-engine``: explicit flag wins; otherwise ON when ``--engine sglang``
+    and ``--t3-compiler-state`` is active."""
+    explicit = getattr(args, 't3_share_sglang_engine', None)
+    if explicit is not None:
+        return bool(explicit)
+    return bool(getattr(args, 'engine', 'native') == 'sglang' and getattr(args, 't3_compiler_state', None) is not None)
+
+
+def resolve_sglang_overlap_schedule(args) -> bool:
+    """Resolve effective ``--sglang-overlap-schedule``: explicit flag wins; otherwise auto-ON on SGLang when
+    ``--transport-scope`` is NOT set, and strictly OFF when ``--transport-scope`` IS set."""
+    explicit = getattr(args, 'sglang_overlap_schedule', None)
+    if explicit is not None:
+        return bool(explicit)
+    if getattr(args, 'transport_scope', None):
+        return False
+    return bool(getattr(args, 'engine', 'native') == 'sglang')
+
+
+def torch_memory_saver_available(python: str | Path | None = None) -> bool:
+    """Return True if ``torch_memory_saver`` is importable in the target interpreter."""
+    import importlib.util
+    if python is not None:
+        try:
+            py_path = Path(python).resolve()
+            if py_path != Path(sys.executable).resolve():
+                lib_dir = py_path.parent.parent / 'lib'
+                if lib_dir.is_dir() and any(lib_dir.glob('python*/site-packages/torch_memory_saver*')):
+                    return True
+                return False
+        except OSError:
+            pass
+    try:
+        return importlib.util.find_spec('torch_memory_saver') is not None
+    except Exception:
+        return False
+
+
+def resolve_sglang_memory_saver(args, *, python: str | Path | None = None) -> bool:
+    """Resolve effective ``--sglang-memory-saver``: explicit flag wins; otherwise auto-ON when
+    ``torch_memory_saver`` is importable."""
+    explicit = getattr(args, 'sglang_memory_saver', None)
+    if explicit is not None:
+        return bool(explicit)
+    return torch_memory_saver_available(python=python)
+
+
+def apply_adaptation_auto_discovery(args, checkpoint=None, *, data_nvme_root=None):
+    """Apply `--auto-discover-adaptation` and `--no-t3` / `--no-position-memory` / `--no-decision-head` opt-outs."""
+    no_t3 = bool(getattr(args, 'no_t3', False))
+    no_pm = bool(getattr(args, 'no_position_memory', False))
+    no_dh = bool(getattr(args, 'no_decision_head', False))
+    discovered = None
+
+    if resolve_auto_discover_adaptation(args):
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        from launch_evolve_local_adapted import auto_discover_adaptation_artifacts
+
+        discovered = auto_discover_adaptation_artifacts(
+            getattr(args, 'adaptation_domain_dir', None),
+            checkpoint if checkpoint is not None else getattr(args, 'checkpoint', None),
+            data_nvme_root=data_nvme_root,
+            no_t3=no_t3,
+            no_position_memory=no_pm,
+            no_decision_head=no_dh,
+        )
+        if not no_t3:
+            if getattr(args, 't3_compiler_state', None) is None:
+                args.t3_compiler_state = discovered['t3_compiler_state']
+            if getattr(args, 't3_kb', None) is None:
+                args.t3_kb = discovered['t3_kb']
+            if getattr(args, 't3_seed_kb', None) is None:
+                args.t3_seed_kb = discovered['t3_seed_kb']
+            if getattr(args, 't3_native_query_projector', None) is None:
+                args.t3_native_query_projector = discovered['t3_native_query_projector']
+        if not no_pm and getattr(args, 'position_memory_dir', None) is None:
+            args.position_memory_dir = discovered['position_memory_dir']
+        if not no_dh and getattr(args, 'decision_head', None) is None:
+            args.decision_head = discovered['decision_head']
+
+    if no_t3:
+        args.t3_compiler_state = None
+        args.t3_kb = None
+        args.t3_seed_kb = None
+        args.t3_native_query_projector = None
+    if no_pm:
+        args.position_memory_dir = None
+    if no_dh:
+        args.decision_head = None
+
+    return discovered
+
+
+def build_adaptation_stack_summary(args, *, compile_site_service=None, position_memory=None, decision_head=None):
+    """Build structured `adaptation_stack_summary` boot event enumerating every externalization pillar."""
+    compiler = getattr(compile_site_service, 'compiler', None) if compile_site_service is not None else None
+    scoped_kb = getattr(compiler, 'scoped_kb', None) if compiler is not None else None
+    seed_kb = getattr(compiler, 'seed_kb', None) if compiler is not None else None
+    sglang_slots = int(getattr(args, 'sglang_adapter_slots', 0) or 0)
+    sglang_rank = getattr(args, 'sglang_adapter_rank', None)
+    eff_rank = int(sglang_rank) if sglang_rank is not None else DEFAULT_ADAPTER_RANK
+    return {
+        'event': 'adaptation_stack_summary',
+        'engine': getattr(args, 'engine', 'native'),
+        'auto_discover_adaptation': resolve_auto_discover_adaptation(args),
+        'adapter_slots': {
+            'active': bool(getattr(args, 'engine', 'native') == 'sglang' and sglang_slots > 0),
+            'slots': sglang_slots,
+            'rank': eff_rank,
+            'default_release': str(args.adapter_release) if getattr(args, 'adapter_release', None) else None,
+        },
+        't3_jit': {
+            'active': compile_site_service is not None,
+            'compiler_state': str(args.t3_compiler_state) if getattr(args, 't3_compiler_state', None) else None,
+            'native_query_projector': str(args.t3_native_query_projector) if getattr(args, 't3_native_query_projector', None) else None,
+            'opted_out': bool(getattr(args, 'no_t3', False)),
+        },
+        't3_kb': {
+            'active': scoped_kb is not None,
+            'path': str(args.t3_kb) if getattr(args, 't3_kb', None) else None,
+            'index': getattr(args, 't3_kb_index', None),
+        },
+        't3_seed_kb': {
+            'active': seed_kb is not None,
+            'path': str(args.t3_seed_kb) if getattr(args, 't3_seed_kb', None) else None,
+            'index': getattr(args, 't3_seed_kb_index', None),
+        },
+        'position_memory': {
+            'active': position_memory is not None,
+            'dir': str(getattr(position_memory, 'directory', None)) if position_memory is not None else None,
+            'opted_out': bool(getattr(args, 'no_position_memory', False)),
+        },
+        'ffn_hyperlora': {
+            'active': bool(position_memory is not None and getattr(position_memory, 'ffn_lora_active', False)),
+            'rank': int(getattr(position_memory, 'ffn_lora_rank', 0) or 0) if position_memory is not None else 0,
+        },
+        'decision_head': {
+            'active': decision_head is not None,
+            'path': str(args.decision_head) if getattr(args, 'decision_head', None) else None,
+            'adapter': decision_head.get('adapter') if isinstance(decision_head, dict) else None,
+            'opted_out': bool(getattr(args, 'no_decision_head', False)),
+        },
+    }
 
 
 def load_position_memory_for_engine(engine, args, *, expected_checkpoint_sha256: str | None = None):
@@ -294,6 +485,7 @@ def main(*, store_factory=None) -> None:
     from natlang_neuralese.common.attention_backend import configure_sdpa_backend
     configure_sdpa_backend(args.sdpa_backend)
     checkpoint = args.checkpoint.resolve(strict=True)
+    apply_adaptation_auto_discovery(args, checkpoint=checkpoint)
     bindings = [('checkpoint', checkpoint, args.checkpoint_sha256)]
     if args.native_actor_view:
         bindings.append(('actor view', args.native_actor_view.resolve(strict=True), args.native_actor_view_sha256))
@@ -355,6 +547,13 @@ def main(*, store_factory=None) -> None:
         engine.set_actor_export({'kind': 'exact', 'format': args.actor_export_format, 'sha256': args.checkpoint_sha256})
     engine.start()
     server = serve(engine, args.host, args.port, compile_site_service=compile_site_service, decision_head=decision_head)
+    adaptation_summary = build_adaptation_stack_summary(
+        args,
+        compile_site_service=compile_site_service,
+        position_memory=position_memory,
+        decision_head=decision_head,
+    )
+    print(json.dumps(adaptation_summary), flush=True)
     print(json.dumps({'event': 'native_training_checkpoint_serving',
         'native_state': True,
         'checkpoint_sha256': args.training_source_sha256 if args.transport_receipt else args.checkpoint_sha256,
@@ -412,7 +611,26 @@ def build_t3_compile_site_service(engine, args, checkpoint):
             else (Path(checkpoint).parent / 't3-releases'))
     )
     release_root.mkdir(parents=True, exist_ok=True)
-    t3_device = getattr(args, 't3_device', None) or ('cpu' if args.engine == 'sglang' else args.device)
+    explicit_share = getattr(args, 't3_share_sglang_engine', None)
+    share_sglang = resolve_t3_share_sglang_engine(args)
+    explicit_t3_device = getattr(args, 't3_device', None)
+    if explicit_t3_device is not None:
+        t3_device = explicit_t3_device
+    elif share_sglang and args.engine == 'sglang':
+        t3_device = args.device
+    else:
+        t3_device = 'cpu' if args.engine == 'sglang' else args.device
+    if share_sglang and (args.engine != 'sglang' or str(t3_device) != str(args.device) or engine is None):
+        if explicit_share is True:
+            raise ValueError('shared compiler engine requires SGLang and matching model/compiler device')
+        print(json.dumps({
+            'event': 't3_share_sglang_engine_fallback',
+            'reason': 'engine or device mismatch for shared SGLang compiler engine; falling back to standalone compiler',
+            'engine': args.engine,
+            'device': str(args.device),
+            't3_device': str(t3_device),
+        }), file=sys.stderr, flush=True)
+        share_sglang = False
     saved_meta = torch.load(state_path, map_location='cpu', weights_only=False)
     cfg_meta = CompiledSiteConfig.from_dict(saved_meta['config'])
     scoped_kb, nqp = load_t3_kb_and_projector(
@@ -422,7 +640,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         key_dim=cfg_meta.key_dim,
         value_dim=cfg_meta.value_dim,
         device=t3_device,
-        index=getattr(args, 't3_kb_index', 'exact'),
+        index=getattr(args, 't3_kb_index', 'auto'),
         immutable=bool(getattr(args, 't3_immutable_kb', False)),
     )
     seed_kb = load_t3_seed_kb(
@@ -433,9 +651,6 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         index=str(getattr(args, 't3_seed_kb_index', 'ivf') or 'ivf'),
         immutable=bool(getattr(args, 't3_immutable_kb', False)),
     )
-    share_sglang = bool(getattr(args, 't3_share_sglang_engine', False))
-    if share_sglang and (args.engine != 'sglang' or str(t3_device) != str(args.device)):
-        raise ValueError('shared compiler engine requires SGLang and matching model/compiler device')
     reuse_engine = share_sglang or (args.engine == 'native' and str(t3_device) == str(args.device))
     service = CompiledSiteService.from_t2_state(
         state_path=state_path,
@@ -455,7 +670,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
     )
     if (args.engine == 'sglang'
             and not getattr(args, 'sglang_shared_basis', None)
-            and int(getattr(args, 'sglang_shared_basis_slots', 0) or 0) > 0):
+            and resolve_sglang_shared_basis_slots(args) > 0):
         from natlang_neuralese.export.native_hf import adapter_targets
         targets = adapter_targets(engine.shared_model)
         sb_out = release_root / 'shared_basis_fp32.safetensors'
@@ -491,7 +706,23 @@ def load_decision_head_for_engine(engine, decision_head_path):
     if decision_head_path is None:
         return None
     p = Path(decision_head_path).resolve(strict=True)
-    cfg_path = (p / 'decision_head.json') if p.is_dir() else p
+    if p.is_file() and p.suffix == '.pt':
+        sibling_json = p.parent / 'decision_head.json'
+        if sibling_json.is_file():
+            cfg_path = sibling_json
+        else:
+            import torch
+
+            loaded = torch.load(str(p), map_location='cpu', weights_only=False)
+            config = (
+                {k: v for k, v in loaded.items() if isinstance(v, (str, int, float, bool, list, dict))}
+                if isinstance(loaded, dict)
+                else {}
+            )
+            config.setdefault('checkpoint', str(p))
+            return config
+    else:
+        cfg_path = (p / 'decision_head.json') if p.is_dir() else p
     if not cfg_path.is_file():
         raise FileNotFoundError(f'decision_head.json not found at {cfg_path}')
     config = json.loads(cfg_path.read_text(encoding='utf-8'))
@@ -910,6 +1141,8 @@ def launch_sglang(engine, args, checkpoint, release=None):
     if why:
         print(json.dumps({'event': 'sglang_weight_dtype_fallback', 'requested': args.sglang_weight_dtype,
                           'serving': weight_dtype, 'reason': why}), flush=True)
+    overlap_schedule = resolve_sglang_overlap_schedule(args)
+    memory_saver = resolve_sglang_memory_saver(args, python=python)
     command = [python, '-m', 'sglang.launch_server', '--model-path', str(export_dir), '--host', '127.0.0.1',
                '--port', str(port), '--dtype', 'bfloat16', '--mem-fraction-static', f'{fraction:.4f}',
                *(['--quantization', 'fp8'] if weight_dtype == 'fp8' else []),
@@ -921,9 +1154,9 @@ def launch_sglang(engine, args, checkpoint, release=None):
                '--cuda-graph-max-bs-decode', str(args.sglang_max_running),
                '--incremental-streaming-output', '--stream-interval', '8',
                '--skip-tokenizer-init', '--trust-remote-code', *swa,
-               *([] if args.sglang_overlap_schedule else ['--disable-overlap-schedule']),
+               *([] if overlap_schedule else ['--disable-overlap-schedule']),
                *sglang_head_args(args),
-               *(['--enable-memory-saver'] if args.sglang_memory_saver else []),
+               *(['--enable-memory-saver'] if memory_saver else []),
                *(['--speculative-algorithm', 'NGRAM', '--speculative-num-draft-tokens', str(speculative['draft_tokens']),
                   '--speculative-ngram-max-bfs-breadth', '1', '--speculative-ngram-min-bfs-breadth', '1']
                  if speculative else []), *args.sglang_arg]
@@ -940,13 +1173,13 @@ def launch_sglang(engine, args, checkpoint, release=None):
            'NATLANG_SGLANG_PROJECTION': args.sglang_projection, 'NATLANG_ADAPTER_SLOTS': str(args.sglang_adapter_slots),
            'NATLANG_ADAPTER_RANK': str(args.sglang_adapter_rank)}
     sb_path = getattr(args, 'sglang_shared_basis', None)
-    sb_slots = int(getattr(args, 'sglang_shared_basis_slots', 0) or 0)
+    sb_slots = resolve_sglang_shared_basis_slots(args)
     if sb_path and sb_slots > 0 and source.get('shared_basis_bca'):
         env['NATLANG_SHARED_BASIS_PATH'] = str(Path(sb_path).resolve())
         env['NATLANG_SHARED_BASIS_SLOTS'] = str(sb_slots)
     else:
         sb_path, sb_slots = None, 0
-    if args.sglang_memory_saver:
+    if memory_saver:
         # torch_memory_saver refuses to start under expandable segments, which memory_ledger.py sets for every unit
         # ("TorchMemorySaver is disabled ... expandable_segments is not supported yet"): the engine allocates its pools
         # once, so it runs without them
@@ -966,7 +1199,7 @@ def launch_sglang(engine, args, checkpoint, release=None):
                              'declared_commit': source['declared_commit'], 'dirty': source['dirty']},
                        adapter_slots=args.sglang_adapter_slots, adapter_rank=args.sglang_adapter_rank,
                        shared_basis_path=sb_path, shared_basis_slots=sb_slots,
-                       projection=args.sglang_projection, overlap_schedule=args.sglang_overlap_schedule,
+                       projection=args.sglang_projection, overlap_schedule=overlap_schedule,
                        kv_cache_dtype=args.sglang_kv_cache_dtype, kv_layout=layout, head_logits=args.sglang_head_logits,
                        weight_dtype=weight_dtype,
                        max_running=args.sglang_max_running, track_input_end=bool(source.get('track_input_end')),

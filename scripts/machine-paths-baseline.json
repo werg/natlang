@@ -1,23 +1,8 @@
 {
   "files": [
-    "scripts/build_code_skill_episodes.py",
-    "scripts/consolidate_dgx_checkout.py",
     "scripts/coord.py",
-    "scripts/neuralese_data/agents.py",
-    "scripts/neuralese_data/bgkit.py",
-    "scripts/neuralese_data/common.py",
-    "scripts/neuralese_data/export_bgkit_jsonl.py",
-    "scripts/neuralese_data/inventory.py",
-    "scripts/neuralese_data/schnitzel.py",
-    "scripts/neuralese_data/splits.py",
-    "scripts/neuralese_port_records.py",
-    "scripts/neuralese_s3_subset.py",
-    "scripts/prepare_training_exclusion_plan.py",
-    "scripts/reclaim_file_cache.py",
     "scripts/sync_training_corpora.py",
     "tests/neuralese/test_hf_port.py",
-    "tests/test_neuralese_port_records.py",
-    "tests/test_prepare_training_exclusion_plan.py",
     "tests/test_sync_training_corpora.py"
   ]
 }

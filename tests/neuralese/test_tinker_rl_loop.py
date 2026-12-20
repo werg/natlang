@@ -468,8 +468,8 @@ def test_rubric_scheduler_held_exclusion_and_cli_opt_outs(tmp_path: Path):
     # CLI defaults and opt-outs override positive values
     args_def = trl.parse_args(['--work', str(tmp_path)])
     assert args_def.rubric_mix is None
-    assert args_def.concise_pass_bonus == 0.0
-    assert args_def.idiomatic_bonus == 0.0
+    assert args_def.concise_pass_bonus == pytest.approx(0.05)
+    assert args_def.idiomatic_bonus == pytest.approx(0.05)
     assert args_def.budget_exhaustion_penalty == pytest.approx(0.10)
 
     args_optin = trl.parse_args([

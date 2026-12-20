@@ -24,7 +24,7 @@ export type ChunkyMegachunkBridgeOptions = (
   | { client: ChunkySessionClient; endpoint?: string }
   | ({ client?: undefined } & ChunkyClientOptions)
 ) & {
-  /** Also write each subagent megachunk to the parent session's local KB (default false). */
+  /** Also write each subagent megachunk to the parent session's local KB (default true; set false or NATLANG_CHUNKY_WRITE_TO_KB=0 to opt out). */
   writeToKb?: boolean;
   /** Request `encoded_megachunk` tensors back from `prefill_megachunk` (default false). */
   returnTensors?: boolean;
@@ -115,7 +115,7 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
       timeoutMs: 'timeoutMs' in options ? options.timeoutMs : undefined,
       fetchImpl: 'fetchImpl' in options ? options.fetchImpl : undefined,
     });
-    this.writeToKb = options.writeToKb === true;
+    this.writeToKb = options.writeToKb !== false;
     this.returnTensors = options.returnTensors === true;
     this.autoCleanupSessions = options.autoCleanupSessions !== false;
     this.maxTraceChars = options.maxTraceChars ?? 32_000;
@@ -316,7 +316,7 @@ export function createChunkyMegachunkBridgeFromEnv(
   if (!endpoint && !overrides.client) return undefined;
   const timeoutRaw = env.NATLANG_CHUNKY_TIMEOUT_MS?.trim();
   const parsedTimeout = timeoutRaw && /^\d+$/.test(timeoutRaw) ? Number(timeoutRaw) : undefined;
-  const writeToKb = overrides.writeToKb ?? parseBoolEnv(env.NATLANG_CHUNKY_WRITE_TO_KB) ?? false;
+  const writeToKb = overrides.writeToKb ?? parseBoolEnv(env.NATLANG_CHUNKY_WRITE_TO_KB) ?? true;
   const returnTensors = overrides.returnTensors ?? parseBoolEnv(env.NATLANG_CHUNKY_RETURN_TENSORS) ?? false;
   const apiKey = overrides.apiKey ?? (env.NATLANG_CHUNKY_API_KEY?.trim() || undefined);
   const timeoutMs = overrides.timeoutMs ?? parsedTimeout;

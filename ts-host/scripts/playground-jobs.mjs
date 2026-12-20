@@ -89,8 +89,17 @@ export function createPlaygroundJobs(root) {
         const steps = Number(config.steps ?? 300);
         if (!Number.isInteger(steps) || steps < 1 || steps > 100000) fail('steps must be 1–100000');
         const model = config.model ? inside(config.model, ['runs']) : null;
-        return { cmd: 'bash', args: ['scripts/train_and_publish_browser.sh', data,
-          inside(output, ['runs']), `playground-${name}`, String(steps), ...(model ? [model] : [])] };
+        const runDir = inside(output, ['runs']);
+        const baseModel = model ?? (process.env.NATLANG_BASE_MODEL ?? 'LiquidAI/LFM3-1.7B');
+        const checkpoint = model ?? baseModel;
+        const script = [
+          'set -euo pipefail',
+          'python3 scripts/neuralese_data/exp0_sft.py train --turns "$1" --out-dir "$2" --max-steps "$4" --checkpoint-at-max-steps --base "$5" --checkpoint "$6"',
+          'PUBLISH=(node scripts/publish_browser_model.mjs --run "$2" --name "$3" --quant Q4_K_M)',
+          'if [ -n "${NATLANG_MODEL_DOWNLOAD_URL:-}" ]; then PUBLISH+=(--download-url "$NATLANG_MODEL_DOWNLOAD_URL"); fi',
+          '"${PUBLISH[@]}"',
+        ].join('; ');
+        return { cmd: 'bash', args: ['-c', script, '_', data, runDir, `playground-${name}`, String(steps), baseModel, checkpoint] };
       }
       case 'evaluate': {
         const label = String(config.modelLabel ?? '').trim();

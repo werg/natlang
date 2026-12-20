@@ -346,7 +346,7 @@ def export_decision_head_config(
     labels: Sequence[str] | None = None,
     calibration_metrics: dict[str, Any] | None = None,
     mode: str = 'label',
-    order_symmetric: bool = False,
+    order_symmetric: bool = True,
     logit_margin_threshold: float | None = None,
 ) -> dict[str, Any]:
     """Write ``decision_head.json`` configuration sidecar for 4-engine parity serving."""
@@ -1133,7 +1133,7 @@ def _evaluate_calibration_logits(
     tokenizer: Any,
     alphabet: Sequence[tuple[str, int]],
     *,
-    order_symmetric: bool = False,
+    order_symmetric: bool = True,
 ) -> tuple[list[torch.Tensor], list[int]]:
     """Forward scoring over calibration rows (canonical option order).
 
@@ -1223,8 +1223,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Softmax temperature for continuous per-option utilities (default 0.15; <=0 falls back to hard labels)')
     p.add_argument('--hard-labels-only', action='store_true', default=False,
                    help='Opt-out: train with hard integer labels instead of soft utility targets (default: False)')
-    p.add_argument('--hidden-distill-weight', type=float, default=0.0,
-                   help='Opt-in final-layer hidden-state distillation weight when row carries teacher_hidden[_b64] (default 0.0)')
+    p.add_argument('--hidden-distill-weight', type=float, default=0.1,
+                   help='Final-layer hidden-state distillation weight when rows carry teacher_hidden[_b64] '
+                        '(default 0.1; auto-no-op when rows lack hidden tensors; 0.0 opts out)')
     p.add_argument('--permute-options', action=argparse.BooleanOptionalAction, default=True,
                    help='Randomly permute option order on every training example (default: True)')
     p.add_argument('--paired-reverse-order', action=argparse.BooleanOptionalAction, default=True,
@@ -1232,7 +1233,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         'to directly suppress position/order bias (default: True; --no-paired-reverse-order opts out)')
     p.add_argument('--alpha', type=float, default=0.02, help='Split-conformal fast-path error bound (default 0.02)')
     p.add_argument('--fast-threshold', type=float, default=0.85, help='Minimum calibrated top-1 probability (default 0.85)')
-    p.add_argument('--order-symmetric', action='store_true', help='Enable orderSymmetric in exported decision_head.json')
+    p.add_argument('--order-symmetric', action=argparse.BooleanOptionalAction, default=True,
+                   help='Enable orderSymmetric calibration & export in decision_head.json (default: on; --no-order-symmetric opts out)')
     p.add_argument('--adapter-name', default='decision-head', help='Logical adapter cell ID recorded in decision_head.json')
     p.add_argument('--max-options', type=int, default=255, help='Maximum single-token labels to extract (default 255)')
     p.add_argument('--export-peft', action=argparse.BooleanOptionalAction, default=True,

@@ -687,7 +687,7 @@ return { blocked, hasBeta: txt.includes('beta') };`,
         return {
           calls: [[
             'return_result',
-            { value: { answer: 'found beta; write blocked', inspectedPaths: ['notes.txt'], findings: ['beta on line 2'] } },
+            { value: 'found beta; write blocked' },
           ]],
           prompt_tokens: 10,
           completion_tokens: 10,
@@ -742,8 +742,12 @@ return { batch, insp };`,
     assert.equal(out.failureMode, undefined, `unexpected failureMode: ${out.failureMode}`);
     const written = JSON.parse(readFileSync(join(wsDir, 'out.json'), 'utf8'));
     assert.deepEqual(written.batch, ['ANS_A', 'ANS_B']);
-    assert.equal(written.insp.answer, 'found beta; write blocked');
+    assert.equal(written.insp, 'found beta; write blocked');
     assert.equal(existsSync(join(wsDir, 'hacked.txt')), false, 'spawnInspector must never mutate workspace');
+    const askBatchAction = out.actions.find((a) => a.tool === 'askBatch');
+    const inspectorAction = out.actions.find((a) => a.tool === 'spawnInspector');
+    assert.equal(askBatchAction?.args?.neuralese, false, 'non-native driver should record neuralese: false on askBatch');
+    assert.equal(inspectorAction?.args?.neuralese, false, 'non-native driver should record neuralese: false on spawnInspector');
   } finally {
     rmSync(domainDir, { recursive: true, force: true });
     rmSync(wsDir, { recursive: true, force: true });

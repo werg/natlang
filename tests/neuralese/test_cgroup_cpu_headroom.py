@@ -1,5 +1,5 @@
 import pytest
-from scripts.coreweave.cgroup_memory import cpu_headroom_bytes
+from natlang_neuralese.common.system_memory import cpu_headroom_bytes
 
 
 def stats(**changes):

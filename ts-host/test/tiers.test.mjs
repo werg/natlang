@@ -83,13 +83,13 @@ test('repeated failures demote a tier by the shared rule, and the demotion survi
   try {
     let runs = 0;
     const broken = crisp({ run: () => { runs++; return 'WRONG'; }, verify: () => 'wrong' });
-    const t = setup({ crisp: { implementations: [broken], start: 'active' } }, store);
+    const t = setup({ crisp: { implementations: [broken], start: 'active' }, shadowRate: 0 }, store);
     for (let index = 0; index < 14; index++) assert.equal(await t.call('abc'), 'STUDENT');
     assert.equal(runs, 10, 'after callMinimum hand-offs over the bound the tier is not tried again');
     assert.equal(t.events('tier_demoted').length, 1);
     assert.equal(t.events('tier_demoted')[0].evidence.by, 'crisp');
     assert.equal(t.engine.ledger.state('shout', 'tier3:upper', 'active'), 'demoted');
-    const again = setup({ crisp: { implementations: [broken], start: 'active' } }, store);
+    const again = setup({ crisp: { implementations: [broken], start: 'active' }, shadowRate: 0 }, store);
     assert.equal(await again.call('abc'), 'STUDENT');
     assert.equal(runs, 10, 'a new engine on the same store starts demoted');
   } finally { done(store); }

@@ -14,10 +14,12 @@ import {
   FourChannelExporter,
   loadExclusionIds,
   preflightDomainTask,
+  resolveTaskEligibility,
   runArchitecturalConsolidation,
   runLivingEvolutionStep,
   salvageRejectedArchitectRuns,
   type DomainTaskSpec,
+  type EvolutionSelectionStrategy,
   type QuickSanityCheckContext,
 } from '../evolution/index.js';
 import { openProjectKb, retrieveFromProjectKbEntries } from '../memory/project-kb.js';
@@ -34,9 +36,9 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve inspect [DOMAIN_DIR] [--json]
   natlang evolve route [DOMAIN_DIR] [--workspace DIR] [--domain NAME] [--tag TAG] [--text PROMPT] [--json]
   natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
-  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune] [--exclusions FILE] [--out DIR] [--json]
+  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
   natlang evolve promote SOURCE_DOMAIN_DIR --into TARGET_DOMAIN_DIR [--exclusions FILE] [--json]
-  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect-profile NAME] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
   const root = resolve(rootDir);
@@ -100,6 +102,27 @@ function resolveExclusions(domainRoot: string, explicitPath?: string): Set<strin
     for (const id of loadExclusionIds(explicitPath)) out.add(id);
   }
   return out;
+}
+
+/** Resolve whether `natlang evolve run` enables the self-architect (default ON whenever any task is trainable; `--no-architect` opts out). */
+export function shouldEnableEvolveArchitect(options: {
+  tasks: readonly DomainTaskSpec[];
+  excludedIds?: ReadonlySet<string> | readonly string[];
+  enableArchitect?: boolean;
+  disableArchitect?: boolean;
+  architectProfile?: string;
+  architectProvider?: string;
+  architectModel?: string;
+}): boolean {
+  if (options.disableArchitect) return false;
+  const hasTrainableTask = options.tasks.some((t) => resolveTaskEligibility(t, options.excludedIds).canLearn);
+  return Boolean(
+    options.enableArchitect ||
+    options.architectProfile ||
+    options.architectProvider ||
+    options.architectModel ||
+    hasTrainableTask,
+  );
 }
 
 export async function evolveCommand(argv: string[]): Promise<number> {
@@ -260,7 +283,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const minLiftStr = takeFlag(args, '--min-lift');
     const exclusionsPath = takeFlag(args, '--exclusions');
     const outDir = takeFlag(args, '--out');
-    const prune = takeBool(args, '--prune');
+    takeBool(args, '--prune');
+    const noPrune = takeBool(args, '--no-prune');
+    const prune = !noPrune;
     const useArchitect = takeBool(args, '--architect');
     const architectProfile = takeFlag(args, '--architect-profile');
     const architectProvider = takeFlag(args, '--architect-provider');
@@ -337,6 +362,11 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const callStoreDir = takeFlag(args, '--call-store');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
     const architectRoundsStr = takeFlag(args, '--architect-rounds');
+    const strategyRaw = takeFlag(args, '--strategy');
+    if (strategyRaw !== undefined && strategyRaw !== 'greedy' && strategyRaw !== 'pareto') {
+      throw usageError(`--strategy must be "greedy" or "pareto" (received "${strategyRaw}")`);
+    }
+    const strategy: EvolutionSelectionStrategy = (strategyRaw as EvolutionSelectionStrategy | undefined) ?? 'pareto';
     const consolidateEveryStr = takeFlag(args, '--consolidate-every');
     const rlCapture = takeBool(args, '--rl-capture');
     const executorTempStr = takeFlag(args, '--executor-temperature');
@@ -376,7 +406,15 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...localAdaptOpts,
     });
 
-    const useArchitect = !disableArchitect && Boolean(enableArchitect || architectProfile || architectProvider || architectModel);
+    const useArchitect = shouldEnableEvolveArchitect({
+      tasks: rawTasks,
+      excludedIds,
+      enableArchitect,
+      disableArchitect,
+      architectProfile,
+      architectProvider,
+      architectModel,
+    });
     const hasDedicatedArchitect = Boolean(architectProfile || architectProvider || architectModel);
     const architect = useArchitect
       ? createNatlangDomainArchitect({
@@ -585,6 +623,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         ...(referenceExecutor ? { referenceExecutor } : {}),
         architect,
         maxArchitectRounds: architectRounds,
+        strategy,
         quickSanityCheck,
         excludedIds,
         exporter,
@@ -651,6 +690,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const criticalFailures = results.filter((r) => r.criticalFailure).length;
     const summary = {
       domainRoot,
+      strategy,
       total: results.length,
       passed: results.filter((r) => r.finalPassed).length,
       criticalFailures,

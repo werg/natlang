@@ -191,7 +191,7 @@ const SUPERVISION_HELP = {
   natlang kb curate LESSON [DIR] --action ADD_NEW|MERGE|REPLACE|SKIP [--target RECORD_ID] [--scope SCOPE] [--json]
   natlang kb remove RECORD_ID [DIR] [--json]
   natlang kb rollback [DIR] [--json]
-  natlang kb graduate RECORD_ID [DIR] --function FILE.nl --name SKILL_NAME [--description TEXT] [--remove] [--json]
+  natlang kb graduate RECORD_ID [DIR] --function FILE.nl --name SKILL_NAME [--description TEXT] [--keep-in-kb] [--json]
 
 Stores lessons in .natlang/kb/store.json with atomic rollback snapshots; normal runs load
 site-matched lessons automatically (--no-compiled opts out). graduate promotes a proven lesson
@@ -425,7 +425,7 @@ protected item (types.ts, protect: lists) changed; it prints the rollback comman
   natlang evolve route [DOMAIN_DIR] [--workspace DIR] [--domain NAME] [--tag TAG] [--text PROMPT] [--json]
   natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
   natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune] [--exclusions FILE] [--out DIR] [--json]
-  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect-profile NAME] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`,
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect-profile NAME] [--strategy greedy|pareto] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`,
 };
 HELP_TOPICS.package = HELP_TOPICS.packages!;
 

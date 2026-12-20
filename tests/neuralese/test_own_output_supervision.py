@@ -261,15 +261,6 @@ def test_versioned_factor_preserves_only_eligible_native_boundaries_and_reports_
     summary = next(iter(report.values()))
     assert summary['own_output_mass_after'] == pytest.approx(sum(actual[:len(producer)]))
     assert summary['own_output_mass_after'] > summary['own_output_mass_before'] * .01
-    import importlib.util
-    from pathlib import Path
-    spec_path = Path(__file__).resolve().parents[2] / 'scripts/neuralese_data/build_logical_family_objective.py'
-    module_spec = importlib.util.spec_from_file_location('factor_census_builder', spec_path)
-    builder = importlib.util.module_from_spec(module_spec); module_spec.loader.exec_module(builder)
-    mass = {'native': sum(actual), 'ordinary': 20.}
-    scales, _ = builder.capped_scales({'native': .4, 'ordinary': .6}, mass, 8.)
-    assert max(scales.values()) <= 8.
-    assert sum(scales[key] * mass[key] for key in mass) == pytest.approx(sum(mass.values()))
     with pytest.raises(ValueError, match='native boundary policy'):
         objective(decision_factors=[{**spec, 'native_role_ids': [60, 60, 62, 63]}])
 

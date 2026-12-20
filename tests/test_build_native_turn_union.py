@@ -7,7 +7,6 @@ sys.path.insert(0, str(ROOT / 'scripts' / 'neuralese_data'))
 
 from build_native_turn_union import plan_member_rows, _row_identity  # noqa: E402
 from source_review import pending_unpinned_source_groups  # noqa: E402
-import target_set_manifest  # noqa: E402
 
 
 TOKENS = ['lfm', 'mellum']
@@ -321,22 +320,3 @@ def test_held_duplicate_row_inside_member_still_blocks_conflicting_train_copy():
     assert not selected
     assert omissions[('duplicate-member', 'doc')]['reason'] == 'duplicate_document_id_within_member'
     assert omissions[('valid-train', 'doc')]['reason'] == 'conflicting_split_duplicate_id'
-
-
-def test_target_set_signature_pins_supersedes_policy():
-    base = {'id': 'new', 'files': {'full': {'lfm': 'new-lfm', 'mellum': 'new-mellum'}}}
-    superseding = {**base, 'supersedes': ['old']}
-    assert target_set_manifest.signature([base]) != target_set_manifest.signature([superseding])
-
-
-def test_target_set_signature_pins_member_cohorts():
-    import target_set_manifest as tsm
-    member = {'id': 'harness', 'supersedes': [], 'files': {'program-header': {'lfm25': 'a', 'mellum21': 'b'}}}
-    plain = tsm.signature([member])
-    assert tsm.signature([{**member, 'cohort': None}]) == plain
-    assert tsm.signature([{**member, 'cohort': 'agentic-tool-loop'}]) != plain
-
-
-def test_target_set_signature_changes_when_source_review_holds_change():
-    member = {'id': 'render', 'supersedes': [], 'files': {'program-header': {'lfm25': 'a', 'mellum21': 'b'}}}
-    assert target_set_manifest.signature([member], 'old-holds') != target_set_manifest.signature([member], 'new-holds')

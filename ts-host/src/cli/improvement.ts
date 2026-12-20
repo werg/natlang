@@ -141,7 +141,7 @@ async function adoptCallCommand(rest:string[],option:(name:string,fallback?:stri
 }
 
 /**
- * `natlang improve DIR [--proposal FILE] [--model MODEL] [--store DIR] [--seed N] [--max-functions N] [--record FILE] [--dry-run] [--json]`
+ * `natlang improve DIR [--proposal FILE] [--model MODEL] [--store DIR] [--seed N] [--max-functions N] [--record FILE] [--allow-no-gain] [--dry-run] [--json]`
  * (WS8 N4): builds the deterministic support/dev/confirmation case pack from `<DIR>/examples.json` + recorded calls in
  * the CallStore. Without --proposal, the natural-language improver (propose-from-runs.ts) reads the program's recorded
  * failures, escalations, repairs and feedback plus the support examples it answers wrongly, and proposes a change set
@@ -149,7 +149,7 @@ async function adoptCallCommand(rest:string[],option:(name:string,fallback?:stri
  * adoptSource.
  */
 async function improveDirectoryCommand(directory:string,option:(name:string,fallback?:string)=>string|undefined,flags:string[]):Promise<number>{
- const json=flags.includes('--json'),dryRun=flags.includes('--dry-run');
+ const json=flags.includes('--json'),dryRun=flags.includes('--dry-run'),requireImprovement=!flags.includes('--allow-no-gain');
  const seedRaw=option('--seed','0')!,seed=Number(seedRaw);
  if(!Number.isSafeInteger(seed))throw Error(`--seed must be a safe integer, got ${seedRaw}`);
  const storeOpt=option('--store');
@@ -197,7 +197,7 @@ async function improveDirectoryCommand(directory:string,option:(name:string,fall
    decisions=proposed?.decisions??[];
    return proposed;
   };
-  const result=await improveDirectory({directory,store,seed,...(proposal?{proposal}:{propose}),model:driver,decisionModel:decision?.model,recordPath,dryRun});
+  const result=await improveDirectory({directory,store,seed,...(proposal?{proposal}:{propose}),model:driver,decisionModel:decision?.model,recordPath,dryRun,requireImprovement});
   if(json){
    console.log(JSON.stringify({status:result.status,directory:result.directory,changed:result.changed,reasons:result.reasons,summary:result.summary??null,
     splits:{support:result.casePack.splits.support.length,dev:result.casePack.splits.dev.length,confirmation:result.casePack.splits.confirmation.length},

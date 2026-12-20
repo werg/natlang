@@ -46,7 +46,7 @@ DECODER_IDENTITY_KEYS = (
     'embedding_weight_sha256',
     'architecture',
 )
-DEFAULT_KL_TEMPERATURE = 1.5
+DEFAULT_KL_TEMPERATURE = 1.0
 DEFAULT_KL_WEIGHT = 1.0
 DEFAULT_CE_WEIGHT = 0.25
 
@@ -413,7 +413,7 @@ def kb_teacher_kl_loss(
     token_weights: torch.Tensor | None = None,
     ignore_index: int = -100,
     shift_logits: bool = False,
-    use_topk_tail: bool = False,
+    use_topk_tail: bool | None = None,
     return_metrics: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
     """FP32-accumulated temperature-scaled forward KL + optional task CE over supervised tokens only.
@@ -534,7 +534,8 @@ def kb_teacher_kl_loss(
                 )
             ids_active = ids_active.detach().to(device=s_active.device, dtype=torch.long)
             logp_active = logp_active.detach().to(device=s_active.device, dtype=torch.float32)
-            if use_topk_tail:
+            eff_use_topk_tail = (abs(temp - 1.0) <= 1e-6) if use_topk_tail is None else bool(use_topk_tail)
+            if eff_use_topk_tail:
                 if abs(temp - 1.0) > 1e-6:
                     raise ValueError(
                         f'use_topk_tail=True requires temperature == 1.0 (got {temp}); tail mass cannot be '
@@ -663,7 +664,7 @@ class KBDistillConfig:
     kl_weight: float = DEFAULT_KL_WEIGHT
     ce_weight: float = DEFAULT_CE_WEIGHT
     adapter_distill_weight: float = 0.0
-    use_topk_tail: bool = False
+    use_topk_tail: bool = True
     allow_unverified_teacher: bool = False
     kv: bool = True
     adapter: bool = True
@@ -1025,7 +1026,7 @@ def kb_teacher_distill_step(
     ce_weight: float = DEFAULT_CE_WEIGHT,
     adapter_distill_weight: float = 0.0,
     adapter_target_cores: dict[str, torch.Tensor] | None = None,
-    use_topk_tail: bool = False,
+    use_topk_tail: bool | None = None,
     allow_unverified_teacher: bool = False,
     kv: bool = True,
     adapter: bool = True,

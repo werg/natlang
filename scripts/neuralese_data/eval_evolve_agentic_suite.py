@@ -297,7 +297,7 @@ def run_frontier_authored_axis(
     return json.loads(receipt.read_text(encoding="utf-8")) if receipt.is_file() else {}
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Unified multi-axis evolve & general agentic evaluation suite.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -323,13 +323,29 @@ def main() -> None:
     p_run.add_argument("--out-dir", required=True)
     p_run.add_argument("--image", default="natlang-swe-py312:v4")
     p_run.add_argument("--max-seconds", type=int, default=360)
-    p_run.add_argument("--run-kb-ablation", action="store_true", help="Also run empty-KB cold control for KB lift.")
+    p_run.add_argument(
+        "--run-kb-ablation",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also run empty-KB cold control for KB lift (default: on; --no-kb-ablation / --no-run-kb-ablation opts out).",
+    )
+    p_run.add_argument(
+        "--no-kb-ablation",
+        dest="run_kb_ablation",
+        action="store_false",
+        help="Alias for --no-run-kb-ablation: skip empty-KB cold control.",
+    )
     p_run.add_argument("--run-frontier", action="store_true", help="Also run 4 non-SWE frontier-authored suites.")
     p_run.add_argument(
         "--frontier-pack",
         default=str(REPO_ROOT / "benchmarks" / "frontier-authored-eval" / "packs" / "pack-20261213-v1"),
     )
     p_run.add_argument("--frontier-limit", type=int, default=8)
+    return ap
+
+
+def main() -> None:
+    ap = build_parser()
     args = ap.parse_args()
 
     if args.cmd == "materialize-holdout":

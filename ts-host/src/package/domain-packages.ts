@@ -25,6 +25,7 @@ import {
   type DomainPackageMetadata,
   type NatlangPackageManifest,
 } from './manifest.js';
+import { discloseSkillPlaybooks } from '../skills/disclosure.js';
 
 export const CAPABILITY_GRAPH_SCHEMA = 'natlang.capability-graph/v1' as const;
 export const CAPABILITY_GRAPH_RELATIVE_PATH = join('.natlang', 'capabilities', 'graph.json');
@@ -72,8 +73,14 @@ export type MountedDomainBundle = {
   domain?: string;
   mounted: DiscoveredDomainPackage[];
   mountedNames: string[];
-  /** Skill playbooks trimmed cleanly to `maxSkillChars`, ordered by priority. */
+  /** Skill playbooks trimmed cleanly to `maxSkillChars` with progressive disclosure for overflow packages. */
   combinedSkillText: string;
+  /** Progressive skill disclosure metadata & on-demand lookup map for all mounted package `SKILL.md` playbooks. */
+  skillDisclosure?: {
+    inlined: string[];
+    disclosed: string[];
+    documents: Record<string, string>;
+  };
   /** Merged KB entries scoped cleanly to mounted `pkg:<name>`, `domain:<d>`, and `natlang:global`. */
   kbEntries: ProjectKbEntry[];
   /** Merged compiled decisions & verified crisp fast paths from the domain root + mounted packages. */
@@ -93,6 +100,10 @@ export type MountDomainPackagesOptions = {
   strictConflicts?: boolean;
   /** Max total chars of combined `SKILL.md` playbooks mounted into context (default 12000). */
   maxSkillChars?: number;
+  /** Optional inline budget before overflow packages switch to progressive disclosure listing (defaults to `maxSkillChars` or `Math.floor(maxSkillChars * 0.75)` when `progressiveDisclosure` is enabled). */
+  inlineSkillChars?: number;
+  /** Enable budgeted progressive skill disclosure (`skills/disclosure.ts`, default true). Set `'listing-only'` to disclose all playbooks on demand. */
+  progressiveDisclosure?: boolean | 'listing-only';
   /** Optional live capability graph used to surface empirical package conflicts. */
   capabilityGraph?: CapabilityGraph | null;
 };
@@ -386,22 +397,45 @@ export function mountDomainPackages(
   }
   const mergedKbEntries = [...kbById.values()];
 
-  // Build budgeted combined SKILL.md playbooks
+  // Build budgeted combined SKILL.md playbooks using progressive skill disclosure (skills/disclosure.ts)
   const maxSkillChars = Math.max(500, options.maxSkillChars ?? 12_000);
-  const skillBlocks: string[] = [];
-  let usedChars = 0;
-  for (const pkg of resolvedOrder) {
-    if (!pkg.skillText) continue;
-    const pkgLimit = pkg.meta.contextBudgetChars ?? maxSkillChars;
-    const text = pkg.skillText.length > pkgLimit ? `${pkg.skillText.slice(0, pkgLimit).trimEnd()}\n…` : pkg.skillText;
-    const block = `## Package: ${pkg.id}\n${text}`;
-    if (usedChars + block.length > maxSkillChars && skillBlocks.length > 0) {
-      warnings.push(`Omitted SKILL.md for package "${pkg.id}" due to context budget (${maxSkillChars} chars).`);
-      continue;
-    }
-    skillBlocks.push(block);
-    usedChars += block.length + 2;
-  }
+  const disclosureMode = options.progressiveDisclosure ?? true;
+  const playbookInputs = resolvedOrder
+    .filter((pkg): pkg is DiscoveredDomainPackage & { skillText: string } => Boolean(pkg.skillText))
+    .map((pkg) => ({
+      id: pkg.id,
+      description: pkg.manifest.description,
+      skillText: pkg.skillText,
+      ...(pkg.meta.contextBudgetChars ? { budgetChars: pkg.meta.contextBudgetChars } : {}),
+    }));
+  const disclosure = disclosureMode === false
+    ? (() => {
+        const skillBlocks: string[] = [];
+        const inlined: string[] = [];
+        const documents: Record<string, string> = {};
+        let usedChars = 0;
+        for (const pkg of playbookInputs) {
+          documents[pkg.id] = pkg.skillText;
+          documents[`skills.${pkg.id}`] = pkg.skillText;
+          const pkgLimit = pkg.budgetChars ?? maxSkillChars;
+          const text = pkg.skillText.length > pkgLimit ? `${pkg.skillText.slice(0, pkgLimit).trimEnd()}\n…` : pkg.skillText;
+          const block = `## Package: ${pkg.id}\n${text}`;
+          if (usedChars + block.length > maxSkillChars && skillBlocks.length > 0) {
+            warnings.push(`Omitted SKILL.md for package "${pkg.id}" due to context budget (${maxSkillChars} chars).`);
+            continue;
+          }
+          skillBlocks.push(block);
+          inlined.push(pkg.id);
+          usedChars += block.length + 2;
+        }
+        return { text: skillBlocks.join('\n\n'), inlined, disclosed: [] as string[], documents, warnings: [] as string[] };
+      })()
+    : discloseSkillPlaybooks(playbookInputs, {
+        maxTotalChars: maxSkillChars,
+        inlineBudgetChars: options.inlineSkillChars ?? maxSkillChars,
+        mode: disclosureMode === 'listing-only' ? 'listing-only' : 'budgeted',
+      });
+  warnings.push(...disclosure.warnings);
 
   const providedCapabilities = [...new Set(resolvedOrder.flatMap((p) => p.meta.provides ?? []))].sort();
   return {
@@ -409,7 +443,12 @@ export function mountDomainPackages(
     ...(options.domain ? { domain: options.domain } : {}),
     mounted: resolvedOrder,
     mountedNames: resolvedOrder.map((p) => p.id),
-    combinedSkillText: skillBlocks.join('\n\n'),
+    combinedSkillText: disclosure.text,
+    skillDisclosure: {
+      inlined: disclosure.inlined,
+      disclosed: disclosure.disclosed,
+      documents: disclosure.documents,
+    },
     kbEntries: mergedKbEntries,
     compiled: {
       compiledDecisions: mergedCompiledDecisions,

@@ -42,6 +42,9 @@ import { endpointFetch, normalizeEndpointBase } from './model/endpoint-fetch.js'
 import { loadPromptStates } from './model/prompt-states.js';
 import { loadProgramWeights, programWeightsPath } from './adaptation/weights/program-weights.js';
 import { createChunkyMegachunkBridgeFromEnv } from './model/chunky-megachunk-bridge.js';
+import { TierEngine, type TierEngineOptions } from './calls/tiers.js';
+import { prepareFusion } from './fusion/prepare.js';
+import { parseFusionSettings, type FusionSettings } from './fusion/settings.js';
 
 export type NatlangRuntimeConfiguration = {
   /** Model selection: a profile name, or a Pi provider / model override (as `--profile`, `--provider`, `--model`). */
@@ -64,6 +67,10 @@ export type NatlangRuntimeConfiguration = {
   weights?: boolean;
   /** false skips auto-loading project-local `.natlang/compiled/` artifacts and `.natlang/kb/store.json` (`--no-compiled`). */
   compiled?: boolean;
+  /** Call-graph fusion (default on when `programRoot` has fusible edges; `false` or `NATLANG_NO_FUSION=1` opts out). */
+  fusion?: boolean | FusionSettings;
+  /** Tiered execution engine (`calls/tiers.ts`); auto-wired when `NATLANG_FAST_SERVER` is set (`false` opts out). */
+  tiers?: TierEngine | TierEngineOptions | false;
   /** A profile to continue a handoff, or false; default: the profile's `escalate`. */
   escalate?: string | false;
   /** An adaptation artifact to bind to the program and executor. */
@@ -468,11 +475,101 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       closers.push(() => envChunkyBridge.close());
       log.write(`natlang: chunky subagent-to-megachunk bridge enabled (${envChunkyBridge.client.endpoint})\n`);
     }
+    // Tiered execution (`calls/tiers.ts`): explicit `tiers` config or automatic `NATLANG_FAST_SERVER` fast tier.
+    const tiersOptedOut = configuration.tiers === false
+      || ['0', 'off', 'false'].includes(environment.NATLANG_TIERS?.trim().toLowerCase() ?? '');
+    let tiersEngine: TierEngine | undefined;
+    let tieredModels: Record<string, ModelDriver | ModelConfig> | undefined;
+    if (!tiersOptedOut) {
+      if (configuration.tiers instanceof TierEngine) {
+        tiersEngine = configuration.tiers;
+      } else if (configuration.tiers && typeof configuration.tiers === 'object') {
+        tiersEngine = new TierEngine(configuration.tiers);
+      } else {
+        const fastServerRaw = environment.NATLANG_FAST_SERVER?.trim();
+        const fastDisabled = !fastServerRaw || ['0', 'off', 'false'].includes(fastServerRaw.toLowerCase());
+        if (!fastDisabled && fastServerRaw) {
+          const fastModel = environment.NATLANG_FAST_MODEL?.trim() || choice.model;
+          const fastEnv = namedModelEnvironment(environment);
+          const fastChoice = resolveModelChoice({
+            endpoint: fastServerRaw,
+            model: fastModel,
+            ...(environment.NATLANG_FAST_API_KEY_ENV ? { apiKeyEnv: environment.NATLANG_FAST_API_KEY_ENV } : {}),
+          }, fastEnv);
+          const fastSession = createResolvedModelSession(fastChoice, fastEnv, log, {
+            ...(configuration.ensureRuntime ? { ensureRuntime: configuration.ensureRuntime } : {}),
+            ...(configuration.ensureModel ? { ensureModel: configuration.ensureModel } : {}),
+          });
+          closers.push(() => fastSession.close());
+          const fastLoaded = (await runtimeModel(fastChoice, sessionDriver(fastSession))).model!;
+          const fastActor = executorIdentityForChoice(fastChoice).id;
+          tieredModels = {
+            fast: typeof fastLoaded === 'function'
+              ? { driver: fastLoaded, id: fastActor }
+              : { ...fastLoaded, id: fastActor },
+          };
+          tiersEngine = new TierEngine({
+            functions: {
+              '*': {
+                tier1: { model: 'fast', start: 'active' },
+                tier0: {},
+              },
+            },
+          });
+          log.write(`natlang: tiered execution enabled (fast=${fastModel} @ ${fastServerRaw})\n`);
+        }
+      }
+    }
+    const mergedModels = (escalating?.options.models || tieredModels)
+      ? { ...(escalating?.options.models ?? {}), ...(tieredModels ?? {}) }
+      : undefined;
+    const mergedEscalation = escalating?.options.escalation ? { escalation: escalating.options.escalation } : {};
     const runtime = createNatlangRuntime({ ...(calls !== undefined ? { calls: calls === null ? false as const : openMachineStore(calls, environment) } : {}),
       ...configuration.runtime, ...(compiler ? { compiler } : {}), ...(envChunkyBridge ? { chunkyBridge: envChunkyBridge } : {}), ...student, ...(decision ? { decisionModel: decision.model } : {}), ...(program ? { program } : {}), adaptation, executorIdentity,
       ...(root ? { programRoot: configuration.runtime?.programRoot ?? root } : {}),
-      ...traceSinks(configuration.runtime?.trace, escalating?.notice), ...escalating?.options,
+      ...traceSinks(configuration.runtime?.trace, escalating?.notice),
+      ...(mergedModels ? { models: mergedModels } : {}), ...mergedEscalation,
+      ...(tiersEngine ? { tiers: tiersEngine } : {}),
       ...(tuned.weights ? { weights: tuned.weights } : {}) });
+    // Default-on call-graph fusion (opt-out via `fusion: false`, `NATLANG_NO_FUSION=1`, or `natlang.json` `fusion.mode: "off"`).
+    const noFusionEnv = ['1', 'true', 'yes', 'on'].includes(environment.NATLANG_NO_FUSION?.trim().toLowerCase() ?? '')
+      || ['0', 'off', 'false'].includes(environment.NATLANG_FUSION?.trim().toLowerCase() ?? '');
+    const fusionEnabled = configuration.fusion !== false && !noFusionEnv && !configuration.runtime?.fusion;
+    if (root && fusionEnabled && existsSync(root)) {
+      try {
+        let fusionSetting: FusionSettings;
+        let explicitManifestFusion = false;
+        if (configuration.fusion && typeof configuration.fusion === 'object') {
+          fusionSetting = configuration.fusion;
+          explicitManifestFusion = true;
+        } else {
+          let rawFusion: unknown;
+          const manifestPath = join(root, 'natlang.json');
+          if (existsSync(manifestPath)) {
+            try {
+              rawFusion = (JSON.parse(readFileSync(manifestPath, 'utf8')) as { fusion?: unknown }).fusion;
+            } catch { rawFusion = undefined; }
+          }
+          if (rawFusion !== undefined) {
+            fusionSetting = parseFusionSettings(rawFusion);
+            explicitManifestFusion = true;
+          } else {
+            fusionSetting = parseFusionSettings({});
+          }
+        }
+        if (fusionSetting.mode !== 'off') {
+          const preparedFusion = await prepareFusion(runtime, root, fusionSetting);
+          if (preparedFusion && (preparedFusion.edges.length > 0 || explicitManifestFusion)) {
+            (runtime.options as { fusion?: typeof preparedFusion }).fusion = preparedFusion;
+            if (preparedFusion.edges.length > 0) {
+              log.write(`natlang: call-graph fusion enabled (${preparedFusion.edges.length} edge${preparedFusion.edges.length === 1 ? '' : 's'}, mode=${preparedFusion.mode})\n`);
+            }
+          }
+        }
+      } catch {
+        // Directories without fusible call graphs never fail runtime creation.
+      }
+    }
     let closed = false;
     return { runtime, driver, selection, executorIdentity, ...(program ? { program } : {}), adaptation, tuned,
       prepare: async () => { await session.prepare(); await decision?.prepare(); }, modelStatus: () => session.status(),

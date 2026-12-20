@@ -110,7 +110,7 @@ export type GraduateSkillOptions = {
   skillName: string;
   /** Short discovery description for YAML frontmatter (defaults to first sentence of lesson). */
   description?: string;
-  /** Remove the graduated lesson from the KB after writing `SKILL.md` (default false). */
+  /** Remove the graduated lesson from the KB after writing `SKILL.md` (default true; set false to keep in KB). */
   removeFromKb?: boolean;
 };
 
@@ -1305,7 +1305,7 @@ export class ProjectKbStore {
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(skillPath, body, 'utf8');
     let removedFromKb = false;
-    if (options.removeFromKb) {
+    if (options.removeFromKb !== false) {
       removedFromKb = this.remove(recordId).removed;
     }
     return { recordId, skillPath, removedFromKb };
