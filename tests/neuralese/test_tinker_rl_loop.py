@@ -2366,6 +2366,12 @@ def test_create_training_client_with_clean_retry_closes_previous_session():
     assert sleeps == [5.0, 10.0]
 
 
+def test_parse_args_default_temperature_avoids_multiturn_gibberish():
+    args = trl.parse_args(['--work', '/tmp/tinker-rl-temp-check'])
+    assert args.temperature == pytest.approx(0.6)
+
+
+
 
 
 

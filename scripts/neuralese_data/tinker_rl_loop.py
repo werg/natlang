@@ -4794,7 +4794,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--prune-resume-state', action='store_true', default=False)
     p.add_argument('--case-seconds', type=int, default=420)
     p.add_argument('--max-model-requests', type=int, default=30)
-    p.add_argument('--temperature', type=float, default=1.0)
+    p.add_argument(
+        '--temperature',
+        type=float,
+        default=0.6,
+        help='Sampling temperature for on-policy RL rollouts (default 0.6; 1.0 degrades Inkling-2-Mini into token gibberish after ~15-20 SWE turns)',
+    )
     p.add_argument('--top-p', type=float, default=0.95)
     p.add_argument('--max-tokens-per-call', type=int, default=4096)
     p.add_argument('--no-cap-max-tokens', action='store_true', default=False,
