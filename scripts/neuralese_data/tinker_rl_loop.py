@@ -81,6 +81,7 @@ from tinker_natlang import (  # noqa: E402
     await_tinker_future,
     build_grpo_datums,
     check_rl_think_weight,
+    close_tinker_client,
     iter_jsonl_rows,
     load_held_exclusions,
     row_is_held,
@@ -835,6 +836,55 @@ def _wait_for_tinker_sampler_ready(
             if wait_now > 0.0:
                 sleep_fn(wait_now)
             backoff = min(float(max_backoff_s), max(backoff * 2.0, 1.0))
+
+
+def _create_training_client_with_clean_retry(
+    service_client_factory: Callable[[], Any],
+    create_tc_fn: Callable[[Any], Any],
+    *,
+    timeout_s: float = DEFAULT_TINKER_OP_TIMEOUT_S,
+    op_name: str = 'create_training_client',
+    max_attempts: int = 6,
+    backoff_s: float = 30.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[Any, Any]:
+    """Create a ``(ServiceClient, TrainingClient)`` without leaking duplicate training sessions on retry.
+
+    Each failed/timed-out attempt closes its ``ServiceClient`` before sleeping and opening a fresh session,
+    preventing self-inflicted ``concurrent training clients rate limit hit`` loops on Tinker.
+    """
+    last_exc: Exception | None = None
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        sc = service_client_factory()
+        try:
+            tc = await_tinker_future(create_tc_fn(sc), timeout_s=float(timeout_s), op_name=op_name)
+            return sc, tc
+        except Exception as exc:
+            close_tinker_client(sc)
+            last_exc = exc
+            if attempt >= attempts:
+                raise
+            delay = float(backoff_s) * attempt
+            print(
+                json.dumps(
+                    {
+                        'event': 'tinker_op_retrying',
+                        'op': op_name,
+                        'attempt': attempt,
+                        'max_attempts': attempts,
+                        'backoff_s': round(delay, 1),
+                        'closed_previous_session': True,
+                        'error': f'{type(exc).__name__}: {exc}',
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            if delay > 0.0:
+                sleep_fn(delay)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _retry_tinker_op(
@@ -5245,6 +5295,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     missing_buckets = sorted(k for k, w in rubric_mix.items() if float(w) > 0.0 and not buckets.get(k))
     local_native_server: LocalNativeStateServer | None = None
     proxy: TinkerSamplingProxy | None = None
+    sc: Any = None
     prev_sigterm: Any = None
     installed_sigterm = False
     if threading.current_thread() is threading.main_thread():
@@ -5288,17 +5339,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         }, sort_keys=True), flush=True)
 
         train_timeout_s = float(getattr(args, 'train_timeout_s', DEFAULT_TINKER_OP_TIMEOUT_S))
-        sc = tinker.ServiceClient()
         rc = tinker.RestClient()
         if args.resume_state:
-            tc = _retry_tinker_op(
-                lambda: sc.create_training_client_from_state_with_optimizer(args.resume_state),
+            sc, tc = _create_training_client_with_clean_retry(
+                tinker.ServiceClient,
+                lambda client: client.create_training_client_from_state_with_optimizer(args.resume_state),
                 timeout_s=train_timeout_s,
                 op_name='create_training_client_from_state',
             )
         else:
-            tc = _retry_tinker_op(
-                lambda: sc.create_lora_training_client(
+            sc, tc = _create_training_client_with_clean_retry(
+                tinker.ServiceClient,
+                lambda client: client.create_lora_training_client(
                     base_model=args.base_model,
                     rank=int(args.lora_rank),
                     seed=int(args.seed),
@@ -5645,12 +5697,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     _state_to_recover = str(cur_state_path)
 
                     def _recover_tc() -> tuple[Any, Any]:
-                        fresh_sc = tinker.ServiceClient()
-                        fresh_tc = await_tinker_future(
-                            fresh_sc.create_training_client_from_state_with_optimizer(_state_to_recover),
+                        nonlocal sc
+                        close_tinker_client(sc)
+                        sc = None
+                        fresh_sc, fresh_tc = _create_training_client_with_clean_retry(
+                            tinker.ServiceClient,
+                            lambda client: client.create_training_client_from_state_with_optimizer(_state_to_recover),
                             timeout_s=train_timeout_s,
                             op_name='recover_training_client_from_state',
+                            max_attempts=3,
+                            backoff_s=15.0,
                         )
+                        sc = fresh_sc
                         return fresh_sc, fresh_tc
 
                     recover_tc_fn = _recover_tc
@@ -5782,6 +5840,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             proxy.stop()
         if local_native_server is not None:
             local_native_server.stop()
+        close_tinker_client(sc)
         if installed_sigterm:
             signal.signal(signal.SIGTERM, prev_sigterm)
 

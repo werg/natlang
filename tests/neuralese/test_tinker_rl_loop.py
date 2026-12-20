@@ -2323,5 +2323,49 @@ def test_retry_tinker_op_retries_transient_timeout():
     assert sleeps == [2.0]
 
 
+def test_create_training_client_with_clean_retry_closes_previous_session():
+    created_scs: list[Any] = []
+    closed_ids: list[int] = []
+    sleeps: list[float] = []
+
+    class FakeSC:
+        def __init__(self, idx: int):
+            self.idx = idx
+
+        def close(self):
+            closed_ids.append(self.idx)
+
+    class FakeFut:
+        def __init__(self, idx: int):
+            self.idx = idx
+
+        def result(self, timeout=None):
+            assert timeout == 45.0
+            if self.idx < 2:
+                raise TimeoutError('rate limit wait')
+            return f'tc-{self.idx}'
+
+    def _make_sc():
+        sc = FakeSC(len(created_scs))
+        created_scs.append(sc)
+        return sc
+
+    sc, tc = trl._create_training_client_with_clean_retry(
+        _make_sc,
+        lambda c: FakeFut(c.idx),
+        timeout_s=45.0,
+        op_name='create_training_client_from_state',
+        max_attempts=4,
+        backoff_s=5.0,
+        sleep_fn=sleeps.append,
+    )
+    assert sc is created_scs[2]
+    assert tc == 'tc-2'
+    # First two timed-out ServiceClients MUST be closed before opening the next session.
+    assert closed_ids == [0, 1]
+    assert sleeps == [5.0, 10.0]
+
+
+
 
 

@@ -78,6 +78,18 @@ def await_tinker_future(
         raise TimeoutError(f'Tinker {op_name} timed out after {float(timeout_s):.1f}s') from exc
 
 
+def close_tinker_client(client: Any) -> None:
+    """Best-effort close of a Tinker ServiceClient/RestClient so server-side training slots are freed promptly."""
+    if client is None:
+        return
+    closer = getattr(client, 'close', None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            pass
+
+
 def check_rl_think_weight(value: float) -> float:
     """Validate ``--rl-think-weight`` in ``[0.0, 1.0]`` (default ``0.20``; ``1.0`` opts out)."""
     w = float(value)
