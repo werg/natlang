@@ -752,16 +752,24 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const excludedIds = resolveExclusions(targetRoot, exclusionsFile);
 
     // Allowed living-codebase files only (blocks leaked task files like task_file/demo.py or root diary SKILL.md dumps).
+    // Includes local adaptation artifacts (.natlang/weights, .natlang/compiled, .natlang/hkb, .natlang/capabilities)
+    // so soft prompts, LoRA adapters, compiled decision heads, and HKB overlays evolve as part of the codebase.
     const isAllowedDomainFile = (rel: string): boolean => {
       if (rel === 'natlang.json') return true;
       if (rel.startsWith('kernel/') && /\.(?:nl|ts|md|json)$/.test(rel)) return true;
       if (rel.startsWith('packages/') && /\.(?:nl|ts|md|json)$/.test(rel)) return true;
       return false;
     };
+    const isAllowedAdaptationArtifact = (rel: string): boolean =>
+      rel.startsWith('.natlang/weights/') ||
+      rel.startsWith('.natlang/compiled/') ||
+      rel.startsWith('.natlang/hkb/') ||
+      rel === '.natlang/capabilities/graph.json' ||
+      rel === '.natlang/adaptation-priors.json';
 
-    const sourceFiles = listRelativeFiles(sourceRoot, 2000).filter(
-      (rel) => !rel.startsWith('.natlang/') && isAllowedDomainFile(rel),
-    );
+    const allSourceFiles = listRelativeFiles(sourceRoot, 4000);
+    const sourceFiles = allSourceFiles.filter((rel) => !rel.startsWith('.natlang/') && isAllowedDomainFile(rel));
+    const adaptationFiles = allSourceFiles.filter((rel) => isAllowedAdaptationArtifact(rel));
     const changedCodeFiles: string[] = [];
     for (const rel of sourceFiles) {
       const srcPath = join(sourceRoot, rel);
@@ -827,10 +835,25 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       domainFallbackScope: `domain:${domainName}`,
     });
 
+    // Promote verified local adaptation artifacts (weights/LoRAs, compiled heads, HKB overlays, capability graph).
+    const adaptationPromoted: string[] = [];
+    for (const rel of adaptationFiles) {
+      const srcPath = join(sourceRoot, rel);
+      const dstPath = join(targetRoot, rel);
+      const srcBuf = readFileSync(srcPath);
+      const dstSame = existsSync(dstPath) && readFileSync(dstPath).equals(srcBuf);
+      if (!dstSame) {
+        mkdirSync(dirname(dstPath), { recursive: true });
+        cpSync(srcPath, dstPath);
+        adaptationPromoted.push(rel);
+      }
+    }
+
     const report = {
       sourceRoot,
       targetRoot,
       codePromoted,
+      adaptationPromoted,
       ...(codeRejectedReason ? { codeRejectedReason } : {}),
       kbMerged: mergedKb,
       kbCompacted: compacted,

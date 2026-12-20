@@ -15,7 +15,8 @@ import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb
 import { openProjectKb, retrieveFromProjectKbEntries } from '../memory/project-kb.js';
 import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
-import { defineNatlang } from '../runtime/callable.js';
+import { defineNatlang, invokeAt } from '../runtime/callable.js';
+import { iterateOn } from '../runtime/iterate.js';
 import { loadCallableFolder, type ItemRecord, type ModuleRecord, type NatlangRecord } from '../runtime/loader.js';
 import { nodeSourceFiles } from '../runtime/node-source-files.js';
 import { wrapDriver } from '../runtime/driver.js';
@@ -377,7 +378,7 @@ export function windowOversizedOutput(
   return {
     text:
       `${head}\n\n... [${omitted} chars omitted; total=${totalChars} chars saved in handle "${handleId}". ` +
-      `Inspect programmatically via eval: env.sliceOutput("${handleId}", start, length) or env.searchOutput("${handleId}", "pattern")] ...\n\n${tail}`,
+      `Inspect via eval: env.sliceOutput("${handleId}", start, len), env.searchOutput("${handleId}", "pattern"), or await compressOutput("${handleId}", "what you need")] ...\n\n${tail}`,
     truncated: true,
     totalChars,
     handleId,
@@ -395,11 +396,47 @@ args:
   workspaceFiles: string[]
 returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }
 ---
-Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) and \`eval\` (which binds \`env\`, \`milestones\`, and the mounted domain library \`mountedProcedures\`).
+Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) or \`eval\` (which unifies \`sh\`, \`read\`, \`write\`, \`ls\`, \`env\`, \`milestones\`, \`askBatch\`, \`spawnInspector\`, and every mounted helper in \`mountedProcedures\`).
 
-1. For shell commands and files, call the direct tools \`bash({ command })\`, \`list_files({ path })\`, \`read_file({ path })\`, and \`write_file({ path, content })\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs are saved to \`env.outputs\` handles you can slice or search in \`eval\` via \`env.sliceOutput(handle, start, len)\` and \`env.searchOutput(handle, pattern)\`.
-2. Use \`eval\` to call matching crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures from \`mountedProcedures\` (they are already bound in scope — do not reinvent complex escaping, parsing, or validation by hand), fan out parallel sub-queries over large files/chunks without bloating your context via \`await Promise.all(chunks.map(c => nl<string>(...)))\`, and record checkpoints with \`milestones.record('name')\`.
-3. Follow \`mountedPlaybooks\` and any injected Experience KB lessons, verify every created or edited artifact directly with \`read_file\` or \`bash\`, and return a concise summary string (or \`{ summary }\`).
+1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are saved to handles you can slice or search in \`eval\` via \`env.sliceOutput(handle, start, len)\` and \`env.searchOutput(handle, pattern)\`.
+2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel chunk/file queries without bloating your context via \`await askBatch(prompts)\`, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, and record checkpoints with \`milestones.record('name')\`.
+3. Follow \`mountedPlaybooks\` and any injected Experience KB lessons, verify every created or edited artifact directly before finishing, and return a concise summary string (or \`{ summary }\`).
+`;
+
+const BATCH_QUERY_NL_SOURCE = `---
+description: Answer one focused sub-query concisely inside an isolated child context window.
+args:
+  prompt: string
+  instruction: string
+returns: string
+---
+Follow \`instruction\` (when non-empty) and answer \`prompt\` concisely, accurately, and directly using only the provided facts. Do not pad or repeat the input.
+`;
+
+const COMPRESS_OUTPUT_NL_SOURCE = `---
+description: Compress a large tool output or file into a compact query-conditioned summary or native Neuralese state.
+generic:
+  R: string | Neuralese<string>
+args:
+  content: string
+  query: string
+returns: R
+---
+Read \`content\` and compress everything relevant to \`query\` into a dense, faithful representation—preserving exact symbols, paths, error lines, numbers, and edge cases while omitting noise.
+`;
+
+const INSPECTOR_NL_SOURCE = `---
+description: Read-only sub-agent that inspects files and offloaded outputs in an isolated context window and returns a concise structured finding.
+args:
+  question: string
+  hintPaths: string[]
+returns: { answer: string; inspectedPaths: string[]; findings: string[] }
+---
+Investigate \`question\` using ONLY read-only file/output inspection (\`read_file\`, \`list_files\`, \`env.sliceOutput\`, \`env.searchOutput\`). Never modify files or run mutating commands.
+
+1. Start with \`hintPaths\` when provided, or call \`list_files\` to locate relevant files.
+2. Read only the relevant sections (slicing/searching large outputs programmatically).
+3. Return \`{ answer, inspectedPaths, findings }\` with exact line/symbol/value evidence so the parent agent does not have to ingest raw files.
 `;
 
 const ARCHITECT_NL_SOURCE = `---
@@ -489,6 +526,12 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const offloadedOutputs = new Map<string, string>();
     let nextOutputId = 1;
+    let inspectorReadOnlyDepth = 0;
+    const assertWritable = (op: string): void => {
+      if (inspectorReadOnlyDepth > 0) {
+        throw new Error(`spawnInspector is strictly read-only (${op} is blocked); return findings to the parent agent to make edits.`);
+      }
+    };
     const storeOffloadedOutput = (text: string): string => {
       const id = `out_${nextOutputId++}`;
       offloadedOutputs.set(id, text);
@@ -604,6 +647,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           }
         : {}),
       writeFile: async (relPath: Parameters<typeof rawService.writeFile>[0], content?: string | string[]) => {
+        assertWritable('writeFile');
         resetLoopTracker();
         const normPath = typeof relPath === 'string' ? relPath : String(relPath?.path ?? relPath?.relPath ?? relPath?.file ?? '');
         const rawText = content ?? (typeof relPath === 'object' && relPath ? (relPath.content ?? relPath.text) : undefined);
@@ -622,6 +666,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         }
       },
       exec: async (command: string, opts?: Parameters<typeof rawService.exec>[1]) => {
+        assertWritable('exec');
         const res = await rawService.exec(command, opts);
         let stderrText = res.stderr ? String(res.stderr).trim() : '';
         // Teach immediately when an unset shell variable (${outDir}, $dest) expands to empty path in bash.
@@ -768,9 +813,112 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
     ];
 
+    const batchQueryFn = defineNatlang(BATCH_QUERY_NL_SOURCE, {
+      name: 'evolveBatchQuery',
+    }) as (prompt: string, instruction: string) => Promise<string>;
+
+    const compressOutputFn = defineNatlang(COMPRESS_OUTPUT_NL_SOURCE, {
+      name: 'evolveCompressOutput',
+    });
+
+    const inspectorFn = defineNatlang(INSPECTOR_NL_SOURCE, {
+      name: 'evolveReadOnlyInspector',
+    }) as (
+      question: string,
+      hintPaths: string[],
+    ) => Promise<{ answer: string; inspectedPaths: string[]; findings: string[] }>;
+
+    const askBatchHelper = async (
+      prompts: readonly string[],
+      options?: { concurrency?: number; instruction?: string },
+    ): Promise<string[]> => {
+      const list = Array.isArray(prompts) ? prompts.map((p) => String(p ?? '')) : [];
+      if (!list.length) return [];
+      const concurrency = Math.max(1, Math.min(8, Math.floor(Number(options?.concurrency) || 4)));
+      const instruction = String(options?.instruction ?? '');
+      const results = new Array<string>(list.length);
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (cursor < list.length) {
+          const i = cursor++;
+          results[i] = String(await batchQueryFn(list[i]!, instruction));
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, () => worker()));
+      actions.push({ tool: 'askBatch', args: { count: list.length, concurrency }, ok: true });
+      return results;
+    };
+
+    const spawnInspectorHelper = async (
+      question: string,
+      options?: { paths?: readonly string[] },
+    ): Promise<{ answer: string; inspectedPaths: string[]; findings: string[] }> => {
+      const hintPaths = Array.isArray(options?.paths) ? options!.paths.map(String) : [];
+      inspectorReadOnlyDepth += 1;
+      let res: { answer: string; inspectedPaths: string[]; findings: string[] } | undefined;
+      try {
+        res = await inspectorFn(String(question ?? ''), hintPaths);
+      } finally {
+        inspectorReadOnlyDepth -= 1;
+      }
+      actions.push({
+        tool: 'spawnInspector',
+        args: { question: String(question ?? '').slice(0, 140), hintCount: hintPaths.length },
+        ok: true,
+      });
+      return {
+        answer: String(res?.answer ?? ''),
+        inspectedPaths: Array.isArray(res?.inspectedPaths) ? res.inspectedPaths.map(String) : [],
+        findings: Array.isArray(res?.findings) ? res.findings.map(String) : [],
+      };
+    };
+
+    let runtimeRef: NatlangRuntime | undefined;
+    const compressOutputHelper = async (
+      handleOrText: string,
+      query: string,
+      options?: { representation?: 'auto' | 'crisp' | 'neuralese' },
+    ): Promise<unknown> => {
+      const raw = offloadedOutputs.get(String(handleOrText)) ?? String(handleOrText ?? '');
+      if (!raw) return '';
+      const mode = options?.representation ?? 'auto';
+      const modelOpt = runtimeRef?.options.model;
+      const driver = (typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver) as
+        | { nativeState?: unknown; neuralese?: unknown }
+        | undefined;
+      const supportsNeuralese = Boolean(driver?.nativeState || driver?.neuralese);
+      const useNeuralese = mode === 'neuralese' || (mode === 'auto' && supportsNeuralese);
+      const repr = useNeuralese ? ({ kind: 'neuralese' } as const) : ({ kind: 'crisp' } as const);
+      // Bound input per chunk so even multi-MB outputs compress cleanly without blowing sub-agent context.
+      const bounded = raw.length > 48_000 ? `${raw.slice(0, 28_000)}\n...\n${raw.slice(-18_000)}` : raw;
+      const res = await invokeAt(compressOutputFn, [bounded, String(query ?? '')], repr);
+      actions.push({
+        tool: 'compressOutput',
+        args: { chars: raw.length, representation: repr.kind, query: String(query ?? '').slice(0, 100) },
+        ok: true,
+      });
+      return res;
+    };
+
     const acquired = await acquireRuntime(config, {
       programRoot: domainRoot,
-      services: { env: auditedEnvService, milestones: milestonesService },
+      services: {
+        env: {
+          ...auditedEnvService,
+          askBatch: askBatchHelper,
+          spawnInspector: spawnInspectorHelper,
+          compressOutput: compressOutputHelper,
+        },
+        milestones: milestonesService,
+        sh: auditedEnvService.exec,
+        read: auditedEnvService.readFile,
+        write: auditedEnvService.writeFile,
+        ls: auditedEnvService.listFiles,
+        askBatch: askBatchHelper,
+        spawnInspector: spawnInspectorHelper,
+        compressOutput: compressOutputHelper,
+        iterateOn,
+      },
       hostTools: sandboxHostTools,
       compiler: {
         ...(bundle.compiled.compiledDecisions.size ? { compiledDecisions: bundle.compiled.compiledDecisions } : {}),
@@ -782,9 +930,15 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
       capturedTurns,
     });
+    runtimeRef = acquired.runtime;
 
     try {
       const workspaceFiles = await env.listFiles();
+      const crispSignatures = procedureNames.filter((sig) => sig.includes('[crisp TS]'));
+      const helperBanner = crispSignatures.length
+        ? `## Mounted Crisp TS Helpers (ready to call directly inside \`eval\`)\n${crispSignatures.map((s) => `- \`${s}\``).join('\n')}\n\n`
+        : '';
+      const enrichedPlaybooks = `${helperBanner}${bundle.combinedSkillText}`.trim();
       let rawOutput: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] } | undefined;
       let failureMode: string | undefined;
       const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
@@ -797,7 +951,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
               task.domain,
               bundle.mountedNames,
               procedureNames,
-              bundle.combinedSkillText,
+              enrichedPlaybooks,
               workspaceFiles.slice(0, 200),
             ),
           signal ? { signal } : undefined,

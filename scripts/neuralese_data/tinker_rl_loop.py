@@ -3704,6 +3704,12 @@ def run_evolve_swe_group(
     domain_src = Path(evolve_domain)
     if not domain_src.is_absolute():
         domain_src = (REPO / domain_src).resolve()
+    raw_task_sp = task_row.get('evolve_spec') if isinstance(task_row.get('evolve_spec'), Mapping) else task_row
+    raw_task_domain = str(raw_task_sp.get('domain') or '').strip()
+    if raw_task_domain:
+        cand_dom = (REPO / 'domains' / raw_task_domain).resolve()
+        if cand_dom.is_dir() and (cand_dom / 'natlang.json').is_file():
+            domain_src = cand_dom
     cli_js = Path(evolve_cli_path) if evolve_cli_path is not None else (REPO / 'ts-host' / 'dist' / 'cli' / 'main.js')
 
     # Merge held-v2/v3/v4 exclusions with domain exclusions.json into one group exclusions file.

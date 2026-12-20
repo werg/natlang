@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -643,4 +643,109 @@ test('windowOversizedOutput bounds long tool outputs while preserving head, tail
   assert.ok(bigRes.text.includes('END_MARKER'));
   assert.ok(bigRes.text.includes('env.sliceOutput("out_2"'));
   assert.ok(bigRes.text.length < 9000);
+});
+
+test('createNatlangDomainExecutor binds unified sh/read/write/askBatch/spawnInspector and enforces read-only inspector', async () => {
+  const { createNatlangDomainExecutor } = await import('../dist/evolution/index.js');
+  const { mountDomainPackages } = await import('../dist/package/domain-packages.js');
+  const domainDir = mkdtempSync(join(tmpdir(), 'natlang-exec-rlm-dom-'));
+  const wsDir = mkdtempSync(join(tmpdir(), 'natlang-exec-rlm-ws-'));
+  try {
+    writeFileSync(
+      join(domainDir, 'natlang.json'),
+      JSON.stringify({ schema: 'natlang.package/v2', name: 'dom-test', version: '0.1.0', domainPackage: { domain: 'knowledge-operations', provides: [] } }),
+      'utf8',
+    );
+    writeFileSync(join(wsDir, 'notes.txt'), 'alpha\nbeta\ngamma\n', 'utf8');
+    let parentTurns = 0;
+    let inspectorCalled = false;
+    const mockDriver = async (req) => {
+      const promptText = JSON.stringify(req.messages ?? '');
+      // Child askBatch call
+      if (promptText.includes('ITEM_A') || promptText.includes('ITEM_B')) {
+        const reply = promptText.includes('ITEM_A') ? 'ANS_A' : 'ANS_B';
+        return { calls: [['return_result', { value: reply }]], prompt_tokens: 10, completion_tokens: 5 };
+      }
+      // Child spawnInspector call: attempt an illegal write to verify read-only guard, then return findings.
+      if (promptText.includes('Find beta')) {
+        if (!inspectorCalled) {
+          inspectorCalled = true;
+          return {
+            calls: [[
+              'eval',
+              {
+                code: `let blocked = false;
+try { await write('hacked.txt', 'no'); } catch (e) { blocked = /read-only/i.test(String(e)); }
+const txt = await read('notes.txt');
+return { blocked, hasBeta: txt.includes('beta') };`,
+              },
+            ]],
+            prompt_tokens: 10,
+            completion_tokens: 10,
+          };
+        }
+        return {
+          calls: [[
+            'return_result',
+            { value: { answer: 'found beta; write blocked', inspectedPaths: ['notes.txt'], findings: ['beta on line 2'] } },
+          ]],
+          prompt_tokens: 10,
+          completion_tokens: 10,
+        };
+      }
+      // Parent executor turns
+      parentTurns += 1;
+      if (parentTurns === 1) {
+        return {
+          calls: [[
+            'eval',
+            {
+              code: `const batch = await askBatch(['ITEM_A', 'ITEM_B'], { concurrency: 2 });
+const insp = await spawnInspector('Find beta', { paths: ['notes.txt'] });
+await write('out.json', JSON.stringify({ batch, insp }));
+return { batch, insp };`,
+            },
+          ]],
+          prompt_tokens: 20,
+          completion_tokens: 20,
+        };
+      }
+      return {
+        calls: [['return_result', { value: 'done' }]],
+        prompt_tokens: 10,
+        completion_tokens: 5,
+      };
+    };
+    const fakeEnv = {
+      id: 'fake-env',
+      listFiles: async () => ['notes.txt'],
+      asNatlangService: () => ({
+        listFiles: async () => ['notes.txt'],
+        readFile: async (p) => readFileSync(join(wsDir, p), 'utf8'),
+        writeFile: async (p, c) => {
+          writeFileSync(join(wsDir, String(p)), String(c ?? ''), 'utf8');
+          return { written: String(p) };
+        },
+        exec: async () => ({ exitCode: 0, stdout: 'ok', stderr: '', blocked: false, timedOut: false }),
+        snapshot: async () => 's1',
+        restore: async () => ({ restored: 's1' }),
+      }),
+    };
+    const bundle = mountDomainPackages(domainDir, [], { domain: 'knowledge-operations', taskText: 'test' });
+    const execFn = createNatlangDomainExecutor({ driver: mockDriver, modelId: 'mock-rlm', maxTurns: 8 });
+    const out = await execFn({
+      task: { id: 't_rlm', domain: 'knowledge-operations', sourceDir: wsDir, prompt: 'test rlm helpers', sandbox: 'git' },
+      env: fakeEnv,
+      bundle,
+      domainRoot: domainDir,
+    });
+    assert.equal(out.failureMode, undefined, `unexpected failureMode: ${out.failureMode}`);
+    const written = JSON.parse(readFileSync(join(wsDir, 'out.json'), 'utf8'));
+    assert.deepEqual(written.batch, ['ANS_A', 'ANS_B']);
+    assert.equal(written.insp.answer, 'found beta; write blocked');
+    assert.equal(existsSync(join(wsDir, 'hacked.txt')), false, 'spawnInspector must never mutate workspace');
+  } finally {
+    rmSync(domainDir, { recursive: true, force: true });
+    rmSync(wsDir, { recursive: true, force: true });
+  }
 });

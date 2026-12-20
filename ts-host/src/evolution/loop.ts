@@ -1144,19 +1144,22 @@ export async function runLivingEvolutionStep(options: {
                   : `Narrow the scoped KB entry so its keywords specifically match this task's tool/topic without matching unrelated sanity tasks.`,
               ].join('\n');
             } else {
-              const kbHits = newlyAddedKbRecords.length
-                ? retrieveFromProjectKbEntries(newlyAddedKbRecords, {
-                    query: task.prompt.slice(0, 1200),
-                    domain: task.domain,
-                    activePackages: bundle.mountedNames,
-                    topK: 4,
-                  })
-                : [];
+              const fullCandEntries = openProjectKb(candidateDomainRoot).list();
+              const fullTopK = retrieveFromProjectKbEntries(fullCandEntries, {
+                query: task.prompt.slice(0, 1200),
+                domain: task.domain,
+                activePackages: activeCandidateBundle.mountedNames,
+                topK: 4,
+              });
+              const newIdSet = new Set(newlyAddedKbRecords.map((r) => r.recordId));
+              const matchedInFull = fullTopK.filter((h) => newIdSet.has(h.recordId));
+              const appliedSet = new Set(secondRun.appliedKbIds ?? []);
+              const appliedNew = newlyAddedKbRecords.filter((r) => appliedSet.has(r.recordId));
               const kbNote =
-                newlyAddedKbRecords.length && kbHits.length === 0
-                  ? 'WARNING: Your newly added KB entry had similarity < 0.14 against taskPrompt and was NOT retrieved on retry! Replace it with exact task/tool keywords.'
+                newlyAddedKbRecords.length && matchedInFull.length === 0 && appliedNew.length === 0
+                  ? `WARNING: Your new KB entry did NOT make top-4 retrieval in the full domain KB (top-4 competitors: ${fullTopK.map((h) => `${h.recordId}[sim=${h.similarity.toFixed(2)}]`).join(', ') || 'none'}). REPLACE it with sharper topic/tool keywords or extract a crisp .ts helper so it surfaces on retry!`
                   : newlyAddedKbRecords.length
-                    ? `Your new KB entry WAS retrieved (top sim=${kbHits[0]!.similarity}), but the student still failed.`
+                    ? `Your new KB entry WAS retrieved by the student (sim=${(matchedInFull[0]?.similarity ?? 0).toFixed(2)}), but the student still failed—inspect the retry workspace/verifier below for a missing detail or secondary bug.`
                     : 'No new KB entry was added.';
               previousRoundFeedback = [
                 `Round ${round} candidate (${changedFiles.join(', ')}) STILL FAILED the target task on counterfactual retry.`,
