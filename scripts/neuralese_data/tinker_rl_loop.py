@@ -4735,11 +4735,23 @@ def extract_evolve_exact_id_turns(
     return exact_turns, rec_turns
 
 
-def _copy_isolated_evolve_domain(domain_src: Path, dst_dir: Path) -> Path:
+def _copy_isolated_evolve_domain(
+    domain_src: Path,
+    dst_dir: Path,
+    *,
+    dropout_mode: str = 'full',
+    dropout_seed: str = '',
+) -> Path:
     """Create a fresh per-attempt copy of the domain directory so concurrent rollouts never race on ``.natlang/``."""
     from natlang_neuralese.common.domain_copy import copy_domain_for_ephemeral_run
 
-    return copy_domain_for_ephemeral_run(domain_src, dst_dir, include_adaptation=True)
+    return copy_domain_for_ephemeral_run(
+        domain_src,
+        dst_dir,
+        include_adaptation=True,
+        dropout_mode=dropout_mode,
+        dropout_seed=dropout_seed,
+    )
 
 
 def _read_evolve_jsonl_rows(export_dir: Path, filename: str, task_id: str | None = None) -> list[dict[str, Any]]:
@@ -4895,6 +4907,8 @@ def run_evolve_swe_group(
     architect_rounds: int = 1,
     transfer_task_row: Mapping[str, Any] | None = None,
     evolve_domain: str | os.PathLike[str] = DEFAULT_EVOLVE_DOMAIN,
+    evolve_arena_root: str | os.PathLike[str] | None = None,
+    evolve_domain_dropout: bool = True,
     evolve_image: str = DEFAULT_EVOLVE_IMAGE,
     evolve_max_seconds: int = DEFAULT_EVOLVE_MAX_SECONDS,
     evolve_exclusions: str | os.PathLike[str] | None = None,
@@ -4953,6 +4967,32 @@ def run_evolve_swe_group(
         cand_dom = (REPO / 'domains' / raw_task_domain).resolve()
         if cand_dom.is_dir() and (cand_dom / 'natlang.json').is_file():
             domain_src = cand_dom
+
+    # Anti-burn-in: resolve all active parallel codebase arenas for this domain and choose ONE arena
+    # + ONE structured externalization dropout mode at the GROUP level so all group_size attempts
+    # compete fairly on the exact same codebase lineage and memory/package visibility!
+    from natlang_neuralese.common.domain_copy import (
+        choose_arena_for_group,
+        choose_group_dropout_mode,
+        resolve_arena_domain_pool,
+    )
+
+    raw_tid_for_seed = str(task_row.get('id') or task_row.get('taskId') or task_row.get('task_id') or '')
+    group_anti_burnin_seed = f'step={step}|group={group_id}|task={raw_tid_for_seed}'
+    arena_pool = resolve_arena_domain_pool(
+        domain_src,
+        arenas_root=(Path(evolve_arena_root) if evolve_arena_root else None),
+    )
+    selected_arena_src = choose_arena_for_group(arena_pool, group_anti_burnin_seed)
+    group_dropout_mode = choose_group_dropout_mode(
+        group_anti_burnin_seed,
+        enabled=bool(evolve_domain_dropout),
+    )
+    selected_arena_label = (
+        'alpha'
+        if selected_arena_src.resolve() == domain_src.resolve()
+        else selected_arena_src.name
+    )
     cli_js = Path(evolve_cli_path) if evolve_cli_path is not None else (REPO / 'ts-host' / 'dist' / 'cli' / 'main.js')
 
     # Merge held-v2/v3/v4 exclusions with domain exclusions.json into one group exclusions file.
@@ -5011,7 +5051,12 @@ def run_evolve_swe_group(
         attempt_dir.mkdir(parents=True, exist_ok=True)
         attempt_out.mkdir(parents=True, exist_ok=True)
         attempt_cfg.mkdir(parents=True, exist_ok=True)
-        attempt_domain = _copy_isolated_evolve_domain(domain_src, attempt_dir / 'domain')
+        attempt_domain = _copy_isolated_evolve_domain(
+            selected_arena_src,
+            attempt_dir / 'domain',
+            dropout_mode=group_dropout_mode,
+            dropout_seed=group_anti_burnin_seed,
+        )
         task_json_path = attempt_dir / 'task.json'
         task_json_path.write_text(json.dumps(task_specs_list, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
 
@@ -5370,6 +5415,8 @@ def run_evolve_swe_group(
             'applied_kb_count': len(applied_kb_ids),
             'transfer_passed': transfer_passed,
             'transfer_architect_admitted': transfer_architect_admitted,
+            'evolve_arena': selected_arena_label,
+            'evolve_dropout_mode': group_dropout_mode,
         }
         p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ())) for t in rec_turns)
         c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ())) for t in rec_turns)
@@ -5821,6 +5868,8 @@ def run_task_group(
     kb_lift_eval_fn: Callable[..., dict[str, Any]] | None = None,
     joint_selfplay_ratio: float = 0.0,
     evolve_domain: str | os.PathLike[str] = DEFAULT_EVOLVE_DOMAIN,
+    evolve_arena_root: str | os.PathLike[str] | None = None,
+    evolve_domain_dropout: bool = True,
     evolve_image: str = DEFAULT_EVOLVE_IMAGE,
     evolve_max_seconds: int = DEFAULT_EVOLVE_MAX_SECONDS,
     evolve_exclusions: str | os.PathLike[str] | None = None,
@@ -5850,6 +5899,8 @@ def run_task_group(
             architect_rounds=evolve_architect_rounds,
             transfer_task_row=evolve_transfer_task,
             evolve_domain=evolve_domain,
+            evolve_arena_root=evolve_arena_root,
+            evolve_domain_dropout=evolve_domain_dropout,
             evolve_image=evolve_image,
             evolve_max_seconds=evolve_max_seconds,
             evolve_exclusions=evolve_exclusions,
@@ -6327,6 +6378,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         'for live online Docker evolve_swe RL')
     p.add_argument('--evolve-domain', default=DEFAULT_EVOLVE_DOMAIN,
                    help=f'Living domain directory for evolve_swe rollouts (default {DEFAULT_EVOLVE_DOMAIN})')
+    p.add_argument('--evolve-arena-root', default=None,
+                   help='Root directory holding parallel independently-evolving codebase arenas '
+                        '(default: auto-discover <data_nvme>/evolve-arenas/<domain>/* alongside primary domain)')
+    p.add_argument('--evolve-domain-dropout', action=argparse.BooleanOptionalAction, default=True,
+                   help='Apply group-level structured externalization dropout (full/partial/channel/cold_start) '
+                        'on ephemeral domain copies to prevent codebase burn-in (default: on; --no-evolve-domain-dropout opts out)')
     p.add_argument('--evolve-image', default=DEFAULT_EVOLVE_IMAGE,
                    help=f'Docker image for evolve_swe rollouts (default {DEFAULT_EVOLVE_IMAGE})')
     p.add_argument('--evolve-max-seconds', type=int, default=DEFAULT_EVOLVE_MAX_SECONDS,
@@ -7122,6 +7179,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     kb_consumer_model_id=args.kb_consumer_model_id,
                     joint_selfplay_ratio=float(args.joint_selfplay_ratio),
                     evolve_domain=args.evolve_domain,
+                    evolve_arena_root=getattr(args, 'evolve_arena_root', None),
+                    evolve_domain_dropout=bool(getattr(args, 'evolve_domain_dropout', True)),
                     evolve_image=args.evolve_image,
                     evolve_max_seconds=int(args.evolve_max_seconds),
                     evolve_exclusions=evolve_excl_path,

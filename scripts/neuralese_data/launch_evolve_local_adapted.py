@@ -487,61 +487,211 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--image", default="natlang-swe-py312:v4")
     ap.add_argument("--max-seconds", type=int, default=420)
     ap.add_argument("--exclusions", type=Path, default=None)
+    ap.add_argument(
+        "--parallel-arenas",
+        type=int,
+        default=1,
+        help="Number of independent parallel codebase arenas to evolve round-robin over --tasks (e.g. 3 -> alpha/beta/gamma; default 1)",
+    )
+    ap.add_argument(
+        "--arenas-root",
+        type=Path,
+        default=None,
+        help="Root directory for sibling parallel codebase arenas (default: <data_nvme>/evolve-arenas)",
+    )
     ap.add_argument("--dry-run", action="store_true")
     return ap
 
 
+def _merge_arena_exports(arena_export_dirs: list[Path], merged_out_dir: Path) -> dict[str, int]:
+    """Concatenate JSONL training exports from all parallel arenas into one unified exports directory."""
+    merged_out_dir.mkdir(parents=True, exist_ok=True)
+    counts: dict[str, int] = {}
+    filenames = sorted({p.name for d in arena_export_dirs if d.is_dir() for p in d.glob("*.jsonl")})
+    for fname in filenames:
+        dst = merged_out_dir / fname
+        total = 0
+        with dst.open("w", encoding="utf-8", newline="\n") as out_fh:
+            for d in arena_export_dirs:
+                src = d / fname
+                if not src.is_file():
+                    continue
+                for line in src.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.strip():
+                        out_fh.write(line + "\n")
+                        total += 1
+        counts[fname] = total
+    return counts
+
+
 def main() -> None:
+    import json
+    from natlang_neuralese.common.domain_copy import init_parallel_arenas, partition_tasks_round_robin
+
     ap = build_parser()
     args = ap.parse_args()
     discovered = apply_auto_discovery(args)
 
     out_dir = args.out_dir.resolve()
-    work_domain = out_dir / "domain"
     actor_store = out_dir / "actor-store"
     node_bin = find_dev_node_bin()
     actor_url = f"http://127.0.0.1:{args.port}"
+    primary_domain = args.domain_dir.resolve()
+    n_arenas = max(1, int(getattr(args, "parallel_arenas", 1) or 1))
+    arena_domains = (
+        init_parallel_arenas(
+            primary_domain.name,
+            primary_domain=primary_domain,
+            arenas_root=args.arenas_root,
+            count=n_arenas,
+        )
+        if n_arenas > 1
+        else [primary_domain]
+    )
 
     actor_cmd = build_actor_command(args, actor_store)
-    evolve_cmd = build_evolve_command(
-        node_bin=node_bin,
-        work_domain=work_domain,
-        tasks_path=args.tasks.resolve(),
-        out_dir=out_dir,
-        args=args,
-        actor_url=actor_url,
-    )
-    promote_cmd = [
-        node_bin,
-        str(REPO_ROOT / "ts-host" / "dist" / "cli" / "main.js"),
-        "evolve",
-        "promote",
-        str(work_domain),
-        "--into",
-        str(args.domain_dir.resolve()),
-        "--json",
-    ]
-    if args.exclusions:
-        promote_cmd.extend(["--exclusions", str(args.exclusions.resolve())])
+    if n_arenas == 1:
+        work_domain = out_dir / "domain"
+        evolve_cmd = build_evolve_command(
+            node_bin=node_bin,
+            work_domain=work_domain,
+            tasks_path=args.tasks.resolve(),
+            out_dir=out_dir,
+            args=args,
+            actor_url=actor_url,
+        )
+        promote_cmd = [
+            node_bin,
+            str(REPO_ROOT / "ts-host" / "dist" / "cli" / "main.js"),
+            "evolve",
+            "promote",
+            str(work_domain),
+            "--into",
+            str(primary_domain),
+            "--json",
+        ]
+        if args.exclusions:
+            promote_cmd.extend(["--exclusions", str(args.exclusions.resolve())])
+
+        if args.dry_run:
+            print(json.dumps({
+                "discovered_adaptation": discovered,
+                "actor_cmd": actor_cmd,
+                "evolve_cmd": evolve_cmd,
+                "promote_cmd": promote_cmd,
+            }, indent=2))
+            return
+
+        for d in (out_dir, out_dir / "exports", out_dir / "calls", out_dir / "converted", actor_store):
+            d.mkdir(parents=True, exist_ok=True)
+        copy_domain_for_run(primary_domain, work_domain)
+
+        actor_log = (out_dir / "actor.log").open("w", encoding="utf-8")
+        actor_env = {**os.environ, "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+        proc = subprocess.Popen(actor_cmd, stdout=actor_log, stderr=subprocess.STDOUT, env=actor_env)
+        try:
+            wait_for_health(actor_url, timeout_s=300)
+            evolve_env = {
+                **os.environ,
+                "NATLANG_SERVER": actor_url,
+                "NATLANG_MODEL": str(args.model_label),
+                "NATLANG_API_KEY": "local",
+            }
+            res = subprocess.run(evolve_cmd, env=evolve_env, capture_output=True, text=True, check=False)
+            (out_dir / "run_report.json").write_text(res.stdout, encoding="utf-8")
+            if res.stderr:
+                (out_dir / "evolve.stderr.log").write_text(res.stderr, encoding="utf-8")
+            if res.returncode not in (0, 1):
+                raise RuntimeError(f"evolve run failed rc={res.returncode}: {res.stderr[-800:]}")
+
+            prom = subprocess.run(promote_cmd, capture_output=True, text=True, check=True)
+            (out_dir / "promote_report.json").write_text(prom.stdout, encoding="utf-8")
+            print(prom.stdout)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            actor_log.close()
+        return
+
+    # Multi-arena round-robin mode: partition single-epoch tasks round-robin across N independent
+    # codebases (e.g. alpha/beta/gamma), share one live actor server, promote each arena ONLY into
+    # itself, and merge verified exports into out_dir/exports for downstream training.
+    all_tasks = json.loads(args.tasks.resolve().read_text(encoding="utf-8"))
+    if not isinstance(all_tasks, list):
+        raise ValueError(f"Expected JSON task list in {args.tasks}")
+    slices = partition_tasks_round_robin(all_tasks, len(arena_domains))
+
+    arena_plans: list[dict[str, Any]] = []
+    for idx, (arena_dom, task_slice) in enumerate(zip(arena_domains, slices)):
+        aname = "alpha" if idx == 0 else arena_dom.name
+        a_out = out_dir / f"arena-{aname}"
+        a_work = a_out / "domain"
+        a_tasks = a_out / "tasks.json"
+        e_cmd = build_evolve_command(
+            node_bin=node_bin,
+            work_domain=a_work,
+            tasks_path=a_tasks,
+            out_dir=a_out,
+            args=args,
+            actor_url=actor_url,
+        )
+        p_cmd = [
+            node_bin,
+            str(REPO_ROOT / "ts-host" / "dist" / "cli" / "main.js"),
+            "evolve",
+            "promote",
+            str(a_work),
+            "--into",
+            str(arena_dom),
+            "--json",
+        ]
+        if args.exclusions:
+            p_cmd.extend(["--exclusions", str(args.exclusions.resolve())])
+        arena_plans.append({
+            "arena": aname,
+            "domain": str(arena_dom),
+            "out_dir": a_out,
+            "work_domain": a_work,
+            "tasks_path": a_tasks,
+            "tasks": task_slice,
+            "evolve_cmd": e_cmd,
+            "promote_cmd": p_cmd,
+        })
 
     if args.dry_run:
-        import json
-
         print(json.dumps({
             "discovered_adaptation": discovered,
+            "parallel_arenas": len(arena_plans),
             "actor_cmd": actor_cmd,
-            "evolve_cmd": evolve_cmd,
-            "promote_cmd": promote_cmd,
+            "arenas": [
+                {
+                    "arena": ap_item["arena"],
+                    "domain": ap_item["domain"],
+                    "task_count": len(ap_item["tasks"]),
+                    "evolve_cmd": ap_item["evolve_cmd"],
+                    "promote_cmd": ap_item["promote_cmd"],
+                }
+                for ap_item in arena_plans
+            ],
         }, indent=2))
         return
 
-    for d in (out_dir, out_dir / "exports", out_dir / "calls", out_dir / "converted", actor_store):
+    for d in (out_dir, out_dir / "exports", actor_store):
         d.mkdir(parents=True, exist_ok=True)
-    copy_domain_for_run(args.domain_dir.resolve(), work_domain)
+    for ap_item in arena_plans:
+        a_out: Path = ap_item["out_dir"]
+        for d in (a_out, a_out / "exports", a_out / "calls"):
+            d.mkdir(parents=True, exist_ok=True)
+        ap_item["tasks_path"].write_text(json.dumps(ap_item["tasks"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        copy_domain_for_run(Path(ap_item["domain"]), ap_item["work_domain"])
 
     actor_log = (out_dir / "actor.log").open("w", encoding="utf-8")
     actor_env = {**os.environ, "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
     proc = subprocess.Popen(actor_cmd, stdout=actor_log, stderr=subprocess.STDOUT, env=actor_env)
+    arena_summary: list[dict[str, Any]] = []
     try:
         wait_for_health(actor_url, timeout_s=300)
         evolve_env = {
@@ -550,17 +700,28 @@ def main() -> None:
             "NATLANG_MODEL": str(args.model_label),
             "NATLANG_API_KEY": "local",
         }
-        res = subprocess.run(evolve_cmd, env=evolve_env, capture_output=True, text=True, check=False)
-        (out_dir / "run_report.json").write_text(res.stdout, encoding="utf-8")
-        if res.stderr:
-            (out_dir / "evolve.stderr.log").write_text(res.stderr, encoding="utf-8")
-        if res.returncode not in (0, 1):
-            raise RuntimeError(f"evolve run failed rc={res.returncode}: {res.stderr[-800:]}")
-
-        # Promote verified codebase, KB, and local adaptation artifacts back into the living domain.
-        prom = subprocess.run(promote_cmd, capture_output=True, text=True, check=True)
-        (out_dir / "promote_report.json").write_text(prom.stdout, encoding="utf-8")
-        print(prom.stdout)
+        for ap_item in arena_plans:
+            if not ap_item["tasks"]:
+                continue
+            a_out = ap_item["out_dir"]
+            res = subprocess.run(ap_item["evolve_cmd"], env=evolve_env, capture_output=True, text=True, check=False)
+            (a_out / "run_report.json").write_text(res.stdout, encoding="utf-8")
+            if res.stderr:
+                (a_out / "evolve.stderr.log").write_text(res.stderr, encoding="utf-8")
+            if res.returncode not in (0, 1):
+                raise RuntimeError(f"arena {ap_item['arena']} evolve run failed rc={res.returncode}: {res.stderr[-800:]}")
+            prom = subprocess.run(ap_item["promote_cmd"], capture_output=True, text=True, check=True)
+            (a_out / "promote_report.json").write_text(prom.stdout, encoding="utf-8")
+            arena_summary.append({
+                "arena": ap_item["arena"],
+                "domain": ap_item["domain"],
+                "tasks": len(ap_item["tasks"]),
+                "returncode": res.returncode,
+            })
+        merged_counts = _merge_arena_exports([p["out_dir"] / "exports" for p in arena_plans], out_dir / "exports")
+        summary_obj = {"parallel_arenas": arena_summary, "merged_exports": merged_counts}
+        (out_dir / "arenas_summary.json").write_text(json.dumps(summary_obj, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(summary_obj, indent=2))
     finally:
         proc.terminate()
         try:
