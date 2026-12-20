@@ -52,6 +52,25 @@ def load_held_exclusions(manifest_paths: list[str] | None = None) -> tuple[set[s
                         ids.add(str(sid))
         sources.append(str(reservations_path))
 
+    # 1b. Tracked Public 10x Externalization Benchmark exclusions (fail-closed across all training pipelines)
+    pub_excl_path = REPO_ROOT / 'training' / 'public-10x-benchmark-exclusions.json'
+    if pub_excl_path.is_file():
+        pub_data = json.loads(pub_excl_path.read_text(encoding='utf-8'))
+        for key in ('excludedIds', 'excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups'):
+            vals = pub_data.get(key)
+            if isinstance(vals, list):
+                ids.update(str(v) for v in vals if v)
+        benchmarks_map = pub_data.get('benchmarks')
+        if isinstance(benchmarks_map, dict):
+            for binfo in benchmarks_map.values():
+                if not isinstance(binfo, dict):
+                    continue
+                for key in ('excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups', 'doc_ids', 'question_ids'):
+                    vals = binfo.get(key)
+                    if isinstance(vals, list):
+                        ids.update(str(v) for v in vals if v)
+        sources.append(str(pub_excl_path))
+
     # 2. Explicit or discovered held_eval manifests (e.g. ops/held-v3/manifest.json)
     candidates: list[Path] = [Path(p).resolve() for p in (manifest_paths or [])]
     if not candidates:

@@ -206,7 +206,24 @@ def load_held_exclusions(
             import grpo as grpo_mod
             default_manifest = grpo_mod.default_held()
             ids = held_eval.exclusion_ids(default_manifest)
-        return frozenset(str(x) for x in ids)
+        merged = {str(x) for x in ids if x}
+        pub_excl_path = Path(__file__).resolve().parents[2] / 'training' / 'public-10x-benchmark-exclusions.json'
+        if pub_excl_path.is_file():
+            pub_data = json.loads(pub_excl_path.read_text(encoding='utf-8'))
+            for key in ('excludedIds', 'excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups'):
+                vals = pub_data.get(key)
+                if isinstance(vals, list):
+                    merged.update(str(v) for v in vals if v)
+            benchmarks_map = pub_data.get('benchmarks')
+            if isinstance(benchmarks_map, dict):
+                for binfo in benchmarks_map.values():
+                    if not isinstance(binfo, dict):
+                        continue
+                    for key in ('excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups', 'doc_ids', 'question_ids'):
+                        vals = binfo.get(key)
+                        if isinstance(vals, list):
+                            merged.update(str(v) for v in vals if v)
+        return frozenset(merged)
     except Exception as exc:
         if allow_unverified:
             return frozenset()

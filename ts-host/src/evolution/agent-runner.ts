@@ -259,6 +259,46 @@ export function loadMountedDomainProcedures(
   return { codebase, procedureNames: procedureNames.sort(), warnings };
 }
 
+/**
+ * Auto-discover a runnable program-weights release directory for a domain executor run:
+ * prefers mounted package weights (`packages/<pkg>/.natlang/weights`) in mount order, then
+ * `<programRoot>/.natlang/weights`. Never selects pending sleep-compiler queue/bookkeeping files.
+ */
+export function resolveAutoWeightsPath(
+  programRoot: string,
+  mountedPackages?: readonly string[],
+  explicitWeightsPath?: string,
+): string | undefined {
+  if (explicitWeightsPath) return undefined;
+  const candidates: string[] = [];
+  for (const pkg of mountedPackages ?? []) {
+    candidates.push(join(programRoot, 'packages', pkg, '.natlang', 'weights'));
+  }
+  candidates.push(join(programRoot, '.natlang', 'weights'));
+  for (const dir of candidates) {
+    if (existsSync(join(dir, 'result.json'))) return dir;
+    const mp = join(dir, 'manifest.json');
+    if (existsSync(mp)) {
+      try {
+        const parsed = JSON.parse(readFileSync(mp, 'utf8')) as Record<string, unknown>;
+        // Only auto-load real runnable weight releases (never pending sleep-compiler queue files).
+        if (
+          parsed &&
+          typeof parsed === 'object' &&
+          parsed.schema !== 'natlang.package-weights-manifest/1' &&
+          parsed.schema !== 'natlang.sleep-compiler-package/1' &&
+          parsed.schema !== 'natlang.sleep-compiler-state/1'
+        ) {
+          return dir;
+        }
+      } catch {
+        // Ignore malformed manifest.
+      }
+    }
+  }
+  return undefined;
+}
+
 async function acquireRuntime(
   config: ModelRunnerConfig,
   extra: {
@@ -310,36 +350,7 @@ async function acquireRuntime(
   }
 
   const hasExplicitSelector = Boolean(config.profile || config.provider || config.model);
-  const resolveAutoWeightsDir = (): string | undefined => {
-    if (config.weightsPath) return undefined;
-    const candidates: string[] = [];
-    for (const pkg of extra.mountedPackages ?? []) {
-      candidates.push(join(extra.programRoot, 'packages', pkg, '.natlang', 'weights'));
-    }
-    candidates.push(join(extra.programRoot, '.natlang', 'weights'));
-    for (const dir of candidates) {
-      if (existsSync(join(dir, 'result.json'))) return dir;
-      const mp = join(dir, 'manifest.json');
-      if (existsSync(mp)) {
-        try {
-          const parsed = JSON.parse(readFileSync(mp, 'utf8')) as Record<string, unknown>;
-          // Only auto-load real runnable weight releases (never pending sleep-compiler queue files).
-          if (
-            parsed &&
-            typeof parsed === 'object' &&
-            parsed.schema !== 'natlang.package-weights-manifest/1' &&
-            parsed.schema !== 'natlang.sleep-compiler-package/1'
-          ) {
-            return dir;
-          }
-        } catch {
-          // Ignore malformed manifest.
-        }
-      }
-    }
-    return undefined;
-  };
-  const autoWeightsDir = resolveAutoWeightsDir();
+  const autoWeightsDir = resolveAutoWeightsPath(extra.programRoot, extra.mountedPackages, config.weightsPath);
   const hasAutoWeights = Boolean(autoWeightsDir);
   const buildRuntime = async (envOverride: Record<string, string | undefined>) => {
     const rt = await natlangRuntime({
@@ -424,10 +435,10 @@ args:
   workspaceFiles: string[]
 returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }
 ---
-Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) or \`eval\` (which unifies \`sh\`, \`read\`, \`write\`, \`ls\`, \`env\`, \`milestones\`, \`askBatch\`, \`spawnInspector\`, and every mounted helper in \`mountedProcedures\`).
+Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) or \`eval\` (which unifies \`sh\`, \`read\`, \`write\`, \`ls\`, \`env\`, \`milestones\`, \`askBatch\`, \`spawnInspector\`, \`compressOutput\`, \`iterateOn\`, and every mounted helper in \`mountedProcedures\`).
 
-1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are saved to handles you can slice or search in \`eval\` via \`env.sliceOutput(handle, start, len)\` and \`env.searchOutput(handle, pattern)\`.
-2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel chunk/file queries without bloating your context via \`await askBatch(prompts)\`, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, and record checkpoints with \`milestones.record('name')\`.
+1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are saved to handles you can inspect in \`eval\` via \`env.sliceOutput(handle, start, len)\`, \`env.searchOutput(handle, pattern)\`, or \`await compressOutput(handle, query)\`.
+2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel chunk/file queries without bloating your context via \`await askBatch(prompts)\`, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, iteratively refine complex drafts/answers via \`await iterateOn(...)\`, and record checkpoints with \`milestones.record('name')\`.
 3. Follow \`mountedPlaybooks\` and any injected Experience KB lessons, verify every created or edited artifact directly before finishing, and return a concise summary string (or \`{ summary }\`).
 `;
 
