@@ -170,7 +170,7 @@ def main() -> None:
     ap.add_argument("--t3-seed-kb", type=Path, default=None)
     ap.add_argument("--t3-native-query-projector", type=Path, default=None)
     ap.add_argument("--architect-profile", default="tinker-inkling-architect")
-    ap.add_argument("--reference-profile", default="tinker-inkling-step39")
+    ap.add_argument("--reference-profile", default="tinker-inkling")
     ap.add_argument("--no-reference-executor", action="store_true")
     ap.add_argument("--architect-rounds", type=int, default=2)
     ap.add_argument("--consolidate-every", type=int, default=6)

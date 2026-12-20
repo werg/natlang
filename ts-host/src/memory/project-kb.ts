@@ -332,16 +332,11 @@ function conceptsForTokens(tokens: Iterable<string>): Map<string, number> {
   return counts;
 }
 
-/**
- * Build a deterministic L2-normalized 256-dim signed random-projection sketch over
- * Porter-like stems, character trigrams, and canonical engineering domain-synonym concepts.
- */
-export function computeSemanticSketch(text: string, idf?: ReadonlyMap<string, number>): Float32Array {
-  const vec = new Float32Array(SEMANTIC_SKETCH_DIM);
-  const tokens = tokenize(text);
-  if (!tokens.length) return vec;
-  const uniqueTokens = new Set(tokens);
+function computeSemanticFeatures(text: string, idf?: ReadonlyMap<string, number>): Map<string, number> {
   const features = new Map<string, number>();
+  const tokens = tokenize(text);
+  if (!tokens.length) return features;
+  const uniqueTokens = new Set(tokens);
   const addFeat = (key: string, weight: number): void => {
     const prev = features.get(key);
     if (prev === undefined || weight > prev) features.set(key, weight);
@@ -356,13 +351,12 @@ export function computeSemanticSketch(text: string, idf?: ReadonlyMap<string, nu
   for (const tok of uniqueTokens) {
     const w = weightOf(tok);
     const stem = stemToken(tok);
-    addFeat(`s:${stem}`, w * 1.2);
+    addFeat(`s:${stem}`, w * 1.25);
     const clean = stem.replace(/[^a-z0-9]/g, '').slice(0, 24);
-    if (clean.length >= 2) {
-      const padded = `^${clean}$`;
-      const triWeight = 0.4 * Math.sqrt(w);
-      for (let i = 0; i + 3 <= padded.length; i++) {
-        addFeat(`g:${padded.slice(i, i + 3)}`, triWeight);
+    if (clean.length >= 4) {
+      const gramWeight = 0.28 * Math.sqrt(w);
+      for (let i = 0; i + 4 <= clean.length; i++) {
+        addFeat(`g4:${clean.slice(i, i + 4)}`, gramWeight);
       }
     }
   }
@@ -372,6 +366,41 @@ export function computeSemanticSketch(text: string, idf?: ReadonlyMap<string, nu
     const cIdf = idf?.get(concept) ?? 1.25;
     addFeat(concept, cIdf * 1.65 * (1 + 0.25 * Math.log(count)));
   }
+
+  return features;
+}
+
+function sparseSemanticSimilarity(
+  qFeat: ReadonlyMap<string, number>,
+  dFeat: ReadonlyMap<string, number>,
+): number {
+  if (qFeat.size === 0 || dFeat.size === 0) return 0;
+  let dot = 0;
+  let qNormSq = 0;
+  let dNormSq = 0;
+  for (const [k, qw] of qFeat.entries()) {
+    qNormSq += qw * qw;
+    const dw = dFeat.get(k);
+    if (dw !== undefined) dot += qw * dw;
+  }
+  if (dot <= 0 || qNormSq <= 0) return 0;
+  for (const dw of dFeat.values()) {
+    dNormSq += dw * dw;
+  }
+  if (dNormSq <= 0) return 0;
+  const cosine = dot / Math.sqrt(qNormSq * dNormSq);
+  const docCov = dot / dNormSq;
+  return Math.min(1, Math.max(cosine, 0.7 * cosine + 0.3 * docCov));
+}
+
+/**
+ * Build a deterministic L2-normalized 256-dim signed random-projection sketch over
+ * Porter-like stems, character 4-grams, and canonical engineering domain-synonym concepts.
+ */
+export function computeSemanticSketch(text: string, idf?: ReadonlyMap<string, number>): Float32Array {
+  const vec = new Float32Array(SEMANTIC_SKETCH_DIM);
+  const features = computeSemanticFeatures(text, idf);
+  if (features.size === 0) return vec;
 
   for (const [feat, weight] of features.entries()) {
     const bucket = hashFeature32(feat, 0x811c9dc5) & (SEMANTIC_SKETCH_DIM - 1);
@@ -419,13 +448,13 @@ function normalizeEmbedding(raw: unknown): number[] | undefined {
   return out;
 }
 
-const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*working commands\s*:/i;
+const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*(?:working commands|summary)\s*:/i;
 
 export function isTaskDiaryNoise(text: string): boolean {
   const t = String(text ?? '').trim();
   if (!t) return true;
   if (TASK_DIARY_NOISE_RE.test(t)) return true;
-  if (/working commands:\s*(?:ls|cat|head|tail|pwd|echo|find|uname)\b/i.test(t) && t.includes('/app/task_file')) {
+  if (/working commands:\s*(?:ls|cat|head|tail|pwd|echo|find|uname|which)\b/i.test(t)) {
     return true;
   }
   return false;
@@ -583,19 +612,20 @@ export function retrieveFromProjectKbEntries(
   }
 
   const idf = eligible.length > 1 ? buildIdfMap(eligible) : undefined;
-  const querySketch = computeSemanticSketch(options.query, idf);
+  const queryFeatures = computeSemanticFeatures(options.query, idf);
   const queryEmbedding = normalizeEmbedding(options.queryEmbedding);
   const scored: RetrievedExperience[] = [];
   for (const entry of eligible) {
     const idfSim = lexicalSimilarity(options.query, entry.text, idf);
-    const entrySketch = computeSemanticSketch(entry.text, idf);
-    const sketchSim = cosineSimilarityPositive(querySketch, entrySketch);
+    const entryFeatures = computeSemanticFeatures(entry.text, idf);
+    const sparseSim = sparseSemanticSimilarity(queryFeatures, entryFeatures);
     const denseSim =
       queryEmbedding && entry.embedding && queryEmbedding.length === entry.embedding.length
         ? cosineSimilarityPositive(queryEmbedding, entry.embedding)
         : null;
-    const semanticSim = denseSim !== null ? denseSim : sketchSim;
-    const sim = Math.min(1, HYBRID_IDF_WEIGHT * idfSim + HYBRID_SEMANTIC_WEIGHT * semanticSim);
+    const semanticSim = denseSim !== null ? denseSim : sparseSim;
+    const blendedSim = HYBRID_IDF_WEIGHT * idfSim + HYBRID_SEMANTIC_WEIGHT * semanticSim;
+    const sim = Math.min(1, Math.max(idfSim, blendedSim));
     const minSim =
       typeof options.minSimilarity === 'number' && Number.isFinite(options.minSimilarity)
         ? Math.max(0, options.minSimilarity)
@@ -1140,7 +1170,7 @@ export class ProjectKbStore {
       `${scope}\u0000${String(text || '').replace(/\s+/g, ' ').trim().toLowerCase()}`;
 
     for (const raw of this.state.entries) {
-      if (options.dropTaskDiaries && raw.kind === 'success' && isTaskDiaryNoise(raw.text)) {
+      if (options.dropTaskDiaries && isTaskDiaryNoise(raw.text)) {
         droppedDiaries += 1;
         continue;
       }

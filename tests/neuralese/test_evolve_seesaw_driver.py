@@ -86,6 +86,29 @@ def test_export_evolve_posmem_splits_honors_exclusions_and_builds_commands(tmp_p
     assert summary["dropped_excluded"] == 2
     assert (summary["sources"] + summary["held"]) >= 2
 
+    # Verify emitted JSONL rows match the exact `hindsight_kb.recipe.position_memory.load_trajectories` schema.
+    for split_name in ("sources.jsonl", "consumers.jsonl", "held.jsonl"):
+        p = out_dir / split_name
+        for line in p.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            assert isinstance(row.get("source_id"), str) and row["source_id"]
+            assert isinstance(row.get("scope"), str) and row["scope"]
+            assert isinstance(row.get("group_id"), str) and row["group_id"]
+            assert isinstance(row.get("messages"), list) and len(row["messages"]) >= 2
+            assert "prompt" not in row and "turns" not in row and "blocks" not in row
+
+    hkb_src = REPO_ROOT.parent / "hindsight-kb" / "src"
+    if hkb_src.is_dir():
+        if str(hkb_src) not in sys.path:
+            sys.path.insert(0, str(hkb_src))
+        from hindsight_kb.recipe.position_memory import load_trajectories
+
+        for split_name in ("sources.jsonl", "consumers.jsonl", "held.jsonl"):
+            loaded = load_trajectories(out_dir / split_name)
+            assert isinstance(loaded, list)
+
     cmd = build_posmem_seesaw_command(
         hindsight_kb_root=tmp_path / "hkb",
         checkpoint=tmp_path / "ckpt.pt",

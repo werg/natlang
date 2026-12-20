@@ -263,6 +263,7 @@ async function acquireRuntime(
   config: ModelRunnerConfig,
   extra: {
     programRoot: string;
+    mountedPackages?: readonly string[];
     services: Record<string, object>;
     hostTools?: NatlangRuntimeOptions['hostTools'];
     compiler?: NatlangRuntimeOptions['compiler'];
@@ -309,10 +310,37 @@ async function acquireRuntime(
   }
 
   const hasExplicitSelector = Boolean(config.profile || config.provider || config.model);
-  const autoWeightsDir = join(extra.programRoot, '.natlang', 'weights');
-  const hasAutoWeights =
-    !config.weightsPath
-    && (existsSync(join(autoWeightsDir, 'manifest.json')) || existsSync(join(autoWeightsDir, 'result.json')));
+  const resolveAutoWeightsDir = (): string | undefined => {
+    if (config.weightsPath) return undefined;
+    const candidates: string[] = [];
+    for (const pkg of extra.mountedPackages ?? []) {
+      candidates.push(join(extra.programRoot, 'packages', pkg, '.natlang', 'weights'));
+    }
+    candidates.push(join(extra.programRoot, '.natlang', 'weights'));
+    for (const dir of candidates) {
+      if (existsSync(join(dir, 'result.json'))) return dir;
+      const mp = join(dir, 'manifest.json');
+      if (existsSync(mp)) {
+        try {
+          const parsed = JSON.parse(readFileSync(mp, 'utf8')) as Record<string, unknown>;
+          // Only auto-load real runnable weight releases (never pending sleep-compiler queue files).
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            parsed.schema !== 'natlang.package-weights-manifest/1' &&
+            parsed.schema !== 'natlang.sleep-compiler-package/1'
+          ) {
+            return dir;
+          }
+        } catch {
+          // Ignore malformed manifest.
+        }
+      }
+    }
+    return undefined;
+  };
+  const autoWeightsDir = resolveAutoWeightsDir();
+  const hasAutoWeights = Boolean(autoWeightsDir);
   const buildRuntime = async (envOverride: Record<string, string | undefined>) => {
     const rt = await natlangRuntime({
       profile: config.profile,
@@ -902,6 +930,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const acquired = await acquireRuntime(config, {
       programRoot: domainRoot,
+      mountedPackages: bundle.mountedNames,
       services: {
         env: {
           ...auditedEnvService,

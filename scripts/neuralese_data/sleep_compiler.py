@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import gc
 import glob
 import hashlib
 import json
@@ -34,6 +35,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -187,6 +189,40 @@ def _normalize_mounted_packages(raw: Any) -> list[str]:
     return out
 
 
+_SLIM_TURN_KEYS = (
+    'turn_index',
+    'invocation_id',
+    'invocation_role',
+    'phase',
+    'messages',
+    'tools',
+    'target',
+    'completion',
+    'response',
+    'output',
+    'truncated',
+    'verified',
+)
+
+
+def _slim_turns(turns: Sequence[Any]) -> list[dict[str, Any]]:
+    """Strip bloated sampling logprobs & redundant token IDs (~10x smaller on disk and in RAM)."""
+    out: list[dict[str, Any]] = []
+    for t in turns:
+        if not isinstance(t, Mapping):
+            continue
+        slim: dict[str, Any] = {}
+        for k in _SLIM_TURN_KEYS:
+            if k in t and t[k] is not None:
+                slim[k] = t[k]
+        # Keep `prompt` only when `messages` is absent (avoid storing 2x full conversation text).
+        if 'messages' not in slim and t.get('prompt') is not None:
+            slim['prompt'] = t['prompt']
+        if slim:
+            out.append(slim)
+    return out
+
+
 def _normalize_raw_executor_row(row: Mapping[str, Any], run_dir: Path) -> dict[str, Any] | None:
     if not bool(row.get('passed')) or bool(row.get('criticalFailure') or row.get('critical_failure')):
         return None
@@ -194,6 +230,9 @@ def _normalize_raw_executor_row(row: Mapping[str, Any], run_dir: Path) -> dict[s
     if not isinstance(turns, list) or not turns:
         turns = row.get('trajectory')
     if not isinstance(turns, list) or not turns:
+        return None
+    slimmed = _slim_turns(turns)
+    if not slimmed:
         return None
     ep_id = str(row.get('episode_id') or row.get('attemptId') or '')
     task_id = str(row.get('task_id') or row.get('taskId') or '')
@@ -215,7 +254,7 @@ def _normalize_raw_executor_row(row: Mapping[str, Any], run_dir: Path) -> dict[s
         'episode_val_score': float(row.get('episode_val_score', row.get('reward', 1.0)) or 1.0),
         'mounted_packages': mounted,
         'exercised_capabilities': caps,
-        'turns': turns,
+        'turns': slimmed,
         'run_dir': str(run_dir),
     }
 
@@ -263,7 +302,7 @@ def _normalize_opsd_repair_row(
             'episode_val_score': float(row.get('episode_val_score', 1.0) or 1.0),
             'mounted_packages': mounted,
             'exercised_capabilities': list(row.get('exercised_capabilities') or ()),
-            'turns': turns,
+            'turns': _slim_turns(turns),
             'run_dir': str(run_dir),
         }
 
@@ -299,9 +338,50 @@ def _normalize_opsd_repair_row(
         'mounted_packages': mounted,
         'exercised_capabilities': [],
         'diagnostic_facts': list(row.get('diagnostic_facts') or ()),
-        'turns': verified_turns,
+        'turns': _slim_turns(verified_turns),
         'run_dir': str(run_dir),
     }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _tokenize_package_jsonl_to_chains(
+    *,
+    dataset_path: Path,
+    chains_out: Path,
+    base_model: str,
+    max_len: int = 24576,
+) -> dict[str, int]:
+    """Tokenize `package_train_episodes.jsonl` into a real `exp0_sft.py --chains` pickle bundle."""
+    import pickle
+    from transformers import AutoTokenizer  # type: ignore
+
+    from scripts.neuralese_data.build_evolve_lfm3_sft_chains import _episode_rows_from_rollout
+    from scripts.neuralese_data.exp0_sft import chains_of as build_chains
+
+    tok = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+    vocab_size = max(int(getattr(tok, 'vocab_size', 0) or 0), len(tok))
+    ep_rows: list[list[dict[str, Any]]] = []
+    for rec in _iter_jsonl(dataset_path):
+        rows = _episode_rows_from_rollout(rec, tok, vocab_size, allow_exact_ids=True, max_seq_len=max_len)
+        if rows:
+            ep_rows.append(rows)
+    chains = build_chains(ep_rows, max_len=max_len) if ep_rows else []
+    chains_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = chains_out.with_suffix('.pkl.tmp')
+    with tmp_out.open('wb') as fh:
+        pickle.dump({'chains': chains, 'vocab_size': vocab_size, 'source': str(dataset_path)}, fh)
+    os.replace(tmp_out, chains_out)
+    return {'episodes_tokenized': len(ep_rows), 'chains': len(chains)}
 
 
 def _collect_verified_episodes_by_package(
@@ -309,80 +389,124 @@ def _collect_verified_episodes_by_package(
     run_dirs: Sequence[Path],
     valid_packages: set[str],
     excluded: set[str],
+    spool_dir: Path | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int], int]:
-    """Scan run directories and group holdout-cleared verified episodes by mounted package."""
+    """Stream-scan run directories and group holdout-cleared verified episodes by mounted package.
+
+    When `spool_dir` is provided, full episode JSONL lines are written directly to disk per package
+    and only compact metadata dicts are held in RAM (preventing multi-GB OOM across 80+ batches).
+    """
     by_pkg: dict[str, list[dict[str, Any]]] = {pkg: [] for pkg in sorted(valid_packages)}
     seen_per_pkg: dict[str, set[tuple[str, str]]] = {pkg: set() for pkg in valid_packages}
     unmatched_counts: Counter[str] = Counter()
     dropped_excluded = 0
 
-    for rdir in run_dirs:
-        pkg_by_attempt: dict[str, list[str]] = {}
-        pkg_by_task: dict[str, list[str]] = {}
+    spool_handles: dict[str, Any] = {}
+    if spool_dir is not None:
+        spool_dir.mkdir(parents=True, exist_ok=True)
 
-        # Prefer converted rollouts over raw executor trajectories in the same run dir to avoid double-scanning.
-        exec_candidates = [
-            rdir / 'converted' / 'executor_rollouts.jsonl',
-            rdir / 'executor_rollouts.jsonl',
-            rdir / 'executor_trajectories.jsonl',
-        ]
-        exec_path = next((p for p in exec_candidates if p.is_file()), None)
-        if exec_path is not None:
-            for row in _iter_jsonl(exec_path):
-                # Record mounted-package mapping for train attempts before filtering non-passing rows
-                # so paired OPSD retries can resolve their package reliably.
-                if not _is_excluded_record(row, excluded):
-                    m_pkgs = _normalize_mounted_packages(row.get('mounted_packages') or row.get('mountedPackages'))
-                    if m_pkgs:
-                        aid = str(row.get('episode_id') or row.get('attemptId') or '')
-                        tid = str(row.get('task_id') or row.get('taskId') or '')
-                        if aid:
-                            pkg_by_attempt[aid] = m_pkgs
-                        if tid and tid not in pkg_by_task:
-                            pkg_by_task[tid] = m_pkgs
-                else:
-                    dropped_excluded += 1
-                    continue
+    def _record_episode(pkg: str, ep: dict[str, Any]) -> None:
+        full_ep = {**ep, 'package_id': pkg}
+        if spool_dir is not None:
+            fh = spool_handles.get(pkg)
+            if fh is None:
+                fh = (spool_dir / f'{pkg}.jsonl').open('w', encoding='utf-8')
+                spool_handles[pkg] = fh
+            fh.write(json.dumps(full_ep, ensure_ascii=False) + '\n')
+            by_pkg[pkg].append(
+                {
+                    'episode_kind': ep['episode_kind'],
+                    'episode_id': ep['episode_id'],
+                    'task_id': ep['task_id'],
+                    'source_group': ep['source_group'],
+                    'package_id': pkg,
+                    'exercised_capabilities': list(ep.get('exercised_capabilities') or ()),
+                }
+            )
+        else:
+            by_pkg[pkg].append(full_ep)
 
-                norm = _normalize_raw_executor_row(row, rdir)
-                if norm is None:
-                    continue
-                for pkg in norm['mounted_packages']:
-                    if pkg not in valid_packages:
-                        unmatched_counts[pkg] += 1
-                        continue
-                    dedup_key = (norm['episode_kind'], norm['episode_id'])
-                    if dedup_key in seen_per_pkg[pkg]:
-                        continue
-                    seen_per_pkg[pkg].add(dedup_key)
-                    by_pkg[pkg].append({**norm, 'package_id': pkg})
+    try:
+        for rdir in run_dirs:
+            pkg_by_attempt: dict[str, list[str]] = {}
+            pkg_by_task: dict[str, list[str]] = {}
 
-        # OPSD verified repairs: prefer pre-built repair segments, fallback to opsd_twins.
-        opsd_candidates = [
-            rdir / 'adaptation' / 'opsd_repair_segments.jsonl',
-            rdir / 'opsd_repair_segments.jsonl',
-            rdir / 'converted' / 'opsd_twins.jsonl',
-            rdir / 'opsd_twins.jsonl',
-            rdir / 'evolve-opsd-twins.jsonl',
-        ]
-        opsd_path = next((p for p in opsd_candidates if p.is_file()), None)
-        if opsd_path is not None:
-            for row in _iter_jsonl(opsd_path):
-                if _is_excluded_record(row, excluded):
-                    dropped_excluded += 1
-                    continue
-                norm = _normalize_opsd_repair_row(row, rdir, pkg_by_attempt, pkg_by_task)
-                if norm is None:
-                    continue
-                for pkg in norm['mounted_packages']:
-                    if pkg not in valid_packages:
-                        unmatched_counts[pkg] += 1
+            opsd_candidates = [
+                rdir / 'adaptation' / 'opsd_repair_segments.jsonl',
+                rdir / 'opsd_repair_segments.jsonl',
+                rdir / 'converted' / 'opsd_twins.jsonl',
+                rdir / 'opsd_twins.jsonl',
+                rdir / 'evolve-opsd-twins.jsonl',
+            ]
+            opsd_path = next((p for p in opsd_candidates if p.is_file()), None)
+
+            exec_candidates = [
+                rdir / 'converted' / 'executor_rollouts.jsonl',
+                rdir / 'executor_rollouts.jsonl',
+                rdir / 'executor_trajectories.jsonl',
+            ]
+            exec_path = next((p for p in exec_candidates if p.is_file()), None)
+            if exec_path is not None:
+                with exec_path.open('r', encoding='utf-8', newline='\n') as fh:
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        # Fast-skip failed episodes when no OPSD file needs attempt->package backfill
+                        if opsd_path is None and '"passed": true' not in line and '"passed":true' not in line:
+                            continue
+                        row = json.loads(line)
+                        if not _is_excluded_record(row, excluded):
+                            m_pkgs = _normalize_mounted_packages(row.get('mounted_packages') or row.get('mountedPackages'))
+                            if m_pkgs and opsd_path is not None:
+                                aid = str(row.get('episode_id') or row.get('attemptId') or '')
+                                tid = str(row.get('task_id') or row.get('taskId') or '')
+                                if aid:
+                                    pkg_by_attempt[aid] = m_pkgs
+                                if tid and tid not in pkg_by_task:
+                                    pkg_by_task[tid] = m_pkgs
+                        else:
+                            dropped_excluded += 1
+                            del row
+                            continue
+
+                        norm = _normalize_raw_executor_row(row, rdir)
+                        del row
+                        if norm is None:
+                            continue
+                        for pkg in norm['mounted_packages']:
+                            if pkg not in valid_packages:
+                                unmatched_counts[pkg] += 1
+                                continue
+                            dedup_key = (norm['episode_kind'], norm['episode_id'])
+                            if dedup_key in seen_per_pkg[pkg]:
+                                continue
+                            seen_per_pkg[pkg].add(dedup_key)
+                            _record_episode(pkg, norm)
+
+            if opsd_path is not None:
+                for row in _iter_jsonl(opsd_path):
+                    if _is_excluded_record(row, excluded):
+                        dropped_excluded += 1
                         continue
-                    dedup_key = (norm['episode_kind'], norm['episode_id'])
-                    if dedup_key in seen_per_pkg[pkg]:
+                    norm = _normalize_opsd_repair_row(row, rdir, pkg_by_attempt, pkg_by_task)
+                    if norm is None:
                         continue
-                    seen_per_pkg[pkg].add(dedup_key)
-                    by_pkg[pkg].append({**norm, 'package_id': pkg})
+                    for pkg in norm['mounted_packages']:
+                        if pkg not in valid_packages:
+                            unmatched_counts[pkg] += 1
+                            continue
+                        dedup_key = (norm['episode_kind'], norm['episode_id'])
+                        if dedup_key in seen_per_pkg[pkg]:
+                            continue
+                        seen_per_pkg[pkg].add(dedup_key)
+                        _record_episode(pkg, norm)
+            pkg_by_attempt.clear()
+            pkg_by_task.clear()
+            gc.collect()
+    finally:
+        for fh in spool_handles.values():
+            fh.close()
 
     for pkg in by_pkg:
         by_pkg[pkg].sort(key=lambda ep: (ep['task_id'], ep['episode_kind'], ep['episode_id']))
@@ -432,6 +556,7 @@ def _build_ledgered_lora_train_command(
     safe_pkg = ''.join(ch if (ch.isalnum() or ch == '-') else '-' for ch in pkg.lower()).strip('-') or 'pkg'
     unit_name = f'sleep-lora-{safe_pkg}-{unit_suffix}'
     adapter_out = weights_dir / 'adapter'
+    chains_path = weights_dir / 'chains_train.pkl'
     cmd: list[str] = [
         python_bin,
         str(REPO_ROOT / 'scripts' / 'memory_ledger.py'),
@@ -444,12 +569,14 @@ def _build_ledgered_lora_train_command(
         '--budget-gb',
         str(budget_gb),
         '--wait-exit',
+        '--env',
+        'NATLANG_ALLOW_UNREGISTERED_DATA=1',
         '--',
         python_bin,
         str(REPO_ROOT / 'scripts' / 'neuralese_data' / 'exp0_sft.py'),
         'train',
-        '--turns',
-        str(dataset_path),
+        '--chains',
+        str(chains_path),
         '--lora-rank',
         str(lora_rank),
         '--lora-alpha',
@@ -582,163 +709,181 @@ def run_sleep_compile(
     excluded |= extra_excluded
     excl_sources.extend(extra_sources)
 
-    # 2. Discover domain packages and group verified episodes + OPSD repairs
+    # 2. Discover domain packages and stream-group verified episodes + OPSD repairs (constant low RAM)
     valid_packages = _discover_domain_packages(domain_root)
     valid_pkg_set = set(valid_packages)
-    by_pkg, unmatched_packages, dropped_excluded = _collect_verified_episodes_by_package(
-        run_dirs=run_dirs,
-        valid_packages=valid_pkg_set,
-        excluded=excluded,
-    )
-
-    # 3. Identify packages ready for LoRA / soft-prompt weight build & write datasets + manifests
-    packages_ready_for_lora: list[dict[str, Any]] = []
-    package_summaries: dict[str, dict[str, Any]] = {}
-
-    for pkg in valid_packages:
-        episodes = by_pkg.get(pkg, [])
-        verified_count = len(episodes)
-        pass_count = sum(1 for e in episodes if e['episode_kind'] == 'verified_pass')
-        repair_count = sum(1 for e in episodes if e['episode_kind'] == 'opsd_repair')
-        pkg_dir = domain_root / 'packages' / pkg
-        weights_dir = pkg_dir / '.natlang' / 'weights'
-        manifest_path = weights_dir / 'manifest.json'
-        prev_manifest: dict[str, Any] | None = None
-        if manifest_path.is_file():
-            try:
-                prev_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-            except Exception:
-                prev_manifest = None
-
-        has_weights, prev_trained_count = _has_fresh_weights(weights_dir, prev_manifest)
-        episode_growth = verified_count - prev_trained_count
-        needs_build = verified_count >= min_package_episodes and (
-            (not has_weights) or (episode_growth >= growth_threshold)
-        )
-        reason = (
-            'missing_weights'
-            if (needs_build and not has_weights)
-            else ('episode_growth' if needs_build else ('insufficient_episodes' if verified_count < min_package_episodes else 'weights_fresh'))
+    spool_dir = Path(tempfile.mkdtemp(prefix='natlang-sleep-spool-'))
+    try:
+        by_pkg, unmatched_packages, dropped_excluded = _collect_verified_episodes_by_package(
+            run_dirs=run_dirs,
+            valid_packages=valid_pkg_set,
+            excluded=excluded,
+            spool_dir=spool_dir,
         )
 
-        pkg_summary: dict[str, Any] = {
-            'package_id': pkg,
-            'verified_episodes': verified_count,
-            'verified_pass_episodes': pass_count,
-            'opsd_repair_episodes': repair_count,
-            'has_fresh_weights': has_weights and not needs_build,
-            'previous_trained_episode_count': prev_trained_count,
-            'episode_growth': episode_growth,
-            'ready_for_lora': needs_build,
-            'reason': reason,
-        }
+        # 3. Identify packages ready for LoRA / soft-prompt weight build & write datasets + manifests
+        packages_ready_for_lora: list[dict[str, Any]] = []
+        package_summaries: dict[str, dict[str, Any]] = {}
 
-        if needs_build:
-            dataset_path = weights_dir / 'package_train_episodes.jsonl'
-            jsonl_body = ''.join(json.dumps(ep, ensure_ascii=False) + '\n' for ep in episodes)
-            _atomic_write_text(dataset_path, jsonl_body)
-            dataset_sha256 = hashlib.sha256(jsonl_body.encode('utf-8')).hexdigest()
+        for pkg in valid_packages:
+            episodes = by_pkg.get(pkg, [])
+            verified_count = len(episodes)
+            pass_count = sum(1 for e in episodes if e['episode_kind'] == 'verified_pass')
+            repair_count = sum(1 for e in episodes if e['episode_kind'] == 'opsd_repair')
+            pkg_dir = domain_root / 'packages' / pkg
+            weights_dir = pkg_dir / '.natlang' / 'weights'
+            manifest_path = weights_dir / 'manifest.json'
+            prev_manifest: dict[str, Any] | None = None
+            if manifest_path.is_file():
+                try:
+                    prev_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+                except Exception:
+                    prev_manifest = None
 
-            train_cmd = _build_ledgered_lora_train_command(
-                pkg=pkg,
-                dataset_path=dataset_path,
-                weights_dir=weights_dir,
-                dataset_sha256=dataset_sha256,
-                lora_rank=lora_rank,
-                budget_gb=train_budget_gb,
-                python_bin=py_exe,
-                base_model=base_model,
-                checkpoint=checkpoint,
+            has_weights, prev_trained_count = _has_fresh_weights(weights_dir, prev_manifest)
+            episode_growth = verified_count - prev_trained_count
+            needs_build = verified_count >= min_package_episodes and (
+                (not has_weights) or (episode_growth >= growth_threshold)
+            )
+            reason = (
+                'missing_weights'
+                if (needs_build and not has_weights)
+                else ('episode_growth' if needs_build else ('insufficient_episodes' if verified_count < min_package_episodes else 'weights_fresh'))
             )
 
-            status = 'dry_run' if dry_run_train else 'dataset_ready'
-            trained_count_out = prev_trained_count
-            train_exit_code: int | None = None
-
-            if train_adapters and not dry_run_train:
-                if not base_model or not checkpoint:
-                    raise ValueError(
-                        '--train-adapters requires both --base-model and --checkpoint (or pass --dry-run-train).'
-                    )
-                proc = subprocess.run(train_cmd, capture_output=True, text=True, check=False)
-                train_exit_code = proc.returncode
-                if proc.returncode != 0:
-                    status = 'train_failed'
-                    manifest_payload = {
-                        'schema': 'natlang.package-weights-manifest/1',
-                        'package_id': pkg,
-                        'domain': domain_name,
-                        'updated_at': _utc_now_iso(),
-                        'episode_count': verified_count,
-                        'verified_pass_count': pass_count,
-                        'opsd_repair_count': repair_count,
-                        'previous_trained_episode_count': prev_trained_count,
-                        'trained_episode_count': prev_trained_count,
-                        'episode_growth': episode_growth,
-                        'lora_rank': lora_rank,
-                        'dataset_path': dataset_path.name,
-                        'dataset_sha256': dataset_sha256,
-                        'reason': reason,
-                        'status': status,
-                        'train_exit_code': train_exit_code,
-                        'train_command': train_cmd,
-                        'task_ids': sorted({ep['task_id'] for ep in episodes}),
-                        'source_groups': sorted({ep['source_group'] for ep in episodes}),
-                    }
-                    _atomic_write_json(manifest_path, manifest_payload)
-                    raise RuntimeError(
-                        f'Adapter training failed for package {pkg} (exit {proc.returncode}): '
-                        f'{proc.stderr.strip() or proc.stdout.strip()}'
-                    )
-                status = 'trained'
-                trained_count_out = verified_count
-
-            manifest_payload = {
-                'schema': 'natlang.package-weights-manifest/1',
-                'package_id': pkg,
-                'domain': domain_name,
-                'updated_at': _utc_now_iso(),
-                'episode_count': verified_count,
-                'verified_pass_count': pass_count,
-                'opsd_repair_count': repair_count,
-                'previous_trained_episode_count': prev_trained_count,
-                'trained_episode_count': trained_count_out,
-                'episode_growth': episode_growth,
-                'lora_rank': lora_rank,
-                'dataset_path': dataset_path.name,
-                'dataset_sha256': dataset_sha256,
-                'reason': reason,
-                'status': status,
-                'train_command': train_cmd,
-                'task_ids': sorted({ep['task_id'] for ep in episodes}),
-                'source_groups': sorted({ep['source_group'] for ep in episodes}),
-            }
-            if train_exit_code is not None:
-                manifest_payload['train_exit_code'] = train_exit_code
-            _atomic_write_json(manifest_path, manifest_payload)
-
-            ready_entry = {
+            pkg_summary: dict[str, Any] = {
                 'package_id': pkg,
                 'verified_episodes': verified_count,
                 'verified_pass_episodes': pass_count,
                 'opsd_repair_episodes': repair_count,
+                'has_fresh_weights': has_weights and not needs_build,
+                'previous_trained_episode_count': prev_trained_count,
                 'episode_growth': episode_growth,
+                'ready_for_lora': needs_build,
                 'reason': reason,
-                'lora_rank': lora_rank,
-                'dataset_path': str(dataset_path),
-                'manifest_path': str(manifest_path),
-                'dataset_sha256': dataset_sha256,
-                'status': status,
-                'train_command': train_cmd,
             }
-            packages_ready_for_lora.append(ready_entry)
-            pkg_summary.update({
-                'dataset_path': str(dataset_path),
-                'manifest_path': str(manifest_path),
-                'status': status,
-            })
 
-        package_summaries[pkg] = pkg_summary
+            if needs_build:
+                dataset_path = weights_dir / 'package_train_episodes.jsonl'
+                weights_dir.mkdir(parents=True, exist_ok=True)
+                spooled = spool_dir / f'{pkg}.jsonl'
+                tmp_dst = weights_dir / '.package_train_episodes.jsonl.tmp'
+                if spooled.is_file():
+                    shutil.copyfile(spooled, tmp_dst)
+                    os.replace(tmp_dst, dataset_path)
+                else:
+                    _atomic_write_text(dataset_path, '')
+                dataset_sha256 = _sha256_file(dataset_path)
+
+                train_cmd = _build_ledgered_lora_train_command(
+                    pkg=pkg,
+                    dataset_path=dataset_path,
+                    weights_dir=weights_dir,
+                    dataset_sha256=dataset_sha256,
+                    lora_rank=lora_rank,
+                    budget_gb=train_budget_gb,
+                    python_bin=py_exe,
+                    base_model=base_model,
+                    checkpoint=checkpoint,
+                )
+
+                status = 'dry_run' if dry_run_train else 'dataset_ready'
+                trained_count_out = prev_trained_count
+                train_exit_code: int | None = None
+
+                if train_adapters and not dry_run_train:
+                    if not base_model or not checkpoint:
+                        raise ValueError(
+                            '--train-adapters requires both --base-model and --checkpoint (or pass --dry-run-train).'
+                        )
+                    chains_path = weights_dir / 'chains_train.pkl'
+                    if Path(base_model).exists():
+                        _tokenize_package_jsonl_to_chains(
+                            dataset_path=dataset_path,
+                            chains_out=chains_path,
+                            base_model=str(base_model),
+                        )
+                    proc = subprocess.run(train_cmd, capture_output=True, text=True, check=False)
+                    train_exit_code = proc.returncode
+                    if proc.returncode != 0:
+                        status = 'train_failed'
+                        manifest_payload = {
+                            'schema': 'natlang.package-weights-manifest/1',
+                            'package_id': pkg,
+                            'domain': domain_name,
+                            'updated_at': _utc_now_iso(),
+                            'episode_count': verified_count,
+                            'verified_pass_count': pass_count,
+                            'opsd_repair_count': repair_count,
+                            'previous_trained_episode_count': prev_trained_count,
+                            'trained_episode_count': prev_trained_count,
+                            'episode_growth': episode_growth,
+                            'lora_rank': lora_rank,
+                            'dataset_path': dataset_path.name,
+                            'dataset_sha256': dataset_sha256,
+                            'reason': reason,
+                            'status': status,
+                            'train_exit_code': train_exit_code,
+                            'train_command': train_cmd,
+                            'task_ids': sorted({ep['task_id'] for ep in episodes}),
+                            'source_groups': sorted({ep['source_group'] for ep in episodes}),
+                        }
+                        _atomic_write_json(manifest_path, manifest_payload)
+                        raise RuntimeError(
+                            f'Adapter training failed for package {pkg} (exit {proc.returncode}): '
+                            f'{proc.stderr.strip() or proc.stdout.strip()}'
+                        )
+                    status = 'trained'
+                    trained_count_out = verified_count
+
+                manifest_payload = {
+                    'schema': 'natlang.package-weights-manifest/1',
+                    'package_id': pkg,
+                    'domain': domain_name,
+                    'updated_at': _utc_now_iso(),
+                    'episode_count': verified_count,
+                    'verified_pass_count': pass_count,
+                    'opsd_repair_count': repair_count,
+                    'previous_trained_episode_count': prev_trained_count,
+                    'trained_episode_count': trained_count_out,
+                    'episode_growth': episode_growth,
+                    'lora_rank': lora_rank,
+                    'dataset_path': dataset_path.name,
+                    'dataset_sha256': dataset_sha256,
+                    'reason': reason,
+                    'status': status,
+                    'train_command': train_cmd,
+                    'task_ids': sorted({ep['task_id'] for ep in episodes}),
+                    'source_groups': sorted({ep['source_group'] for ep in episodes}),
+                }
+                if train_exit_code is not None:
+                    manifest_payload['train_exit_code'] = train_exit_code
+                _atomic_write_json(manifest_path, manifest_payload)
+
+                ready_entry = {
+                    'package_id': pkg,
+                    'verified_episodes': verified_count,
+                    'verified_pass_episodes': pass_count,
+                    'opsd_repair_episodes': repair_count,
+                    'episode_growth': episode_growth,
+                    'reason': reason,
+                    'lora_rank': lora_rank,
+                    'dataset_path': str(dataset_path),
+                    'manifest_path': str(manifest_path),
+                    'dataset_sha256': dataset_sha256,
+                    'status': status,
+                    'train_command': train_cmd,
+                }
+                packages_ready_for_lora.append(ready_entry)
+                pkg_summary.update({
+                    'dataset_path': str(dataset_path),
+                    'manifest_path': str(manifest_path),
+                    'status': status,
+                })
+
+            package_summaries[pkg] = pkg_summary
+    finally:
+        shutil.rmtree(spool_dir, ignore_errors=True)
 
     # 4. Optional Hindsight KB overlay (`domains/<domain>/.natlang/hkb/hkb_overlay.sqlite`) + adaptation-priors.json
     hkb_entries = 0

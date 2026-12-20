@@ -11,3 +11,11 @@
 9. Diagnose the earliest causal failure. Missing directories/files explain cascading content-test failures; pytest cache warnings do not. Distinguish tool parse failures from command exit failures and application validation failures. Change the failing action before retrying; run verification only after a successful repair.
 10. Before completion, independently check each required path, nonempty content where required, executable bits, syntax, and representative behavior. When summaries contradict tool results, trust the tool results. Report only effects observed in successful tool results; an empty action trace is not evidence that work was performed.
 11. When writes succeed but content checks fail, inspect the final literal file bytes and map each assertion to its required construct. Readback alone is not validation. Honor explicitly required flags and methods per artifact; functional alternatives are not substitutes. Repair only the implicated artifacts, then run a targeted syntax/content check before another rewrite. If the same failure persists, stop the write/read loop and report the unresolved check and evidence; do not infer missing file contents from byte counts.
+
+## Graduated Experience
+
+<!-- kb:kb_80c4d6e9e548 -->
+- **[pkg:platform-linux-docker | lift=1.00]** SQL*Plus shell scripts: source the env file, then invoke sqlplus with the SQL script as the argument, and tee output to the log. Create the output directory BEFORE teeing: mkdir -p /app/task_file/output. Use: sqlplus -s "$DB_USER/$DB_PASS@$DB_HOST/$DB_SID" @check_compiler_errors.sql 2>&1 | tee /app/task_file/output/compiler_errors.log. Never reference the input broken_procedure.sql in the runner script.
+
+<!-- kb:kb_16dac3f5d02d -->
+- **[pkg:platform-linux-docker | lift=0.47]** SSL/TLS protocol checks: call opensslProtocolProbe(domain, protocol) for one probe or opensslProtocolProbeScript(domain, protocols) for a Bash script. Use timeout 10, openssl s_client -connect domain:443 -protocol, and </dev/null 2>&1. Write the script, chmod +x, run it, and read its output.
