@@ -1,0 +1,42 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "research-evidence-synthesis",
+  "version": "0.1.0",
+  "description": "Multi-document scientific and factual claim verification, cross-document contradiction resolution, and exact sentence-level evidence citation.",
+  "include": [
+    "SKILL.md",
+    "evidenceIndex.ts",
+    "synthesizeCrossDocEvidence.nl"
+  ],
+  "domainPackage": {
+    "domain": "legal-evidence",
+    "provides": [
+      "verify-cross-document-claims",
+      "resolve-evidence-contradictions",
+      "produce-grounded-citations"
+    ],
+    "matches": {
+      "files": [
+        "claims.json",
+        "corpus_subset.json",
+        "verdicts.json"
+      ],
+      "extensions": [
+        ".json",
+        ".jsonl",
+        ".md"
+      ],
+      "tags": [
+        "evidence",
+        "scifact",
+        "fact-verification",
+        "multi-doc",
+        "synthesis",
+        "contradiction",
+        "citations"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

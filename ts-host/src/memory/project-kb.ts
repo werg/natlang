@@ -31,6 +31,8 @@ export type ProjectKbEntry = {
   observedLift: number;
   createdAt: string;
   updatedAt: string;
+  /** Optional caller-supplied dense embedding vector for semantic retrieval fusion. */
+  embedding?: number[];
 };
 
 export type ProjectKbHistorySnapshot = {
@@ -59,11 +61,13 @@ export type ProjectKbRetrieveOptions = {
   excludeSourceGroups?: readonly string[];
   topK?: number;
   /**
-   * Minimum lexical similarity required for retrieval. Defaults to `0.14` for broad scopes
+   * Minimum hybrid similarity required for retrieval. Defaults to `0.14` for broad scopes
    * (`natlang:global`, `domain:*`, `pkg:*`) so unrelated topic lessons are not injected into every call,
    * and `0` for narrow site/repo/group-pinned scopes (`fn:*`, `repo:*`, `group:*`).
    */
   minSimilarity?: number;
+  /** Optional caller-supplied dense query embedding vector paired with `entry.embedding`. */
+  queryEmbedding?: readonly number[];
 };
 
 export type ProjectKbCurateRequest = {
@@ -75,6 +79,7 @@ export type ProjectKbCurateRequest = {
   taskIds?: readonly string[];
   sourceGroups?: readonly string[];
   reason?: string;
+  embedding?: readonly number[];
 };
 
 export type ProjectKbCurateResult = {
@@ -117,6 +122,302 @@ export type GraduateSkillResult = {
 
 const MAX_HISTORY_SNAPSHOTS = 2;
 const DEFAULT_BROAD_SCOPE_MIN_SIMILARITY = 0.14;
+const SEMANTIC_SKETCH_DIM = 256;
+const HYBRID_IDF_WEIGHT = 0.6;
+const HYBRID_SEMANTIC_WEIGHT = 0.4;
+
+const STEM_RULES: ReadonlyArray<readonly [string, string, number]> = [
+  ['ational', 'ate', 3],
+  ['tional', 'tion', 3],
+  ['ization', 'ize', 3],
+  ['iveness', 'ive', 3],
+  ['fulness', 'ful', 3],
+  ['ousness', 'ous', 3],
+  ['encies', 'ency', 3],
+  ['ancies', 'ancy', 3],
+  ['ements', 'ement', 3],
+  ['ments', 'ment', 3],
+  ['ities', 'ity', 3],
+  ['ables', 'able', 3],
+  ['ibles', 'ible', 3],
+  ['ations', 'ate', 3],
+  ['izers', 'ize', 3],
+  ['ators', 'ate', 3],
+  ['ingly', '', 3],
+  ['edly', '', 3],
+  ['ally', 'al', 3],
+  ['ation', 'ate', 3],
+  ['ement', '', 3],
+  ['ment', '', 3],
+  ['ness', '', 3],
+  ['ings', '', 3],
+  ['sses', 'ss', 2],
+  ['ches', 'ch', 2],
+  ['shes', 'sh', 2],
+  ['xes', 'x', 2],
+  ['ies', 'y', 2],
+  ['ied', 'y', 2],
+  ['ing', '', 3],
+  ['ers', '', 3],
+  ['est', '', 3],
+  ['ize', '', 3],
+  ['ise', '', 3],
+  ['ful', '', 3],
+  ['ous', '', 3],
+  ['ive', '', 3],
+  ['ed', '', 3],
+  ['er', '', 3],
+  ['es', '', 3],
+  ['ly', '', 3],
+];
+
+/** Lightweight deterministic Porter-like stemmer with zero external dependencies. */
+export function stemToken(token: string): string {
+  const w = String(token || '').toLowerCase().trim();
+  if (w.length <= 3) return w;
+  for (const [suffix, repl, minStem] of STEM_RULES) {
+    if (w.endsWith(suffix) && w.length - suffix.length >= minStem) {
+      let stem = w.slice(0, w.length - suffix.length) + repl;
+      if ((suffix === 'ing' || suffix === 'ed' || suffix === 'er') && stem.length >= 4) {
+        const last = stem[stem.length - 1]!;
+        const prev = stem[stem.length - 2]!;
+        if (last === prev && /[bcdfghjklmnpqrstvwxz]/.test(last) && !'lsz'.includes(last)) {
+          stem = stem.slice(0, -1);
+        }
+      }
+      return stem;
+    }
+  }
+  if (w.length >= 4 && w.endsWith('s') && !w.endsWith('ss') && !w.endsWith('us') && !w.endsWith('is')) {
+    return w.slice(0, -1);
+  }
+  return w;
+}
+
+const DOMAIN_SYNONYM_GROUPS: Readonly<Record<string, readonly string[]>> = {
+  'c:pool_worker': [
+    'worker', 'workers', 'pool', 'multiprocessing', 'multiprocess', 'processpool', 'threadpool',
+    'concurrent', 'concurrency', 'parallel', 'parallelism', 'executor', 'subprocess', 'subproc',
+    'fork', 'spawn', 'joblib', 'celery',
+  ],
+  'c:tuple_args': [
+    'tuple', 'tuples', 'arg', 'args', 'argument', 'arguments', 'param', 'params', 'parameter',
+    'parameters', 'starmap', 'unpack', 'unpacking', 'kwarg', 'kwargs', 'positional', 'varargs',
+    'arity', 'signature', 'splat', 'destructure', 'map', 'imap',
+  ],
+  'c:hang_timeout': [
+    'hang', 'hangs', 'hanging', 'hung', 'deadlock', 'stall', 'stalled', 'freeze', 'frozen',
+    'block', 'blocked', 'blocking', 'timeout', 'timedout', 'unresponsive', 'starvation',
+    'contention', 'mutex', 'lock', 'infinite',
+  ],
+  'c:type_error': [
+    'typeerror', 'valueerror', 'keyerror', 'attributeerror', 'exception', 'traceback', 'mismatch',
+    'incompatible', 'coerce', 'coercion', 'cast', 'invalid', 'serialize', 'deserialize', 'pickle',
+    'pickling', 'unpickle', 'marshal',
+  ],
+  'c:http_tls': [
+    'http', 'https', 'tls', 'ssl', 'cert', 'certificate', 'pem', 'x509', 'cipher', 'handshake',
+    'proxy', 'nginx', 'haproxy', 'envoy', 'ingress', 'upstream', 'socket', 'port', 'listen',
+    'bind', 'loopback', 'localhost', 'cors', 'header', 'curl',
+  ],
+  'c:docker_container': [
+    'docker', 'container', 'dockerfile', 'compose', 'image', 'layer', 'volume', 'mount',
+    'cgroup', 'namespace', 'entrypoint', 'cmd', 'buildkit', 'podman', 'oci', 'alpine', 'apt', 'dpkg',
+  ],
+  'c:sql_db': [
+    'sqlite', 'sqlite3', 'postgres', 'postgresql', 'mysql', 'sql', 'query', 'pragma', 'wal',
+    'journal', 'transaction', 'index', 'migration', 'schema', 'busy', 'cursor', 'orm', 'database', 'db',
+  ],
+  'c:git_vcs': [
+    'git', 'commit', 'branch', 'merge', 'rebase', 'diff', 'patch', 'stash', 'checkout',
+    'submodule', 'worktree', 'status', 'porcelain', 'detached', 'head', 'conflict', 'reflog',
+  ],
+  'c:python_env': [
+    'python', 'python3', 'pip', 'venv', 'virtualenv', 'conda', 'poetry', 'uv', 'pytest',
+    'unittest', 'wheel', 'pyproject', 'module', 'import', 'importerror', 'modulenotfounderror',
+    'pythonpath', 'sitepackages',
+  ],
+  'c:js_ts_node': [
+    'node', 'nodejs', 'npm', 'yarn', 'pnpm', 'typescript', 'tsc', 'tsx', 'esm', 'commonjs',
+    'cjs', 'mjs', 'webpack', 'vite', 'bundler', 'tsconfig', 'async', 'await', 'promise',
+  ],
+  'c:build_native': [
+    'gcc', 'clang', 'cmake', 'make', 'makefile', 'ninja', 'cargo', 'rustc', 'linker', 'ld',
+    'pkgconfig', 'header', 'include', 'static', 'shared', 'library', 'symbol', 'undefined',
+    'compile', 'build', 'toolchain',
+  ],
+  'c:sys_shell_cron': [
+    'bash', 'sh', 'shell', 'zsh', 'cron', 'crontab', 'systemd', 'service', 'daemon', 'unit',
+    'journalctl', 'pid', 'signal', 'sigterm', 'sigkill', 'chmod', 'chown', 'permission',
+    'permissions', 'sudo', 'ulimit', 'rlimit', 'nofile', 'descriptor',
+  ],
+  'c:archive_compress': [
+    'tar', 'gzip', 'gunzip', 'zip', 'unzip', 'zstd', 'bzip2', 'xz', 'archive', 'extract',
+    'compress', 'decompress', 'deflate', 'inflate', 'checksum', 'sha256', 'md5',
+  ],
+  'c:memory_perf': [
+    'memory', 'oom', 'leak', 'heap', 'ram', 'vram', 'cuda', 'gpu', 'cache', 'buffer',
+    'alloc', 'allocation', 'gc', 'throughput', 'latency', 'profile', 'benchmark', 'batch',
+    'chunk', 'stream', 'streaming',
+  ],
+  'c:auth_crypto': [
+    'auth', 'oauth', 'jwt', 'token', 'secret', 'key', 'hmac', 'hash', 'encrypt', 'decrypt',
+    'sign', 'credential', 'credentials', 'ssh', 'keygen', 'gpg',
+  ],
+  'c:file_encoding': [
+    'utf8', 'encoding', 'unicode', 'decode', 'encode', 'newline', 'crlf', 'lf', 'bom',
+    'csv', 'tsv', 'json', 'jsonl', 'yaml', 'toml', 'xml', 'regex', 'glob', 'path', 'symlink',
+    'atomic', 'rename', 'tmp', 'temp',
+  ],
+  'c:test_ci': [
+    'test', 'tests', 'testing', 'pytest', 'jest', 'mocha', 'assert', 'assertion', 'mock',
+    'fixture', 'flaky', 'flake', 'regression', 'verification', 'ci', 'lint', 'format',
+  ],
+  'c:knowledge_ops': [
+    'spreadsheet', 'excel', 'xlsx', 'pdf', 'slide', 'pptx', 'docx', 'document', 'report',
+    'table', 'chart', 'formula', 'invoice', 'ledger', 'reconcile', 'audit', 'summary', 'extract',
+  ],
+};
+
+const SYNONYM_TO_CONCEPTS = new Map<string, string[]>();
+for (const [concept, words] of Object.entries(DOMAIN_SYNONYM_GROUPS)) {
+  for (const rawWord of words) {
+    for (const key of new Set([rawWord, stemToken(rawWord)])) {
+      const list = SYNONYM_TO_CONCEPTS.get(key);
+      if (list) {
+        if (!list.includes(concept)) list.push(concept);
+      } else {
+        SYNONYM_TO_CONCEPTS.set(key, [concept]);
+      }
+    }
+  }
+}
+
+function hashFeature32(str: string, seed: number): number {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  // Murmur3-style avalanche finalizer for uniform bucket/sign dispersion.
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+function conceptsForToken(tok: string): readonly string[] {
+  const direct = SYNONYM_TO_CONCEPTS.get(tok);
+  const stem = stemToken(tok);
+  const stemmed = stem !== tok ? SYNONYM_TO_CONCEPTS.get(stem) : undefined;
+  if (direct && stemmed) {
+    const out = [...direct];
+    for (const c of stemmed) {
+      if (!out.includes(c)) out.push(c);
+    }
+    return out;
+  }
+  return direct ?? stemmed ?? [];
+}
+
+function conceptsForTokens(tokens: Iterable<string>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const tok of tokens) {
+    for (const concept of conceptsForToken(tok)) {
+      counts.set(concept, (counts.get(concept) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+/**
+ * Build a deterministic L2-normalized 256-dim signed random-projection sketch over
+ * Porter-like stems, character trigrams, and canonical engineering domain-synonym concepts.
+ */
+export function computeSemanticSketch(text: string, idf?: ReadonlyMap<string, number>): Float32Array {
+  const vec = new Float32Array(SEMANTIC_SKETCH_DIM);
+  const tokens = tokenize(text);
+  if (!tokens.length) return vec;
+  const uniqueTokens = new Set(tokens);
+  const features = new Map<string, number>();
+  const addFeat = (key: string, weight: number): void => {
+    const prev = features.get(key);
+    if (prev === undefined || weight > prev) features.set(key, weight);
+  };
+
+  const weightOf = (tok: string): number => {
+    const base = idf?.get(tok) ?? 1;
+    const techBoost = /[_.\-0-9]/.test(tok) ? 1.25 : 1;
+    return base * techBoost;
+  };
+
+  for (const tok of uniqueTokens) {
+    const w = weightOf(tok);
+    const stem = stemToken(tok);
+    addFeat(`s:${stem}`, w * 1.2);
+    const clean = stem.replace(/[^a-z0-9]/g, '').slice(0, 24);
+    if (clean.length >= 2) {
+      const padded = `^${clean}$`;
+      const triWeight = 0.4 * Math.sqrt(w);
+      for (let i = 0; i + 3 <= padded.length; i++) {
+        addFeat(`g:${padded.slice(i, i + 3)}`, triWeight);
+      }
+    }
+  }
+
+  const concepts = conceptsForTokens(uniqueTokens);
+  for (const [concept, count] of concepts.entries()) {
+    const cIdf = idf?.get(concept) ?? 1.25;
+    addFeat(concept, cIdf * 1.65 * (1 + 0.25 * Math.log(count)));
+  }
+
+  for (const [feat, weight] of features.entries()) {
+    const bucket = hashFeature32(feat, 0x811c9dc5) & (SEMANTIC_SKETCH_DIM - 1);
+    const sign = (hashFeature32(feat, 0x9e3779b1) & 1) === 0 ? 1 : -1;
+    vec[bucket] = vec[bucket]! + sign * weight;
+  }
+
+  let normSq = 0;
+  for (let i = 0; i < SEMANTIC_SKETCH_DIM; i++) {
+    normSq += vec[i]! * vec[i]!;
+  }
+  if (normSq > 0) {
+    const invNorm = 1 / Math.sqrt(normSq);
+    for (let i = 0; i < SEMANTIC_SKETCH_DIM; i++) {
+      vec[i] = vec[i]! * invNorm;
+    }
+  }
+  return vec;
+}
+
+function cosineSimilarityPositive(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  const len = a.length;
+  if (len === 0 || len !== b.length) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < len; i++) {
+    const ai = a[i]!;
+    const bi = b[i]!;
+    dot += ai * bi;
+    na += ai * ai;
+    nb += bi * bi;
+  }
+  if (dot <= 0 || na <= 0 || nb <= 0) return 0;
+  return Math.min(1, dot / Math.sqrt(na * nb));
+}
+
+function normalizeEmbedding(raw: unknown): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: number[] = [];
+  for (const v of raw) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+    out.push(v);
+  }
+  return out;
+}
 
 const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*working commands\s*:/i;
 
@@ -167,10 +468,13 @@ function buildIdfMap(entries: readonly ProjectKbEntry[]): Map<string, number> {
     for (const tok of uniq) {
       df.set(tok, (df.get(tok) ?? 0) + 1);
     }
+    for (const concept of conceptsForTokens(uniq).keys()) {
+      df.set(concept, (df.get(concept) ?? 0) + 1);
+    }
   }
   const idf = new Map<string, number>();
   for (const [tok, count] of df.entries()) {
-    // Smooth BM25-style IDF: rare technical identifiers get ~2.5-4x the weight of generic domain terms.
+    // Smooth BM25-style IDF: rare technical identifiers and concepts get ~2.5-4x the weight of generic domain terms.
     idf.set(tok, 1 + Math.log((n + 1) / (count + 0.5)));
   }
   return idf;
@@ -184,8 +488,8 @@ function lexicalSimilarity(query: string, doc: string, idf?: ReadonlyMap<string,
   const dSet = new Set(dTokens);
   const weightOf = (tok: string): number => {
     const base = idf?.get(tok) ?? 1;
-    // Technical tokens with underscores/hyphens/dots/digits (flags, filenames, config keys) carry extra specificity.
-    const techBoost = /[_.\-0-9]/.test(tok) ? 1.35 : 1;
+    // Technical tokens with underscores/dots (snake_case config keys, dotted APIs) or hyphens/digits carry strong specificity.
+    const techBoost = /[_.]/.test(tok) ? 2.4 : /[\-0-9]/.test(tok) ? 1.45 : 1;
     return base * techBoost;
   };
   let overlapW = 0;
@@ -212,6 +516,7 @@ function cloneEntries(entries: readonly ProjectKbEntry[]): ProjectKbEntry[] {
     ...entry,
     taskIds: [...entry.taskIds],
     sourceGroups: [...entry.sourceGroups],
+    ...(entry.embedding ? { embedding: [...entry.embedding] } : {}),
   }));
 }
 
@@ -234,6 +539,7 @@ function normalizeEntry(raw: unknown): ProjectKbEntry | null {
   const weight = typeof obj.weight === 'number' && Number.isFinite(obj.weight) && obj.weight > 0 ? obj.weight : 1;
   const uses = typeof obj.uses === 'number' && Number.isFinite(obj.uses) && obj.uses >= 0 ? Math.floor(obj.uses) : 0;
   const observedLift = typeof obj.observedLift === 'number' && Number.isFinite(obj.observedLift) ? obj.observedLift : 0;
+  const embedding = normalizeEmbedding(obj.embedding);
   const now = new Date().toISOString();
   return {
     recordId: obj.recordId.trim(),
@@ -247,10 +553,11 @@ function normalizeEntry(raw: unknown): ProjectKbEntry | null {
     observedLift,
     createdAt: typeof obj.createdAt === 'string' ? obj.createdAt : now,
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : now,
+    ...(embedding ? { embedding } : {}),
   };
 }
 
-/** Pure retrieval over in-memory Layer-1 entries, with strict pre-top-k exclusion and scope filtering. */
+/** Pure hybrid (IDF lexical + deterministic semantic sketch / optional dense embedding) retrieval over Layer-1 entries. */
 export function retrieveFromProjectKbEntries(
   entries: readonly ProjectKbEntry[],
   options: ProjectKbRetrieveOptions,
@@ -276,10 +583,19 @@ export function retrieveFromProjectKbEntries(
   }
 
   const idf = eligible.length > 1 ? buildIdfMap(eligible) : undefined;
+  const querySketch = computeSemanticSketch(options.query, idf);
+  const queryEmbedding = normalizeEmbedding(options.queryEmbedding);
   const scored: RetrievedExperience[] = [];
   for (const entry of eligible) {
-
-    const sim = lexicalSimilarity(options.query, entry.text, idf);
+    const idfSim = lexicalSimilarity(options.query, entry.text, idf);
+    const entrySketch = computeSemanticSketch(entry.text, idf);
+    const sketchSim = cosineSimilarityPositive(querySketch, entrySketch);
+    const denseSim =
+      queryEmbedding && entry.embedding && queryEmbedding.length === entry.embedding.length
+        ? cosineSimilarityPositive(queryEmbedding, entry.embedding)
+        : null;
+    const semanticSim = denseSim !== null ? denseSim : sketchSim;
+    const sim = Math.min(1, HYBRID_IDF_WEIGHT * idfSim + HYBRID_SEMANTIC_WEIGHT * semanticSim);
     const minSim =
       typeof options.minSimilarity === 'number' && Number.isFinite(options.minSimilarity)
         ? Math.max(0, options.minSimilarity)
@@ -518,6 +834,7 @@ export class ProjectKbStore {
     const kind: ProjectKbKind = request.kind ?? 'repair';
     const taskIds = [...new Set((request.taskIds ?? []).map(String).filter(Boolean))];
     const sourceGroups = [...new Set((request.sourceGroups ?? []).map(String).filter(Boolean))];
+    const embedding = normalizeEmbedding(request.embedding);
 
     this.pushHistory(request.reason ?? `curate:${request.action}`);
 
@@ -529,6 +846,7 @@ export class ProjectKbStore {
       if (idx >= 0) {
         const prev = this.state.entries[idx]!;
         const mergedText = request.action === 'MERGE' && !prev.text.includes(text) ? `${prev.text}\n${text}` : text;
+        const nextEmbedding = embedding ?? prev.embedding;
         this.state.entries[idx] = {
           ...prev,
           scope: request.scope,
@@ -538,6 +856,7 @@ export class ProjectKbStore {
           sourceGroups: [...new Set([...prev.sourceGroups, ...sourceGroups])],
           weight: request.action === 'MERGE' ? Math.min(4, prev.weight + 0.5) : prev.weight,
           updatedAt: now,
+          ...(nextEmbedding ? { embedding: [...nextEmbedding] } : {}),
         };
         this.save();
         return {
@@ -567,6 +886,7 @@ export class ProjectKbStore {
     }
     if (existingIdx >= 0) {
       const prev = this.state.entries[existingIdx]!;
+      const nextEmbedding = embedding ?? prev.embedding;
       this.state.entries[existingIdx] = {
         ...prev,
         text: text.length > prev.text.length && kind === 'repair' ? text : prev.text,
@@ -574,6 +894,7 @@ export class ProjectKbStore {
         taskIds: [...new Set([...prev.taskIds, ...taskIds])],
         sourceGroups: [...new Set([...prev.sourceGroups, ...sourceGroups])],
         updatedAt: now,
+        ...(nextEmbedding ? { embedding: [...nextEmbedding] } : {}),
       };
       this.save();
       return {
@@ -595,6 +916,7 @@ export class ProjectKbStore {
         observedLift: 0,
         createdAt: now,
         updatedAt: now,
+        ...(embedding ? { embedding } : {}),
       });
     }
     this.save();
@@ -688,6 +1010,7 @@ export class ProjectKbStore {
       const rawWeight = typeof raw.weight === 'number' && Number.isFinite(raw.weight) && raw.weight > 0 ? raw.weight : 1;
       const rawUses = typeof raw.uses === 'number' && Number.isFinite(raw.uses) && raw.uses >= 0 ? Math.floor(raw.uses) : 0;
       const rawLift = typeof raw.observedLift === 'number' && Number.isFinite(raw.observedLift) ? raw.observedLift : 0;
+      const rawEmbedding = normalizeEmbedding(raw.embedding);
 
       const key = normKey(raw.scope, text);
       const idIdx = raw.recordId ? byId.get(raw.recordId) : undefined;
@@ -710,13 +1033,15 @@ export class ProjectKbStore {
           ? rawLift
           : prev.observedLift;
         const nextText = text.length > prev.text.length && rawNewer ? text : prev.text;
+        const nextEmbedding = (rawEmbedding && (!prev.embedding || rawNewer)) ? rawEmbedding : prev.embedding;
         const changed =
           mergedTasks.length !== prev.taskIds.length ||
           mergedGroups.length !== prev.sourceGroups.length ||
           nextWeight !== prev.weight ||
           nextUses !== prev.uses ||
           nextLift !== prev.observedLift ||
-          nextText !== prev.text;
+          nextText !== prev.text ||
+          (!!rawEmbedding && !prev.embedding);
         if (changed) {
           ensureSnapshot();
           this.state.entries[existingIdx] = {
@@ -728,6 +1053,7 @@ export class ProjectKbStore {
             uses: nextUses,
             observedLift: nextLift,
             updatedAt: rawNewer ? raw.updatedAt : prev.updatedAt,
+            ...(nextEmbedding ? { embedding: [...nextEmbedding] } : {}),
           };
           byNorm.set(normKey(prev.scope, nextText), existingIdx);
           updated += 1;
@@ -753,6 +1079,7 @@ export class ProjectKbStore {
         observedLift: rawLift,
         createdAt: raw.createdAt || now,
         updatedAt: raw.updatedAt || now,
+        ...(rawEmbedding ? { embedding: rawEmbedding } : {}),
       };
       this.state.entries.push(entry);
       byId.set(entry.recordId, idx);

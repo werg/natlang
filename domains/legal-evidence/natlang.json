@@ -1,0 +1,20 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "domain-legal-evidence",
+  "version": "0.1.0",
+  "description": "Living contract/NDA clause auditing and multi-document evidence synthesis superagent kernel with exact span and sentence citation verification.",
+  "include": [
+    "kernel",
+    "packages"
+  ],
+  "domainPackage": {
+    "domain": "legal-evidence",
+    "provides": [
+      "locate-contract-spans",
+      "adjudicate-clause-entailment",
+      "verify-cross-document-claims",
+      "resolve-evidence-contradictions",
+      "produce-grounded-citations"
+    ]
+  }
+}

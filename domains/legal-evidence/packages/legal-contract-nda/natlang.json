@@ -1,0 +1,42 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "legal-contract-nda",
+  "version": "0.1.0",
+  "description": "NDA and contract clause auditing for entailment, contradiction, and not-mentioned verdicts grounded in exact span citations.",
+  "include": [
+    "SKILL.md",
+    "spanCitations.ts",
+    "adjudicateNdaClause.nl"
+  ],
+  "domainPackage": {
+    "domain": "legal-evidence",
+    "provides": [
+      "locate-contract-spans",
+      "adjudicate-clause-entailment",
+      "produce-grounded-citations"
+    ],
+    "matches": {
+      "files": [
+        "nda.txt",
+        "spans.json",
+        "hypotheses.json",
+        "audit.json"
+      ],
+      "extensions": [
+        ".txt",
+        ".json"
+      ],
+      "tags": [
+        "legal",
+        "contract",
+        "nda",
+        "contractnli",
+        "entailment",
+        "clause-audit",
+        "citations"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

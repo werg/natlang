@@ -1,0 +1,43 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "data-sql-sqlite-analytics",
+  "version": "0.1.0",
+  "description": "SQLite schema exploration, join cardinality verification, NULL/integer-division/rounding guards, and deterministic query validation.",
+  "include": [
+    "SKILL.md",
+    "sqlHelper.ts",
+    "reviewSqlPlan.nl"
+  ],
+  "domainPackage": {
+    "domain": "data-analytics",
+    "provides": [
+      "inspect-relational-schema",
+      "guard-join-cardinality",
+      "compute-null-safe-aggregations",
+      "verify-query-and-report-outputs"
+    ],
+    "matches": {
+      "files": [
+        "database.sqlite",
+        "question.txt",
+        "query.sql"
+      ],
+      "extensions": [
+        ".sqlite",
+        ".db",
+        ".sql"
+      ],
+      "tags": [
+        "sql",
+        "sqlite",
+        "bird",
+        "analytics",
+        "schema",
+        "join",
+        "aggregation"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

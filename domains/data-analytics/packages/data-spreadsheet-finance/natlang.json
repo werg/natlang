@@ -1,0 +1,44 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "data-spreadsheet-finance",
+  "version": "0.1.0",
+  "description": "Verifiable CSV and JSON financial ledger reconciliation, FX conversion, deduplication, margin/variance reporting, and exact numeric auditing.",
+  "include": [
+    "SKILL.md",
+    "financeMath.ts",
+    "auditFinancialReport.nl"
+  ],
+  "domainPackage": {
+    "domain": "data-analytics",
+    "provides": [
+      "reconcile-financial-spreadsheets",
+      "compute-null-safe-aggregations",
+      "verify-query-and-report-outputs"
+    ],
+    "matches": {
+      "files": [
+        "transactions.csv",
+        "fx_rates.csv",
+        "budgets.csv",
+        "report.json"
+      ],
+      "extensions": [
+        ".csv",
+        ".tsv",
+        ".json"
+      ],
+      "tags": [
+        "finance",
+        "spreadsheet",
+        "csv",
+        "ledger",
+        "fx",
+        "budget",
+        "margin",
+        "reconciliation"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

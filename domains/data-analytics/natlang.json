@@ -1,0 +1,20 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "domain-data-analytics",
+  "version": "0.1.0",
+  "description": "Living SQL analytics, relational schema exploration, aggregation, and verifiable financial spreadsheet reporting superagent kernel.",
+  "include": [
+    "kernel",
+    "packages"
+  ],
+  "domainPackage": {
+    "domain": "data-analytics",
+    "provides": [
+      "inspect-relational-schema",
+      "guard-join-cardinality",
+      "compute-null-safe-aggregations",
+      "reconcile-financial-spreadsheets",
+      "verify-query-and-report-outputs"
+    ]
+  }
+}

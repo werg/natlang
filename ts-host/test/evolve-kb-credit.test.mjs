@@ -749,3 +749,83 @@ return { batch, insp };`,
     rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test('ProjectKbStore hybrid retrieval transfers paraphrases and supports optional caller-supplied dense embeddings', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'natlang-kb-hybrid-'));
+  try {
+    const kb = openProjectKb(dir);
+    const target = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'multiprocessing Pool.map TypeError -> use pool.starmap',
+      taskIds: ['t-mp-1'],
+    });
+    const unrelated1 = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'Configure PostgreSQL index migration and SQL vacuum schedule.',
+      taskIds: ['t-sql-1'],
+    });
+    const unrelated2 = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'Renew TLS x509 PEM certificate chain before nginx reload.',
+      taskIds: ['t-tls-1'],
+    });
+
+    // Paraphrase with minimal exact word overlap: "worker pool hangs on tuple args"
+    const hits = kb.retrieve({
+      query: 'worker pool hangs on tuple args',
+      domain: 'software-engineering',
+      activePackages: ['lang-python'],
+      topK: 3,
+    });
+    assert.ok(hits.length >= 1, 'hybrid retrieval should surface paraphrased multiprocessing lesson');
+    assert.equal(hits[0].recordId, target.recordId, `expected target first, got ${JSON.stringify(hits)}`);
+    assert.ok(hits[0].similarity >= 0.14, `expected similarity >= 0.14, got ${hits[0].similarity}`);
+    assert.ok(
+      !hits.some((h) => h.recordId === unrelated1.recordId || h.recordId === unrelated2.recordId),
+      `unrelated lessons should stay filtered out, got ${JSON.stringify(hits)}`,
+    );
+
+    // Zero-exact-word-overlap paraphrase via stems + trigrams + domain synonyms
+    const zeroLexHits = kb.retrieve({
+      query: 'concurrent subprocesses stall unpacking positional arguments',
+      domain: 'software-engineering',
+      activePackages: ['lang-python'],
+      topK: 3,
+    });
+    assert.ok(zeroLexHits.length >= 1, 'semantic sketch should transfer even with zero exact lexical overlap');
+    assert.equal(zeroLexHits[0].recordId, target.recordId);
+
+    // Optional caller-supplied dense embeddings persist cleanly and override semantic sketch when paired with queryEmbedding
+    const embedded = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:lang-python',
+      kind: 'guidance',
+      text: 'Zeta opaque codeword alpha beta gamma.',
+      taskIds: ['t-emb-1'],
+      embedding: [0, 0, 1, 0],
+    });
+    // Reload from disk to verify persistence of embedding
+    const reloaded = openProjectKb(dir);
+    const savedEmb = reloaded.list().find((e) => e.recordId === embedded.recordId);
+    assert.deepEqual(savedEmb.embedding, [0, 0, 1, 0]);
+
+    const denseHits = reloaded.retrieve({
+      query: 'completely disjoint lexical query terms',
+      queryEmbedding: [0, 0, 1, 0],
+      domain: 'software-engineering',
+      activePackages: ['lang-python'],
+      topK: 3,
+    });
+    assert.ok(denseHits.length >= 1, 'caller-supplied dense embedding should retrieve matching entry');
+    assert.equal(denseHits[0].recordId, embedded.recordId);
+    assert.ok(denseHits[0].similarity >= 0.39, `expected ~0.40 dense contribution, got ${denseHits[0].similarity}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
