@@ -111,24 +111,91 @@ export { SECOND_THINK_CLOSE, secondThinkClose, TOOL_MARKUP } from '../native/too
 class LeakedCall extends Error {}
 
 /**
- * The one offered tool whose arguments a reply's whole text is: a JSON object (optionally in a code fence) whose keys
- * include every required parameter of exactly one tool and name no parameter it lacks. Some models write a call out
- * like this instead of calling; a reply that could be prose, or several tools' arguments, is left as text.
+ * Safely close 1-2 missing trailing `}` braces on a complete, non-truncated JSON object when all quotes and `[]`
+ * brackets are balanced (e.g. a model dropping the 3rd `}` on nested `return_result{"name":"return_result","args":{"status":"success","value":{...}}`).
  */
-export function callWrittenAsText(text: string, tools: Array<{ function: { name: string } & Json }>): [string, Json] | undefined {
-  const body = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n?```$/, '$1').trim();
+function parseJsonWithOptionalTrailingBraceRepair(raw: string, allowRepair: boolean): unknown {
+  try { return JSON.parse(raw); } catch {
+    if (!allowRepair || !raw.startsWith('{')) return undefined;
+  }
+  let inStr = false, escaped = false, braceDepth = 0, bracketDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}') { if (--braceDepth < 0) return undefined; }
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']') { if (--bracketDepth < 0) return undefined; }
+  }
+  if (inStr || bracketDepth !== 0 || braceDepth < 1 || braceDepth > 2) return undefined;
+  try { return JSON.parse(raw + '}'.repeat(braceDepth)); } catch { return undefined; }
+}
+
+/**
+ * The one offered tool whose call or arguments a reply's whole text is:
+ *  1) an explicit `{ name, args | arguments | parameters }` envelope (optionally prefixed with `tool_name`, e.g.
+ *     `return_result{"name":"return_result","args":{...}}`) naming an offered tool, or
+ *  2) a bare JSON object whose keys include every required parameter of exactly one offered tool and name no
+ *     parameter it lacks.
+ * When `allowMissingBraceRepair` is true (non-truncated EOS reply only), up to 2 missing trailing `}` braces on an
+ * explicit envelope with balanced quotes and brackets are closed cleanly.
+ */
+export function callWrittenAsText(
+  text: string,
+  tools: Array<{ function: { name: string } & Json }>,
+  allowMissingBraceRepair = false,
+): [string, Json] | undefined {
+  let body = text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n?```$/, '$1').trim();
+  const prefixed = /^([A-Za-z_][A-Za-z0-9_.-]*)\s*(\{[\s\S]*)$/.exec(body);
+  let prefixName: string | undefined;
+  if (prefixed) {
+    prefixName = prefixed[1];
+    body = prefixed[2]!.trim();
+  }
   if (!body.startsWith('{')) return undefined;
-  let value: unknown;
-  try { value = JSON.parse(body); } catch { return undefined; }
+  const value = parseJsonWithOptionalTrailingBraceRepair(body, allowMissingBraceRepair);
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const keys = Object.keys(value);
+  const record = value as Json;
+
+  // Form 1: explicit tool-call envelope `{ name, args | arguments | parameters }` (optionally prefixed by tool name).
+  const envName = typeof record.name === 'string' ? record.name.trim() : '';
+  const rawArgs = Object.hasOwn(record, 'arguments') ? record.arguments
+    : Object.hasOwn(record, 'args') ? record.args
+    : Object.hasOwn(record, 'parameters') ? record.parameters
+    : undefined;
+  if (envName && rawArgs !== undefined && (!prefixName || prefixName === envName)) {
+    const matched = tools.find(tool => tool.function.name === envName);
+    if (matched) {
+      let argsObj: unknown = rawArgs;
+      if (typeof rawArgs === 'string') {
+        try { argsObj = JSON.parse(rawArgs); } catch { argsObj = undefined; }
+      }
+      if (argsObj && typeof argsObj === 'object' && !Array.isArray(argsObj)) {
+        const parameters = matched.function.parameters as { required?: string[] } | undefined;
+        const reqKeys = parameters?.required ?? [];
+        if (reqKeys.every(k => Object.hasOwn(argsObj as Json, k))) {
+          return [matched.function.name, argsObj as Json];
+        }
+      }
+    }
+  }
+  if (prefixName) return undefined;
+
+  // Form 2: bare arguments object matching exactly one offered tool.
+  const keys = Object.keys(record);
   const matches = tools.filter(tool => {
     const parameters = tool.function.parameters as { properties?: Json; required?: string[] } | undefined;
     const properties = Object.keys(parameters?.properties ?? {});
     return keys.length > 0 && keys.every(key => properties.includes(key)) &&
       (parameters?.required ?? []).every(key => keys.includes(key));
   });
-  return matches.length === 1 ? [matches[0]!.function.name, value as Json] : undefined;
+  return matches.length === 1 ? [matches[0]!.function.name, record] : undefined;
 }
 
 const MALFORMED_RETRY = 'The last tool call was malformed. Call one offered tool with valid JSON object arguments. ' +
@@ -509,8 +576,8 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
             } catch { throw new LeakedCall(leakedCallFeedback(replyText, responseTools)); }
           } else throw new LeakedCall(leakedCallFeedback(replyText, responseTools ?? tools));
         }
-        // A reply that is nothing but one offered tool's arguments, written out as JSON, is that call.
-        const written = calls.length ? undefined : callWrittenAsText(replyText, tools);
+        // A reply that is nothing but one offered tool's envelope or arguments, written out as JSON, is that call.
+        const written = calls.length ? undefined : callWrittenAsText(replyText, tools, !truncated);
         if (written) calls.push([reverse[written[0]] ?? written[0], written[1]]);
         const reasoning = message?.reasoning_content ?? message?.reasoning;
         return finish({ calls, text: parsedNative ? '' : replyText, raw_calls: rawCalls,

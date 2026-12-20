@@ -1494,8 +1494,22 @@ export type ScopeFailureDebug = {
   diagnostics: Record<string, unknown>[]; logs: string[]; stack?: string;
 };
 
-/** Longest note compact_history accepts. */
+/** Longest note compact_history keeps. */
 export const COMPACTION_NOTE_CHARS = 2000;
+
+/** Clamp an oversized compact_history note cleanly to `COMPACTION_NOTE_CHARS`, keeping both head and tail. */
+export function clampCompactionNote(raw: string): { note: string; truncated: boolean; originalLength: number } {
+  const trimmed = raw.trim();
+  if (trimmed.length <= COMPACTION_NOTE_CHARS) {
+    return { note: trimmed, truncated: false, originalLength: trimmed.length };
+  }
+  const marker = '\n...[trimmed]...\n';
+  const budget = COMPACTION_NOTE_CHARS - marker.length;
+  const headLen = Math.floor(budget * 0.65);
+  const tailLen = budget - headLen;
+  const note = trimmed.slice(0, headLen).trimEnd() + marker + trimmed.slice(trimmed.length - tailLen).trimStart();
+  return { note: note.slice(0, COMPACTION_NOTE_CHARS), truncated: true, originalLength: trimmed.length };
+}
 
 /**
  * One earlier tool call of this call: the reasoning that led to it, its arguments, its outcome (`status`, the result kind: ok, rejected, error,
@@ -2532,9 +2546,16 @@ export class NativeSession {
     }
     // The agent carries out the compaction itself once this call is accepted (it owns the conversation).
     if (name === 'compact_history') {
-      const note = typeof args.note === 'string' ? args.note.trim() : '';
-      if (!note || note.length > COMPACTION_NOTE_CHARS) throw new Reject([{ path: 'note', code: 'bad-action',
-        expected: `a note of 1 to ${COMPACTION_NOTE_CHARS} characters: what you are doing, what you have found, what is left` }]);
+      const rawNote = typeof args.note === 'string' ? args.note : '';
+      const clamped = clampCompactionNote(rawNote);
+      if (!clamped.note) throw new Reject([{ path: 'note', code: 'bad-action',
+        expected: `a non-empty note of 1 to ${COMPACTION_NOTE_CHARS} characters: what you are doing, what you have found, what is left` }]);
+      if (clamped.truncated) {
+        return {
+          kind: 'ok',
+          text: `${COMPACTED_RESULT} (Your compaction note was ${clamped.originalLength} characters and was trimmed to ${COMPACTION_NOTE_CHARS} characters; keep future compaction notes under ${COMPACTION_NOTE_CHARS} characters.)`,
+        };
+      }
       return { kind: 'ok', text: COMPACTED_RESULT };
     }
     // The retired blocked and failed tools are statuses of return_result now.

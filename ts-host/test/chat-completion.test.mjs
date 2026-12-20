@@ -419,3 +419,23 @@ test('HTTP chat and decision scoring reject native states when none are loaded',
     await assert.rejects(async () => turn.decide.scoreMany([{ messages, options: ['yes', 'no'] }]), /weights-unavailable: native state/);
   }
 });
+
+test('callWrittenAsText parses explicit tool envelopes and rescues non-truncated 1-missing-brace return_result without repairing cut-off output', async () => {
+  const { callWrittenAsText } = await import('../dist/model/chat-completion.js');
+  const tools = [
+    { type: 'function', function: { name: 'eval', parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } } },
+    { type: 'function', function: { name: 'return_result', parameters: { type: 'object', properties: { status: { type: 'string' }, value: {} }, required: ['status'] } } },
+  ];
+  const exact = 'return_result{"name":"return_result","args":{"status":"success","value":{"summary":"Done"}}}';
+  assert.deepEqual(callWrittenAsText(exact, tools, false), ['return_result', { status: 'success', value: { summary: 'Done' } }]);
+
+  const missingOne = 'return_result{"name":"return_result","args":{"status":"success","value":{"summary":"Adjudicated all 4 clauses"}}';
+  assert.equal(callWrittenAsText(missingOne, tools, false), undefined, 'no brace repair when truncated/disabled');
+  assert.deepEqual(callWrittenAsText(missingOne, tools, true), ['return_result', { status: 'success', value: { summary: 'Adjudicated all 4 clauses' } }]);
+
+  const midString = 'return_result{"name":"return_result","args":{"status":"success","value":{"summary":"cut off';
+  assert.equal(callWrittenAsText(midString, tools, true), undefined, 'never repair unterminated string');
+
+  const unoffered = 'delete_all{"name":"delete_all","args":{"force":true}}';
+  assert.equal(callWrittenAsText(unoffered, tools, true), undefined, 'never accept unoffered tool');
+});

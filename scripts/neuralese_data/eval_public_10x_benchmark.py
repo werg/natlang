@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -251,8 +252,10 @@ def classify_failure_mode(rec: dict[str, Any]) -> str:
             "connection refused",
             "econnrefused",
             "enotfound",
-            "sandbox",
-            "docker",
+            "docker daemon",
+            "cannot connect to the docker",
+            "docker build failed",
+            "docker run failed",
             "service unavailable",
             "503",
             "502",
@@ -286,6 +289,54 @@ def _load_suite_reports_merged(arm_dirs: Sequence[Path]) -> dict[str, tuple[Path
     return merged
 
 
+def _inspect_calls_sqlite_quiesce_causes(suite_path: Path) -> collections.Counter[str]:
+    """Read root-call runtime quiesce reasons from `<suite_path>/calls/calls.sqlite` if present."""
+    counts: collections.Counter[str] = collections.Counter()
+    calls_dir = suite_path / "calls"
+    db_path = calls_dir / "calls.sqlite"
+    if not db_path.is_file():
+        return counts
+    try:
+        con = sqlite3.connect(str(db_path))
+        rows = con.execute(
+            "SELECT outcome, events_hash FROM calls WHERE parent_call_id IS NULL"
+        ).fetchall()
+        con.close()
+    except Exception:
+        return counts
+    blobs_dir = calls_dir / "blobs"
+    for outcome, eh in rows:
+        if outcome == "done":
+            counts["completed_done"] += 1
+            continue
+        detail = ""
+        if isinstance(eh, str) and len(eh) >= 16:
+            prefix_dir = blobs_dir / eh[:2]
+            if prefix_dir.is_dir():
+                cand = next((c for c in prefix_dir.glob("*") if eh[2:16] in c.name), None)
+                if cand is not None:
+                    try:
+                        for line in cand.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if '"transition":"quiesced"' in line or '"transition": "quiesced"' in line:
+                                ev = json.loads(line)
+                                detail = str(ev.get("detail") or "")
+                                break
+                    except Exception:
+                        pass
+        low = detail.lower()
+        if "return_result{" in low or "no_action" in low:
+            counts["quiesced_return_result_or_no_action"] += 1
+        elif "expected a note of" in low or "compact_history" in low:
+            counts["quiesced_compact_history_note"] += 1
+        elif "repeated_failed_action" in low or "loop detected" in low:
+            counts["quiesced_loop_breaker"] += 1
+        elif "timeout" in low or "504" in low or "aborted" in low:
+            counts["quiesced_timeout_or_proxy"] += 1
+        else:
+            counts[f"quiesced_or_{outcome or 'other'}"] += 1
+    return counts
+
+
 def diagnose_arm(
     arm_dirs: Sequence[Path],
     *,
@@ -295,6 +346,7 @@ def diagnose_arm(
     """Produce a deep failure-mode, token-efficiency, and externalization-telemetry autopsy."""
     suites_data = _load_suite_reports_merged(arm_dirs)
     failure_counts: collections.Counter[str] = collections.Counter()
+    runtime_quiesce_counts: collections.Counter[str] = collections.Counter()
     suite_breakdown: dict[str, Any] = {}
     all_task_outcomes: dict[str, dict[str, Any]] = {}
     pkg_stats: dict[str, dict[str, int]] = collections.defaultdict(lambda: {"mounted": 0, "passed": 0})
@@ -370,6 +422,9 @@ def diagnose_arm(
             for kw in ("askBatch", "spawnInspector", "compressOutput", "iterateOn"):
                 rlm_hits[kw] += txt.count(kw)
 
+        s_quiesce = _inspect_calls_sqlite_quiesce_causes(suite_path)
+        runtime_quiesce_counts.update(s_quiesce)
+
         tot = len(results)
         suite_breakdown[suite] = {
             "category": SUITE_CATEGORY.get(suite, "other"),
@@ -380,6 +435,7 @@ def diagnose_arm(
             "median_tokens": round(statistics.median(s_tokens), 1) if s_tokens else 0.0,
             "mean_turns": round(statistics.mean(s_turns), 2) if s_turns else 0.0,
             "failure_modes": dict(s_failures.most_common()),
+            "runtime_quiesce": dict(s_quiesce.most_common()),
         }
 
     def _agg(cat: str | None) -> dict[str, Any]:
@@ -451,6 +507,7 @@ def diagnose_arm(
         },
         "suites": suite_breakdown,
         "failure_taxonomy": dict(failure_counts.most_common()),
+        "runtime_quiesce_autopsy": dict(runtime_quiesce_counts.most_common()),
         "efficiency": {
             "passed_mean_tokens": round(statistics.mean(passed_tokens), 1) if passed_tokens else 0.0,
             "failed_mean_tokens": round(statistics.mean(failed_tokens), 1) if failed_tokens else 0.0,
@@ -499,6 +556,10 @@ def render_diagnosis_markdown(diag: dict[str, Any]) -> str:
     lines.extend(["", "## Failure Taxonomy", ""])
     for mode, cnt in diag["failure_taxonomy"].items():
         lines.append(f"- **`{mode}`**: {cnt} tasks")
+    if diag.get("runtime_quiesce_autopsy"):
+        lines.extend(["", "## Runtime Quiesce Autopsy (from `calls.sqlite`)", ""])
+        for cause, cnt in diag["runtime_quiesce_autopsy"].items():
+            lines.append(f"- **`{cause}`**: {cnt} root calls")
     if diag.get("recommendations"):
         lines.extend(["", "## Top Actionable Engineering Priorities", ""])
         for rec in diag["recommendations"]:

@@ -407,6 +407,8 @@ def test_fast_pulse_selection_and_diagnosis_autopsy(tmp_path: Path) -> None:
     assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 1000, "initialTurns": 4}, "verifierSummary": "aborted due to timeout"}) == "timeout"
     assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 500000, "initialTurns": 35}, "verifierSummary": "exit 1"}) == "high_turn_context_rot"
     assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 5000, "initialTurns": 3}, "verifierSummary": "Independent verifier failed (exit 1)"}) == "verifier_wrong_answer"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 5000, "initialTurns": 3}, "verifierSummary": "Independent Docker verifier failed (exit 1)."}) == "verifier_wrong_answer"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 5000, "initialTurns": 3}, "verifierSummary": "cannot connect to the docker daemon"}) == "infra_or_missing_tool"
 
     base_dir = tmp_path / "base_arm"
     curr_dir = tmp_path / "curr_arm"

@@ -11,7 +11,7 @@ import { formatType, formatTypeScript, parseTypeCached } from './types.js';
 import type { Type, TypeEnv } from './types.js';
 import { MISSING, Reject, coerce, isLive, liveId, liveLabel, problems } from './values.js';
 import type { Value } from './values.js';
-import { COMPACTION_NOTE_CHARS, runSeedKey, type HostTool, type NativeResult, type NativeSession } from './runtime.js';
+import { COMPACTION_NOTE_CHARS, clampCompactionNote, runSeedKey, type HostTool, type NativeResult, type NativeSession } from './runtime.js';
 import { undeclaredServiceType } from './introspection.js';
 import { DECISION_INPUT_RENDERING, type DecisionRequest, type DecisionScorer, type ModelTurn, type ModelTurnDelta, type ModelTurnOptions, type ModelTurnRequest, type ResponseFormatJsonSchema } from '../protocol/model.js';
 import { deriveSeed } from './trace.js';
@@ -3886,7 +3886,7 @@ export class NativeToolAgent {
           if (ref) content += '\n\n' + framedState('compact-value', ref).trimEnd();
         }
         messages.push({ role: 'tool', tool_call_id: id, content: content + (index === results.length - 1 ? notice : '') });
-        if (name === 'compact_history' && result.kind === 'ok') note = String(args.note).trim();
+        if (name === 'compact_history' && result.kind === 'ok') note = clampCompactionNote(String(args.note)).note;
       }
       if (note !== undefined) {
         // With learned compaction selected, the note also carries the state of the note itself, captured in place in the

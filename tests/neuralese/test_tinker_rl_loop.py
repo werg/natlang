@@ -1862,8 +1862,24 @@ def test_extract_bare_and_fallback_tool_calls_never_repair_truncated_missing_bra
         def decode(self, _tokens):
             return 'return_result{"name":"return_result","args":{"status":"success","value":"ok"}}'
 
-    msg_trunc = trl.parse_inkling_tokens_to_oai_message([1, 2, 3], object(), FakeTokenizer(), truncated=True)
+    msg_trunc = trl.parse_inkling_tokens_to_oai_message(
+        [1, 2, 3], object(), FakeTokenizer(), truncated=True, allow_missing_brace_repair=True
+    )
     assert not msg_trunc.get('tool_calls')
+
+    # Non-truncated EOS stop with 1 missing closing `}` on nested return_result IS rescued when enabled.
+    class FakeMissingOneTokenizer:
+        def decode(self, _tokens):
+            return missing_one
+
+    msg_eos = trl.parse_inkling_tokens_to_oai_message(
+        [1, 2, 3], object(), FakeMissingOneTokenizer(), truncated=False, allow_missing_brace_repair=True
+    )
+    assert len(msg_eos.get('tool_calls') or ()) == 1
+    assert msg_eos['tool_calls'][0]['function']['name'] == 'return_result'
+    parsed_args = json.loads(msg_eos['tool_calls'][0]['function']['arguments'])
+    assert parsed_args['status'] == 'success'
+    assert parsed_args['value']['summary'] == 'All checks passed.'
 
 
 def test_export_case_kb_samples_handles_real_per_call_hkb_entries_and_fails_closed(tmp_path):

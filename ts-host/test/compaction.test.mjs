@@ -91,19 +91,29 @@ test('near the budget the model is asked to compact: only compact_history is off
   assert.ok(session.transcript.some(entry => entry.tool === 'compact_history'), 'the compaction is part of the transcript');
 });
 
-test('the model may compact on its own, a note over the limit is rejected, and a text reply to the compaction turn is not a result', async () => {
+test('the model may compact on its own, an empty note is rejected, an oversized note is cleanly trimmed, and a text reply to the compaction turn is not a result', async () => {
   const { session } = open({ type: '() => string', instructions: 'Say hello.' });
-  let turn = 0, sawRejection = false;
+  let turn = 0, sawEmptyRejection = false, sawTrimNotice = false, pinnedTrimmedLen = 0;
   const driver = request => {
     turn++;
     if (turn === 1) return { calls: [['eval', { code: "console.log('z'.repeat(3000)); 1" }]] };
-    if (turn === 2) return { calls: [['compact_history', { note: 'x'.repeat(2001) }]] };
-    if (turn === 3) { sawRejection = /1 to 2000 characters/.test(request.messages.at(-1).content);
-      return { calls: [['compact_history', { note: 'Printed a long line; next say hello.' }]] }; }
+    if (turn === 2) return { calls: [['compact_history', { note: '   ' }]] };
+    if (turn === 3) {
+      sawEmptyRejection = /1 to 2000 characters/.test(request.messages.at(-1).content);
+      return { calls: [['compact_history', { note: 'HEAD:' + 'x'.repeat(2300) + ':TAIL' }]] };
+    }
+    if (turn === 4) {
+      sawTrimNotice = /trimmed to 2000 characters/.test(request.messages.at(-1).content);
+      const pinned = request.messages.find(m => m.role === 'user' && /^Your note from compacting/.test(m.content));
+      pinnedTrimmedLen = pinned ? pinned.content.length : 0;
+      return { calls: [['return_result', { status: 'success', value: 'hello' }]] };
+    }
     return { calls: [['return_result', { status: 'success', value: 'hello' }]] };
   };
   await new NativeToolAgent(driver, { maxTurns: 10 }).run(session);
-  assert.equal(sawRejection, true);
+  assert.equal(sawEmptyRejection, true, 'empty compaction note is still rejected');
+  assert.equal(sawTrimNotice, true, 'oversized compaction note is accepted and trimmed instead of failing');
+  assert.ok(pinnedTrimmedLen > 0 && pinnedTrimmedLen < 2400, 'pinned note is bounded cleanly');
   assert.equal(session.lam.return, 'hello');
   const forcedText = open({ type: '() => string', instructions: 'Say hello.' });
   let calls = 0;

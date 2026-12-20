@@ -3,6 +3,14 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-20 — Graceful `compact_history` note clamping and non-truncated bare tool-envelope parsing
+
+Live autopsy of our 187-task Public 10x Benchmark baseline (`inkling-step39-living`) surfaced two runtime traps that killed otherwise completed episodes:
+
+- **Graceful `compact_history` note clamping (`clampCompactionNote`)** (`ts-host/src/native/runtime.ts`, `ts-host/src/native/agent.ts`). Empty compaction notes are still rejected, while oversized notes (`> 2000` characters) are now cleanly clamped to `COMPACTION_NOTE_CHARS` (preserving head and tail with a `...[trimmed]...` marker) and accepted with a one-sentence trim notice instead of hard-rejecting and triggering the 4-strike `repeated_failed_action` stop.
+- **Explicit bare tool-call envelope parsing + non-truncated 1-2 trailing-brace closure** (`ts-host/src/model/chat-completion.ts`, `scripts/neuralese_data/tinker_rl_loop.py`). `callWrittenAsText` now parses explicit `tool_name{"name":"...","args":{...}}` / `{"name":"...","args":{...}}` envelopes for offered tools, and strictly on non-truncated (`finish_reason === 'stop'`, balanced quotes and `[]`) replies closes 1–2 missing trailing `}` braces (e.g. Inkling's 3-vs-2 brace drop on nested `return_result` objects, which previously killed 15 completed ContractNLI/OOLONG episodes). Length-truncated (`truncated=true`) and mid-string outputs are never repaired.
+- **Verification.** Covered in `ts-host/test/compaction.test.mjs`, `ts-host/test/chat-completion.test.mjs`, `tests/neuralese/test_tinker_rl_loop.py`, and `tests/neuralese/test_public_10x_benchmark.py`.
+
 ### 2026-12-20 — Default-on return-contract hoisting, default-on learned compaction + logged Neuralese sentinels, and epoch-scoped loop-breaker
 
 Two model-facing prompt/rendering upgrades became default-on on first principles, paired with a loop-breaker false-positive fix:

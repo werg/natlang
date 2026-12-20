@@ -1853,6 +1853,7 @@ class TinkerSamplingProxy:
                 parser,
                 self.tokenizer,
                 truncated=is_length_truncated,
+                allow_missing_brace_repair=(not is_length_truncated and native_stop == 'stop'),
             )
         except TypeError:
             # Backward compatibility with monkeypatched 3-arg test doubles.
