@@ -17,7 +17,7 @@ def validate_decode_cache(port, cache):
         raise ValueError('native state requires an unpadded cache with aligned layer positions')
 
 
-def native_step_batch(model, ids, caches, *, producing=None):
+def native_step_batch(model, ids, caches, *, producing=None, position_memory=None):
     """Execute one complete token per independent lane with common model weights."""
     if ids.ndim!=2 or ids.shape[1]!=1 or ids.shape[0]!=len(caches) or not len(caches):
         raise ValueError('native decode batch requires [lanes,1] tokens and one cache per lane')
@@ -34,7 +34,20 @@ def native_step_batch(model, ids, caches, *, producing=None):
     positions=[torch.arange(start,start+1,device=ids.device) for start in starts]
     layouts=[shared.AttentionLayout((start,),start+1) for start in starts]
     states=[[]for _ in caches];captures=[[]for _ in caches];rotary={};masks={}
+    pm = position_memory if position_memory is not None else getattr(model, '_position_memory', None)
+    pm_reader = pm.reader if pm is not None else None
+    pm_retrieved = None
+    pm_ffn_z = None
+    pm_hit_mask = None
     for layer_index,layer in enumerate(port.layers):
+        if pm is not None and layer_index == pm_reader.query_layer:
+            pm_query = pm_reader.query(h)
+            pm_retrieved, pm_hit_mask = pm.lookup(pm_query, hidden=h)
+            if pm_reader.has_ffn_hyperlora:
+                pm_ffn_z = pm_reader.ffn_hyperlora.encode_context(pm_retrieved)
+        pm_kv_edit = None
+        if pm_retrieved is not None:
+            h, pm_kv_edit = pm_reader.apply_layer(layer_index, h, pm_retrieved)
         if shared._is_gated_delta(port,layer_index):
             from .native_gated_delta import project_inputs,replay
             projected=project_inputs(layer.linear_attn,layer.input_layernorm(h),lambda linear,value:linear(value))
@@ -48,12 +61,20 @@ def native_step_batch(model, ids, caches, *, producing=None):
                 outputs.append(out);states[lane].append(DeltaState(conv,recurrent))
                 captures[lane].append({'kind':'gated_delta',**payload})
             h=h+torch.cat(outputs,dim=1)
-            h=port._feed_forward(layer,h)
+            if pm_reader is not None and pm_retrieved is not None and pm_reader.has_ffn_layer(layer_index):
+                h=shared._ffn_with_position_memory(
+                    port,layer,h,layer_index=layer_index,reader=pm_reader,retrieved=pm_retrieved,ffn_z=pm_ffn_z)
+            else:
+                h=port._feed_forward(layer,h)
             continue
         attention=port.is_attention(layer_index)
         values=shared._layer_inputs(port,layer,h,attention)
         if attention:
             q,k,v,*gates=values;outputs=[]
+            if pm_kv_edit is not None:
+                dk, dv = pm_kv_edit.unbind(2)
+                k = k + dk.transpose(1, 2).to(k)
+                v = v + dv.transpose(1, 2).to(v)
             for lane,cache in enumerate(caches):
                 q_lane=q[:,:,lane:lane+1];k_lane=k[:,:,lane:lane+1];v_lane=v[:,:,lane:lane+1]
                 captures[lane].append({'kind':'attention','raw_k':k_lane[0].transpose(0,1),'v':v_lane[0].transpose(0,1)})
@@ -94,8 +115,12 @@ def native_step_batch(model, ids, caches, *, producing=None):
             else:histories=full.unfold(2,layer.conv.conv.weight.shape[-1],1).permute(0,2,3,1)
             out=shared._finite_convolution(layer.conv.conv,histories,c.transpose(0,1)).transpose(0,1)
             for lane in range(count):states[lane].append(ConvState(full[lane:lane+1,:,-port.conv_window:]))
-        h=shared._finish(port,layer,h,out,attention)
+        h=shared._finish(
+            port,layer,h,out,attention,
+            layer_index=layer_index,position_reader=pm_reader,retrieved=pm_retrieved,ffn_z=pm_ffn_z)
     return [{'h_final':h[:,lane:lane+1],
         'cache':PortCache(tuple(states[lane]),(starts[lane]+1,)*port.num_layers),
         'token_ids':ids[lane],'embeddings':raw[0,lane:lane+1],
-        'positions':positions[lane],'layers':tuple(captures[lane])}for lane in range(count)]
+        'positions':positions[lane],'layers':tuple(captures[lane]),
+        **({'position_memory_hits': int(pm_hit_mask[0, lane].item()) if pm_hit_mask is not None else 0,
+            'position_memory_tokens': 1} if pm is not None else {})}for lane in range(count)]

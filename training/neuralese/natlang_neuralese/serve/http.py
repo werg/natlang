@@ -180,9 +180,18 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 body = ''.join(f'{name} {value}\n' for name, value in engine.progress_metrics().items())
                 return self._send(200, body.encode(), "text/plain; version=0.0.4")
             if self.path in ("/health", "/v1/health"):
-                if request_gate is not None:
-                    return self._json(200, request_gate.health_payload())
-                return self._json(200, {"status": "ok"})
+                payload = request_gate.health_payload() if request_gate is not None else {"status": "ok"}
+                pm = getattr(engine, "position_memory", None)
+                if pm is not None:
+                    pm_health = pm.health_payload()
+                    payload = {
+                        **payload,
+                        "position_memory_active": True,
+                        "position_memory_hits": pm_health["position_memory_hits"],
+                        "ffn_lora_active": pm_health["ffn_lora_active"],
+                        "position_memory": pm_health,
+                    }
+                return self._json(200, payload)
             if self.path == "/v1/natlang/compile-site/health":
                 if compile_site_service is None:
                     return self._error(404, "not-found", self.path)
@@ -216,6 +225,8 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     if vision_bridge_loaded and hasattr(vision_bridge, "visual_lora_config")
                     else None
                 )
+                pm = getattr(engine, "position_memory", None)
+                pm_info = pm.health_payload() if pm is not None else None
                 return self._json(200, {"dialects": [engine.dialect], "width": engine.width,
                                         "dtype": getattr(engine, "native_dtype", None) or str(engine.backbone.embedding_weight.dtype).replace("torch.", ""),
                                         "store": {"owners": True, "persistent": engine.store.directory is not None},
@@ -223,6 +234,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                         "grad": True, "grad_order": 2, "stream": True,
                                         "native.images": bool(vision_bridge_loaded),
                                         **({"vision_bridge": vision_bridge_info} if vision_bridge_info is not None else {}),
+                                        **({"position_memory": pm_info} if pm_info is not None else {}),
                                         "native_state": {"enabled": True, "format": 'neuralese.native-state/1',
                                                               "consumption_modes": ["exact-native-state",
                                                                                      "same-base-adapter-state",
@@ -248,6 +260,10 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                         "capabilities": [c for c in NATIVE_CAPABILITIES
                                                          if c != "store.owners" or hasattr(engine.store, "hold")]
                                                         + (["native.images"] if vision_bridge_loaded else [])
+                                                        + (["native.position-memory"] if pm_info is not None else [])
+                                                        + (["native.position-memory.ffn-hyperlora"]
+                                                           if pm_info is not None and pm_info.get("ffn_lora_active")
+                                                           else [])
                                                         + (["compiler.compile-site"] if compile_site_service is not None else [])
                                                         + (["decision.head"] if decision_head is not None else []),
                                         **({"compile_site": compile_site_service.health_payload()}
@@ -888,7 +904,9 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                                                 **({'x_natlang_rl_capture': response['x_natlang_rl_capture']}
                                                                    if 'x_natlang_rl_capture' in response else {}),
                                                                 **({"x_natlang_guidance": response["x_natlang_guidance"]}
-                                                                   if "x_natlang_guidance" in response else {})}))
+                                                                   if "x_natlang_guidance" in response else {}),
+                                                                **({"x_natlang_position_memory": response["x_natlang_position_memory"]}
+                                                                   if "x_natlang_position_memory" in response else {})}))
             except RequestError as error:
                 self._event({"error": {"code": error.code, "message": str(error)}})
             except Exception as error:  # noqa: BLE001 - reported to the client, as every unexpected failure

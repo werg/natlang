@@ -251,6 +251,8 @@ class SglangEngine(Engine):
                 self._load_native_source(model, source)
             self.__dict__['_native_backbone'] = model.port
             self.__dict__['_native_model'] = model
+            if getattr(self, 'position_memory', None) is not None:
+                model._position_memory = self.position_memory
             self.__dict__['_native_training_state'] = _state.get('training') or _state.get('shared_training') or {}
             self.native_reloads = getattr(self, 'native_reloads', 0) + 1
 
@@ -956,6 +958,8 @@ class SglangEngine(Engine):
         """Why SGLang cannot serve this request on this actor (None: it can)."""
         reason = self.sglang_unsupported(request, plan)
         names = [name for name in (reason or '').split(', ') if name]
+        if getattr(self, 'position_memory', None) is not None:
+            names.append('position_memory')
         entries = self._adapter_entries(request)
         if 'adapters' in names:
             names.remove('adapters')

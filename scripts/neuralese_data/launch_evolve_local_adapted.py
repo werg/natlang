@@ -35,6 +35,9 @@ def find_dev_node_bin() -> str:
 
 def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str]:
     py = sys.executable
+    posmem_dir = getattr(args, "position_memory_dir", None)
+    req_engine = getattr(args, "engine", "auto") or "auto"
+    engine_mode = ("native" if posmem_dir else "sglang") if req_engine == "auto" else req_engine
     cmd = [
         py,
         str(REPO_ROOT / "scripts" / "neuralese_data" / "serve_native_checkpoint.py"),
@@ -51,26 +54,37 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
         "--prompt-rendering",
         "full",
         "--engine",
-        "sglang",
-        "--sglang-projection",
-        "vendor",
-        "--sglang-kv-cache-dtype",
-        "fp8_e4m3",
-        "--sglang-kv-gb",
-        str(args.kv_gb),
-        "--sglang-max-running",
-        str(args.max_running),
-        "--sglang-context",
-        str(args.context),
-        "--sglang-adapter-slots",
-        str(args.adapter_slots),
-        "--sglang-adapter-rank",
-        str(args.adapter_rank),
-        "--hf-export-dir",
-        str(actor_store / "sglang-hf"),
+        engine_mode,
     ]
+    if engine_mode == "sglang":
+        cmd.extend([
+            "--sglang-projection",
+            "vendor",
+            "--sglang-kv-cache-dtype",
+            "fp8_e4m3",
+            "--sglang-kv-gb",
+            str(args.kv_gb),
+            "--sglang-max-running",
+            str(args.max_running),
+            "--sglang-context",
+            str(args.context),
+            "--sglang-adapter-slots",
+            str(args.adapter_slots),
+            "--sglang-adapter-rank",
+            str(args.adapter_rank),
+            "--hf-export-dir",
+            str(actor_store / "sglang-hf"),
+        ])
+    if posmem_dir:
+        cmd.extend(["--position-memory-dir", str(posmem_dir)])
+        if getattr(args, "position_memory_scope", None):
+            cmd.extend(["--position-memory-scope", str(args.position_memory_scope)])
+        if getattr(args, "position_memory_threshold", None) is not None:
+            cmd.extend(["--position-memory-threshold", str(args.position_memory_threshold)])
     if args.t3_compiler_state:
-        cmd.extend(["--t3-share-sglang-engine", "--t3-compiler-state", str(args.t3_compiler_state)])
+        if engine_mode == "sglang":
+            cmd.append("--t3-share-sglang-engine")
+        cmd.extend(["--t3-compiler-state", str(args.t3_compiler_state)])
         if args.t3_kb:
             cmd.extend(["--t3-kb", str(args.t3_kb), "--t3-kb-index", args.t3_kb_index])
         if args.t3_seed_kb:
@@ -169,6 +183,12 @@ def main() -> None:
     ap.add_argument("--t3-kb-index", default="ivf", choices=("exact", "ivf", "hnsw"))
     ap.add_argument("--t3-seed-kb", type=Path, default=None)
     ap.add_argument("--t3-native-query-projector", type=Path, default=None)
+    ap.add_argument("--position-memory-dir", type=Path, default=None,
+                    help="Optional train_position_memory.py export directory (position-memory.pt + KB SQLite) for live serving")
+    ap.add_argument("--position-memory-scope", default=None)
+    ap.add_argument("--position-memory-threshold", type=float, default=None)
+    ap.add_argument("--engine", default="auto", choices=("auto", "native", "sglang"),
+                    help="Actor engine (default: auto -> native when --position-memory-dir is set, sglang otherwise)")
     ap.add_argument("--architect-profile", default="tinker-inkling-architect")
     ap.add_argument("--reference-profile", default="tinker-inkling")
     ap.add_argument("--no-reference-executor", action="store_true")

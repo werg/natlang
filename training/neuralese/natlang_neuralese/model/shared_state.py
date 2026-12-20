@@ -132,12 +132,54 @@ def _layer_inputs(port, layer, h, attention):
     return (q, k.float(), v.float(), gate) if gate is not None else (q, k.float(), v.float())
 
 
-def _finish(port, layer, h, out, attention):
+def _ffn_with_position_memory(port, layer, h, *, layer_index, reader, retrieved, ffn_z):
+    """Run layer FFN with PositionMemoryFFNHyperLoRA deltas, honoring chunking and sandwich norm."""
+    chunk_tokens = int(getattr(port, 'ffn_chunk_tokens', 0) or 0)
+    sandwich = bool(getattr(port, 'sandwich_norm', False) or getattr(layer, 'use_sandwich_norm', False))
+    ff = getattr(layer, 'feed_forward', None) or getattr(layer, 'mlp', None)
+    w1 = getattr(ff, 'w1', None) or getattr(ff, 'gate_proj')
+    w3 = getattr(ff, 'w3', None) or getattr(ff, 'up_proj')
+    w2 = getattr(ff, 'w2', None) or getattr(ff, 'down_proj')
+
+    def _part(h_part, r_part, z_part):
+        u = layer.ffn_norm(h_part)
+        up = _linear(w3, u) + reader.apply_ffn_up(layer_index, u, r_part, z=z_part)
+        gated = F.silu(_linear(w1, u)) * up
+        ff_out = _linear(w2, gated) + reader.apply_ffn_down(layer_index, gated, r_part, z=z_part)
+        if sandwich:
+            ff_out = layer.post_ffn_norm(ff_out)
+        return h_part + ff_out
+
+    if chunk_tokens > 0 and h.shape[1] > chunk_tokens:
+        chunks = []
+        for start in range(0, h.shape[1], chunk_tokens):
+            end = min(start + chunk_tokens, h.shape[1])
+            chunks.append(
+                _part(
+                    h[:, start:end],
+                    retrieved[:, start:end],
+                    ffn_z[:, start:end] if ffn_z is not None else None,
+                )
+            )
+        return torch.cat(chunks, dim=1)
+    return _part(h, retrieved, ffn_z)
+
+
+def _finish(port, layer, h, out, attention, *, layer_index=None, position_reader=None, retrieved=None, ffn_z=None):
     if attention:
         projection = getattr(layer.self_attn, 'o_proj', None) or layer.self_attn.out_proj
         h = port._operator_residual(layer, h, _linear(projection, out.transpose(1, 2).reshape(h.shape[0], h.shape[1], -1)))
     else:
         h = port._operator_residual(layer, h, _linear(layer.conv.out_proj, out))
+    if (
+        position_reader is not None
+        and retrieved is not None
+        and layer_index is not None
+        and position_reader.has_ffn_layer(layer_index)
+    ):
+        return _ffn_with_position_memory(
+            port, layer, h, layer_index=layer_index, reader=position_reader, retrieved=retrieved, ffn_z=ffn_z
+        )
     if hasattr(port, '_feed_forward'):
         return port._feed_forward(layer, h)
     from .lfm2_port import feed_forward_residual
@@ -1232,7 +1274,7 @@ def provision_role_tokens(port, tokenizer):
     return RoleTokens(*ids)
 
 
-def native_step(model, ids, cache=None, *, producing=False, embeddings=None):
+def native_step(model, ids, cache=None, *, producing=False, embeddings=None, position_memory=None):
     """Incremental inference with the exact same native layer math as the DAG.
 
     Returned layer tensors cover only this chunk, retaining autograd when used
@@ -1289,7 +1331,23 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None):
     masks = {}
     rotary_tables = {}
     layout = AttentionLayout(tuple(range(start, start+ids.shape[1])), start+ids.shape[1])
+    pm = position_memory if position_memory is not None else getattr(model, '_position_memory', None)
+    pm_reader = pm.reader if pm is not None else None
+    pm_retrieved = None
+    pm_ffn_z = None
+    pm_hits = 0
+    pm_tokens = 0
     for i, layer in enumerate(port.layers):
+        if pm is not None and i == pm_reader.query_layer:
+            pm_query = pm_reader.query(h)
+            pm_retrieved, pm_hit_mask = pm.lookup(pm_query, hidden=h)
+            pm_hits = int(pm_hit_mask.sum().item())
+            pm_tokens = int(pm_hit_mask.numel())
+            if pm_reader.has_ffn_hyperlora:
+                pm_ffn_z = pm_reader.ffn_hyperlora.encode_context(pm_retrieved)
+        pm_kv_edit = None
+        if pm_retrieved is not None:
+            h, pm_kv_edit = pm_reader.apply_layer(i, h, pm_retrieved)
         if _is_gated_delta(port, i):
             from .native_gated_delta import project_inputs, replay
             module = layer.linear_attn
@@ -1303,7 +1361,12 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None):
                 recurrent_state=previous.recurrent if isinstance(previous, DeltaState) else None)
             states.append(DeltaState(conv_state, recurrent_state))
             h = h + out
-            h = model.port._feed_forward(layer, h)
+            if pm_reader is not None and pm_retrieved is not None and pm_reader.has_ffn_layer(i):
+                h = _ffn_with_position_memory(
+                    port, layer, h, layer_index=i, reader=pm_reader, retrieved=pm_retrieved, ffn_z=pm_ffn_z
+                )
+            else:
+                h = model.port._feed_forward(layer, h)
             continue
         attention = port.is_attention(i)
         values = _layer_inputs(port, layer, h, attention)
@@ -1311,6 +1374,10 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None):
         if attention:
             q, k, v, *gate_values = values
             gate = gate_values[0] if gate_values else None
+            if pm_kv_edit is not None:
+                dk, dv = pm_kv_edit.unbind(2)
+                k = k + dk.transpose(1, 2).to(k)
+                v = v + dv.transpose(1, 2).to(v)
             captures.append({'kind': 'attention', 'raw_k': k[0].transpose(0, 1), 'v': v[0].transpose(0, 1)})
             rotary_key = (q.device, q.dtype)
             if rotary_key not in rotary_tables:
@@ -1351,9 +1418,16 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None):
             out = _finite_convolution(layer.conv.conv, histories, c)
             state = ConvState(full[:, :, -port.conv_window:])
         states.append(state)
-        h = _finish(port, layer, h, out, attention)
-    return {'h_final': h, 'cache': PortCache(tuple(states), (start+ids.shape[1],)*port.num_layers),
-            'token_ids': ids[0], 'embeddings': raw[0], 'positions': positions, 'layers': tuple(captures)}
+        h = _finish(
+            port, layer, h, out, attention,
+            layer_index=i, position_reader=pm_reader, retrieved=pm_retrieved, ffn_z=pm_ffn_z,
+        )
+    result = {'h_final': h, 'cache': PortCache(tuple(states), (start+ids.shape[1],)*port.num_layers),
+              'token_ids': ids[0], 'embeddings': raw[0], 'positions': positions, 'layers': tuple(captures)}
+    if pm is not None:
+        result['position_memory_hits'] = pm_hits
+        result['position_memory_tokens'] = pm_tokens
+    return result
 
 
 def truncate_step_cache(base, output, keep):

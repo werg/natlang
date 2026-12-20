@@ -77,7 +77,7 @@ def load_native_engine(checkpoint: str, *, base: str | None = None, device: str 
                        prompt_rendering: str = "full", participant: str | None = None,
                        actor_view: dict | None = None, transported_actor: dict | None = None,
                        store=None, engine_class=None, prefill_tokens: int | None = None,
-                       training_state: bool = True, vision_bridge=None):
+                       training_state: bool = True, vision_bridge=None, position_memory=None):
     """Restore a native-state checkpoint through the shared model loader and serving engine.
 
     ``training_state=False``: the checkpoint's training state (optimizer moments, RNG, progress) is not kept on the
@@ -116,7 +116,8 @@ def load_native_engine(checkpoint: str, *, base: str | None = None, device: str 
                     model_config=config, checkpoint_sha256=identity['checkpoint_sha256'],
                     embedding_weight_sha256=identity['embedding_weight_sha256'],
                     prefill_tokens=serving_config["prefill_tokens"],
-                    vision_bridge=vision_bridge)
+                    vision_bridge=vision_bridge,
+                    position_memory=position_memory)
     engine.native_identity = identity
     engine.serving_config = serving_config
     engine.native_checkpoint = str(checkpoint)

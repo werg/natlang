@@ -236,33 +236,95 @@ def export_evolve_posmem_splits(
                         "messages": messages,
                     }
                     bucket = _group_bucket(row["group_id"])
-                    if bucket == 0:
+                    if bucket in (0, 1):
                         held.append(row)
-                    elif passed:
+                    elif bucket <= 10 and passed:
                         sources.append({**row, "knowledge_sources": None})
-                        consumers.append(row)
                     else:
                         consumers.append(row)
 
-    # Backfill `knowledge_sources` on any consumer/held row whose scope gained KB sources in later run dirs
-    # (strictly cross-group so a consumer never links to its own group_id).
-    src_group_by_id = {r["source_id"]: r["group_id"] for r in sources}
-    all_scope_sources: dict[str, list[str]] = {}
+    # Enforce strict `hindsight_kb.recipe.position_memory.check_splits` invariants:
+    # 1. Disjoint lineages ({source_id, group_id, *task_ids}) & disjoint message contents across splits.
+    # 2. Every consumer/held row has a scope present in `sources` and `knowledge_sources` ⊆ available[scope].
+    def _row_lineage(r: dict[str, Any]) -> set[str]:
+        return {
+            x
+            for x in (r.get("source_id"), r.get("group_id"), *(r.get("task_ids") or ()))
+            if isinstance(x, str) and x
+        }
+
+    def _row_blocks_key(r: dict[str, Any]) -> tuple[str, ...]:
+        return tuple(str(m.get("content") or "") for m in (r.get("messages") or ()))
+
+    # Keep unique source_ids in sources first, and ensure every scope has >= 2 independent sources
+    # (distinct lineages & distinct content) so swapped counterfactual controls are always valid.
+    raw_by_scope: dict[str, list[dict[str, Any]]] = {}
+    seen_src_ids: set[str] = set()
     for r in sources:
-        all_scope_sources.setdefault(r["scope"], []).append(r["source_id"])
-    for split_rows in (consumers, held):
-        for r in split_rows:
-            existing = [
-                sid for sid in (r.get("knowledge_sources") or [])
-                if sid != r["source_id"] and src_group_by_id.get(sid) != r["group_id"]
-            ]
+        sid = r["source_id"]
+        if sid in seen_src_ids:
+            continue
+        seen_src_ids.add(sid)
+        raw_by_scope.setdefault(r["scope"], []).append({**r, "knowledge_sources": None})
+
+    fallback_scope = "domain:software-engineering"
+    clean_sources: list[dict[str, Any]] = []
+    src_lineages: set[str] = set()
+    src_blocks: set[tuple[str, ...]] = set()
+    available_by_scope: dict[str, list[str]] = {}
+    for sc, sc_rows in raw_by_scope.items():
+        distinct_groups = {r.get("group_id") or r["source_id"] for r in sc_rows}
+        distinct_blks = {_row_blocks_key(r) for r in sc_rows}
+        target_sc = sc if (len(distinct_groups) >= 2 and len(distinct_blks) >= 2) else fallback_scope
+        for r in sc_rows:
+            r2 = {**r, "scope": target_sc, "knowledge_sources": None}
+            clean_sources.append(r2)
+            src_lineages.update(_row_lineage(r2))
+            src_blocks.add(_row_blocks_key(r2))
+            available_by_scope.setdefault(target_sc, []).append(r2["source_id"])
+
+    # Drop any scope that STILL has < 2 distinct sources (e.g. tiny synthetic test fixtures)
+    valid_scopes = {
+        sc for sc, ids in available_by_scope.items()
+        if len(ids) >= 2
+    }
+    if valid_scopes:
+        clean_sources = [r for r in clean_sources if r["scope"] in valid_scopes]
+        available_by_scope = {sc: ids for sc, ids in available_by_scope.items() if sc in valid_scopes}
+    available_set_by_scope = {sc: set(ids) for sc, ids in available_by_scope.items()}
+
+    def _filter_target_split(
+        rows: list[dict[str, Any]],
+        forbidden_lineages: set[str],
+        forbidden_blocks: set[tuple[str, ...]],
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for r in rows:
+            sid = r["source_id"]
+            if sid in seen_ids:
+                continue
+            scope = r["scope"] if r["scope"] in available_set_by_scope else fallback_scope
+            if scope not in available_set_by_scope:
+                continue
+            lin = _row_lineage(r)
+            blk = _row_blocks_key(r)
+            if (lin & forbidden_lineages) or (blk in forbidden_blocks):
+                continue
+            seen_ids.add(sid)
+            valid_scope_ids = available_set_by_scope[scope]
+            existing = [ks for ks in (r.get("knowledge_sources") or []) if ks in valid_scope_ids]
             if not existing:
-                cands = [
-                    sid for sid in all_scope_sources.get(r["scope"], [])
-                    if sid != r["source_id"] and src_group_by_id.get(sid) != r["group_id"]
-                ]
-                existing = cands[:4]
-            r["knowledge_sources"] = existing if existing else None
+                existing = available_by_scope[scope][:4]
+            out.append({**r, "scope": scope, "knowledge_sources": existing if existing else None})
+        return out
+
+    clean_consumers = _filter_target_split(consumers, src_lineages, src_blocks)
+    cons_lineages = set().union(*(_row_lineage(r) for r in clean_consumers)) if clean_consumers else set()
+    cons_blocks = {_row_blocks_key(r) for r in clean_consumers}
+    clean_held = _filter_target_split(held, src_lineages | cons_lineages, src_blocks | cons_blocks)
+
+    sources, consumers, held = clean_sources, clean_consumers, clean_held
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, rows in (("sources.jsonl", sources), ("consumers.jsonl", consumers), ("held.jsonl", held)):
@@ -296,8 +358,10 @@ def build_posmem_seesaw_command(
     cycles: int = 2,
     stage1_steps: int = 160,
     stage2_steps: int = 160,
+    superposition_compression_ratio: float | None = 4.0,
+    ffn_lora_rank: int = 16,
 ) -> list[str]:
-    return [
+    cmd = [
         sys.executable,
         "-u",
         str(hindsight_kb_root / "scripts" / "train_position_memory.py"),
@@ -364,7 +428,12 @@ def build_posmem_seesaw_command(
         "16",
         "--seed",
         "17",
+        "--ffn-lora-rank",
+        str(int(ffn_lora_rank)),
     ]
+    if superposition_compression_ratio is not None and superposition_compression_ratio > 1.0:
+        cmd.extend(["--superposition-compression-ratio", f"{superposition_compression_ratio:.2f}"])
+    return cmd
 
 
 def build_kb_only_rl_command(
@@ -411,6 +480,8 @@ def main() -> None:
     ap.add_argument("--swapped-control-prob", type=float, default=0.30)
     ap.add_argument("--seesaw-steps", type=int, default=96)
     ap.add_argument("--cycles", type=int, default=2)
+    ap.add_argument("--superposition-compression-ratio", type=float, default=4.0, help="Differentiable neighborhood superposition ratio (<=1 opts out)")
+    ap.add_argument("--ffn-lora-rank", type=int, default=16, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 16, 0 opts out)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -438,6 +509,8 @@ def main() -> None:
         swapped_control_prob=args.swapped_control_prob,
         seesaw_steps=args.seesaw_steps,
         cycles=args.cycles,
+        superposition_compression_ratio=args.superposition_compression_ratio,
+        ffn_lora_rank=args.ffn_lora_rank,
     )
     plan["commands"].append({"phase": "A_posmem_seesaw", "cmd": posmem_cmd})
 

@@ -181,7 +181,58 @@ def build_parser():
     parser.add_argument('--vision-bridge-strict-sha', action='store_true', default=False,
                         help='refuse --vision-bridge when its recorded target_policy_sha256 differs from '
                              '--checkpoint-sha256')
+    parser.add_argument('--position-memory-dir', type=Path, default=None,
+                        help='optional train_position_memory.py export directory (position-memory.pt + KB SQLite) '
+                             'enabling live per-token PositionReader + FFN HyperLoRA inference (under --engine sglang, '
+                             'turns route explicitly to the co-hosted native engine with zero silent no-ops)')
+    parser.add_argument('--position-memory-scope', default=None,
+                        help='optional KB scope inside --position-memory-dir (default: first scope in KB)')
+    parser.add_argument('--position-memory-top-k', type=int, default=None,
+                        help='optional retrieval top-k override for --position-memory-dir')
+    parser.add_argument('--position-memory-threshold', type=float, default=None,
+                        help='optional retrieval cosine threshold override for --position-memory-dir')
+    parser.add_argument('--position-memory-index', choices=('exact', 'ivf'), default=None,
+                        help='optional KB index override for --position-memory-dir')
+    parser.add_argument('--position-memory-strict-identity', action='store_true', default=False,
+                        help='refuse --position-memory-dir when its decoder_identity does not match --checkpoint-sha256')
     return parser
+
+
+def load_position_memory_for_engine(engine, args, *, expected_checkpoint_sha256: str | None = None):
+    """Load and attach an optional ``PositionMemoryRuntime`` from ``--position-memory-dir``.
+
+    Under ``--engine sglang``, SGLang's external C++ process cannot run per-token ``PositionReader``
+    retrieval + dynamic FFN HyperLoRA hooks without a fork primitive, so ``SglangEngine._sglang_reason``
+    explicitly routes turns to the co-hosted native engine (zero silent no-ops) and emits a structured
+    startup event documenting the hybrid route.
+    """
+    pm_dir = getattr(args, 'position_memory_dir', None)
+    if pm_dir is None:
+        return None
+    from natlang_neuralese.serve.position_memory import PositionMemoryRuntime
+
+    pm = PositionMemoryRuntime.from_dir(
+        pm_dir,
+        engine.shared_model,
+        device=args.device,
+        scope=getattr(args, 'position_memory_scope', None),
+        top_k=getattr(args, 'position_memory_top_k', None),
+        threshold=getattr(args, 'position_memory_threshold', None),
+        index=getattr(args, 'position_memory_index', None),
+        expected_checkpoint_sha256=expected_checkpoint_sha256,
+        strict_identity=bool(getattr(args, 'position_memory_strict_identity', False)),
+    )
+    engine.attach_position_memory(pm)
+    if getattr(args, 'engine', 'native') == 'sglang':
+        print(json.dumps({
+            'event': 'position_memory_sglang_hybrid_route',
+            'position_memory_dir': str(pm.directory),
+            'ffn_lora_active': pm.ffn_lora_active,
+            'ffn_lora_rank': pm.ffn_lora_rank,
+            'reason': 'SGLang fork lacks native per-token PositionReader/FFN-HyperLoRA hooks; '
+                      'turns route explicitly to the co-hosted native engine',
+        }), flush=True)
+    return pm
 
 
 def load_vision_bridge_for_args(args, *, expected_policy_sha256: str | None = None,
@@ -290,6 +341,9 @@ def main(*, store_factory=None) -> None:
     if args.adapter_release is not None:
         bind_adapter_release(engine, args.adapter_release, args.adapter_scale)
     decision_head = load_decision_head_for_engine(engine, getattr(args, 'decision_head', None))
+    position_memory = load_position_memory_for_engine(
+        engine, args, expected_checkpoint_sha256=expected_policy_sha256
+    )
     if args.engine == 'sglang':
         # The native model is loaded again only when a turn SGLang cannot serve arrives (serve/sglang_actor.py); it is
         # released once exported, before the server starts (Pop's 14 GB host held both and was OOM-killed).
@@ -313,6 +367,8 @@ def main(*, store_factory=None) -> None:
         **({'vision_bridge': str(args.vision_bridge.resolve()),
             'vision_bridge_visual_lora_rank': int(getattr(vision_bridge, 'visual_lora_rank', 0))}
            if vision_bridge is not None else {}),
+        **({'position_memory': position_memory.health_payload()}
+           if position_memory is not None else {}),
         'listening': f'http://{server.server_address[0]}:{server.server_address[1]}'}), flush=True)
     try:
         server.serve_forever()
@@ -321,6 +377,8 @@ def main(*, store_factory=None) -> None:
     finally:
         server.server_close()
         engine.stop()
+        if position_memory is not None:
+            position_memory.close()
         if compile_site_service is not None:
             compile_site_service.close()
             if compile_site_service.compiler.scoped_kb is not None:

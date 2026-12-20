@@ -229,6 +229,9 @@ class Sequence:
     tool_grammar_prefix: list = field(default_factory=list)
     # True once prefill detects inline `vision_embeddings`, keeping visual-gated LoRA active strictly for this call.
     has_vision_embeddings: bool = False
+    # Live Position-Memory retrieval telemetry accumulated across prefill and decode steps of this call.
+    position_memory_hits: int = 0
+    position_memory_tokens: int = 0
 
 
 def select_search_start(reply_ids, think_close) -> int:
@@ -265,7 +268,8 @@ class Engine:
                  max_block: int = 64, model_name: str = "natlang-native", device: str = "cpu",
                  prefill_tokens: int | None = None, context: int | None = None,
                  prompt_rendering: str = "full", *, shared_model, role_tokens, model_config,
-                 checkpoint_sha256: str, embedding_weight_sha256: str, vision_bridge=None):
+                 checkpoint_sha256: str, embedding_weight_sha256: str, vision_bridge=None,
+                 position_memory=None):
         from .chat import bind_history_reasoning
         from ..data.prompt_rendering import PROMPT_RENDERINGS
         if shared_model is None or role_tokens is None or not checkpoint_sha256 or not embedding_weight_sha256:
@@ -277,6 +281,9 @@ class Engine:
             model_type=getattr(getattr(backbone, "config", None), "model_type", None))
         self.backbone, self.tokenizer, self.store = backbone, tokenizer, store
         self.shared_model, self.role_tokens = shared_model, role_tokens
+        self.position_memory = None
+        if position_memory is not None:
+            self.attach_position_memory(position_memory)
         self.vision_bridge = vision_bridge
         if (
             self.vision_bridge is not None
@@ -358,6 +365,15 @@ class Engine:
                 # replies served unconstrained because the tool grammar refused their templated opening
                 'natlang_tool_grammar_refused_openings_total': getattr(self, 'tool_grammar_refused_openings', 0),
                 **(self.prefix_cache.metrics() if self.prefix_cache is not None else {})}
+        pm = getattr(self, 'position_memory', None)
+        if pm is not None:
+            pm_health = pm.health_payload()
+            metrics.update({
+                'natlang_position_memory_active': 1,
+                'natlang_position_memory_ffn_lora_active': 1 if pm_health['ffn_lora_active'] else 0,
+                'natlang_position_memory_hits_total': pm_health['position_memory_hits'],
+                'natlang_position_memory_tokens_total': pm_health['position_memory_tokens'],
+            })
         device = torch.device(self.device)
         if device.type == 'cuda':
             try:
@@ -655,6 +671,12 @@ class Engine:
         """Whether an optional vision bridge (`vision/bridge.py`) is loaded to encode inline `image_url` parts."""
         return getattr(self, "vision_bridge", None) is not None
 
+    def attach_position_memory(self, position_memory) -> None:
+        """Bind (or clear) a live ``PositionMemoryRuntime`` on this engine and its ``shared_model``."""
+        self.position_memory = position_memory
+        if getattr(self, "shared_model", None) is not None:
+            self.shared_model._position_memory = position_memory
+
     def _visual_lora_is_active(self) -> bool:
         bridge = getattr(self, "vision_bridge", None)
         return bool(bridge is not None and getattr(bridge, "visual_lora_enabled", False))
@@ -797,15 +819,22 @@ class Engine:
         from ..model.native_adapters import live_adapter_leaves
         if cache is None and self.prefix_cache is not None and not torch.is_grad_enabled() and not live_adapter_leaves():
             return self._native_prefix_prefill(ids)
+        pm_hits = 0
+        pm_tokens = 0
         for start in range(0, len(ids), self.prefill_tokens):
             chunk = ids[start:start+self.prefill_tokens]
             output = self._native_forward(chunk, cache)
             self._native_prefill_tokens += len(chunk)
+            pm_hits += int(output.get('position_memory_hits', 0))
+            pm_tokens += int(output.get('position_memory_tokens', 0))
             cache = output['cache']
             if start + self.prefill_tokens < len(ids):
                 # Do not retain the preceding chunk's raw captures/hidden state
                 # while allocating the next chunk's layer workspace.
                 del output
+        if getattr(self, 'position_memory', None) is not None:
+            output['position_memory_hits'] = pm_hits
+            output['position_memory_tokens'] = pm_tokens
         return output
 
     def _native_forward_embeds_impl(self, ids, embeddings, cache, *, producing=False):
@@ -837,8 +866,12 @@ class Engine:
         cache_key = {'adapters': execution_binding(self), 'identity': self.native_identity}
         if self._visual_lora_is_active():
             cache_key['visual_lora'] = True
+        if getattr(self, 'position_memory', None) is not None:
+            cache_key['position_memory'] = self.position_memory.cache_identity
         digests = prefix.digests(cache_key, ids)
         start, cache, output = 0, None, None
+        pm_hits = 0
+        pm_tokens = 0
         hit = prefix.lookup(digests)
         if hit is not None:
             start, cache, h_last = hit
@@ -847,8 +880,13 @@ class Engine:
             end = min(begin + prefix.block, len(ids))
             output = self._native_forward(ids[begin:end], cache)
             self._native_prefill_tokens += end - begin
+            pm_hits += int(output.get('position_memory_hits', 0))
+            pm_tokens += int(output.get('position_memory_tokens', 0))
             cache = output['cache']
             prefix.store(digests[end], cache, output['h_final'][:, -1:])
+        if getattr(self, 'position_memory', None) is not None and output is not None:
+            output['position_memory_hits'] = pm_hits
+            output['position_memory_tokens'] = pm_tokens
         return output
 
     def _native_logits(self, hidden):
@@ -1427,6 +1465,8 @@ class Engine:
                         output = self._native_prefill_forward(value, seq.cache)
                         seq.cache = output["cache"]
                         seq.logits = self._native_logits(output["h_final"])
+                        seq.position_memory_hits += int(output.get("position_memory_hits", 0))
+                        seq.position_memory_tokens += int(output.get("position_memory_tokens", 0))
                 elif kind in ("native_state","native_state_constant"):
                     begin = len(seq.native_rl_prompt)
                     self._native_consume(seq, value['id'] if isinstance(value,dict) else value,stop_gradient=kind=='native_state_constant',
@@ -2302,6 +2342,8 @@ class Engine:
                     return
                 output = yield ([token], seq.cache, False)
                 seq.cache, seq.logits = output['cache'], self._native_step_logits(output)
+                seq.position_memory_hits += int(output.get('position_memory_hits', 0))
+                seq.position_memory_tokens += int(output.get('position_memory_tokens', 0))
                 seq.generated_positions += 1
                 self._native_decoded_tokens += 1
                 self._native_record_input(seq, token,
@@ -2369,6 +2411,8 @@ class Engine:
                 seq.native_write_close_sample = sample_index
                 output = yield ([token], seq.cache, False)
                 seq.cache, seq.logits = output["cache"], self._native_step_logits(output)
+                seq.position_memory_hits += int(output.get("position_memory_hits", 0))
+                seq.position_memory_tokens += int(output.get("position_memory_tokens", 0))
                 seq.generated_positions += 1
                 self._native_decoded_tokens += 1
                 self._native_record_input(seq, token, producing=False, sample_index=sample_index)
@@ -2380,6 +2424,8 @@ class Engine:
                 seq.native_write_open_sample = sample_index
             output = yield from self._native_feed(seq, token, producing, pending)
             seq.cache, seq.logits = output["cache"], self._native_step_logits(output)
+            seq.position_memory_hits += int(output.get("position_memory_hits", 0))
+            seq.position_memory_tokens += int(output.get("position_memory_tokens", 0))
             seq.generated_positions += 1
             self._native_decoded_tokens += 1
             self._native_record_input(seq, token, producing=producing, sample_index=sample_index)
@@ -2584,6 +2630,14 @@ class Engine:
                 "native_state": native_state_meta}
         if seq.guide is not None:
             response['x_natlang_guidance'] = {'rejections': seq.guide.rejections}
+        if getattr(self, 'position_memory', None) is not None:
+            response['x_natlang_position_memory'] = {
+                'position_memory_active': True,
+                'position_memory_hits': int(seq.position_memory_hits),
+                'position_memory_tokens': int(seq.position_memory_tokens),
+                'ffn_lora_active': bool(self.position_memory.ffn_lora_active),
+                'ffn_lora_rank': int(self.position_memory.ffn_lora_rank),
+            }
         if seq.native_seed_honored is not None:
             # Beside the capture, not inside it: the replay validates the capture's sampling law key for key.
             response['x_natlang_sampling_seed'] = {'seed': seq.native_sampling_seed, 'honored': seq.native_seed_honored}
