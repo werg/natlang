@@ -12,14 +12,17 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
+import statistics
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in (str(REPO_ROOT / "scripts" / "neuralese_data"), str(REPO_ROOT / "scripts")):
@@ -173,6 +176,385 @@ def _extract_suite_metrics(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def select_fast_pulse_tasks(
+    tasks: Sequence[dict[str, Any]],
+    *,
+    per_suite: int = 5,
+    seed: str = "pulse-v1",
+) -> list[dict[str, Any]]:
+    """Deterministically pick a stratified fast-pulse subset (~5 tasks/suite = 30 total).
+
+    Stratifies round-robin across ``taskFamily`` (or ``difficulty``) using stable SHA-256
+    hashes of ``seed:task_id`` so every checkpoint / codebase / memory revision is evaluated
+    on the exact same compact, representative task set in ~10-15 minutes.
+    """
+    if per_suite <= 0 or len(tasks) <= per_suite:
+        return list(tasks)
+
+    def _task_id(t: dict[str, Any], idx: int) -> str:
+        return str(t.get("id") or t.get("taskId") or t.get("task_id") or f"idx_{idx}")
+
+    def _stable_rank(tid: str) -> str:
+        return hashlib.sha256(f"{seed}:{tid}".encode("utf-8")).hexdigest()
+
+    buckets: dict[str, list[tuple[str, dict[str, Any]]]] = collections.defaultdict(list)
+    for idx, t in enumerate(tasks):
+        tid = _task_id(t, idx)
+        stratum = str(t.get("taskFamily") or t.get("difficulty") or "default").strip() or "default"
+        buckets[stratum].append((_stable_rank(tid), t))
+
+    ordered_strata = sorted(buckets.keys())
+    for s in ordered_strata:
+        buckets[s].sort(key=lambda pair: pair[0])
+
+    chosen: list[dict[str, Any]] = []
+    cursor = {s: 0 for s in ordered_strata}
+    while len(chosen) < per_suite:
+        progressed = False
+        for s in ordered_strata:
+            if len(chosen) >= per_suite:
+                break
+            c = cursor[s]
+            if c < len(buckets[s]):
+                chosen.append(buckets[s][c][1])
+                cursor[s] = c + 1
+                progressed = True
+        if not progressed:
+            break
+    return chosen
+
+
+def classify_failure_mode(rec: dict[str, Any]) -> str:
+    """Classify a failed evolve task result into an actionable hill-climbing failure bucket."""
+    if bool(rec.get("finalPassed") if "finalPassed" in rec else rec.get("passed")):
+        return "passed"
+    costs = rec.get("costs") or {}
+    tokens = int(costs.get("initialTokens") or rec.get("tokens") or 0)
+    turns = int(costs.get("initialTurns") or rec.get("turns") or 0)
+    summary = str(rec.get("verifierSummary") or "")
+    trace = str(rec.get("traceSummary") or "")
+    warnings = " | ".join(str(w) for w in (rec.get("warnings") or ()))
+    blob = f"{summary} {trace} {warnings}".lower()
+
+    if "timeout" in blob or "aborted due to timeout" in blob or "timed out" in blob:
+        return "timeout"
+    if "loop detected" in blob or "repeated_failed_action" in blob or "quiesced" in blob:
+        return "loop_breaker"
+    if tokens == 0 and turns <= 1:
+        return "zero_token_abort"
+    if any(
+        needle in blob
+        for needle in (
+            "not installed",
+            "command not found",
+            "no module named",
+            "connection refused",
+            "econnrefused",
+            "enotfound",
+            "sandbox",
+            "docker",
+            "service unavailable",
+            "503",
+            "502",
+        )
+    ):
+        return "infra_or_missing_tool"
+    if turns >= 20 or tokens >= 250_000:
+        return "high_turn_context_rot"
+    if "verifier failed" in blob or "assertionerror" in blob or "expected" in blob or "mismatch" in blob or "exit 1" in blob:
+        return "verifier_wrong_answer"
+    if bool(rec.get("criticalFailure")):
+        return "critical_error"
+    return "other_failure"
+
+
+def _load_suite_reports_merged(arm_dirs: Sequence[Path]) -> dict[str, tuple[Path, dict[str, Any]]]:
+    """Load `run_report.json` per suite across one or more arm directories (later dirs override earlier)."""
+    merged: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for arm_dir in arm_dirs:
+        if not arm_dir.is_dir():
+            continue
+        for sub in sorted(arm_dir.iterdir()):
+            rep = sub / "run_report.json"
+            if sub.is_dir() and rep.is_file():
+                try:
+                    data = json.loads(rep.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("results"), list) and data["results"]:
+                    merged[sub.name] = (sub, data)
+    return merged
+
+
+def diagnose_arm(
+    arm_dirs: Sequence[Path],
+    *,
+    compare_to_dirs: Sequence[Path] = (),
+    label: str = "",
+) -> dict[str, Any]:
+    """Produce a deep failure-mode, token-efficiency, and externalization-telemetry autopsy."""
+    suites_data = _load_suite_reports_merged(arm_dirs)
+    failure_counts: collections.Counter[str] = collections.Counter()
+    suite_breakdown: dict[str, Any] = {}
+    all_task_outcomes: dict[str, dict[str, Any]] = {}
+    pkg_stats: dict[str, dict[str, int]] = collections.defaultdict(lambda: {"mounted": 0, "passed": 0})
+    rlm_hits: collections.Counter[str] = collections.Counter()
+    passed_tokens: list[int] = []
+    failed_tokens: list[int] = []
+    passed_turns: list[int] = []
+    failed_turns: list[int] = []
+    kb_applied_passed = 0
+    kb_applied_total = 0
+    compiled_hits = 0
+    examples_by_mode: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+
+    for suite, (suite_path, report) in sorted(suites_data.items()):
+        results = report.get("results") or []
+        s_failures: collections.Counter[str] = collections.Counter()
+        s_tokens: list[int] = []
+        s_turns: list[int] = []
+        s_passed = 0
+        for r in results:
+            tid = str(r.get("taskId") or r.get("id") or "")
+            ok = bool(r.get("finalPassed") if "finalPassed" in r else r.get("passed"))
+            mode = classify_failure_mode(r)
+            costs = r.get("costs") or {}
+            toks = int(costs.get("initialTokens") or r.get("tokens") or 0)
+            turns = int(costs.get("initialTurns") or r.get("turns") or 0)
+            s_tokens.append(toks)
+            s_turns.append(turns)
+            if ok:
+                s_passed += 1
+                passed_tokens.append(toks)
+                passed_turns.append(turns)
+            else:
+                failure_counts[mode] += 1
+                s_failures[mode] += 1
+                failed_tokens.append(toks)
+                failed_turns.append(turns)
+                if len(examples_by_mode[mode]) < 4:
+                    examples_by_mode[mode].append(
+                        {
+                            "suite": suite,
+                            "taskId": tid,
+                            "turns": turns,
+                            "tokens": toks,
+                            "verifierSummary": str(r.get("verifierSummary") or "")[:180],
+                            "warnings": [str(w)[:120] for w in (r.get("warnings") or ())[:2]],
+                        }
+                    )
+            for pkg in (r.get("mountedPackages") or ()):
+                pkg_stats[str(pkg)]["mounted"] += 1
+                if ok:
+                    pkg_stats[str(pkg)]["passed"] += 1
+            if r.get("compiledHit"):
+                compiled_hits += 1
+            applied_kb = r.get("appliedKbIds") or ()
+            if applied_kb:
+                kb_applied_total += 1
+                if ok:
+                    kb_applied_passed += 1
+            all_task_outcomes[f"{suite}::{tid}"] = {
+                "suite": suite,
+                "taskId": tid,
+                "passed": ok,
+                "mode": mode,
+                "tokens": toks,
+                "turns": turns,
+            }
+
+        # Scan exported executor trajectories if present for RLM/Neuralese primitive adoption
+        traj_path = suite_path / "exports" / "executor_trajectories.jsonl"
+        if traj_path.is_file():
+            txt = traj_path.read_text(encoding="utf-8", errors="ignore")
+            for kw in ("askBatch", "spawnInspector", "compressOutput", "iterateOn"):
+                rlm_hits[kw] += txt.count(kw)
+
+        tot = len(results)
+        suite_breakdown[suite] = {
+            "category": SUITE_CATEGORY.get(suite, "other"),
+            "passed": s_passed,
+            "total": tot,
+            "pass_pct": round((s_passed / tot) * 100.0, 2) if tot else 0.0,
+            "mean_tokens": round(statistics.mean(s_tokens), 1) if s_tokens else 0.0,
+            "median_tokens": round(statistics.median(s_tokens), 1) if s_tokens else 0.0,
+            "mean_turns": round(statistics.mean(s_turns), 2) if s_turns else 0.0,
+            "failure_modes": dict(s_failures.most_common()),
+        }
+
+    def _agg(cat: str | None) -> dict[str, Any]:
+        p_sum = sum(v["passed"] for v in suite_breakdown.values() if cat is None or v["category"] == cat)
+        t_sum = sum(v["total"] for v in suite_breakdown.values() if cat is None or v["category"] == cat)
+        return {
+            "passed": p_sum,
+            "total": t_sum,
+            "pass_pct": round((p_sum / t_sum) * 100.0, 2) if t_sum else 0.0,
+        }
+
+    comparison: dict[str, Any] | None = None
+    if compare_to_dirs:
+        base_diag = diagnose_arm(compare_to_dirs, label="baseline")
+        base_outcomes = base_diag.get("_task_outcomes") or {}
+        shared_keys = sorted(set(all_task_outcomes.keys()) & set(base_outcomes.keys()))
+        wins = [k for k in shared_keys if all_task_outcomes[k]["passed"] and not base_outcomes[k]["passed"]]
+        regressions = [k for k in shared_keys if not all_task_outcomes[k]["passed"] and base_outcomes[k]["passed"]]
+        base_pass = sum(1 for k in shared_keys if base_outcomes[k]["passed"])
+        curr_pass = sum(1 for k in shared_keys if all_task_outcomes[k]["passed"])
+        comparison = {
+            "shared_tasks": len(shared_keys),
+            "baseline_passed": base_pass,
+            "current_passed": curr_pass,
+            "net_delta": curr_pass - base_pass,
+            "wins": wins[:15],
+            "regressions": regressions[:15],
+            "wins_count": len(wins),
+            "regressions_count": len(regressions),
+        }
+
+    # Build top actionable engineering recommendations from top failure modes
+    recommendations: list[str] = []
+    for mode, cnt in failure_counts.most_common(3):
+        if mode == "zero_token_abort":
+            recommendations.append(
+                f"Fix `zero_token_abort` ({cnt} tasks): episodes aborted at turn 1 with 0 tokens — inspect server/sandbox startup errors before tuning prompts."
+            )
+        elif mode == "high_turn_context_rot":
+            recommendations.append(
+                f"Fix `high_turn_context_rot` ({cnt} tasks >=20 turns or >=250k tokens): enable learned output compaction, crisp helper scaffolding, and early answer drafting."
+            )
+        elif mode == "timeout":
+            recommendations.append(
+                f"Fix `timeout` ({cnt} tasks): cut slow decoding / long looping turns via faster compiled serving, concise thinking, or targeted domain helpers."
+            )
+        elif mode == "loop_breaker":
+            recommendations.append(
+                f"Fix `loop_breaker` ({cnt} tasks): agent repeated failing actions — inspect recurring tool errors and add deterministic helper/KB guidance."
+            )
+        elif mode == "verifier_wrong_answer":
+            recommendations.append(
+                f"Fix `verifier_wrong_answer` ({cnt} tasks): agent finished cleanly but missed verifier contract — inspect output format, SQL/code edge cases, and package skills."
+            )
+        elif mode == "infra_or_missing_tool":
+            recommendations.append(
+                f"Fix `infra_or_missing_tool` ({cnt} tasks): missing sandbox dependencies or unreachable server endpoints."
+            )
+
+    return {
+        "schema": "natlang.public-10x-diagnosis/v1",
+        "generated_at": _utc_timestamp(),
+        "label": label or ",".join(d.name for d in arm_dirs),
+        "arm_dirs": [str(d) for d in arm_dirs],
+        "aggregates": {
+            "coding": _agg("coding"),
+            "knowledge_work": _agg("knowledge_work"),
+            "overall": _agg(None),
+        },
+        "suites": suite_breakdown,
+        "failure_taxonomy": dict(failure_counts.most_common()),
+        "efficiency": {
+            "passed_mean_tokens": round(statistics.mean(passed_tokens), 1) if passed_tokens else 0.0,
+            "failed_mean_tokens": round(statistics.mean(failed_tokens), 1) if failed_tokens else 0.0,
+            "passed_mean_turns": round(statistics.mean(passed_turns), 2) if passed_turns else 0.0,
+            "failed_mean_turns": round(statistics.mean(failed_turns), 2) if failed_turns else 0.0,
+        },
+        "externalization": {
+            "mounted_packages": {k: v for k, v in sorted(pkg_stats.items(), key=lambda kv: -kv[1]["mounted"])[:12]},
+            "kb_applied_episodes": kb_applied_total,
+            "kb_applied_passed": kb_applied_passed,
+            "compiled_hits": compiled_hits,
+            "rlm_primitive_hits": dict(rlm_hits),
+        },
+        "examples_by_mode": dict(examples_by_mode),
+        "recommendations": recommendations,
+        "comparison": comparison,
+        "_task_outcomes": all_task_outcomes,
+    }
+
+
+def render_diagnosis_markdown(diag: dict[str, Any]) -> str:
+    agg = diag["aggregates"]
+    eff = diag["efficiency"]
+    lines = [
+        f"# Evolve Hill-Climbing Diagnosis: `{diag.get('label', '')}`",
+        "",
+        f"Generated: `{diag.get('generated_at', '')}`",
+        "",
+        f"- **Overall:** {agg['overall']['passed']}/{agg['overall']['total']} (**{agg['overall']['pass_pct']:.1f}%**) "
+        f"| **Coding:** {agg['coding']['passed']}/{agg['coding']['total']} ({agg['coding']['pass_pct']:.1f}%) "
+        f"| **Knowledge Work:** {agg['knowledge_work']['passed']}/{agg['knowledge_work']['total']} ({agg['knowledge_work']['pass_pct']:.1f}%)",
+        f"- **Efficiency:** Passed avg `{eff['passed_mean_turns']:.1f}` turns / `{eff['passed_mean_tokens']:.0f}` tokens "
+        f"vs Failed avg `{eff['failed_mean_turns']:.1f}` turns / `{eff['failed_mean_tokens']:.0f}` tokens",
+        "",
+        "## Per-Suite Breakdown",
+        "",
+        "| Suite | Category | Pass Rate | Mean Turns | Mean Tokens | Top Failure Modes |",
+        "|---|---|---:|---:|---:|---|",
+    ]
+    for s, v in diag["suites"].items():
+        top_f = ", ".join(f"{k}:{c}" for k, c in list(v["failure_modes"].items())[:3]) or "none"
+        lines.append(
+            f"| `{s}` | {v['category']} | {v['passed']}/{v['total']} ({v['pass_pct']:.1f}%) | "
+            f"{v['mean_turns']:.1f} | {v['mean_tokens']:.0f} | {top_f} |"
+        )
+    lines.extend(["", "## Failure Taxonomy", ""])
+    for mode, cnt in diag["failure_taxonomy"].items():
+        lines.append(f"- **`{mode}`**: {cnt} tasks")
+    if diag.get("recommendations"):
+        lines.extend(["", "## Top Actionable Engineering Priorities", ""])
+        for rec in diag["recommendations"]:
+            lines.append(f"1. {rec}")
+    comp = diag.get("comparison")
+    if comp:
+        lines.extend(
+            [
+                "",
+                "## Paired Hill-Climbing Diff vs Baseline",
+                "",
+                f"- Shared tasks: `{comp['shared_tasks']}` | Baseline `{comp['baseline_passed']}` -> Current `{comp['current_passed']}` "
+                f"(**net {comp['net_delta']:+d}**, `+{comp['wins_count']}` wins / `-{comp['regressions_count']}` regressions)",
+            ]
+        )
+        if comp["wins"]:
+            lines.append(f"- New wins: {', '.join(comp['wins'][:8])}")
+        if comp["regressions"]:
+            lines.append(f"- Regressions: {', '.join(comp['regressions'][:8])}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _append_hillclimb_history(history_path: Path, diag: dict[str, Any]) -> None:
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "timestamp": diag["generated_at"],
+        "label": diag["label"],
+        "overall": diag["aggregates"]["overall"],
+        "coding": diag["aggregates"]["coding"],
+        "knowledge_work": diag["aggregates"]["knowledge_work"],
+        "failure_taxonomy": diag["failure_taxonomy"],
+        "efficiency": diag["efficiency"],
+    }
+    with history_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    arm_dirs = [Path(p).expanduser().resolve() for p in args.arm_dir]
+    compare_dirs = [Path(p).expanduser().resolve() for p in (args.compare_to or ())]
+    diag = diagnose_arm(arm_dirs, compare_to_dirs=compare_dirs, label=args.label or "")
+    public_diag = {k: v for k, v in diag.items() if k != "_task_outcomes"}
+    md = render_diagnosis_markdown(diag)
+    if args.out_json:
+        _save_json(Path(args.out_json).expanduser().resolve(), public_diag)
+    if args.out_md:
+        mp = Path(args.out_md).expanduser().resolve()
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(md, encoding="utf-8")
+    if args.history_jsonl:
+        _append_hillclimb_history(Path(args.history_jsonl).expanduser().resolve(), diag)
+    print(md)
+    return 0
+
+
 def cmd_run_arm(args: argparse.Namespace) -> int:
     suite_dir = Path(args.suite_dir).expanduser().resolve()
     out_dir = Path(args.out_dir).expanduser().resolve()
@@ -197,7 +579,10 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         raw_tasks = json.loads(tasks_src.read_text(encoding="utf-8"))
         if not isinstance(raw_tasks, list):
             raise ValueError(f"Expected JSON list in {tasks_src}")
-        if args.limit and args.limit > 0:
+        if getattr(args, "fast_pulse", False):
+            per_suite = int(getattr(args, "pulse_per_suite", 5) or 5)
+            raw_tasks = select_fast_pulse_tasks(raw_tasks, per_suite=per_suite)
+        elif args.limit and args.limit > 0:
             raw_tasks = raw_tasks[: args.limit]
 
         sub_out = out_dir / suite
@@ -278,6 +663,12 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         "suites": arm_suites,
     }
     _save_json(out_dir / "arm_summary.json", arm_summary)
+    if not args.dry_run:
+        diag = diagnose_arm([out_dir], label=f"{args.arm}:{args.model}")
+        _save_json(out_dir / "diagnosis.json", {k: v for k, v in diag.items() if k != "_task_outcomes"})
+        (out_dir / "diagnosis.md").write_text(render_diagnosis_markdown(diag), encoding="utf-8")
+        if getattr(args, "history_jsonl", ""):
+            _append_hillclimb_history(Path(args.history_jsonl).expanduser().resolve(), diag)
     print(json.dumps({k: {mk: mv for mk, mv in v.items() if mk != "per_task"} for k, v in arm_suites.items()}, indent=2))
     return 0
 
@@ -571,8 +962,36 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--exclusions", default="", help="Optional exclusions JSON path")
     p_run.add_argument("--max-seconds", type=int, default=360, help="Per-task wall-clock timeout in seconds")
     p_run.add_argument("--limit", type=int, default=0, help="Optional cap on tasks per suite (0 = all)")
+    p_run.add_argument(
+        "--fast-pulse",
+        action="store_true",
+        help="Run a deterministic stratified fast-pulse subset (~5 tasks/suite = 30 total) for rapid hill-climbing",
+    )
+    p_run.add_argument(
+        "--pulse-per-suite",
+        type=int,
+        default=5,
+        help="Tasks per suite when --fast-pulse is enabled (default: 5 -> 30 tasks across 6 suites)",
+    )
+    p_run.add_argument(
+        "--history-jsonl",
+        default="",
+        help="Optional rolling hill-climbing JSONL log to append each completed run diagnosis to",
+    )
     p_run.add_argument("--dry-run", action="store_true", help="Print commands without executing")
     p_run.set_defaults(func=cmd_run_arm)
+
+    p_diag = sub.add_parser(
+        "diagnose",
+        help="Autopsy failure modes, token efficiency, externalization usage, and paired diffs across arm directories.",
+    )
+    p_diag.add_argument("--arm-dir", action="append", required=True, help="Completed arm directory (repeatable to merge base + tail rerun)")
+    p_diag.add_argument("--compare-to", action="append", default=[], help="Optional baseline arm directory (repeatable) for paired diff")
+    p_diag.add_argument("--label", default="", help="Label for this diagnosis report")
+    p_diag.add_argument("--out-json", default="", help="Optional path to write diagnosis.json")
+    p_diag.add_argument("--out-md", default="", help="Optional path to write diagnosis.md")
+    p_diag.add_argument("--history-jsonl", default="", help="Optional rolling hill-climbing JSONL history file")
+    p_diag.set_defaults(func=cmd_diagnose)
 
     p_sc = sub.add_parser("scorecard", help="Aggregate arm directories into scorecard.json and scorecard.md.")
     p_sc.add_argument("--cold-base", default="", help="Completed cold_base arm directory")

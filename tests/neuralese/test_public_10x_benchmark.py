@@ -389,3 +389,55 @@ def test_merge_public_10x_exclusions_preserves_other_suites_and_fails_closed(tmp
             {"bird_sql_dev": {"excluded_ids": ["x"]}},
             seed=3,
         )
+
+
+def test_fast_pulse_selection_and_diagnosis_autopsy(tmp_path: Path) -> None:
+    tasks = [
+        {"id": f"t_{i}", "taskFamily": "fam_a" if i % 2 == 0 else "fam_b"}
+        for i in range(20)
+    ]
+    p1 = eval10x.select_fast_pulse_tasks(tasks, per_suite=6)
+    p2 = eval10x.select_fast_pulse_tasks(list(reversed(tasks)), per_suite=6)
+    assert [t["id"] for t in p1] == [t["id"] for t in p2]
+    assert len(p1) == 6
+    assert {t["taskFamily"] for t in p1} == {"fam_a", "fam_b"}
+
+    assert eval10x.classify_failure_mode({"finalPassed": True}) == "passed"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 0, "initialTurns": 1}}) == "zero_token_abort"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 1000, "initialTurns": 4}, "verifierSummary": "aborted due to timeout"}) == "timeout"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 500000, "initialTurns": 35}, "verifierSummary": "exit 1"}) == "high_turn_context_rot"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 5000, "initialTurns": 3}, "verifierSummary": "Independent verifier failed (exit 1)"}) == "verifier_wrong_answer"
+
+    base_dir = tmp_path / "base_arm"
+    curr_dir = tmp_path / "curr_arm"
+    (base_dir / "bigcodebench_hard").mkdir(parents=True)
+    (curr_dir / "bigcodebench_hard").mkdir(parents=True)
+    (base_dir / "bigcodebench_hard" / "run_report.json").write_text(
+        json.dumps(
+            {
+                "results": [
+                    {"taskId": "a", "finalPassed": False, "costs": {"initialTokens": 0, "initialTurns": 1}},
+                    {"taskId": "b", "finalPassed": True, "costs": {"initialTokens": 2000, "initialTurns": 2}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (curr_dir / "bigcodebench_hard" / "run_report.json").write_text(
+        json.dumps(
+            {
+                "results": [
+                    {"taskId": "a", "finalPassed": True, "costs": {"initialTokens": 3000, "initialTurns": 3}},
+                    {"taskId": "b", "finalPassed": True, "costs": {"initialTokens": 1800, "initialTurns": 2}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    diag = eval10x.diagnose_arm([curr_dir], compare_to_dirs=[base_dir], label="test_curr")
+    assert diag["aggregates"]["overall"]["passed"] == 2
+    assert diag["comparison"]["net_delta"] == 1
+    assert diag["comparison"]["wins"] == ["bigcodebench_hard::a"]
+    assert diag["comparison"]["regressions"] == []
+    md = eval10x.render_diagnosis_markdown(diag)
+    assert "Paired Hill-Climbing Diff vs Baseline" in md
