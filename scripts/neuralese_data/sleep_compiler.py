@@ -33,6 +33,7 @@ import gc
 import glob
 import json
 import math
+import uuid
 import os
 from pathlib import Path
 import re
@@ -1880,11 +1881,15 @@ def _build_ledgered_lora_train_command(
 ) -> list[str]:
     unit_suffix = dataset_sha256[:8]
     safe_pkg = ''.join(ch if (ch.isalnum() or ch == '-') else '-' for ch in pkg.lower()).strip('-') or 'pkg'
-    unit_name = f'sleep-lora-{safe_pkg}-{unit_suffix}'
+    unit_name = f'sleep-lora-{safe_pkg}-{unit_suffix}-{uuid.uuid4().hex[:6]}'
     work_root = scratch_dir or weights_dir
     adapter_out = work_root / 'adapter'
     factors_out = work_root / 'factors'
     chains_path = work_root / 'chains_train.pkl'
+    # Size exp0_sft activation budget strictly inside the ledger budget (default GB10 56 GiB
+    # overflows a 42 GiB ledger unit and triggers SIGTERM), and skip compiler_joint during
+    # --factors-only package LoRA builds since bottleneck weights are discarded anyway (~4x faster).
+    activation_gb = round(max(8.0, min(28.0, float(budget_gb) * 0.50)), 1)
     cmd: list[str] = [
         python_bin,
         str(REPO_ROOT / 'scripts' / 'memory_ledger.py'),
@@ -1907,6 +1912,9 @@ def _build_ledgered_lora_train_command(
         str(chains_path),
         '--open-goal-mix-check',
         'off',
+        '--no-compiler-joint',
+        '--activation-gb',
+        str(activation_gb),
         '--lora-rank',
         str(lora_rank),
         '--lora-alpha',
