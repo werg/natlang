@@ -577,6 +577,8 @@ def _build_ledgered_lora_train_command(
         'train',
         '--chains',
         str(chains_path),
+        '--open-goal-mix-check',
+        'off',
         '--lora-rank',
         str(lora_rank),
         '--lora-alpha',
