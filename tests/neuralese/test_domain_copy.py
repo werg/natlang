@@ -20,7 +20,10 @@ def _make_rich_domain(root: Path, name: str = 'software-engineering') -> Path:
     (src / '.natlang' / 'kb').mkdir(parents=True)
     (src / 'natlang.json').write_text(json.dumps({'name': name}) + '\n', encoding='utf-8')
     entries = [{'id': f'kb_{i}', 'text': f'lesson {i}'} for i in range(10)]
-    (src / '.natlang' / 'kb' / 'store.json').write_text(json.dumps({'entries': entries}), encoding='utf-8')
+    (src / '.natlang' / 'kb' / 'store.json').write_text(
+        json.dumps({'schema': 'natlang.project-kb/1', 'updatedAt': '2026-12-20T00:00:00.000Z', 'entries': entries}),
+        encoding='utf-8',
+    )
     (src / '.natlang' / 'exclusions.json').write_text('{"excludedIds": ["held_1"]}\n', encoding='utf-8')
     (src / '.natlang' / 'meta-bank').mkdir(parents=True)
     (src / '.natlang' / 'meta-bank' / 'shared_basis_fp32.safetensors').write_bytes(b'basis')
@@ -118,7 +121,9 @@ def test_parallel_arenas_init_discovery_and_round_robin_partition(tmp_path: Path
     for sib in arenas[1:]:
         assert (sib / 'natlang.json').is_file()
         assert list((sib / 'packages').iterdir()) == []
-        assert json.loads((sib / '.natlang' / 'kb' / 'store.json').read_text(encoding='utf-8'))['entries'] == []
+        kb_obj = json.loads((sib / '.natlang' / 'kb' / 'store.json').read_text(encoding='utf-8'))
+        assert kb_obj['schema'] == 'natlang.project-kb/1'
+        assert kb_obj['entries'] == []
         assert 'held_1' in (sib / '.natlang' / 'exclusions.json').read_text(encoding='utf-8')
 
     pool = resolve_arena_domain_pool(primary, arenas_root=arenas_root)

@@ -285,7 +285,18 @@ def init_parallel_arenas(
                 shutil.copy2(primary_excl, adir / '.natlang' / 'exclusions.json')
             store_path = adir / '.natlang' / 'kb' / 'store.json'
             if not store_path.is_file():
-                store_path.write_text('{"entries": []}\n', encoding='utf-8')
+                store_path.write_text(
+                    json.dumps(
+                        {
+                            'schema': 'natlang.project-kb/1',
+                            'updatedAt': '2026-12-20T00:00:00.000Z',
+                            'entries': [],
+                        },
+                        indent=2,
+                    )
+                    + '\n',
+                    encoding='utf-8',
+                )
             meta_path = adir / '.natlang' / 'arena.json'
             meta_path.write_text(
                 json.dumps(
