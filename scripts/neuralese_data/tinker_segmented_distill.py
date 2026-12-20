@@ -677,6 +677,10 @@ def run_segmented_distill_loop(
         if not old_path or rest_client is None:
             return
         try:
+            from tinker_natlang import load_protected_tinker_checkpoints
+
+            if old_path in load_protected_tinker_checkpoints():
+                return
             fut = rest_client.delete_checkpoint_from_tinker_path(old_path)
             _await_result(fut, 60.0)
         except Exception:

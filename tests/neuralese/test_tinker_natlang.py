@@ -372,6 +372,24 @@ def test_prune_old_checkpoints_keeps_newest():
     assert history == ['tinker://r/w/3']
 
 
+def test_prune_old_checkpoints_skips_protected_paths(tmp_path, monkeypatch):
+    deleted: list[str] = []
+
+    class _FakeRC:
+        def delete_checkpoint_from_tinker_path(self, path: str):
+            deleted.append(path)
+            return _FakeFuture(None)
+
+    pin_file = tmp_path / 'protected.json'
+    pin_file.write_text(json.dumps({'checkpoints': ['tinker://r/w/2']}), encoding='utf-8')
+    monkeypatch.setenv('NATLANG_PROTECTED_TINKER_CHECKPOINTS', str(pin_file))
+    history = ['tinker://r/w/1', 'tinker://r/w/2', 'tinker://r/w/3']
+    out = tn._prune_old_checkpoints(_FakeRC(), history, keep=1)
+    assert out == ['tinker://r/w/1']
+    assert deleted == ['tinker://r/w/1']
+    assert history == ['tinker://r/w/2', 'tinker://r/w/3']
+
+
 def test_publish_recovery_pointer_retains_milestone_samplers_separately(tmp_path):
     deleted: list[str] = []
 

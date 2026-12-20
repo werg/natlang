@@ -994,17 +994,43 @@ def iter_shuffled_rows(
     yield from buf
 
 
+def load_protected_tinker_checkpoints(path: str | os.PathLike[str] | None = None) -> set[str]:
+    """Load Tinker checkpoint paths pinned against automatic pruning (e.g. promoted live-served weights)."""
+    env_override = os.environ.get('NATLANG_PROTECTED_TINKER_CHECKPOINTS')
+    cfg_path = Path(path) if path is not None else (
+        Path(env_override) if env_override else (Path.home() / '.config' / 'natlang' / 'protected-tinker-checkpoints.json')
+    )
+    if not cfg_path.is_file():
+        return set()
+    try:
+        raw = json.loads(cfg_path.read_text(encoding='utf-8'))
+    except Exception:
+        return set()
+    items = raw.get('checkpoints', []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    return {str(x).strip() for x in items if isinstance(x, str) and str(x).strip()}
+
+
 def _prune_old_checkpoints(
     rest_client: Any,
     history: list[str],
     keep: int,
+    *,
+    protected: Iterable[str] | None = None,
 ) -> list[str]:
-    """Delete oldest Tinker checkpoint paths in ``history`` beyond ``keep`` (returns deleted paths)."""
+    """Delete oldest unprotected Tinker checkpoint paths in ``history`` beyond ``keep`` (returns deleted paths)."""
     if keep < 0 or len(history) <= keep:
         return []
+    pinned = load_protected_tinker_checkpoints()
+    if protected is not None:
+        pinned.update(str(p).strip() for p in protected if p)
     deleted: list[str] = []
-    while len(history) > keep:
-        old_path = history.pop(0)
+    idx = 0
+    while len(history) > keep and idx < len(history) - keep:
+        cand = history[idx]
+        if cand in pinned:
+            idx += 1
+            continue
+        old_path = history.pop(idx)
         try:
             fut = rest_client.delete_checkpoint_from_tinker_path(old_path)
             await_tinker_future(fut, timeout_s=60.0, op_name='delete_checkpoint')
