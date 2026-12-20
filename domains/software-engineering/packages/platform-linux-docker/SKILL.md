@@ -11,3 +11,14 @@
 9. Diagnose the earliest causal failure. Missing directories/files explain cascading content-test failures; pytest cache warnings do not. Distinguish tool parse failures from command exit failures and application validation failures. Change the failing action before retrying; run verification only after a successful repair.
 10. Before completion, independently check each required path, nonempty content where required, executable bits, syntax, and representative behavior. When summaries contradict tool results, trust the tool results. Report only effects observed in successful tool results; an empty action trace is not evidence that work was performed.
 11. When writes succeed but content checks fail, inspect the final literal file bytes and map each assertion to its required construct. Readback alone is not validation. Honor explicitly required flags and methods per artifact; functional alternatives are not substitutes. Repair only the implicated artifacts, then run a targeted syntax/content check before another rewrite. If the same failure persists, stop the write/read loop and report the unresolved check and evidence; do not infer missing file contents from byte counts.
+
+## Graduated Experience
+
+<!-- kb:kb_8503ede960c5 -->
+- **[pkg:platform-linux-docker | lift=0.32]** Match each write destination to the requested output path, not an inspected input file. Preserve input evidence. Create parent directories, write files, validate syntax, then set required permissions and execute. For scripts use sh -n or bash -n according to the shebang. Test real inputs and confirm that the script itself produces required outputs; do not hide failures with external workarounds.
+
+<!-- kb:kb_fd067a9f2a32 -->
+- **[pkg:platform-linux-docker | lift=0.44]** 32-bit ELF ENOENT on 64-bit Linux: inspect the input binary with file and readelf -l; test the requested PT_INTERP path (often /lib/ld-linux.so.2). Missing loader needs compatibility libc, not a symlink to a 64-bit loader. On Debian/Ubuntu, enable i386 with dpkg --add-architecture i386, apt-get update, apt-get install libc6:i386; check the loader afterward. Use ldd only on trusted binaries; missing loader can yield "not a dynamic executable".
+
+<!-- kb:kb_0df05d2fc3f7 -->
+- **[pkg:platform-linux-docker | lift=0.50]** Linux environment names: distinguish portable POSIX utility names (uppercase letters, digits, underscore; not digit-first), shell identifiers ([A-Za-z_][A-Za-z0-9_]*), and Linux name=value entries (no NUL; name cannot contain =). Dots fail Bash assignment/export but env 'com.example.property=value' java ... can pass them. Java -Dcom.example.property=value sets a system property, not System.getenv(). Test expected rejections without aborting the script.
