@@ -4940,9 +4940,12 @@ def run_evolve_swe_group(
     gdir.mkdir(parents=True, exist_ok=True)
 
     domain_src = Path(evolve_domain)
-    explicit_custom_domain = (str(evolve_domain) != DEFAULT_EVOLVE_DOMAIN)
     if not domain_src.is_absolute():
         domain_src = (REPO / domain_src).resolve()
+    else:
+        domain_src = domain_src.resolve()
+    default_domain_resolved = (REPO / DEFAULT_EVOLVE_DOMAIN).resolve()
+    explicit_custom_domain = (domain_src != default_domain_resolved)
     raw_task_sp = task_row.get('evolve_spec') if isinstance(task_row.get('evolve_spec'), Mapping) else task_row
     raw_task_domain = str(raw_task_sp.get('domain') or '').strip()
     if raw_task_domain and (not explicit_custom_domain or not domain_src.is_dir()):
