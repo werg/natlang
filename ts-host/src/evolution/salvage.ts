@@ -30,6 +30,7 @@ import {
   type ArchitectTrajectoryRecord,
 } from './exporter.js';
 import { createTaskEnvironment, type DomainExecutorFn, type DomainTaskSpec } from './loop.js';
+import { copyDomainForCandidate } from './domain-copy.js';
 
 export type SalvageTaskResult = {
   taskId: string;
@@ -573,13 +574,7 @@ export async function salvageRejectedArchitectRuns(options: {
     }
 
     const candidateRoot = mkdtempSync(join(tmpdir(), 'natlang-salvage-domain-'));
-    cpSync(domainRoot, candidateRoot, {
-      recursive: true,
-      filter: (p) => {
-        const rel = relative(domainRoot, p).split(sep).join('/');
-        return rel !== '.git' && !rel.startsWith('.git/') && rel !== 'node_modules' && !rel.startsWith('node_modules/');
-      },
-    });
+    copyDomainForCandidate(domainRoot, candidateRoot);
 
     try {
       const recon = await reconstructCandidateFromArchitectRecord(rec, candidateRoot);

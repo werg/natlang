@@ -4736,14 +4736,9 @@ def extract_evolve_exact_id_turns(
 
 def _copy_isolated_evolve_domain(domain_src: Path, dst_dir: Path) -> Path:
     """Create a fresh per-attempt copy of the domain directory so concurrent rollouts never race on ``.natlang/``."""
-    if not domain_src.is_dir():
-        return domain_src
-    shutil.copytree(
-        domain_src,
-        dst_dir,
-        ignore=shutil.ignore_patterns('.git', 'node_modules', 'dist', 'package_train_episodes.jsonl', 'chains_train.pkl', '*.jsonl.tmp'),
-    )
-    return dst_dir
+    from natlang_neuralese.common.domain_copy import copy_domain_for_ephemeral_run
+
+    return copy_domain_for_ephemeral_run(domain_src, dst_dir, include_adaptation=True)
 
 
 def _read_evolve_jsonl_rows(export_dir: Path, filename: str, task_id: str | None = None) -> list[dict[str, Any]]:

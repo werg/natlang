@@ -50,6 +50,7 @@ import {
   type WeakCapabilitySummary,
 } from '../package/domain-packages.js';
 import { withMilestoneCollector, type MilestoneEvent } from '../runtime/milestones.js';
+import { copyDomainForCandidate } from './domain-copy.js';
 import { evaluateRubric, type RubricEvaluation, type RubricSpec } from '../rubric/index.js';
 import {
   FourChannelExporter,
@@ -913,13 +914,7 @@ export async function runLivingEvolutionStep(options: {
         initialTraceLower.includes('temporary failure in name resolution'));
     if (!initialPassed && elig.canLearn && options.architect && !isEnvironmentBlocked && !initialInfraFailure) {
       const candidateDomainRoot = mkdtempSync(join(tmpdir(), 'natlang-candidate-domain-'));
-      cpSync(domainRoot, candidateDomainRoot, {
-        recursive: true,
-        filter: (p) => {
-          const rel = relative(domainRoot, p).split(sep).join('/');
-          return rel !== '.git' && !rel.startsWith('.git/') && rel !== 'node_modules' && !rel.startsWith('node_modules/');
-        },
-      });
+      copyDomainForCandidate(domainRoot, candidateDomainRoot);
 
       const collectAddedKbRecords = (changedFiles: readonly string[]): ProjectKbEntry[] => {
         const added: ProjectKbEntry[] = [];
@@ -1401,7 +1396,7 @@ export async function runLivingEvolutionStep(options: {
               let snapDir: string | undefined;
               if (!isLocalRepair && changedFiles.length > 0) {
                 snapDir = mkdtempSync(join(tmpdir(), 'natlang-pareto-cand-'));
-                cpSync(candidateDomainRoot, snapDir, { recursive: true });
+                copyDomainForCandidate(candidateDomainRoot, snapDir);
                 paretoSnapshotDirs.push(snapDir);
               }
               paretoCandidates.push({
@@ -1619,13 +1614,7 @@ export async function runLivingEvolutionStep(options: {
             const latestCand = paretoCandidates[paretoCandidates.length - 1];
             if (latestCand && latestCand.passed && latestCand.quality >= 1 && latestCand.servingCostMultiplier <= 1) break;
             rmSync(candidateDomainRoot, { recursive: true, force: true });
-            cpSync(domainRoot, candidateDomainRoot, {
-              recursive: true,
-              filter: (p) => {
-                const rel = relative(domainRoot, p).split(sep).join('/');
-                return rel !== '.git' && !rel.startsWith('.git/') && rel !== 'node_modules' && !rel.startsWith('node_modules/');
-              },
-            });
+            copyDomainForCandidate(domainRoot, candidateDomainRoot);
             previousRoundFeedback =
               `Pareto exploration: round ${round} reached quality=${effectiveAfterScore.toFixed(3)} with servingCost=${(latestCand?.servingCostMultiplier ?? 1).toFixed(2)}x. ` +
               `Propose a cleaner or more compact alternative (e.g. crisp TS helper or concise scoped KB lesson) targeting higher quality or lower serving tokens.`;
@@ -2016,13 +2005,7 @@ export async function runArchitecturalConsolidation(options: {
   const weakCapabilities = domainMemory.rankWeakCapabilities();
 
   const candidateDomainRoot = mkdtempSync(join(tmpdir(), 'natlang-consolidate-'));
-  cpSync(root, candidateDomainRoot, {
-    recursive: true,
-    filter: (p) => {
-      const rel = relative(root, p).split(sep).join('/');
-      return rel !== '.git' && !rel.startsWith('.git/') && rel !== 'node_modules' && !rel.startsWith('node_modules/');
-    },
-  });
+  copyDomainForCandidate(root, candidateDomainRoot);
 
   try {
     const res = await options.consolidator({

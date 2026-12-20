@@ -87,20 +87,22 @@ def _prepare_work_domain(
     src_domain = domains_dir / domain_name
     if not src_domain.is_dir():
         raise FileNotFoundError(f"Living domain directory not found: {src_domain}")
-    shutil.copytree(
-        src_domain,
-        work_domain,
-        ignore=shutil.ignore_patterns("package_train_episodes.jsonl", "chains_train.pkl", "*.jsonl.tmp"),
-    )
+    from natlang_neuralese.common.domain_copy import copy_domain_for_ephemeral_run
+
+    copy_domain_for_ephemeral_run(src_domain, work_domain, include_adaptation=not strip_adaptation)
     if strip_adaptation:
-        for sub in ("weights", "compiled", "hkb"):
+        for sub in ("weights", "compiled", "hkb", "meta-bank"):
             target = work_domain / ".natlang" / sub
-            if target.exists():
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.exists():
                 shutil.rmtree(target)
         for pkg_dir in (work_domain / "packages").glob("*"):
-            for sub in ("weights", "compiled", "hkb"):
+            for sub in ("weights", "compiled", "hkb", "meta-bank"):
                 target = pkg_dir / ".natlang" / sub
-                if target.exists():
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                elif target.exists():
                     shutil.rmtree(target)
 
 

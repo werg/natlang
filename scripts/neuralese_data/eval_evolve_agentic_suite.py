@@ -388,9 +388,9 @@ def main() -> None:
         def _run_swe(tag: str, strip_kb: bool) -> dict[str, Any]:
             sub_dir = out_dir / f"swe_{tag}"
             dom_dir = sub_dir / "domain"
-            if dom_dir.exists():
-                shutil.rmtree(dom_dir)
-            shutil.copytree(args.domain, dom_dir)
+            from natlang_neuralese.common.domain_copy import copy_domain_for_ephemeral_run
+
+            copy_domain_for_ephemeral_run(Path(args.domain), dom_dir, include_adaptation=True)
             if strip_kb:
                 kb_dir = dom_dir / ".natlang" / "kb"
                 if kb_dir.exists():

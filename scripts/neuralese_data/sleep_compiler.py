@@ -2446,6 +2446,17 @@ def run_sleep_compile(
                         ) from exc
                     status = 'trained'
                     trained_count_out = verified_count
+                    # Reclaim bulky per-package training scratch (`adapter/`, `chains_train.pkl`, `factors/`)
+                    # immediately after the `.nnt` release is atomically persisted so multi-package passes
+                    # stay bounded on NVMe disk.
+                    for scratch_item in (pkg_work_dir / 'adapter', pkg_work_dir / 'factors', chains_path):
+                        try:
+                            if scratch_item.is_dir():
+                                shutil.rmtree(scratch_item, ignore_errors=True)
+                            elif scratch_item.is_file():
+                                scratch_item.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 else:
                     # Never overwrite an existing servable `manifest.json` during dry-run or dataset prep;
                     # record Sleep Compiler bookkeeping solely in `sleep_state.json`.

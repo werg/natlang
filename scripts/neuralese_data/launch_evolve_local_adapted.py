@@ -411,14 +411,10 @@ def build_evolve_command(
 
 
 def copy_domain_for_run(src_domain: Path, dst_domain: Path) -> None:
-    """Copy a living domain directory into a run scratch workspace, excluding heavy training scratch files."""
-    if dst_domain.exists():
-        shutil.rmtree(dst_domain)
-    shutil.copytree(
-        src_domain,
-        dst_domain,
-        ignore=shutil.ignore_patterns(*COPYTREE_IGNORE_PATTERNS),
-    )
+    """Copy a living domain directory into a run scratch workspace, symlinking heavy read-only adaptation weights."""
+    from natlang_neuralese.common.domain_copy import copy_domain_for_ephemeral_run
+
+    copy_domain_for_ephemeral_run(src_domain, dst_domain, include_adaptation=True)
 
 
 def wait_for_health(url: str, timeout_s: int = 240) -> None:
