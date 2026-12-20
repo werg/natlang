@@ -461,3 +461,197 @@ def test_evolve_seesaw_driver_phase_a_b_c_plan_and_auto_discovery(
     skipped = {s["phase"]: s["reason"] for s in plan_opt_out["skipped_phases"]}
     assert skipped["B_variational_kb_rl"] == "opted_out"
     assert skipped["C_inkling_kb_steering"] == "opted_out"
+
+
+# --------------------------------------------------------------------------- Adversarial Audit Regression Tests
+
+
+def test_t3_kb_loads_readonly_without_admission_rows_and_fails_closed_on_excluded_ids(tmp_path: Path) -> None:
+    """load_t3_kb_and_projector opens a clean domain HKB overlay read-only without kb_admission_rows
+    and strictly refuses KBs containing task IDs from domain exclusions.json or public-10x exclusions."""
+    from natlang_neuralese.compiler.hkb_bridge import ExperienceEntry, HeldAdmission, ScopedExperienceKB
+    from natlang_neuralese.compiler.t3_server import load_t3_kb_and_projector
+
+    domain = tmp_path / "domains" / "demo"
+    hkb_dir = domain / ".natlang" / "hkb"
+    hkb_dir.mkdir(parents=True)
+    excl_path = domain / ".natlang" / "exclusions.json"
+    excl_path.write_text(json.dumps({"excludedIds": ["domain_held_task_99"]}) + "\n", encoding="utf-8")
+
+    # 1. Clean KB with only non-excluded train task ID -> loads cleanly without kb_admission_rows!
+    clean_kb_path = hkb_dir / "hkb_overlay.sqlite"
+    clean_adm = HeldAdmission(known=frozenset({"train_task_1"}), excluded=frozenset())
+    with ScopedExperienceKB(clean_kb_path, admission=clean_adm, key_dim=8, value_dim=16) as kb:
+        kb.add(ExperienceEntry(
+            record_id="r1",
+            scope="domain:demo",
+            key=torch.ones(8),
+            value=torch.ones(16),
+            text="Check exit codes.",
+            task_ids=("train_task_1",),
+        ))
+
+    loaded_kb, loaded_nqp = load_t3_kb_and_projector(
+        scoped_kb_path=clean_kb_path,
+        kb_admission_rows=None,
+        key_dim=8,
+        value_dim=16,
+    )
+    assert loaded_kb is not None and loaded_nqp is None
+    try:
+        assert len(loaded_kb) == 1
+    finally:
+        loaded_kb.close()
+
+    # 2. KB containing a domain-excluded task ID -> MUST fail closed with ValueError!
+    bad_kb_path = hkb_dir / "hkb_contaminated.sqlite"
+    permissive = HeldAdmission(known=frozenset({"domain_held_task_99"}), excluded=frozenset())
+    with ScopedExperienceKB(bad_kb_path, admission=permissive, key_dim=8, value_dim=16) as kb:
+        kb.add(ExperienceEntry(
+            record_id="r_bad",
+            scope="domain:demo",
+            key=torch.ones(8),
+            value=torch.ones(16),
+            text="Contaminated.",
+            task_ids=("domain_held_task_99",),
+        ))
+    with pytest.raises(ValueError, match="domain_held_task_99"):
+        load_t3_kb_and_projector(
+            scoped_kb_path=bad_kb_path,
+            kb_admission_rows=None,
+            key_dim=8,
+            value_dim=16,
+        )
+
+    # 3. KB containing a public-10x-benchmark-exclusions.json ID -> MUST fail closed with ValueError!
+    pub_excl = json.loads((REPO_ROOT / "training" / "public-10x-benchmark-exclusions.json").read_text(encoding="utf-8"))
+    pub_id = str(pub_excl["excludedIds"][0])
+    pub_kb_path = hkb_dir / "hkb_pub_contaminated.sqlite"
+    permissive_pub = HeldAdmission(known=frozenset({pub_id}), excluded=frozenset())
+    with ScopedExperienceKB(pub_kb_path, admission=permissive_pub, key_dim=8, value_dim=16) as kb:
+        kb.add(ExperienceEntry(
+            record_id="r_pub",
+            scope="domain:demo",
+            key=torch.ones(8),
+            value=torch.ones(16),
+            text="Leaked public benchmark.",
+            task_ids=(pub_id,),
+        ))
+    with pytest.raises(ValueError, match="held or shares a held"):
+        load_t3_kb_and_projector(
+            scoped_kb_path=pub_kb_path,
+            kb_admission_rows=None,
+            key_dim=8,
+            value_dim=16,
+        )
+
+
+def test_launch_evolve_auto_discovers_hyphen_decision_head_ambitious_wave_posmem_and_auto_kb_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """launch_evolve_local_adapted defaults --t3-kb-index to 'auto', discovers ckpt_dir/decision-head/
+    (hyphenated, written by exp0_sft.py), and discovers ambitious-wave*/seesaw-posmem/posmem."""
+    nvme = tmp_path / "nvme"
+    pm_dir = nvme / "ambitious-wave-3" / "seesaw-posmem" / "posmem"
+    pm_dir.mkdir(parents=True)
+    (pm_dir / "position-memory.pt").write_bytes(b"pm")
+
+    ckpt_dir = tmp_path / "exp0-run"
+    dh_dir = ckpt_dir / "decision-head"
+    dh_dir.mkdir(parents=True)
+    ckpt = ckpt_dir / "checkpoint.pt"
+    ckpt.write_bytes(b"ckpt")
+    dh_json = dh_dir / "decision_head.json"
+    dh_json.write_text('{"adapter":"dh"}\n', encoding="utf-8")
+
+    dom = tmp_path / "dom"
+    dom.mkdir(parents=True)
+    monkeypatch.setenv("NATLANG_DATA_NVME", str(nvme))
+
+    discovered = launch_evolve_local_adapted.auto_discover_adaptation_artifacts(dom, ckpt)
+    assert discovered["decision_head"] == dh_json
+    assert discovered["position_memory_dir"] == pm_dir
+
+    parser = launch_evolve_local_adapted.build_parser()
+    parsed = parser.parse_args([
+        "--domain-dir", str(dom),
+        "--tasks", str(tmp_path / "tasks.jsonl"),
+        "--out-dir", str(tmp_path / "out"),
+        "--checkpoint", str(ckpt),
+        "--checkpoint-sha256", "a" * 64,
+        "--base", str(tmp_path / "base"),
+    ])
+    assert parsed.t3_kb_index == "auto"
+    parsed_explicit = parser.parse_args([
+        "--domain-dir", str(dom),
+        "--tasks", str(tmp_path / "tasks.jsonl"),
+        "--out-dir", str(tmp_path / "out"),
+        "--checkpoint", str(ckpt),
+        "--checkpoint-sha256", "a" * 64,
+        "--base", str(tmp_path / "base"),
+        "--t3-kb-index", "auto",
+    ])
+    assert parsed_explicit.t3_kb_index == "auto"
+
+
+def test_serve_native_checkpoint_auto_switches_sglang_to_native_when_posmem_active(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When --position-memory-dir is active and --engine is sglang or auto, resolve_effective_engine
+    auto-switches to --engine native when the SGLang fork lacks NATLANG_POSITION_MEMORY, and keeps
+    --engine sglang when the fork advertises NATLANG_POSITION_MEMORY."""
+    parser = serve_native_checkpoint.build_parser()
+    base_argv = ["--checkpoint", str(tmp_path / "ckpt.pt"), "--checkpoint-sha256", "a" * 64]
+
+    # Case 1: fork lacks NATLANG_POSITION_MEMORY -> auto-switches to native with warning.
+    monkeypatch.setattr(serve_native_checkpoint, "_sglang_fork_supports_position_memory", lambda _args: False)
+    args_sglang = parser.parse_args([
+        *base_argv, "--engine", "sglang", "--position-memory-dir", str(tmp_path / "posmem"),
+    ])
+    eff = serve_native_checkpoint.resolve_effective_engine(args_sglang)
+    assert eff == "native"
+    assert args_sglang.engine == "native"
+    err_out = capsys.readouterr().err
+    assert "position_memory_engine_auto_switch" in err_out
+
+    args_auto = parser.parse_args([
+        *base_argv, "--engine", "auto", "--position-memory-dir", str(tmp_path / "posmem"),
+    ])
+    assert serve_native_checkpoint.resolve_effective_engine(args_auto) == "native"
+    assert args_auto.engine == "native"
+    assert "position_memory_engine_auto_switch" in capsys.readouterr().err
+
+    # Case 2: fork advertises NATLANG_POSITION_MEMORY -> keeps sglang with no warning.
+    monkeypatch.setattr(serve_native_checkpoint, "_sglang_fork_supports_position_memory", lambda _args: True)
+    args_sglang_pm = parser.parse_args([
+        *base_argv, "--engine", "sglang", "--position-memory-dir", str(tmp_path / "posmem"),
+    ])
+    assert serve_native_checkpoint.resolve_effective_engine(args_sglang_pm) == "sglang"
+    assert args_sglang_pm.engine == "sglang"
+    assert capsys.readouterr().err == ""
+
+    # Without position_memory_dir, --engine sglang remains sglang with no warning.
+    args_plain_sglang = parser.parse_args([*base_argv, "--engine", "sglang"])
+    assert serve_native_checkpoint.resolve_effective_engine(args_plain_sglang) == "sglang"
+    assert args_plain_sglang.engine == "sglang"
+    assert capsys.readouterr().err == ""
+
+
+def test_natlang_pipeline_validates_dispatch_target_exists_on_disk(tmp_path: Path) -> None:
+    """natlang_pipeline._collect_manifest_paths includes dispatch.target for node/python/shell runners."""
+    import natlang_pipeline as np_cli
+
+    # Real manifest passes check and points to ts-host/dist/cli/main.js
+    manifest = np_cli.load_manifest(REPO_ROOT)
+    assert manifest["pillars"]["living_codebase_evolve"]["dispatch"]["target"] == "ts-host/dist/cli/main.js"
+    assert manifest["pillars"]["call_graph_fusion"]["dispatch"]["target"] == "ts-host/dist/cli/main.js"
+    assert np_cli.validate_production_wiring(REPO_ROOT) == []
+
+    # Synthetic pillar with missing dispatch.target is caught by _collect_manifest_paths
+    for runner_key in ("runner", "kind"):
+        for kind in ("node", "python", "shell"):
+            refs = np_cli._collect_manifest_paths({
+                "entrypoint": "scripts/natlang_pipeline.py",
+                "dispatch": {runner_key: kind, "target": "ts-host/dist/does-not-exist.js"},
+            })
+            assert "ts-host/dist/does-not-exist.js" in refs

@@ -20,10 +20,15 @@ import argparse
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in (
@@ -352,6 +357,589 @@ def export_evolve_posmem_splits(
     return summary
 
 
+def _resolve_exclusions(
+    manifests: Sequence[str] | None = None,
+    extra_exclusions: Sequence[Path] | None = None,
+    excluded: set[str] | None = None,
+) -> tuple[set[str], list[str]]:
+    if excluded is not None:
+        return set(excluded), ["explicit"]
+    excl, sources = load_held_exclusions(list(manifests) if manifests else None)
+    excl |= _load_extra_exclusions([Path(p) for p in (extra_exclusions or ())])
+    return excl, sources
+
+
+def _record_is_excluded(rec: dict[str, Any], excluded: set[str]) -> bool:
+    split = rec.get("split")
+    norm_split = str(split).strip().lower() if split is not None else ""
+    if norm_split and norm_split != "train":
+        return True
+    for key in ("taskId", "task_id", "id", "sourceGroup", "source_group", "taskFamily", "task_family"):
+        val = rec.get(key)
+        if val and str(val) in excluded:
+            return True
+    for key in ("taskIds", "task_ids", "sourceGroups", "source_groups"):
+        vals = rec.get(key) or ()
+        if any(str(v) in excluded for v in vals if v):
+            return True
+    return False
+
+
+def _load_sqlite_kb_records(kb_path: Path) -> tuple[int, int, dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Read `(key_dim, value_dim, by_record_id, by_scope)` read-only from a `ScopedExperienceKB` SQLite DB."""
+    con = sqlite3.connect(f"file:{kb_path.resolve()}?mode=ro", uri=True)
+    try:
+        meta = dict(con.execute("SELECT k, v FROM meta").fetchall())
+        key_dim = int(meta.get("key_dim", 128))
+        value_dim = int(meta.get("value_dim", 256))
+        by_record_id: dict[str, list[dict[str, Any]]] = {}
+        by_scope: dict[str, list[dict[str, Any]]] = {}
+        for _row_id, scope, k_blob, v_blob, raw_meta in con.execute(
+            "SELECT id, scope, key, value, metadata FROM records ORDER BY id"
+        ):
+            try:
+                mobj = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
+            except Exception:
+                mobj = {}
+            exp = mobj.get("natlang_experience") if isinstance(mobj.get("natlang_experience"), dict) else mobj
+            rid = str(exp.get("record_id") or "")
+            if not rid:
+                continue
+            k_arr = np.frombuffer(k_blob, dtype="<f4").copy()
+            v_arr = np.frombuffer(v_blob, dtype="<f4").copy()
+            if k_arr.size != key_dim or v_arr.size != value_dim:
+                continue
+            item = {
+                "record_id": rid,
+                "scope": str(scope),
+                "key": torch.from_numpy(k_arr),
+                "value": torch.from_numpy(v_arr),
+                "text": str(exp.get("text") or ""),
+                "task_ids": [str(t) for t in (mobj.get("hkb_task_ids") or ()) if t],
+            }
+            by_record_id.setdefault(rid, []).append(item)
+            by_scope.setdefault(str(scope), []).append(item)
+        return key_dim, value_dim, by_record_id, by_scope
+    finally:
+        con.close()
+
+
+def export_variational_kb_rollouts(
+    run_dirs: Sequence[Path],
+    kb_path: Path,
+    out_path: Path,
+    *,
+    manifests: Sequence[str] | None = None,
+    extra_exclusions: Sequence[Path] | None = None,
+    excluded: set[str] | None = None,
+    retrieval_temperature: float = 0.25,
+) -> dict[str, Any]:
+    """Harvest verified `student_train` KB retrieval rollouts from `run_dirs` against `hkb_overlay.sqlite`.
+
+    Emits exact Plackett-Luce retrieval rollout rows (`scope`, `split: 'student_train'`, `record_id`,
+    `task_id`, `group`, `reward`, `z_sample`, `query_key`, `candidate_keys`, `retrieved_indices`,
+    `entry_candidate_idx`, `entry_ids`, `old_ret_log_p`, `retrieval_temperature`) accepted directly by
+    `train_kb_only_rl.py`, with fail-closed held/source-group exclusion.
+    """
+    from natlang_neuralese.compiler.kb_overlay import default_deterministic_text_encoder
+    from natlang_neuralese.compiler.variational_kb import plackett_luce_log_prob
+
+    kb_file = Path(kb_path).resolve()
+    dest = Path(out_path).resolve()
+    if not kb_file.is_file():
+        return {"out_path": str(dest), "rows": 0, "dropped_excluded": 0, "reason": "kb_missing"}
+
+    excl, excl_sources = _resolve_exclusions(manifests, extra_exclusions, excluded)
+    key_dim, value_dim, by_rid, by_scope = _load_sqlite_kb_records(kb_file)
+    if not by_rid:
+        return {"out_path": str(dest), "rows": 0, "dropped_excluded": 0, "reason": "kb_empty"}
+
+    encoder = default_deterministic_text_encoder(key_dim=key_dim, value_dim=value_dim)
+    dropped_excluded = 0
+    raw_episodes: list[dict[str, Any]] = []
+    attempts_per_task: dict[str, int] = {}
+
+    for rdir in run_dirs:
+        rp = Path(rdir).resolve()
+        exec_candidates = [
+            rp / "exports" / "executor_trajectories.jsonl",
+            rp / "executor_trajectories.jsonl",
+            rp / "converted" / "executor_rollouts.jsonl",
+            rp / "executor_rollouts.jsonl",
+        ]
+        exec_path = next((p for p in exec_candidates if p.is_file()), None)
+        if exec_path is None:
+            continue
+        with exec_path.open("r", encoding="utf-8", newline="\n") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if _record_is_excluded(rec, excl):
+                    dropped_excluded += 1
+                    continue
+                prov = rec.get("provenance") if isinstance(rec.get("provenance"), dict) else {}
+                ret_ids = [
+                    str(x) for x in (
+                        rec.get("retrievedKbIds")
+                        or rec.get("retrieved_kb_ids")
+                        or prov.get("retrievedKbIds")
+                        or ()
+                    ) if x
+                ]
+                app_ids = [
+                    str(x) for x in (
+                        rec.get("appliedKbIds")
+                        or rec.get("applied_kb_ids")
+                        or rec.get("appliedKbRecordIds")
+                        or rec.get("applied_kb_record_ids")
+                        or prov.get("appliedKbIds")
+                        or ()
+                    ) if x
+                ]
+                if not ret_ids and not app_ids:
+                    continue
+                tid = str(rec.get("taskId") or rec.get("task_id") or "").strip()
+                if not tid:
+                    continue
+                attempts_per_task[tid] = attempts_per_task.get(tid, 0) + 1
+                raw_episodes.append({
+                    "rec": rec,
+                    "task_id": tid,
+                    "retrieved_ids": ret_ids,
+                    "applied_ids": app_ids,
+                })
+
+    rows: list[dict[str, Any]] = []
+    seen_rollouts: set[tuple[str, str, str]] = set()
+    temp = max(1e-4, float(retrieval_temperature))
+
+    for ep in raw_episodes:
+        rec = ep["rec"]
+        tid = ep["task_id"]
+        aid = str(rec.get("attemptId") or rec.get("episode_id") or f"{tid}:{len(rows)}")
+        passed = bool(rec.get("passed"))
+        raw_rew = rec.get("reward")
+        reward = float(raw_rew) if isinstance(raw_rew, (int, float)) and not isinstance(raw_rew, bool) else (1.0 if passed else 0.0)
+        pkgs = [str(p) for p in (rec.get("mountedPackages") or rec.get("mounted_packages") or ()) if p]
+        preferred_scopes = [f"pkg:{p}" for p in pkgs] + [f"domain:{rec.get('domain') or 'software-engineering'}"]
+
+        def _pick_entry(rid: str) -> dict[str, Any] | None:
+            cands = by_rid.get(rid)
+            if not cands:
+                return None
+            for sc in preferred_scopes:
+                for c in cands:
+                    if c["scope"] == sc:
+                        return c
+            return cands[0]
+
+        ordered_ids = list(dict.fromkeys([*ep["applied_ids"], *ep["retrieved_ids"]]))
+        matched_entries: list[dict[str, Any]] = []
+        matched_set: set[tuple[str, str]] = set()
+        for rid in ordered_ids:
+            ent = _pick_entry(rid)
+            if ent is not None and (ent["scope"], ent["record_id"]) not in matched_set:
+                matched_entries.append(ent)
+                matched_set.add((ent["scope"], ent["record_id"]))
+        if not matched_entries:
+            continue
+
+        applied_set = set(ep["applied_ids"]) if ep["applied_ids"] else {e["record_id"] for e in matched_entries}
+        chosen_entries = [e for e in matched_entries if e["record_id"] in applied_set] or matched_entries
+
+        # Ensure >= 2 candidates in pool so Plackett-Luce retrieval log-probs have real contrastive signal.
+        pool_entries = list(matched_entries)
+        primary_scope = chosen_entries[0]["scope"]
+        if len(pool_entries) < len(chosen_entries) + 2:
+            for extra in by_scope.get(primary_scope, ()):
+                if (extra["scope"], extra["record_id"]) not in matched_set:
+                    pool_entries.append(extra)
+                    matched_set.add((extra["scope"], extra["record_id"]))
+                    if len(pool_entries) >= max(4, len(chosen_entries) + 2):
+                        break
+        if len(pool_entries) < 2:
+            for sc_entries in by_scope.values():
+                for extra in sc_entries:
+                    if (extra["scope"], extra["record_id"]) not in matched_set:
+                        pool_entries.append(extra)
+                        matched_set.add((extra["scope"], extra["record_id"]))
+                        if len(pool_entries) >= 2:
+                            break
+                if len(pool_entries) >= 2:
+                    break
+
+        q_text = str(rec.get("prompt") or "").strip()
+        if not q_text:
+            msgs = _extract_messages_from_executor(rec, max_text_chars=2000)
+            q_text = " ".join(m["content"] for m in msgs if m["role"] == "user")[:1500] or tid
+        q_key, _, _ = encoder(q_text)
+        q_norm = F.normalize(q_key.float(), dim=-1)
+        cand_mat = torch.stack([e["key"].float() for e in pool_entries], dim=0)
+        scores = F.normalize(cand_mat, dim=-1) @ q_norm
+
+        idx_by_key = {(e["scope"], e["record_id"]): i for i, e in enumerate(pool_entries)}
+        ret_indices = [idx_by_key[(e["scope"], e["record_id"])] for e in chosen_entries]
+        ret_idx_t = torch.tensor(ret_indices, dtype=torch.long)
+        old_ret_log_p = float(plackett_luce_log_prob(scores, ret_idx_t, temperature=temp).item())
+
+        cand_keys_list = cand_mat.tolist()
+        q_list = q_key.float().tolist()
+        entry_ids = [e["record_id"] for e in chosen_entries]
+        eff_group = tid if attempts_per_task.get(tid, 0) >= 2 else primary_scope
+
+        for chosen in chosen_entries:
+            dedup = (aid, chosen["scope"], chosen["record_id"])
+            if dedup in seen_rollouts:
+                continue
+            seen_rollouts.add(dedup)
+            rows.append({
+                "schema": "natlang.kb-variational-rollout/1",
+                "scope": chosen["scope"],
+                "split": "student_train",
+                "record_id": chosen["record_id"],
+                "task_id": tid,
+                "group": eff_group,
+                "reward": reward,
+                "passed": passed,
+                "sample_variational": False,
+                "z_sample": chosen["value"].float().tolist(),
+                "old_log_q": None,
+                "query_key": q_list,
+                "query_text": q_text[:1000],
+                "candidate_keys": cand_keys_list,
+                "retrieved_indices": ret_indices,
+                "entry_candidate_idx": idx_by_key[(chosen["scope"], chosen["record_id"])],
+                "entry_ids": entry_ids,
+                "old_ret_log_p": old_ret_log_p,
+                "retrieval_temperature": temp,
+            })
+
+    if rows:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        os.replace(tmp, dest)
+
+    return {
+        "out_path": str(dest),
+        "rows": len(rows),
+        "dropped_excluded": dropped_excluded,
+        "exclusion_sources": excl_sources,
+    }
+
+
+def _extract_steering_turn(rec: dict[str, Any], max_text_chars: int) -> tuple[list[dict[str, str]], list[Any], dict[str, Any]] | None:
+    """Extract `(messages, tools, target_assistant_dict)` from a passing executor trajectory."""
+    valid_roles = {"system", "user", "assistant", "tool"}
+    raw_turns = rec.get("turns") or rec.get("trajectory") or []
+    if isinstance(raw_turns, list):
+        for t in reversed(raw_turns):
+            if not isinstance(t, dict):
+                continue
+            raw_msgs = t.get("messages") or t.get("context") or []
+            if not isinstance(raw_msgs, list) or not raw_msgs:
+                continue
+            cleaned: list[dict[str, str]] = []
+            for m in raw_msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "").strip().lower()
+                if role not in valid_roles:
+                    continue
+                content = m.get("content")
+                if content is None:
+                    continue
+                if not isinstance(content, str):
+                    content = json.dumps(content, ensure_ascii=False)
+                if content.strip():
+                    cleaned.append({"role": role, "content": content[:max_text_chars]})
+            raw_tgt = t.get("target") or t.get("assistant") or t.get("completion") or t.get("response")
+            target: dict[str, Any] | None = None
+            if isinstance(raw_tgt, dict):
+                c = raw_tgt.get("content")
+                if isinstance(c, str) and c.strip():
+                    target = {"role": "assistant", "content": c[:max_text_chars]}
+                elif raw_tgt.get("tool_calls") or raw_tgt.get("calls"):
+                    target = {**raw_tgt, "role": "assistant"}
+            elif isinstance(raw_tgt, str) and raw_tgt.strip():
+                target = {"role": "assistant", "content": raw_tgt[:max_text_chars]}
+            if cleaned and target is not None:
+                tools = list(t.get("tools") or t.get("tools_offered") or ())
+                return cleaned, tools, target
+
+    prompt = str(rec.get("prompt") or "").strip()
+    summary = str(rec.get("summary") or rec.get("finalAnswer") or rec.get("output") or "").strip()
+    if prompt and summary:
+        return (
+            [{"role": "user", "content": prompt[: max_text_chars // 2]}],
+            [],
+            {"role": "assistant", "content": summary[: max_text_chars // 2]},
+        )
+    return None
+
+
+def export_inkling_steering_traces(
+    run_dirs: Sequence[Path],
+    out_path: Path,
+    *,
+    manifests: Sequence[str] | None = None,
+    extra_exclusions: Sequence[Path] | None = None,
+    excluded: set[str] | None = None,
+    max_text_chars: int = 6000,
+) -> dict[str, Any]:
+    """Harvest verified passing/high-lift evolve trajectories + privileged KB context for `train_inkling_kb_encoder.py`.
+
+    Enforces fail-closed held exclusions and emits rows matching `train_inkling_kb_encoder.py` + `run_t2.Sites.row`
+    (`split: 'train'`, `task_id`, `source_group`, `source_groups`, `scope`, `site`, `key`, `header`,
+    `messages`, `tools`, `target`, `kb_experience_text`, `source_text`, with `kb_experience_text != header`).
+    """
+    excl, excl_sources = _resolve_exclusions(manifests, extra_exclusions, excluded)
+    dest = Path(out_path).resolve()
+
+    kb_by_id: dict[str, dict[str, Any]] = {}
+    kb_by_scope: dict[str, list[dict[str, Any]]] = {}
+    dropped_excluded = 0
+
+    for rdir in run_dirs:
+        rp = Path(rdir).resolve()
+        for kb_cand in (
+            rp / "exports" / "kb_curation_episodes.jsonl",
+            rp / "kb_curation_episodes.jsonl",
+            rp / "converted" / "kb_curation_rows.jsonl",
+        ):
+            if not kb_cand.is_file():
+                continue
+            with kb_cand.open("r", encoding="utf-8", newline="\n") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    if _record_is_excluded(rec, excl):
+                        dropped_excluded += 1
+                        continue
+                    action = str(rec.get("action") or "ADD").upper()
+                    lift = float(rec.get("observedLift", rec.get("observed_lift", 0.0)) or 0.0)
+                    text = str(rec.get("text") or "").strip()
+                    if not text or action == "RETIRE" or lift < 0.0:
+                        continue
+                    scope = str(rec.get("scope") or f"domain:{rec.get('domain') or 'software-engineering'}")
+                    rid = str(rec.get("recordId") or rec.get("record_id") or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12])
+                    sgs = {
+                        str(x) for x in (
+                            [rec.get("sourceGroup"), rec.get("source_group")]
+                            + list(rec.get("sourceGroups") or ())
+                            + list(rec.get("source_groups") or ())
+                        ) if x
+                    }
+                    tids = {
+                        str(x) for x in (
+                            [rec.get("taskId"), rec.get("task_id")]
+                            + list(rec.get("taskIds") or ())
+                            + list(rec.get("task_ids") or ())
+                        ) if x
+                    }
+                    entry = {
+                        "record_id": rid,
+                        "scope": scope,
+                        "text": text[:max_text_chars],
+                        "lift": lift,
+                        "source_groups": sgs,
+                        "task_ids": tids,
+                    }
+                    kb_by_id[rid] = entry
+                    kb_by_scope.setdefault(scope, []).append(entry)
+
+    # Sort scope pools by descending observed lift so highest-lift lessons are preferred.
+    for sc_list in kb_by_scope.values():
+        sc_list.sort(key=lambda e: (-float(e["lift"]), e["record_id"]))
+
+    traces: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for rdir in run_dirs:
+        rp = Path(rdir).resolve()
+        exec_candidates = [
+            rp / "converted" / "executor_rollouts.jsonl",
+            rp / "exports" / "executor_trajectories.jsonl",
+            rp / "executor_trajectories.jsonl",
+            rp / "executor_rollouts.jsonl",
+        ]
+        exec_path = next((p for p in exec_candidates if p.is_file()), None)
+        if exec_path is None:
+            continue
+        with exec_path.open("r", encoding="utf-8", newline="\n") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if _record_is_excluded(rec, excl):
+                    dropped_excluded += 1
+                    continue
+                if not bool(rec.get("passed")) or bool(rec.get("criticalFailure") or rec.get("critical_failure")):
+                    continue
+                tid = str(rec.get("taskId") or rec.get("task_id") or "").strip()
+                sg = str(rec.get("sourceGroup") or rec.get("source_group") or tid).strip()
+                if not tid or tid in excl or sg in excl:
+                    dropped_excluded += 1
+                    continue
+                extracted = _extract_steering_turn(rec, max_text_chars=max_text_chars)
+                if extracted is None:
+                    continue
+                messages, tools, target = extracted
+                pkgs = [str(p) for p in (rec.get("mountedPackages") or rec.get("mounted_packages") or ()) if p]
+                domain = str(rec.get("domain") or "software-engineering")
+                scope = f"pkg:{pkgs[0]}" if pkgs else f"domain:{domain}"
+
+                # Choose a unique header present in `messages` for `run_t2.Sites` (`init_header_state`).
+                header = ""
+                if messages and messages[0]["role"] == "system" and messages[0]["content"].strip():
+                    header = messages[0]["content"].strip()
+                else:
+                    header = f"You are executing a Natlang {scope} engineering task."
+                    messages = [{"role": "system", "content": header}, *messages]
+
+                # Gather genuine privileged KB context distinct from `header` (prefer applied/retrieved KB lessons,
+                # then same-scope high-lift sibling lessons, then verifier/trace diagnostics).
+                prov = rec.get("provenance") if isinstance(rec.get("provenance"), dict) else {}
+                linked_ids = list(dict.fromkeys([
+                    *(str(x) for x in (rec.get("appliedKbIds") or rec.get("applied_kb_ids") or rec.get("appliedKbRecordIds") or prov.get("appliedKbIds") or ()) if x),
+                    *(str(x) for x in (rec.get("retrievedKbIds") or rec.get("retrieved_kb_ids") or prov.get("retrievedKbIds") or ()) if x),
+                ]))
+                priv_chunks: list[str] = []
+                for rid in linked_ids:
+                    ent = kb_by_id.get(rid)
+                    if ent is not None and ent["text"] != header and ent["text"] not in priv_chunks:
+                        priv_chunks.append(ent["text"])
+                if not priv_chunks:
+                    for ent in kb_by_scope.get(scope, ()):
+                        if tid in ent["task_ids"] or (sg and sg in ent["source_groups"]):
+                            continue
+                        if ent["text"] != header:
+                            priv_chunks.append(ent["text"])
+                            if len(priv_chunks) >= 2:
+                                break
+                if not priv_chunks:
+                    # Fallback across domain KB pool (sibling group only)
+                    for sc_entries in kb_by_scope.values():
+                        for ent in sc_entries:
+                            if tid in ent["task_ids"] or (sg and sg in ent["source_groups"]):
+                                continue
+                            if ent["text"] != header:
+                                priv_chunks.append(ent["text"])
+                                break
+                        if priv_chunks:
+                            break
+                if not priv_chunks:
+                    vs = str(rec.get("verifierSummary") or rec.get("verifier_summary") or rec.get("traceSummary") or "").strip()
+                    if vs and vs != header:
+                        priv_chunks.append(f"Verified execution context ({scope}): {vs}")
+                if not priv_chunks:
+                    continue
+
+                priv_text = "\n\n".join(priv_chunks)[:max_text_chars].strip()
+                if not priv_text or priv_text == header:
+                    continue
+
+                aid = str(rec.get("attemptId") or rec.get("episode_id") or f"{tid}:{len(traces)}")
+                row_key = f"{aid}:0"
+                if row_key in seen_keys:
+                    continue
+                seen_keys.add(row_key)
+
+                traces.append({
+                    "schema": "natlang.inkling-steering-trace/1",
+                    "split": "train",
+                    "task_id": tid,
+                    "id": tid,
+                    "source_group": sg,
+                    "source_groups": [sg] if sg else [tid],
+                    "scope": scope,
+                    "site": f"evolve:{scope}",
+                    "key": row_key,
+                    "family": str(rec.get("taskFamily") or domain),
+                    "task_hint": str(rec.get("taskFamily") or scope),
+                    "header": header,
+                    "messages": messages,
+                    "tools": tools,
+                    "target": target,
+                    "source_kind": "rollout",
+                    "kb_experience_text": priv_text,
+                    "source_text": priv_text,
+                    "passed": True,
+                    "reward": float(rec.get("reward", 1.0) or 1.0),
+                })
+
+    if traces:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            for row in traces:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(tmp, dest)
+
+    return {
+        "out_path": str(dest),
+        "rows": len(traces),
+        "kb_lessons_indexed": len(kb_by_id),
+        "dropped_excluded": dropped_excluded,
+        "exclusion_sources": excl_sources,
+    }
+
+
+def _resolve_default_lfm_base(ckpt: Path | None, dom: Path | None) -> Path | None:
+    """Resolve LFM3-1.7B HF base snapshot without hardcoded machine paths (checkpoint -> domain -> HF Hub cache)."""
+    candidates: list[Path] = []
+    if ckpt is not None:
+        ckpt_dir = ckpt.parent if ckpt.suffix else ckpt
+        candidates.append(ckpt_dir / "base")
+    if dom is not None:
+        candidates.append(dom / ".natlang" / "lfm_base")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand.resolve()
+
+    try:
+        from natlang_neuralese.model.lfm3_port import resolve_base as resolve_lfm3_base
+
+        resolved = Path(resolve_lfm3_base())
+        if resolved.is_dir():
+            return resolved.resolve()
+    except Exception:
+        pass
+
+    hub_dir = Path(
+        os.environ.get("HF_HUB_CACHE")
+        or str(Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface"))) / "hub")
+    ).expanduser()
+    snap_root = hub_dir / "models--LiquidAI--LFM3-1.7B" / "snapshots"
+    if snap_root.is_dir():
+        snaps = [p for p in sorted(snap_root.iterdir(), reverse=True) if p.is_dir() and (p / "config.json").is_file()]
+        if snaps:
+            return snaps[0].resolve()
+    return None
+
+
 def build_posmem_seesaw_command(
     *,
     hindsight_kb_root: Path,
@@ -601,13 +1189,7 @@ def auto_discover_seesaw_inputs(
     if lfm_base is not None:
         resolved_base = Path(lfm_base).resolve()
     else:
-        base_candidates: list[Path] = []
-        if ckpt is not None:
-            ckpt_dir = ckpt.parent if ckpt.suffix else ckpt
-            base_candidates.append(ckpt_dir / "base")
-        if dom is not None:
-            base_candidates.append(dom / ".natlang" / "lfm_base")
-        resolved_base = next((p.resolve() for p in base_candidates if p.is_dir()), None)
+        resolved_base = _resolve_default_lfm_base(ckpt, dom)
 
     return {
         "kb_overlay": resolved_kb,
@@ -628,7 +1210,9 @@ def build_seesaw_plan(
     hkb_root: Path,
     data_nvme_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Construct the full Phase A + Phase B + Phase C Seesaw execution plan with auto-discovery."""
+    """Construct the full Phase A + Phase B + Phase C Seesaw execution plan with auto-discovery
+    and automatic synthesis of missing Phase B (`variational_rollouts.jsonl`) and Phase C
+    (`inkling_steering_traces.jsonl`) feeds from `run_dirs`."""
     posmem_out = work_dir / "posmem"
     discovered = auto_discover_seesaw_inputs(
         work_dir=work_dir,
@@ -642,8 +1226,48 @@ def build_seesaw_plan(
         data_nvme_root=data_nvme_root,
     )
 
+    run_dirs = [Path(d) for d in (getattr(args, "run_dir", None) or ())]
+    manifests = list(getattr(args, "manifest", None) or ())
+    extra_excls = [Path(e) for e in (getattr(args, "exclusions", None) or ())]
+    synthesized: dict[str, Any] = {}
+
+    if run_dirs:
+        if (
+            not bool(getattr(args, "no_kb_rl", False))
+            and discovered["kb_overlay"] is not None
+            and discovered["kb_overlay"].is_file()
+            and (discovered["variational_rollouts"] is None or not discovered["variational_rollouts"].is_file())
+        ):
+            synth_roll = work_dir / "variational_rollouts.jsonl"
+            roll_summary = export_variational_kb_rollouts(
+                run_dirs=run_dirs,
+                kb_path=discovered["kb_overlay"],
+                out_path=synth_roll,
+                manifests=manifests or None,
+                extra_exclusions=extra_excls or None,
+            )
+            synthesized["variational_rollouts"] = roll_summary
+            if synth_roll.is_file() and roll_summary.get("rows", 0) > 0:
+                discovered["variational_rollouts"] = synth_roll.resolve()
+
+        if (
+            not bool(getattr(args, "no_inkling_steering", False))
+            and not [p for p in discovered["inkling_steering_traces"] if p.is_file()]
+        ):
+            synth_traces = work_dir / "inkling_steering_traces.jsonl"
+            trace_summary = export_inkling_steering_traces(
+                run_dirs=run_dirs,
+                out_path=synth_traces,
+                manifests=manifests or None,
+                extra_exclusions=extra_excls or None,
+            )
+            synthesized["inkling_steering_traces"] = trace_summary
+            if synth_traces.is_file() and trace_summary.get("rows", 0) > 0:
+                discovered["inkling_steering_traces"] = [synth_traces.resolve()]
+
     plan: dict[str, Any] = {
         "data_summary": data_summary,
+        "synthesized_feeds": synthesized,
         "discovered_inputs": {
             "kb_overlay": str(discovered["kb_overlay"]) if discovered["kb_overlay"] else None,
             "variational_rollouts": str(discovered["variational_rollouts"]) if discovered["variational_rollouts"] else None,

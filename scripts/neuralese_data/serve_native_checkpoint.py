@@ -56,8 +56,9 @@ def build_parser():
                              'imported into the store and applied to every request that names no adapters; the policy '
                              'binding records it (held_eval policy id CHECKPOINT+ADAPTERS)')
     parser.add_argument('--adapter-scale', type=float, default=1.0, help='scale of the --adapter-release stack')
-    parser.add_argument('--engine', choices=('native', 'sglang'), default='native',
-                        help='sglang: ordinary-token turns generate on the SGLang fork, the rest on the native engine (serve/sglang_actor.py)')
+    parser.add_argument('--engine', choices=('native', 'sglang', 'auto'), default='native',
+                        help='sglang: ordinary-token turns generate on the SGLang fork, the rest on the native engine '
+                             '(serve/sglang_actor.py); auto/sglang auto-switches to native when --position-memory-dir is active')
     parser.add_argument('--sglang-python', help="the fork's Python (default: training/neuralese/sglang-fork.json python)")
     parser.add_argument('--sglang-port', type=int, help='port of the SGLang server (default: --port + 1000)')
     # SGLang's pools are sized from need: requests x context, radix-shared; the memory fraction is only a ceiling.
@@ -163,6 +164,8 @@ def build_parser():
                         help='index mode for --t3-seed-kb (default: ivf)')
     parser.add_argument('--t3-native-query-projector', type=Path, default=None,
                         help='optional distilled native_query_projector.pt for co-hosted T3 HKB retrieval')
+    parser.add_argument('--t3-kb-rollout-log', type=Path, default=None,
+                        help='optional JSONL log path recording T3 KB retrieval/variational rollouts and delayed outcomes')
     parser.add_argument('--t3-release-root', type=Path, default=None,
                         help='compiled-site release cache dir when --t3-compiler-state is set '
                              '(default: <store-dir or checkpoint dir>/t3-releases)')
@@ -319,6 +322,10 @@ def apply_adaptation_auto_discovery(args, checkpoint=None, *, data_nvme_root=Non
                 args.t3_seed_kb = discovered['t3_seed_kb']
             if getattr(args, 't3_native_query_projector', None) is None:
                 args.t3_native_query_projector = discovered['t3_native_query_projector']
+            if getattr(args, 't3_kb_rollout_log', None) is None:
+                args.t3_kb_rollout_log = discovered.get('t3_kb_rollout_log')
+        if getattr(args, 'sglang_shared_basis', None) is None and discovered.get('sglang_shared_basis') is not None:
+            args.sglang_shared_basis = str(discovered['sglang_shared_basis'])
         if not no_pm and getattr(args, 'position_memory_dir', None) is None:
             args.position_memory_dir = discovered['position_memory_dir']
         if not no_dh and getattr(args, 'decision_head', None) is None:
@@ -329,12 +336,64 @@ def apply_adaptation_auto_discovery(args, checkpoint=None, *, data_nvme_root=Non
         args.t3_kb = None
         args.t3_seed_kb = None
         args.t3_native_query_projector = None
+        args.t3_kb_rollout_log = None
     if no_pm:
         args.position_memory_dir = None
     if no_dh:
         args.decision_head = None
 
     return discovered
+
+
+def _sglang_fork_supports_position_memory(args) -> bool:
+    """Probe the configured SGLang fork via `attest_sglang_source` for `NATLANG_POSITION_MEMORY`."""
+    try:
+        import os
+
+        root = Path(__file__).resolve().parents[2]
+        fork_path = root / 'training/neuralese/sglang-fork.json'
+        if not fork_path.is_file():
+            return False
+        fork = json.loads(fork_path.read_text())
+        python = getattr(args, 'sglang_python', None) or fork.get('python')
+        if not python or not Path(python).exists():
+            return False
+        backend_pythonpath = os.pathsep.join(filter(None, [
+            str(root / 'training/neuralese'),
+            os.environ.get('NATLANG_SGLANG_PYTHONPATH', ''),
+        ]))
+        source = attest_sglang_source(python, fork, backend_pythonpath, warn=False)
+        return bool(source.get('position_memory'))
+    except Exception:
+        return False
+
+
+def resolve_effective_engine(args) -> str:
+    """Resolve effective serving engine, auto-switching ``auto`` or ``sglang`` to ``native`` when
+    ``--position-memory-dir`` is active AND the SGLang fork lacks ``NATLANG_POSITION_MEMORY``."""
+    req = str(getattr(args, 'engine', 'native') or 'native')
+    pm_dir = getattr(args, 'position_memory_dir', None)
+    if pm_dir is not None and req in ('auto', 'sglang'):
+        if _sglang_fork_supports_position_memory(args):
+            args.engine = 'sglang'
+            return 'sglang'
+        print(json.dumps({
+            'event': 'position_memory_engine_auto_switch',
+            'warning': (
+                f'--position-memory-dir ({pm_dir}) is active; SGLang fork lacks NATLANG_POSITION_MEMORY '
+                f'for per-token PositionReader/FFN-HyperLoRA hooks, so auto-switching --engine from {req!r} '
+                "to 'native' instead of booting an unused SGLang process"
+            ),
+            'requested_engine': req,
+            'effective_engine': 'native',
+            'position_memory_dir': str(pm_dir),
+        }), file=sys.stderr, flush=True)
+        args.engine = 'native'
+        return 'native'
+    if req == 'auto':
+        args.engine = 'native'
+        return 'native'
+    return req
 
 
 def build_adaptation_stack_summary(args, *, compile_site_service=None, position_memory=None, decision_head=None):
@@ -486,6 +545,7 @@ def main(*, store_factory=None) -> None:
     configure_sdpa_backend(args.sdpa_backend)
     checkpoint = args.checkpoint.resolve(strict=True)
     apply_adaptation_auto_discovery(args, checkpoint=checkpoint)
+    resolve_effective_engine(args)
     bindings = [('checkpoint', checkpoint, args.checkpoint_sha256)]
     if args.native_actor_view:
         bindings.append(('actor view', args.native_actor_view.resolve(strict=True), args.native_actor_view_sha256))
@@ -667,6 +727,7 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         native_query_projector=nqp,
         writer_snapshot=getattr(args, 't3_writer_snapshot', None),
         immutable_basis=share_sglang,
+        kb_rollout_log=getattr(args, 't3_kb_rollout_log', None),
     )
     if (args.engine == 'sglang'
             and not getattr(args, 'sglang_shared_basis', None)
@@ -904,7 +965,7 @@ def supervise_sglang(process):
     threading.Thread(target=watch, name='sglang-engine-watch', daemon=True).start()
 
 
-def attest_sglang_source(python, fork, pythonpath=''):
+def attest_sglang_source(python, fork, pythonpath='', *, warn=True):
     """Record the interpreter's actual SGLang fork commit (and dirty flag) for the actor attestation.
 
     The declared commit in training/neuralese/sglang-fork.json is a recommendation, never a gate: a different or
@@ -926,26 +987,31 @@ def attest_sglang_source(python, fork, pythonpath=''):
     actual = git('rev-parse', 'HEAD') if git('rev-parse', '--show-toplevel') is not None else None
     dirty = bool(git('status', '--porcelain', '--untracked-files=all', '--', 'python/sglang')) if actual else None
     declared = fork.get('commit')
+    from natlang_neuralese.serve.sglang_actor import sglang_fork_supports_position_memory
     lfm3 = package.parent / 'srt/models/lfm3.py'
     params = package.parent / 'srt/sampling/natlang_params.py'
+    lfm3_text = lfm3.read_text() if lfm3.is_file() else ''
+    params_text = params.read_text() if params.is_file() else ''
     record = {'commit': actual, 'declared_commit': declared, 'matches_declared': actual == declared, 'dirty': dirty,
               'package': str(package), 'python': str(Path(python).resolve()),
-              'hybrid_swa_kv': lfm3.is_file() and 'NATLANG_HYBRID_SWA_KV = True' in lfm3.read_text(),
+              'hybrid_swa_kv': 'NATLANG_HYBRID_SWA_KV = True' in lfm3_text,
               # custom_params.natlang_track_input_end: the scheduler stores a request's conv state at its input end
-              'track_input_end': params.is_file() and 'NATLANG_TRACK_INPUT_END = True' in params.read_text(),
+              'track_input_end': 'NATLANG_TRACK_INPUT_END = True' in params_text,
               # natlang_capture writes / natlang_import reads native-state files of the store's format (path handoff)
-              'native_state_files': params.is_file() and 'NATLANG_NATIVE_STATE_FILES = True' in params.read_text(),
+              'native_state_files': 'NATLANG_NATIVE_STATE_FILES = True' in params_text,
               # LFM3 serves n-gram speculative chains with exact rollback and the natlang records of the verify pass
-              'speculative_ngram': params.is_file() and 'NATLANG_SPECULATIVE_NGRAM = True' in params.read_text(),
+              'speculative_ngram': 'NATLANG_SPECULATIVE_NGRAM = True' in params_text,
               # online FP8 weights run in LFM3's natlang projection paths and reload in place (collection profile)
-              'fp8_weights': lfm3.is_file() and 'NATLANG_FP8_WEIGHTS = True' in lfm3.read_text(),
+              'fp8_weights': 'NATLANG_FP8_WEIGHTS = True' in lfm3_text,
               # grammars (structural_tag) under --skip-tokenizer-init, continued across requests (natlang_grammar_prefix)
-              'grammar_prefix': params.is_file() and 'NATLANG_GRAMMAR_PREFIX = True' in params.read_text(),
+              'grammar_prefix': 'NATLANG_GRAMMAR_PREFIX = True' in params_text,
               # decode graph variants at one batch size share their attention wrappers (adapter slots replay safely)
-              'shared_graph_wrappers': params.is_file() and 'NATLANG_SHARED_GRAPH_WRAPPERS = True' in params.read_text(),
+              'shared_graph_wrappers': 'NATLANG_SHARED_GRAPH_WRAPPERS = True' in params_text,
               # shared-basis B C A per-request adapter slots ({module}.U/.V resident once + per-slot [R, R] C)
-              'shared_basis_bca': params.is_file() and 'NATLANG_SHARED_BASIS_BCA = True' in params.read_text()}
-    if actual != declared or dirty:
+              'shared_basis_bca': 'NATLANG_SHARED_BASIS_BCA = True' in params_text,
+              # native per-token PositionReader + FFN HyperLoRA hooks inside SGLang
+              'position_memory': sglang_fork_supports_position_memory(package)}
+    if warn and (actual != declared or dirty):
         print(json.dumps({'event': 'sglang_fork_differs_from_declared', **record}), file=sys.stderr, flush=True)
     return record
 
@@ -1141,8 +1207,16 @@ def launch_sglang(engine, args, checkpoint, release=None):
     if why:
         print(json.dumps({'event': 'sglang_weight_dtype_fallback', 'requested': args.sglang_weight_dtype,
                           'serving': weight_dtype, 'reason': why}), flush=True)
+    from natlang_neuralese.serve.sglang_actor import sglang_position_memory_launch_args
     overlap_schedule = resolve_sglang_overlap_schedule(args)
     memory_saver = resolve_sglang_memory_saver(args, python=python)
+    posmem_args = sglang_position_memory_launch_args(
+        getattr(args, 'position_memory_dir', None),
+        source,
+        scope=getattr(args, 'position_memory_scope', None),
+        top_k=getattr(args, 'position_memory_top_k', None),
+        threshold=getattr(args, 'position_memory_threshold', None),
+    )
     command = [python, '-m', 'sglang.launch_server', '--model-path', str(export_dir), '--host', '127.0.0.1',
                '--port', str(port), '--dtype', 'bfloat16', '--mem-fraction-static', f'{fraction:.4f}',
                *(['--quantization', 'fp8'] if weight_dtype == 'fp8' else []),
@@ -1159,7 +1233,8 @@ def launch_sglang(engine, args, checkpoint, release=None):
                *(['--enable-memory-saver'] if memory_saver else []),
                *(['--speculative-algorithm', 'NGRAM', '--speculative-num-draft-tokens', str(speculative['draft_tokens']),
                   '--speculative-ngram-max-bfs-breadth', '1', '--speculative-ngram-min-bfs-breadth', '1']
-                 if speculative else []), *args.sglang_arg]
+                 if speculative else []),
+               *posmem_args, *args.sglang_arg]
     print(json.dumps({'event': 'sglang_launch', 'command': command, 'export': manifest, 'source': source}), flush=True)
     # FlashInfer and SGLang JIT-compile kernels: the fork venv's ninja and a CUDA toolkit's nvcc on PATH. Without a system
     # toolkit (Pop: /usr/bin/nvcc is CUDA 11.5, which rejects -std=c++20) the venv's own nvidia/cu13 wheel toolkit serves.
@@ -1196,9 +1271,17 @@ def launch_sglang(engine, args, checkpoint, release=None):
     supervise_sglang(process)
     engine.bind_sglang(url, export_manifest=manifest,
                        fork={**{key: fork[key] for key in ('repository', 'branch')}, 'commit': source['commit'],
-                             'declared_commit': source['declared_commit'], 'dirty': source['dirty']},
+                             'declared_commit': source['declared_commit'], 'dirty': source['dirty'],
+                             'position_memory': bool(source.get('position_memory'))},
                        adapter_slots=args.sglang_adapter_slots, adapter_rank=args.sglang_adapter_rank,
                        shared_basis_path=sb_path, shared_basis_slots=sb_slots,
+                       position_memory_dir=getattr(args, 'position_memory_dir', None),
+                       position_memory_scope=getattr(args, 'position_memory_scope', None),
+                       position_memory_top_k=getattr(args, 'position_memory_top_k', None),
+                       position_memory_threshold=getattr(args, 'position_memory_threshold', None),
+                       position_memory_active=bool(
+                           getattr(args, 'position_memory_dir', None) and source.get('position_memory')
+                       ),
                        projection=args.sglang_projection, overlap_schedule=overlap_schedule,
                        kv_cache_dtype=args.sglang_kv_cache_dtype, kv_layout=layout, head_logits=args.sglang_head_logits,
                        weight_dtype=weight_dtype,

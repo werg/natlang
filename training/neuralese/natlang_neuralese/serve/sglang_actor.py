@@ -28,6 +28,8 @@ import hashlib
 import itertools
 import json
 import os
+from pathlib import Path
+import subprocess
 import threading
 import time
 import uuid
@@ -47,6 +49,86 @@ TOP_K_MASS_KEY = 'natlang_top_k_mass'
 CAPTURE_KEY = 'natlang_capture'
 IMPORT_KEY = 'natlang_import'
 ADAPTER_KEY = 'natlang_adapter'
+POSITION_MEMORY_KEY = 'natlang_position_memory'
+POSITION_MEMORY_MARKER = 'NATLANG_POSITION_MEMORY = True'
+
+
+def sglang_fork_supports_position_memory(source) -> bool:
+    """Whether an attested SGLang fork source record (or package path) advertises ``NATLANG_POSITION_MEMORY``."""
+    if source is None:
+        return False
+    if isinstance(source, dict):
+        if 'position_memory' in source:
+            return bool(source['position_memory'])
+        package = source.get('package')
+        if not package:
+            return False
+        pkg_path = Path(package)
+    else:
+        pkg_path = Path(source)
+    pkg_dir = pkg_path.parent if pkg_path.name == '__init__.py' else pkg_path
+    params = pkg_dir / 'srt/sampling/natlang_params.py'
+    lfm3 = pkg_dir / 'srt/models/lfm3.py'
+    return (
+        (params.is_file() and POSITION_MEMORY_MARKER in params.read_text())
+        or (lfm3.is_file() and POSITION_MEMORY_MARKER in lfm3.read_text())
+    )
+
+
+def attest_sglang_position_memory(python, pythonpath: str = '') -> bool:
+    """Probe the SGLang interpreter's source package for the ``NATLANG_POSITION_MEMORY = True`` marker."""
+    env = {**os.environ, 'PYTHONPATH': pythonpath}
+    probe = subprocess.run(
+        [
+            str(python),
+            '-c',
+            'import importlib.util, pathlib; s=importlib.util.find_spec("sglang"); '
+            'print(pathlib.Path(s.origin).resolve())',
+        ],
+        env=env,
+        check=True,
+        text=True,
+        capture_output=True,
+    )
+    return sglang_fork_supports_position_memory(probe.stdout.strip())
+
+
+def sglang_position_memory_launch_args(
+    position_memory_dir,
+    source,
+    *,
+    scope=None,
+    top_k=None,
+    threshold=None,
+) -> list[str]:
+    """CLI flags to pass to ``sglang.launch_server`` when Position-Memory is requested and the fork supports it."""
+    if not position_memory_dir or not sglang_fork_supports_position_memory(source):
+        return []
+    args = ['--natlang-position-memory-dir', str(Path(position_memory_dir).resolve())]
+    if scope:
+        args.extend(['--natlang-position-memory-scope', str(scope)])
+    if top_k is not None:
+        args.extend(['--natlang-position-memory-top-k', str(int(top_k))])
+    if threshold is not None:
+        args.extend(['--natlang-position-memory-threshold', str(float(threshold))])
+    return args
+
+
+def position_memory_cache_key(body):
+    """``body`` with SGLang's radix-cache ``extra_key`` tagged for explicit ``natlang_position_memory`` overrides.
+
+    Paired ``with_kb`` vs ``empty_kb`` ablations on the same running SGLang server must never share cached KV/conv
+    prefixes across Position-Memory states. ``NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY=0`` opts out.
+    """
+    custom = (body.get('sampling_params') or {}).get('custom_params') or {}
+    if POSITION_MEMORY_KEY not in custom or os.environ.get('NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY', '1') == '0':
+        return body
+    flag = custom[POSITION_MEMORY_KEY]
+    if not isinstance(flag, bool):
+        return body
+    key = 'natlang-pm:on' if flag else 'natlang-pm:off'
+    extra = body.get('extra_key')
+    return {**body, 'extra_key': f'{extra}|{key}' if extra else key}
 
 
 def adapter_cache_key(body):
@@ -340,10 +422,27 @@ class SglangEngine(Engine):
 
     def bind_sglang(self, url, *, export_manifest, fork, adapter_slots=0, adapter_rank=32,
                     shared_basis_path=None, shared_basis_slots=0,
+                    position_memory_dir=None, position_memory_scope=None,
+                    position_memory_top_k=None, position_memory_threshold=None,
+                    position_memory_active=None,
                     projection='native', overlap_schedule=False, kv_cache_dtype='auto', kv_layout='full',
                     weight_dtype='bfloat16', max_running=None, warm_openings=None, track_input_end=False,
                     speculative=None, head_logits='bf16', tool_grammar=False, export_dir=None):
         self.sglang_url = url.rstrip('/')
+        fork_supports_pm = sglang_fork_supports_position_memory(fork)
+        self.sglang_position_memory_supported = fork_supports_pm
+        self.sglang_position_memory_dir = str(position_memory_dir) if position_memory_dir else None
+        self.sglang_position_memory_scope = str(position_memory_scope) if position_memory_scope else None
+        self.sglang_position_memory_top_k = None if position_memory_top_k is None else int(position_memory_top_k)
+        self.sglang_position_memory_threshold = (
+            None if position_memory_threshold is None else float(position_memory_threshold)
+        )
+        self.sglang_position_memory_active = (
+            bool(position_memory_active)
+            if position_memory_active is not None
+            else bool(self.sglang_position_memory_dir and fork_supports_pm)
+        )
+        self.sglang_position_memory_info = None
         # Tool calls decode under their schemas (common.tool_grammar) when the fork serves grammars to this token-id
         # front and continues them across requests (NATLANG_GRAMMAR_PREFIX); NATLANG_TOOL_GRAMMAR=0 opts out.
         from ..common import tool_grammar as _tool_grammar
@@ -434,7 +533,10 @@ class SglangEngine(Engine):
                 'banned_token_ids': list(self.sglang_banned),
                 'adapter_slots': self.sglang_adapter_slots,
                 'adapter_rank': self.sglang_adapter_rank,
-                'shared_basis_slots': self.sglang_shared_basis_slots}
+                'shared_basis_slots': self.sglang_shared_basis_slots,
+                'position_memory_supported': self.sglang_position_memory_supported,
+                'position_memory_active': self.sglang_position_memory_active,
+                'position_memory_dir': self.sglang_position_memory_dir}
             binding['actor_export'] = dict(self.sglang_actor_export)
         return self
 
@@ -586,7 +688,72 @@ class SglangEngine(Engine):
                                   and (native.get('source_weights_sha256') is None
                                        or native.get('source_weights_sha256') == sglang.get('weights_sha256')))
         return {'generation': dict(sglang), 'decision': dict(sglang), 'capture': dict(sglang),
-                'native_fallback': native, 'lineage': dict(getattr(self, 'native_identity', None) or {})}
+                'native_fallback': native, 'lineage': dict(getattr(self, 'native_identity', None) or {}),
+                'position_memory': {
+                    'supported': bool(getattr(self, 'sglang_position_memory_supported', False)),
+                    'active': bool(getattr(self, 'sglang_position_memory_active', False)),
+                    'dir': getattr(self, 'sglang_position_memory_dir', None),
+                }}
+
+    def load_sglang_position_memory(
+        self,
+        path,
+        *,
+        scope=None,
+        top_k=None,
+        threshold=None,
+        flush_cache: bool = True,
+    ):
+        """Hot-load, reload, or unload a Position-Memory bank on the bound SGLang server."""
+        if not getattr(self, 'sglang_url', ''):
+            raise RequestError('sglang-actor-backend', 'no SGLang server bound')
+        if not getattr(self, 'sglang_position_memory_supported', False):
+            raise RequestError(
+                'sglang-actor-unsupported',
+                'the bound SGLang fork does not advertise NATLANG_POSITION_MEMORY',
+            )
+        payload = {
+            'path': str(Path(path).resolve()) if path else None,
+            'scope': scope,
+            'top_k': None if top_k is None else int(top_k),
+            'threshold': None if threshold is None else float(threshold),
+            'flush_cache': bool(flush_cache),
+        }
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(
+                    self.sglang_url + '/natlang/load_position_memory',
+                    data=json.dumps(payload).encode(),
+                    headers={'Content-Type': 'application/json'},
+                ),
+                timeout=300,
+            ) as response:
+                result = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            raise RequestError(
+                'sglang-actor-backend',
+                f'SGLang /natlang/load_position_memory HTTP {error.code}: {error.read()[:400]!r}',
+            ) from error
+        if not result.get('success'):
+            raise RequestError(
+                'sglang-actor-backend',
+                f"SGLang /natlang/load_position_memory failed: {result.get('message')}",
+            )
+        info = result.get('position_memory') or {}
+        with self._sglang_lock:
+            self.sglang_position_memory_dir = payload['path']
+            self.sglang_position_memory_scope = scope
+            self.sglang_position_memory_top_k = payload['top_k']
+            self.sglang_position_memory_threshold = payload['threshold']
+            self.sglang_position_memory_active = bool(info.get('position_memory_active', bool(payload['path'])))
+            self.sglang_position_memory_info = info
+            self.__dict__.pop('_sglang_openings', None)
+            binding = getattr(self, 'rl_policy_binding', None)
+            if isinstance(binding, dict):
+                se = binding.setdefault('serving_engine', {})
+                se['position_memory_active'] = self.sglang_position_memory_active
+                se['position_memory_dir'] = self.sglang_position_memory_dir
+        return result
 
     def sentinel(self, token_ids, *, load_native=False):
         """Log-probabilities of ``token_ids[1:]`` under SGLang and, when resident (``load_native``: loaded first), the
@@ -689,6 +856,7 @@ class SglangEngine(Engine):
                 **{f'natlang_sglang_{key}_total': value for key, value in
                    (self.sglang_history.stats.items() if getattr(self, 'sglang_history', None) else ())},
                 'natlang_native_model_resident': int(self.__dict__.get('_native_model') is not None),
+                'natlang_sglang_position_memory_active': int(bool(getattr(self, 'sglang_position_memory_active', False))),
                 **getattr(self, 'native_endpoint_metrics', {}),
                 **self.native_fallback_reasons}
 
@@ -954,11 +1122,26 @@ class SglangEngine(Engine):
             return getattr(self, 'native_default_adapters', None) or None
         return request.adapters or None
 
+    @staticmethod
+    def _request_position_memory_override(request):
+        """Optional per-request Position-Memory bool override (None: use server default)."""
+        for attr in ('position_memory', 'natlang_position_memory'):
+            value = getattr(request, attr, None)
+            if isinstance(value, bool):
+                return value
+        return None
+
+    def _sglang_serves_position_memory(self) -> bool:
+        return bool(
+            getattr(self, 'sglang_position_memory_supported', False)
+            and getattr(self, 'sglang_position_memory_active', False)
+        )
+
     def _sglang_reason(self, request, plan):
         """Why SGLang cannot serve this request on this actor (None: it can)."""
         reason = self.sglang_unsupported(request, plan)
         names = [name for name in (reason or '').split(', ') if name]
-        if getattr(self, 'position_memory', None) is not None:
+        if getattr(self, 'position_memory', None) is not None and not self._sglang_serves_position_memory():
             names.append('position_memory')
         entries = self._adapter_entries(request)
         if 'adapters' in names:
@@ -1403,7 +1586,7 @@ class SglangEngine(Engine):
         return result
 
     def _sglang_post(self, body):
-        body = adapter_cache_key(body)
+        body = position_memory_cache_key(adapter_cache_key(body))
         try:
             with urllib.request.urlopen(urllib.request.Request(self.sglang_url + '/generate',
                     data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}),
@@ -1503,17 +1686,21 @@ class SglangEngine(Engine):
             # top-p: SGLang draws from the nucleus; its natlang record stays the untruncated post-temperature logp
             # (fork `natlang_post_temperature_logprobs`), which the capture's sampling law declares.
             seq.nucleus_applied = float(request.top_p)
+        pm_override = self._request_position_memory_override(request)
         params = {'temperature': float(request.temperature) if sampling else 0.0,
                   **({'top_p': seq.nucleus_applied} if seq.nucleus_applied is not None else {}),
                   'stop_token_ids': sorted(self.stop_ids), 'skip_special_tokens': False,
                   'no_stop_trim': True, 'custom_params': {TOP_K_KEY: max(k, 1),
                                                           **({TOP_K_MASS_KEY: True} if k else {}),
                                                           **({IMPORT_KEY: seq.sglang_imports} if seq.sglang_imports else {}),
-                                                          **({ADAPTER_KEY: adapter} if adapter else {})}}
+                                                          **({ADAPTER_KEY: adapter} if adapter else {}),
+                                                          **({POSITION_MEMORY_KEY: pm_override} if pm_override is not None else {})}}
         if self.sglang_banned:
             params['logit_bias'] = {str(token): BAN_BIAS for token in self.sglang_banned}
         state = {'index': 0, 'finish': 'length', 'done': False, 'text': '', 'run': len(seq.items), 'prompt': ids,
-                 'fed': [], 'adapter': adapter, **({'open_position': open_position} if open_position is not None else {})}
+                 'fed': [], 'adapter': adapter,
+                 **({'position_memory': pm_override} if pm_override is not None else {}),
+                 **({'open_position': open_position} if open_position is not None else {})}
         try:
             if request.forced_message is not None:
                 self._sglang_forced_replay(seq, state)
@@ -1802,12 +1989,18 @@ class SglangEngine(Engine):
         seq.native_actor_export = getattr(self, 'sglang_actor_export', None)  # option scores come from the export
         seq.native_served_policy = self._served_policy()
         ids = self._sglang_prompt(seq)
-        custom = {**({IMPORT_KEY: seq.sglang_imports} if seq.sglang_imports else {}), **({ADAPTER_KEY: adapter} if adapter else {})}
+        pm_override = self._request_position_memory_override(request)
+        custom = {**({IMPORT_KEY: seq.sglang_imports} if seq.sglang_imports else {}),
+                  **({ADAPTER_KEY: adapter} if adapter else {}),
+                  **({POSITION_MEMORY_KEY: pm_override} if pm_override is not None else {})}
         params = {'temperature': 0.0, 'max_new_tokens': 1, **({'custom_params': custom} if custom else {})}
         if continuations and getattr(self, 'sglang_warm_openings', True):
             opening = self._sglang_opening(item, ids)
             if opening is not None:
-                self._sglang_warm_opening(ids[:opening], adapter)
+                if pm_override is not None:
+                    self._sglang_warm_opening(ids[:opening], adapter, position_memory=pm_override)
+                else:
+                    self._sglang_warm_opening(ids[:opening], adapter)
 
         def score(continuation):
             if not continuation:
@@ -1883,10 +2076,12 @@ class SglangEngine(Engine):
             return None
         return len(tokens)
 
-    def _sglang_warm_opening(self, opening, adapter):
+    def _sglang_warm_opening(self, opening, adapter, *, position_memory=None):
         """Prefill `opening` once, so SGLang's radix cache holds its KV and conv state before the items that share it
         score their options; concurrent items with the same opening wait for that one request."""
-        key = hashlib.sha256(json.dumps([list(opening), adapter], sort_keys=True, default=str).encode()).hexdigest()
+        key = hashlib.sha256(
+            json.dumps([list(opening), adapter, position_memory], sort_keys=True, default=str).encode()
+        ).hexdigest()
         now = time.monotonic()
         with self._sglang_lock:
             memo = self.__dict__.setdefault('_sglang_openings', {})
@@ -1901,6 +2096,7 @@ class SglangEngine(Engine):
             entry['event'].wait()
             return
         custom = {**({ADAPTER_KEY: adapter} if adapter else {}),
+                  **({POSITION_MEMORY_KEY: position_memory} if position_memory is not None else {}),
                   **({TRACK_INPUT_END_KEY: True} if getattr(self, 'sglang_track_input_end', False) else {})}
         try:
             self._sglang_generate({'input_ids': list(opening), 'sampling_params': {
@@ -2088,7 +2284,8 @@ class SglangEngine(Engine):
             raise RequestError('sglang-actor-capture', 'produce span positions disagree with the generated tokens')
         # `_native_store_capture` runs the capture once the block's text is known (`_native_finish_block`).
         seq.native_capture_chunks = [{'ids': ids, 'start': start, 'end': end, 'adapter': state['adapter'],
-                                      'imports': seq.sglang_imports}]
+                                      'imports': seq.sglang_imports,
+                                      **({'position_memory': state['position_memory']} if 'position_memory' in state else {})}]
         self._native_finish_block(seq)
         with self._sglang_lock:
             self.sglang_state_writes += 1
@@ -2120,8 +2317,14 @@ class SglangEngine(Engine):
             embedding_weight_sha256=self.embedding_weight_sha256, layer_kinds=self.sglang_export['layer_kinds'],
             adapter_binding=({'schema': ADAPTER_SCHEMA, 'base_native_identity': self.native_identity,
                               'adapters': bindings} if bindings else None), producer_kind=producer_kind)
-        path = self._sglang_capture(capture['ids'], capture['start'], capture['end'], metadata,
-                                    capture.get('adapter'), capture.get('imports'))
+        pm_cap = capture.get('position_memory')
+        if pm_cap is not None:
+            path = self._sglang_capture(capture['ids'], capture['start'], capture['end'], metadata,
+                                        capture.get('adapter'), capture.get('imports'),
+                                        position_memory=pm_cap)
+        else:
+            path = self._sglang_capture(capture['ids'], capture['start'], capture['end'], metadata,
+                                        capture.get('adapter'), capture.get('imports'))
         try:
             stored = store.adopt_native_state_file(path, owner, metadata=metadata, token_ids=token_ids)
         except FileNotFoundError:
@@ -2165,7 +2368,7 @@ class SglangEngine(Engine):
             while len(records) > self.PRODUCER_RECORDS:
                 records.popitem(last=False)
 
-    def _sglang_capture(self, ids, start, end, metadata, adapter=None, imports=None):
+    def _sglang_capture(self, ids, start, end, metadata, adapter=None, imports=None, *, position_memory=None):
         """The path of the native-state file the fork writes for ids[start:end] (`custom_params.natlang_capture`).
 
         One SGLang request recomputes the sequence with the radix match capped below the span (logprob_start_len), so
@@ -2177,7 +2380,8 @@ class SglangEngine(Engine):
                                     'custom_params': {CAPTURE_KEY: {'path': path, 'start': start, 'end': end,
                                                                     'native_state': metadata},
                                                       **({IMPORT_KEY: imports} if imports else {}),
-                                                      **({ADAPTER_KEY: adapter} if adapter else {})}}}
+                                                      **({ADAPTER_KEY: adapter} if adapter else {}),
+                                                      **({POSITION_MEMORY_KEY: position_memory} if position_memory is not None else {})}}}
         self._sglang_generate(body)
         return path
 
@@ -2224,7 +2428,8 @@ class SglangEngine(Engine):
 
     def _sglang_stream(self, body):
         """SGLang /generate as a stream of incremental chunks."""
-        request = urllib.request.Request(self.sglang_url + '/generate', data=json.dumps({**adapter_cache_key(body), 'stream': True}).encode(),
+        request = urllib.request.Request(self.sglang_url + '/generate',
+                                         data=json.dumps({**position_memory_cache_key(adapter_cache_key(body)), 'stream': True}).encode(),
                                          headers={'Content-Type': 'application/json'})
         meta = None
         try:

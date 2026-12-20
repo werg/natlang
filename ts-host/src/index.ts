@@ -222,11 +222,23 @@ export {
 export type {
   MirrorLessonInput,
   MirrorLessonOptions,
+  UnifiedCompactOptions,
+  UnifiedCompactResult,
   UnifiedCurateRequest,
   UnifiedCurateResult,
+  UnifiedGraduateOptions,
+  UnifiedGraduateResult,
   UnifiedMemoryOptions,
+  UnifiedMergeOptions,
+  UnifiedMergeResult,
+  UnifiedPruneCapabilitiesOptions,
+  UnifiedRecordOutcomesOptions,
+  UnifiedRecordOutcomesResult,
+  UnifiedRetireLessonOptions,
+  UnifiedRetireLessonResult,
   UnifiedRetrieveOptions,
   UnifiedRetrieveResult,
+  UnifiedRollbackResult,
 } from './memory/unified-store.js';
 export {
   CRISP_FAST_PATH_SCHEMA,

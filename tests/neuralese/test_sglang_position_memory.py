@@ -1,0 +1,181 @@
+"""Front-end bridge unit tests for SGLang Position-Memory + FFN HyperLoRA routing & CLI forwarding."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from natlang_neuralese.serve.engine import GenerationRequest
+from natlang_neuralese.serve.sglang_actor import (
+    POSITION_MEMORY_KEY,
+    SglangEngine,
+    attest_sglang_position_memory,
+    position_memory_cache_key,
+    sglang_fork_supports_position_memory,
+    sglang_position_memory_launch_args,
+)
+
+
+class _DummyTokenizer:
+    def __len__(self) -> int:
+        return 0
+
+    def convert_ids_to_tokens(self, ids):
+        return []
+
+
+def _minimal_bound_engine(
+    *,
+    fork: dict,
+    position_memory=None,
+    position_memory_dir: str | None = None,
+    position_memory_active: bool | None = None,
+) -> SglangEngine:
+    engine = object.__new__(SglangEngine)
+    engine.role_tokens = SimpleNamespace(
+        produce_open=10, produce_close=11, consume_open=12, consume_close=13
+    )
+    engine.checkpoint_sha256 = "a" * 64
+    engine.tokenizer = _DummyTokenizer()
+    engine.rl_policy_binding = {"checkpoint_sha256": "a" * 64}
+    engine.native_identity = {"checkpoint_sha256": "a" * 64}
+    engine.position_memory = position_memory
+    export_manifest = {
+        "checkpoint_sha256": "a" * 64,
+        "dtype": "bfloat16",
+        "weights_sha256": "b" * 64,
+        "serving": {"banned_token_ids": [10, 11, 12, 13]},
+    }
+    engine.bind_sglang(
+        "http://127.0.0.1:30999",
+        export_manifest=export_manifest,
+        fork=fork,
+        position_memory_dir=position_memory_dir,
+        position_memory_active=position_memory_active,
+    )
+    return engine
+
+
+def test_fork_marker_detection_and_real_sglang_fork_attestation(tmp_path):
+    # Older fork without NATLANG_POSITION_MEMORY marker.
+    old_pkg = tmp_path / "old_fork/python/sglang"
+    (old_pkg / "srt/sampling").mkdir(parents=True)
+    (old_pkg / "__init__.py").write_text("")
+    (old_pkg / "srt/sampling/natlang_params.py").write_text("NATLANG_SHARED_BASIS_BCA = True\n")
+    assert sglang_fork_supports_position_memory({"package": str(old_pkg / "__init__.py")}) is False
+    assert sglang_fork_supports_position_memory({"position_memory": False}) is False
+
+    # Fork advertising NATLANG_POSITION_MEMORY in natlang_params.py.
+    (old_pkg / "srt/sampling/natlang_params.py").write_text("NATLANG_POSITION_MEMORY = True\n")
+    assert sglang_fork_supports_position_memory({"package": str(old_pkg / "__init__.py")}) is True
+    assert sglang_fork_supports_position_memory({"position_memory": True}) is True
+
+    # Fake python shim probing the fixture package.
+    py_shim = tmp_path / "python"
+    py_shim.write_text('#!/bin/sh\nprintf "%s\\n" ' + str(old_pkg / "__init__.py") + "\n")
+    py_shim.chmod(0o755)
+    assert attest_sglang_position_memory(str(py_shim)) is True
+
+    # Verify our actual local sglang-natlang fork checkout advertises NATLANG_POSITION_MEMORY.
+    real_fork_pkg = Path(__file__).resolve().parents[3] / "sglang-natlang" / "python" / "sglang" / "__init__.py"
+    if real_fork_pkg.is_file():
+        assert sglang_fork_supports_position_memory(real_fork_pkg) is True
+
+
+def test_sglang_position_memory_cli_arg_forwarding(tmp_path):
+    pm_dir = tmp_path / "pm_export"
+    pm_dir.mkdir()
+
+    # Supported fork -> forwards --natlang-position-memory-* flags.
+    cli = sglang_position_memory_launch_args(
+        pm_dir,
+        {"position_memory": True},
+        scope="main",
+        top_k=4,
+        threshold=0.82,
+    )
+    assert cli == [
+        "--natlang-position-memory-dir",
+        str(pm_dir.resolve()),
+        "--natlang-position-memory-scope",
+        "main",
+        "--natlang-position-memory-top-k",
+        "4",
+        "--natlang-position-memory-threshold",
+        "0.82",
+    ]
+
+    # Older fork without marker or missing dir -> forwards nothing.
+    assert sglang_position_memory_launch_args(pm_dir, {"position_memory": False}) == []
+    assert sglang_position_memory_launch_args(None, {"position_memory": True}) == []
+
+
+def test_sglang_reason_routes_to_sglang_when_supported_and_loaded_else_falls_back():
+    req = GenerationRequest(messages=[], temperature=0.0, adapters=[])
+    plan = [("tokens", [1, 2, 3])]
+    fake_pm = SimpleNamespace(cache_identity="c" * 64)
+
+    # 1. Fork supports NATLANG_POSITION_MEMORY AND server loaded the bank -> routes to SGLang!
+    eng_sglang = _minimal_bound_engine(
+        fork={"position_memory": True},
+        position_memory=fake_pm,
+        position_memory_dir="/tmp/pm",
+    )
+    assert eng_sglang._sglang_reason(req, plan) is None
+    se = eng_sglang.rl_policy_binding["serving_engine"]
+    assert se["position_memory_supported"] is True
+    assert se["position_memory_active"] is True
+    assert se["position_memory_dir"] == "/tmp/pm"
+    assert eng_sglang.route_attestation()["position_memory"] == {
+        "supported": True,
+        "active": True,
+        "dir": "/tmp/pm",
+    }
+
+    # 2. Older fork without NATLANG_POSITION_MEMORY -> keeps native fallback ('position_memory').
+    eng_old = _minimal_bound_engine(
+        fork={"position_memory": False},
+        position_memory=fake_pm,
+        position_memory_dir="/tmp/pm",
+    )
+    assert eng_old._sglang_reason(req, plan) == "position_memory"
+    assert eng_old.sglang_position_memory_active is False
+
+    # 3. Fork supports marker, but server did NOT load a position-memory bank -> keeps native fallback.
+    eng_unloaded = _minimal_bound_engine(
+        fork={"position_memory": True},
+        position_memory=fake_pm,
+        position_memory_dir=None,
+    )
+    assert eng_unloaded._sglang_reason(req, plan) == "position_memory"
+
+
+def test_position_memory_cache_key_and_request_override_forwarding():
+    # Explicit False / True overrides get isolated extra_keys; default requests stay untouched.
+    body_default = {"input_ids": [1, 2], "sampling_params": {"custom_params": {}}}
+    assert position_memory_cache_key(body_default) == body_default
+
+    body_off = {
+        "input_ids": [1, 2],
+        "sampling_params": {"custom_params": {POSITION_MEMORY_KEY: False}},
+    }
+    assert position_memory_cache_key(body_off)["extra_key"] == "natlang-pm:off"
+
+    body_on = {
+        "input_ids": [1, 2],
+        "extra_key": "natlang-adapter:abc",
+        "sampling_params": {"custom_params": {POSITION_MEMORY_KEY: True}},
+    }
+    assert position_memory_cache_key(body_on)["extra_key"] == "natlang-adapter:abc|natlang-pm:on"
+
+    # Per-request override helper extracts explicit bools cleanly.
+    req_off = GenerationRequest(messages=[])
+    req_off.position_memory = False
+    assert SglangEngine._request_position_memory_override(req_off) is False
+    req_on = GenerationRequest(messages=[])
+    req_on.natlang_position_memory = True
+    assert SglangEngine._request_position_memory_override(req_on) is True
+    assert SglangEngine._request_position_memory_override(GenerationRequest(messages=[])) is None

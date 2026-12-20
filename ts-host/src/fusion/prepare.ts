@@ -15,18 +15,37 @@ import type { FusionOptions } from '../runtime/fusion.js';
 /** Facts, the selected planner's plan and the report for the project at `root`. `runtime` is needed for planners that use a model. */
 export async function analyzeFusion(root: string, settings: FusionSettings, runtime?: NatlangRuntime):
     Promise<{ facts: FusionFacts; plan: FusionPlan; report: FusionReport }> {
-  const facts = fusionFacts(root, nodeSourceFiles(root), { observed: observedSource(root, settings) });
+  const opened = openObservedSource(root, settings, runtime);
+  let facts: FusionFacts;
+  try {
+    facts = fusionFacts(root, nodeSourceFiles(root), { observed: opened?.source });
+  } finally {
+    opened?.close();
+  }
   const options = { observedMinRuns: settings.observed?.minRuns };
   const plan = settings.planner === 'crisp' || !runtime ? crispPlan(facts, options) : await planFusionWith(runtime, facts, settings.planner, undefined, options);
   return { facts, plan, report: fusionReport(facts, plan, settings) };
 }
 
-/** Recorded runs for observed readers: only when the settings ask for them and the store exists. */
-function observedSource(root: string, settings: FusionSettings): ReturnType<typeof observedFromStore> | undefined {
+/**
+ * Recorded runs for observed readers: only when the settings ask for them, the store exists,
+ * and the runtime has not opted out of the machine call store (`calls: false`).
+ * Returns a disposer so the SQLite handle is always closed once synchronous `fusionFacts` finishes.
+ */
+function openObservedSource(
+  root: string,
+  settings: FusionSettings,
+  runtime?: NatlangRuntime,
+): { source: ReturnType<typeof observedFromStore>; close: () => void } | undefined {
   if (!settings.observed) return undefined;
+  if (!settings.observed.store && runtime?.options.calls === false) return undefined;
   const storeRoot = settings.observed.store ? resolve(root, settings.observed.store) : machineStoreRoot();
   if (!storeRoot || !existsSync(join(storeRoot, 'calls.sqlite'))) return undefined;
-  return observedFromStore(openMachineStore(storeRoot), settings.observed.minRuns);
+  const store = openMachineStore(storeRoot);
+  return {
+    source: observedFromStore(store, settings.observed.minRuns),
+    close: () => { store.close(); },
+  };
 }
 
 /** The runtime option for a launched program, and nothing when fusion is off. */

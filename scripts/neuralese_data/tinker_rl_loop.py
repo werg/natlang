@@ -114,9 +114,9 @@ _PRIVILEGED_HINDSIGHT_RE = re.compile(
     r'<\|natlang_privileged_hindsight\|>.*?</\|natlang_privileged_hindsight\|>\s*',
     re.DOTALL,
 )
-_ARCHITECT_RETRY_PHASE_RE = re.compile(
-    r'\b(?:architect|retry|second attempt|previous attempt|verifier failure|diagnose|repair)\b',
-    re.IGNORECASE,
+_EVOLVE_ARCHITECT_SYSTEM_MARKERS = (
+    'evolveDomainArchitect',
+    'You are the Architect growing a modular, NatLang-native living domain codebase',
 )
 
 
@@ -775,9 +775,27 @@ def resolve_joint_selfplay_ratio(
     return 0.0
 
 
+def _default_memetic_tasks_exists(
+    default_memetic_tasks_fn: Callable[[], str | os.PathLike[str] | None] | None = None,
+) -> bool:
+    """Return True iff the default registry memetic tasks file actually exists on disk."""
+    try:
+        if default_memetic_tasks_fn is not None:
+            mem_path = default_memetic_tasks_fn()
+        else:
+            import grpo as grpo_mod
+
+            mem_path = grpo_mod.default_memetic_tasks()
+    except Exception:
+        return False
+    return bool(mem_path and Path(mem_path).is_file())
+
+
 def validate_memetic_native_state_args(
     args: argparse.Namespace,
     rubric_mix: Mapping[str, float] | None = None,
+    *,
+    default_memetic_tasks_fn: Callable[[], str | os.PathLike[str] | None] | None = None,
 ) -> None:
     """Validate mutually exclusive local native-state launcher flags and fail-fast memetic requirements."""
     llama_model = getattr(args, 'memetic_llama_model', None)
@@ -791,8 +809,9 @@ def validate_memetic_native_state_args(
     needs_memetic_backend = False
     if mix.get('counterfactual_lift', 0.0) > 0.0:
         if bool(getattr(args, 'include_memetic_tasks', False)):
-            needs_memetic_backend = True
-        else:
+            if bool(getattr(args, '_include_memetic_tasks_explicit', False)) or _default_memetic_tasks_exists(default_memetic_tasks_fn):
+                needs_memetic_backend = True
+        if not needs_memetic_backend:
             for lib_path in (getattr(args, 'librarian_tasks', None) or ()):
                 p = Path(lib_path)
                 if p.is_file():
@@ -1830,7 +1849,7 @@ class TinkerSamplingProxy:
             },
         }
         if body.get('exact_ids') or body.get('x_natlang_rl_capture'):
-            response['x_natlang_rl_capture'] = {
+            capture_payload: dict[str, Any] = {
                 'schema': 'natlang.tinker-rl-capture/v1',
                 'model': model_label,
                 'prompt': [{'kind': 'tokens', 'token_ids': prompt_ids}],
@@ -1842,6 +1861,10 @@ class TinkerSamplingProxy:
                     for tok, lp in zip(comp_tokens, comp_logprobs)
                 ],
             }
+            if inject_hindsight:
+                capture_payload['privileged_hindsight_injected'] = True
+                capture_payload['student_prompt_ids'] = turn_rec['student_prompt_ids']
+            response['x_natlang_rl_capture'] = capture_payload
         return response
 
     def _proxy_native_state_request(
@@ -2411,6 +2434,27 @@ def _scrub_withheld_values(text: str, withheld: Sequence[str]) -> str:
     return cleaned
 
 
+def _extract_task_family(row: Mapping[str, Any], *, fallback: str = '') -> str:
+    """Extract canonical task family across live episode dicts, ``TrajectoryRecorder`` rows, and task rows."""
+    meta = row.get('metadata') if isinstance(row.get('metadata'), Mapping) else {}
+    curr = row.get('curriculum') if isinstance(row.get('curriculum'), Mapping) else {}
+    curr_rl = curr.get('rl') if isinstance(curr.get('rl'), Mapping) else {}
+    evolve_spec = row.get('evolve_spec') if isinstance(row.get('evolve_spec'), Mapping) else {}
+    for cand in (
+        row.get('task_family'),
+        meta.get('task_family'),
+        meta.get('family'),
+        curr_rl.get('family'),
+        row.get('family'),
+        row.get('taskFamily'),
+        evolve_spec.get('taskFamily'),
+        fallback,
+    ):
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return str(fallback or '').strip()
+
+
 def extract_hindsight_hint_from_episode(
     episode: Mapping[str, Any],
     *,
@@ -2463,12 +2507,10 @@ def extract_hindsight_hint_from_episode(
     if not procedure_tools and not child_fns:
         return None
 
-    family = str(
-        episode.get('task_family')
-        or episode.get('family')
-        or traj.get('function')
-        or 'unspecified'
-    ).strip() or 'unspecified'
+    family = _extract_task_family(
+        episode,
+        fallback=str(traj.get('function') or 'unspecified'),
+    ) or 'unspecified'
     parts = [f'Family {family} verified workflow:']
     if procedure_tools:
         parts.append('tools ' + ' -> '.join(procedure_tools[:8]))
@@ -2597,28 +2639,61 @@ def strip_privileged_hindsight_from_rollout(rollout: Mapping[str, Any]) -> dict[
     return row
 
 
+def _message_text(msg: Mapping[str, Any]) -> str:
+    content = msg.get('content')
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(part.get('text') or '')
+            for part in content
+            if isinstance(part, Mapping) and isinstance(part.get('text'), str)
+        ]
+        return '\n'.join(parts)
+    return ''
+
+
+def _messages_have_privileged_hindsight(messages: Sequence[Mapping[str, Any]] | None) -> bool:
+    for msg in (messages or ()):
+        if not isinstance(msg, Mapping):
+            continue
+        if msg.get('privileged') is True:
+            return True
+        if PRIVILEGED_HINDSIGHT_OPEN in _message_text(msg):
+            return True
+    return False
+
+
+def _is_evolve_architect_system_message(messages: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True iff ``messages[0]`` is a system message explicitly identifying ``evolveDomainArchitect``."""
+    if not messages or not isinstance(messages[0], Mapping):
+        return False
+    if str(messages[0].get('role') or '').strip().lower() != 'system':
+        return False
+    sys_text = _message_text(messages[0])
+    return any(marker in sys_text for marker in _EVOLVE_ARCHITECT_SYSTEM_MARKERS)
+
+
 def _should_inject_privileged_hindsight(
     body: Mapping[str, Any],
     messages: Sequence[Mapping[str, Any]],
     ep_cfg: Mapping[str, Any],
 ) -> bool:
     """Return True iff this request is a privileged teacher/architect retry turn eligible for hindsight hints."""
-    if str(body.get('jolt_role') or '').strip().lower() == 'student':
+    jolt_role = str(body.get('jolt_role') or '').strip().lower()
+    if jolt_role == 'student':
         return False
-    if str(body.get('jolt_role') or '').strip().lower() == 'teacher':
+    phase = str(body.get('x_natlang_phase') or '').strip().lower()
+    if phase in ('architect', 'retry_executor'):
+        return True
+    if jolt_role in ('teacher', 'architect'):
         return True
     if bool(body.get('is_retry')) or bool(body.get('hindsight_privileged')):
         return True
     if not bool(ep_cfg.get('hindsight_retry_only', True)):
         return True
     if str(ep_cfg.get('rubric_kind') or '') == 'evolve_architect':
-        joined = '\n'.join(
-            str(m.get('content') or '')[:600]
-            for m in messages[:3]
-            if isinstance(m, Mapping)
-        )
-        if _ARCHITECT_RETRY_PHASE_RE.search(joined):
-            return True
+        return _is_evolve_architect_system_message(messages)
     return False
 
 
@@ -2728,13 +2803,7 @@ class HindsightHintBank:
         if self._is_excluded(task_row, eff_excl):
             return []
         tid = str(task_row.get('id') or task_row.get('task_id') or task_row.get('taskId') or '')
-        fam = str(
-            (task_row.get('curriculum') or {}).get('rl', {}).get('family')
-            or task_row.get('family')
-            or task_row.get('taskFamily')
-            or task_row.get('task_family')
-            or ''
-        ).strip()
+        fam = _extract_task_family(task_row)
         if not fam or fam not in self.by_family:
             return []
         target_sgs = {str(g) for g in (task_row.get('source_groups') or ()) if g}
@@ -2843,11 +2912,7 @@ class WeaknessReplayTracker:
             if row_is_held(ep, eff_excl, check_split=False) or _evolve_row_is_held(ep, eff_excl):
                 continue
             tid = str(ep.get('task_id') or ep.get('id') or '')
-            fam = str(
-                ep.get('task_family')
-                or btwr.get_episode_family(ep)
-                or 'unknown'
-            ).strip() or 'unknown'
+            fam = _extract_task_family(ep, fallback=str(btwr.get_episode_family(ep) or 'unknown')) or 'unknown'
             passed = bool(ep.get('passed')) and not bool(ep.get('timed_out'))
             hist = self.family_outcomes.setdefault(fam, [])
             hist.append(passed)
@@ -2890,11 +2955,7 @@ class WeaknessReplayTracker:
             if row_is_held(row, eff_excl, check_split=False) or _evolve_row_is_held(row, eff_excl):
                 continue
             tid = str(row.get('task_id') or row.get('id') or '')
-            fam = str(
-                row.get('task_family')
-                or btwr.get_episode_family(row)
-                or 'unknown'
-            ).strip() or 'unknown'
+            fam = _extract_task_family(row, fallback=str(btwr.get_episode_family(row) or 'unknown')) or 'unknown'
             passed = bool(row.get('passed')) and not bool(row.get('timed_out'))
             modes = self._classify_failure_modes(row, fam, tid)
             recent.append((tid, fam, passed, modes))
@@ -2966,14 +3027,7 @@ class WeaknessReplayTracker:
             v_cnt = int((visits or {}).get(tkey, 0))
             if cap is not None and v_cnt >= int(cap):
                 continue
-            fam = str(
-                ((row.get('curriculum') or {}).get('rl') or {}).get('family')
-                or row.get('family')
-                or row.get('taskFamily')
-                or row.get('task_family')
-                or btwr.get_episode_family(row)
-                or 'unknown'
-            ).strip()
+            fam = _extract_task_family(row, fallback=str(btwr.get_episode_family(row) or 'unknown')) or 'unknown'
             score = 0.0
             if fam in weak_fams:
                 score += 2.0 * weak_fams[fam]
@@ -3541,8 +3595,6 @@ class RubricBatchScheduler:
         saved_weak = state.get('weakness_state')
         if isinstance(saved_weak, Mapping):
             self.weakness_tracker.load_state_dict(saved_weak)
-        else:
-            self.weakness_tracker.load_state_dict({})
         rs = state.get('rng_state')
         if isinstance(rs, (list, tuple)) and len(rs) == 3:
             self.rng.setstate((int(rs[0]), tuple(int(x) for x in rs[1]), rs[2]))
@@ -4474,11 +4526,23 @@ def extract_evolve_exact_id_turns(
             model_resp = t.get('model_response') if isinstance(t.get('model_response'), Mapping) else {}
             sampling = model_resp.get('rl_sampling')
             p_ids, c_ids, lps = _extract_sampling_ids_and_logprobs(sampling)
-            prompt_msgs = list(t.get('context') or ())
+            raw_prompt_msgs = list(t.get('context') or ())
+            has_privileged = bool(
+                (isinstance(sampling, Mapping) and sampling.get('privileged_hindsight_injected'))
+                or _messages_have_privileged_hindsight(raw_prompt_msgs)
+            )
+            prompt_msgs, _ = strip_privileged_hindsight_from_messages(raw_prompt_msgs)
+            raw_student_p = sampling.get('student_prompt_ids') if isinstance(sampling, Mapping) else None
+            student_p_ids = (
+                [int(x) for x in raw_student_p]
+                if isinstance(raw_student_p, list) and raw_student_p
+                else None
+            )
             tools = list(t.get('tools_offered') or ())
             target = ces._assistant_to_target(t)
             truncated = str(model_resp.get('finish_reason') or '') == 'length'
-            p_toks = len(p_ids) if p_ids else int((model_resp.get('usage') or {}).get('prompt_tokens') or 0)
+            eff_rec_p_ids = student_p_ids if student_p_ids else (p_ids if (p_ids and not has_privileged) else None)
+            p_toks = len(eff_rec_p_ids) if eff_rec_p_ids else int((model_resp.get('usage') or {}).get('prompt_tokens') or 0)
             c_toks = len(c_ids) if c_ids else int((model_resp.get('usage') or {}).get('completion_tokens') or 0)
             rec_item: dict[str, Any] = {
                 'turn_index': idx,
@@ -4493,12 +4557,14 @@ def extract_evolve_exact_id_turns(
                 'actor_role': 'inkling',
                 'truncated': truncated,
             }
-            if p_ids:
-                rec_item['prompt_token_ids'] = p_ids
+            if student_p_ids:
+                rec_item['student_prompt_ids'] = student_p_ids
+            if eff_rec_p_ids:
+                rec_item['prompt_token_ids'] = eff_rec_p_ids
             if c_ids:
                 rec_item['completion_token_ids'] = c_ids
             rec_turns.append(rec_item)
-            if p_ids and c_ids and lps is not None:
+            if p_ids and c_ids and lps is not None and not has_privileged:
                 exact_turns.append({
                     'turn_index': idx,
                     'invocation_id': inv_id,
@@ -4512,6 +4578,8 @@ def extract_evolve_exact_id_turns(
     if not exact_turns and proxy_turns:
         for idx, pt in enumerate(proxy_turns):
             if pt.get('is_decision_score'):
+                continue
+            if pt.get('privileged_hindsight_injected') or _messages_have_privileged_hindsight(pt.get('messages') or ()):
                 continue
             p_ids = pt.get('prompt_ids')
             c_ids = pt.get('completion_ids')
@@ -4534,23 +4602,38 @@ def extract_evolve_exact_id_turns(
 
     if not rec_turns and proxy_turns:
         for idx, pt in enumerate(proxy_turns):
+            raw_msgs = list(pt.get('messages') or ())
+            has_privileged = bool(
+                pt.get('privileged_hindsight_injected')
+                or _messages_have_privileged_hindsight(raw_msgs)
+            )
+            clean_msgs, _ = strip_privileged_hindsight_from_messages(raw_msgs)
             p_ids = pt.get('prompt_ids') or []
+            raw_student_p = pt.get('student_prompt_ids')
+            student_p_ids = (
+                [int(x) for x in raw_student_p]
+                if isinstance(raw_student_p, list) and raw_student_p
+                else None
+            )
+            eff_rec_p_ids = student_p_ids if student_p_ids else ([int(x) for x in p_ids] if (p_ids and not has_privileged) else None)
             c_ids = pt.get('completion_ids') or []
             rec_item = {
                 'turn_index': int(pt.get('turn_index', idx)),
                 'invocation_id': str(pt.get('invocation_id') or f'proxy_{idx}'),
                 'invocation_role': str(pt.get('invocation_role') or 'root'),
-                'messages': list(pt.get('messages') or ()),
-                'prompt': list(pt.get('messages') or ()),
+                'messages': clean_msgs,
+                'prompt': clean_msgs,
                 'tools': list(pt.get('tools') or ()),
                 'target': dict(pt.get('assistant_message') or {'role': 'assistant', 'content': ''}),
-                'prompt_tokens': int(pt.get('prompt_tokens') or len(p_ids)),
+                'prompt_tokens': int(len(eff_rec_p_ids) if eff_rec_p_ids else (pt.get('prompt_tokens') or 0)),
                 'completion_tokens': int(pt.get('completion_tokens') or len(c_ids)),
                 'actor_role': str(pt.get('actor_role') or 'inkling'),
                 'truncated': bool(pt.get('truncated')),
             }
-            if p_ids:
-                rec_item['prompt_token_ids'] = [int(x) for x in p_ids]
+            if student_p_ids:
+                rec_item['student_prompt_ids'] = student_p_ids
+            if eff_rec_p_ids:
+                rec_item['prompt_token_ids'] = eff_rec_p_ids
             if c_ids:
                 rec_item['completion_token_ids'] = [int(x) for x in c_ids]
             rec_turns.append(rec_item)
@@ -4899,6 +4982,8 @@ def run_evolve_swe_group(
                 '--architect-rounds', str(max(1, int(architect_rounds))),
                 '--architect-temperature', f'{eff_temp:.4f}',
             ])
+        else:
+            cmd.append('--no-architect')
         if evolve_weights:
             cmd.extend(['--weights', str(evolve_weights)])
         if evolve_compile_site_url:
@@ -5187,7 +5272,7 @@ def run_evolve_swe_group(
 
         ep_record: dict[str, Any] = {
             'task_id': task_id,
-            'task_family': str(task_row.get('family') or task_spec.get('taskFamily') or eff_rubric),
+            'task_family': _extract_task_family(task_row, fallback=str(task_spec.get('taskFamily') or eff_rubric)),
             'rubric_kind': eff_rubric,
             'rubric_score': rubric_score,
             'source_groups': source_groups,
@@ -5447,6 +5532,7 @@ def build_opsd_twin_ce_datums(
         'skipped_held': 0,
         'skipped_answers_not_withheld': 0,
         'skipped_unverified_turns': 0,
+        'skipped_renderer_errors': 0,
         'masked_broken_turns': 0,
         'repair_turns_used': 0,
         'datums_built': 0,
@@ -5542,19 +5628,29 @@ def build_opsd_twin_ce_datums(
                 if full_ids[:len(p_ids)] == p_ids and len(full_ids) > len(p_ids):
                     prompt_ids = p_ids
                     action_ids = full_ids[len(p_ids):]
-            except Exception:
-                prompt_ids, action_ids = [], []
-        if (not prompt_ids or not action_ids) and tokenizer is not None and hasattr(tokenizer, 'encode'):
-            try:
-                prompt_ids, action_ids, _ = tsd.render_segment_prompt_and_action(seg, renderer=None, tokenizer=tokenizer)
-            except Exception:
-                prompt_ids, action_ids = [], []
-        if (not prompt_ids or not action_ids):
-            raw_p = src_turn.get('prompt_token_ids')
-            raw_c = src_turn.get('completion_token_ids')
-            if isinstance(raw_p, list) and raw_p and isinstance(raw_c, list) and raw_c:
-                prompt_ids = [int(x) for x in raw_p]
-                action_ids = [int(x) for x in raw_c]
+            except Exception as exc:
+                stats['skipped_renderer_errors'] += 1
+                print(
+                    f'[opsd] skipping segment turn={seg.turn_index} due to renderer error: {exc!r}',
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if not prompt_ids or not action_ids:
+                stats['skipped_renderer_errors'] += 1
+                continue
+        else:
+            if tokenizer is not None and hasattr(tokenizer, 'encode'):
+                try:
+                    prompt_ids, action_ids, _ = tsd.render_segment_prompt_and_action(seg, renderer=None, tokenizer=tokenizer)
+                except Exception:
+                    prompt_ids, action_ids = [], []
+            if not prompt_ids or not action_ids:
+                raw_p = src_turn.get('student_prompt_ids') or src_turn.get('prompt_token_ids')
+                raw_c = src_turn.get('completion_token_ids')
+                if isinstance(raw_p, list) and raw_p and isinstance(raw_c, list) and raw_c:
+                    prompt_ids = [int(x) for x in raw_p]
+                    action_ids = [int(x) for x in raw_c]
 
         if not prompt_ids or not action_ids:
             continue
@@ -5824,6 +5920,7 @@ def run_task_group(
                 'actor_role': str(t.get('actor_role') or 'inkling'),
                 'invocation_role': str(t.get('invocation_role') or 'root'),
                 'truncated': bool(t.get('truncated')),
+                **({'student_prompt_ids': list(t['student_prompt_ids'])} if isinstance(t.get('student_prompt_ids'), list) and t.get('student_prompt_ids') else {}),
                 **({'decision': dict(t['decision'])} if isinstance(t.get('decision'), Mapping) else {}),
                 **({'is_decision_score': True} if t.get('is_decision_score') else {}),
             }
@@ -5909,7 +6006,7 @@ def run_task_group(
             )
         ep_record: dict[str, Any] = {
             'task_id': task_id,
-            'task_family': str(task_row.get('family') or ''),
+            'task_family': _extract_task_family(task_row),
             'rubric_kind': rubric_score.family,
             'rubric_score': rubric_score,
             'source_groups': source_groups,
@@ -5961,9 +6058,10 @@ def run_task_group(
         truncated_cases = {
             str(t['executor_case_id']) for t in combined_raw if t.get('truncated') and t.get('executor_case_id') is not None
         }
-        # Only Inkling sampled turns enter Tinker's GRPO batch (worker LFM3 and scored-only decision turns have no Tinker logprobs).
+        # Only Inkling sampled turns enter Tinker's GRPO batch (worker LFM3, scored-only decision turns,
+        # and privileged-hindsight turns have no on-policy student Tinker logprobs).
         for t in inkling_turns:
-            if t.get('is_decision_score') or not t.get('completion_ids'):
+            if t.get('is_decision_score') or t.get('privileged_hindsight_injected') or not t.get('completion_ids'):
                 continue
             j_role = (
                 ('executor' if (t.get('invocation_role') == 'child' or t.get('executor_case_id') is not None) else 'supervisor')
@@ -6217,7 +6315,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help=f'Share of bucket draws prioritized for active failing families/weakness modes '
                         f'(default {DEFAULT_WEAKNESS_REPLAY_SHARE}; 0.0 opts out)')
 
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = p.parse_args(argv)
+    args._include_memetic_tasks_explicit = '--include-memetic-tasks' in raw_argv
     if args.no_concise_pass_bonus:
         args.concise_pass_bonus = 0.0
     if args.no_idiomatic_bonus:

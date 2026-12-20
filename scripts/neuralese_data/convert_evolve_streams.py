@@ -551,6 +551,16 @@ def convert_evolve_exports(
             fh_adapt.write(json.dumps(adapt_item, ensure_ascii=False) + '\n')
             counts['adaptation_meta_rows'] += 1
 
+    # 4c. Harvest binary/finite decision rows (`decision-rows.jsonl`) right beside converted streams
+    from scripts.neuralese_data.build_evolve_lfm3_sft_chains import harvest_evolve_decision_rows
+
+    decision_summary = harvest_evolve_decision_rows(
+        [in_dir, out_dir],
+        excluded=excluded,
+        out_path=out_dir / 'decision-rows.jsonl',
+    )
+    counts['decision_rows'] = int(decision_summary['rows'])
+
     summary = {
         'schema': 'natlang.evolve-conversion-summary/1',
         'input_dir': str(in_dir),

@@ -5,9 +5,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 import {
@@ -19,6 +19,7 @@ import {
   createNatlangRuntime,
   defineNatlang,
   loadVirtualNatlang,
+  nodeSourceFiles,
   normalizeVerifierCommand,
   openProjectKb,
   preflightDomainTask,
@@ -28,11 +29,15 @@ import { DEFAULT_TIER_SHADOW_RATE } from '../dist/calls/tiers.js';
 import { evolveCommand, shouldEnableEvolveArchitect } from '../dist/cli/evolve.js';
 import { kbCommand } from '../dist/cli/supervision.js';
 import { readProjectTuneRounds, resolveTuneCliDefaults } from '../dist/cli/tune.js';
+import { fusionFacts } from '../dist/fusion/facts.js';
+import { analyzeFusion } from '../dist/fusion/prepare.js';
 import { parseFusionSettings } from '../dist/fusion/settings.js';
 import { improveDirectory } from '../dist/improvement/program.js';
 import { NativeToolAgent } from '../dist/native/agent.js';
 import { MemoryNeuraleseStore } from '../dist/native/neuralese-store.js';
+import { TOOLS_PROMPT } from '../dist/native/prompt.js';
 import { parsePackageManifest } from '../dist/package/manifest.js';
+import { pieceBank, servingRequest } from '../dist/teacher/serving-request.js';
 
 function initGitWorktreeRepo() {
   const work = mkdtempSync(join(tmpdir(), 'natlang-default-on-git-'));
@@ -457,6 +462,21 @@ test('ChunkyMegachunkBridge defaults writeToKb to true when NATLANG_CHUNKY_URL i
     assert.equal(t3.write_to_kb, false);
     assert.equal(requests.filter((r) => r.url.endsWith('/prefill_megachunk')).at(-1).body.write_to_kb, false);
     await bOptOff.close();
+
+    // Direct latent handoff (`encodedMegachunk` without text/tokens) MUST force write_to_kb: false to avoid HTTP 400
+    const bLatent = createChunkyMegachunkBridgeFromEnv({ NATLANG_CHUNKY_URL: endpoint });
+    const directEncoded = {
+      code_b64: Buffer.alloc(16, 0x11).toString('base64'),
+      code_shape: [1, 4, 2],
+      dtype: 'bfloat16',
+    };
+    const tLatent = await bLatent.onChildComplete({ ...childCtx, callId: 'c_latent', encodedMegachunk: directEncoded });
+    assert.equal(tLatent.handoff_mode, 'encoded_tensor');
+    assert.equal(tLatent.write_to_kb, false, 'direct latent handoff telemetry must report write_to_kb: false');
+    const latentBody = requests.filter((r) => r.url.endsWith('/prefill_megachunk')).at(-1).body;
+    assert.equal(latentBody.write_to_kb, false, 'direct latent handoff must send write_to_kb: false');
+    assert.ok(latentBody.encoded_megachunk, 'direct latent handoff must send encoded_megachunk');
+    await bLatent.close();
   } finally {
     await new Promise((r) => { server.closeAllConnections?.(); server.close(r); });
   }
@@ -524,6 +544,14 @@ test('natlang tune defaults --incremental ON with active release (--full opt-out
     const withRounds = resolveTuneCliDefaults({ flags: new Set(), hasActiveRelease: false, configuredRounds: manifestRounds, hasLearnedSpec: false });
     assert.deepEqual(withRounds, { runIncremental: false, fullRefit: false, useRounds: true });
 
+    // Active release + tune.rounds configured -> rounds MUST take precedence over default --incremental
+    const activeWithRounds = resolveTuneCliDefaults({ flags: new Set(), hasActiveRelease: true, configuredRounds: manifestRounds, hasLearnedSpec: false });
+    assert.deepEqual(activeWithRounds, { runIncremental: false, fullRefit: false, useRounds: true });
+
+    // Active release + tune.rounds configured + --no-rounds -> opts out of rounds and falls back to incremental
+    const activeOptOutRounds = resolveTuneCliDefaults({ flags: new Set(['--no-rounds']), hasActiveRelease: true, configuredRounds: manifestRounds, hasLearnedSpec: false });
+    assert.deepEqual(activeOptOutRounds, { runIncremental: true, fullRefit: false, useRounds: false });
+
     // tune.rounds configured + --no-rounds -> rounds OFF (opt-out)
     const optOutRounds = resolveTuneCliDefaults({ flags: new Set(['--no-rounds']), hasActiveRelease: false, configuredRounds: manifestRounds, hasLearnedSpec: false });
     assert.deepEqual(optOutRounds, { runIncremental: false, fullRefit: false, useRounds: false });
@@ -571,4 +599,79 @@ test('improveDirectory defaults requireImprovement to true (rejects 0-gain propo
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// --- 9. Audit regression checks: servingRequest hoistContracts, fusion SQLite FD close, legal-evidence .nl ---
+
+test('servingRequest hoists return contracts symmetrically with live serving and honors NATLANG_HOIST_CONTRACTS=0 / NATLANG_PROMPT_REVISION=2026-11-22', () => {
+  const recorded = [
+    { role: 'system', content: TOOLS_PROMPT },
+    { role: 'user', content: 'You are inside this call: decideYesNo(x: string): "yes" | "no"\n\nInstructions:\nDecide.' },
+  ];
+  const prevHoist = process.env.NATLANG_HOIST_CONTRACTS;
+  const prevRev = process.env.NATLANG_PROMPT_REVISION;
+  try {
+    delete process.env.NATLANG_HOIST_CONTRACTS;
+    delete process.env.NATLANG_PROMPT_REVISION;
+    const hoisted = servingRequest({ messages: recorded }, { entry: 'runtime', bank: pieceBank() });
+    assert.match(String(hoisted.messages[1].content), /Structural contract: return exactly one of "yes" \| "no"\./);
+
+    process.env.NATLANG_HOIST_CONTRACTS = '0';
+    const envOptOut = servingRequest({ messages: recorded }, { entry: 'runtime', bank: pieceBank() });
+    assert.doesNotMatch(String(envOptOut.messages[1].content), /Structural contract:/);
+
+    delete process.env.NATLANG_HOIST_CONTRACTS;
+    process.env.NATLANG_PROMPT_REVISION = '2026-11-22';
+    const revOptOut = servingRequest({ messages: recorded }, { entry: 'runtime', bank: pieceBank() });
+    assert.doesNotMatch(String(revOptOut.messages[1].content), /Structural contract:/);
+  } finally {
+    if (prevHoist === undefined) delete process.env.NATLANG_HOIST_CONTRACTS;
+    else process.env.NATLANG_HOIST_CONTRACTS = prevHoist;
+    if (prevRev === undefined) delete process.env.NATLANG_PROMPT_REVISION;
+    else process.env.NATLANG_PROMPT_REVISION = prevRev;
+  }
+});
+
+test('analyzeFusion closes its SQLite CallStore handle after reading observed edges and skips machine store when calls: false', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'natlang-fusion-fd-'));
+  const storeDir = join(dir, 'calls-store');
+  try {
+    mkdirSync(join(dir, 'pipe'), { recursive: true });
+    writeFileSync(join(dir, 'pipe', 'a.nl'), '---\nargs: { x: string }\nreturns: string\n---\nStep A.\n', 'utf8');
+    writeFileSync(join(dir, 'pipe', 'b.nl'), '---\nargs: { y: string }\nreturns: string\n---\nStep B.\n', 'utf8');
+    writeFileSync(join(dir, 'pipe.nl'), '---\nargs: { x: string }\nreturns: string\n---\n1. y = a(x).\n2. Return b(y).\n', 'utf8');
+    const store = CallStore.open(storeDir);
+    store.close();
+
+    const countOpenFds = () => (existsSync('/proc/self/fd') ? readdirSync('/proc/self/fd').length : null);
+    const beforeFds = countOpenFds();
+    const settings = parseFusionSettings({ mode: 'on', observed: { store: storeDir, minRuns: 1 } });
+    for (let i = 0; i < 12; i++) {
+      const res = await analyzeFusion(dir, settings);
+      assert.ok(res.facts.edges.length >= 1);
+    }
+    const afterFds = countOpenFds();
+    if (beforeFds !== null && afterFds !== null) {
+      assert.ok(afterFds - beforeFds < 6, `SQLite FD leak detected in analyzeFusion: before=${beforeFds}, after=${afterFds}`);
+    }
+
+    // With runtime.options.calls === false and default machine store, analyzeFusion skips opening the machine store cleanly.
+    const runtimeNoCalls = createNatlangRuntime({ model: async () => ({ calls: [] }), calls: false });
+    try {
+      const resNoCalls = await analyzeFusion(dir, parseFusionSettings({}), runtimeNoCalls);
+      assert.ok(resNoCalls.facts.edges.length >= 1);
+    } finally {
+      runtimeNoCalls.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('domains/legal-evidence .nl files parse with zero skipped/broken files in fusionFacts', () => {
+  const legalDomainRoot = resolve(import.meta.dirname, '../../domains/legal-evidence');
+  assert.equal(existsSync(legalDomainRoot), true, `expected ${legalDomainRoot} to exist`);
+  const facts = fusionFacts(legalDomainRoot, nodeSourceFiles(legalDomainRoot));
+  const brokenNl = facts.skipped.filter((s) => s.source.endsWith('.nl'));
+  assert.deepEqual(brokenNl, [], `expected 0 broken .nl files in domains/legal-evidence, got: ${JSON.stringify(brokenNl)}`);
 });

@@ -1,3 +1,5 @@
+import type { NeuraleseRef } from './neuralese.js';
+
 export type EnvironmentMode = 'fresh' | 'retained';
 export type EvalRequest = { code: string; scope: Record<string, unknown>; body: boolean;
   path: string;
@@ -8,7 +10,7 @@ export type EvalRequest = { code: string; scope: Record<string, unknown>; body: 
   /** Values passed by reference (live objects, functions, capture cells); visible to code as `__live`. */
   live?: Record<string, unknown> };
 export type HostEvent = { operation: string; [key: string]: unknown };
-export type EvalResult = { result: unknown; events: HostEvent[]; logs?: string[] };
+export type EvalResult = { result: unknown; events: HostEvent[]; logs?: string[]; loggedNeuralese?: NeuraleseRef[] };
 
 /** A console writer for one eval; the runtime pages long output for the model. */
 export function consoleWriter(logs: string[], show: (value: unknown) => string): (...values: unknown[]) => void {

@@ -56,14 +56,13 @@ def test_zstd_writer_exports_lone_surrogates(tmp_path):
 
 
 def test_recorded_turns_and_port_records(tmp_path):
-    import common
     import recorded_turns
     recorded_turns.write(tmp_path, 'episode', [{'messages': [{'role': 'tool', 'content': ROW['error']}]}])
     assert recorded_turns.read(tmp_path, 'episode')[0]['messages'][0]['content'] == ROW['error']
-    sink = common.Sink(tmp_path, 'demo')
-    sink.accept({'split': 'train', 'text': ROW['error']})
-    sink.reject('store', 0, 'bad: ' + ROW['error'])
-    sink.close()
+    with jsonio.write_jsonl_text(tmp_path / 'demo.port-records.jsonl') as records_fh:
+        records_fh.write(jsonio.json_line({'split': 'train', 'text': ROW['error']}))
+    with jsonio.write_jsonl_text(tmp_path / 'demo.rejects.jsonl') as rejects_fh:
+        rejects_fh.write(jsonio.json_line({'source': 'store', 'index': 0, 'reason': 'bad: ' + ROW['error']}))
     assert json.loads((tmp_path / 'demo.port-records.jsonl').read_text())['text'] == ROW['error']
     assert json.loads((tmp_path / 'demo.rejects.jsonl').read_text())['reason'] == 'bad: ' + ROW['error']
 

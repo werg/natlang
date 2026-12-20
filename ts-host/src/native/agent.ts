@@ -22,7 +22,7 @@ import { adoptImportedNativeArtifacts } from './nz-file.js';
 import { FileHandle, Folder, FolderHandle, fileListingText } from './scoped-fs.js';
 import { SHOWN_CHARS, SCOPE_VALUE_CHARS, SMALL_VALUE_CHARS, literalFits, note as cutNote, sealedValuesChars, sealedValuesEnabled } from './cutoff.js';
 import type { TrainingGuidance } from './training-guidance.js';
-import { hoistReturnContract } from './contract-hoist.js';
+import { hoistContractsEnabled, hoistReturnContract } from './contract-hoist.js';
 import { runPrefixSharedBranchSearch, type BranchSearchOptions } from './branch-search.js';
 
 /** Scope and input values show at least SCOPE_VALUE_CHARS, and never less than a tool output of the call may. */
@@ -909,14 +909,7 @@ export class NativeToolAgent {
    * text cut. A failed operator keeps the cut and is traced; it never fails the call.
    */
   private hoistContractsEnabled(): boolean {
-    if (this.options.hoistContracts !== undefined) return this.options.hoistContracts;
-    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
-    const raw = env?.NATLANG_HOIST_CONTRACTS?.trim().toLowerCase();
-    if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false;
-    if (raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes') return true;
-    // Strict backward-safety for pinned historical prompt revisions / held_eval arms.
-    if (promptRevision() === '2026-11-22' || (env?.NATLANG_MODEL_FACING ?? '').trim() === 'none') return false;
-    return true;
+    return hoistContractsEnabled(this.options.hoistContracts);
   }
 
   private defaultCompactionMode(): 'crisp' | 'nl' {

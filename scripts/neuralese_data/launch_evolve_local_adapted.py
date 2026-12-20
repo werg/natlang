@@ -66,11 +66,13 @@ def auto_discover_adaptation_artifacts(
     no_position_memory: bool = False,
     no_decision_head: bool = False,
     no_adapter_slots: bool = False,
+    no_shared_basis: bool = False,
 ) -> dict[str, Any]:
     """Auto-discover all on-disk adaptation artifacts using logical roots (`natlang_neuralese.common.paths`).
 
     Discovers by default (unless explicitly opted out via `no_*`):
-      - T3 Compile-Site JIT (`t3_compiler_state`, `t3_kb`, `t3_seed_kb`, `t3_native_query_projector`)
+      - T3 Compile-Site JIT (`t3_compiler_state`, `t3_kb`, `t3_seed_kb`, `t3_native_query_projector`, `t3_kb_rollout_log`)
+      - Domain Meta-Bank SGLang Shared Basis (`sglang_shared_basis`)
       - Position-Memory + FFN HyperLoRA export (`position_memory_dir`)
       - Calibrated Decision Head (`decision_head`)
       - Resident SGLang adapter slots (`adapter_slots=4`, `adapter_rank=48`)
@@ -144,6 +146,7 @@ def auto_discover_adaptation_artifacts(
             bounded_pm = [
                 *nvme.glob("evolve-seesaw*/posmem"),
                 *nvme.glob("seesaw*/posmem"),
+                *nvme.glob("ambitious-wave*/seesaw-posmem/posmem"),
                 *nvme.glob("posmem-*"),
             ]
             position_memory_dir = _newest_posmem_dir(bounded_pm)
@@ -155,7 +158,9 @@ def auto_discover_adaptation_artifacts(
             dh_candidates.extend([
                 ckpt_dir / "decision_head.json",
                 ckpt_dir / "decision_head" / "decision_head.json",
+                ckpt_dir / "decision-head" / "decision_head.json",
                 ckpt_dir / "decision_head.pt",
+                ckpt_dir / "decision-head" / "decision_head.pt",
             ])
         if dom is not None:
             dh_candidates.extend([
@@ -163,14 +168,27 @@ def auto_discover_adaptation_artifacts(
                 dom / ".natlang" / "decision_head" / "decision_head.json",
                 dom / ".natlang" / "decision-head" / "decision_head.json",
                 dom / ".natlang" / "decision_head.pt",
+                dom / ".natlang" / "decision-head" / "decision_head.pt",
             ])
         decision_head = next((p for p in dh_candidates if p.is_file()), None)
+
+    t3_kb_rollout_log: Path | None = None
+    if not no_t3 and t3_kb is not None and dom is not None:
+        t3_kb_rollout_log = dom / ".natlang" / "hkb" / "variational_rollouts.jsonl"
+
+    sglang_shared_basis: Path | None = None
+    if not no_shared_basis and dom is not None:
+        sb_cand = dom / ".natlang" / "meta-bank" / "shared_basis_fp32.safetensors"
+        if sb_cand.is_file():
+            sglang_shared_basis = sb_cand
 
     return {
         "t3_compiler_state": t3_compiler_state,
         "t3_kb": t3_kb,
         "t3_seed_kb": t3_seed_kb,
         "t3_native_query_projector": t3_native_query_projector,
+        "t3_kb_rollout_log": t3_kb_rollout_log,
+        "sglang_shared_basis": sglang_shared_basis,
         "position_memory_dir": position_memory_dir,
         "decision_head": decision_head,
         "adapter_slots": 0 if no_adapter_slots else 4,
@@ -188,6 +206,7 @@ def apply_auto_discovery(
     no_pm = bool(getattr(args, "no_position_memory", False))
     no_dh = bool(getattr(args, "no_decision_head", False))
     no_slots = bool(getattr(args, "no_adapter_slots", False))
+    no_sb = bool(getattr(args, "no_shared_basis", False))
 
     discovered = auto_discover_adaptation_artifacts(
         getattr(args, "domain_dir", None),
@@ -197,6 +216,7 @@ def apply_auto_discovery(
         no_position_memory=no_pm,
         no_decision_head=no_dh,
         no_adapter_slots=no_slots,
+        no_shared_basis=no_sb,
     )
 
     if no_t3:
@@ -204,6 +224,7 @@ def apply_auto_discovery(
         args.t3_kb = None
         args.t3_seed_kb = None
         args.t3_native_query_projector = None
+        args.t3_kb_rollout_log = None
     else:
         if getattr(args, "t3_compiler_state", None) is None:
             args.t3_compiler_state = discovered["t3_compiler_state"]
@@ -213,6 +234,16 @@ def apply_auto_discovery(
             args.t3_seed_kb = discovered["t3_seed_kb"]
         if getattr(args, "t3_native_query_projector", None) is None:
             args.t3_native_query_projector = discovered["t3_native_query_projector"]
+        if getattr(args, "t3_kb_rollout_log", None) is None:
+            if discovered["t3_kb_rollout_log"] is not None:
+                args.t3_kb_rollout_log = discovered["t3_kb_rollout_log"]
+            elif getattr(args, "t3_kb", None) is not None and getattr(args, "domain_dir", None) is not None:
+                args.t3_kb_rollout_log = Path(args.domain_dir).resolve() / ".natlang" / "hkb" / "variational_rollouts.jsonl"
+
+    if no_sb:
+        args.sglang_shared_basis = None
+    elif getattr(args, "sglang_shared_basis", None) is None:
+        args.sglang_shared_basis = discovered["sglang_shared_basis"]
 
     if no_pm:
         args.position_memory_dir = None
@@ -247,10 +278,12 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
     no_t3 = bool(getattr(args, "no_t3", False))
     no_dh = bool(getattr(args, "no_decision_head", False))
     no_slots = bool(getattr(args, "no_adapter_slots", False))
+    no_sb = bool(getattr(args, "no_shared_basis", False))
 
     posmem_dir = None if no_pm else getattr(args, "position_memory_dir", None)
     decision_head = None if no_dh else getattr(args, "decision_head", None)
     t3_state = None if no_t3 else getattr(args, "t3_compiler_state", None)
+    sglang_shared_basis = None if no_sb else getattr(args, "sglang_shared_basis", None)
     adapter_slots = 0 if no_slots else int(getattr(args, "adapter_slots", 4))
     adapter_rank = int(getattr(args, "adapter_rank", 48))
 
@@ -293,6 +326,8 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
             "--hf-export-dir",
             str(actor_store / "sglang-hf"),
         ])
+        if sglang_shared_basis:
+            cmd.extend(["--sglang-shared-basis", str(sglang_shared_basis)])
     if posmem_dir:
         cmd.extend(["--position-memory-dir", str(posmem_dir)])
         if getattr(args, "position_memory_scope", None):
@@ -306,11 +341,13 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
             cmd.append("--t3-share-sglang-engine")
         cmd.extend(["--t3-compiler-state", str(t3_state)])
         if getattr(args, "t3_kb", None):
-            cmd.extend(["--t3-kb", str(args.t3_kb), "--t3-kb-index", getattr(args, "t3_kb_index", "ivf")])
+            cmd.extend(["--t3-kb", str(args.t3_kb), "--t3-kb-index", getattr(args, "t3_kb_index", "auto")])
         if getattr(args, "t3_seed_kb", None):
             cmd.extend(["--t3-seed-kb", str(args.t3_seed_kb), "--t3-seed-kb-index", "ivf"])
         if getattr(args, "t3_native_query_projector", None):
             cmd.extend(["--t3-native-query-projector", str(args.t3_native_query_projector)])
+        if getattr(args, "t3_kb_rollout_log", None):
+            cmd.extend(["--t3-kb-rollout-log", str(args.t3_kb_rollout_log)])
     elif no_t3:
         cmd.append("--no-t3")
     if decision_head:
@@ -419,11 +456,17 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adapter-rank", type=int, default=48)
     ap.add_argument("--no-adapter-slots", action="store_true",
                     help="Opt out of default-on resident SGLang adapter slots (sets --sglang-adapter-slots 0)")
+    ap.add_argument("--sglang-shared-basis", type=Path, default=None,
+                    help="Optional FP32 shared-basis safetensors (auto-discovered from <domain>/.natlang/meta-bank/shared_basis_fp32.safetensors)")
+    ap.add_argument("--no-shared-basis", action="store_true",
+                    help="Opt out of default-on auto-discovered domain Meta-Bank shared-basis serving")
     ap.add_argument("--t3-compiler-state", type=Path, default=None)
     ap.add_argument("--t3-kb", type=Path, default=None)
-    ap.add_argument("--t3-kb-index", default="ivf", choices=("exact", "ivf", "hnsw"))
+    ap.add_argument("--t3-kb-index", default="auto", choices=("auto", "exact", "ivf", "hnsw"))
     ap.add_argument("--t3-seed-kb", type=Path, default=None)
     ap.add_argument("--t3-native-query-projector", type=Path, default=None)
+    ap.add_argument("--t3-kb-rollout-log", type=Path, default=None,
+                    help="Optional JSONL log path for T3 KB variational/retrieval rollouts (auto-defaults to <domain>/.natlang/hkb/variational_rollouts.jsonl when T3 KB is active)")
     ap.add_argument("--no-t3", action="store_true",
                     help="Opt out of default-on auto-discovered T3 Compile-Site JIT & HKB")
     ap.add_argument("--position-memory-dir", type=Path, default=None,

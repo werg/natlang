@@ -8,6 +8,7 @@
 import type { Type } from './types.js';
 import { TypeEnv } from './types.js';
 import { Reject, coerce } from './values.js';
+import { promptRevision } from '../runtime/model-facing.js';
 
 export interface HoistedContract {
   /** Compact JSON-Schema-like object describing the exact structural return shape. */
@@ -90,6 +91,29 @@ function typeToSchema(type: Type, env: TypeEnv, depth = 0): Record<string, unkno
     default:
       return {};
   }
+}
+
+/**
+ * Whether first-pass structural return-contract hoisting is enabled (default true;
+ * opt out via explicit `false`, `NATLANG_HOIST_CONTRACTS=0`, `NATLANG_PROMPT_REVISION=2026-11-22`,
+ * or `NATLANG_MODEL_FACING=none`). Shared by live serving (`native/agent.ts`) and teacher prompt
+ * rebuild (`teacher/serving-request.ts`) so train and serve prompts never drift apart.
+ */
+export function hoistContractsEnabled(explicit?: boolean): boolean {
+  if (explicit !== undefined) return explicit;
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  const raw = env?.NATLANG_HOIST_CONTRACTS?.trim().toLowerCase();
+  if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false;
+  if (raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes') return true;
+  // Strict backward-safety for pinned historical prompt revisions / held_eval arms.
+  if (
+    promptRevision() === '2026-11-22' ||
+    (env?.NATLANG_PROMPT_REVISION ?? '').trim() === '2026-11-22' ||
+    (env?.NATLANG_MODEL_FACING ?? '').trim() === 'none'
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /** Hoist structural constraints from a function's return type and type environment. */

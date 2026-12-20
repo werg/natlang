@@ -395,6 +395,9 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
         wireRequest.x_natlang_rl_capture = true;
         if (wireRequest.x_natlang_rl_top_k === undefined) wireRequest.x_natlang_rl_top_k = 0;
       }
+      if (request.x_natlang_phase && (options.adapters || options.rlCapture) && wireRequest.x_natlang_phase === undefined) {
+        wireRequest.x_natlang_phase = request.x_natlang_phase;
+      }
       // Training guidance and its policy turns are rendered and recorded by the native engine only.
       if (request.privileged_context || request.guidance_policy) {
         if (!options.adapters) throw Object.assign(new Error('training-guidance-unavailable: training guidance runs on a ' +

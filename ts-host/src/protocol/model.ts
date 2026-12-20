@@ -27,6 +27,11 @@ export type ModelTurnRequest = { invocation_id?: string; messages: unknown[]; to
    */
   exact_ids?: true;
   /**
+   * Optional execution phase tag (e.g. `'initial_executor' | 'architect' | 'retry_executor'`), forwarded to
+   * native and local RL proxies as `x_natlang_phase` so phase detection never relies on brittle prompt regexes.
+   */
+  x_natlang_phase?: 'initial_executor' | 'architect' | 'retry_executor' | string;
+  /**
    * `false`: the reply starts after an empty reasoning block (the chat template's `enable_thinking: false`, its
    * generation prompt ending in `<think></think>`): a learned operator's call, whose rows train no reasoning
    * (native/agent.ts operatorWrite). Neuralese transports send it as `chat_template_kwargs.enable_thinking`.

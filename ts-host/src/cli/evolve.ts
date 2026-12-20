@@ -22,15 +22,13 @@ import {
   type EvolutionSelectionStrategy,
   type QuickSanityCheckContext,
 } from '../evolution/index.js';
-import { openProjectKb, retrieveFromProjectKbEntries } from '../memory/project-kb.js';
+import { retrieveFromProjectKbEntries } from '../memory/project-kb.js';
+import { openUnifiedMemory } from '../memory/unified-store.js';
 import {
   discoverDomainPackages,
-  loadCapabilityGraph,
   matchDomainPackages,
   mountDomainPackages,
-  rankWeakCapabilities,
 } from '../package/domain-packages.js';
-import { inspectProjectCompiledArtifacts } from '../runtime/compiled-artifacts.js';
 
 export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve inspect [DOMAIN_DIR] [--json]
@@ -138,10 +136,11 @@ export async function evolveCommand(argv: string[]): Promise<number> {
   if (sub === 'inspect') {
     assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
+    const memory = openUnifiedMemory(domainRoot);
     const packages = discoverDomainPackages(domainRoot);
-    const graph = loadCapabilityGraph(domainRoot);
-    const weak = rankWeakCapabilities(graph);
-    const compiled = inspectProjectCompiledArtifacts(domainRoot);
+    const graph = memory.loadCapabilityGraph();
+    const weak = memory.rankWeakCapabilities(graph);
+    const compiled = memory.inspectCompiledArtifacts();
     const report = {
       domainRoot,
       packageCount: packages.length,
@@ -199,7 +198,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const packages = discoverDomainPackages(domainRoot);
     const files = workspace ? listRelativeFiles(workspace) : [];
     const matched = matchDomainPackages(packages, { domain, files, tags, taskText: text });
-    const graph = loadCapabilityGraph(domainRoot);
+    const graph = openUnifiedMemory(domainRoot).loadCapabilityGraph();
     const bundle = mountDomainPackages(
       domainRoot,
       matched.map((m) => m.pkg.id),
@@ -853,10 +852,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       }
     }
 
-    // Merge and compact KB (dropping task diaries, deduplicating, re-homing phantom scopes).
-    const srcKb = openProjectKb(sourceRoot);
-    const dstKb = openProjectKb(targetRoot);
-    const mergedKb = dstKb.mergeFrom(srcKb.list(), {
+    // Merge and compact KB through UnifiedMemoryFacade (mirroring positive-lift lessons & retracting dropped/pruned/deduped rows).
+    const srcMemory = openUnifiedMemory(sourceRoot, { jitStore: false });
+    const dstMemory = openUnifiedMemory(targetRoot);
+    const mergedKb = dstMemory.mergeLessonsFrom(srcMemory.listLessons(), {
       excludeTasks: [...excludedIds],
       excludeSourceGroups: [...excludedIds],
       reason: `evolve:promote:${sourceRoot}`,
@@ -866,7 +865,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ? (JSON.parse(readFileSync(join(targetRoot, 'natlang.json'), 'utf8')) as { name?: string })
       : {};
     const domainName = String(targetManifest.name ?? 'software-engineering').replace(/^@[^/]+\//, '');
-    const compacted = dstKb.compact({
+    const compacted = dstMemory.compactLessons({
       dropTaskDiaries: true,
       pruneNegativeLift: true,
       minUsesToPrune: 2,

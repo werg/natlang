@@ -11,7 +11,7 @@
       "entrypoint": "ts-host/src/cli/evolve.ts",
       "dispatch": {
         "runner": "node",
-        "target": "ts-host/dist/cli.js",
+        "target": "ts-host/dist/cli/main.js",
         "prefix_args": ["evolve"]
       },
       "aliases": ["evolve"],
@@ -239,7 +239,7 @@
       "entrypoint": "ts-host/src/fusion/index.ts",
       "dispatch": {
         "runner": "node",
-        "target": "ts-host/dist/cli.js",
+        "target": "ts-host/dist/cli/main.js",
         "prefix_args": ["fuse"]
       },
       "aliases": ["fusion"],

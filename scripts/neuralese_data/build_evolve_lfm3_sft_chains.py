@@ -18,10 +18,11 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import pickle
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -166,6 +167,268 @@ def _episode_rows_from_rollout(
     return rows
 
 
+def _decision_record_excluded(rec: dict[str, Any], excluded: set[str], *, allow_missing_split: bool = False) -> bool:
+    split = rec.get("split")
+    norm_split = str(split).strip().lower() if split is not None else ""
+    if norm_split:
+        if norm_split != "train":
+            return True
+    elif not allow_missing_split:
+        return True
+    for key in ("task_id", "taskId", "id", "source_group", "sourceGroup", "task_family", "taskFamily"):
+        val = rec.get(key)
+        if val and str(val) in excluded:
+            return True
+    for key in ("task_ids", "taskIds", "source_groups", "sourceGroups"):
+        vals = rec.get(key) or ()
+        if any(str(v) in excluded for v in vals if v):
+            return True
+    return False
+
+
+def harvest_evolve_decision_rows(
+    run_dirs: Sequence[Path | str],
+    *,
+    artifacts_dir: Path | str | None = None,
+    excluded: set[str] | None = None,
+    manifests: Sequence[str] | None = None,
+    extra_exclusions: Sequence[Path] | None = None,
+    out_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Harvest real binary/finite decision rows for `train_decision_head.py` from evolve runs.
+
+    Sources (strictly excluding held tasks/source groups and non-`train` splits):
+      1. `kb_curation_episodes.jsonl` / `kb_curation_rows.jsonl` -> keep/drop KB curation decisions (`["keep", "drop"]`)
+      2. `adaptation_meta_rows.jsonl` / `adaptation_episodes.jsonl` -> admit/reject adaptation decisions (`["admit", "reject"]`)
+      3. `executor_trajectories.jsonl` / `executor_rollouts.jsonl` -> verified pass/retry routing decisions (`["pass", "retry"]`)
+    """
+    if excluded is None:
+        excl, _ = load_held_exclusions(list(manifests) if manifests else None)
+        excl |= _load_extra_exclusions([Path(p) for p in (extra_exclusions or ())])
+    else:
+        excl = set(excluded)
+
+    rows: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    counts = {
+        "kb_curation": 0,
+        "adaptation_admit": 0,
+        "executor_routing": 0,
+        "dropped_excluded": 0,
+    }
+
+    def _iter_jsonl_safe(path: Path):
+        if not path.is_file():
+            return
+        with path.open("r", encoding="utf-8", newline="\n") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    yield obj
+
+    def _add_row(dedup_key: str, kind: str, row: dict[str, Any]) -> None:
+        if dedup_key in seen_keys:
+            return
+        seen_keys.add(dedup_key)
+        rows.append(row)
+        counts[kind] += 1
+
+    search_roots: list[Path] = []
+    for rd in run_dirs:
+        p = Path(rd).resolve()
+        for sub in (p / "exports", p / "converted", p):
+            if sub.is_dir() and sub not in search_roots:
+                search_roots.append(sub)
+    if artifacts_dir:
+        ap_dir = Path(artifacts_dir).resolve()
+        if ap_dir.is_dir() and ap_dir not in search_roots:
+            search_roots.append(ap_dir)
+
+    for root in search_roots:
+        # 1. KB curation keep/drop decisions
+        for kb_name in ("kb_curation_episodes.jsonl", "kb_curation_rows.jsonl"):
+            for rec in _iter_jsonl_safe(root / kb_name):
+                if _decision_record_excluded(rec, excl, allow_missing_split=True):
+                    counts["dropped_excluded"] += 1
+                    continue
+                text = str(rec.get("text") or "").strip()
+                if not text:
+                    continue
+                action = str(rec.get("action") or "ADD").strip().upper()
+                raw_lift = rec.get("observedLift", rec.get("observed_lift"))
+                lift = float(raw_lift) if isinstance(raw_lift, (int, float)) and not isinstance(raw_lift, bool) else 0.0
+                if action in ("RETIRE", "DROP", "PRUNE") or lift < 0.0:
+                    label = 1  # drop
+                else:
+                    label = 0  # keep
+                scope = str(rec.get("scope") or f"domain:{rec.get('domain') or 'software-engineering'}")
+                rid = str(rec.get("recordId") or rec.get("record_id") or hashlib.sha256(text.encode("utf-8")).hexdigest()[:12])
+                tid = str(rec.get("taskId") or rec.get("task_id") or ((rec.get("taskIds") or rec.get("task_ids") or [""])[0]))
+                sg = str(rec.get("sourceGroup") or rec.get("source_group") or tid or rid)
+                uses = int(rec.get("uses") or 0)
+                reason = str(rec.get("reason") or "").strip()
+                user_prompt = (
+                    f"Scope: {scope}\n"
+                    f"Observed uses: {uses}\n"
+                    f"Candidate action context: {action}\n"
+                    + (f"Evidence summary: {reason[:400]}\n" if reason else "")
+                    + f"Lesson text:\n{text[:1500]}\n\n"
+                    "Should this lesson be kept in the active Knowledge Base or dropped?"
+                )
+                _add_row(
+                    f"kb:{scope}:{rid}:{label}",
+                    "kb_curation",
+                    {
+                        "schema": "natlang.decision-row/1",
+                        "decision_kind": "kb_curation",
+                        "split": "train",
+                        "task_id": tid or rid,
+                        "source_group": sg,
+                        "scope": scope,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": "Decide whether to keep or drop a candidate Knowledge Base lesson.",
+                            },
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "options": ["keep", "drop"],
+                        "label": label,
+                    },
+                )
+
+        # 2. Adaptation admit/reject decisions
+        for adapt_name in ("adaptation_meta_rows.jsonl", "adaptation_episodes.jsonl"):
+            for rec in _iter_jsonl_safe(root / adapt_name):
+                if _decision_record_excluded(rec, excl, allow_missing_split=False):
+                    counts["dropped_excluded"] += 1
+                    continue
+                if "admitted" not in rec:
+                    continue
+                admitted = bool(rec.get("admitted"))
+                label = 0 if admitted else 1
+                tid = str(rec.get("task_id") or rec.get("taskId") or "").strip()
+                sg = str(rec.get("source_group") or rec.get("sourceGroup") or tid).strip()
+                method = str(rec.get("method") or "unknown")
+                target_comp = str(rec.get("target_component") or rec.get("targetComponent") or "")
+                before_p = bool(rec.get("before_passed", rec.get("beforePassed", False)))
+                after_p = bool(rec.get("after_passed", rec.get("afterPassed", False)))
+                before_s = float(rec.get("beforeScore", 0.0) or 0.0)
+                after_s = float(rec.get("afterScore", 0.0) or 0.0)
+                score_delta = rec.get("score_delta")
+                if score_delta is None:
+                    score_delta = round(after_s - before_s, 4)
+                after_aid = str(rec.get("after_attempt_id") or rec.get("afterAttemptId") or len(rows))
+                user_prompt = (
+                    f"Domain: {rec.get('domain') or 'software-engineering'}\n"
+                    f"Task family: {rec.get('task_family') or rec.get('taskFamily') or 'general'}\n"
+                    f"Adaptation method: {method}\n"
+                    f"Target component: {target_comp}\n"
+                    f"Before passed: {before_p}, After passed: {after_p}, Score delta: {score_delta}\n\n"
+                    "Should this domain adaptation be admitted or rejected?"
+                )
+                _add_row(
+                    f"adapt:{tid}:{after_aid}:{method}:{target_comp}",
+                    "adaptation_admit",
+                    {
+                        "schema": "natlang.decision-row/1",
+                        "decision_kind": "adaptation_admit",
+                        "split": "train",
+                        "task_id": tid or after_aid,
+                        "source_group": sg or tid or after_aid,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": "Decide whether a proposed domain adaptation should be admitted or rejected.",
+                            },
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "options": ["admit", "reject"],
+                        "label": label,
+                    },
+                )
+
+        # 3. Verified executor pass/retry routing decisions
+        for exec_name in ("executor_trajectories.jsonl", "executor_rollouts.jsonl"):
+            for rec in _iter_jsonl_safe(root / exec_name):
+                if _decision_record_excluded(rec, excl, allow_missing_split=False):
+                    counts["dropped_excluded"] += 1
+                    continue
+                if "passed" not in rec:
+                    continue
+                tid = str(rec.get("task_id") or rec.get("taskId") or "").strip()
+                sg = str(rec.get("source_group") or rec.get("sourceGroup") or tid).strip()
+                aid = str(rec.get("episode_id") or rec.get("attemptId") or "").strip()
+                if not tid:
+                    continue
+                passed = bool(rec.get("passed")) and not bool(rec.get("criticalFailure") or rec.get("critical_failure"))
+                label = 0 if passed else 1
+                pkgs = [str(p) for p in (rec.get("mounted_packages") or rec.get("mountedPackages") or ()) if p]
+                prompt_snippet = str(rec.get("prompt") or "").strip()
+                if not prompt_snippet:
+                    for t in rec.get("turns") or ():
+                        if isinstance(t, dict):
+                            for m in t.get("messages") or ():
+                                if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str):
+                                    prompt_snippet = m["content"].strip()
+                                    break
+                        if prompt_snippet:
+                            break
+                vs = str(rec.get("verifier_summary") or rec.get("verifierSummary") or "").strip()
+                if not (prompt_snippet or vs):
+                    continue
+                user_prompt = (
+                    f"Domain: {rec.get('domain') or 'software-engineering'}\n"
+                    f"Mounted packages: {', '.join(pkgs) if pkgs else 'none'}\n"
+                    + (f"Task summary:\n{prompt_snippet[:800]}\n" if prompt_snippet else "")
+                    + (f"Verifier summary:\n{vs[:600]}\n" if vs else "")
+                    + "\nRoute this execution attempt: did it pass verification or does it require a retry?"
+                )
+                _add_row(
+                    f"exec:{tid}:{aid or len(rows)}",
+                    "executor_routing",
+                    {
+                        "schema": "natlang.decision-row/1",
+                        "decision_kind": "executor_routing",
+                        "split": "train",
+                        "task_id": tid,
+                        "source_group": sg or tid,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": "Decide whether an execution attempt passed verification or needs retry/repair.",
+                            },
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "options": ["pass", "retry"],
+                        "label": label,
+                    },
+                )
+
+    dest_str: str | None = None
+    if out_path is not None:
+        dest = Path(out_path).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(tmp, dest)
+        dest_str = str(dest)
+
+    return {
+        "rows": len(rows),
+        "counts": counts,
+        "out_path": dest_str,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build LFM3 exp0_sft chains from converted evolve runs.")
     ap.add_argument("--base", required=True, help="HF LFM3 base model directory (for tokenizer)")
@@ -271,6 +534,13 @@ def main() -> None:
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    decision_out = out_dir / "decision-rows.jsonl"
+    decision_summary = harvest_evolve_decision_rows(
+        args.run_dir,
+        artifacts_dir=args.artifacts_dir or None,
+        excluded=excluded,
+        out_path=decision_out,
+    )
     meta = {
         "stats": stats,
         "exclusion_sources": excl_sources,
@@ -281,6 +551,9 @@ def main() -> None:
         "val_chains": len(val_chains),
         "val_fwd_tokens": va_fwd,
         "val_loss_tokens": va_loss,
+        "decision_rows": decision_summary["rows"],
+        "decision_rows_counts": decision_summary["counts"],
+        "decision_rows_path": str(decision_out),
     }
     with (out_dir / "chains_train.pkl").open("wb") as fh:
         pickle.dump({"chains": train_chains, "meta": meta}, fh, protocol=pickle.HIGHEST_PROTOCOL)

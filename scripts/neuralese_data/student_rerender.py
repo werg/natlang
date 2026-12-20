@@ -384,15 +384,6 @@ def launch(args):
                 subprocess.run(cmd, check=True, capture_output=True)
                 item.update(status='verifying', verify_unit=unit, subset_unit=unit, verify_log=f'{logs}/{unit}.log')
                 slots -= 1
-            elif item['status'] == 'verified' and graph_views(item):
-                unit = short_unit('lfm3-data-g', item['id']) + f'-{int(time.time()) % 100000}'
-                script = graph_script(item, queue['student'])
-                cmd = ['python3', str(LEDGER), 'run', '--unit', unit, '--budget-gb', str(args.verify_budget_gb),
-                       '--priority', args.priority, '--resumable', '--wait', '86400', '--detach', '--workdir', str(REPO),
-                       '--', 'bash', '-c', f'nice -n 10 bash {script} > {logs}/{unit}.log 2>&1']
-                subprocess.run(cmd, check=True, capture_output=True)
-                item.update(status='graphing', graph_unit=unit, graph_log=f'{logs}/{unit}.log')
-                slots -= 1
         slots = args.max_running - sum(1 for i in items.values() if i['status'] == 'running')
         order = sorted((i for i in items.values() if i['status'] == 'pending' and i['tier'] <= args.tier),
                        key=lambda i: (i['tier'], i['reference_tokens']))
@@ -433,24 +424,6 @@ def graph_views(item: dict) -> list[str]:
 
 def graphs_done(item: dict) -> bool:
     return all((REPO / item['out'] / 'native-graphs' / view / 'receipt.json').exists() for view in graph_views(item))
-
-
-def graph_script(item: dict, student: str) -> Path:
-    """Native one-node graph views (build_native_graph_text_corpus.py) of a verified render's serving views;
-    resumable per view (a finished view keeps its receipt)."""
-    from student_tokenizers import model_id, resolve
-    out = REPO / item['out']
-    lines = ['set -euo pipefail', f'cd {REPO}', f'export PYTHONPATH={PYTHONPATH}']
-    for view in graph_views(item):
-        source = serving_view_file(item, view, student)
-        target = out / 'native-graphs' / view
-        lines.append(f'if [ ! -f {target}/receipt.json ]; then rm -rf {target}; '
-                     f'{VENV_PY} scripts/neuralese_data/build_native_graph_text_corpus.py --source {source} '
-                     f'--source-sha256 $(sha256sum {source} | cut -d" " -f1) --base-tokenizer {resolve(student)["path"]} '
-                     f'--model-id {model_id(student)} --output {target} | tail -c 2000; fi')
-    script = out / 'native-graphs.sh'
-    script.write_text('\n'.join(lines) + '\n')
-    return script
 
 
 def shell(word: str) -> str:

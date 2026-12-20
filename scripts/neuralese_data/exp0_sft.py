@@ -2005,6 +2005,7 @@ def train(args):
             out_path,
             args.base,
             decision_rows_path=getattr(args, 'decision_rows', None),
+            chains_path=getattr(args, 'chains', None),
             out_dir=out_dir / 'decision-head',
             enabled=bool(getattr(args, 'train_decision_head', True)),
         )
@@ -2114,6 +2115,7 @@ def maybe_train_decision_head_for_checkpoint(
     base_path: str | Path,
     *,
     decision_rows_path: str | Path | None = None,
+    chains_path: str | Path | None = None,
     out_dir: str | Path | None = None,
     cal_jsonl: str | Path | None = None,
     min_rows: int = 8,
@@ -2125,21 +2127,34 @@ def maybe_train_decision_head_for_checkpoint(
     """Train & calibrate a switchable Decision Head LoRA via ``train_decision_head.py`` when decision rows exist (Item 6).
 
     Reusable by both ``exp0_sft.py train`` and canonical refresh pipelines. Auto-discovers sibling
-    ``decision-rows.jsonl`` / ``decisions.jsonl`` files beside ``checkpoint_path`` when ``decision_rows_path``
-    is omitted, skips cleanly when absent or below ``min_rows``, and otherwise invokes
-    ``scripts/neuralese_data/train_decision_head.py``.
+    ``decision-rows.jsonl`` / ``decisions.jsonl`` files beside ``checkpoint_path`` or ``chains_path``
+    when ``decision_rows_path`` is omitted, skips cleanly when absent or below ``min_rows``, and
+    otherwise invokes ``scripts/neuralese_data/train_decision_head.py``.
     """
     if not enabled:
         return {'status': 'skipped', 'reason': 'disabled'}
 
     ckpt = Path(checkpoint_path)
     ckpt_dir = ckpt if ckpt.is_dir() else ckpt.parent
+    search_dirs: list[Path] = [ckpt_dir]
+    if chains_path is not None:
+        raw_chains = [chains_path] if isinstance(chains_path, (str, Path)) else list(chains_path)
+        for cp in raw_chains:
+            if not cp:
+                continue
+            p = Path(cp)
+            cdir = p if p.is_dir() else p.parent
+            if cdir not in search_dirs:
+                search_dirs.append(cdir)
     rows_path: Path | None = Path(decision_rows_path) if decision_rows_path is not None else None
     if rows_path is None:
-        for fname in _DEFAULT_DECISION_ROW_FILENAMES:
-            cand = ckpt_dir / fname
-            if cand.is_file():
-                rows_path = cand
+        for sdir in search_dirs:
+            for fname in _DEFAULT_DECISION_ROW_FILENAMES:
+                cand = sdir / fname
+                if cand.is_file():
+                    rows_path = cand
+                    break
+            if rows_path is not None:
                 break
     if rows_path is None or not rows_path.is_file():
         return {
@@ -2147,6 +2162,7 @@ def maybe_train_decision_head_for_checkpoint(
             'reason': 'no_decision_rows',
             'checkpoint': str(ckpt),
             'searched_dir': str(ckpt_dir),
+            'searched_dirs': [str(d) for d in search_dirs],
         }
 
     valid_rows = 0

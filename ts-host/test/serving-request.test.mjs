@@ -44,7 +44,9 @@ test('both entry points serve the one system prompt, and other records stay as r
   for (const entry of ['collector', 'runtime'])
     assert.equal(servingRequest({ messages: recorded }, { entry, bank: pieceBank() }).messages[0].content, `${TOOLS_PROMPT}${GENERATION_GUIDANCE}`);
   const { messages } = servingRequest({ messages: recorded }, { entry: 'collector', bank: pieceBank() });
-  assert.equal(messages[1].content, recorded[1].content);
+  assert.equal(messages[1].content, `${recorded[1].content}\n\nStructural contract: return value matching {"type":"number"}.`);
+  const { messages: unhoisted } = servingRequest({ messages: recorded }, { entry: 'collector', bank: pieceBank(), hoistContracts: false });
+  assert.equal(unhoisted[1].content, recorded[1].content);
   assert.equal(servingRequest({ messages: [{ role: 'system', content: 'Judge it.' }] }, { entry: 'runtime', bank: pieceBank() }).report.reason,
     'not a tool-loop call');
   const lacking = [...recorded, { role: 'assistant', tool_calls: [{ function: { name: 'write_file', arguments: '{}' } }] }];

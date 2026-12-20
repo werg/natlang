@@ -70,6 +70,9 @@ SLEEP_STATE_FILENAME = 'sleep_state.json'
 META_BANK_SCHEMA = 'natlang.domain-meta-bank/1'
 META_BANK_PT_FILENAME = 'meta_bank.pt'
 META_BANK_MANIFEST_FILENAME = 'meta_bank_manifest.json'
+META_BANK_SHARED_BASIS_FILENAME = 'shared_basis_fp32.safetensors'
+SHARED_BASIS_CORE_SCHEMA = 'natlang.shared-basis-core/1'
+SHARED_BASIS_CORE_FILENAME = 'shared_basis_core.pt'
 NATIVE_IDENTITY_KEYS = (
     'architecture',
     'checkpoint_sha256',
@@ -1181,6 +1184,17 @@ def build_or_update_domain_meta_bank(
     os.replace(pt_tmp, pt_path)
     pt_sha = sha256_file_hex(pt_path)
 
+    sb_export = _export_sglang_meta_bank_artifacts(
+        domain_root=dom,
+        target_dir=target_dir,
+        u_shared=u_shared,
+        v_shared=v_shared,
+        basis_ranks=basis_ranks,
+        cores_by_pkg=cores_by_pkg,
+        pkg_coeffs=pkg_coeffs,
+        meta_bank_sha256=pt_sha,
+    )
+
     manifest_payload: dict[str, Any] = {
         'schema': META_BANK_SCHEMA,
         'updated_at': _utc_now_iso(),
@@ -1198,6 +1212,7 @@ def build_or_update_domain_meta_bank(
         'meta_bank_sha256': pt_sha,
         **({'native_identity': shared_identity} if shared_identity is not None else {}),
         **({'source_artifacts': {p: pkg_meta[p]['artifact_id'] for p in sorted_pkgs if p in pkg_meta}} if pkg_meta else {}),
+        **sb_export,
     }
     manifest_path = target_dir / META_BANK_MANIFEST_FILENAME
     _atomic_write_json(manifest_path, manifest_payload)
@@ -1208,6 +1223,194 @@ def build_or_update_domain_meta_bank(
         'manifest_path': str(manifest_path),
         **manifest_payload,
     }
+
+
+def _select_sglang_compatible_targets(
+    u_shared: Mapping[str, Any],
+    v_shared: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Filter shared-basis targets to those mapped by `ADAPTER_MODULES` with valid fused-module offsets."""
+    from natlang_neuralese.export.native_hf import ADAPTER_MODULES
+    from natlang_neuralese.serve.shared_basis_bca import _TARGET_RE
+
+    parsed: dict[str, tuple[str, str, str | None]] = {}
+    skipped: list[str] = []
+    for name in sorted(u_shared):
+        if name not in v_shared:
+            skipped.append(name)
+            continue
+        m = _TARGET_RE.fullmatch(name)
+        if m is None or m.group(2) not in ADAPTER_MODULES:
+            skipped.append(name)
+            continue
+        layer, sub = m.group(1), m.group(2)
+        _mod, part = ADAPTER_MODULES[sub]
+        parsed[name] = (layer, sub, part)
+
+    present = {(layer, sub) for layer, sub, _ in parsed.values()}
+    kept_u: dict[str, Any] = {}
+    kept_v: dict[str, Any] = {}
+    for name, (layer, _sub, part) in parsed.items():
+        if part == 'k' and (layer, 'self_attn.q_proj') not in present:
+            skipped.append(name)
+            continue
+        if part == 'v' and (
+            (layer, 'self_attn.q_proj') not in present or (layer, 'self_attn.k_proj') not in present
+        ):
+            skipped.append(name)
+            continue
+        if part == 'up' and (layer, 'feed_forward.w1') not in present:
+            skipped.append(name)
+            continue
+        kept_u[name] = u_shared[name]
+        kept_v[name] = v_shared[name]
+    return kept_u, kept_v, sorted(skipped)
+
+
+def _pack_cores_for_sglang_layout(
+    cores_by_target: Mapping[str, Any],
+    layout: Mapping[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Pack per-target `[r, r]` cores into SGLang `{module}.C` FP32 tensors using `pack_sglang_shared_basis_cores`."""
+    import torch
+    from natlang_neuralese.serve.shared_basis_bca import pack_sglang_shared_basis_cores
+
+    part_ranks = {int(p['rank']) for parts in layout.values() for p in parts if p['target'] in cores_by_target}
+    if len(part_ranks) == 1:
+        single_r = next(iter(part_ranks))
+        return pack_sglang_shared_basis_cores([(dict(cores_by_target), 1.0, single_r)], dict(layout))
+
+    packed: dict[str, torch.Tensor] = {}
+    for mod, parts in layout.items():
+        total_rank = sum(int(p['rank']) for p in parts)
+        c_mod = torch.zeros((total_rank, total_rank), dtype=torch.float32)
+        touched = False
+        for p in parts:
+            tname = p['target']
+            if tname not in cores_by_target:
+                continue
+            r = int(p['rank'])
+            col = int(p['col'])
+            core = cores_by_target[tname].detach().to(device='cpu', dtype=torch.float32).reshape(r, r)
+            c_mod[col:col + r, col:col + r] = core
+            touched = True
+        if touched:
+            packed[f'{mod}.C'] = c_mod.contiguous()
+    return packed
+
+
+def _write_package_shared_basis_core(
+    *,
+    weights_dir: Path,
+    package_id: str,
+    domain: str,
+    cores: Mapping[str, Any],
+    basis_ranks: Mapping[str, int],
+    coefficients: Any | None = None,
+    meta_bank_sha256: str | None = None,
+    basis_content_sha256: str | None = None,
+    shared_basis_layout: Mapping[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Atomically write compact `[R, R]` C-cores to `packages/<pkg>/.natlang/weights/shared_basis_core.pt`."""
+    import torch
+
+    wdir = Path(weights_dir).resolve()
+    wdir.mkdir(parents=True, exist_ok=True)
+    cpu_cores = {
+        str(k): v.detach().to(device='cpu', dtype=torch.float32).contiguous()
+        for k, v in cores.items()
+    }
+    packed_cores = (
+        _pack_cores_for_sglang_layout(cpu_cores, shared_basis_layout)
+        if shared_basis_layout else {}
+    )
+    core_path = wdir / SHARED_BASIS_CORE_FILENAME
+    core_tmp = core_path.with_name(f'.{core_path.name}.{os.getpid()}.tmp')
+    payload: dict[str, Any] = {
+        'schema': SHARED_BASIS_CORE_SCHEMA,
+        'package_id': str(package_id),
+        'domain': str(domain),
+        'meta_bank_sha256': meta_bank_sha256,
+        'basis_content_sha256': basis_content_sha256,
+        'basis_ranks': {str(k): int(v) for k, v in basis_ranks.items()},
+        'cores': cpu_cores,
+        'packed_cores': packed_cores,
+        **(
+            {'coefficients': coefficients.detach().to(device='cpu', dtype=torch.float32).contiguous()}
+            if coefficients is not None and torch.is_tensor(coefficients) else {}
+        ),
+    }
+    torch.save(payload, core_tmp)
+    os.replace(core_tmp, core_path)
+    return {
+        'path': str(core_path),
+        'sha256': sha256_file_hex(core_path),
+        'parameter_count': len(cpu_cores),
+        'packed_modules': sorted(packed_cores.keys()),
+    }
+
+
+def _export_sglang_meta_bank_artifacts(
+    *,
+    domain_root: Path,
+    target_dir: Path,
+    u_shared: Mapping[str, Any],
+    v_shared: Mapping[str, Any],
+    basis_ranks: Mapping[str, int],
+    cores_by_pkg: Mapping[str, Mapping[str, Any]],
+    pkg_coeffs: Mapping[str, Any],
+    meta_bank_sha256: str,
+) -> dict[str, Any]:
+    """Export SGLang FP32 `{module}.U`/`{module}.V` safetensors + per-package compact `[R, R]` C-cores."""
+    from natlang_neuralese.serve.shared_basis_bca import export_sglang_shared_basis
+
+    sglang_u, sglang_v, skipped_targets = _select_sglang_compatible_targets(u_shared, v_shared)
+    sb_info: dict[str, Any] | None = None
+    sb_path: Path | None = None
+    sb_sha: str | None = None
+    if sglang_u:
+        sb_path = target_dir / META_BANK_SHARED_BASIS_FILENAME
+        sb_info = export_sglang_shared_basis(
+            sglang_u,
+            sglang_v,
+            sb_path,
+            basis_id=f'meta-bank:{domain_root.name}:{meta_bank_sha256[:12]}',
+        )
+        sb_sha = sha256_file_hex(sb_path)
+
+    layout = sb_info['layout'] if sb_info is not None else None
+    basis_content_sha = sb_info['basis_content_sha256'] if sb_info is not None else None
+    exported_cores: dict[str, dict[str, Any]] = {}
+    for pkg, pkg_cores in sorted(cores_by_pkg.items()):
+        pkg_dir = domain_root / 'packages' / pkg
+        if not pkg_dir.is_dir():
+            continue
+        exported_cores[pkg] = _write_package_shared_basis_core(
+            weights_dir=pkg_dir / '.natlang' / 'weights',
+            package_id=pkg,
+            domain=domain_root.name,
+            cores=pkg_cores,
+            basis_ranks=basis_ranks,
+            coefficients=pkg_coeffs.get(pkg),
+            meta_bank_sha256=meta_bank_sha256,
+            basis_content_sha256=basis_content_sha,
+            shared_basis_layout=layout,
+        )
+
+    out: dict[str, Any] = {
+        'shared_basis_cores': exported_cores,
+    }
+    if sb_info is not None and sb_path is not None and sb_sha is not None:
+        out.update({
+            'shared_basis_safetensors': META_BANK_SHARED_BASIS_FILENAME,
+            'shared_basis_path': str(sb_path),
+            'shared_basis_sha256': sb_sha,
+            'shared_basis_content_sha256': basis_content_sha,
+            'shared_basis_modules': list(sb_info['modules']),
+        })
+    if skipped_targets:
+        out['shared_basis_skipped_targets'] = skipped_targets
+    return out
 
 
 def fit_low_dof_package_from_meta_bank(
@@ -1337,6 +1540,7 @@ def fit_low_dof_package_from_meta_bank(
         max_rank = max(max_rank, int(a_rec.shape[-2]))
 
     release_info: dict[str, Any] | None = None
+    core_export_info: dict[str, Any] | None = None
     if weights_out is not None:
         identity = base_native_identity or bank.get('native_identity')
         if identity is None:
@@ -1360,6 +1564,29 @@ def fit_low_dof_package_from_meta_bank(
                     'meta_bank_coefficients': [round(float(x), 6) for x in coeffs.tolist()],
                 },
             )
+        sb_layout = None
+        sb_content_sha = None
+        sibling_sb = pt_path.parent / META_BANK_SHARED_BASIS_FILENAME
+        if sibling_sb.is_file():
+            try:
+                from natlang_neuralese.serve.shared_basis_bca import read_sglang_shared_basis_metadata
+
+                sb_meta = read_sglang_shared_basis_metadata(sibling_sb)
+                sb_layout = sb_meta.get('layout')
+                sb_content_sha = sb_meta.get('basis_content_sha256')
+            except Exception:
+                sb_layout = None
+        core_export_info = _write_package_shared_basis_core(
+            weights_dir=Path(weights_out),
+            package_id=package_id,
+            domain=str(domain or bank.get('domain') or ''),
+            cores=reconstructed_cores,
+            basis_ranks=bank.get('basis_ranks') or {n: int(reconstructed_cores[n].shape[-1]) for n in param_names},
+            coefficients=coeffs,
+            meta_bank_sha256=sha256_file_hex(pt_path),
+            basis_content_sha256=sb_content_sha,
+            shared_basis_layout=sb_layout,
+        )
 
     return {
         'package_id': str(package_id),
@@ -1373,6 +1600,7 @@ def fit_low_dof_package_from_meta_bank(
         'basis_explained_variance': basis_explained,
         'subspace_explained_variance': subspace_explained,
         'release': release_info,
+        'shared_basis_core': core_export_info,
     }
 
 
@@ -1390,20 +1618,49 @@ def _tokenize_package_jsonl_to_chains(
     from scripts.neuralese_data.build_evolve_lfm3_sft_chains import _episode_rows_from_rollout
     from scripts.neuralese_data.exp0_sft import chains_of as build_chains
 
-    tok = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
+    local_only = Path(base_model).exists()
+    tok = AutoTokenizer.from_pretrained(
+        base_model,
+        local_files_only=local_only,
+        trust_remote_code=True,
+    )
     vocab_size = max(int(getattr(tok, 'vocab_size', 0) or 0), len(tok))
-    ep_rows: list[list[dict[str, Any]]] = []
-    for rec in _iter_jsonl(dataset_path):
-        rows = _episode_rows_from_rollout(rec, tok, vocab_size, allow_exact_ids=True, max_seq_len=max_len)
-        if rows:
-            ep_rows.append(rows)
-    chains = build_chains(ep_rows, max_len=max_len) if ep_rows else []
+    episodes: list[dict[str, Any]] = []
+    for idx, rec in enumerate(_iter_jsonl(dataset_path)):
+        model_id = str(rec.get('model_id') or '').lower()
+        is_lfm3 = 'lfm3' in model_id
+        rows = _episode_rows_from_rollout(
+            rec,
+            tok,
+            vocab_size,
+            allow_exact_ids=is_lfm3,
+            max_seq_len=max_len,
+        )
+        if not rows:
+            continue
+        task_id = str(rec.get('task_id') or rec.get('episode_id') or f'ep_{idx}')
+        round_name = str(
+            rec.get('round')
+            or (Path(str(rec['run_dir'])).name if rec.get('run_dir') else '')
+            or rec.get('package_id')
+            or 'sleep'
+        )
+        episodes.append({
+            'task_id': task_id,
+            'round': round_name,
+            'rows': rows,
+        })
+    chains = build_chains(episodes, max_len=max_len) if episodes else []
     chains_out.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = chains_out.with_suffix('.pkl.tmp')
     with tmp_out.open('wb') as fh:
-        pickle.dump({'chains': chains, 'vocab_size': vocab_size, 'source': str(dataset_path)}, fh)
+        pickle.dump(
+            {'chains': chains, 'vocab_size': vocab_size, 'source': str(dataset_path)},
+            fh,
+            protocol=pickle.HIGHEST_PROTOCOL,
+        )
     os.replace(tmp_out, chains_out)
-    return {'episodes_tokenized': len(ep_rows), 'chains': len(chains)}
+    return {'episodes_tokenized': len(episodes), 'chains': len(chains)}
 
 
 def _collect_verified_episodes_by_package(
@@ -1619,6 +1876,7 @@ def _build_ledgered_lora_train_command(
     base_model: str | None,
     checkpoint: str | None,
     scratch_dir: Path | None = None,
+    priority: str = 'low',
 ) -> list[str]:
     unit_suffix = dataset_sha256[:8]
     safe_pkg = ''.join(ch if (ch.isalnum() or ch == '-') else '-' for ch in pkg.lower()).strip('-') or 'pkg'
@@ -1633,7 +1891,7 @@ def _build_ledgered_lora_train_command(
         'run',
         '--no-resumable',
         '--priority',
-        'high',
+        str(priority),
         '--unit',
         unit_name,
         '--budget-gb',
@@ -1740,6 +1998,7 @@ def run_sleep_compile(
     base_identity_json: Path | None = None,
     work_dir: Path | None = None,
     train_budget_gb: float = 48.0,
+    train_priority: str = 'low',
     node_bin: str | None = None,
     python_bin: str | None = None,
     report_out: Path | None = None,
@@ -1840,6 +2099,7 @@ def run_sleep_compile(
                 'verified_episodes': verified_count,
                 'verified_pass_episodes': pass_count,
                 'opsd_repair_episodes': repair_count,
+                'has_weights': has_weights,
                 'has_fresh_weights': has_weights and not needs_build,
                 'previous_trained_episode_count': prev_trained_count,
                 'episode_growth': episode_growth,
@@ -1872,6 +2132,7 @@ def run_sleep_compile(
                     base_model=base_model,
                     checkpoint=checkpoint,
                     scratch_dir=pkg_work_dir,
+                    priority=train_priority,
                 )
 
                 status = 'dry_run' if dry_run_train else 'dataset_ready'
@@ -2025,17 +2286,71 @@ def run_sleep_compile(
     else:
         meta_bank_summary = {'built': False, 'reason': 'opted_out', 'domain': domain_name}
 
+    meta_bank_pt: Path | None = None
+    if meta_bank_summary.get('built') and meta_bank_summary.get('meta_bank_path'):
+        meta_bank_pt = Path(meta_bank_summary['meta_bank_path'])
+    elif build_meta_bank:
+        existing_mb = domain_root / '.natlang' / 'meta-bank' / META_BANK_PT_FILENAME
+        if existing_mb.is_file():
+            meta_bank_pt = existing_mb
+
     low_dof_candidates: list[dict[str, Any]] = []
-    if meta_bank_summary.get('built'):
+    low_dof_warm_started: list[dict[str, Any]] = []
+    if meta_bank_pt is not None and meta_bank_pt.is_file():
+        avail_dof = int(meta_bank_summary.get('num_components') or 0)
+        resolved_identity: dict[str, str] | None = None
+        if base_native_identity is not None:
+            resolved_identity = _validate_native_identity(base_native_identity)
+        elif base_identity_json is not None and Path(base_identity_json).is_file():
+            resolved_identity = _load_base_identity_from_json(Path(base_identity_json))
+
         for pkg in valid_packages:
             ps = package_summaries[pkg]
-            if (not ps['has_fresh_weights']) and (0 < ps['verified_episodes'] < min_package_episodes):
-                low_dof_candidates.append({
+            has_existing_weights = bool(ps.get('has_weights') or ps.get('has_fresh_weights'))
+            if (not has_existing_weights) and (0 < ps['verified_episodes'] < min_package_episodes):
+                cand_entry: dict[str, Any] = {
                     'package_id': pkg,
                     'verified_episodes': ps['verified_episodes'],
-                    'meta_bank_path': meta_bank_summary['meta_bank_path'],
-                    'available_dof': meta_bank_summary['num_components'],
-                })
+                    'meta_bank_path': str(meta_bank_pt),
+                    'available_dof': avail_dof,
+                }
+                low_dof_candidates.append(cand_entry)
+                if ps['verified_episodes'] >= 2:
+                    weights_dir = domain_root / 'packages' / pkg / '.natlang' / 'weights'
+                    try:
+                        warm = fit_low_dof_package_from_meta_bank(
+                            meta_bank_pt,
+                            package_id=pkg,
+                            weights_out=weights_dir,
+                            domain=domain_name,
+                            base_native_identity=resolved_identity,
+                            trained_episode_count=int(ps['verified_episodes']),
+                        )
+                        rel = warm.get('release') or {}
+                        warm_entry = {
+                            'package_id': pkg,
+                            'verified_episodes': int(ps['verified_episodes']),
+                            'dof': int(warm['dof']),
+                            'meta_bank_path': str(meta_bank_pt),
+                            'artifact_id': rel.get('artifact_id'),
+                            'artifact_path': rel.get('artifact_path'),
+                            'manifest_path': rel.get('manifest_path'),
+                            'result_path': rel.get('result_path'),
+                            'shared_basis_core': warm.get('shared_basis_core'),
+                        }
+                        low_dof_warm_started.append(warm_entry)
+                        cand_entry['warm_started'] = True
+                        cand_entry['artifact_id'] = rel.get('artifact_id')
+                        ps.update({
+                            'has_weights': True,
+                            'warm_started_from_meta_bank': True,
+                            'status': 'warm_started_meta_bank',
+                            'artifact_id': rel.get('artifact_id'),
+                            'manifest_path': rel.get('manifest_path'),
+                            'result_path': rel.get('result_path'),
+                        })
+                    except Exception as exc:
+                        cand_entry['warm_start_error'] = str(exc)
 
     # 4. Default-on Hindsight KB overlay (`domains/<domain>/.natlang/hkb/hkb_overlay.sqlite`) + adaptation-priors.json
     #    whenever run_dirs or domain KB exist (`--no-refresh-hkb` opts out).
@@ -2134,6 +2449,7 @@ def run_sleep_compile(
         'adaptation_priors_path': str(adaptation_priors_path) if adaptation_priors_path.is_file() else None,
         'meta_bank': meta_bank_summary,
         'low_dof_candidates': low_dof_candidates,
+        'low_dof_warm_started': low_dof_warm_started,
         'kb_compacted': kb_compacted,
         'clusters': clusters,
     }
@@ -2182,6 +2498,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--checkpoint', default=None, help='Starting checkpoint path passed to exp0_sft.py --checkpoint')
     parser.add_argument('--work-dir', type=Path, default=None, help='Scratch directory for per-package datasets, chains, and factor exports (keeps packages/<pkg>/.natlang/weights lean)')
     parser.add_argument('--train-budget-gb', type=float, default=48.0, help='Memory ledger budget (GiB) for emitted/invoked LoRA training commands')
+    parser.add_argument('--train-priority', default='low', choices=('low', 'medium', 'high'), help='Memory ledger priority for emitted/invoked LoRA training commands (default: low)')
     parser.add_argument('--refresh-hkb', action=argparse.BooleanOptionalAction, default=True,
                         help='Refresh domains/<domain>/.natlang/hkb/hkb_overlay.sqlite and adaptation-priors.json '
                              'whenever run dirs or domain KB exist (default: on; --no-refresh-hkb opts out)')
@@ -2254,6 +2571,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_identity_json=args.base_identity_json,
         work_dir=args.work_dir,
         train_budget_gb=args.train_budget_gb,
+        train_priority=args.train_priority,
         node_bin=args.node_bin,
         python_bin=args.python_bin,
         report_out=args.report_out,

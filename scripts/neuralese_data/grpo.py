@@ -6475,6 +6475,26 @@ def pop_start_serve_command(checkpoint, source_sha, commit, pop_engine, *, prune
     return ['start', '--checkpoint', str(checkpoint), '--policy-id', str(source_sha), *pop_engine]
 
 
+def resolve_learner_state_save_target(
+    step: int,
+    *,
+    state_every: int,
+    branch_states: int,
+    state_dir: Path,
+    branch_root: Path,
+) -> tuple[Path | None, bool]:
+    """Return ``(target_state_dir, is_branch)`` when saving is due at ``step``, else ``(None, False)``.
+
+    ``--state-every 0`` disables periodic learner-state saves even when ``--branch-states > 0``.
+    """
+    save_due = bool(state_every and int(step) % int(state_every) == 0)
+    if not save_due:
+        return None, False
+    if int(branch_states) > 0:
+        return branch_root / f'state-step-{int(step):05d}', True
+    return state_dir, False
+
+
 def select_latest_resume_state_dir(state_dir: Path, branch_root: Path, branch_states: int) -> Path:
     """Return the learner-state directory with the highest ``learner_step`` across ``state_dir`` and branch saves."""
     candidates: list[tuple[int, Path]] = []
@@ -8416,13 +8436,18 @@ def train(args):
                     discard(old_fe)
         sync.publish(step, on_published, also=(lambda s=step: write_native(s)) if save_native else None,
                      factors_dir=fe_dir)
-        branch = branch_root / f'state-step-{step:05d}' if args.branch_states else None
-        if branch is not None or (args.state_every and step % args.state_every == 0):
-            if branch is not None:
+        target_state_dir, is_branch_save = resolve_learner_state_save_target(
+            step,
+            state_every=int(args.state_every or 0),
+            branch_states=int(args.branch_states or 0),
+            state_dir=state_dir,
+            branch_root=branch_root,
+        )
+        if target_state_dir is not None:
+            if is_branch_save:
                 for old in sorted(branch_root.glob('state-step-*'))[:-(args.branch_states - 1) or None]:
                     discard(old)
             t_sv = time.time()
-            target_state_dir = branch or state_dir
             save_learner_state(
                 target_state_dir, learner, optimizer=optimizer, learner_step=step,
                 source_checkpoint_id=str(args.checkpoint), base_weights_sha256=source_sha,

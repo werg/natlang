@@ -16,10 +16,10 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { checkProject } from '../compiler/node-project.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
-import { openProjectKb, type ProjectKbKind } from '../memory/project-kb.js';
+import type { ProjectKbKind } from '../memory/project-kb.js';
+import { openUnifiedMemory } from '../memory/unified-store.js';
 import {
   discoverDomainPackages,
-  loadCapabilityGraph,
   matchDomainPackages,
   mountDomainPackages,
 } from '../package/domain-packages.js';
@@ -201,9 +201,10 @@ export async function reconstructCandidateFromArchitectRecord(
     const pkgDir = safePath(join('packages', pkg));
     return { root: pkgDir, relStore: `packages/${pkg}/.natlang/kb/store.json` };
   };
+  const candidateMemory = openUnifiedMemory(candidateDomainRoot);
   const sourceGroups = record.sourceGroup ? [record.sourceGroup] : [];
   const kb = {
-    list: (pkg?: string) => openProjectKb(kbTargetRoot(pkg).root).list(),
+    list: (pkg?: string) => candidateMemory.forSubRoot(kbTargetRoot(pkg).root).listLessons(),
     add: (entry: {
       scope?: string;
       text: string;
@@ -213,11 +214,11 @@ export async function reconstructCandidateFromArchitectRecord(
       targetRecordId?: string;
     }) => {
       const target = kbTargetRoot(entry.pkg);
-      const store = openProjectKb(target.root);
+      const memory = candidateMemory.forSubRoot(target.root);
       const defaultScope = entry.pkg ? `pkg:${entry.pkg}` : `domain:${record.domain || 'software-engineering'}`;
       const scopeRaw = entry.scope ?? defaultScope;
       const scope: ExperienceScope = isExperienceScope(scopeRaw) ? scopeRaw : 'natlang:global';
-      const curated = store.curate({
+      const curated = memory.addLesson({
         action: entry.action ?? 'ADD_NEW',
         ...(entry.targetRecordId ? { targetRecordId: entry.targetRecordId } : {}),
         scope,
@@ -231,9 +232,9 @@ export async function reconstructCandidateFromArchitectRecord(
     },
     replace: (recordId: string, text: string, pkg?: string) => {
       const target = kbTargetRoot(pkg);
-      const store = openProjectKb(target.root);
-      const prev = store.list().find((r) => r.recordId === recordId);
-      store.curate({
+      const memory = candidateMemory.forSubRoot(target.root);
+      const prev = memory.listLessons().find((r) => r.recordId === recordId);
+      memory.addLesson({
         action: 'REPLACE',
         targetRecordId: recordId,
         scope: prev?.scope ?? 'natlang:global',
@@ -247,7 +248,7 @@ export async function reconstructCandidateFromArchitectRecord(
     },
     remove: (recordId: string, pkg?: string) => {
       const target = kbTargetRoot(pkg);
-      openProjectKb(target.root).remove(recordId);
+      candidateMemory.forSubRoot(target.root).retireLesson(recordId);
       applied.add(target.relStore);
       return { ok: true, recordId };
     },
@@ -356,9 +357,10 @@ function mergeSalvagedIntoLiveDomain(
 
     if (rel === '.natlang/kb/store.json' || rel.endsWith('/.natlang/kb/store.json')) {
       const sub = rel === '.natlang/kb/store.json' ? '' : rel.slice(0, -'/.natlang/kb/store.json'.length);
-      const liveKb = openProjectKb(sub ? join(liveRoot, sub) : liveRoot);
-      const candKb = openProjectKb(sub ? join(candidateRoot, sub) : candidateRoot);
-      const mergeRes = liveKb.mergeFrom(candKb.list(), {
+      const liveRootMemory = openUnifiedMemory(liveRoot);
+      const liveMem = sub ? liveRootMemory.forSubRoot(join(liveRoot, sub)) : liveRootMemory;
+      const candMem = openUnifiedMemory(sub ? join(candidateRoot, sub) : candidateRoot, { jitStore: false });
+      const mergeRes = liveMem.mergeLessonsFrom(candMem.listLessons(), {
         excludeTasks: excludedIds,
         excludeSourceGroups: excludedIds,
         reason: 'salvage:merge',
@@ -529,7 +531,7 @@ export async function salvageRejectedArchitectRuns(options: {
           taskText: task.prompt,
         });
         const reqPkgs = [...new Set([...matched.map((m) => m.pkg.id), ...(task.packages ?? [])])];
-        const graph = loadCapabilityGraph(candidateRoot);
+        const graph = openUnifiedMemory(candidateRoot, { jitStore: false }).loadCapabilityGraph();
         const bundle = mountDomainPackages(candidateRoot, reqPkgs, {
           domain: task.domain,
           capabilityGraph: graph,

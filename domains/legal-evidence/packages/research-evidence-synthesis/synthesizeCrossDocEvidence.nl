@@ -4,7 +4,7 @@ args:
   claimId: string
   claimText: string
   numberedDocumentsText: string
-returns: "{ claim_id: string; label: \"SUPPORT\" | \"CONTRADICT\" | \"NOT_ENOUGH_INFO\"; evidence: Array<{ doc_id: number; sentences: number[] }>; rationale: string }"
+returns: "{ claim_id: string; label: \"SUPPORT\" | \"CONTRADICT\" | \"NOT_ENOUGH_INFO\"; evidence: { doc_id: number; sentences: number[] }[]; rationale: string }"
 ---
 Verify `claimText` (`claimId`) strictly against the numbered sentences in `numberedDocumentsText`:
 

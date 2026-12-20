@@ -112,7 +112,7 @@ export function resolveTuneCliDefaults(options: {
   const runIncremental =
     !flags.has('--watch') &&
     !hasLearnedSpec &&
-    !flags.has('--rounds') &&
+    !useRounds &&
     (flags.has('--incremental') || fullRefit || hasActiveRelease);
   return { runIncremental, fullRefit, useRounds };
 }

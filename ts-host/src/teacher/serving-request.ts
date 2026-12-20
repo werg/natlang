@@ -18,6 +18,7 @@
  * returned unchanged with the reason. Nothing here grants admission or changes split, source or target bytes.
  */
 import { NativeToolAgent, callNotes, withCallNotes } from '../native/agent.js';
+import { hoistContractsEnabled, hoistReturnContract } from '../native/contract-hoist.js';
 import { SYSTEM_PROMPT, type FileToolSurface } from '../native/prompt.js';
 import { findPieces, promptPieces, renderPromptMessages, renderSystemPrompt, type PromptPiece, type PromptRendering } from '../native/system-prompts.js';
 import { defaultSystemPrompt } from './collector.js';
@@ -135,7 +136,7 @@ export type ServingReport = Record<string, unknown> & { mode: string; reason?: s
 
 /** The current serving request of `entry` for a recorded call (module comment). */
 export function servingRequest(recorded: { messages: Message[]; tools?: unknown[]; target?: Message },
-  options: { entry: ServingEntry; bank: readonly BankPiece[]; rendering?: PromptRendering }):
+  options: { entry: ServingEntry; bank: readonly BankPiece[]; rendering?: PromptRendering; hoistContracts?: boolean }):
   { messages: Message[]; tools: unknown[]; report: ServingReport } {
   const { messages, tools = [], target } = recorded;
   const base = SERVING_ENTRY_POINTS[options.entry];
@@ -190,12 +191,21 @@ export function servingRequest(recorded: { messages: Message[]; tools?: unknown[
     cursor = end;
   }
   guidance = (guidance + text.slice(cursor)).replace(/\n{3,}/g, '\n\n').trim();
+  const openingText = messages[opening]!.content as string;
   let functionResult: string | undefined;
+  let hoistedContractDirective = '';
   try {
-    const result = declaredResult(messages[opening]!.content as string);
+    const result = declaredResult(openingText);
     functionResult = result.env.resolve(result.returns).kind === 'lambda' ? formatType(result.returns) : undefined;
+    if (hoistContractsEnabled(options.hoistContracts)) {
+      const directive = hoistReturnContract(result.returns, result.env).directive.trim();
+      if (directive && !guidance.includes(directive) && !openingText.includes(directive)) {
+        hoistedContractDirective = directive;
+      }
+    }
   } catch { functionResult = undefined; }
-  const notes = callNotes({ guidance, ownCode: surface.ownCode, allowAdHoc: !surface.depthLimited, rendering: options.rendering, functionResult,
+  const effectiveGuidance = [guidance, hoistedContractDirective].map(part => part.trim()).filter(Boolean).join('\n\n');
+  const notes = callNotes({ guidance: effectiveGuidance, ownCode: surface.ownCode, allowAdHoc: !surface.depthLimited, rendering: options.rendering, functionResult,
     folder: surface.folder ? { fileTools: surface.fileTools, writable: surface.folder === 'write' } : undefined });
   const user = messages[opening]!;
   const rebuilt = [{ ...system, content: base }, ...messages.slice(1, opening),

@@ -695,3 +695,355 @@ def test_maybe_train_decision_head_for_checkpoint_auto_discovers_and_invokes_tra
     assert '--train-jsonl' in cmd and str(rows_file) in cmd
     assert '--out-dir' in cmd and str(ckpt_dir / 'decision-head') in cmd
     assert '--epochs' in cmd and '1' in cmd
+
+
+# --------------------------------------------------------------------------- Adversarial Audit Regression Tests
+
+
+def test_evolve_swe_passes_no_architect_flag_when_architect_disabled(tmp_path: Path):
+    """evolve_swe (use_architect=False) MUST pass --no-architect because ts-host defaults --architect ON."""
+    domain_dir = tmp_path / 'domain'
+    domain_dir.mkdir(parents=True)
+    (domain_dir / 'natlang.json').write_text('{"name":"demo"}\n', encoding='utf-8')
+    fake_cli = tmp_path / 'main.js'
+    fake_cli.write_text('// stub\n', encoding='utf-8')
+
+    seen_cmds: list[list[str]] = []
+
+    class _StubProxy:
+        worker_endpoint = None
+
+        def configure_episode(self, *args, **kwargs):
+            pass
+
+        def get_sampling_client(self):
+            return None, 'tinker://stub'
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f'http://127.0.0.1:9999/{ep_key}'
+
+        def pop_episode_captures(self, ep_key: str):
+            _ = ep_key
+            return [], []
+
+    def _fake_run(cmd, **kwargs):
+        _ = kwargs
+        seen_cmds.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout='{"results":[{"initialPassed":true,"finalPassed":true}]}', stderr='')
+
+    task_row = {'id': 'swe_task_1', 'family': 'swe_demo', 'source_groups': ['sg1']}
+    trl.run_evolve_swe_group(
+        task_row,
+        group_id='g_swe',
+        group_size=1,
+        work_dir=tmp_path / 'work_swe',
+        proxy=_StubProxy(),
+        rubric_kind='evolve_swe',
+        enable_architect=False,
+        evolve_domain=domain_dir,
+        evolve_cli_path=fake_cli,
+        subprocess_run_fn=_fake_run,
+    )
+    assert len(seen_cmds) == 1
+    assert '--no-architect' in seen_cmds[0]
+    assert '--architect' not in seen_cmds[0]
+
+    trl.run_evolve_swe_group(
+        task_row,
+        group_id='g_arch',
+        group_size=1,
+        work_dir=tmp_path / 'work_arch',
+        proxy=_StubProxy(),
+        rubric_kind='evolve_architect',
+        enable_architect=True,
+        evolve_domain=domain_dir,
+        evolve_cli_path=fake_cli,
+        subprocess_run_fn=_fake_run,
+    )
+    assert len(seen_cmds) == 2
+    assert '--architect' in seen_cmds[1]
+    assert '--no-architect' not in seen_cmds[1]
+
+
+def test_family_extraction_from_metadata_and_curriculum_and_legacy_scheduler_resume(tmp_path: Path):
+    """HindsightHintBank & WeaknessReplayTracker read metadata.task_family & curriculum.rl.family,
+    and legacy scheduler-state.json resume preserves bootstrapped weakness_tracker state."""
+    # 1. Episode recorded by TrajectoryRecorder stores task_family under metadata.task_family
+    rec_pass_row = {
+        'task_id': 'rec_meta_pass_1',
+        'metadata': {'task_family': 'metadata_debug_fam'},
+        'source_groups': ['sg_meta_1'],
+        'passed': True,
+        'timed_out': False,
+        'turns': [
+            {
+                'turn_index': 0,
+                'invocation_id': 'root',
+                'messages': [{'role': 'user', 'content': 'Check files'}],
+                'target': {
+                    'role': 'assistant',
+                    'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'inspect_repo', 'arguments': '{}'}}],
+                },
+            },
+        ],
+    }
+    hint = trl.extract_hindsight_hint_from_episode(rec_pass_row, step=1)
+    assert hint is not None
+    assert hint['family'] == 'metadata_debug_fam'
+
+    # 2. Task row with family only under curriculum.rl.family
+    curr_task_row = {
+        'id': 'rec_meta_sib_2',
+        'curriculum': {'rl': {'family': 'metadata_debug_fam', 'level': 2}},
+        'source_groups': ['sg_meta_2'],
+    }
+    assert trl._extract_task_family(curr_task_row) == 'metadata_debug_fam'
+    bank = trl.HindsightHintBank()
+    assert bank.record_episodes([rec_pass_row], step=1) == 1
+    assert len(bank.hints_for_task(curr_task_row)) == 1
+
+    # 3. WeaknessReplayTracker reads metadata.task_family from recorded-rollouts.jsonl & record_episodes
+    rec_path = tmp_path / 'recorded-rollouts.jsonl'
+    rec_rows = [
+        {'task_id': 'fail_m1', 'metadata': {'task_family': 'meta_weak_fam'}, 'passed': False, 'timed_out': False},
+        {'task_id': 'fail_m2', 'curriculum': {'rl': {'family': 'curr_weak_fam'}}, 'passed': False, 'timed_out': False},
+    ]
+    rec_path.write_text('\n'.join(json.dumps(r) for r in rec_rows) + '\n', encoding='utf-8')
+
+    pool = [
+        {'id': 'sib_m', 'curriculum': {'rl': {'family': 'meta_weak_fam'}}},
+        {'id': 'sib_c', 'curriculum': {'rl': {'family': 'curr_weak_fam'}}},
+    ]
+    sched = trl.RubricBatchScheduler(
+        {'repo_swe': pool},
+        {'repo_swe': 1.0},
+        seed=7,
+        curriculum_v2=False,
+        weakness_replay=True,
+        weakness_replay_share=1.0,
+    )
+    assert sched.weakness_tracker.load_from_recorded_rollouts(rec_path) == 2
+    assert 'meta_weak_fam' in sched.weakness_tracker.weak_families()
+    assert 'curr_weak_fam' in sched.weakness_tracker.weak_families()
+
+    # record_episodes also extracts metadata.task_family
+    sched.weakness_tracker.record_episodes([
+        {'task_id': 'live_fail_3', 'metadata': {'task_family': 'live_meta_fam'}, 'passed': False, 'timed_out': False},
+    ])
+    assert 'live_meta_fam' in sched.weakness_tracker.weak_families()
+
+    # 4. Legacy scheduler-state.json (without weakness_state) MUST NOT wipe bootstrapped weakness_tracker!
+    legacy_state = {
+        'schema': 'natlang.tinker-scheduler-state/1',
+        'step': 4,
+        'cursors': {'repo_swe': 1},
+        'task_visits': {},
+        'pending_contrast_partners': [],
+    }
+    assert sched.load_state_dict(legacy_state) == 4
+    assert 'meta_weak_fam' in sched.weakness_tracker.weak_families()
+    assert 'curr_weak_fam' in sched.weakness_tracker.weak_families()
+    assert 'live_meta_fam' in sched.weakness_tracker.weak_families()
+
+
+def test_zero_privileged_hindsight_leakage_into_student_turns_and_grpo_exact_turns():
+    """Ordinary user prompts mentioning architect/retry/diagnose/repair MUST NOT receive privileged hindsight,
+    and privileged turns MUST NEVER enter on-policy GRPO exact_turns while keeping student_prompt_ids on rec_turns."""
+    ep_cfg = {'hindsight_retry_only': True, 'rubric_kind': 'evolve_architect'}
+
+    # Ordinary user task prompt containing trigger-like words MUST NOT inject hindsight!
+    tricky_student_msgs = [
+        {'role': 'system', 'content': 'You are a software engineering executor.'},
+        {'role': 'user', 'content': 'Please diagnose and repair the architect retry logic after verifier failure.'},
+    ]
+    assert trl._should_inject_privileged_hindsight({}, tricky_student_msgs, ep_cfg) is False
+    # Explicit student role always stays False even with extra flags
+    assert trl._should_inject_privileged_hindsight({'jolt_role': 'student', 'is_retry': True}, tricky_student_msgs, ep_cfg) is False
+
+    # Explicit structured phase markers & architect system prompt MUST inject hindsight
+    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'architect'}, tricky_student_msgs, ep_cfg) is True
+    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'retry_executor'}, tricky_student_msgs, ep_cfg) is True
+    assert trl._should_inject_privileged_hindsight({'jolt_role': 'architect'}, tricky_student_msgs, ep_cfg) is True
+    assert trl._should_inject_privileged_hindsight({'jolt_role': 'teacher'}, tricky_student_msgs, ep_cfg) is True
+    assert trl._should_inject_privileged_hindsight({'is_retry': True}, tricky_student_msgs, ep_cfg) is True
+    assert trl._should_inject_privileged_hindsight({'hindsight_privileged': True}, tricky_student_msgs, ep_cfg) is True
+    arch_sys_msgs = [
+        {'role': 'system', 'content': 'You are inside this call: evolveDomainArchitect(taskPrompt)'},
+        {'role': 'user', 'content': 'Inspect the failed attempt.'},
+    ]
+    assert trl._should_inject_privileged_hindsight({}, arch_sys_msgs, ep_cfg) is True
+
+    # extract_evolve_exact_id_turns MUST exclude privileged turns from GRPO exact_turns (both proxy & exec_row paths)
+    # while preserving student_prompt_ids on rec_turns for OPSD!
+    priv_msg = {'role': 'system', 'content': f'{trl.PRIVILEGED_HINDSIGHT_OPEN}\nhint\n{trl.PRIVILEGED_HINDSIGHT_CLOSE}', 'privileged': True}
+    proxy_turns = [
+        {
+            'turn_index': 0,
+            'invocation_id': 'inv_student',
+            'invocation_role': 'root',
+            'prompt_ids': [10, 11, 12],
+            'completion_ids': [20, 21],
+            'sampling_logprobs': [-0.1, -0.2],
+            'messages': tricky_student_msgs,
+            'assistant_message': {'role': 'assistant', 'content': 'student step'},
+        },
+        {
+            'turn_index': 1,
+            'invocation_id': 'inv_priv',
+            'invocation_role': 'root',
+            'privileged_hindsight_injected': True,
+            'prompt_ids': [99, 98, 97, 10, 11, 12],
+            'student_prompt_ids': [10, 11, 12],
+            'completion_ids': [30, 31],
+            'sampling_logprobs': [-0.3, -0.4],
+            'messages': [priv_msg, *tricky_student_msgs],
+            'assistant_message': {'role': 'assistant', 'content': 'teacher step'},
+        },
+    ]
+    exact_turns, rec_turns = trl.extract_evolve_exact_id_turns(None, proxy_turns)
+    assert len(exact_turns) == 1
+    assert exact_turns[0]['invocation_id'] == 'inv_student'
+    assert exact_turns[0]['prompt_ids'] == [10, 11, 12]
+    assert len(rec_turns) == 2
+    assert rec_turns[1]['student_prompt_ids'] == [10, 11, 12]
+    assert rec_turns[1]['prompt_token_ids'] == [10, 11, 12]
+    assert all(trl.PRIVILEGED_HINDSIGHT_OPEN not in str(m.get('content') or '') for m in rec_turns[1]['messages'])
+
+    # Same guarantee on exec_row trajectory path
+    exec_row = {
+        'callId': 'root_call',
+        'trajectory': [
+            {
+                'invocation_id': 'root_call',
+                'context': tricky_student_msgs,
+                'tools_offered': [],
+                'model_response': {
+                    'content': 'clean turn',
+                    'finish_reason': 'stop',
+                    'rl_sampling': {
+                        'prompt_ids': [1, 2],
+                        'completion_ids': [3],
+                        'sampling_logprobs': [-0.1],
+                    },
+                },
+            },
+            {
+                'invocation_id': 'root_call',
+                'context': [priv_msg, *tricky_student_msgs],
+                'tools_offered': [],
+                'model_response': {
+                    'content': 'priv turn',
+                    'finish_reason': 'stop',
+                    'rl_sampling': {
+                        'prompt_ids': [90, 91, 1, 2],
+                        'student_prompt_ids': [1, 2],
+                        'completion_ids': [4],
+                        'sampling_logprobs': [-0.2],
+                        'privileged_hindsight_injected': True,
+                    },
+                },
+            },
+        ],
+    }
+    ex2, rec2 = trl.extract_evolve_exact_id_turns(exec_row, [])
+    assert len(ex2) == 1
+    assert ex2[0]['prompt_ids'] == [1, 2]
+    assert len(rec2) == 2
+    assert rec2[1]['student_prompt_ids'] == [1, 2]
+    assert rec2[1]['prompt_token_ids'] == [1, 2]
+    assert all(trl.PRIVILEGED_HINDSIGHT_OPEN not in str(m.get('content') or '') for m in rec2[1]['messages'])
+
+
+def test_opsd_twin_ce_datums_skips_renderer_error_without_raw_json_fallback():
+    """When a renderer is supplied and raises an exception, build_opsd_twin_ce_datums MUST skip the segment
+    and NEVER fall back to raw json.dumps CE datums (renderer=None)."""
+    tok = _WordTokenizer()
+    fake_tinker = _FakeTinkerMod()
+
+    class _ExplodingRenderer:
+        def render_for_completion(self, _ml):
+            raise RuntimeError('renderer parse failure')
+
+    twin = {
+        'schema': 'natlang.opsd-evolve-twin/1',
+        'task_id': 't_render_err',
+        'source_group': 'sg_render_err',
+        'verified_retry_attempt_id': 'att_1',
+        'answers_withheld': True,
+        'verified_retry_turns': [
+            {
+                'turn_index': 0,
+                'invocation_id': 'root',
+                'verified': True,
+                'prompt': [{'role': 'user', 'content': 'Fix app.py'}],
+                'target': {'role': 'assistant', 'content': 'fixed'},
+            },
+        ],
+    }
+    ce_datums, stats = trl.build_opsd_twin_ce_datums(
+        [twin],
+        renderer=_ExplodingRenderer(),
+        tokenizer=tok,
+        excluded=frozenset(),
+        max_datums=4,
+        action_weight=0.35,
+        tinker_mod=fake_tinker,
+    )
+    assert ce_datums == []
+    assert stats['datums_built'] == 0
+    assert stats['skipped_renderer_errors'] == 1
+
+
+def test_validate_memetic_native_state_args_allows_librarian_without_registry_memetic_file(tmp_path: Path):
+    """--librarian-tasks foo.jsonl (non-memetic rows) with default --include-memetic-tasks MUST NOT crash
+    when the registry memetic tasks file does not exist, yet MUST still fail fast when it exists."""
+    lib_only = tmp_path / 'librarian-only.jsonl'
+    lib_only.write_text(json.dumps({'id': 'kb_1', 'kb_task': True, 'lesson': 'Check exit code'}) + '\n', encoding='utf-8')
+    args_lib = trl.parse_args(['--work', str(tmp_path), '--librarian-tasks', str(lib_only)])
+    assert args_lib.include_memetic_tasks is True
+    assert args_lib._include_memetic_tasks_explicit is False
+
+    # Missing registry file -> MUST NOT raise!
+    trl.validate_memetic_native_state_args(
+        args_lib,
+        {'counterfactual_lift': 1.0},
+        default_memetic_tasks_fn=lambda: str(tmp_path / 'nonexistent-memetic.jsonl'),
+    )
+
+    # Present registry file -> MUST fail fast when no native-state backend is configured!
+    reg_mem = tmp_path / 'registry-memetic.jsonl'
+    reg_mem.write_text('{}\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='--native-state-endpoint'):
+        trl.validate_memetic_native_state_args(
+            args_lib,
+            {'counterfactual_lift': 1.0},
+            default_memetic_tasks_fn=lambda: str(reg_mem),
+        )
+
+
+def test_grpo_state_every_zero_disables_saving_even_with_default_branch_states(tmp_path: Path):
+    """grpo --state-every 0 MUST disable periodic learner-state saving even with default --branch-states 2."""
+    import grpo
+
+    state_dir = tmp_path / 'learner-state'
+    branch_root = tmp_path / 'branches'
+
+    # Default --branch-states 2 with --state-every 0 -> NEVER saves!
+    for step in (1, 2, 5, 10):
+        target, is_branch = grpo.resolve_learner_state_save_target(
+            step, state_every=0, branch_states=2, state_dir=state_dir, branch_root=branch_root,
+        )
+        assert target is None and is_branch is False
+
+    # --state-every 5 with --branch-states 2 -> saves ONLY on multiples of 5 into branch dir
+    assert grpo.resolve_learner_state_save_target(
+        3, state_every=5, branch_states=2, state_dir=state_dir, branch_root=branch_root,
+    ) == (None, False)
+    assert grpo.resolve_learner_state_save_target(
+        5, state_every=5, branch_states=2, state_dir=state_dir, branch_root=branch_root,
+    ) == (branch_root / 'state-step-00005', True)
+
+    # --state-every 2 with --branch-states 0 -> saves to state_dir on even steps
+    assert grpo.resolve_learner_state_save_target(
+        2, state_every=2, branch_states=0, state_dir=state_dir, branch_root=branch_root,
+    ) == (state_dir, False)

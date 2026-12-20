@@ -7,7 +7,7 @@
 import { EvalFailure, consoleWriter, withinTimeout, type EnvironmentMode, type EvalEnvironment, type EvalRequest,
   type EvalResult, type HostEvent } from './evaluator.js';
 import { PRELUDE_BINDINGS, compileEval, evalRealmBody } from './eval-compile.js';
-import { isNeuraleseRef, neuraleseDisplayText } from './neuralese.js';
+import { isNeuraleseRef, neuraleseDisplayText, neuraleseRef, type NeuraleseRef } from './neuralese.js';
 import { imageDisplayText, isImageValue, rawImageDisplayEnabled } from './image.js';
 import { MEMORY_CHECK, combinedGuard, instrumentMemoryChecks, memoryGuard, segmentGuard, syncGuard, syncLimitMessage,
   type HeapProbe } from './eval-memory.js';
@@ -24,6 +24,35 @@ function isPlainObject(value: object): boolean {
   if (Object.prototype.toString.call(value) !== '[object Object]') return false;
   const proto = Object.getPrototypeOf(value);
   return proto === null || (Object.getPrototypeOf(proto) === null && proto.constructor?.name === 'Object');
+}
+
+function collectLoggedNeuralese(
+  value: unknown,
+  out: NeuraleseRef[],
+  seenKeys: Set<string>,
+  visited = new Set<object>(),
+): void {
+  if (isNeuraleseRef(value)) {
+    const body = value.$neuralese;
+    const key = `${body.id}\0${body.stop_gradient ? '1' : '0'}\0${body.source_occurrence ?? ''}\0${body.teacher_text ? '1' : '0'}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      out.push(neuraleseRef(body.type, body.id, Boolean(body.stop_gradient), body.source_occurrence, Boolean(body.teacher_text)));
+    }
+    return;
+  }
+  if (!value || typeof value !== 'object' || isThenable(value) || visited.has(value)) return;
+  if (Array.isArray(value)) {
+    visited.add(value);
+    for (const item of value) collectLoggedNeuralese(item, out, seenKeys, visited);
+    visited.delete(value);
+    return;
+  }
+  if (isPlainObject(value)) {
+    visited.add(value);
+    for (const item of Object.values(value)) collectLoggedNeuralese(item, out, seenKeys, visited);
+    visited.delete(value);
+  }
 }
 
 function sanitizeForDisplay(value: unknown, seen = new Set<object>()): unknown {
@@ -252,7 +281,7 @@ export class RealmEnvironment implements EvalEnvironment {
         error.stack : undefined, logs });
   }
 
-  private run(request: EvalRequest, asyncBody: boolean, logs: string[]): unknown {
+  private run(request: EvalRequest, asyncBody: boolean, logs: string[], loggedNeuralese: NeuraleseRef[]): unknown {
     if (this.disposed) throw new Error('TypeScript environment is disposed');
     if (typeof request.code !== 'string' || typeof request.scope !== 'object' || request.scope === null)
       throw new TypeError('invalid eval request');
@@ -265,9 +294,12 @@ export class RealmEnvironment implements EvalEnvironment {
       restoreAfterAwait: !!this.options.bindAwait, memoryChecks: !!check });
     const realm = this.realm();
     // A Neuralese value prints as one plain line, at any depth, never as its reference JSON (including via JSON.stringify
-    // inside eval). A promise prints as what it is at any depth: `read(x)` or `items.map(async ...)` without await
+    // inside eval), while its live NeuraleseRef handle is preserved in `loggedNeuralese` so the runtime can emit the
+    // native latent block into the parent model's next turn even when not stored in a local or returned.
+    // A promise prints as what it is at any depth: `read(x)` or `items.map(async ...)` without await
     // printed [object Promise] and the call kept probing (held-v3 after sft-v5; contract_nli_audit 2026-12-03).
-    const write = consoleWriter(logs, value => {
+    const seenLoggedRefs = new Set<string>();
+    const baseWrite = consoleWriter(logs, value => {
       if (isThenable(value)) return UNAWAITED_DISPLAY;
       if (isNeuraleseRef(value)) return neuraleseDisplayText(value);
       if (!rawImageDisplayEnabled() && isImageValue(value)) return imageDisplayText(value);
@@ -281,6 +313,10 @@ export class RealmEnvironment implements EvalEnvironment {
         } catch { return String(value); }
       }
     });
+    const write = (...values: unknown[]) => {
+      for (const value of values) collectLoggedNeuralese(value, loggedNeuralese, seenLoggedRefs);
+      baseWrite(...values);
+    };
     const logger = Object.freeze({ log: write, info: write, warn: write, error: write });
     const bound = { self: snapshot(request.scope), __live: request.live ?? {}, __natlang_import: (specifier: string) => {
       if (!imports) throw new Error(`cannot import ${specifier}: eval has no package imports here`);
@@ -303,20 +339,32 @@ export class RealmEnvironment implements EvalEnvironment {
 
   execute(request: EvalRequest): EvalResult {
     const logs: string[] = [];
+    const loggedNeuralese: NeuraleseRef[] = [];
     try {
-      const value = this.run(request, false, logs);
+      const value = this.run(request, false, logs, loggedNeuralese);
       if (value && typeof value === 'object' && typeof (value as Promise<unknown>).then === 'function')
         throw new TypeError('an asynchronous result needs executeAsync');
-      return { result: value === undefined ? null : value, events: this.capture(request, 'completed'), logs };
+      return {
+        result: value === undefined ? null : value,
+        events: this.capture(request, 'completed'),
+        logs,
+        ...(loggedNeuralese.length ? { loggedNeuralese } : {}),
+      };
     } catch (error) { throw this.failure(request, error, logs); }
   }
 
   async executeAsync(request: EvalRequest): Promise<EvalResult> {
     const logs: string[] = [];
+    const loggedNeuralese: NeuraleseRef[] = [];
     try {
       const timeout = request.timeoutMs ?? this.timeoutMs;
-      const value = await withinTimeout(Promise.resolve(this.run(request, request.body, logs)), timeout);
-      return { result: value === undefined ? null : value, events: this.capture(request, 'completed'), logs };
+      const value = await withinTimeout(Promise.resolve(this.run(request, request.body, logs, loggedNeuralese)), timeout);
+      return {
+        result: value === undefined ? null : value,
+        events: this.capture(request, 'completed'),
+        logs,
+        ...(loggedNeuralese.length ? { loggedNeuralese } : {}),
+      };
     } catch (error) { this.abandon(); throw this.failure(request, error, logs); }
   }
 

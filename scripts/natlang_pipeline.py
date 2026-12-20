@@ -63,6 +63,12 @@ def _collect_manifest_paths(pillar: dict[str, Any]) -> list[str]:
     sub_targets = pillar.get("sub_targets")
     if isinstance(sub_targets, dict):
         paths.extend(str(v) for v in sub_targets.values() if v)
+    dispatch = pillar.get("dispatch")
+    if isinstance(dispatch, dict):
+        kind = str(dispatch.get("kind") or dispatch.get("runner") or "").strip().lower()
+        target = dispatch.get("target")
+        if kind in ("node", "python", "shell") and isinstance(target, str) and target:
+            paths.append(target)
     return list(dict.fromkeys(paths))
 
 

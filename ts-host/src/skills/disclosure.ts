@@ -140,6 +140,8 @@ export type BudgetedSkillDisclosureOptions = {
   inlineBudgetChars?: number;
   /** When `'listing-only'`, never inline full bodies—emit only the progressive disclosure listing. */
   mode?: 'budgeted' | 'listing-only';
+  /** How deferred playbooks tell the model to load them on demand (default `'readSkill'` for domain/evolve sandboxes; `'read_code'` when skills are bound on the lambda). */
+  readHint?: 'readSkill' | 'read_code';
 };
 
 export type BudgetedSkillDisclosureResult = {
@@ -237,6 +239,7 @@ export function discloseSkillPlaybooks(
     skillById.set(item.id, skill);
     sourceFiles[`${skill.root}/${SKILL_FILE}`] = item.skillText;
     documents[item.id] = skill.body;
+    documents[skill.name] = skill.body;
     documents[`${SKILL_READ_PREFIX}${skill.name}`] = skill.body;
     if (item.id !== skill.name) {
       documents[`${SKILL_READ_PREFIX}${item.id}`] = skill.body;
@@ -278,12 +281,30 @@ export function discloseSkillPlaybooks(
 
   const disclosed: string[] = [];
   let listingBlock = '';
+  const readHint = options.readHint ?? 'readSkill';
   if (deferredItems.length > 0) {
     const deferredSkills = deferredItems.map(item => skillById.get(item.id)!);
     const deferredSet = new SkillSet(deferredSkills, memorySkillSource(sourceFiles));
-    const rawListing = renderSkillListing(deferredSet);
-    const compactLines = deferredSkills.map(
-      s => `- ${s.name}: ${typeof s.description === 'string' ? s.description.slice(0, 120) : 'native'} (read_code("skills.${s.name}") / readSkill("${s.name}"))`,
+    const semanticDesc = (value: Skill['description']): string =>
+      typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : neuraleseRefSentinel(value);
+    const rawListing =
+      readHint === 'read_code'
+        ? renderSkillListing(deferredSet)
+        : [
+            '## Additional Mounted Skills (progressive disclosure — load on demand)',
+            'Choose the skills whose descriptions fit the current task; you do not need to read every skill.',
+            'Load selected skill instructions inside `eval` with `await readSkill("<name>")` before relying on them.',
+            ...deferredSkills.map(
+              s =>
+                `- ${s.name}: ${semanticDesc(s.description)}` +
+                (s.summary !== undefined ? `\n  Summary: ${semanticDesc(s.summary)}` : '') +
+                `\n  Read instructions: await readSkill("${s.name}")`,
+            ),
+          ].join('\n');
+    const compactLines = deferredSkills.map(s =>
+      readHint === 'read_code'
+        ? `- ${s.name}: ${typeof s.description === 'string' ? s.description.slice(0, 120) : 'native'} (read_code("skills.${s.name}"))`
+        : `- ${s.name}: ${typeof s.description === 'string' ? s.description.slice(0, 120) : 'native'} (await readSkill("${s.name}"))`,
     );
     const compactListing = `## Additional Mounted Skills (progressive disclosure — load on demand)\n${compactLines.join('\n')}`;
     const remainingBudget = maxTotalChars - usedChars - (inlinedBlocks.length ? 2 : 0);
@@ -307,8 +328,9 @@ export function discloseSkillPlaybooks(
     for (const item of deferredItems) {
       disclosed.push(item.id);
     }
+    const hintNote = readHint === 'read_code' ? 'read_code("skills.<name>")' : 'await readSkill("<name>")';
     warnings.push(
-      `Progressively disclosed ${deferredItems.length} package SKILL.md playbook(s) (${deferredItems.map(d => d.id).join(', ')}) within ${maxTotalChars}-char budget; load on demand via readSkill(pkg) or read_code("skills.<name>").`,
+      `Progressively disclosed ${deferredItems.length} package SKILL.md playbook(s) (${deferredItems.map(d => d.id).join(', ')}) within ${maxTotalChars}-char budget; load on demand via ${hintNote}.`,
     );
   }
 

@@ -12,11 +12,13 @@ import { checkProject } from '../compiler/node-project.js';
 import { natlangRuntime } from '../configured-runtime.js';
 import { namedModelEnvironment } from '../model/config.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
-import { openProjectKb, retrieveFromProjectKbEntries } from '../memory/project-kb.js';
+import { retrieveFromProjectKbEntries } from '../memory/project-kb.js';
+import { openUnifiedMemory } from '../memory/unified-store.js';
 import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang, invokeAt } from '../runtime/callable.js';
-import { NeuraleseUnsupportedError } from '../native/neuralese.js';
+import { isNeuraleseRef, NeuraleseUnsupportedError, supportsNeuralese } from '../native/neuralese.js';
+import { readNeuraleseForCurrentTask } from '../neuralese/combinators.js';
 import { prepareFusion } from '../fusion/prepare.js';
 import { parseFusionSettings, type FusionSettings } from '../fusion/settings.js';
 import { iterateOn } from '../runtime/iterate.js';
@@ -332,11 +334,42 @@ export function resolveAutoWeightsPath(
   return undefined;
 }
 
+function ensureNativeCompactionCapture(
+  neuralese: NatlangRuntimeOptions['neuralese'],
+  driver: unknown,
+): NatlangRuntimeOptions['neuralese'] {
+  if (!neuralese || neuralese.capture || !neuralese.port || !supportsNeuralese(driver)) {
+    return neuralese;
+  }
+  const port = neuralese.port;
+  return {
+    ...neuralese,
+    capture: async (call, options) => {
+      const spanText = call.select ?? call.write ?? call.text ?? '';
+      return port.write(spanText, {
+        type: options?.type ?? 'Neuralese<string>',
+        context: {
+          messages: call.messages,
+          tools: call.tools,
+          ...(call.prompt ? { prompt: call.prompt } : {}),
+          ...(call.promptSegments ? { promptSegments: call.promptSegments } : {}),
+          ...(call.reply ? { reply: call.reply } : {}),
+          ...(call.text !== undefined ? { text: call.text } : {}),
+          ...(call.reasoning !== undefined ? { reasoning: call.reasoning } : {}),
+          ...(call.chat_template_kwargs ? { chat_template_kwargs: call.chat_template_kwargs } : {}),
+        },
+        producer: { kind: 'capture' },
+      });
+    },
+  };
+}
+
 async function acquireRuntime(
   config: ModelRunnerConfig,
   extra: {
     programRoot: string;
     mountedPackages?: readonly string[];
+    phase?: 'initial_executor' | 'architect' | 'retry_executor';
     services: Record<string, object>;
     hostTools?: NatlangRuntimeOptions['hostTools'];
     compiler?: NatlangRuntimeOptions['compiler'];
@@ -352,6 +385,7 @@ async function acquireRuntime(
           ...request,
           ...(config.rlCapture ? { exact_ids: true as const } : {}),
           ...(typeof config.temperature === 'number' ? { temperature: config.temperature } : {}),
+          ...(extra.phase && request.x_natlang_phase === undefined ? { x_natlang_phase: extra.phase } : {}),
         };
         const response = await inner(effReq, signal);
         extra.capturedTurns.push(trajectoryTurn(effReq, response));
@@ -372,7 +406,10 @@ async function acquireRuntime(
   };
 
   if (config.driver) {
-    const driverNeuralese = config.neuralese ?? (await config.driver.neuraleseRuntime?.());
+    const driverNeuralese = ensureNativeCompactionCapture(
+      config.neuralese ?? (await config.driver.neuraleseRuntime?.()),
+      config.driver,
+    );
     const runtime = createNatlangRuntime({
       model: {
         driver: attachCapture(config.driver),
@@ -445,6 +482,13 @@ async function acquireRuntime(
       },
     });
     await rt.prepare();
+    const effectiveNeuralese = ensureNativeCompactionCapture(
+      config.neuralese ?? rt.runtime.options.neuralese,
+      rt.driver,
+    );
+    if (effectiveNeuralese && effectiveNeuralese !== rt.runtime.options.neuralese) {
+      (rt.runtime.options as { neuralese?: NatlangRuntimeOptions['neuralese'] }).neuralese = effectiveNeuralese;
+    }
     ensureDomainJitSupportStore(rt.runtime, envOverride);
     return rt;
   };
@@ -491,11 +535,61 @@ export function windowOversizedOutput(
   return {
     text:
       `${head}\n\n... [${omitted} chars omitted; total=${totalChars} chars saved in handle "${handleId}". ` +
-      `Inspect via eval: env.sliceOutput("${handleId}", start, len), env.searchOutput("${handleId}", "pattern"), or await compressOutput("${handleId}", "what you need")] ...\n\n${tail}`,
+      `Inspect via eval: env.sliceOutput("${handleId}", start, len) or env.searchOutput("${handleId}", "pattern")] ...\n\n${tail}`,
     truncated: true,
     totalChars,
     handleId,
   };
+}
+
+function containsNeuraleseRef(value: unknown, seen = new Set<object>()): boolean {
+  if (isNeuraleseRef(value)) return true;
+  if (!value || typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.some((item) => containsNeuraleseRef(item, seen));
+    const proto = Object.getPrototypeOf(value);
+    if (proto === null || proto === Object.prototype) {
+      return Object.values(value).some((item) => containsNeuraleseRef(item, seen));
+    }
+    return false;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Unpack `NeuraleseRef` values ONLY at crisp external boundaries (file writes, shell commands,
+ * search/slice helpers) that require plain text. Leaves plain values untouched and recursively
+ * unpacks arrays/plain objects containing `NeuraleseRef` handles.
+ */
+export async function resolveTextBoundaryArg(value: unknown): Promise<unknown> {
+  if (isNeuraleseRef(value)) {
+    return readNeuraleseForCurrentTask(value);
+  }
+  if (!value || typeof value !== 'object' || !containsNeuraleseRef(value)) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return Promise.all(value.map((item) => resolveTextBoundaryArg(item)));
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto === null || proto === Object.prototype) {
+    const entries = await Promise.all(
+      Object.entries(value).map(async ([k, v]) => [k, await resolveTextBoundaryArg(v)] as const),
+    );
+    return Object.fromEntries(entries);
+  }
+  return value;
+}
+
+async function resolveTextBoundaryString(value: unknown): Promise<string> {
+  const resolved = await resolveTextBoundaryArg(value);
+  if (Array.isArray(resolved)) {
+    return resolved.map((item) => String(item ?? '')).join('\n');
+  }
+  return typeof resolved === 'string' ? resolved : String(resolved ?? '');
 }
 
 const EXECUTOR_NL_SOURCE = `---
@@ -509,11 +603,11 @@ args:
   workspaceFiles: string[]
 returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }
 ---
-Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) or \`eval\` (which unifies \`sh\`, \`read\`, \`write\`, \`ls\`, \`env\`, \`milestones\`, \`askBatch\`, \`spawnInspector\`, \`compressOutput\`, \`iterateOn\`, and every mounted helper in \`mountedProcedures\`).
+Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) or \`eval\` (which binds \`sh\`, \`read\`, \`write\`, \`ls\`, \`env\`, \`milestones\`, \`spawnInspector\`, \`readSkill\`, \`iterateOn\`, inline \`nl\` calls, and every mounted helper in \`mountedProcedures\`).
 
-1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are saved to handles you can inspect in \`eval\` via \`env.sliceOutput(handle, start, len)\`, \`env.searchOutput(handle, pattern)\`, or \`await compressOutput(handle, query)\`.
-2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel chunk/file queries without bloating your context via \`await askBatch(prompts)\`, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, iteratively refine complex drafts/answers via \`await iterateOn(...)\`, and record checkpoints with \`milestones.record('name')\`.
-3. Follow \`mountedPlaybooks\` and any injected Experience KB lessons, verify every created or edited artifact directly before finishing, and return a concise summary string (or \`{ summary }\`).
+1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are automatically compacted on native servers and saved to handles you can inspect in \`eval\` via \`env.sliceOutput(handle, start, len)\` or \`env.searchOutput(handle, pattern)\`.
+2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel sub-queries with standard \`await Promise.all(items.map(item => ...))\` over \`nl\` or \`.nl\` calls, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, iteratively refine complex drafts via \`await iterateOn(...)\`, and record checkpoints with \`milestones.record('name')\`. Native Neuralese handles can be passed directly between sub-calls or unpacked with \`await read(handle)\` when plain string manipulation is needed.
+3. Follow \`mountedPlaybooks\` (when additional mounted skills are progressively disclosed, load any relevant playbook on demand inside \`eval\` with \`await readSkill("<name>")\`) and any injected Experience KB lessons, verify every created or edited artifact directly before finishing, and return a concise summary string (or \`{ summary }\`).
 `;
 
 const BATCH_QUERY_NL_SOURCE = `---
@@ -521,8 +615,8 @@ description: Answer one focused sub-query concisely inside an isolated child con
 generic:
   R: string | Neuralese<string>
 args:
-  prompt: string
-  instruction: string
+  prompt: string | Neuralese<string>
+  instruction: string | Neuralese<string>
 returns: R
 ---
 Follow \`instruction\` (when non-empty) and answer \`prompt\` concisely, accurately, and directly using only the provided facts. Do not pad or repeat the input.
@@ -533,8 +627,8 @@ description: Compress a large tool output or file into a compact query-condition
 generic:
   R: string | Neuralese<string>
 args:
-  content: string
-  query: string
+  content: string | Neuralese<string>
+  query: string | Neuralese<string>
 returns: R
 ---
 Read \`content\` and compress everything relevant to \`query\` into a dense, faithful representation—preserving exact symbols, paths, error lines, numbers, and edge cases while omitting noise.
@@ -545,7 +639,7 @@ description: Read-only sub-agent that inspects files and offloaded outputs in an
 generic:
   R: string | Neuralese<string>
 args:
-  question: string
+  question: string | Neuralese<string>
   hintPaths: string[]
 returns: R
 ---
@@ -609,7 +703,7 @@ You are performing a structural consolidation ("sleep/refactor") pass on a livin
  * milestones, full CallStore graphs, token/turn usage, and exercised capabilities.
  */
 export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): DomainExecutorFn {
-  return async ({ task, env, bundle, domainRoot }) => {
+  return async ({ task, env, bundle, attemptIndex, domainRoot }) => {
     const traces: InvocationTrace[] = [];
     const capturedTurns: Record<string, unknown>[] = [];
     const actions: Array<{ tool: string; args: unknown; ok: boolean }> = [];
@@ -655,6 +749,45 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       return id;
     };
 
+    const sliceOutputSync = (id: string, full: string, start = 0, length = 4000) => {
+      const s = Math.max(0, Math.floor(Number(start) || 0));
+      const len = Math.max(1, Math.min(16384, Math.floor(Number(length) || 4000)));
+      return {
+        id,
+        start: s,
+        end: Math.min(full.length, s + len),
+        totalChars: full.length,
+        text: full.slice(s, s + len),
+      };
+    };
+
+    const searchOutputSync = (id: string, full: string, pattern: string, maxMatches = 25) => {
+      let re: RegExp;
+      try {
+        re = new RegExp(String(pattern), 'i');
+      } catch {
+        const escaped = String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        re = new RegExp(escaped, 'i');
+      }
+      const limit = Math.max(1, Math.min(100, Math.floor(Number(maxMatches) || 25)));
+      const lines = full.split('\n');
+      const matches: Array<{ line: number; text: string }> = [];
+      for (let i = 0; i < lines.length && matches.length < limit; i++) {
+        if (re.test(lines[i]!)) {
+          matches.push({ line: i + 1, text: lines[i]!.slice(0, 320) });
+        }
+      }
+      return { id, totalLines: lines.length, matchCount: matches.length, matches };
+    };
+
+    const rawExtras = rawService as Record<string, unknown>;
+    const rawEditFile = typeof rawExtras.editFile === 'function'
+      ? (rawExtras.editFile as (...args: unknown[]) => Promise<unknown>)
+      : undefined;
+    const rawPatchFile = typeof rawExtras.patchFile === 'function'
+      ? (rawExtras.patchFile as (...args: unknown[]) => Promise<unknown>)
+      : undefined;
+
     const auditedEnvService = {
       outputs: Object.freeze({
         list: () =>
@@ -665,61 +798,70 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           })),
         get: (id: string) => offloadedOutputs.get(String(id)) ?? null,
       }),
-      sliceOutput: (id: string, start = 0, length = 4000) => {
-        const full = offloadedOutputs.get(String(id));
+      sliceOutput: (id: unknown, start = 0, length = 4000) => {
+        if (containsNeuraleseRef(id)) {
+          return resolveTextBoundaryString(id).then((resolved) => {
+            const full = offloadedOutputs.get(resolved) ?? resolved;
+            return sliceOutputSync(offloadedOutputs.has(resolved) ? resolved : 'neuralese', full, start, length);
+          });
+        }
+        const key = String(id);
+        const full = offloadedOutputs.get(key);
         if (full === undefined) {
-          throw new Error(`Unknown output handle "${id}". Available: ${[...offloadedOutputs.keys()].join(', ') || 'none'}`);
+          throw new Error(`Unknown output handle "${key}". Available: ${[...offloadedOutputs.keys()].join(', ') || 'none'}`);
         }
-        const s = Math.max(0, Math.floor(Number(start) || 0));
-        const len = Math.max(1, Math.min(16384, Math.floor(Number(length) || 4000)));
-        return {
-          id,
-          start: s,
-          end: Math.min(full.length, s + len),
-          totalChars: full.length,
-          text: full.slice(s, s + len),
-        };
+        return sliceOutputSync(key, full, start, length);
       },
-      searchOutput: (id: string, pattern: string, maxMatches = 25) => {
-        const full = offloadedOutputs.get(String(id));
+      searchOutput: (id: unknown, pattern: unknown, maxMatches = 25) => {
+        if (containsNeuraleseRef(id) || containsNeuraleseRef(pattern)) {
+          return Promise.all([resolveTextBoundaryString(id), resolveTextBoundaryString(pattern)]).then(
+            ([resolvedId, resolvedPattern]) => {
+              const full = offloadedOutputs.get(resolvedId) ?? (containsNeuraleseRef(id) ? resolvedId : undefined);
+              if (full === undefined) {
+                throw new Error(`Unknown output handle "${resolvedId}". Available: ${[...offloadedOutputs.keys()].join(', ') || 'none'}`);
+              }
+              return searchOutputSync(
+                offloadedOutputs.has(resolvedId) ? resolvedId : 'neuralese',
+                full,
+                resolvedPattern,
+                maxMatches,
+              );
+            },
+          );
+        }
+        const key = String(id);
+        const full = offloadedOutputs.get(key);
         if (full === undefined) {
-          throw new Error(`Unknown output handle "${id}". Available: ${[...offloadedOutputs.keys()].join(', ') || 'none'}`);
+          throw new Error(`Unknown output handle "${key}". Available: ${[...offloadedOutputs.keys()].join(', ') || 'none'}`);
         }
-        let re: RegExp;
-        try {
-          re = new RegExp(String(pattern), 'i');
-        } catch {
-          const escaped = String(pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          re = new RegExp(escaped, 'i');
-        }
-        const limit = Math.max(1, Math.min(100, Math.floor(Number(maxMatches) || 25)));
-        const lines = full.split('\n');
-        const matches: Array<{ line: number; text: string }> = [];
-        for (let i = 0; i < lines.length && matches.length < limit; i++) {
-          if (re.test(lines[i]!)) {
-            matches.push({ line: i + 1, text: lines[i]!.slice(0, 320) });
-          }
-        }
-        return { id, totalLines: lines.length, matchCount: matches.length, matches };
+        return searchOutputSync(key, full, String(pattern), maxMatches);
       },
-      listFiles: async (relDir?: string | { dir?: string; path?: string }) => {
-        const key = `listFiles:${JSON.stringify(relDir ?? '.')}`;
-        recordRepeat(key, `env.listFiles(${JSON.stringify(relDir ?? '.')})`);
-        const res = await rawService.listFiles(relDir);
-        actions.push({ tool: 'env.listFiles', args: { relDir }, ok: true });
+      listFiles: async (relDir?: string | { dir?: string; path?: string } | unknown) => {
+        const resolvedDir = containsNeuraleseRef(relDir)
+          ? (isNeuraleseRef(relDir)
+              ? await resolveTextBoundaryString(relDir)
+              : ((await resolveTextBoundaryArg(relDir)) as string | { dir?: string; path?: string }))
+          : (relDir as string | { dir?: string; path?: string } | undefined);
+        const key = `listFiles:${JSON.stringify(resolvedDir ?? '.')}`;
+        recordRepeat(key, `env.listFiles(${JSON.stringify(resolvedDir ?? '.')})`);
+        const res = await rawService.listFiles(resolvedDir);
+        actions.push({ tool: 'env.listFiles', args: { relDir: resolvedDir }, ok: true });
         return res;
       },
-      readFile: async (relPath: string) => {
-        const key = `readFile:${relPath}`;
-        recordRepeat(key, `env.readFile(${JSON.stringify(relPath)})`);
+      readFile: async (relPath: unknown) => {
+        const resolvedPath = containsNeuraleseRef(relPath)
+          ? await resolveTextBoundaryString(relPath)
+          : String(relPath ?? '');
+        const key = `readFile:${resolvedPath}`;
+        recordRepeat(key, `env.readFile(${JSON.stringify(resolvedPath)})`);
         try {
-          const res = await rawService.readFile(relPath);
-          actions.push({ tool: 'env.readFile', args: { relPath }, ok: true });
+          const res = await rawService.readFile(resolvedPath);
+          actions.push({ tool: 'env.readFile', args: { relPath: resolvedPath }, ok: true });
           return res;
         } catch (err) {
           actions.push({
             tool: 'env.readFile',
-            args: { relPath, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
+            args: { relPath: resolvedPath, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
             ok: false,
           });
           throw err;
@@ -727,16 +869,18 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
       ...(rawService.chmod
         ? {
-            chmod: async (relPath: string, mode: number | string) => {
+            chmod: async (relPath: unknown, mode: number | string | unknown) => {
               resetLoopTracker();
+              const resolvedPath = containsNeuraleseRef(relPath) ? await resolveTextBoundaryString(relPath) : String(relPath ?? '');
+              const resolvedMode = (containsNeuraleseRef(mode) ? await resolveTextBoundaryString(mode) : mode) as number | string;
               try {
-                const res = await rawService.chmod!(relPath, mode);
-                actions.push({ tool: 'env.chmod', args: { relPath, mode }, ok: true });
+                const res = await rawService.chmod!(resolvedPath, resolvedMode);
+                actions.push({ tool: 'env.chmod', args: { relPath: resolvedPath, mode: resolvedMode }, ok: true });
                 return res;
               } catch (err) {
                 actions.push({
                   tool: 'env.chmod',
-                  args: { relPath, mode, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
+                  args: { relPath: resolvedPath, mode: resolvedMode, error: String(err instanceof Error ? err.message : err).slice(0, 240) },
                   ok: false,
                 });
                 throw err;
@@ -746,31 +890,82 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         : {}),
       ...(rawService.mkdir
         ? {
-            mkdir: async (relPath: string) => {
-              recordRepeat(`mkdir:${relPath}`, `env.mkdir(${JSON.stringify(relPath)})`);
-              const res = await rawService.mkdir!(relPath);
-              actions.push({ tool: 'env.mkdir', args: { relPath }, ok: true });
+            mkdir: async (relPath: unknown) => {
+              const resolvedPath = containsNeuraleseRef(relPath) ? await resolveTextBoundaryString(relPath) : String(relPath ?? '');
+              recordRepeat(`mkdir:${resolvedPath}`, `env.mkdir(${JSON.stringify(resolvedPath)})`);
+              const res = await rawService.mkdir!(resolvedPath);
+              actions.push({ tool: 'env.mkdir', args: { relPath: resolvedPath }, ok: true });
               return res;
             },
           }
         : {}),
       ...(rawService.exists
         ? {
-            exists: async (relPath: string) => {
-              const res = await rawService.exists!(relPath);
-              actions.push({ tool: 'env.exists', args: { relPath, exists: res }, ok: true });
+            exists: async (relPath: unknown) => {
+              const resolvedPath = containsNeuraleseRef(relPath) ? await resolveTextBoundaryString(relPath) : String(relPath ?? '');
+              const res = await rawService.exists!(resolvedPath);
+              actions.push({ tool: 'env.exists', args: { relPath: resolvedPath, exists: res }, ok: true });
               return res;
             },
           }
         : {}),
-      writeFile: async (relPath: Parameters<typeof rawService.writeFile>[0], content?: string | string[]) => {
+      ...(rawEditFile
+        ? {
+            editFile: async (...args: unknown[]) => {
+              assertWritable('editFile');
+              resetLoopTracker();
+              const resolvedArgs = await Promise.all(args.map((arg) => resolveTextBoundaryArg(arg)));
+              const res = await rawEditFile(...resolvedArgs);
+              actions.push({ tool: 'env.editFile', args: { argCount: resolvedArgs.length }, ok: true });
+              return res;
+            },
+          }
+        : {}),
+      ...(rawPatchFile
+        ? {
+            patchFile: async (...args: unknown[]) => {
+              assertWritable('patchFile');
+              resetLoopTracker();
+              const resolvedArgs = await Promise.all(args.map((arg) => resolveTextBoundaryArg(arg)));
+              const res = await rawPatchFile(...resolvedArgs);
+              actions.push({ tool: 'env.patchFile', args: { argCount: resolvedArgs.length }, ok: true });
+              return res;
+            },
+          }
+        : {}),
+      writeFile: async (relPath: Parameters<typeof rawService.writeFile>[0] | unknown, content?: unknown) => {
         assertWritable('writeFile');
         resetLoopTracker();
-        const normPath = typeof relPath === 'string' ? relPath : String(relPath?.path ?? relPath?.relPath ?? relPath?.file ?? '');
-        const rawText = content ?? (typeof relPath === 'object' && relPath ? (relPath.content ?? relPath.text) : undefined);
+        let resolvedRelPath: Parameters<typeof rawService.writeFile>[0];
+        if (isNeuraleseRef(relPath)) {
+          resolvedRelPath = await resolveTextBoundaryString(relPath);
+        } else if (relPath && typeof relPath === 'object' && !Array.isArray(relPath) && containsNeuraleseRef(relPath)) {
+          const unpackedObj = (await resolveTextBoundaryArg(relPath)) as Record<string, unknown>;
+          for (const k of ['content', 'text'] as const) {
+            if (Array.isArray(unpackedObj[k])) {
+              unpackedObj[k] = (unpackedObj[k] as unknown[]).map((item) => String(item ?? ''));
+            }
+          }
+          resolvedRelPath = unpackedObj as Parameters<typeof rawService.writeFile>[0];
+        } else {
+          resolvedRelPath = relPath as Parameters<typeof rawService.writeFile>[0];
+        }
+        let resolvedContent: string | string[] | undefined;
+        if (content !== undefined) {
+          const unpacked = await resolveTextBoundaryArg(content);
+          resolvedContent = Array.isArray(unpacked)
+            ? unpacked.map((item) => String(item ?? ''))
+            : typeof unpacked === 'string'
+              ? unpacked
+              : String(unpacked ?? '');
+        }
+        const normPath = typeof resolvedRelPath === 'string'
+          ? resolvedRelPath
+          : String(resolvedRelPath?.path ?? resolvedRelPath?.relPath ?? resolvedRelPath?.file ?? '');
+        const rawText = resolvedContent ?? (typeof resolvedRelPath === 'object' && resolvedRelPath ? (resolvedRelPath.content ?? resolvedRelPath.text) : undefined);
         const bytes = typeof rawText === 'string' ? rawText.length : Array.isArray(rawText) ? rawText.join('\n').length : -1;
         try {
-          const res = await rawService.writeFile(relPath, content);
+          const res = await rawService.writeFile(resolvedRelPath, resolvedContent);
           actions.push({ tool: 'env.writeFile', args: { relPath: normPath, bytes }, ok: true });
           return res;
         } catch (err) {
@@ -782,9 +977,13 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           throw err;
         }
       },
-      exec: async (command: string, opts?: Parameters<typeof rawService.exec>[1]) => {
+      exec: async (command: unknown, opts?: Parameters<typeof rawService.exec>[1]) => {
         assertWritable('exec');
-        const res = await rawService.exec(command, opts);
+        const resolvedCommand = await resolveTextBoundaryString(command);
+        const resolvedOpts = opts && containsNeuraleseRef(opts)
+          ? ((await resolveTextBoundaryArg(opts)) as Parameters<typeof rawService.exec>[1])
+          : opts;
+        const res = await rawService.exec(resolvedCommand, resolvedOpts);
         let stderrText = res.stderr ? String(res.stderr).trim() : '';
         // Teach immediately when an unset shell variable (${outDir}, $dest) expands to empty path in bash.
         const STANDARD_SHELL_VARS = new Set([
@@ -792,10 +991,10 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           'IFS', 'RANDOM', 'LINENO', 'SECONDS', 'PPID', 'UID', 'EUID', 'HOSTNAME',
         ]);
         if (res.exitCode !== 0 && /no such file|not found/i.test(stderrText)) {
-          const varMatches = [...command.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)];
+          const varMatches = [...resolvedCommand.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g)];
           const unsetVar = varMatches
             .map((m) => m[1])
-            .find((name) => name && !STANDARD_SHELL_VARS.has(name) && !new RegExp(`(?:\\b${name}=|\\bfor\\s+${name}\\b|\\bread\\b[^;|&\\n]*\\b${name}\\b)`).test(command));
+            .find((name) => name && !STANDARD_SHELL_VARS.has(name) && !new RegExp(`(?:\\b${name}=|\\bfor\\s+${name}\\b|\\bread\\b[^;|&\\n]*\\b${name}\\b)`).test(resolvedCommand));
           if (unsetVar) {
             stderrText = `${stderrText}\n[Hint: shell variable $${unsetVar} is unset in this command and expanded to empty string; use the concrete literal path or assign ${unsetVar}=... in the same command.]`;
             res.stderr = untrusted(stderrText, `env:${env.id}:stderr`);
@@ -806,14 +1005,14 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         actions.push({
           tool: 'env.exec',
           args: {
-            command,
+            command: resolvedCommand,
             exitCode: res.exitCode,
             ...(stderrSnippet ? { stderr: stderrSnippet } : {}),
             ...(res.timedOut ? { timedOut: true } : {}),
           },
           ok,
         });
-        const trimmedCmd = command.trim();
+        const trimmedCmd = resolvedCommand.trim();
         if (!ok) {
           recordRepeat(`exec:${trimmedCmd}`, `failing env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`);
         } else {
@@ -829,15 +1028,17 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         }
         return res;
       },
-      snapshot: async (label?: string) => {
-        const res = await rawService.snapshot(label);
-        actions.push({ tool: 'env.snapshot', args: { label }, ok: true });
+      snapshot: async (label?: unknown) => {
+        const resolvedLabel = label === undefined ? undefined : await resolveTextBoundaryString(label);
+        const res = await rawService.snapshot(resolvedLabel);
+        actions.push({ tool: 'env.snapshot', args: { label: resolvedLabel }, ok: true });
         return res;
       },
-      restore: async (snapshotId: string) => {
+      restore: async (snapshotId: unknown) => {
         resetLoopTracker();
-        const res = await rawService.restore(snapshotId);
-        actions.push({ tool: 'env.restore', args: { snapshotId }, ok: true });
+        const resolvedId = await resolveTextBoundaryString(snapshotId);
+        const res = await rawService.restore(resolvedId);
+        actions.push({ tool: 'env.restore', args: { snapshotId: resolvedId }, ok: true });
         return res;
       },
     };
@@ -848,6 +1049,17 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         actions.push({ tool: 'milestones.record', args: { name }, ok: true });
         return ev;
       },
+    };
+
+    let runtimeRef: NatlangRuntime | undefined;
+
+    const hasNativeCompaction = (): boolean => {
+      if (process.env.NATLANG_NEURALESE_COMPACTION?.trim() === 'crisp') return false;
+      const neuralese = runtimeRef?.options.neuralese;
+      if (!neuralese?.capture || neuralese.compaction === 'crisp') return false;
+      const modelOpt = runtimeRef?.options.model;
+      const driver = typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver;
+      return supportsNeuralese(driver);
     };
 
     const sandboxHostTools: NonNullable<NatlangRuntimeOptions['hostTools']> = [
@@ -870,15 +1082,20 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           let outStderr = res.stderr;
           let stdoutHandle: string | undefined;
           let stderrHandle: string | undefined;
+          const nativeCompaction = hasNativeCompaction();
           if (stdoutStr.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
             stdoutHandle = storeOffloadedOutput(stdoutStr);
-            const win = windowOversizedOutput(stdoutStr, stdoutHandle);
-            outStdout = untrusted(win.text, `env:${env.id}:stdout`);
+            if (!nativeCompaction) {
+              const win = windowOversizedOutput(stdoutStr, stdoutHandle);
+              outStdout = untrusted(win.text, `env:${env.id}:stdout`);
+            }
           }
           if (stderrStr.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
             stderrHandle = storeOffloadedOutput(stderrStr);
-            const win = windowOversizedOutput(stderrStr, stderrHandle);
-            outStderr = untrusted(win.text, `env:${env.id}:stderr`);
+            if (!nativeCompaction) {
+              const win = windowOversizedOutput(stderrStr, stderrHandle);
+              outStderr = untrusted(win.text, `env:${env.id}:stderr`);
+            }
           }
           return {
             ...res,
@@ -900,7 +1117,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
       {
         name: 'read_file',
-        description: 'Read a text file from the task sandbox (oversized files are windowed and saved to an env.outputs handle).',
+        description: 'Read a text file from the task sandbox (oversized files are automatically compacted on native servers or windowed and saved to an env.outputs handle).',
         parameters: {
           path: { type: 'string', description: 'Relative or /app path of the file to read.' },
         },
@@ -911,6 +1128,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           const text = String(raw ?? '');
           if (text.length <= MAX_INLINE_TOOL_OUTPUT_CHARS) return raw;
           const handle = storeOffloadedOutput(text);
+          if (hasNativeCompaction()) return raw;
           return untrusted(windowOversizedOutput(text, handle).text, `env:${env.id}:file:${String(args.path ?? '')}`);
         },
       },
@@ -942,8 +1160,6 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       name: 'evolveReadOnlyInspector',
     });
 
-    let runtimeRef: NatlangRuntime | undefined;
-
     const resolveSubagentRepresentation = (
       representation?: 'auto' | 'crisp' | 'neuralese',
     ): {
@@ -956,7 +1172,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       const driver = (typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver) as
         | { nativeState?: unknown; neuralese?: unknown }
         | undefined;
-      const supportsNative = Boolean(driver?.nativeState || driver?.neuralese);
+      const supportsNative = Boolean(driver?.nativeState || driver?.neuralese || runtimeRef?.options.neuralese?.port);
       const useNeuralese = mode === 'neuralese' || (mode === 'auto' && supportsNative);
       const repr = useNeuralese ? ({ kind: 'neuralese' } as const) : ({ kind: 'crisp' } as const);
       return { mode, useNeuralese, repr };
@@ -982,13 +1198,13 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     };
 
     const askBatchHelper = async (
-      prompts: readonly string[],
-      options?: { concurrency?: number; instruction?: string; representation?: 'auto' | 'crisp' | 'neuralese' },
+      prompts: readonly unknown[],
+      options?: { concurrency?: number; instruction?: unknown; representation?: 'auto' | 'crisp' | 'neuralese' },
     ): Promise<unknown[]> => {
-      const list = Array.isArray(prompts) ? prompts.map((p) => String(p ?? '')) : [];
+      const list = Array.isArray(prompts) ? prompts.map((p) => (isNeuraleseRef(p) ? p : String(p ?? ''))) : [];
       if (!list.length) return [];
       const concurrency = Math.max(1, Math.min(8, Math.floor(Number(options?.concurrency) || 4)));
-      const instruction = String(options?.instruction ?? '');
+      const instruction = isNeuraleseRef(options?.instruction) ? options!.instruction : String(options?.instruction ?? '');
       const results = new Array<unknown>(list.length);
       let cursor = 0;
       let anyNeuralese = false;
@@ -1012,21 +1228,22 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     };
 
     const spawnInspectorHelper = async (
-      question: string,
+      question: unknown,
       options?: { paths?: readonly string[]; representation?: 'auto' | 'crisp' | 'neuralese' },
     ): Promise<unknown> => {
       const hintPaths = Array.isArray(options?.paths) ? options!.paths.map(String) : [];
+      const questionArg = isNeuraleseRef(question) ? question : String(question ?? '');
       inspectorReadOnlyDepth += 1;
       let invoked: { value: unknown; useNeuralese: boolean; repr: { kind: 'crisp' } | { kind: 'neuralese' } };
       try {
-        invoked = await invokeGenericSubagent(inspectorFn, [String(question ?? ''), hintPaths], options?.representation);
+        invoked = await invokeGenericSubagent(inspectorFn, [questionArg, hintPaths], options?.representation);
       } finally {
         inspectorReadOnlyDepth -= 1;
       }
       actions.push({
         tool: 'spawnInspector',
         args: {
-          question: String(question ?? '').slice(0, 140),
+          question: isNeuraleseRef(question) ? `[${question.$neuralese.type}]` : String(question ?? '').slice(0, 140),
           hintCount: hintPaths.length,
           representation: invoked.repr.kind,
           neuralese: invoked.useNeuralese,
@@ -1037,22 +1254,30 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     };
 
     const compressOutputHelper = async (
-      handleOrText: string,
-      query: string,
+      handleOrText: unknown,
+      query: unknown,
       options?: { representation?: 'auto' | 'crisp' | 'neuralese' },
     ): Promise<unknown> => {
-      const raw = offloadedOutputs.get(String(handleOrText)) ?? String(handleOrText ?? '');
-      if (!raw) return '';
-      // Bound input per chunk so even multi-MB outputs compress cleanly without blowing sub-agent context.
-      const bounded = raw.length > 48_000 ? `${raw.slice(0, 28_000)}\n...\n${raw.slice(-18_000)}` : raw;
-      const invoked = await invokeGenericSubagent(compressOutputFn, [bounded, String(query ?? '')], options?.representation);
+      const queryArg = isNeuraleseRef(query) ? query : String(query ?? '');
+      let contentArg: unknown;
+      let rawChars = 0;
+      if (isNeuraleseRef(handleOrText)) {
+        contentArg = handleOrText;
+      } else {
+        const raw = offloadedOutputs.get(String(handleOrText)) ?? String(handleOrText ?? '');
+        if (!raw) return '';
+        rawChars = raw.length;
+        // Bound input per chunk so even multi-MB outputs compress cleanly without blowing sub-agent context.
+        contentArg = raw.length > 48_000 ? `${raw.slice(0, 28_000)}\n...\n${raw.slice(-18_000)}` : raw;
+      }
+      const invoked = await invokeGenericSubagent(compressOutputFn, [contentArg, queryArg], options?.representation);
       actions.push({
         tool: 'compressOutput',
         args: {
-          chars: raw.length,
+          chars: rawChars,
           representation: invoked.repr.kind,
           neuralese: invoked.useNeuralese,
-          query: String(query ?? '').slice(0, 100),
+          query: isNeuraleseRef(query) ? `[${query.$neuralese.type}]` : String(query ?? '').slice(0, 100),
         },
         ok: true,
       });
@@ -1066,7 +1291,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         skillDocuments[`skills.${pkg.id}`] = pkg.skillText;
       }
     }
-    const readSkillHelper = (target: string): string => {
+    const readSkillSync = (target: string): string => {
       const rawKey = String(target ?? '').trim();
       const stripped = rawKey.startsWith('skills.') ? rawKey.slice('skills.'.length) : rawKey;
       const found = skillDocuments[rawKey] ?? skillDocuments[stripped] ?? skillDocuments[`skills.${stripped}`];
@@ -1077,10 +1302,30 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       actions.push({ tool: 'readSkill', args: { target: rawKey }, ok: true });
       return found;
     };
+    const readSkillHelper = (target: unknown): string | Promise<string> => {
+      if (containsNeuraleseRef(target)) {
+        return resolveTextBoundaryString(target).then((resolved) => readSkillSync(resolved));
+      }
+      return readSkillSync(String(target ?? ''));
+    };
+
+    const readHelper = async (target: unknown): Promise<unknown> => {
+      if (isNeuraleseRef(target)) {
+        return readNeuraleseForCurrentTask(target);
+      }
+      if (Array.isArray(target) && containsNeuraleseRef(target)) {
+        return resolveTextBoundaryArg(target);
+      }
+      return auditedEnvService.readFile(typeof target === 'string' ? target : String(target ?? ''));
+    };
+
+    const executorPhase: 'initial_executor' | 'retry_executor' =
+      (attemptIndex ?? 0) > 0 ? 'retry_executor' : 'initial_executor';
 
     const acquired = await acquireRuntime(config, {
       programRoot: domainRoot,
       mountedPackages: bundle.mountedNames,
+      phase: executorPhase,
       services: {
         env: {
           ...auditedEnvService,
@@ -1091,9 +1336,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         },
         milestones: milestonesService,
         sh: auditedEnvService.exec,
-        read: auditedEnvService.readFile,
+        read: readHelper,
         write: auditedEnvService.writeFile,
         ls: auditedEnvService.listFiles,
+        ...('editFile' in auditedEnvService ? { editFile: auditedEnvService.editFile } : {}),
+        ...('patchFile' in auditedEnvService ? { patchFile: auditedEnvService.patchFile } : {}),
         askBatch: askBatchHelper,
         spawnInspector: spawnInspectorHelper,
         compressOutput: compressOutputHelper,
@@ -1492,9 +1739,12 @@ export function createNatlangDomainArchitect(
       return pkgDir;
     };
 
+    const candidateMemory = openUnifiedMemory(candidateDomainRoot);
+    const kbTargetMemory = (pkg?: string) => candidateMemory.forSubRoot(kbTargetRoot(pkg));
+
     const kb = {
-      list: (pkg?: string) => openProjectKb(kbTargetRoot(pkg)).list(),
-      remove: (recordId: string, pkg?: string) => openProjectKb(kbTargetRoot(pkg)).remove(recordId),
+      list: (pkg?: string) => kbTargetMemory(pkg).listLessons(),
+      remove: (recordId: string, pkg?: string) => kbTargetMemory(pkg).retireLesson(recordId),
       add: (req: {
         scope?: string;
         text: string;
@@ -1513,8 +1763,8 @@ export function createNatlangDomainArchitect(
         if (!isExperienceScope(scopeRaw)) {
           throw new Error(`Invalid KB scope "${scopeRaw}".`);
         }
-        const store = openProjectKb(kbTargetRoot(req.pkg));
-        const res = store.curate({
+        const memory = kbTargetMemory(req.pkg);
+        const res = memory.addLesson({
           action: req.action ?? 'ADD_NEW',
           ...(req.targetRecordId ? { targetRecordId: req.targetRecordId } : {}),
           scope: scopeRaw as ExperienceScope,
@@ -1539,7 +1789,7 @@ export function createNatlangDomainArchitect(
             ...(req.pkg ? [req.pkg] : []),
           ]),
         ];
-        const allEntries = store.list();
+        const allEntries = memory.listLessons();
         const saved = allEntries.find((e) => e.recordId === res.recordId);
         const hits = saved
           ? retrieveFromProjectKbEntries(allEntries, {
@@ -1577,6 +1827,7 @@ export function createNatlangDomainArchitect(
 
     const acquired = await acquireRuntime(config, {
       programRoot: candidateDomainRoot,
+      phase: 'architect',
       services: { domainFs, kb, workspace },
       trace: (tr) => {
         traces.push(tr);
@@ -1703,9 +1954,12 @@ export function createNatlangDomainConsolidator(
       return pkgDir;
     };
 
+    const candidateMemory = openUnifiedMemory(candidateDomainRoot);
+    const kbTargetMemory = (pkg?: string) => candidateMemory.forSubRoot(kbTargetRoot(pkg));
+
     const kb = {
-      list: (pkg?: string) => openProjectKb(kbTargetRoot(pkg)).list(),
-      remove: (recordId: string, pkg?: string) => openProjectKb(kbTargetRoot(pkg)).remove(recordId),
+      list: (pkg?: string) => kbTargetMemory(pkg).listLessons(),
+      remove: (recordId: string, pkg?: string) => kbTargetMemory(pkg).retireLesson(recordId),
       add: (req: {
         scope?: string;
         text: string;
@@ -1720,7 +1974,7 @@ export function createNatlangDomainConsolidator(
         }
         const scopeRaw = req.scope ?? (req.pkg ? `pkg:${req.pkg}` : `domain:${domain}`);
         if (!isExperienceScope(scopeRaw)) throw new Error(`Invalid KB scope "${scopeRaw}".`);
-        return openProjectKb(kbTargetRoot(req.pkg)).curate({
+        return kbTargetMemory(req.pkg).addLesson({
           action: req.action ?? 'ADD_NEW',
           ...(req.targetRecordId ? { targetRecordId: req.targetRecordId } : {}),
           scope: scopeRaw as ExperienceScope,
@@ -1732,6 +1986,7 @@ export function createNatlangDomainConsolidator(
 
     const acquired = await acquireRuntime(config, {
       programRoot: candidateDomainRoot,
+      phase: 'architect',
       services: { domainFs, kb },
       trace: (tr) => {
         traces.push(tr);

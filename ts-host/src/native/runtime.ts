@@ -28,7 +28,7 @@ import { UntrustedRegistry, containsUntrusted, hostUntrusted, scopedUntrusted } 
 import type { InlineLambdaPlan, NatlangDiagnostic } from '../compiler/inline.js';
 import { NEURALESE_TYPE_DOCUMENTATION } from '../compiler/intrinsics.js';
 import { desugarNlCalls } from '../compiler/nl-call.js';
-import { dialectBinding, isNeuraleseRef, isNoNeuraleseWriterFault, isTeacherTextNeuraleseId, neuraleseRef, neuraleseSentinel, nativeLiteralArguments, NeuraleseNoWriterError, NeuraleseUnsupportedError, sourceWithLiteralCalls,
+import { dialectBinding, isNeuraleseRef, isNoNeuraleseWriterFault, isTeacherTextNeuraleseId, neuraleseRef, neuraleseSentinel, nativeLiteralArguments, NeuraleseNoWriterError, NeuraleseUnsupportedError, sentinelIds, sourceWithLiteralCalls,
   type NeuraleseRuntimeOptions } from './neuralese.js';
 import { dehydrateHandles, NeuraleseHandleTable } from './neuralese-handles.js';
 import { ImageRegistry, NatlangImage, asImageValue, imageFromBytes, imageMetadataDump, isImageValue } from './image.js';
@@ -3646,6 +3646,22 @@ export class NativeSession {
           // A Neuralese value is shown as its state; the words beside it say what it is and how to use it.
           (isNeuraleseRef(value) ? ` (${value.$neuralese.type}: pass it on as is, or write await read(${name}) for an ordinary copy)` : '');
       });
+      const emittedNeuraleseIds = new Set<string>([
+        ...sentinelIds(rendered),
+        ...stored.flatMap(line => sentinelIds(line)),
+      ]);
+      const extraLoggedNeuralese: Array<NonNullable<typeof evaluated.loggedNeuralese>[number]> = [];
+      for (const ref of evaluated.loggedNeuralese ?? []) {
+        if (emittedNeuraleseIds.has(ref.$neuralese.id)) continue;
+        emittedNeuraleseIds.add(ref.$neuralese.id);
+        extraLoggedNeuralese.push(ref);
+      }
+      const loggedNeuraleseStatus = extraLoggedNeuralese.length
+        ? `\nLogged Neuralese: ${extraLoggedNeuralese.map(ref => {
+            const shown = oneLine(ref, undefined, this.runtime.displayLiveId, this.runtime.untrusted, this.runtime.images);
+            return `${shown} (${ref.$neuralese.type}: pass it on as is, or assign it to a const and write await read(name) for an ordinary copy)`;
+          }).join('; ')}.`
+        : '';
       // Variant effect-receipt: a successful eval lists the service calls it completed, as a failed one does, so a model
       // does not rerun an effectful eval that already succeeded.
       const performed = new Map<string, number>();
@@ -3657,7 +3673,7 @@ export class NativeSession {
           }
       const effectStatus = performed.size ?
         `\nService calls completed by this eval (not undone; do not repeat a write): ${[...performed].map(([name, count]) => count > 1 ? `${name} x${count}` : name).join(', ')}.` : '';
-      const storedStatus = effectStatus + (stored.length ? `\nStored ${stored.join('; ')}.` : '') +
+      const storedStatus = effectStatus + (stored.length ? `\nStored ${stored.join('; ')}.` : '') + loggedNeuraleseStatus +
         ((compiled.transientHelpers?.length ?? 0) ? `\n${compiled.transientHelpers!.map(helper =>
           `${helper.name} is available only in this eval because ${helper.reason}; use it here or move its dependencies into persistent scope.`).join('\n')}` : '');
       // A local without a value cannot be kept, so say so here rather than let a later eval fail on its name.

@@ -502,6 +502,15 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                         return self._json(200, query_support_from_body(compile_site_service, body))
                     except ValueError as error:
                         raise RequestError("natlang-compiler-support-invalid", str(error)) from error
+                if self.path == "/v1/natlang/compile-site/outcome":
+                    if compile_site_service is None:
+                        return self._error(404, "not-found", self.path)
+                    body = self._object()
+                    from ..compiler.t3_server import record_delayed_outcome_from_body
+                    try:
+                        return self._json(200, record_delayed_outcome_from_body(compile_site_service, body))
+                    except ValueError as error:
+                        raise RequestError("natlang-compile-site-outcome-invalid", str(error)) from error
                 if self.path == "/v1/natlang/compile-site":
                     if compile_site_service is None:
                         return self._error(404, "not-found", self.path)

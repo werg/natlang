@@ -51,6 +51,7 @@ class PerCallCompileRequest:
     sample_retrieval: bool = False          # True during KB-only RL rollouts: Plackett-Luce stochastic top-k & log p
     retrieval_temperature: float = 0.25
     sample_seed: int | None = None
+    capture_rollout_meta: bool = False      # Lightweight retrieval metadata capture for delayed-outcome KB RL logging
 
 
 class PerCallNeuralHKBCompiler:
@@ -236,7 +237,7 @@ class PerCallNeuralHKBCompiler:
                 init_vals = init_block_values(query_block)
                 taps = [init_vals[name].to(device=nqp_dev, dtype=torch.float32).flatten(1)[None] for name in self.head.taps]
                 q_vec = self.native_query_projector(taps)[0].detach().cpu()
-                if stochastic:
+                if stochastic or req.capture_rollout_meta:
                     pooled_query_taps = [t.mean(dim=1)[0].detach().float().cpu().tolist() for t in taps]
             else:
                 q_vec = self.writer.encode_query_texts(self.engine, [query_text_eff])[0].detach().cpu()
@@ -257,10 +258,11 @@ class PerCallNeuralHKBCompiler:
                 z_parts.append(sz); k_parts.append(sk); w_parts.append(sw); v_parts.append(sv); ls_parts.append(sls)
             if self.scoped_kb is not None and req.scopes:
                 use_var_ret = hasattr(self.scoped_kb, 'retrieve_variational_slots') and (
-                    bool(getattr(self.head.config, 'variational_kb', False)) or stochastic
+                    bool(getattr(self.head.config, 'variational_kb', False)) or stochastic or req.capture_rollout_meta
                 )
                 if use_var_ret:
-                    cand_slots = max(int(req.max_kb_slots) * 2, int(req.max_kb_slots) + 4) if req.sample_retrieval else int(req.max_kb_slots)
+                    need_cand_pool = bool(req.sample_retrieval or req.capture_rollout_meta)
+                    cand_slots = max(int(req.max_kb_slots) * 2, int(req.max_kb_slots) + 4) if need_cand_pool else int(req.max_kb_slots)
                     var_kwargs = {
                         'scopes': list(req.scopes),
                         'exclude_tasks': set(req.exclude_tasks),
@@ -271,8 +273,13 @@ class PerCallNeuralHKBCompiler:
                     if 'model_identity' in inspect.signature(self.scoped_kb.retrieve_variational_slots).parameters:
                         var_kwargs['model_identity'] = req.policy_sha
                     lz, lk, lw, lv, lls, slot_meta = self.scoped_kb.retrieve_variational_slots(q_vec, **var_kwargs)
-                    if stochastic and bool(lv.any()):
-                        from .variational_kb import gaussian_log_prob, reparameterize, sample_stochastic_retrieval
+                    if (stochastic or req.capture_rollout_meta) and bool(lv.any()):
+                        from .variational_kb import (
+                            gaussian_log_prob,
+                            plackett_luce_log_prob,
+                            reparameterize,
+                            sample_stochastic_retrieval,
+                        )
                         n_valid = int(lv[0].sum().item())
                         gen = None
                         if req.sample_seed is not None:
@@ -296,12 +303,22 @@ class PerCallNeuralHKBCompiler:
                             lls = lls[:, drawn_idx, :]
                             slot_meta = [slot_meta[int(i)] for i in drawn_idx.tolist()]
                         else:
-                            lz = lz[:, :n_valid, :]
-                            lk = lk[:, :n_valid, :]
-                            lw = lw[:, :n_valid]
-                            lv = lv[:, :n_valid]
-                            lls = lls[:, :n_valid, :]
-                            slot_meta = slot_meta[:n_valid]
+                            k_keep = min(int(req.max_kb_slots), n_valid)
+                            if req.capture_rollout_meta and k_keep > 0:
+                                q_norm = torch.nn.functional.normalize(q_vec.detach().float(), dim=-1)
+                                scores = torch.nn.functional.normalize(cand_keys_valid, dim=-1) @ q_norm
+                                drawn_idx = torch.arange(k_keep, dtype=torch.long, device=scores.device)
+                                ret_log_p = float(
+                                    plackett_luce_log_prob(
+                                        scores, drawn_idx, temperature=float(req.retrieval_temperature)
+                                    ).item()
+                                )
+                            lz = lz[:, :k_keep, :]
+                            lk = lk[:, :k_keep, :]
+                            lw = lw[:, :k_keep]
+                            lv = lv[:, :k_keep]
+                            lls = lls[:, :k_keep, :]
+                            slot_meta = slot_meta[:k_keep]
                         if req.sample_variational:
                             if gen is not None:
                                 eps = torch.randn(lz.shape, dtype=lz.dtype, device=lz.device, generator=gen)
@@ -314,8 +331,9 @@ class PerCallNeuralHKBCompiler:
                             slot_log_q = None
                         rollout_entries = []
                         q_list = q_vec.detach().float().tolist()
-                        cand_keys_list = cand_keys_valid.tolist() if req.sample_retrieval else None
+                        cand_keys_list = cand_keys_valid.tolist() if (req.sample_retrieval or req.capture_rollout_meta) else None
                         drawn_list = drawn_idx.tolist() if drawn_idx is not None else None
+                        entry_ids = [str(m['record_id']) for m in slot_meta if m.get('record_id')]
                         for slot_i, meta_i in enumerate(slot_meta):
                             if not meta_i.get('record_id'):
                                 continue
@@ -330,6 +348,7 @@ class PerCallNeuralHKBCompiler:
                                 ),
                                 'query_key': q_list,
                                 'query_text': query_text_eff,
+                                'entry_ids': entry_ids,
                             }
                             if pooled_query_taps is not None:
                                 entry_rec['query_taps'] = pooled_query_taps
@@ -347,6 +366,10 @@ class PerCallNeuralHKBCompiler:
                             'sample_variational': bool(req.sample_variational),
                             'sample_retrieval': bool(req.sample_retrieval),
                             'retrieval_temperature': float(req.retrieval_temperature),
+                            **({'candidate_keys': cand_keys_list} if cand_keys_list is not None else {}),
+                            **({'retrieved_indices': drawn_list} if drawn_list is not None else {}),
+                            **({'old_ret_log_p': ret_log_p} if ret_log_p is not None else {}),
+                            'entry_ids': entry_ids,
                             'entries': rollout_entries,
                         }
                         lz = z_used

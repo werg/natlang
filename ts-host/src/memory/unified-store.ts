@@ -1,17 +1,20 @@
 /**
  * Unified Memory Facade (`ts-host/src/memory/unified-store.ts`).
  *
- * Bridges NatLang's three memory subsystems behind one cohesive interface:
+ * Bridges all NatLang domain/project memory subsystems behind one cohesive interface:
  *  - Layer-1 `ProjectKbStore` (`.natlang/kb/store.json`, hybrid semantic + IDF retrieval, atomic rollback)
  *  - Durable JIT support memory (`DurableJitSupportStore`, `.natlang/jit-support.jsonl`, versioned rules)
+ *  - Live `CapabilityGraph` (`.natlang/capabilities/graph.json`, outcome recording, weak ranking & pruning)
+ *  - Compiled project artifacts (`.natlang/compiled/`, load/inspect/invalidate on skill or KB mutations)
  *  - Layer-2/3 scope & admission policies (`experience-kb.ts`: `whichScopes`, `worthRemembering`)
  *
- * When a verified positive-lift lesson is curated or graduated into `ProjectKbStore` and JIT persistence
- * is enabled (respecting `NATLANG_JIT_SUPPORT_PERSIST=0`), `UnifiedMemoryFacade` mirrors it atomically
- * into `DurableJitSupportStore` with versioned `rule_id = recordId`. When a negative-lift entry is retired
- * or pruned, a `failed_negative` retraction revision supersedes it cleanly.
+ * Every KB mutation (`addLesson`/`curate`, `recordKbOutcomes`, `retireLesson`, `graduateLesson`,
+ * `compactLessons`, `mergeLessonsFrom`, `rollbackLessons`, `retractRetiredLessons`) automatically
+ * keeps `DurableJitSupportStore` synchronized (mirroring positive-lift verified lessons and
+ * appending superseding `failed_negative` retractions whenever lessons are retired, pruned, merged,
+ * or rolled back) and invalidates stale compiled-site artifacts when relevant.
  */
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import {
   createWhichScopesPolicy,
   createWorthRememberingPolicy,
@@ -27,9 +30,29 @@ import {
   type ProjectKbCurateRequest,
   type ProjectKbCurateResult,
   type ProjectKbEntry,
+  type ProjectKbMergeOptions,
+  type ProjectKbMergeResult,
   type ProjectKbRetrieveOptions,
   type ProjectKbStore,
 } from './project-kb.js';
+import {
+  capabilityGraphPath,
+  loadCapabilityGraph,
+  rankWeakCapabilities,
+  recordCapabilityObservation,
+  saveCapabilityGraph,
+  type CapabilityContract,
+  type CapabilityGraph,
+  type CapabilityObservation,
+  type WeakCapabilitySummary,
+} from '../package/domain-packages.js';
+import {
+  clearProjectCompiledArtifacts,
+  inspectProjectCompiledArtifacts,
+  loadProjectCompiledArtifacts,
+  type LoadedProjectCompiledArtifacts,
+  type ProjectCompiledInspection,
+} from '../runtime/compiled-artifacts.js';
 import {
   DURABLE_SUPPORT_SCHEMA_VERSION,
   parseDurableSupportStoreEnv,
@@ -70,11 +93,14 @@ export type UnifiedCurateRequest = ProjectKbCurateRequest & {
   queryText?: string;
   /** When true, also calls `projectKb.recordOutcome(recordId, observedLift)`. Default: true when `observedLift` is finite. */
   recordOutcome?: boolean;
+  /** Invalidate matching site compiled artifacts (default true for `fn:*` scopes; `'all'` clears all compiled artifacts). */
+  invalidateCompiled?: boolean | 'all';
 };
 
 export type UnifiedCurateResult = ProjectKbCurateResult & {
   mirroredToJit: boolean;
   jitRecord?: DurableSupportRecord;
+  invalidatedArtifacts: string[];
 };
 
 export type UnifiedRetrieveOptions = ProjectKbRetrieveOptions & {
@@ -103,6 +129,91 @@ export type MirrorLessonOptions = {
   heldExcluded?: boolean;
 };
 
+export type UnifiedRecordOutcomesOptions = {
+  queryText?: string;
+  modelIdentity?: string;
+  heldExcluded?: boolean;
+  /** Minimum uses before negative-lift outcomes retract from `DurableJitSupportStore` (default 2). */
+  minUsesToRetract?: number;
+  /** Maximum observedLift (inclusive) at/below which outcomes retract from `DurableJitSupportStore` (default -0.05). */
+  maxLiftToRetract?: number;
+};
+
+export type UnifiedRecordOutcomesResult = {
+  updated: number;
+  mirrored: number;
+  retracted: number;
+};
+
+export type UnifiedRetireLessonOptions = {
+  scope?: ExperienceScope;
+  siteId?: string;
+  modelIdentity?: string;
+  /** Invalidate matching compiled artifacts (default true for `fn:*` scopes; `'all'` clears all compiled artifacts). */
+  invalidateCompiled?: boolean | 'all';
+};
+
+export type UnifiedRetireLessonResult = {
+  removed: boolean;
+  entryCount: number;
+  digest: string;
+  retractedFromJit: boolean;
+  invalidatedArtifacts: string[];
+};
+
+export type UnifiedGraduateOptions = GraduateSkillOptions & {
+  mirrorToJit?: boolean;
+  siteId?: string;
+  modelIdentity?: string;
+  /** Invalidate compiled artifacts for the graduated function site (default true; `'all'` clears all compiled artifacts). */
+  invalidateCompiled?: boolean | 'all';
+};
+
+export type UnifiedGraduateResult = GraduateSkillResult & {
+  mirroredToJit: boolean;
+  invalidatedArtifacts: string[];
+};
+
+export type UnifiedCompactOptions = Parameters<ProjectKbStore['compact']>[0] & {
+  modelIdentity?: string;
+  invalidateCompiled?: boolean | 'all';
+};
+
+export type UnifiedCompactResult = ReturnType<ProjectKbStore['compact']> & {
+  retractedRecordIds: string[];
+  retractedFromJit: number;
+  invalidatedArtifacts: string[];
+};
+
+export type UnifiedMergeOptions = ProjectKbMergeOptions & {
+  mirrorPositiveLift?: boolean;
+  modelIdentity?: string;
+  invalidateCompiled?: boolean | 'all';
+};
+
+export type UnifiedMergeResult = ProjectKbMergeResult & {
+  mirroredToJit: number;
+  invalidatedArtifacts: string[];
+};
+
+export type UnifiedRollbackResult = ReturnType<ProjectKbStore['rollback']> & {
+  retractedFromJit: number;
+  remirroredToJit: number;
+  invalidatedArtifacts: string[];
+};
+
+export type UnifiedPruneCapabilitiesOptions = {
+  /** Explicit capability IDs to remove. */
+  removeIds?: readonly string[];
+  /** Remove capabilities with 0 attempts when `true`. */
+  dropUnused?: boolean;
+  /** Remove capabilities with at least `minAttempts` attempts and passRate <= `maxPassRate`. */
+  minAttempts?: number;
+  maxPassRate?: number;
+  /** Remove capabilities whose `updatedAt` is older than `maxStaleDays`. */
+  maxStaleDays?: number;
+};
+
 function defaultSiteIdForScope(scope: ExperienceScope, explicitSiteId?: string): string {
   if (explicitSiteId?.trim()) return explicitSiteId.trim();
   if (scope.startsWith('fn:')) {
@@ -110,6 +221,30 @@ function defaultSiteIdForScope(scope: ExperienceScope, explicitSiteId?: string):
     if (inner) return inner;
   }
   return '*';
+}
+
+function specificSiteIdForScope(scope?: ExperienceScope, explicitSiteId?: string): string | undefined {
+  if (explicitSiteId?.trim() && explicitSiteId.trim() !== '*') return explicitSiteId.trim();
+  if (scope?.startsWith('fn:')) {
+    const inner = scope.slice('fn:'.length).trim();
+    if (inner) return inner;
+  }
+  return undefined;
+}
+
+function siteIdVariants(siteId: string): string[] {
+  const trimmed = siteId.trim();
+  if (!trimmed || trimmed === '*') return [];
+  const variants = new Set<string>([trimmed]);
+  const noExt = trimmed.replace(/\.nl$/, '');
+  variants.add(noExt);
+  variants.add(`${noExt}.nl`);
+  const leaf = noExt.split('/').pop();
+  if (leaf) {
+    variants.add(leaf);
+    variants.add(`${leaf}.nl`);
+  }
+  return [...variants];
 }
 
 export class UnifiedMemoryFacade {
@@ -142,6 +277,19 @@ export class UnifiedMemoryFacade {
     }
   }
 
+  /**
+   * Open a child facade for a nested package root (e.g. `packages/<pkg>`) that shares this domain's
+   * `DurableJitSupportStore` and `modelIdentity` so package-level KB mutations stay unified.
+   */
+  forSubRoot(subRoot: string): UnifiedMemoryFacade {
+    const resolved = resolve(subRoot);
+    if (resolved === this.root) return this;
+    return new UnifiedMemoryFacade(resolved, {
+      jitStore: this.jitStore ?? false,
+      modelIdentity: this.modelIdentity,
+    });
+  }
+
   /** Layer-2/3 scope policy (`experience-kb.ts`). */
   resolveScopes(ctx: ScopeSelectionContext): Promise<ExperienceScope[]> {
     return this.whichScopesFn(ctx);
@@ -150,6 +298,11 @@ export class UnifiedMemoryFacade {
   /** Layer-2/3 admission policy (`experience-kb.ts`). */
   shouldRemember(candidate: AdmissionCandidate): Promise<boolean> {
     return this.worthRememberingFn(candidate);
+  }
+
+  /** List Layer-1 `ProjectKbStore` entries. */
+  listLessons(filter: { scope?: ExperienceScope; siteId?: string } = {}): ProjectKbEntry[] {
+    return this.projectKb.list(filter);
   }
 
   /** Retrieve across both Layer-1 hybrid semantic+IDF `ProjectKbStore` and verified `DurableJitSupportStore`. */
@@ -217,7 +370,7 @@ export class UnifiedMemoryFacade {
   }
 
   /**
-   * Retract a previously mirrored KB lesson from `DurableJitSupportStore` (e.g. when pruned for negative lift)
+   * Retract a previously mirrored KB lesson from `DurableJitSupportStore` (e.g. when pruned or retired)
    * by appending a superseding `failed_negative` revision for `rule_id = recordId`.
    */
   retractLessonFromJit(
@@ -225,51 +378,91 @@ export class UnifiedMemoryFacade {
     options: { siteId?: string; scope?: ExperienceScope; modelIdentity?: string } = {},
   ): DurableSupportRecord | null {
     if (!this.jitStore || !recordId.trim()) return null;
-    const siteId = options.scope ? defaultSiteIdForScope(options.scope, options.siteId) : (options.siteId?.trim() || '*');
-    const modelIdentity = options.modelIdentity?.trim() ?? this.modelIdentity;
-    const prev = this.jitStore.resolveRuleRevision?.(siteId, recordId, modelIdentity || undefined);
-    if (!prev || prev.verification_outcome === 'failed_negative') return null;
-    const record: DurableSupportRecord = {
-      schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
-      record_id: recordId,
-      site_id: siteId,
-      header_hash: '',
-      model_identity: modelIdentity,
-      evidence_source: 'oracle_verified',
-      query_text: prev.query_text,
-      verified_result: '',
-      lesson_text: '',
-      verification_outcome: 'failed_negative',
-      rule_id: recordId,
-      revision: (prev.revision ?? 0) + 1,
-      ...(options.scope ?? prev.scope ? { scope: options.scope ?? prev.scope } : {}),
-      timestamp: new Date().toISOString(),
-    };
-    this.jitStore.append(record);
-    return record;
+    const explicitModel = options.modelIdentity?.trim() ?? this.modelIdentity;
+    const candidateSiteIds = new Set<string>();
+    if (options.siteId?.trim()) candidateSiteIds.add(options.siteId.trim());
+    if (options.scope) candidateSiteIds.add(defaultSiteIdForScope(options.scope));
+    candidateSiteIds.add('*');
+
+    const targets = new Map<string, DurableSupportRecord>();
+    for (const siteId of candidateSiteIds) {
+      const prev = this.jitStore.resolveRuleRevision?.(siteId, recordId, explicitModel || undefined);
+      if (prev && prev.verification_outcome !== 'failed_negative') {
+        targets.set(`${prev.site_id}\0${prev.model_identity}`, prev);
+      }
+      if (!explicitModel) {
+        for (const rec of this.jitStore.loadVerified({ siteId, limit: 1000 })) {
+          if (rec.rule_id === recordId && rec.verification_outcome !== 'failed_negative') {
+            targets.set(`${rec.site_id}\0${rec.model_identity}`, rec);
+          }
+        }
+      }
+    }
+
+    let appended: DurableSupportRecord | null = null;
+    for (const prev of targets.values()) {
+      const record: DurableSupportRecord = {
+        schema_version: DURABLE_SUPPORT_SCHEMA_VERSION,
+        record_id: recordId,
+        site_id: prev.site_id,
+        header_hash: '',
+        model_identity: explicitModel || prev.model_identity,
+        evidence_source: 'oracle_verified',
+        query_text: prev.query_text,
+        verified_result: '',
+        lesson_text: '',
+        verification_outcome: 'failed_negative',
+        rule_id: recordId,
+        revision: (prev.revision ?? 0) + 1,
+        ...(options.scope ?? prev.scope ? { scope: options.scope ?? prev.scope } : {}),
+        timestamp: new Date().toISOString(),
+      };
+      this.jitStore.append(record);
+      appended = record;
+    }
+    return appended;
   }
 
   /**
-   * Curate a lesson into Layer-1 `ProjectKbStore` and (when verified / positive-lift and not held-excluded)
-   * mirror it atomically into `DurableJitSupportStore`.
+   * Curate / add / replace / merge a lesson in Layer-1 `ProjectKbStore`, mirror qualifying verified
+   * positive-lift lessons into `DurableJitSupportStore`, and invalidate stale compiled-site artifacts.
    */
   curate(request: UnifiedCurateRequest): UnifiedCurateResult {
+    const prevTarget = request.targetRecordId
+      ? this.projectKb.list().find((e) => e.recordId === request.targetRecordId)
+      : undefined;
     const res = this.projectKb.curate(request);
     if (!res.recordId || request.action === 'SKIP') {
-      return { ...res, mirroredToJit: false };
+      return { ...res, mirroredToJit: false, invalidatedArtifacts: [] };
     }
     const lift = request.observedLift;
     if (lift !== undefined && Number.isFinite(lift) && request.recordOutcome !== false) {
       this.projectKb.recordOutcome(res.recordId, lift);
     }
     const entry = this.projectKb.list().find((e) => e.recordId === res.recordId);
+
+    // If a REPLACE/MERGE moved an existing mirrored lesson to a new scope/site, retract the old site's rule.
+    if (prevTarget && entry && prevTarget.scope !== entry.scope) {
+      this.retractLessonFromJit(prevTarget.recordId, {
+        scope: prevTarget.scope,
+        modelIdentity: request.modelIdentity,
+      });
+    }
+
+    const invalidatedArtifacts = this.maybeInvalidateCompiledForMutation(
+      entry?.scope ?? request.scope,
+      request.siteId,
+      request.invalidateCompiled,
+    );
+
     const qualifies =
       !request.heldExcluded &&
       Boolean(entry) &&
       ((lift !== undefined && Number.isFinite(lift) && lift > 0) ||
-        (request.verified === true && (entry?.observedLift ?? 0) >= 0));
+        (request.verified === true && (entry?.observedLift ?? 0) >= 0) ||
+        (Boolean(prevTarget) && (entry?.observedLift ?? 0) > 0));
     if (!qualifies || !entry) {
-      return { ...res, mirroredToJit: false };
+      return { ...res, mirroredToJit: false, invalidatedArtifacts };
     }
     const jitRecord = this.mirrorLessonToJit(
       {
@@ -288,17 +481,114 @@ export class UnifiedMemoryFacade {
       ...res,
       mirroredToJit: Boolean(jitRecord),
       ...(jitRecord ? { jitRecord } : {}),
+      invalidatedArtifacts,
+    };
+  }
+
+  /** Alias for `curate(...)` — add, merge, or replace a KB lesson through the unified facade. */
+  addLesson(request: UnifiedCurateRequest): UnifiedCurateResult {
+    return this.curate(request);
+  }
+
+  /**
+   * Record usage & observed-lift outcomes for KB records atomically, mirroring positive-lift entries
+   * into `DurableJitSupportStore` and retracting negative-lift entries that cross the pruning threshold.
+   */
+  recordKbOutcomes(
+    updates: ReadonlyArray<{ recordId: string; lift: number }>,
+    options: UnifiedRecordOutcomesOptions = {},
+  ): UnifiedRecordOutcomesResult {
+    const updated = this.projectKb.recordOutcomesBatch(updates);
+    if (updated === 0 || !this.jitStore) {
+      return { updated, mirrored: 0, retracted: 0 };
+    }
+    const minUses = options.minUsesToRetract ?? 2;
+    const maxLift = options.maxLiftToRetract ?? -0.05;
+    const touchedIds = new Set(updates.map((u) => u.recordId).filter(Boolean));
+    let mirrored = 0;
+    let retracted = 0;
+    for (const entry of this.projectKb.list()) {
+      if (!touchedIds.has(entry.recordId)) continue;
+      if (entry.uses >= minUses && entry.observedLift <= maxLift) {
+        if (this.retractLessonFromJit(entry.recordId, { scope: entry.scope, modelIdentity: options.modelIdentity })) {
+          retracted += 1;
+        }
+      } else if (!options.heldExcluded && entry.observedLift > 0) {
+        if (
+          this.mirrorLessonToJit(entry, {
+            queryText: options.queryText,
+            modelIdentity: options.modelIdentity,
+            heldExcluded: options.heldExcluded,
+          })
+        ) {
+          mirrored += 1;
+        }
+      }
+    }
+    return { updated, mirrored, retracted };
+  }
+
+  /** Convenience wrapper for recording a single KB lesson outcome. */
+  recordKbOutcome(
+    recordId: string,
+    lift: number,
+    options: UnifiedRecordOutcomesOptions = {},
+  ): UnifiedRecordOutcomesResult {
+    return this.recordKbOutcomes([{ recordId, lift }], options);
+  }
+
+  /**
+   * Retire (remove) a KB lesson from `ProjectKbStore`, retract its rule from `DurableJitSupportStore`,
+   * and invalidate any stale compiled-site artifacts tied to that lesson's scope.
+   */
+  retireLesson(recordId: string, options: UnifiedRetireLessonOptions = {}): UnifiedRetireLessonResult {
+    const existing = this.projectKb.list().find((e) => e.recordId === recordId);
+    const scope = options.scope ?? existing?.scope;
+    const removedRes = this.projectKb.remove(recordId);
+    const retracted = this.retractLessonFromJit(recordId, {
+      scope,
+      siteId: options.siteId,
+      modelIdentity: options.modelIdentity,
+    });
+    const invalidatedArtifacts = this.maybeInvalidateCompiledForMutation(
+      scope,
+      options.siteId,
+      options.invalidateCompiled,
+    );
+    return {
+      ...removedRes,
+      retractedFromJit: Boolean(retracted),
+      invalidatedArtifacts,
     };
   }
 
   /**
-   * Graduate a proven KB lesson into a function-local `SKILL.md` AND mirror it into `DurableJitSupportStore`
-   * when positive-lift and JIT persistence is enabled.
+   * Retract a batch of already-retired/merged KB lessons from `DurableJitSupportStore` (e.g. after
+   * transactional architectural consolidation publishes a candidate domain workspace) and invalidate
+   * any stale compiled-site artifacts tied to those lessons.
    */
-  graduateToSkill(
-    recordId: string,
-    options: GraduateSkillOptions & { mirrorToJit?: boolean; siteId?: string; modelIdentity?: string },
-  ): GraduateSkillResult & { mirroredToJit: boolean } {
+  retractRetiredLessons(
+    entries: ReadonlyArray<Pick<ProjectKbEntry, 'recordId' | 'scope'>>,
+    options: { modelIdentity?: string; invalidateCompiled?: boolean | 'all' } = {},
+  ): { retracted: number; invalidatedArtifacts: string[] } {
+    let retracted = 0;
+    const invalidated = new Set<string>();
+    for (const entry of entries) {
+      if (this.retractLessonFromJit(entry.recordId, { scope: entry.scope, modelIdentity: options.modelIdentity })) {
+        retracted += 1;
+      }
+      for (const path of this.maybeInvalidateCompiledForMutation(entry.scope, undefined, options.invalidateCompiled)) {
+        invalidated.add(path);
+      }
+    }
+    return { retracted, invalidatedArtifacts: [...invalidated] };
+  }
+
+  /**
+   * Graduate a proven KB lesson into a function-local `SKILL.md`, mirror it into `DurableJitSupportStore`
+   * when positive-lift and JIT persistence is enabled, and invalidate stale compiled artifacts for that site.
+   */
+  graduateToSkill(recordId: string, options: UnifiedGraduateOptions): UnifiedGraduateResult {
     const entry = this.projectKb.list().find((e) => e.recordId === recordId);
     const result = this.projectKb.graduateToSkill(recordId, options);
     let mirroredToJit = false;
@@ -309,8 +599,277 @@ export class UnifiedMemoryFacade {
         force: entry.observedLift > 0,
       });
       mirroredToJit = Boolean(mirrored);
+    } else if (entry && options.mirrorToJit === false && result.removedFromKb) {
+      this.retractLessonFromJit(recordId, {
+        scope: entry.scope,
+        siteId: options.siteId,
+        modelIdentity: options.modelIdentity,
+      });
     }
-    return { ...result, mirroredToJit };
+    const targetSite =
+      options.siteId?.trim() ||
+      specificSiteIdForScope(entry?.scope) ||
+      basename(options.functionFile, '.nl');
+    const invalidatedArtifacts =
+      options.invalidateCompiled === false
+        ? []
+        : options.invalidateCompiled === 'all'
+          ? this.invalidateCompiledArtifacts({ kind: 'all' }).removed
+          : this.invalidateCompiledArtifacts({ kind: 'all', siteId: targetSite }).removed;
+    return { ...result, mirroredToJit, invalidatedArtifacts };
+  }
+
+  /** Alias for `graduateToSkill(...)`. */
+  graduateLesson(recordId: string, options: UnifiedGraduateOptions): UnifiedGraduateResult {
+    return this.graduateToSkill(recordId, options);
+  }
+
+  /**
+   * Compact `ProjectKbStore` (deduplicating, dropping diaries, pruning negative-lift entries, and
+   * re-homing phantom scopes) while retracting every removed/merged `recordId` from `DurableJitSupportStore`
+   * and refreshing any surviving positive-lift entries whose text or scope changed.
+   */
+  compactLessons(options: UnifiedCompactOptions = {}): UnifiedCompactResult {
+    const before = this.projectKb.list();
+    const beforeById = new Map(before.map((e) => [e.recordId, e]));
+    const compactResult = this.projectKb.compact(options);
+    const after = this.projectKb.list();
+    const afterIds = new Set(after.map((e) => e.recordId));
+
+    const removed = before.filter((e) => !afterIds.has(e.recordId));
+    const { retracted: retractedFromJit, invalidatedArtifacts } = this.retractRetiredLessons(removed, {
+      modelIdentity: options.modelIdentity,
+      invalidateCompiled: options.invalidateCompiled,
+    });
+
+    const invalidated = new Set(invalidatedArtifacts);
+    for (const entry of after) {
+      const prev = beforeById.get(entry.recordId);
+      if (!prev) continue;
+      if (prev.scope !== entry.scope) {
+        this.retractLessonFromJit(prev.recordId, { scope: prev.scope, modelIdentity: options.modelIdentity });
+      }
+      if ((prev.scope !== entry.scope || prev.text !== entry.text) && entry.observedLift > 0) {
+        this.mirrorLessonToJit(entry, { modelIdentity: options.modelIdentity });
+        for (const p of this.maybeInvalidateCompiledForMutation(entry.scope, undefined, options.invalidateCompiled)) {
+          invalidated.add(p);
+        }
+      }
+    }
+
+    return {
+      ...compactResult,
+      retractedRecordIds: removed.map((e) => e.recordId),
+      retractedFromJit,
+      invalidatedArtifacts: [...invalidated],
+    };
+  }
+
+  /**
+   * Merge entries from another KB into `ProjectKbStore` and mirror qualifying positive-lift entries
+   * into `DurableJitSupportStore`.
+   */
+  mergeLessonsFrom(entries: readonly ProjectKbEntry[], options: UnifiedMergeOptions = {}): UnifiedMergeResult {
+    const mergeRes = this.projectKb.mergeFrom(entries, options);
+    let mirroredToJit = 0;
+    const invalidated = new Set<string>();
+    const excludedTasks = new Set((options.excludeTasks ?? []).map(String).filter(Boolean));
+    const excludedGroups = new Set((options.excludeSourceGroups ?? []).map(String).filter(Boolean));
+    if (options.mirrorPositiveLift !== false && (mergeRes.added > 0 || mergeRes.updated > 0)) {
+      const incomingIds = new Set(entries.map((e) => e.recordId));
+      for (const entry of this.projectKb.list()) {
+        if (!incomingIds.has(entry.recordId)) continue;
+        const excluded =
+          entry.taskIds.some((id) => excludedTasks.has(id)) ||
+          entry.sourceGroups.some((grp) => excludedGroups.has(grp));
+        if (!excluded && entry.observedLift > 0) {
+          if (this.mirrorLessonToJit(entry, { modelIdentity: options.modelIdentity })) {
+            mirroredToJit += 1;
+          }
+        }
+        for (const p of this.maybeInvalidateCompiledForMutation(entry.scope, undefined, options.invalidateCompiled)) {
+          invalidated.add(p);
+        }
+      }
+    }
+    return { ...mergeRes, mirroredToJit, invalidatedArtifacts: [...invalidated] };
+  }
+
+  /**
+   * Roll back the most recent `ProjectKbStore` snapshot and reconcile `DurableJitSupportStore`
+   * (retracting lessons undone by the rollback and re-mirroring restored positive-lift lessons).
+   */
+  rollbackLessons(): UnifiedRollbackResult {
+    const before = this.projectKb.list();
+    const res = this.projectKb.rollback();
+    if (!res.rolledBack) {
+      return { ...res, retractedFromJit: 0, remirroredToJit: 0, invalidatedArtifacts: [] };
+    }
+    const after = this.projectKb.list();
+    const afterIds = new Set(after.map((e) => e.recordId));
+    const undone = before.filter((e) => !afterIds.has(e.recordId));
+    const { retracted: retractedFromJit, invalidatedArtifacts } = this.retractRetiredLessons(undone);
+    const invalidated = new Set(invalidatedArtifacts);
+    let remirroredToJit = 0;
+    for (const entry of after) {
+      if (entry.observedLift > 0 && this.mirrorLessonToJit(entry)) {
+        remirroredToJit += 1;
+      }
+      for (const p of this.maybeInvalidateCompiledForMutation(entry.scope)) {
+        invalidated.add(p);
+      }
+    }
+    return {
+      ...res,
+      retractedFromJit,
+      remirroredToJit,
+      invalidatedArtifacts: [...invalidated],
+    };
+  }
+
+  // --- CapabilityGraph (`.natlang/capabilities/graph.json`) ---------------------------------------------------------
+
+  capabilityGraphPath(): string {
+    return capabilityGraphPath(this.root);
+  }
+
+  loadCapabilityGraph(): CapabilityGraph {
+    return loadCapabilityGraph(this.root);
+  }
+
+  saveCapabilityGraph(graph: CapabilityGraph): string {
+    return saveCapabilityGraph(this.root, graph);
+  }
+
+  /** Record one capability outcome into the domain's live `CapabilityGraph` (persisting by default). */
+  recordCapabilityOutcome(
+    observation: CapabilityObservation,
+    options: { persist?: boolean; graph?: CapabilityGraph } = {},
+  ): { contract: CapabilityContract; graph: CapabilityGraph } {
+    const graph = options.graph ?? this.loadCapabilityGraph();
+    const contract = recordCapabilityObservation(graph, observation);
+    if (options.persist !== false) {
+      this.saveCapabilityGraph(graph);
+    }
+    return { contract, graph };
+  }
+
+  /** Record multiple capability outcomes atomically in a single save. */
+  recordCapabilityOutcomes(
+    observations: readonly CapabilityObservation[],
+    options: { persist?: boolean; graph?: CapabilityGraph } = {},
+  ): { contracts: CapabilityContract[]; graph: CapabilityGraph } {
+    const graph = options.graph ?? this.loadCapabilityGraph();
+    const contracts = observations.map((obs) => recordCapabilityObservation(graph, obs));
+    if (options.persist !== false) {
+      this.saveCapabilityGraph(graph);
+    }
+    return { contracts, graph };
+  }
+
+  /** Rank weak capabilities from the live `CapabilityGraph` by practice priority. */
+  rankWeakCapabilities(graph?: CapabilityGraph): WeakCapabilitySummary[] {
+    return rankWeakCapabilities(graph ?? this.loadCapabilityGraph());
+  }
+
+  /**
+   * Prune stale, unused, weak, or explicitly named capabilities from `.natlang/capabilities/graph.json`.
+   */
+  pruneCapabilities(
+    criteria: ((cap: CapabilityContract) => boolean) | UnifiedPruneCapabilitiesOptions = {},
+    options: { persist?: boolean; graph?: CapabilityGraph } = {},
+  ): { removedIds: string[]; remainingCount: number; graph: CapabilityGraph } {
+    const graph = options.graph ?? this.loadCapabilityGraph();
+    const removedIds: string[] = [];
+    const nowMs = Date.now();
+
+    const shouldRemove =
+      typeof criteria === 'function'
+        ? criteria
+        : (cap: CapabilityContract): boolean => {
+            if (criteria.removeIds?.includes(cap.id)) return true;
+            if (criteria.dropUnused && cap.attempts === 0) return true;
+            if (
+              criteria.minAttempts !== undefined &&
+              criteria.maxPassRate !== undefined &&
+              cap.attempts >= criteria.minAttempts &&
+              cap.passes / Math.max(1, cap.attempts) <= criteria.maxPassRate
+            ) {
+              return true;
+            }
+            if (criteria.maxStaleDays !== undefined && Number.isFinite(criteria.maxStaleDays)) {
+              const updatedMs = Date.parse(cap.updatedAt);
+              if (Number.isFinite(updatedMs) && nowMs - updatedMs > criteria.maxStaleDays * 86_400_000) {
+                return true;
+              }
+            }
+            return false;
+          };
+
+    for (const [id, cap] of Object.entries(graph.capabilities)) {
+      if (shouldRemove(cap)) {
+        delete graph.capabilities[id];
+        removedIds.push(id);
+      }
+    }
+    if (removedIds.length > 0 && options.persist !== false) {
+      this.saveCapabilityGraph(graph);
+    }
+    return {
+      removedIds: removedIds.sort(),
+      remainingCount: Object.keys(graph.capabilities).length,
+      graph,
+    };
+  }
+
+  // --- CompiledArtifacts (`.natlang/compiled/`) ---------------------------------------------------------------------
+
+  /** Load verified compiled decisions, crisp fast paths, and KB from `.natlang/compiled/`. */
+  loadCompiledArtifacts(): LoadedProjectCompiledArtifacts {
+    return loadProjectCompiledArtifacts(this.root);
+  }
+
+  /** Inspect `.natlang/compiled/` decisions, crisp fast paths, and KB metadata without executing compiled code. */
+  inspectCompiledArtifacts(): ProjectCompiledInspection {
+    return inspectProjectCompiledArtifacts(this.root);
+  }
+
+  /**
+   * Invalidate stale compiled artifacts under `.natlang/compiled/`. When `siteId` is supplied, clears
+   * both `<site>` and `<site>.nl` filename variants so compiled decisions and crisp fast paths never
+   * linger across extension forms.
+   */
+  invalidateCompiledArtifacts(
+    options: { kind?: 'all' | 'decisions' | 'crisp'; siteId?: string } = {},
+  ): { removed: string[] } {
+    if (!options.siteId || options.siteId.trim() === '*') {
+      return clearProjectCompiledArtifacts(this.root, { kind: options.kind ?? 'all' });
+    }
+    const removed = new Set<string>();
+    for (const variant of siteIdVariants(options.siteId)) {
+      const res = clearProjectCompiledArtifacts(this.root, { kind: options.kind ?? 'all', siteId: variant });
+      for (const path of res.removed) removed.add(path);
+    }
+    return { removed: [...removed].sort() };
+  }
+
+  private maybeInvalidateCompiledForMutation(
+    scope?: ExperienceScope,
+    explicitSiteId?: string,
+    mode?: boolean | 'all',
+  ): string[] {
+    if (mode === false) return [];
+    if (mode === 'all') {
+      return this.invalidateCompiledArtifacts({ kind: 'all' }).removed;
+    }
+    const siteId = specificSiteIdForScope(scope, explicitSiteId);
+    if (siteId) {
+      return this.invalidateCompiledArtifacts({ kind: 'all', siteId }).removed;
+    }
+    if (mode === true) {
+      return this.invalidateCompiledArtifacts({ kind: 'all' }).removed;
+    }
+    return [];
   }
 }
 

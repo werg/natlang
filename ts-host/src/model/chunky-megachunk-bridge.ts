@@ -196,16 +196,20 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     let response: PrefillMegachunkResponse;
     let handoffMode: 'trace_encode' | 'encoded_tensor';
     let traceChars: number | undefined;
+    let effectiveWriteToKb: boolean;
 
     if (directEncoded) {
       handoffMode = 'encoded_tensor';
+      // Direct latent packets carry encoded_megachunk without text/tokens; chunky rejects write_to_kb: true with HTTP 400.
+      effectiveWriteToKb = false;
       response = await this.client.prefillMegachunk(parentSessionId, {
         encodedMegachunk: directEncoded,
-        writeToKb: this.writeToKb,
+        writeToKb: false,
         ...(this.returnTensors ? { returnTensors: true } : {}),
       });
     } else {
       handoffMode = 'trace_encode';
+      effectiveWriteToKb = this.writeToKb;
       const traceText = formatSubagentTraceForMegachunk({
         name: context.name,
         definitionId: context.definitionId,
@@ -239,7 +243,7 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
       child_name: context.name,
       parent_session_id: parentSessionId,
       handoff_mode: handoffMode,
-      write_to_kb: this.writeToKb,
+      write_to_kb: effectiveWriteToKb,
       ...(traceChars !== undefined ? { trace_chars: traceChars } : {}),
       ...(encodedMeta ? { encoded_megachunk: encodedMeta } : {}),
     };

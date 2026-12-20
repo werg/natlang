@@ -9,8 +9,10 @@ compiles call sites on demand via `PerCallNeuralHKBCompiler` with exact provenan
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import datetime, timezone
+import math
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
@@ -113,11 +115,16 @@ class CompiledSiteService:
         policy_sha: str,
         support_store_path: str | Path | None = None,
         allow_kb_writes: bool | None = None,
+        kb_rollout_log: str | Path | None = None,
     ):
         self.compiler = compiler
         self.compiler_sha = str(compiler_sha)
         self.policy_sha = str(policy_sha)
         self._support_store_path = Path(support_store_path) if support_store_path is not None else None
+        self._kb_rollout_log = Path(kb_rollout_log) if kb_rollout_log is not None else None
+        self._pending_kb_rollouts: OrderedDict[str, dict] = OrderedDict()
+        self._latest_rollout_by_site: dict[str, str] = {}
+        self._kb_rollouts_logged = 0
         self._allow_kb_writes = (
             bool(allow_kb_writes)
             if allow_kb_writes is not None
@@ -454,6 +461,7 @@ class CompiledSiteService:
         cleanup_evicted_releases: bool = True,
         support_store_path: str | Path | None = None,
         allow_kb_writes: bool | None = None,
+        kb_rollout_log: str | Path | None = None,
     ) -> 'CompiledSiteService':
         """Load a Mode-P T3 service from a T2 ``learner-state.pt`` or ``best-compiler-state.pt``.
 
@@ -566,6 +574,7 @@ class CompiledSiteService:
             policy_sha=resolved_policy_sha,
             support_store_path=support_store_path,
             allow_kb_writes=allow_kb_writes,
+            kb_rollout_log=kb_rollout_log,
         )
 
     def health_payload(self) -> dict:
@@ -591,6 +600,8 @@ class CompiledSiteService:
             'kbGeneration': self._last_kb_generation,
             'variationalKb': bool(getattr(self.compiler.head.config, 'variational_kb', False)),
             'kbReloadCount': int(self._kb_reload_count),
+            'kbRolloutLog': str(self._kb_rollout_log) if self._kb_rollout_log is not None else None,
+            'kbRolloutsLogged': int(self._kb_rollouts_logged),
             'cacheStats': cache_stats,
         }
 
@@ -643,6 +654,9 @@ class CompiledSiteService:
         retrieval_temperature: float = 0.25,
         sample_seed: int | None = None,
         owner: str | None = None,
+        task_id: str | None = None,
+        group: str | None = None,
+        rollout_id: str | None = None,
     ) -> dict:
         effective_header = (
             f'{header}\n\nBound arguments: {partial_args_json}'
@@ -669,6 +683,7 @@ class CompiledSiteService:
             sample_retrieval=bool(sample_retrieval),
             retrieval_temperature=float(retrieval_temperature),
             sample_seed=sample_seed,
+            capture_rollout_meta=bool(self._kb_rollout_log is not None),
         )
         needs_kb_worker = (
             (self.compiler.scoped_kb is not None)
@@ -697,9 +712,168 @@ class CompiledSiteService:
             'releaseDir': compiled.get('releaseDir'),
             'mode': 'mode-p',
         }
-        if 'variationalRollout' in compiled:
-            resp['variationalRollout'] = compiled['variationalRollout']
+        vroll = compiled.get('variationalRollout')
+        if vroll is not None:
+            resp['variationalRollout'] = vroll
+            if self._kb_rollout_log is not None and vroll.get('entries'):
+                eff_rid = str(rollout_id or compiled.get('cacheKey') or site_id)
+                pending = {
+                    'rollout_id': eff_rid,
+                    'cache_key': compiled.get('cacheKey'),
+                    'site_id': site_id,
+                    'task_id': str(task_id).strip() if task_id else None,
+                    'group': str(group).strip() if group else None,
+                    'scopes': list(scopes),
+                    'variational_rollout': vroll,
+                }
+                with self._lock:
+                    self._pending_kb_rollouts[eff_rid] = pending
+                    self._pending_kb_rollouts.move_to_end(eff_rid)
+                    self._latest_rollout_by_site[site_id] = eff_rid
+                    while len(self._pending_kb_rollouts) > 2048:
+                        self._pending_kb_rollouts.popitem(last=False)
+                resp['rolloutId'] = eff_rid
         return resp
+
+    def record_delayed_outcome(
+        self,
+        *,
+        reward: float,
+        cache_key: str | None = None,
+        rollout_id: str | None = None,
+        site_id: str | None = None,
+        task_id: str | None = None,
+        group: str | None = None,
+        split: str = 'student_train',
+        passed: bool | None = None,
+        variational_rollout: dict | None = None,
+    ) -> dict:
+        """Record a delayed execution outcome reward for a KB-retrieved compile/decision episode
+        into ``variational_rollouts.jsonl`` in the exact schema ``train_kb_only_rl.py`` consumes."""
+        from .kb_overlay import training_split
+
+        rew = float(reward)
+        if not math.isfinite(rew):
+            raise ValueError(f'reward must be finite, got {reward!r}')
+        norm_split = training_split(split or 'student_train')
+
+        pending: dict | None = None
+        lookup_keys = [k for k in (rollout_id, cache_key) if k]
+        with self._lock:
+            for lk in lookup_keys:
+                if lk in self._pending_kb_rollouts:
+                    pending = self._pending_kb_rollouts.get(lk)
+                    break
+            if pending is None and site_id:
+                latest_id = self._latest_rollout_by_site.get(str(site_id))
+                if latest_id and latest_id in self._pending_kb_rollouts:
+                    pending = self._pending_kb_rollouts.get(latest_id)
+
+        vroll = variational_rollout if isinstance(variational_rollout, dict) else (
+            pending.get('variational_rollout') if isinstance(pending, dict) else None
+        )
+        eff_site_id = str(site_id or (pending.get('site_id') if isinstance(pending, dict) else '') or '')
+        eff_cache_key = str(cache_key or (pending.get('cache_key') if isinstance(pending, dict) else '') or '')
+        eff_task_id = str(task_id or (pending.get('task_id') if isinstance(pending, dict) else '') or '').strip()
+        eff_group = str(group or (pending.get('group') if isinstance(pending, dict) else '') or eff_task_id or eff_site_id or 'default').strip()
+
+        kb = self.compiler.scoped_kb
+        if kb is not None:
+            excluded = kb.admission.excluded
+            excluded_groups = getattr(kb.admission, 'excluded_source_groups', frozenset())
+            for cand_id in (eff_task_id, eff_group):
+                if cand_id and (cand_id in excluded or cand_id in excluded_groups):
+                    raise ValueError(
+                        f'refusing delayed outcome for held/excluded task or group {cand_id!r}'
+                    )
+
+        if self._kb_rollout_log is None:
+            return {
+                'ok': True,
+                'logged': 0,
+                'reason': 'kb_rollout_log_not_configured',
+                'split': norm_split,
+                'reward': rew,
+            }
+
+        entries = list((vroll or {}).get('entries') or ())
+        if not entries:
+            return {
+                'ok': True,
+                'logged': 0,
+                'reason': 'no_pending_kb_rollout',
+                'path': str(self._kb_rollout_log),
+                'split': norm_split,
+                'reward': rew,
+            }
+
+        now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+        top_entry_ids = [
+            str(eid) for eid in ((vroll or {}).get('entry_ids') or [e.get('record_id') for e in entries])
+            if eid
+        ]
+        top_cand_keys = (vroll or {}).get('candidate_keys')
+        top_ret_indices = (vroll or {}).get('retrieved_indices')
+        top_ret_lp = (vroll or {}).get('old_ret_log_p')
+        top_ret_temp = float((vroll or {}).get('retrieval_temperature', 0.25))
+
+        rows_to_write: list[dict] = []
+        for idx, ent in enumerate(entries):
+            if not isinstance(ent, dict) or not ent.get('record_id') or not ent.get('scope'):
+                continue
+            cand_keys = ent.get('candidate_keys') if ent.get('candidate_keys') is not None else top_cand_keys
+            ret_indices = ent.get('retrieved_indices') if ent.get('retrieved_indices') is not None else top_ret_indices
+            old_ret_lp = ent.get('old_ret_log_p') if ent.get('old_ret_log_p') is not None else top_ret_lp
+            entry_cand_idx = ent.get('entry_candidate_idx')
+            if entry_cand_idx is None and isinstance(ret_indices, list) and idx < len(ret_indices):
+                entry_cand_idx = int(ret_indices[idx])
+            row: dict = {
+                'schema': 'natlang.kb-variational-rollout/1',
+                'scope': str(ent['scope']),
+                'split': norm_split,
+                'record_id': str(ent['record_id']),
+                'task_id': eff_task_id or eff_group,
+                'group': eff_group,
+                'reward': rew,
+                'passed': bool(rew > 0.5) if passed is None else bool(passed),
+                'sample_variational': bool(ent.get('sample_variational', False)),
+                'z_sample': ent.get('z_sample'),
+                'old_log_q': ent.get('old_log_q'),
+                'query_key': ent.get('query_key') if ent.get('query_key') is not None else (vroll or {}).get('query_key'),
+                'query_text': ent.get('query_text') or (vroll or {}).get('query_text') or '',
+                'entry_ids': list(ent.get('entry_ids') or top_entry_ids),
+                'site_id': eff_site_id,
+                'cache_key': eff_cache_key,
+                'timestamp': now_iso,
+            }
+            if ent.get('query_taps') is not None:
+                row['query_taps'] = ent['query_taps']
+            elif (vroll or {}).get('query_taps') is not None:
+                row['query_taps'] = (vroll or {})['query_taps']
+            if cand_keys is not None and ret_indices is not None and old_ret_lp is not None:
+                row['candidate_keys'] = cand_keys
+                row['retrieved_indices'] = [int(i) for i in ret_indices]
+                if entry_cand_idx is not None:
+                    row['entry_candidate_idx'] = int(entry_cand_idx)
+                row['old_ret_log_p'] = float(old_ret_lp)
+                row['retrieval_temperature'] = float(ent.get('retrieval_temperature', top_ret_temp))
+            rows_to_write.append(row)
+
+        with self._lock:
+            for row in rows_to_write:
+                _append_jsonl_atomic(self._kb_rollout_log, row)
+            self._kb_rollouts_logged += len(rows_to_write)
+
+        return {
+            'ok': True,
+            'logged': len(rows_to_write),
+            'path': str(self._kb_rollout_log),
+            'entryIds': top_entry_ids,
+            'split': norm_split,
+            'reward': rew,
+            'taskId': eff_task_id or eff_group,
+            'group': eff_group,
+        }
 
     def record_verified_support(
         self,
@@ -1100,6 +1274,32 @@ def compile_site_from_body(service: CompiledSiteService, body: dict, *, owner: s
         retrieval_temperature=float(body.get('retrieval_temperature', 0.25)),
         sample_seed=None if body.get('sample_seed') is None else int(body['sample_seed']),
         owner=owner,
+        task_id=body.get('task_id') or body.get('taskId'),
+        group=body.get('group'),
+        rollout_id=body.get('rollout_id') or body.get('rolloutId'),
+    )
+
+
+def record_delayed_outcome_from_body(service: CompiledSiteService, body: dict) -> dict:
+    """Validate a ``POST /v1/natlang/compile-site/outcome`` JSON body and run ``service.record_delayed_outcome``."""
+    if not isinstance(body, dict):
+        raise ValueError('JSON object body is required')
+    raw_reward = body.get('reward')
+    if raw_reward is None:
+        if body.get('passed') is not None:
+            raw_reward = 1.0 if bool(body['passed']) else 0.0
+        else:
+            raise ValueError('reward (or passed) is required')
+    return service.record_delayed_outcome(
+        reward=float(raw_reward),
+        cache_key=body.get('cache_key') or body.get('cacheKey'),
+        rollout_id=body.get('rollout_id') or body.get('rolloutId'),
+        site_id=body.get('site_id') or body.get('siteId'),
+        task_id=body.get('task_id') or body.get('taskId'),
+        group=body.get('group'),
+        split=str(body.get('split') or 'student_train'),
+        passed=None if body.get('passed') is None else bool(body['passed']),
+        variational_rollout=body.get('variational_rollout') or body.get('variationalRollout'),
     )
 
 
@@ -1181,10 +1381,165 @@ def resolve_t3_kb_index(index: str | None, scoped_kb_path: str | Path | None) ->
         return 'exact'
 
 
+def _load_exclusion_ids_from_json(path: Path) -> set[str]:
+    """Extract excluded task/source-group IDs from a domain ``exclusions.json`` or benchmark exclusions manifest."""
+    ids: set[str] = set()
+    if not path.is_file():
+        return ids
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict):
+        return ids
+    for key in ('excludedIds', 'excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups'):
+        vals = data.get(key)
+        if isinstance(vals, list):
+            ids.update(str(v) for v in vals if v)
+    benchmarks = data.get('benchmarks')
+    if isinstance(benchmarks, dict):
+        for binfo in benchmarks.values():
+            if not isinstance(binfo, dict):
+                continue
+            for key in ('excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups', 'doc_ids', 'question_ids'):
+                vals = binfo.get(key)
+                if isinstance(vals, list):
+                    ids.update(str(v) for v in vals if v)
+    records = data.get('records')
+    if isinstance(records, list):
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            rec_split = str(rec.get('split') or '').strip().lower()
+            if rec_split not in ('', 'train'):
+                if rec.get('id'):
+                    ids.add(str(rec['id']))
+                for sid in rec.get('source_ids') or ():
+                    if sid:
+                        ids.add(str(sid))
+    return ids
+
+
+def _discover_domain_exclusions_paths(scoped_kb_path: Path, exclusions_path: str | Path | None = None) -> list[Path]:
+    paths: list[Path] = []
+    if exclusions_path is not None:
+        paths.append(Path(exclusions_path).resolve())
+    resolved = Path(scoped_kb_path).resolve()
+    for parent in resolved.parents:
+        if parent.name == '.natlang':
+            cand = parent / 'exclusions.json'
+            if cand.is_file():
+                paths.append(cand)
+        cand_nl = parent / '.natlang' / 'exclusions.json'
+        if cand_nl.is_file():
+            paths.append(cand_nl)
+    return list(dict.fromkeys(paths))
+
+
+def _build_readonly_fail_closed_admission(
+    scoped_kb_path: str | Path,
+    *,
+    exclusions_path: str | Path | None = None,
+    repo_root: str | Path | None = None,
+):
+    """Build a fail-closed ``HeldAdmission`` for a read-only ``ScopedExperienceKB`` when no admission JSONL is given.
+
+    Unions excluded IDs/source-groups from:
+      1. Domain ``.natlang/exclusions.json`` (auto-discovered via ``scoped_kb_path.parents`` or ``exclusions_path``)
+      2. ``training/public-10x-benchmark-exclusions.json`` and ``training/source-split-reservations.json``
+      3. All registered held manifests via ``held_eval.held_manifests()``
+    Any stored KB task ID or record ``source_group`` matching any excluded ID/group is strictly refused.
+    """
+    import sqlite3
+    from .hkb_bridge import HeldAdmission, META
+    from ..rl import held_eval
+
+    kb_path = Path(scoped_kb_path).resolve()
+    repo = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[4]
+
+    excluded: set[str] = set()
+    excluded_groups: set[str] = set()
+
+    for excl_file in _discover_domain_exclusions_paths(kb_path, exclusions_path=exclusions_path):
+        file_ids = _load_exclusion_ids_from_json(excl_file)
+        excluded.update(file_ids)
+        excluded_groups.update(file_ids)
+
+    for rel in (
+        'training/public-10x-benchmark-exclusions.json',
+        'training/source-split-reservations.json',
+    ):
+        manifest_file = repo / rel
+        if manifest_file.is_file():
+            file_ids = _load_exclusion_ids_from_json(manifest_file)
+            excluded.update(file_ids)
+            excluded_groups.update(file_ids)
+
+    stored_task_ids: set[str] = set()
+    stored_source_groups: set[str] = set()
+    stored_rows: list[dict] = []
+    if kb_path.is_file():
+        conn = sqlite3.connect(f'file:{kb_path}?mode=ro', uri=True)
+        try:
+            has_rt = conn.execute("SELECT 1 FROM sqlite_master WHERE name='record_tasks'").fetchone()
+            if has_rt:
+                for (tid,) in conn.execute('SELECT DISTINCT task_id FROM record_tasks ORDER BY task_id'):
+                    if tid:
+                        tid_s = str(tid)
+                        stored_task_ids.add(tid_s)
+                        stored_rows.append({'id': tid_s})
+            has_rec = conn.execute("SELECT 1 FROM sqlite_master WHERE name='records'").fetchone()
+            if has_rec:
+                cols = {row[1] for row in conn.execute('PRAGMA table_info(records)')}
+                if 'metadata' in cols:
+                    for (raw_meta,) in conn.execute('SELECT metadata FROM records WHERE metadata IS NOT NULL'):
+                        try:
+                            meta = json.loads(raw_meta) if isinstance(raw_meta, str) else None
+                        except Exception:
+                            meta = None
+                        if not isinstance(meta, dict):
+                            continue
+                        exp_meta = meta.get(META) if isinstance(meta.get(META), dict) else meta
+                        sg = exp_meta.get('source_group') if isinstance(exp_meta, dict) else None
+                        if sg:
+                            sg_s = str(sg)
+                            stored_source_groups.add(sg_s)
+                            stored_rows.append({'id': sg_s, 'source_group': sg_s})
+        finally:
+            conn.close()
+
+    try:
+        manifest_excl = held_eval.training_exclusion_ids(stored_rows, repo=repo)
+        excluded.update(str(x) for x in manifest_excl if x)
+        for _role, mpath in held_eval.held_manifests(repo=repo):
+            try:
+                excluded_groups.update(str(g) for g in held_eval.held_source_groups(mpath) if g)
+            except Exception:
+                pass
+            try:
+                m_ids = held_eval.exclusion_ids(mpath, stored_rows)
+                excluded.update(str(x) for x in m_ids if x)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    for sg in sorted(stored_source_groups):
+        if sg in excluded_groups or sg in excluded:
+            raise ValueError(
+                f'refusing to open {kb_path}: source_group {sg!r} belongs to a held split/source group'
+            )
+
+    known = frozenset(stored_task_ids - excluded)
+    return HeldAdmission(
+        known=known,
+        excluded=frozenset(excluded),
+        excluded_source_groups=frozenset(excluded_groups),
+    )
+
+
 def load_t3_kb_and_projector(
     *,
     scoped_kb_path: str | Path | None = None,
     kb_admission_rows: str | Path | None = None,
+    exclusions_path: str | Path | None = None,
     native_query_projector_path: str | Path | None = None,
     key_dim: int = 128,
     value_dim: int = 256,
@@ -1197,9 +1552,13 @@ def load_t3_kb_and_projector(
     nqp = None
     if scoped_kb_path is not None:
         from .hkb_bridge import HeldAdmission, ScopedExperienceKB
-        if kb_admission_rows is None:
-            raise ValueError('--scoped-kb / --t3-kb requires admission rows for fail-closed HeldAdmission')
-        admission = HeldAdmission.from_rows(kb_admission_rows)
+        if kb_admission_rows is not None:
+            admission = HeldAdmission.from_rows(kb_admission_rows)
+        else:
+            admission = _build_readonly_fail_closed_admission(
+                scoped_kb_path,
+                exclusions_path=exclusions_path,
+            )
         resolved_index = resolve_t3_kb_index(index, scoped_kb_path)
         scoped_kb = ScopedExperienceKB(
             scoped_kb_path, admission=admission, key_dim=int(key_dim), value_dim=int(value_dim), readonly=True, index=resolved_index, immutable=immutable,
@@ -1294,6 +1653,19 @@ def make_http_server(service: CompiledSiteService, host: str = '127.0.0.1', port
                 except Exception as exc:
                     self._send_json(500, {'error': str(exc)})
                 return
+            if self.path == '/v1/natlang/compile-site/outcome':
+                length = int(self.headers.get('Content-Length') or 0)
+                try:
+                    body = json.loads(self.rfile.read(length).decode('utf-8') if length else '{}')
+                    try:
+                        res = record_delayed_outcome_from_body(service, body)
+                    except ValueError as exc:
+                        self._send_json(400, {'error': str(exc)})
+                        return
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {'error': str(exc)})
+                return
             if self.path != '/v1/natlang/compile-site':
                 self._send_json(404, {'error': 'not found'})
                 return
@@ -1340,6 +1712,8 @@ def main(argv=None):
                         default=True, help='Keep evicted releaseDir folders on disk instead of removing them')
     parser.add_argument('--support-store', type=Path, default=None,
                         help='Optional durable JSONL audit/support log written atomically by /v1/compiler/support/record')
+    parser.add_argument('--t3-kb-rollout-log', '--kb-rollout-log', dest='t3_kb_rollout_log', type=Path, default=None,
+                        help='Optional JSONL rollout log written by /v1/natlang/compile-site/outcome for Variational KB-Only RL')
     args = parser.parse_args(argv)
     saved_meta = torch.load(args.state, map_location='cpu', weights_only=False)
     cfg_meta = CompiledSiteConfig.from_dict(saved_meta['config'])
@@ -1366,6 +1740,7 @@ def main(argv=None):
         max_header_cache_entries=args.max_header_cache_entries,
         cleanup_evicted_releases=args.cleanup_evicted_releases,
         support_store_path=args.support_store,
+        kb_rollout_log=args.t3_kb_rollout_log,
     )
     server = make_http_server(service, host=args.host, port=args.port)
     print(json.dumps({'serving': f'http://{args.host}:{args.port}', **service.health_payload()}), flush=True)

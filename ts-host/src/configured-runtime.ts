@@ -508,15 +508,31 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
               ? { driver: fastLoaded, id: fastActor }
               : { ...fastLoaded, id: fastActor },
           };
+          const hasMutatingHostSurface =
+            Object.keys(configuration.runtime?.services ?? {}).length > 0
+            || (configuration.runtime?.hostTools?.some((tool) => !tool.readOnly) ?? false);
+          const fastShadowEnv = environment.NATLANG_FAST_SHADOW?.trim().toLowerCase();
+          const fastShadowSafe = fastShadowEnv
+            ? !['0', 'off', 'false'].includes(fastShadowEnv)
+            : !hasMutatingHostSurface;
+          const fastStartRaw = environment.NATLANG_FAST_START?.trim().toLowerCase();
+          const fastStart: 'active' | 'shadow' = fastStartRaw === 'shadow' ? 'shadow' : 'active';
+          const fastShadowRateRaw = environment.NATLANG_FAST_SHADOW_RATE?.trim();
+          const fastShadowRate =
+            fastShadowRateRaw !== undefined && fastShadowRateRaw !== '' && Number.isFinite(Number(fastShadowRateRaw))
+              ? Number(fastShadowRateRaw)
+              : undefined;
           tiersEngine = new TierEngine({
             functions: {
               '*': {
-                tier1: { model: 'fast', start: 'active' },
+                tier1: { model: 'fast', start: fastStart, ...(fastShadowSafe ? { shadow: true } : {}) },
+                specialized: { ...(fastShadowSafe ? { shadow: true } : {}) },
                 tier0: {},
+                ...(fastShadowRate !== undefined ? { shadowRate: fastShadowRate } : {}),
               },
             },
           });
-          log.write(`natlang: tiered execution enabled (fast=${fastModel} @ ${fastServerRaw})\n`);
+          log.write(`natlang: tiered execution enabled (fast=${fastModel} @ ${fastServerRaw}, start=${fastStart}, shadow=${fastShadowSafe ? 'on' : 'off'})\n`);
         }
       }
     }

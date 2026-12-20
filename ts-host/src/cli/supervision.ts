@@ -25,7 +25,8 @@ import { createResolvedModelSession, executorIdentityForChoice, loadModelConfigu
 import { Folder } from '../native/scoped-fs.js';
 import { loadExclusionIds } from '../evolution/index.js';
 import type { ExperienceScope } from '../memory/experience-kb.js';
-import { openProjectKb, PROJECT_KB_RELATIVE_PATH, type ProjectKbEntry, type ProjectKbKind } from '../memory/project-kb.js';
+import { PROJECT_KB_RELATIVE_PATH, type ProjectKbEntry, type ProjectKbKind } from '../memory/project-kb.js';
+import { openUnifiedMemory } from '../memory/unified-store.js';
 import { adapt } from '../optimization/campaign.js';
 import { diagnoseCausal, probeLocalWeaknesses } from '../optimization/causal.js';
 import { compileAndPersistDecisionArtifact, verifyAndPersistCrispFastPath } from '../optimization/hot-rebuild.js';
@@ -151,10 +152,11 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
 
   if (action === 'list') {
     const dir = resolveDir(0);
-    const kb = openProjectKb(dir);
+    const memory = openUnifiedMemory(dir);
+    const kb = memory.projectKb;
     const scope = values.get('--scope') as ExperienceScope | undefined;
     const siteId = values.get('--site');
-    const entries = kb.list({ scope, siteId });
+    const entries = memory.listLessons({ scope, siteId });
     const payload = { program: dir, path: kb.path, digest: kb.digest(), historyDepth: kb.historyDepth(), count: entries.length, entries };
     writeOut(payload, json, () => {
       if (!entries.length) return `no KB lessons in ${dir} (add one with \`natlang kb add "LESSON" --scope fn:NAME\`)`;
@@ -169,10 +171,10 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
     const query = words[0];
     if (!query) throw usageError('supply a query string: natlang kb retrieve "QUERY" [DIR]');
     const dir = resolveDir(1);
-    const kb = openProjectKb(dir);
+    const memory = openUnifiedMemory(dir);
     const scope = values.get('--scope') as ExperienceScope | undefined;
     const topK = values.get('--top-k') ? Number(values.get('--top-k')) : 6;
-    const hits = kb.retrieve({ query, ...(scope ? { scopes: [scope] } : {}), topK });
+    const hits = memory.retrieve({ query, ...(scope ? { scopes: [scope] } : {}), topK }).kbHits;
     const payload = { program: dir, query, count: hits.length, hits };
     writeOut(payload, json, () => {
       if (!hits.length) return `no matching KB lessons for ${JSON.stringify(query)}`;
@@ -187,7 +189,7 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
     const text = words[0];
     if (!text) throw usageError(`supply lesson text: natlang kb ${action} "LESSON" [DIR] [--scope fn:SITE]`);
     const dir = resolveDir(1);
-    const kb = openProjectKb(dir);
+    const memory = openUnifiedMemory(dir);
     const scope = (values.get('--scope') ?? (values.get('--site') ? `fn:${values.get('--site')}` : 'natlang:global')) as ExperienceScope;
     const kind = (values.get('--kind') ?? 'repair') as ProjectKbKind;
     const curateAction = (action === 'add' ? 'ADD_NEW' : (values.get('--action') ?? 'ADD_NEW')) as 'SKIP' | 'ADD_NEW' | 'MERGE' | 'REPLACE';
@@ -196,7 +198,7 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
     }
     const taskIds = values.get('--task') ? values.get('--task')!.split(',').map((s) => s.trim()).filter(Boolean) : [];
     const sourceGroups = values.get('--group') ? values.get('--group')!.split(',').map((s) => s.trim()).filter(Boolean) : [];
-    const result = kb.curate({
+    const result = memory.addLesson({
       action: curateAction,
       scope,
       kind,
@@ -218,8 +220,8 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
     const recordId = words[0];
     if (!recordId) throw usageError('supply a record ID: natlang kb remove RECORD_ID [DIR]');
     const dir = resolveDir(1);
-    const kb = openProjectKb(dir);
-    const result = kb.remove(recordId);
+    const memory = openUnifiedMemory(dir);
+    const result = memory.retireLesson(recordId);
     writeOut(result, json, () =>
       result.removed ? `removed ${recordId} (${result.entryCount} remaining; \`natlang kb rollback\` undoes)` : `record ${recordId} not found`,
     );
@@ -228,8 +230,8 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
 
   if (action === 'rollback') {
     const dir = resolveDir(0);
-    const kb = openProjectKb(dir);
-    const result = kb.rollback();
+    const memory = openUnifiedMemory(dir);
+    const result = memory.rollbackLessons();
     writeOut(result, json, () =>
       result.rolledBack
         ? `rolled back KB (${result.reason ?? 'last edit'}; ${result.entryCount} lessons now active)`
@@ -247,8 +249,8 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
     if (!functionFile || !skillName) {
       throw usageError('graduate requires --function FILE.nl and --name SKILL_NAME');
     }
-    const kb = openProjectKb(dir);
-    const result = kb.graduateToSkill(recordId, {
+    const memory = openUnifiedMemory(dir);
+    const result = memory.graduateLesson(recordId, {
       functionFile,
       skillName,
       description: values.get('--description'),
@@ -264,7 +266,8 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
     if (!words.length) throw usageError('supply one or more source project dirs or store.json paths: natlang kb merge SRC... [--dir TARGET] [--exclusions FILE]');
     const dir = resolve(values.get('--dir') ?? '.');
     mkdirSync(dir, { recursive: true });
-    const kb = openProjectKb(dir);
+    const memory = openUnifiedMemory(dir);
+    const kb = memory.projectKb;
     const excluded = new Set<string>();
     const defaultExcl = join(dir, '.natlang', 'exclusions.json');
     if (existsSync(defaultExcl)) {
@@ -287,7 +290,7 @@ export async function kbCommand(argv: readonly string[]): Promise<number> {
       }
     }
     const excludedArr = [...excluded];
-    const result = kb.mergeFrom(collected, {
+    const result = memory.mergeLessonsFrom(collected, {
       excludeTasks: excludedArr,
       excludeSourceGroups: excludedArr,
       reason: `cli:merge(${sourcesLoaded} sources)`,
@@ -762,15 +765,15 @@ export async function superviseCommand(argv: readonly string[]): Promise<number>
       const student = sessionDriver(studentSession);
       const strategist = sessionDriver(strategistSession);
       const baseIdentity = executorIdentityForChoice(studentConfig.choice);
-      const projectKbForCampaign = isDir ? openProjectKb(abs) : undefined;
+      const memoryForCampaign = isDir ? openUnifiedMemory(abs) : undefined;
       const methods = createBuiltInTeachingMethods({
         memoryProbe: {
           baseStudent: student,
           baseIdentity,
-          ...(projectKbForCampaign
+          ...(memoryForCampaign
             ? {
                 retrieve: async ({ objective, scopes }) =>
-                  projectKbForCampaign.retrieve({ query: objective, scopes, topK: 6 }),
+                  memoryForCampaign.retrieve({ query: objective, scopes, topK: 6 }).kbHits,
               }
             : {}),
         },
@@ -856,9 +859,9 @@ export async function superviseCommand(argv: readonly string[]): Promise<number>
     ? createResolvedModelSession(supervisorConfig.choice, process.env, process.stderr)
     : executorSession;
 
-  const projectKb = openProjectKb(abs);
+  const memory = openUnifiedMemory(abs);
   const localKb = createLocalTransactionalKB({
-    seedEntries: projectKb.entries().map((e) => ({
+    seedEntries: memory.listLessons().map((e) => ({
       recordId: e.recordId,
       scope: e.scope,
       kind: e.kind,
