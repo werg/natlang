@@ -35,7 +35,7 @@ import { machineStoreRoot, openMachineStore } from './platform/machine-store.js'
 import { recordEscalation } from './calls/feedback.js';
 import { supportsGuidance } from './native/neuralese.js';
 import { sessionDriver } from './model/driver.js';
-import { resolveHttpJitConfigFromEnv } from './runtime/jit.js';
+import { parseDurableSupportStoreEnv, resolveHttpJitConfigFromEnv } from './runtime/jit.js';
 import { loadProjectCompiledArtifacts } from './runtime/compiled-artifacts.js';
 import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime/decision-head.js';
 import { endpointFetch, normalizeEndpointBase } from './model/endpoint-fetch.js';
@@ -425,6 +425,12 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       const reader = student.neuralese?.nativeStateConsumer;
       if (environment.NATLANG_EXPECTED_RELEASE_SHA256 && (!reader || resolvedJit.policySha !== reader.checkpoint_sha256))
         throw new Error('compiler policy differs from the native inference checkpoint');
+      if (root && resolvedJit.supportStore === undefined && resolvedJit.supportPersist !== false) {
+        const supportEnv = parseDurableSupportStoreEnv(environment);
+        if (supportEnv.persist && !supportEnv.storePath) {
+          resolvedJit.supportStore = join(root, '.natlang', 'jit-support.jsonl');
+        }
+      }
       const jitUrl = configuration.compileSiteUrl ?? environment.NATLANG_COMPILE_SITE_URL ?? modelEndpoint ?? '';
       log.write(`natlang: live JIT site compilation enabled (${jitUrl}, compiler=${resolvedJit.compilerSha.slice(0, 12)})\n`);
     }

@@ -7,19 +7,23 @@
  */
 
 export type ChunkyEncodedMegachunk = {
+  format?: string;
   code_b64: string;
-  code_shape: [number, number, number];
-  pooled_b64: string;
-  pooled_shape: [number, number];
+  code_shape: [number, number, number] | number[];
+  pooled_b64?: string;
+  pooled_shape?: [number, number] | number[];
   dtype: string;
+  byte_size?: number;
 };
 
 export type ChunkyEncodedMegachunkMeta = {
-  code_shape: [number, number, number];
-  pooled_shape: [number, number];
+  format?: string;
+  code_shape: [number, number, number] | number[];
+  pooled_shape?: [number, number] | number[];
   dtype: string;
   code_bytes_b64: number;
-  pooled_bytes_b64: number;
+  pooled_bytes_b64?: number;
+  byte_size?: number;
 };
 
 export type ChunkyMegachunkTelemetry = {

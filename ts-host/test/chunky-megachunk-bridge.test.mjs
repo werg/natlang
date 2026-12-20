@@ -417,6 +417,59 @@ test('ChunkyMegachunkBridge compresses live multi-turn NatLang child subagent in
   }
 });
 
+test('ChunkySessionClient and ChunkyMegachunkBridge accept live Chunky rolling.codes.v1 payloads without pooled_b64/pooled_shape', async () => {
+  const mock = await startMockChunkyServer();
+  try {
+    const client = new ChunkySessionClient({ endpoint: mock.endpoint });
+    const created = await client.createSession();
+    const rawBuf = Buffer.alloc(3 * 8 * 64 * 2, 0x3c);
+    const rollingPayload = {
+      format: 'rolling.codes.v1',
+      code_b64: rawBuf.toString('base64'),
+      code_shape: [3, 8, 64],
+      dtype: 'bfloat16',
+      byte_size: rawBuf.byteLength,
+    };
+    const res = await client.prefillMegachunk(created.session_id, {
+      encodedMegachunk: rollingPayload,
+      writeToKb: false,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.chunks_added, 3);
+    assert.equal(res.encoded_megachunk.format, 'rolling.codes.v1');
+    assert.equal(res.encoded_megachunk.pooled_b64, undefined);
+    assert.equal(res.encoded_megachunk.byte_size, rawBuf.byteLength);
+
+    const bridge = new ChunkyMegachunkBridge({ endpoint: mock.endpoint });
+    bridge.registerChildEncodedMegachunk('child-rolling-1', rollingPayload);
+    const telemetry = await bridge.onChildComplete({
+      callId: 'child-rolling-1',
+      parentCallId: 'parent-rolling-1',
+      taskId: 'task-rolling',
+      definitionId: 'child:rolling',
+      name: 'rollingChild',
+      instructions: 'Compress rolling codes.',
+      params: [],
+      returns: 'string',
+      outcome: 'done',
+      detail: 'done',
+      returnValue: 'ok',
+      hasReturnValue: true,
+      events: [],
+    });
+    assert.equal(telemetry.handoff_mode, 'encoded_tensor');
+    assert.equal(telemetry.chunks_added, 3);
+    assert.equal(telemetry.encoded_megachunk.format, 'rolling.codes.v1');
+    assert.equal(telemetry.encoded_megachunk.byte_size, rawBuf.byteLength);
+    assert.equal(telemetry.encoded_megachunk.pooled_bytes_b64, undefined);
+    assert.equal(telemetry.encoded_megachunk.pooled_shape, undefined);
+    await bridge.close();
+    await client.deleteSession(created.session_id);
+  } finally {
+    await mock.close();
+  }
+});
+
 test('Zero behavioral impact or HTTP traffic when NATLANG_CHUNKY_URL is unset', async () => {
   const mock = await startMockChunkyServer();
   try {

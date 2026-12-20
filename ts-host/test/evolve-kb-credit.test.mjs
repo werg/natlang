@@ -829,3 +829,108 @@ test('ProjectKbStore hybrid retrieval transfers paraphrases and supports optiona
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('runLivingEvolutionStep feeds verified oracle outcomes into JIT support under oracle_only and stays fail-closed on holdout', async () => {
+  const { createNatlangDomainExecutor } = await import('../dist/evolution/index.js');
+  const { CompiledSiteCache, MemoryDurableJitSupportStore } = await import('../dist/runtime/jit.js');
+  const root = mkdtempSync(join(tmpdir(), 'natlang-evolve-jit-dom-'));
+  const work = mkdtempSync(join(tmpdir(), 'natlang-evolve-jit-ws-'));
+  try {
+    writeFileSync(join(work, 'README.md'), '# jit test repo\n');
+    execFileSync('git', ['init'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: work, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: work, stdio: 'ignore' });
+
+    const supportStore = new MemoryDurableJitSupportStore();
+    const remotePushes = [];
+    const seenSupportTraces = [];
+    const jit = {
+      cache: new CompiledSiteCache(),
+      compilerSha: 'compiler-sha-test',
+      policySha: 'policy-sha-test',
+      supportStore,
+      syncSupportToKb: true,
+      compile: async (site) => {
+        seenSupportTraces.push(site.supportTraces ?? []);
+        return { adapterId: 'jit-adapter-1', nativeStateId: null };
+      },
+      recordSupportRemote: async (rec) => {
+        remotePushes.push(rec);
+        return { ok: true, admitted: true };
+      },
+    };
+    const mockDriver = async () => ({
+      calls: [['return_result', { value: { summary: 'Applied verified fix cleanly.' } }]],
+      prompt_tokens: 15,
+      completion_tokens: 10,
+    });
+    const executor = createNatlangDomainExecutor({
+      driver: mockDriver,
+      modelId: 'mock-jit-student',
+      maxTurns: 4,
+      jit,
+    });
+
+    const makeTask = (id, split, pass) => ({
+      id,
+      domain: 'software-engineering',
+      sourceGroup: `grp-${id}`,
+      split,
+      prompt: `Solve JIT task ${id}`,
+      sourceDir: work,
+      sandbox: 'git',
+      verifierFn: async () => ({
+        passed: pass,
+        score: pass ? 1 : 0,
+        exitCode: pass ? 0 : 1,
+        stdout: '',
+        stderr: '',
+        summary: pass ? 'all checks passed' : 'assertion failed',
+        durationMs: 1,
+      }),
+    });
+
+    // 1. Passing train task promotes oracle-verified support to durable store + remote KB.
+    const resPass = await runLivingEvolutionStep({
+      domainRoot: root,
+      task: makeTask('t-jit-pass', 'train', true),
+      executor,
+    });
+    assert.equal(resPass.initialPassed, true);
+    const passedRecords = supportStore.allRecords().filter((r) => r.verification_outcome === 'passed');
+    assert.equal(passedRecords.length, 1, 'passing train task should record 1 oracle-verified JIT support record');
+    assert.equal(passedRecords[0].evidence_source, 'oracle_verified');
+    assert.equal(passedRecords[0].task_id, 't-jit-pass');
+    assert.equal(remotePushes.length, 1, 'verified oracle pass should sync to remote compile-site KB');
+
+    // 2. Second train task observes the verified support_traces from task 1!
+    const resSecond = await runLivingEvolutionStep({
+      domainRoot: root,
+      task: makeTask('t-jit-second', 'train', false),
+      executor,
+    });
+    assert.equal(resSecond.initialPassed, false);
+    assert.ok(
+      seenSupportTraces.length >= 2 && seenSupportTraces[1].length >= 1,
+      `second task should receive verified support_traces from task 1, got ${JSON.stringify(seenSupportTraces)}`,
+    );
+    const failedRecords = supportStore.allRecords().filter((r) => r.verification_outcome === 'failed_negative');
+    assert.equal(failedRecords.length, 1, 'failing train task should record failed_negative, never positive');
+    assert.equal(remotePushes.length, 1, 'failing task must not push positive support remotely');
+
+    // 3. Passing holdout task must NEVER write or push JIT support (fail-closed).
+    const beforeHoldoutCount = supportStore.allRecords().length;
+    await runLivingEvolutionStep({
+      domainRoot: root,
+      task: makeTask('t-jit-holdout', 'holdout', true),
+      executor,
+    });
+    assert.equal(supportStore.allRecords().length, beforeHoldoutCount, 'holdout task must never mutate JIT support store');
+    assert.equal(remotePushes.length, 1, 'holdout task must never push remote JIT support');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(work, { recursive: true, force: true });
+  }
+});

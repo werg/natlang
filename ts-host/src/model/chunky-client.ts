@@ -130,16 +130,23 @@ export function normalizeChunkyEndpoint(endpoint: string): string {
   return trimmed;
 }
 
+function isNonNegIntArray(value: unknown, minLen = 1): value is number[] {
+  return Array.isArray(value)
+    && value.length >= minLen
+    && value.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0);
+}
+
 function isEncodedMegachunk(value: unknown): value is EncodedMegachunk {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
-  return typeof obj.code_b64 === 'string' && obj.code_b64.length > 0
-    && Array.isArray(obj.code_shape) && obj.code_shape.length === 3
-    && obj.code_shape.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0)
-    && typeof obj.pooled_b64 === 'string' && obj.pooled_b64.length > 0
-    && Array.isArray(obj.pooled_shape) && obj.pooled_shape.length === 2
-    && obj.pooled_shape.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0)
-    && typeof obj.dtype === 'string' && obj.dtype.length > 0;
+  if (typeof obj.code_b64 !== 'string' || obj.code_b64.length === 0) return false;
+  if (!isNonNegIntArray(obj.code_shape, 1)) return false;
+  if (typeof obj.dtype !== 'string' || obj.dtype.length === 0) return false;
+  if (obj.format !== undefined && (typeof obj.format !== 'string' || obj.format.length === 0)) return false;
+  if (obj.byte_size !== undefined && (typeof obj.byte_size !== 'number' || !Number.isInteger(obj.byte_size) || obj.byte_size < 0)) return false;
+  if (obj.pooled_b64 !== undefined && (typeof obj.pooled_b64 !== 'string' || obj.pooled_b64.length === 0)) return false;
+  if (obj.pooled_shape !== undefined && !isNonNegIntArray(obj.pooled_shape, 1)) return false;
+  return true;
 }
 
 /** Typed HTTP client for `chunky`'s native session, megachunk prefill, local KB and adaptation endpoints. */
@@ -278,7 +285,10 @@ export class ChunkySessionClient {
     let payload: Record<string, unknown>;
     if ('encodedMegachunk' in req && req.encodedMegachunk !== undefined) {
       if (!isEncodedMegachunk(req.encodedMegachunk)) {
-        throw new ChunkyClientError('chunky-invalid-request', 'encodedMegachunk must include code_b64, code_shape[3], pooled_b64, pooled_shape[2], and dtype');
+        throw new ChunkyClientError(
+          'chunky-invalid-request',
+          'encodedMegachunk must include code_b64, code_shape, and dtype (optional: format, byte_size, pooled_b64, pooled_shape)',
+        );
       }
       payload = {
         encoded_megachunk: req.encodedMegachunk,

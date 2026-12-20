@@ -39,11 +39,13 @@ export type ChunkyMegachunkBridgeOptions = (
 function encodedMetaOf(encoded: EncodedMegachunk | undefined): ChunkyEncodedMegachunkMeta | undefined {
   if (!encoded) return undefined;
   return {
+    ...(encoded.format ? { format: encoded.format } : {}),
     code_shape: encoded.code_shape,
-    pooled_shape: encoded.pooled_shape,
+    ...(encoded.pooled_shape ? { pooled_shape: encoded.pooled_shape } : {}),
     dtype: encoded.dtype,
     code_bytes_b64: encoded.code_b64.length,
-    pooled_bytes_b64: encoded.pooled_b64.length,
+    ...(typeof encoded.pooled_b64 === 'string' ? { pooled_bytes_b64: encoded.pooled_b64.length } : {}),
+    ...(typeof encoded.byte_size === 'number' ? { byte_size: encoded.byte_size } : {}),
   };
 }
 

@@ -105,6 +105,19 @@ export type ExecutorRunOutput = {
   executionGraph?: readonly Record<string, unknown>[];
   traceSummary?: string;
   failureMode?: string;
+  /**
+   * Optional post-verification oracle feedback hook attached when JIT site compilation is active.
+   * Invoked by `runLivingEvolutionStep` after `env.verify()` completes so T1/T2/T3 JIT receives
+   * verified oracle support (`recordDelayedOutcome` / `recordVerifiedJitSupport`) under `'oracle_only'`.
+   */
+  recordOracleOutcome?: (outcome: {
+    passed: boolean;
+    score: number;
+    criticalFailure?: boolean;
+    summary?: string;
+    taskId?: string;
+    sourceGroup?: string;
+  }) => Promise<number> | number;
 };
 
 export type DomainExecutorFn = (ctx: {
@@ -542,6 +555,21 @@ export async function runLivingEvolutionStep(options: {
       recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, initialRun.appliedKbIds, initialKbLift);
     }
 
+    // Feed verified oracle outcomes back to live JIT site support (`recordDelayedOutcome` / `recordVerifiedJitSupport`)
+    // so T1/T2/T3 JIT accumulates oracle-verified support instead of starving under `'oracle_only'`.
+    if (elig.canLearn && !initialInfraFailure && initialRun.recordOracleOutcome) {
+      try {
+        await initialRun.recordOracleOutcome({
+          passed: initialPassed,
+          score: initialScore,
+          criticalFailure: initialCritical,
+          summary: initialVerification.summary,
+          taskId: task.id,
+          sourceGroup: task.sourceGroup,
+        });
+      } catch { /* never fail a task on JIT support recording */ }
+    }
+
     // Zero-LLM-cost 'success' KB distillation on clean multi-step passes (with novelty guard so we never bloat).
     if (elig.canLearn && initialPassed && !initialCritical && costs.initialTurns >= 2) {
       const summaryText =
@@ -835,6 +863,19 @@ export async function runLivingEvolutionStep(options: {
           const secondDiff = captureWorkspaceDiff(env.workspaceRoot);
           const secondExercised = deriveExercisedCapabilities(secondRun, secondMilestones);
 
+          if (elig.canLearn && secondRun.recordOracleOutcome) {
+            try {
+              await secondRun.recordOracleOutcome({
+                passed: secondPassed,
+                score: secondScore,
+                criticalFailure: secondCritical,
+                summary: secondVerification.summary,
+                taskId: task.id,
+                sourceGroup: task.sourceGroup,
+              });
+            } catch { /* never fail a retry on JIT support recording */ }
+          }
+
           const { changedFiles, deletedFiles, fileDiffs } = preDiff;
           const newlyAddedKbRecords = isLocalRepair ? [] : collectAddedKbRecords(changedFiles);
 
@@ -884,6 +925,18 @@ export async function runLivingEvolutionStep(options: {
             referenceScore = refRubric ? refRubric.totalScore : referenceVerification.score;
             referenceCritical = Boolean(referenceVerification.criticalFailure || refRubric?.criticalFailure);
             referenceImproved = !referenceCritical && (referenceScore > initialScore || (referencePassed && !initialPassed));
+            if (elig.canLearn && referenceRun.recordOracleOutcome) {
+              try {
+                await referenceRun.recordOracleOutcome({
+                  passed: referencePassed,
+                  score: referenceScore,
+                  criticalFailure: referenceCritical,
+                  summary: referenceVerification.summary,
+                  taskId: task.id,
+                  sourceGroup: task.sourceGroup,
+                });
+              } catch { /* never fail a reference run on JIT support recording */ }
+            }
             if (elig.canExport && options.exporter) {
               const refDiff = captureWorkspaceDiff(env.workspaceRoot);
               const refExercised = deriveExercisedCapabilities(referenceRun, refExec.milestones);

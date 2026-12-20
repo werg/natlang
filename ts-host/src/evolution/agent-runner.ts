@@ -17,6 +17,12 @@ import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang, invokeAt } from '../runtime/callable.js';
 import { iterateOn } from '../runtime/iterate.js';
+import {
+  parseDurableSupportStoreEnv,
+  recordDelayedOutcome,
+  recordVerifiedJitSupport,
+  type JitCompilerConfig,
+} from '../runtime/jit.js';
 import { loadCallableFolder, type ItemRecord, type ModuleRecord, type NatlangRecord } from '../runtime/loader.js';
 import { nodeSourceFiles } from '../runtime/node-source-files.js';
 import { wrapDriver } from '../runtime/driver.js';
@@ -47,6 +53,8 @@ export type ModelRunnerConfig = {
   weightsPath?: string;
   /** Optional Mode-P T3 live compile-site JIT endpoint URL for local adapter / soft-prompt adaptation. */
   compileSiteUrl?: string;
+  /** Optional explicit JIT compiler config (e.g. for tests or custom compile-site clients). */
+  jit?: JitCompilerConfig;
   /** Optional calibrated System-1 Decision Head path/URL. */
   decisionHead?: string;
 };
@@ -120,14 +128,32 @@ function summarizeTraces(traces: readonly InvocationTrace[]): {
         if (Array.isArray(ev.applied_ids)) {
           for (const id of ev.applied_ids) if (typeof id === 'string' && id) appliedKbIds.add(id);
         }
-      } else if (ev.kind === 'jit_compile' || ev.kind === 'weight_binding') {
-        const aid = typeof ev.adapter_id === 'string' ? ev.adapter_id : '';
+      } else if (ev.kind === 'jit_compile_bound') {
+        const aid = typeof ev.adapter_id === 'string'
+          ? ev.adapter_id
+          : (typeof ev.adapterId === 'string' ? ev.adapterId : '');
         if (aid) activeWeightAdapters.add(aid);
-        const nid = typeof ev.native_state_id === 'string' ? ev.native_state_id : '';
+        const nid = typeof ev.native_state_id === 'string'
+          ? ev.native_state_id
+          : (typeof ev.nativeStateId === 'string' ? ev.nativeStateId : (typeof ev.stateId === 'string' ? ev.stateId : ''));
         if (nid) activeSoftStates.add(nid);
       } else if (ev.kind === 'soft_state_text') {
         const bid = typeof ev.binding === 'string' ? ev.binding : '';
         if (bid) activeSoftStates.add(bid);
+      }
+    }
+    const prov = tr.adaptation as
+      | { weights?: { effective?: readonly { id?: string }[]; soft?: { instructions?: { state?: string }; skills?: Record<string, { state?: string }> } } }
+      | undefined;
+    if (prov?.weights) {
+      for (const eff of prov.weights.effective ?? []) {
+        if (typeof eff?.id === 'string' && eff.id) activeWeightAdapters.add(eff.id);
+      }
+      if (typeof prov.weights.soft?.instructions?.state === 'string' && prov.weights.soft.instructions.state) {
+        activeSoftStates.add(prov.weights.soft.instructions.state);
+      }
+      for (const sk of Object.values(prov.weights.soft?.skills ?? {})) {
+        if (typeof sk?.state === 'string' && sk.state) activeSoftStates.add(sk.state);
       }
     }
   }
@@ -326,6 +352,18 @@ async function acquireRuntime(
       },
     });
 
+  const mergedCompiler: NatlangRuntimeOptions['compiler'] = config.jit
+    ? { ...(extra.compiler ?? {}), jit: config.jit }
+    : extra.compiler;
+
+  const ensureDomainJitSupportStore = (rt: NatlangRuntime, env?: Readonly<Record<string, string | undefined>>): void => {
+    const jit = rt.options.compiler?.jit;
+    if (!jit || jit.supportStore !== undefined || jit.supportPersist === false) return;
+    const envCfg = parseDurableSupportStoreEnv(env ?? process.env);
+    if (!envCfg.persist || envCfg.storePath) return;
+    jit.supportStore = join(extra.programRoot, '.natlang', 'jit-support.jsonl');
+  };
+
   if (config.driver) {
     const runtime = createNatlangRuntime({
       model: {
@@ -336,10 +374,11 @@ async function acquireRuntime(
       programRoot: extra.programRoot,
       services: extra.services,
       ...(extra.hostTools?.length ? { hostTools: extra.hostTools } : {}),
-      ...(extra.compiler ? { compiler: extra.compiler } : {}),
+      ...(mergedCompiler ? { compiler: mergedCompiler } : {}),
       calls: callsOption,
       trace: extra.trace,
     });
+    ensureDomainJitSupportStore(runtime);
     return {
       runtime,
       modelId: config.modelId ?? 'custom-driver',
@@ -366,12 +405,13 @@ async function acquireRuntime(
       runtime: {
         services: extra.services,
         ...(extra.hostTools?.length ? { hostTools: extra.hostTools } : {}),
-        ...(extra.compiler ? { compiler: extra.compiler } : {}),
+        ...(mergedCompiler ? { compiler: mergedCompiler } : {}),
         calls: callsOption,
         trace: extra.trace,
       },
     });
     await rt.prepare();
+    ensureDomainJitSupportStore(rt.runtime, envOverride);
     return rt;
   };
   const baseEnv: Record<string, string | undefined> = hasExplicitSelector
@@ -1081,6 +1121,62 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ];
 
       const allCalledProcedures = [...new Set([...stats.calledProcedures, ...calledCrispHelpers])];
+      const hasActiveJit = Boolean(acquired.runtime.options.compiler?.jit);
+      const primaryPkg = bundle.mountedNames.find((p) => p !== 'platform-linux-docker') ?? bundle.mountedNames[0];
+      const primaryScope = primaryPkg ? `pkg:${primaryPkg}` : `domain:${task.domain}`;
+      const recordOracleOutcome = hasActiveJit
+        ? async (verdict: {
+            passed: boolean;
+            score: number;
+            criticalFailure?: boolean;
+            summary?: string;
+            taskId?: string;
+            sourceGroup?: string;
+          }): Promise<number> => {
+            const verified = Boolean(verdict.passed && !verdict.criticalFailure);
+            const taskId = verdict.taskId ?? task.id;
+            const sourceGroup = verdict.sourceGroup ?? task.sourceGroup;
+            const lessonSummary = [
+              output?.summary ? output.summary.slice(0, 260) : '',
+              verdict.summary ? `Verifier: ${verdict.summary.slice(0, 180)}` : '',
+            ]
+              .filter(Boolean)
+              .join(' | ');
+            let recorded = 0;
+            const seenCallIds = new Set<string>();
+            for (const tr of traces) {
+              if (!tr.callId || seenCallIds.has(tr.callId)) continue;
+              seenCallIds.add(tr.callId);
+              const rec = await recordDelayedOutcome(acquired.runtime, tr.callId, {
+                verified,
+                verificationOutcome: verified ? 'passed' : 'failed_negative',
+                evidenceSource: 'oracle_verified',
+                taskId,
+                ...(sourceGroup ? { sourceGroup } : {}),
+                scope: primaryScope,
+                ...(verified && lessonSummary ? { verifiedResult: lessonSummary } : {}),
+              });
+              if (rec) recorded += 1;
+            }
+            if (verified && recorded === 0) {
+              const rootTrace = traces.find((t) => t.parentCallId === null) ?? traces[traces.length - 1];
+              const siteId = rootTrace?.definitionId || 'evolveDomainExecutor';
+              const fallbackSummary = lessonSummary || `Verified oracle pass on ${taskId}`;
+              const rec = recordVerifiedJitSupport(acquired.runtime, siteId, fallbackSummary, {
+                ...(stats.rootCallId ? { traceId: stats.rootCallId } : {}),
+                evidenceSource: 'oracle_verified',
+                verificationOutcome: 'passed',
+                taskId,
+                ...(sourceGroup ? { sourceGroup } : {}),
+                scope: primaryScope,
+                verifiedResult: fallbackSummary,
+                pushToKb: true,
+              });
+              if (rec) recorded += 1;
+            }
+            return recorded;
+          }
+        : undefined;
       return {
         output: output ?? null,
         modelId: acquired.modelId,
@@ -1101,6 +1197,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ...(executionGraph.length ? { executionGraph } : {}),
         traceSummary: `${output?.summary ?? (failureMode ? `executor error: ${failureMode}` : 'executor completed')}${evalErrorDigest}`,
         ...(failureMode ? { failureMode } : {}),
+        ...(recordOracleOutcome ? { recordOracleOutcome } : {}),
       };
     } finally {
       await acquired.close();

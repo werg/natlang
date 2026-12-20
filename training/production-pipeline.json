@@ -1,0 +1,318 @@
+{
+  "schema": "natlang.production-pipeline/v1",
+  "description": "Single source of truth for NatLang's canonical continual-learning, externalized-parameter, evaluation, and adapted-serving pillars.",
+  "unified_cli": "scripts/natlang_pipeline.py",
+  "ratchet_test": "tests/test_production_wiring_ratchet.py",
+  "exclusions_manifest": "training/public-10x-benchmark-exclusions.json",
+  "exclusions_loader": "scripts/ingest_evolve_tasks.py",
+  "pillars": {
+    "living_codebase_evolve": {
+      "title": "Living Codebase Evolution (Executor + Architect + Consolidator + KB + JIT Oracle Support)",
+      "entrypoint": "ts-host/src/cli/evolve.ts",
+      "dispatch": {
+        "runner": "node",
+        "target": "ts-host/dist/cli.js",
+        "prefix_args": ["evolve"]
+      },
+      "aliases": ["evolve"],
+      "components": [
+        "ts-host/src/cli/evolve.ts",
+        "ts-host/src/evolution/agent-runner.ts",
+        "ts-host/src/evolution/loop.ts",
+        "ts-host/src/evolution/exporter.ts",
+        "ts-host/src/memory/project-kb.ts",
+        "ts-host/src/runtime/jit.ts"
+      ],
+      "role": "Runs living domain evolution loops inside resettable sandboxes with transactional Architect admission, IDF+hybrid Experience KB credit assignment, 4-channel trajectory export, and oracle-verified JIT support feedback.",
+      "serving_consumer": "ts-host/src/configured-runtime.ts",
+      "integration_checks": [
+        "ts-host/test/evolve-kb-credit.test.mjs"
+      ]
+    },
+    "base_sft_refresh": {
+      "title": "Base SFT Refresh (Verified Evolve LFM3 Chains + Exp0 SFT)",
+      "entrypoint": "scripts/neuralese_data/exp0_sft.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/exp0_sft.py",
+        "prefix_args": []
+      },
+      "aliases": ["sft", "sft-refresh"],
+      "sub_targets": {
+        "build-sft": "scripts/neuralese_data/build_evolve_lfm3_sft_chains.py"
+      },
+      "components": [
+        "scripts/neuralese_data/build_evolve_lfm3_sft_chains.py",
+        "scripts/neuralese_data/exp0_sft.py"
+      ],
+      "role": "Converts verified evolve trajectories into held-out-filtered LFM3 SFT chains and refreshes base checkpoints.",
+      "serving_consumer": "scripts/neuralese_data/serve_native_checkpoint.py",
+      "integration_checks": [
+        "tests/neuralese/test_sft_sources.py"
+      ]
+    },
+    "segmented_reasoning_rl": {
+      "title": "Segmented Reasoning RL & Teacher Distillation",
+      "entrypoint": "scripts/neuralese_data/tinker_segmented_distill.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/tinker_segmented_distill.py",
+        "prefix_args": []
+      },
+      "aliases": ["distill", "segmented-distill"],
+      "sub_targets": {
+        "segmented-rl": "scripts/neuralese_data/lfm3_segmented_reasoning_rl.py"
+      },
+      "components": [
+        "scripts/neuralese_data/tinker_segmented_distill.py",
+        "scripts/neuralese_data/lfm3_segmented_reasoning_rl.py"
+      ],
+      "role": "Runs segmented reasoning teacher distillation and local LFM3 segmented reasoning RL while enforcing held-out exclusion manifests.",
+      "serving_consumer": "scripts/neuralese_data/serve_native_checkpoint.py",
+      "integration_checks": [
+        "tests/neuralese/test_lfm3_segmented_reasoning_rl.py",
+        "tests/neuralese/test_tinker_segmented_distill_epoch_cap.py"
+      ]
+    },
+    "differentiable_memory_seesaw": {
+      "title": "Differentiable Memory Seesaw & KB-Only RL",
+      "entrypoint": "scripts/neuralese_data/evolve_seesaw_driver.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/evolve_seesaw_driver.py",
+        "prefix_args": []
+      },
+      "aliases": ["seesaw"],
+      "sub_targets": {
+        "kb-rl": "scripts/neuralese_data/train_kb_only_rl.py"
+      },
+      "components": [
+        "scripts/neuralese_data/evolve_seesaw_driver.py",
+        "scripts/neuralese_data/train_kb_only_rl.py"
+      ],
+      "role": "Alternates live evolve trajectory collection with differentiable KB/memory encoder and KB-only RL updates.",
+      "serving_consumer": "scripts/neuralese_data/serve_native_checkpoint.py",
+      "integration_checks": [
+        "tests/neuralese/test_evolve_seesaw_driver.py",
+        "tests/neuralese/test_variational_kb.py"
+      ]
+    },
+    "disk_backed_moe_sleep_compiler": {
+      "title": "Disk-Backed MoE / LoRA Sleep Compiler & Program Weights",
+      "entrypoint": "scripts/neuralese_data/sleep_compiler.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/sleep_compiler.py",
+        "prefix_args": []
+      },
+      "aliases": ["sleep-compile", "sleep"],
+      "components": [
+        "scripts/neuralese_data/sleep_compiler.py",
+        "ts-host/src/adaptation/weights/program-weights.ts"
+      ],
+      "role": "Compiles verified domain trajectories offline into disk-backed MoE/LoRA program weights and soft states loaded automatically by the TypeScript runtime.",
+      "serving_consumer": "ts-host/src/adaptation/weights/program-weights.ts",
+      "integration_checks": [
+        "tests/neuralese/test_sleep_compiler.py"
+      ]
+    },
+    "online_rl_multidomain": {
+      "title": "Online Multi-Domain RL Loop",
+      "entrypoint": "scripts/neuralese_data/tinker_rl_loop.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/tinker_rl_loop.py",
+        "prefix_args": []
+      },
+      "aliases": ["online-rl", "rl"],
+      "components": [
+        "scripts/neuralese_data/tinker_rl_loop.py"
+      ],
+      "role": "Runs multi-domain online RL rollouts and policy updates with strict held-out exclusion guards.",
+      "serving_consumer": "scripts/neuralese_data/serve_native_checkpoint.py",
+      "integration_checks": [
+        "tests/neuralese/test_tinker_rl_loop.py",
+        "tests/neuralese/test_tinker_evolve_online_rl.py"
+      ]
+    },
+    "public_10x_benchmark": {
+      "title": "Public 10x Externalization Benchmark Suite & Leakage Guard",
+      "entrypoint": "scripts/neuralese_data/eval_public_10x_benchmark.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/eval_public_10x_benchmark.py",
+        "prefix_args": []
+      },
+      "aliases": ["eval-10x"],
+      "sub_targets": {
+        "ingest-10x": "scripts/neuralese_data/ingest_public_10x_benchmarks.py"
+      },
+      "components": [
+        "scripts/neuralese_data/ingest_public_10x_benchmarks.py",
+        "scripts/neuralese_data/eval_public_10x_benchmark.py",
+        "training/public-10x-benchmark-exclusions.json",
+        "scripts/ingest_evolve_tasks.py"
+      ],
+      "role": "Ingests and evaluates public externalization benchmarks while fail-closed blocking all benchmark IDs across every training pipeline via load_held_exclusions.",
+      "serving_consumer": "scripts/ingest_evolve_tasks.py",
+      "integration_checks": [
+        "tests/neuralese/test_public_10x_benchmark.py"
+      ]
+    },
+    "native_adapted_serving": {
+      "title": "Native Adapted Serving, Live JIT Compile-Site & Chunky Megachunk Bridge",
+      "entrypoint": "scripts/neuralese_data/serve_native_checkpoint.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/serve_native_checkpoint.py",
+        "prefix_args": []
+      },
+      "aliases": ["serve", "serve-native"],
+      "sub_targets": {
+        "launch-adapted": "scripts/neuralese_data/launch_evolve_local_adapted.py"
+      },
+      "components": [
+        "scripts/neuralese_data/serve_native_checkpoint.py",
+        "scripts/neuralese_data/launch_evolve_local_adapted.py",
+        "ts-host/src/configured-runtime.ts",
+        "ts-host/src/runtime/chunky-hook.ts",
+        "ts-host/src/model/chunky-client.ts",
+        "ts-host/src/model/chunky-megachunk-bridge.ts"
+      ],
+      "role": "Serves native checkpoints with T1/T2/T3 JIT site compilation, auto-discovered program weights, adapted local evolve launchers, and Chunky rolling.codes.v1 megachunk handoff.",
+      "serving_consumer": "ts-host/src/configured-runtime.ts",
+      "integration_checks": [
+        "tests/neuralese/test_native_serve_cli.py",
+        "ts-host/test/chunky-megachunk-bridge.test.mjs"
+      ]
+    },
+    "whole_graph_rl": {
+      "title": "Whole-Graph RL (GRPO + Episode Graph + Graph Replay + JOLT + Hindsight + Curriculum + OPSD)",
+      "entrypoint": "scripts/neuralese_data/grpo.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/grpo.py",
+        "prefix_args": []
+      },
+      "aliases": ["grpo", "graph-rl"],
+      "components": [
+        "scripts/neuralese_data/grpo.py",
+        "training/neuralese/natlang_neuralese/rl/episode_graph.py",
+        "training/neuralese/natlang_neuralese/rl/graph_replay.py",
+        "training/neuralese/natlang_neuralese/rl/jolt.py",
+        "training/neuralese/natlang_neuralese/rl/hindsight.py",
+        "training/neuralese/natlang_neuralese/rl/curriculum.py",
+        "training/neuralese/natlang_neuralese/rl/opsd_privileged.py"
+      ],
+      "role": "Trains whole-episode execution graphs end-to-end with GRPO, exact graph replay, JOLT privileged-context distillation, hindsight relabeling, adaptive curriculum, and OPSD privileged policy shaping.",
+      "serving_consumer": "scripts/neuralese_data/serve_native_checkpoint.py",
+      "integration_checks": [
+        "tests/neuralese/test_grpo_learner.py",
+        "tests/neuralese/test_grpo_jolt.py",
+        "tests/neuralese/test_grpo_replay_and_jit_guards.py"
+      ]
+    },
+    "decision_head": {
+      "title": "Calibrated System-1 Decision Head",
+      "entrypoint": "scripts/neuralese_data/train_decision_head.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/train_decision_head.py",
+        "prefix_args": []
+      },
+      "aliases": ["train-decision-head"],
+      "components": [
+        "scripts/neuralese_data/train_decision_head.py",
+        "ts-host/src/runtime/decision-head.ts"
+      ],
+      "role": "Trains and serves calibrated System-1 finite-return decision heads with automatic runtime discovery (opt-out via NATLANG_DECISION_HEAD=0).",
+      "serving_consumer": "ts-host/src/configured-runtime.ts",
+      "integration_checks": [
+        "tests/neuralese/test_decision_head.py",
+        "ts-host/test/decision-head.test.mjs"
+      ]
+    },
+    "call_graph_fusion": {
+      "title": "Call-Graph Fusion Planner & Runtime Executor",
+      "entrypoint": "ts-host/src/fusion/index.ts",
+      "dispatch": {
+        "runner": "node",
+        "target": "ts-host/dist/cli.js",
+        "prefix_args": ["fuse"]
+      },
+      "aliases": ["fusion"],
+      "components": [
+        "ts-host/src/fusion/index.ts",
+        "ts-host/src/fusion/facts.ts",
+        "ts-host/src/fusion/observed.ts",
+        "ts-host/src/fusion/plan.ts",
+        "ts-host/src/fusion/planner.ts",
+        "ts-host/src/fusion/prepare.ts",
+        "ts-host/src/fusion/report.ts",
+        "ts-host/src/fusion/settings.ts",
+        "ts-host/src/runtime/fusion.ts"
+      ],
+      "role": "Analyzes observed call graphs and fuses multi-stage NatLang call chains with shadow verification and safe fallback.",
+      "serving_consumer": "ts-host/src/runtime/fusion.ts",
+      "integration_checks": [
+        "ts-host/test/fusion.test.mjs"
+      ]
+    },
+    "hierarchical_meta_bank": {
+      "title": "Hierarchical Meta-Bank & Program Weight Tuning",
+      "entrypoint": "scripts/neuralese_data/program_tune.py",
+      "dispatch": {
+        "runner": "python",
+        "target": "scripts/neuralese_data/program_tune.py",
+        "prefix_args": []
+      },
+      "aliases": ["program-tune", "meta-bank"],
+      "components": [
+        "scripts/neuralese_data/program_tune.py",
+        "training/neuralese/natlang_neuralese/tune/learned/meta_bank.py"
+      ],
+      "role": "Compiles hierarchical program weight releases and learned meta-bank initializations consumed by tuned program serving.",
+      "serving_consumer": "ts-host/src/adaptation/weights/program-weights.ts",
+      "integration_checks": [
+        "tests/neuralese/test_program_tune.py"
+      ]
+    }
+  },
+  "invariants": {
+    "telemetry_consumer": "ts-host/src/evolution/agent-runner.ts",
+    "telemetry_emit_roots": [
+      "ts-host/src/runtime",
+      "ts-host/src/native",
+      "ts-host/src/neuralese",
+      "ts-host/src/node-runtime.ts"
+    ],
+    "jit_oracle_wiring": {
+      "runner": "ts-host/src/evolution/agent-runner.ts",
+      "loop": "ts-host/src/evolution/loop.ts",
+      "required_symbols": [
+        "recordDelayedOutcome",
+        "recordVerifiedJitSupport",
+        "recordOracleOutcome"
+      ]
+    },
+    "chunky_protocol": {
+      "hook": "ts-host/src/runtime/chunky-hook.ts",
+      "client": "ts-host/src/model/chunky-client.ts",
+      "bridge": "ts-host/src/model/chunky-megachunk-bridge.ts",
+      "optional_fields": ["pooled_b64", "pooled_shape"],
+      "rolling_codes_fields": ["format", "code_b64", "code_shape", "dtype", "byte_size"]
+    },
+    "public_10x_exclusions": {
+      "manifest": "training/public-10x-benchmark-exclusions.json",
+      "loader": "scripts/ingest_evolve_tasks.py",
+      "loader_symbol": "load_held_exclusions",
+      "training_consumers": [
+        "scripts/neuralese_data/build_evolve_lfm3_sft_chains.py",
+        "scripts/neuralese_data/evolve_seesaw_driver.py",
+        "scripts/neuralese_data/sleep_compiler.py",
+        "scripts/neuralese_data/tinker_rl_loop.py",
+        "scripts/neuralese_data/tinker_segmented_distill.py"
+      ]
+    }
+  }
+}
