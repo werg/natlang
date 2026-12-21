@@ -16,6 +16,15 @@ from typing import Any
 
 import torch
 
+from .fwem_memory import (
+    MEMORY_TOKEN_READER_FILENAME,
+    MemoryReadSessionState,
+    UncertaintyGatedMemoryTokenReader,
+    compute_embedding_rms_norm,
+    load_memory_token_reader,
+    match_embedding_rms_norm,
+)
+
 
 def _ensure_hindsight_kb_importable() -> None:
     """Ensure `hindsight_kb` is importable from env or sibling checkout."""
@@ -103,6 +112,8 @@ class PositionMemoryRuntime:
         kb_records: int,
         decoder_identity: str | None,
         cache_identity: str,
+        embedding_rms: float | None = None,
+        memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
     ) -> None:
         self.reader = reader
         self.kb = kb
@@ -116,10 +127,15 @@ class PositionMemoryRuntime:
         self.kb_records = int(kb_records)
         self.decoder_identity = decoder_identity
         self.cache_identity = cache_identity
+        self.embedding_rms = None if embedding_rms is None else float(embedding_rms)
+        self.memory_token_reader = memory_token_reader
+        if self.memory_token_reader is not None and self.embedding_rms is not None:
+            self.memory_token_reader.set_target_embed_rms(target_rms=self.embedding_rms)
         self._lock = threading.Lock()
         self._total_hits = 0
         self._total_tokens = 0
         self._total_queries = 0
+        self._total_memory_token_reads = 0
         self._last_hit_mask_local = threading.local()
 
     @classmethod
@@ -136,6 +152,7 @@ class PositionMemoryRuntime:
         resident_max_bytes: int = 2 * 1024**3,
         expected_checkpoint_sha256: str | None = None,
         strict_identity: bool = False,
+        memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
     ) -> "PositionMemoryRuntime":
         """Load an exported `train_position_memory.py` directory (or `position-memory.pt`) onto `shared_model`."""
         _ensure_hindsight_kb_importable()
@@ -147,6 +164,12 @@ class PositionMemoryRuntime:
             resident_lookup,
         )
         from ..common.hashing import canonical_json_sha256_hex
+
+        try:
+            from hindsight_kb.models.position_reader import _fwem_kwargs_from_saved
+        except ImportError:
+            def _fwem_kwargs_from_saved(_saved: dict) -> dict:
+                return {}
 
         resolved = Path(path).resolve(strict=True)
         if resolved.is_dir():
@@ -250,26 +273,49 @@ class PositionMemoryRuntime:
                 pre_address_norm=bool(saved.get("pre_address_norm", False)),
                 **_verifier_kwargs_from_saved(saved),
                 **_ffn_lora_kwargs_from_saved(saved),
+                **_fwem_kwargs_from_saved(saved),
             )
             reader.load_state_dict(reader_sd, strict=True)
+            embed_weight = getattr(shared_model.port, "embedding_weight", None)
             target_device = (
                 torch.device(device)
                 if device is not None
-                else shared_model.port.embedding_weight.device
+                else embed_weight.device
             )
             reader = reader.to(target_device).requires_grad_(False).eval()
-
-            cache_identity = canonical_json_sha256_hex(
-                {
-                    "checkpoint_path": str(ckpt_path),
-                    "database_id": kb.database_id,
-                    "generation": kb.generation,
-                    "scope": chosen_scope,
-                    "top_k": eff_top_k,
-                    "threshold": eff_threshold,
-                    "ffn_lora_rank": int(getattr(reader, "ffn_lora_rank", 0)),
-                }
+            embed_rms = (
+                compute_embedding_rms_norm(embed_weight)
+                if embed_weight is not None
+                else None
             )
+
+            # Opt-in/auto-enabled FWEM sparse memory-token reader when weights exist in the
+            # checkpoint directory (100% backward-compatible with posmem-v5 when absent).
+            mtr = memory_token_reader
+            if mtr is None:
+                inline_mtr = saved.get("memory_token_reader")
+                sidecar_mtr = directory / MEMORY_TOKEN_READER_FILENAME
+                if isinstance(inline_mtr, dict) and "state_dict" in inline_mtr:
+                    mtr = load_memory_token_reader(inline_mtr, device=target_device)
+                elif sidecar_mtr.is_file():
+                    mtr = load_memory_token_reader(sidecar_mtr, device=target_device)
+            if mtr is not None:
+                mtr = mtr.to(target_device).requires_grad_(False).eval()
+                if embed_rms is not None:
+                    mtr.set_target_embed_rms(target_rms=embed_rms)
+
+            cache_identity_fields: dict[str, Any] = {
+                "checkpoint_path": str(ckpt_path),
+                "database_id": kb.database_id,
+                "generation": kb.generation,
+                "scope": chosen_scope,
+                "top_k": eff_top_k,
+                "threshold": eff_threshold,
+                "ffn_lora_rank": int(getattr(reader, "ffn_lora_rank", 0)),
+            }
+            if mtr is not None:
+                cache_identity_fields["memory_token_reader_active"] = True
+            cache_identity = canonical_json_sha256_hex(cache_identity_fields)
 
             runtime = cls(
                 reader=reader,
@@ -284,6 +330,8 @@ class PositionMemoryRuntime:
                 kb_records=kb_records,
                 decoder_identity=saved_identity,
                 cache_identity=cache_identity,
+                embedding_rms=embed_rms,
+                memory_token_reader=mtr,
             )
             runtime._lookup_fn = resident_lookup(
                 kb,
@@ -342,11 +390,110 @@ class PositionMemoryRuntime:
     def ffn_lora_active(self) -> bool:
         return bool(getattr(self.reader, "has_ffn_hyperlora", False) and self.ffn_lora_rank > 0)
 
+    @property
+    def memory_token_reader_active(self) -> bool:
+        return self.memory_token_reader is not None
+
+    def match_memory_rms(
+        self,
+        memory: torch.Tensor,
+        *,
+        embedding_weight: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Match any injected memory vector/token to the attached backbone's embedding RMS norm."""
+        if embedding_weight is not None:
+            return match_embedding_rms_norm(memory, embedding_weight=embedding_weight)
+        if self.embedding_rms is not None:
+            return match_embedding_rms_norm(memory, target_rms=self.embedding_rms)
+        return memory
+
+    def maybe_read_memory_token(
+        self,
+        hidden: torch.Tensor,
+        *,
+        state: MemoryReadSessionState | None = None,
+        token_id: int | None = None,
+        force_read: bool = False,
+    ) -> tuple[bool, torch.Tensor | None, float]:
+        """Run uncertainty-gated sparse KB memory-token reading when active.
+
+        Returns ``(did_read, memory_token_or_None, gate_score_float)``.
+        """
+        if self.memory_token_reader is None:
+            return False, None, 0.0
+        out = self.memory_token_reader(
+            hidden,
+            self.lookup,
+            state=state,
+            token_id=token_id,
+            target_rms=self.embedding_rms,
+            force_read=force_read,
+        )
+        triggered = bool(out["triggered"].any().item())
+        score = float(out["gate_score"].detach().float().mean().item())
+        if not triggered:
+            return False, None, score
+        with self._lock:
+            self._total_memory_token_reads += 1
+        return True, out["memory_token"], score
+
+    def step_with_memory_reads(
+        self,
+        shared_model,
+        hidden_last: torch.Tensor,
+        cache,
+        *,
+        state: MemoryReadSessionState | None = None,
+        token_id: int | None = None,
+        max_reads: int | None = None,
+        force_read: bool = False,
+    ) -> tuple[torch.Tensor, Any, int]:
+        """Perform mid-generation autoregressive sparse memory-token reads via ``native_step``.
+
+        Feeds each RMS-norm-matched continuous memory token directly as ``embeddings`` into
+        ``native_step`` until the uncertainty gate closes or consecutive/total read caps are hit.
+        """
+        if self.memory_token_reader is None:
+            return hidden_last, cache, 0
+        from ..model.shared_state import native_step
+
+        session = state if state is not None else MemoryReadSessionState()
+        limit = (
+            min(int(max_reads), self.memory_token_reader.max_consecutive_reads)
+            if max_reads is not None
+            else self.memory_token_reader.max_consecutive_reads
+        )
+        h_curr = hidden_last
+        reads = 0
+        placeholder_id = torch.zeros((1, 1), dtype=torch.long, device=h_curr.device)
+        for step_idx in range(limit):
+            did_read, mem_token, _ = self.maybe_read_memory_token(
+                h_curr,
+                state=session,
+                token_id=token_id if step_idx == 0 else None,
+                force_read=force_read and step_idx == 0,
+            )
+            if not did_read or mem_token is None:
+                break
+            emb = mem_token.reshape(1, 1, -1).to(dtype=shared_model.port.embedding_weight.dtype)
+            step_out = native_step(
+                shared_model,
+                placeholder_id,
+                cache,
+                embeddings=emb,
+                position_memory=self,
+            )
+            cache = step_out["cache"]
+            h_curr = step_out["h_final"][:, -1:, :]
+            reads += 1
+        return h_curr, cache, reads
+
     def health_payload(self) -> dict[str, Any]:
         with self._lock:
             hits = int(self._total_hits)
             tokens = int(self._total_tokens)
             queries = int(self._total_queries)
+            mem_reads = int(self._total_memory_token_reads)
         ffn_metrics = (
             self.reader.ffn_lora_metrics()
             if hasattr(self.reader, "ffn_lora_metrics")
@@ -363,6 +510,9 @@ class PositionMemoryRuntime:
             "ffn_lora_rank": self.ffn_lora_rank,
             "ffn_lora_gate_scale": float(ffn_metrics.get("ffn_lora_gate_scale", 0.0)),
             "ffn_lora_norm": float(ffn_metrics.get("ffn_lora_norm", 0.0)),
+            "memory_token_reader_active": self.memory_token_reader_active,
+            "memory_token_reads": mem_reads,
+            "embedding_rms": self.embedding_rms,
             "query_layer": self.query_layer,
             "scope": self.scope,
             "top_k": self.top_k,

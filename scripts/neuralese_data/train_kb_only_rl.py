@@ -43,6 +43,10 @@ from natlang_neuralese.compiler.hkb_em import (
     reproduction_step,
 )
 from natlang_neuralese.compiler.variational_kb import clamp_log_sigma
+from natlang_neuralese.serve.fwem_memory import (
+    FixedReadWarmupSchedule,
+    select_memory_adaptation_params,
+)
 
 
 def _load_rollouts(path: Path) -> list[dict]:
@@ -55,8 +59,24 @@ def _load_rollouts(path: Path) -> list[dict]:
     return rows
 
 
-def _writer_query_parameters(writer) -> list[torch.nn.Parameter]:
-    """Parameters of ``writer`` participating in query encoding (``query_encoder`` + ``query_pool``, or full trunk)."""
+def _writer_query_parameters(
+    writer,
+    *,
+    freeze_backbone_mlp: bool = True,
+    warmup_fixed_reads: bool = False,
+) -> list[torch.nn.Parameter]:
+    """Parameters of ``writer`` participating in query encoding (``query_encoder`` + ``query_pool``, or full trunk).
+
+    When ``freeze_backbone_mlp=True`` (FWEM default), freezes any backbone FFN/MLP weights on
+    ``writer`` so adaptation updates only attention/conv/routing + KB/query/gate projections.
+    """
+    if freeze_backbone_mlp or warmup_fixed_reads:
+        select_memory_adaptation_params(
+            writer,
+            freeze_backbone_mlp=freeze_backbone_mlp,
+            warmup_fixed_reads=warmup_fixed_reads,
+            apply_freeze=True,
+        )
     if hasattr(writer, 'query_encoder'):
         params = list(writer.query_encoder.parameters())
         if hasattr(writer, 'query_pool') and isinstance(writer.query_pool, torch.nn.Parameter):
@@ -86,6 +106,8 @@ def run_kb_only_forward_grpo(
     repro_steps: int = 0,
     repro_lr: float = 1e-4,
     repro_cfg: ReproductionConfig | None = None,
+    freeze_backbone_mlp: bool = True,
+    warmup_fixed_reads: int = 0,
 ) -> dict:
     """Group rollouts by ``(scope, record_id)`` and run forward-only variational GRPO on ``(mu, log_sigma, key)``,
     optional Plackett-Luce query RL into ``query_projector`` / ``writer``, counterfactual ``kb.record_outcomes(...)``
@@ -123,8 +145,22 @@ def run_kb_only_forward_grpo(
     outcomes_recorded = 0
     query_updates = 0
     entry_reports: list[dict] = []
+    warmup_schedule = FixedReadWarmupSchedule(warmup_steps=max(0, int(warmup_fixed_reads)))
+    frozen_mlp_count = 0
+    if freeze_backbone_mlp and engine is not None:
+        shared = getattr(engine, 'shared_model', None)
+        if isinstance(shared, torch.nn.Module):
+            _, eng_rep = select_memory_adaptation_params(
+                shared,
+                freeze_backbone_mlp=True,
+                warmup_fixed_reads=warmup_schedule.is_warmup(0),
+                apply_freeze=True,
+                return_report=True,
+            )
+            frozen_mlp_count += int(eng_rep['frozen_mlp_count'])
 
-    for (scope, rid), items in sorted(by_entry.items()):
+    for entry_idx, ((scope, rid), items) in enumerate(sorted(by_entry.items())):
+        in_warmup = warmup_schedule.is_warmup(entry_idx)
         fetched = kb.kb.fetch_records([record_key(scope, rid)], scope=scope)
         if not fetched:
             skipped_missing += 1
@@ -219,7 +255,12 @@ def run_kb_only_forward_grpo(
         trained_query_params: list[torch.nn.Parameter] = []
         if train_retrieval and has_retrieval_signal:
             if query_projector is not None and has_query_taps:
-                q_params = [p for p in query_projector.parameters() if p.requires_grad]
+                q_params = select_memory_adaptation_params(
+                    query_projector,
+                    freeze_backbone_mlp=bool(freeze_backbone_mlp),
+                    warmup_fixed_reads=in_warmup,
+                    apply_freeze=True,
+                )
                 if q_params:
                     qp_dev = q_params[0].device
                     param_groups.append({'params': q_params, 'lr': float(query_lr), 'weight_decay': 0.0})
@@ -237,7 +278,11 @@ def run_kb_only_forward_grpo(
 
                     query_fn = _nqp_query
             elif writer is not None and engine is not None and has_query_text:
-                q_params = _writer_query_parameters(writer)
+                q_params = _writer_query_parameters(
+                    writer,
+                    freeze_backbone_mlp=bool(freeze_backbone_mlp),
+                    warmup_fixed_reads=in_warmup,
+                )
                 if q_params:
                     param_groups.append({'params': q_params, 'lr': float(query_lr), 'weight_decay': 0.0})
                     trained_query_params = q_params
@@ -315,7 +360,12 @@ def run_kb_only_forward_grpo(
 
     repro_report = None
     if updated > 0 and writer is not None and engine is not None and int(repro_steps) > 0:
-        w_params = [p for p in writer.parameters() if p.requires_grad]
+        w_params = select_memory_adaptation_params(
+            writer,
+            freeze_backbone_mlp=bool(freeze_backbone_mlp),
+            warmup_fixed_reads=False,
+            apply_freeze=True,
+        )
         if w_params:
             repro_opt = torch.optim.AdamW(w_params, lr=float(repro_lr))
             eff_repro_cfg = repro_cfg if repro_cfg is not None else ReproductionConfig(steps=int(repro_steps))
@@ -329,6 +379,9 @@ def run_kb_only_forward_grpo(
         'skipped_kl_cap': skipped_kl_cap,
         'outcomes_recorded': outcomes_recorded,
         'query_updates': query_updates,
+        'freeze_backbone_mlp': bool(freeze_backbone_mlp),
+        'warmup_fixed_reads': int(warmup_fixed_reads),
+        'frozen_mlp_count': frozen_mlp_count,
         'entries': entry_reports,
     }
     if repro_report is not None:
@@ -410,6 +463,18 @@ def main(argv: list[str] | None = None) -> int:
                         help='Reject entry update if posterior KL drift exceeds this cap in nats (<=0: disable)')
     parser.add_argument('--entropy-bonus', type=float, default=1e-4)
     parser.add_argument('--retrieval-temperature', type=float, default=0.25)
+    parser.add_argument(
+        '--freeze-backbone-mlp',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='Freeze backbone FFN/MLP weights during memory adaptation so facts cannot be memorized in MLPs (default: on; --no-freeze-backbone-mlp to disable)',
+    )
+    parser.add_argument(
+        '--warmup-fixed-reads',
+        type=int,
+        default=0,
+        help='Number of initial entries/steps held in fixed-read warmup before unlocking learned read gates (default: 0)',
+    )
     parser.add_argument('--out', type=Path, default=None, help='Optional JSON summary output path')
     args = parser.parse_args(argv)
 
@@ -460,6 +525,8 @@ def main(argv: list[str] | None = None) -> int:
             query_projector=query_projector,
             record_outcomes=not bool(args.no_record_outcomes),
             baseline_reward=args.baseline_reward,
+            freeze_backbone_mlp=bool(args.freeze_backbone_mlp),
+            warmup_fixed_reads=int(args.warmup_fixed_reads),
         )
     if query_projector is not None and qp_ckpt is not None and summary.get('query_updates', 0) > 0:
         save_path = args.query_projector_out or args.query_projector
