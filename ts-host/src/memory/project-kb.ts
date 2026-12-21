@@ -842,9 +842,9 @@ export function createProjectKbCurationPolicy(
 
 const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*(?:working commands|summary)\s*:/i;
 const BENCHMARK_TASK_HEADER_RE =
-  /\b(?:AllenAI\s+Dolci-Instruct-RL\s+coding\s+task|BigCodeBench\s+Python\s+Engineering|se_dolci_code_[0-9a-f]+|BigCodeBench\/\d+)\b/i;
+  /\b(?:AllenAI\s+Dolci-Instruct-RL\s+coding\s+task|BigCodeBench\s+Python\s+Engineering|se_dolci_code_[0-9a-f]+|BigCodeBench\/\d+|SQLite\s+analytics\s+task\s+on|BIRD-SQL\s+analytics\s+task|da_bird_[a-z0-9_]+)\b/i;
 const TASK_SOLUTION_DIARY_RE =
-  /\bRead\s+[`'"]?\/app\/prompt\b|\bImplemented\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s+in\s+[`'"]?\/app\/solution\.\w+/i;
+  /\bRead\s+[`'"]?\/app\/prompt\b|\bImplemented\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s+in\s+[`'"]?\/app\/solution\.\w+|\bWrote\s+verified\s+read-only\s+query\.sql\s+for\b|\bexecutor\s+error:\s*evolveDomainExecutor:|\bquiesced:\s*model_incomplete:|\brepeated_failed_action\s*\(/i;
 
 export function isTaskDiaryNoise(text: string): boolean {
   const t = String(text ?? '').trim();

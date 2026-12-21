@@ -334,6 +334,9 @@ test('KB credit blocks self-grading on originTaskId and graduation hygiene rejec
     assert.equal(checkLessonGraduationHygiene('Write files to /app/task_file/output/result.txt', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('AllenAI Dolci-Instruct-RL coding task (se_dolci_code_3b8fb3139e): Read `/app/prompt — Implemented process_user_ids(uuid_list) in /app/solution.py', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('BigCodeBench Python Engineering (BigCodeBench/724): Implemented task_func in /app/solution.py', exportsSet).ok, false);
+    assert.equal(checkLessonGraduationHygiene('SQLite analytics task on `human_resources` (`database — Wrote verified read-only query.sql for human_resources: joins employee to location', exportsSet).ok, false);
+    assert.equal(checkLessonGraduationHygiene('SQLite analytics task on `shipping` (`database — executor error: evolveDomainExecutor: quiesced: model_incomplete: repeated_failed_action (Loop detected)', exportsSet).ok, false);
+    assert.equal(checkLessonGraduationHygiene('BIRD-SQL analytics task on `airline` (`database — Alaska Airlines Inc.: AS', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call jsonValidationShellScript() to build the script.', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call dataframeDictCode(rows) to export CSV.', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call realHelper(input) before validating.', exportsSet).ok, true);

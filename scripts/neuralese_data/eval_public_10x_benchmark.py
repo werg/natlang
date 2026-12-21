@@ -121,6 +121,7 @@ def build_evolve_eval_command(
     weights: str | None = None,
     decision_head: str | None = None,
     exclusions: Path | None = None,
+    executor_temperature: float = 0.0,
 ) -> list[str]:
     cmd = [
         node_bin,
@@ -133,7 +134,7 @@ def build_evolve_eval_command(
         "--no-architect",
         "--no-reference-executor",
         "--executor-temperature",
-        "0.0",
+        str(executor_temperature),
         "--call-store",
         str(out_dir / "calls"),
         "--out",
@@ -675,6 +676,7 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
             weights=args.weights or None,
             decision_head=args.decision_head or None,
             exclusions=exclusions if exclusions.is_file() else None,
+            executor_temperature=float(getattr(args, "executor_temperature", 0.0)),
         )
 
         if args.dry_run:
@@ -1022,6 +1024,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--decision-head", default="", help="Optional compiled decision head path")
     p_run.add_argument("--exclusions", default="", help="Optional exclusions JSON path")
     p_run.add_argument("--max-seconds", type=int, default=360, help="Per-task wall-clock timeout in seconds")
+    p_run.add_argument(
+        "--executor-temperature",
+        type=float,
+        default=0.0,
+        help="Sampling temperature for executor calls (default: 0.0; try 0.2 to break greedy repetition loops on small models)",
+    )
     p_run.add_argument("--limit", type=int, default=0, help="Optional cap on tasks per suite (0 = all)")
     p_run.add_argument(
         "--fast-pulse",
