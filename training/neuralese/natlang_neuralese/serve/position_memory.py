@@ -173,12 +173,15 @@ class PositionMemoryRuntime:
         kb_name = saved.get("kb") or "kb.sqlite"
         kb_path = (directory / kb_name).resolve()
         if not kb_path.is_file():
-            fallback_kb = directory / "kb.sqlite"
-            if fallback_kb.is_file():
-                kb_path = fallback_kb.resolve()
+            for cand_name in ("knowledge-best.sqlite", "kb.sqlite"):
+                cand = directory / cand_name
+                if cand.is_file():
+                    kb_path = cand.resolve()
+                    break
             else:
                 raise FileNotFoundError(
-                    f"Position memory KB SQLite file not found at {kb_path} (or {fallback_kb})"
+                    f"Position memory KB SQLite file not found at {kb_path} "
+                    f"(or {directory / 'knowledge-best.sqlite'} / {directory / 'kb.sqlite'})"
                 )
 
         # Infer key_dim / value_dim directly from the saved reader weights so SQLiteKB opens with exact dims.
