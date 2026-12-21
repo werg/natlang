@@ -1,0 +1,25 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "knowledg-sys-invoice-math",
+  "version": "0.1.0",
+  "description": "Deterministic invoice math and 3-way match helpers",
+  "include": [
+    "SKILL.md",
+    "invoiceMath.ts"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "verify-exact-arithmetic"
+    ],
+    "matches": {
+      "tags": [
+        "invoice",
+        "three-way-match",
+        "arithmetic"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

@@ -337,6 +337,7 @@ test('KB credit blocks self-grading on originTaskId and graduation hygiene rejec
     assert.equal(checkLessonGraduationHygiene('SQLite analytics task on `human_resources` (`database — Wrote verified read-only query.sql for human_resources: joins employee to location', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('SQLite analytics task on `shipping` (`database — executor error: evolveDomainExecutor: quiesced: model_incomplete: repeated_failed_action (Loop detected)', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('BIRD-SQL analytics task on `airline` (`database — Alaska Airlines Inc.: AS', exportsSet).ok, false);
+    assert.equal(checkLessonGraduationHygiene('Multi-document evidence synthesis task (le_evid_train_007, 3 claims across 7 documents): — Wrote verdicts.json with 3 verdicts: claim 32 CONTRADICT', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call jsonValidationShellScript() to build the script.', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call dataframeDictCode(rows) to export CSV.', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call realHelper(input) before validating.', exportsSet).ok, true);
