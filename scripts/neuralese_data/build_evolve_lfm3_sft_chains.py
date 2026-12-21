@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gzip
 import hashlib
 import json
 import os
@@ -222,8 +223,13 @@ def harvest_evolve_decision_rows(
 
     def _iter_jsonl_safe(path: Path):
         if not path.is_file():
-            return
-        with path.open("r", encoding="utf-8", newline="\n") as fh:
+            gz = Path(f"{path}.gz")
+            if gz.is_file():
+                path = gz
+            else:
+                return
+        fh = gzip.open(path, "rt", encoding="utf-8", newline="\n") if path.suffix == ".gz" else path.open("r", encoding="utf-8", newline="\n")
+        with fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -442,6 +448,12 @@ def main() -> None:
     ap.add_argument("--out-dir", required=True, help="Output dir for chains_train.pkl & chains_val.pkl")
     ap.add_argument("--max-len", type=int, default=24576, help="Max chain length in tokens")
     ap.add_argument("--val-mod", type=int, default=20, help="1/val_mod source groups go to val (default 5%%)")
+    ap.add_argument(
+        "--include-on-policy-failures",
+        action="store_true",
+        default=False,
+        help="Keep failed executor rollouts marked on_policy_only=True for pure Tinker top-K KL distillation (zero hard CE).",
+    )
     args = ap.parse_args()
 
     from transformers import AutoTokenizer
@@ -456,6 +468,7 @@ def main() -> None:
     seen_ep_ids: set[str] = set()
     stats: dict[str, int] = {
         "lfm3_exec_eps": 0,
+        "lfm3_on_policy_failure_eps": 0,
         "inkling_exec_eps": 0,
         "opsd_repair_eps": 0,
         "librarian_eps": 0,
@@ -466,16 +479,26 @@ def main() -> None:
 
     def _ingest_file(path: Path, kind: str, round_name: str) -> None:
         if not path.is_file():
-            return
-        with path.open("r", encoding="utf-8") as fh:
+            gz = Path(f"{path}.gz")
+            if gz.is_file():
+                path = gz
+            else:
+                return
+        fh = gzip.open(path, "rt", encoding="utf-8") if path.suffix == ".gz" else path.open("r", encoding="utf-8")
+        with fh:
             for line in fh:
                 line = line.strip()
                 if not line:
                     continue
                 rec = json.loads(line)
+                is_on_policy_failure = False
                 if kind in ("exec", "repair") and not rec.get("passed"):
-                    stats["dropped_failed"] += 1
-                    continue
+                    if kind == "exec" and args.include_on_policy_failures:
+                        is_on_policy_failure = True
+                        rec = {**rec, "on_policy_only": True}
+                    else:
+                        stats["dropped_failed"] += 1
+                        continue
                 if rec.get("split") and rec.get("split") != "train":
                     stats["dropped_excluded"] += 1
                     continue
@@ -501,12 +524,16 @@ def main() -> None:
                     stats["dropped_empty"] += 1
                     continue
                 ep = {"task_id": task_id or ep_id, "round": round_name, "rows": rows}
+                if is_on_policy_failure:
+                    ep["on_policy_only"] = True
                 bucket = int(hashlib.blake2b(sg.encode("utf-8"), digest_size=2).hexdigest(), 16) % max(2, args.val_mod)
                 if bucket == 0:
                     val_eps.append(ep)
                 else:
                     train_eps.append(ep)
-                if kind == "exec":
+                if is_on_policy_failure:
+                    stats["lfm3_on_policy_failure_eps"] += 1
+                elif kind == "exec":
                     stats["lfm3_exec_eps" if is_lfm3 else "inkling_exec_eps"] += 1
                 elif kind == "repair":
                     stats["opsd_repair_eps"] += 1
