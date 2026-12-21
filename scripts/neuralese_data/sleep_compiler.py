@@ -2282,6 +2282,19 @@ def run_sleep_compile(
         # 3. Identify packages ready for LoRA / soft-prompt weight build & write datasets + sleep_state.json
         packages_ready_for_lora: list[dict[str, Any]] = []
         package_summaries: dict[str, dict[str, Any]] = {}
+        target_ckpt_path: str | None = (
+            str(Path(checkpoint).expanduser().resolve()) if checkpoint else None
+        )
+        target_ckpt_sha256: str | None = None
+        if target_ckpt_path:
+            ckpt_p = Path(target_ckpt_path)
+            sha_sidecar = ckpt_p.parent / 'checkpoint.sha256'
+            if sha_sidecar.is_file():
+                cand_sha = sha_sidecar.read_text(encoding='utf-8').strip().split()[0]
+                if len(cand_sha) == 64:
+                    target_ckpt_sha256 = cand_sha
+            if target_ckpt_sha256 is None and ckpt_p.is_file():
+                target_ckpt_sha256 = sha256_file_hex(ckpt_p)
 
         for pkg in valid_packages:
             episodes = by_pkg.get(pkg, [])
@@ -2303,14 +2316,33 @@ def run_sleep_compile(
                 sleep_state=prev_sleep_state,
                 result=prev_result,
             )
+            prev_ckpt_sha = (prev_sleep_state or {}).get('trained_checkpoint_sha256')
+            prev_ckpt_path = (prev_sleep_state or {}).get('trained_checkpoint_path')
+            checkpoint_changed = bool(
+                effective_train_adapters
+                and has_weights
+                and target_ckpt_path
+                and (
+                    (target_ckpt_sha256 and prev_ckpt_sha != target_ckpt_sha256)
+                    or (not target_ckpt_sha256 and prev_ckpt_path != target_ckpt_path)
+                )
+            )
             episode_growth = verified_count - prev_trained_count
             needs_build = verified_count >= min_package_episodes and (
-                (not has_weights) or (episode_growth >= growth_threshold)
+                (not has_weights) or checkpoint_changed or (episode_growth >= growth_threshold)
             )
             reason = (
                 'missing_weights'
                 if (needs_build and not has_weights)
-                else ('episode_growth' if needs_build else ('insufficient_episodes' if verified_count < min_package_episodes else 'weights_fresh'))
+                else (
+                    'episode_growth'
+                    if (needs_build and episode_growth >= growth_threshold)
+                    else (
+                        'checkpoint_changed'
+                        if (needs_build and checkpoint_changed)
+                        else ('insufficient_episodes' if verified_count < min_package_episodes else 'weights_fresh')
+                    )
+                )
             )
 
             pkg_summary: dict[str, Any] = {
@@ -2428,6 +2460,8 @@ def run_sleep_compile(
                                 'status': 'trained',
                                 'trained_episode_count': verified_count,
                                 'train_exit_code': train_exit_code,
+                                **({'trained_checkpoint_path': target_ckpt_path} if target_ckpt_path else {}),
+                                **({'trained_checkpoint_sha256': target_ckpt_sha256} if target_ckpt_sha256 else {}),
                             },
                         )
                     except Exception as exc:
