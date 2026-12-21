@@ -438,7 +438,7 @@ def main() -> None:
     ap.add_argument("--exclusions", action="append", default=[], help="Extra exclusions.json path")
     ap.add_argument("--out-dir", required=True, help="Output dir for chains_train.pkl & chains_val.pkl")
     ap.add_argument("--max-len", type=int, default=24576, help="Max chain length in tokens")
-    ap.add_argument("--val-mod", type=int, default=20, help="1/val_mod source groups go to val (default 5%)")
+    ap.add_argument("--val-mod", type=int, default=20, help="1/val_mod source groups go to val (default 5%%)")
     args = ap.parse_args()
 
     from transformers import AutoTokenizer
@@ -514,6 +514,7 @@ def main() -> None:
         rdir = Path(rdir_s)
         conv = rdir / "converted" if (rdir / "converted").is_dir() else rdir
         _ingest_file(conv / "executor_rollouts.jsonl", "exec", rdir.name)
+        _ingest_file(conv / "executor_teacher_distill_traces.jsonl", "exec", f"{rdir.name}:teacher")
         _ingest_file(conv / "architect_distill_traces.jsonl", "exec", f"{rdir.name}:arch")
 
     if args.artifacts_dir:
