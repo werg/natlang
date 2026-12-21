@@ -38,6 +38,10 @@ import { compactCaptures, trajectoryTurn } from '../runtime/trajectory.js';
 import type { InvocationTrace, ModelDriver, NatlangRuntime, NatlangRuntimeOptions } from '../runtime/runtime.js';
 import { discoverDomainPackages, matchDomainPackages, type MountedDomainBundle } from '../package/domain-packages.js';
 import type { DomainArchitectFn, DomainConsolidatorFn, DomainExecutorFn } from './loop.js';
+import {
+  createSimulatedEnterpriseToolHost,
+  type SimulatedEnterpriseToolHost,
+} from './simulated-tools.js';
 
 export type ModelRunnerConfig = {
   profile?: string;
@@ -1378,31 +1382,62 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     const executorPhase: 'initial_executor' | 'retry_executor' =
       (attemptIndex ?? 0) > 0 ? 'retry_executor' : 'initial_executor';
 
-    const acquired = await acquireRuntime(config, {
-      programRoot: domainRoot,
-      mountedPackages: bundle.mountedNames,
-      phase: executorPhase,
-      services: {
-        env: {
-          ...auditedEnvService,
-          askBatch: askBatchHelper,
-          spawnInspector: spawnInspectorHelper,
-          compressOutput: compressOutputHelper,
-          readSkill: readSkillHelper,
-        },
-        milestones: milestonesService,
-        sh: auditedEnvService.exec,
-        read: readHelper,
-        write: auditedEnvService.writeFile,
-        ls: auditedEnvService.listFiles,
-        ...('editFile' in auditedEnvService ? { editFile: auditedEnvService.editFile } : {}),
-        ...('patchFile' in auditedEnvService ? { patchFile: auditedEnvService.patchFile } : {}),
+    const simHost: SimulatedEnterpriseToolHost | undefined = task.simulatedServices
+      ? createSimulatedEnterpriseToolHost(task.simulatedServices, {
+          workspaceRoot: env.workspaceRoot,
+          modelDriver: config.driver,
+          onAction: (entry) => {
+            actions.push({
+              tool: `sim:${entry.service}.${entry.operation}`,
+              args: {
+                ...(entry.collection ? { collection: entry.collection } : {}),
+                ...(entry.targetId ? { targetId: entry.targetId } : {}),
+                ...entry.args,
+                ...(entry.error ? { error: entry.error.slice(0, 240) } : {}),
+              },
+              ok: entry.ok,
+            });
+          },
+        })
+      : undefined;
+
+    const coreServices: Record<string, object> = {
+      env: {
+        ...auditedEnvService,
         askBatch: askBatchHelper,
         spawnInspector: spawnInspectorHelper,
         compressOutput: compressOutputHelper,
         readSkill: readSkillHelper,
-        iterateOn,
       },
+      milestones: milestonesService,
+      sh: auditedEnvService.exec,
+      read: readHelper,
+      write: auditedEnvService.writeFile,
+      ls: auditedEnvService.listFiles,
+      ...('editFile' in auditedEnvService ? { editFile: auditedEnvService.editFile } : {}),
+      ...('patchFile' in auditedEnvService ? { patchFile: auditedEnvService.patchFile } : {}),
+      askBatch: askBatchHelper,
+      spawnInspector: spawnInspectorHelper,
+      compressOutput: compressOutputHelper,
+      readSkill: readSkillHelper,
+      iterateOn,
+    };
+
+    if (simHost) {
+      const mountedSimServices = simHost.asNatlangServices();
+      coreServices.enterprise = mountedSimServices;
+      for (const [serviceName, client] of Object.entries(mountedSimServices)) {
+        if (!(serviceName in coreServices)) {
+          coreServices[serviceName] = client;
+        }
+      }
+    }
+
+    const acquired = await acquireRuntime(config, {
+      programRoot: domainRoot,
+      mountedPackages: bundle.mountedNames,
+      phase: executorPhase,
+      services: coreServices,
       hostTools: sandboxHostTools,
       compiler: {
         ...(bundle.compiled.compiledDecisions.size ? { compiledDecisions: bundle.compiled.compiledDecisions } : {}),
@@ -1419,6 +1454,13 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       capturedTurns,
     });
     runtimeRef = acquired.runtime;
+    if (simHost && !config.driver) {
+      const modelOpt = acquired.runtime.options.model;
+      const runtimeDriver = typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver;
+      if (runtimeDriver) {
+        simHost.setModelDriver(runtimeDriver);
+      }
+    }
 
     try {
       const workspaceFiles = await env.listFiles();
@@ -1426,7 +1468,10 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       const helperBanner = crispSignatures.length
         ? `## Mounted Crisp TS Helpers (ready to call directly inside \`eval\`)\n${crispSignatures.map((s) => `- \`${s}\``).join('\n')}\n\n`
         : '';
-      const enrichedPlaybooks = `${helperBanner}${bundle.combinedSkillText}`.trim();
+      const simBanner = simHost
+        ? `## Mounted Simulated Enterprise Services (ready to call directly inside \`eval\` or via \`enterprise.<name>\`)\n${simHost.formatPlaybookSummary()}\n\n`
+        : '';
+      const enrichedPlaybooks = `${helperBanner}${simBanner}${bundle.combinedSkillText}`.trim();
       let rawOutput: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] } | undefined;
       let failureMode: string | undefined;
       const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
@@ -1585,6 +1630,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             return recorded;
           }
         : undefined;
+      if (simHost?.stateSnapshotPath) {
+        simHost.writeStateSnapshot();
+      }
+      const simulatedToolState = simHost?.getFinalState();
+      const simulatedToolAuditLog = simHost?.getAuditLog();
       return {
         output: output ?? null,
         modelId: acquired.modelId,
@@ -1605,6 +1655,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ...(executionGraph.length ? { executionGraph } : {}),
         traceSummary: `${output?.summary ?? (failureMode ? `executor error: ${failureMode}` : 'executor completed')}${evalErrorDigest}`,
         ...(failureMode ? { failureMode } : {}),
+        ...(simulatedToolState ? { simulatedToolState } : {}),
+        ...(simulatedToolAuditLog ? { simulatedToolAuditLog } : {}),
         ...(recordOracleOutcome ? { recordOracleOutcome } : {}),
       };
     } finally {

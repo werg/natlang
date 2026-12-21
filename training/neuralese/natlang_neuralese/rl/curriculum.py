@@ -41,6 +41,7 @@ DEFAULT_V1={'schema':V1_SCHEMA,'breadth_fraction':.25,'promotion_success_rate':.
 DEFAULT={**DEFAULT_V1,'schema':V2_SCHEMA,'new_family_start':'median','spread_target':.3,
          'difficulty_shift_limit':3,'min_rows_per_round':16,'min_group':8,'class_quota':{'effect_state':.34},
          'visit_penalty':1.0,'visit_cap':2,'visit_cap_window':50}
+DEFAULT_RETIRE_SATURATED_AFTER=2  # consecutive 100% all-pass draws before auto-retiring a task (0 disables)
 VISIT_ROUNDS_KEPT=64  # observations retain this many most recent visit rounds; bounds visit_cap_window use
 V2_FIELDS=frozenset(DEFAULT)
 
@@ -167,6 +168,54 @@ def record_visit(prior,round_number,limit=VISIT_ROUNDS_KEPT):
     if round_number in rounds or (not rounds and prior.get('observed_round')==round_number):
         return {'visits':max(visits,1),'visit_rounds':rounds or [round_number]}
     return {'visits':visits+1,'visit_rounds':(rounds+[round_number])[-limit:]}
+
+
+def record_saturation(prior,*,all_passed,round_number=None,retire_after=DEFAULT_RETIRE_SATURATED_AFTER):
+    """Track consecutive 100% all-pass draws for one task and auto-retire once saturated.
+
+    Idempotent when the same ``round_number`` is recorded twice. Any non-all-pass draw resets
+    ``consecutive_all_pass`` to 0 and clears ``retired_saturated``. Setting ``retire_after=0`` disables
+    retirement while still tracking the consecutive all-pass streak.
+    """
+    prior=prior or {}
+    threshold=int(retire_after)
+    if threshold<0:
+        raise ValueError('retire_after must be an integer >= 0')
+    prev_streak=prior.get('consecutive_all_pass')
+    prev_streak=prev_streak if type(prev_streak) is int and prev_streak>=0 else 0
+    prev_round=prior.get('observed_round')
+    # Idempotent replay of the exact same round_number does not double-increment the streak.
+    if round_number is not None and type(prev_round) is int and prev_round==round_number and 'consecutive_all_pass' in prior:
+        streak=prev_streak if all_passed else 0
+    else:
+        streak=(prev_streak+1) if all_passed else 0
+    retired=bool(threshold>0 and streak>=threshold)
+    out={'consecutive_all_pass':streak,'retired_saturated':retired}
+    if retired:
+        prior_retired=prior.get('retired_round')
+        out['retired_round']=prior_retired if type(prior_retired) is int else (
+            int(round_number) if round_number is not None else None
+        )
+    return out
+
+
+def retired_saturated_ids(stats,*,retire_after=DEFAULT_RETIRE_SATURATED_AFTER):
+    """Task IDs that have reached ``retire_after`` consecutive 100% all-pass draws (empty when ``retire_after<=0``)."""
+    threshold=int(retire_after)
+    if threshold<=0:
+        return set()
+    rows=stats.values() if isinstance(stats,dict) else (stats or ())
+    retired=set()
+    for row in rows:
+        if not isinstance(row,dict):
+            continue
+        tid=row.get('task_id')
+        if not tid:
+            continue
+        streak=row.get('consecutive_all_pass')
+        if row.get('retired_saturated') is True or (type(streak) is int and streak>=threshold):
+            retired.add(str(tid))
+    return retired
 
 
 def _visits(group):
@@ -335,22 +384,28 @@ def validate_quota(cases,budget,config,chosen):
             raise ValueError(f'selectTrainingTasks must give class {name} at least {required} of {count} rows (got {got})')
 
 
-def select_tasks(cases, stats, budget, *, command=None, curriculum=None, exclude_ids=None):
+def select_tasks(cases, stats, budget, *, command=None, curriculum=None, exclude_ids=None,
+                 retire_saturated_after=DEFAULT_RETIRE_SATURATED_AFTER):
     """selectTasks(groupStats,budget)->{row,samples}[], crisp/NL boundary.
 
     A command may execute the existing natlang runtime and return the same typed
     JSON. This mechanism validates identities/counts; policy wording is in S7.
-    ``exclude_ids`` (the held-out evaluation tasks, rl.held_eval) are never selected: the selector sees the pool without
-    them (its offset and breadth cursor follow the remaining rows) and the chosen rows map back to the full pool.
+    ``exclude_ids`` (the held-out evaluation tasks, rl.held_eval) and tasks auto-retired after
+    ``retire_saturated_after`` consecutive 100% all-pass draws (default 2; 0 disables) are never
+    selected: the selector sees the pool without them (its offset and breadth cursor follow the
+    remaining rows) and the chosen rows map back to the full pool.
     """
-    if exclude_ids:
+    retired = retired_saturated_ids(stats, retire_after=retire_saturated_after)
+    eff_exclude = (set(exclude_ids or ()) | retired) if (exclude_ids or retired) else None
+    if eff_exclude:
         from bisect import bisect_left
-        eligible = [i for i, row in enumerate(cases) if row.get('id') not in exclude_ids]
+        eligible = [i for i, row in enumerate(cases) if row.get('id') not in eff_exclude]
         if len(eligible) < len(cases):
             if not eligible:
                 return []
             sub_budget = {**budget, 'offset': bisect_left(eligible, budget['offset']) % len(eligible)}
-            chosen = select_tasks([cases[i] for i in eligible], stats, sub_budget, command=command, curriculum=curriculum)
+            chosen = select_tasks([cases[i] for i in eligible], stats, sub_budget, command=command,
+                                  curriculum=curriculum, retire_saturated_after=0)
             return [{**item, 'row': eligible[item['row']]} for item in chosen]
     tasks=task_descriptors(cases)
     if command:

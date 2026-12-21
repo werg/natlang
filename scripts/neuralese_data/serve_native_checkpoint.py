@@ -561,6 +561,28 @@ def load_vision_bridge_for_args(args, *, expected_policy_sha256: str | None = No
     )
 
 
+def attach_append_only_session_renderer(engine, *, max_sessions: int = 4096):
+    """Attach a Tier-1 ``AppendOnlySessionRenderer`` to ``engine`` (native or SGLang).
+
+    Enabled by default so multi-turn agent loops keyed by ``session_id`` / ``invocation_id`` /
+    ``X-NatLang-Session-ID`` / ``X-ACP-Agent-Session-ID`` reuse exact prompt token prefixes with
+    prompt-injection isolation on untrusted user/tool content. Set
+    ``NATLANG_APPEND_ONLY_SESSION_RENDERER=0`` to opt out.
+    """
+    import os
+
+    if os.environ.get('NATLANG_APPEND_ONLY_SESSION_RENDERER', '1') == '0':
+        return None
+    from natlang_neuralese.serve.append_only_renderer import AppendOnlySessionRenderer
+
+    renderer = AppendOnlySessionRenderer(engine.tokenizer, max_sessions=max_sessions)
+    if hasattr(engine, 'attach_session_renderer'):
+        engine.attach_session_renderer(renderer)
+    else:
+        engine.session_renderer = renderer
+    return renderer
+
+
 def main(*, store_factory=None) -> None:
     bound_host_heap()
     parser = build_parser()
@@ -649,6 +671,7 @@ def main(*, store_factory=None) -> None:
             **{key: view_options[key] for key in ('actor_view', 'transported_actor') if key in view_options}})
     if args.actor_export_format:
         engine.set_actor_export({'kind': 'exact', 'format': args.actor_export_format, 'sha256': args.checkpoint_sha256})
+    session_renderer = attach_append_only_session_renderer(engine)
     engine.start()
     server = serve(engine, args.host, args.port, compile_site_service=compile_site_service, decision_head=decision_head)
     adaptation_summary = build_adaptation_stack_summary(
@@ -665,6 +688,7 @@ def main(*, store_factory=None) -> None:
         'rl_policy_binding': engine.rl_policy_binding,
         'serving_config': engine.serving_config,
         'prompt_rendering': args.prompt_rendering,
+        **({'append_only_renderer': session_renderer.stats()} if session_renderer is not None else {}),
         **({'compile_site': compile_site_service.health_payload()} if compile_site_service is not None else {}),
         **({'decision_head': {k: v for k, v in decision_head.items() if k != 'labels'}} if decision_head is not None else {}),
         **({'vision_bridge': str(args.vision_bridge.resolve()),

@@ -51,6 +51,8 @@ import {
 } from '../package/domain-packages.js';
 import { withMilestoneCollector, type MilestoneEvent } from '../runtime/milestones.js';
 import { copyDomainForCandidate } from './domain-copy.js';
+import type { DomainTaskSpec } from './domain-types.js';
+import type { AuditLogEntry } from './simulated-tools.js';
 import { evaluateRubric, type RubricEvaluation, type RubricSpec } from '../rubric/index.js';
 import {
   FourChannelExporter,
@@ -61,27 +63,7 @@ import {
   type TaskEligibility,
 } from './exporter.js';
 
-export type DomainTaskSpec = {
-  id: string;
-  domain: string;
-  taskFamily?: string;
-  sourceGroup?: string;
-  /** Explicit split (`train`, `sanity`, `holdout`). Missing/unknown fails closed (no learning or export). */
-  split?: EvolutionSplit;
-  prompt: string;
-  sourceDir: string;
-  packages?: string[];
-  tags?: string[];
-  capabilities?: string[];
-  sandbox?: 'git' | 'docker';
-  dockerImage?: string;
-  containerWorkdir?: string;
-  verifierCommand?: string | readonly string[];
-  verifierDir?: string;
-  verifierFn?: (workspaceRoot: string) => Promise<EnvironmentVerifierResult> | EnvironmentVerifierResult;
-  rubric?: RubricSpec<unknown>;
-  security?: Partial<SecurityPolicy>;
-};
+export type { DomainTaskSpec } from './domain-types.js';
 
 export type ExecutorRunOutput = {
   output?: unknown;
@@ -110,6 +92,10 @@ export type ExecutorRunOutput = {
   executionGraph?: readonly Record<string, unknown>[];
   traceSummary?: string;
   failureMode?: string;
+  /** Final hidden ground-truth state of any mounted `task.simulatedServices` (strictly outside agent workspace). */
+  simulatedToolState?: Record<string, Record<string, unknown>>;
+  /** Immutable audit log recorded by `SimulatedEnterpriseToolHost` during the run. */
+  simulatedToolAuditLog?: readonly AuditLogEntry[];
   /**
    * Optional post-verification oracle feedback hook attached when JIT site compilation is active.
    * Invoked by `runLivingEvolutionStep` after `env.verify()` completes so T1/T2/T3 JIT receives

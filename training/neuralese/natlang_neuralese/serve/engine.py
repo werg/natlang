@@ -145,6 +145,8 @@ class GenerationRequest:
     chat_template_kwargs: dict | None = None
     # Parsed inline `image_url` (`data:image/...;base64,...`) content parts from the request, consumed by `vision_bridge`.
     images: list | None = None
+    # Optional session / invocation identifier for Tier-1 incremental append-only token rendering.
+    session_id: str | None = None
 
 
 # The chat-template switches a request may set; any other refuses the request (it would otherwise be ignored).
@@ -318,6 +320,8 @@ class Engine:
         self.prefill_tokens = self.serving_config["prefill_tokens"]
         # Optional exact prompt-prefix reuse (serve/prefix_cache.py); None keeps single-chunk prefill.
         self.prefix_cache = None
+        # Optional Tier-1 incremental append-only session renderer (serve/append_only_renderer.py).
+        self.session_renderer = None
         self.dialect, self.max_block, self.model_name, self.device = dialect, max_block, model_name, device
         # On TPU, automatically enable bucketed fixed-capacity KV buffers so decode never recompiles per token.
         if getattr(self.backbone, 'fixed_capacity_kv', None) is None and torch.device(device).type == 'tpu':
@@ -374,6 +378,15 @@ class Engine:
                 'natlang_position_memory_hits_total': pm_health['position_memory_hits'],
                 'natlang_position_memory_tokens_total': pm_health['position_memory_tokens'],
             })
+        session_renderer = getattr(self, 'session_renderer', None)
+        if session_renderer is not None:
+            sr_stats = session_renderer.stats()
+            metrics.update({
+                'natlang_append_only_prefix_extensions_total': sr_stats['prefix_extensions'],
+                'natlang_append_only_prefix_breaks_total': sr_stats['prefix_breaks'],
+                'natlang_append_only_sanitized_injections_total': sr_stats['sanitized_injections'],
+                'natlang_append_only_sessions_active': sr_stats['sessions_active'],
+            })
         device = torch.device(self.device)
         if device.type == 'cuda':
             try:
@@ -421,7 +434,7 @@ class Engine:
         # HTTP request threads can prepare CPU text while the scheduler advances
         # active GPU sequences. No embeddings, adapters or CUDA state cross here.
         try:
-            plan = self._prompt_plan(request.messages, request.tools, request.chat_template_kwargs)
+            plan = self._prompt_plan_for_request(request)
         except Exception as error:
             future.set_exception(error)
             return future
@@ -438,8 +451,7 @@ class Engine:
     def generate(self, request: GenerationRequest) -> dict:
         """Run one request to completion on the calling thread (no scheduler)."""
         request.request_id = request.request_id or f"chatcmpl-{next(self._ids)}"
-        sequence = Sequence(request, Future(), prompt_plan=self._prompt_plan(request.messages, request.tools,
-                                                                               request.chat_template_kwargs),
+        sequence = Sequence(request, Future(), prompt_plan=self._prompt_plan_for_request(request),
                             native_actor_export=self.actor_export_default)
         with torch.inference_mode():
             while not sequence.future.done():
@@ -677,6 +689,10 @@ class Engine:
         if getattr(self, "shared_model", None) is not None:
             self.shared_model._position_memory = position_memory
 
+    def attach_session_renderer(self, session_renderer) -> None:
+        """Bind (or clear) a Tier-1 ``AppendOnlySessionRenderer`` on this engine."""
+        self.session_renderer = session_renderer
+
     def _visual_lora_is_active(self) -> bool:
         bridge = getattr(self, "vision_bridge", None)
         return bool(bridge is not None and getattr(bridge, "visual_lora_enabled", False))
@@ -718,6 +734,61 @@ class Engine:
             "configured vision_bridge does not implement encode_image(bytes, mime_type=...)",
             status=501,
         )
+
+    @staticmethod
+    def _messages_contain_non_text_parts(messages) -> bool:
+        for msg in messages or ():
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") in ("native_state", "image_url", "neuralese"):
+                        return True
+            for call in msg.get("tool_calls") or ():
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function", call)
+                args = fn.get("arguments") if isinstance(fn, dict) else None
+                if isinstance(args, list):
+                    for part in args:
+                        if isinstance(part, dict) and part.get("type") in ("native_state", "image_url", "neuralese"):
+                            return True
+        return False
+
+    def _prompt_plan_for_request(self, request: GenerationRequest) -> list:
+        """Build a prompt plan, using the incremental append-only session renderer when bound
+        and the request is a plain text chat turn carrying a ``session_id``."""
+        session_renderer = getattr(self, "session_renderer", None)
+        if (
+            session_renderer is not None
+            and request.session_id
+            and request.forced_message is None
+            and request.privileged_context is None
+            and request.template is None
+            and not request.images
+            and not getattr(request, "native_recording", False)
+            and not self._messages_contain_non_text_parts(request.messages)
+        ):
+            from ..data.prompt_rendering import apply_prompt_rendering
+
+            try:
+                messages, tools = apply_prompt_rendering(
+                    request.messages,
+                    request.tools,
+                    self.prompt_rendering,
+                    keep_supplied_tools=True,
+                )
+            except ValueError as error:
+                raise RequestError("prompt-rendering", str(error)) from error
+            prompt_ids = session_renderer.render(
+                request.session_id,
+                messages,
+                tools=tools,
+                chat_template_kwargs=request.chat_template_kwargs,
+            )
+            return [("tokens", prompt_ids)]
+        return self._prompt_plan(request.messages, request.tools, request.chat_template_kwargs)
 
     def _prompt_plan(self, messages, tools, template_kwargs=None) -> list:
         """Render and tokenize on the caller's CPU thread; preserve segment boundaries."""

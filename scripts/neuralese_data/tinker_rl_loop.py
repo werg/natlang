@@ -2351,8 +2351,12 @@ def load_evolve_tasks(
     domain: str = DEFAULT_EVOLVE_DOMAIN,
     image: str = DEFAULT_EVOLVE_IMAGE,
     seed: int = 42,
+    audit_verifiers: bool = True,
+    audit_run_subprocess: bool = False,
+    audit_receipt_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load ``evolve_swe`` tasks from ``tasks.json`` / ``cases.jsonl`` with fail-closed held-v2/v3/v4 filtering."""
+    """Load ``evolve_swe`` tasks from ``tasks.json`` / ``cases.jsonl`` with fail-closed held-v2/v3/v4 filtering
+    and optional 3-check verifier admission auditing (default-on, opt-out via ``audit_verifiers=False``)."""
     if not paths:
         return []
     import convert_evolve_streams as ces
@@ -2419,6 +2423,20 @@ def load_evolve_tasks(
             'evolve_spec': spec,
         }
         rows.append(item)
+
+    if audit_verifiers and rows:
+        import audit_task_verifiers as atv
+
+        rows, receipt = atv.filter_admitted_tasks(
+            rows,
+            excluded=eff_excluded_frozen,
+            require_train_split=True,
+            require_verifier=True,
+            run_subprocess_verifiers=bool(audit_run_subprocess),
+        )
+        if audit_receipt_out is not None:
+            audit_receipt_out.clear()
+            audit_receipt_out.update(receipt)
 
     random.Random(int(seed)).shuffle(rows)
     return rows
@@ -3229,6 +3247,7 @@ class RubricBatchScheduler:
         curriculum_round_size: int = 4,
         weakness_replay: bool = True,
         weakness_replay_share: float = DEFAULT_WEAKNESS_REPLAY_SHARE,
+        retire_saturated_after: int = rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER,
         excluded: frozenset[str] = frozenset(),
     ) -> None:
         from natlang_neuralese.rl.cognitive_contrasts import extract_contrast_meta
@@ -3265,6 +3284,11 @@ class RubricBatchScheduler:
         self.weakness_tracker = WeaknessReplayTracker(excluded=self.excluded)
         self.weakness_replay_draws: int = 0
         self.curriculum_breadth_draws: int = 0
+
+        # Saturated-task auto-retirement (default: retire after 2 consecutive 100% all-pass draws; 0 disables).
+        self.retire_saturated_after: int = max(0, int(retire_saturated_after))
+        self.consecutive_all_pass: dict[str, int] = {}
+        self.retired_saturated_tasks: set[str] = set()
 
         # Index all tasks and contrast partners across buckets.
         self._row_by_id: dict[str, dict[str, Any]] = {}
@@ -3314,15 +3338,26 @@ class RubricBatchScheduler:
     def _task_key(kind: str, idx: int, row: Mapping[str, Any]) -> str:
         return str(row.get('id') or row.get('task_id') or f'{kind}:{idx}')
 
+    def is_task_retired(self, task_id: str) -> bool:
+        """Whether ``task_id`` has been auto-retired after consecutive 100% all-pass draws."""
+        return self.retire_saturated_after > 0 and str(task_id) in self.retired_saturated_tasks
+
+    def retired_saturated_count(self) -> int:
+        return len(self.retired_saturated_tasks) if self.retire_saturated_after > 0 else 0
+
     def bucket_exhausted(self, kind: str) -> bool:
         pool = self.buckets.get(kind) or []
         if not pool:
             return True
         cap = self.bucket_max_epochs.get(kind)
-        if cap is None:
-            return False
         visits = self.task_visits.get(kind) or {}
-        return all(visits.get(self._task_key(kind, idx, row), 0) >= cap for idx, row in enumerate(pool))
+        for idx, row in enumerate(pool):
+            tkey = self._task_key(kind, idx, row)
+            if self.is_task_retired(tkey):
+                continue
+            if cap is None or visits.get(tkey, 0) < cap:
+                return False
+        return True
 
     def exhausted_buckets(self) -> set[str]:
         return {k for k in self.active_mix if self.bucket_exhausted(k)}
@@ -3333,7 +3368,11 @@ class RubricBatchScheduler:
             return None
         pool = self.buckets.get(kind) or []
         visits = self.task_visits.get(kind) or {}
-        return sum(max(0, cap - visits.get(self._task_key(kind, idx, row), 0)) for idx, row in enumerate(pool))
+        return sum(
+            0 if self.is_task_retired(self._task_key(kind, idx, row))
+            else max(0, cap - visits.get(self._task_key(kind, idx, row), 0))
+            for idx, row in enumerate(pool)
+        )
 
     def record_step_outcomes(
         self,
@@ -3354,6 +3393,7 @@ class RubricBatchScheduler:
                 by_bucket_task.setdefault((bkind, tid), []).append(ep)
 
         touched_buckets: set[str] = set()
+        newly_retired: list[str] = []
         for (bkind, tid), eps in by_bucket_task.items():
             scored = len(eps)
             if scored <= 0:
@@ -3361,9 +3401,19 @@ class RubricBatchScheduler:
             passes = [1.0 if (bool(e.get('passed')) and not bool(e.get('timed_out'))) else 0.0 for e in eps]
             rewards = [float(e.get('reward') or 0.0) for e in eps]
             mean_val = sum(passes) / float(scored)
+            all_passed = all(p >= 1.0 for p in passes)
             has_spread = (0.0 < mean_val < 1.0) or ((max(rewards) - min(rewards)) > 1e-4)
             bstats = self.curriculum_stats.setdefault(bkind, {})
-            visit_info = rl_curriculum.record_visit(bstats.get(tid), int(step))
+            prior_obs = dict(bstats.get(tid) or {})
+            if 'consecutive_all_pass' not in prior_obs and tid in self.consecutive_all_pass:
+                prior_obs['consecutive_all_pass'] = int(self.consecutive_all_pass[tid])
+            visit_info = rl_curriculum.record_visit(prior_obs or None, int(step))
+            sat_info = rl_curriculum.record_saturation(
+                prior_obs or None,
+                all_passed=all_passed,
+                round_number=int(step),
+                retire_after=self.retire_saturated_after,
+            )
             bstats[tid] = {
                 'task_id': tid,
                 'scored': int(scored),
@@ -3371,7 +3421,19 @@ class RubricBatchScheduler:
                 'spread': bool(has_spread),
                 'observed_round': int(step),
                 **visit_info,
+                **sat_info,
             }
+            streak = int(sat_info['consecutive_all_pass'])
+            if streak > 0:
+                self.consecutive_all_pass[tid] = streak
+            else:
+                self.consecutive_all_pass.pop(tid, None)
+            if sat_info['retired_saturated']:
+                if tid not in self.retired_saturated_tasks:
+                    newly_retired.append(tid)
+                self.retired_saturated_tasks.add(tid)
+            else:
+                self.retired_saturated_tasks.discard(tid)
             touched_buckets.add(bkind)
 
         # Invalidate buffered practice selections so next draw immediately reflects updated family frontiers.
@@ -3383,6 +3445,8 @@ class RubricBatchScheduler:
         return {
             'updated_tasks': len(by_bucket_task),
             'touched_buckets': sorted(touched_buckets),
+            'newly_retired_tasks': sorted(newly_retired),
+            'retired_saturated_total': self.retired_saturated_count(),
             'weakness_episodes_recorded': weak_recorded,
             'weak_families': self.weakness_tracker.weak_families(),
         }
@@ -3395,10 +3459,16 @@ class RubricBatchScheduler:
         cap = self.bucket_max_epochs.get(kind)
         visits = self.task_visits.get(kind) or {}
         exclude_ids: set[str] = set(self.excluded)
+        if self.retire_saturated_after > 0:
+            exclude_ids.update(self.retired_saturated_tasks)
         eligible_count = 0
         for idx, row in enumerate(pool):
             tkey = self._task_key(kind, idx, row)
-            if (cap is not None and visits.get(tkey, 0) >= cap) or rl_curriculum.selection_refusal(views[idx]) is not None:
+            if (
+                self.is_task_retired(tkey)
+                or (cap is not None and visits.get(tkey, 0) >= cap)
+                or rl_curriculum.selection_refusal(views[idx]) is not None
+            ):
                 exclude_ids.add(views[idx]['id'])
             else:
                 eligible_count += 1
@@ -3417,6 +3487,7 @@ class RubricBatchScheduler:
             budget,
             curriculum=self.curriculum_config,
             exclude_ids=exclude_ids or None,
+            retire_saturated_after=self.retire_saturated_after,
         )
         if not chosen:
             return []
@@ -3461,6 +3532,8 @@ class RubricBatchScheduler:
                     continue
                 row = pool[row_idx]
                 tkey = self._task_key(kind, row_idx, row)
+                if self.is_task_retired(tkey):
+                    continue
                 if cap is not None and visits.get(tkey, 0) >= cap:
                     continue
                 if cap is not None:
@@ -3489,10 +3562,15 @@ class RubricBatchScheduler:
             and self.weakness_tracker.has_weaknesses()
             and self.rng.random() < self.weakness_replay_share
         ):
+            weak_excl = (
+                self.excluded | frozenset(self.retired_saturated_tasks)
+                if self.retire_saturated_after > 0
+                else self.excluded
+            )
             weak_pick = self.weakness_tracker.select_weakness_candidate(
                 pool,
                 kind=kind,
-                excluded=self.excluded,
+                excluded=weak_excl,
                 visits=visits,
                 cap=cap,
                 rng=self.rng,
@@ -3512,16 +3590,15 @@ class RubricBatchScheduler:
         # Legacy sequential cursor draw (used when --no-curriculum-v2 or non-curriculum buckets).
         n = len(pool)
         start = self.cursors[kind] % n
-        if cap is None:
-            chosen = pool[start]
-            self.cursors[kind] = (start + 1) % n
-            return chosen
         for offset in range(n):
             idx = (start + offset) % n
             row = pool[idx]
             tkey = self._task_key(kind, idx, row)
-            if visits.get(tkey, 0) < cap:
-                visits[tkey] = visits.get(tkey, 0) + 1
+            if self.is_task_retired(tkey):
+                continue
+            if cap is None or visits.get(tkey, 0) < cap:
+                if cap is not None:
+                    visits[tkey] = visits.get(tkey, 0) + 1
                 self.cursors[kind] = (idx + 1) % n
                 return row
         return None
@@ -3547,6 +3624,8 @@ class RubricBatchScheduler:
         while len(batch) < int(count):
             if self.pending_contrast_partners:
                 pkind, pid = self.pending_contrast_partners.pop(0)
+                if self.is_task_retired(pid):
+                    continue
                 prow = self._row_by_id.get(pid)
                 visit_bucket = self._bucket_by_id.get(pid, pkind)
                 if prow is not None and self._consume_task_visit(visit_bucket, prow):
@@ -3571,6 +3650,8 @@ class RubricBatchScheduler:
                         p_idx = (self.cursors['cognitive_contrasts'] + offset) % len(self.contrast_pairs)
                         _cid, pair_sides = self.contrast_pairs[p_idx]
                         eff_k0, row0 = pair_sides[0]
+                        if self.is_task_retired(str(row0.get('id') or '')):
+                            continue
                         if self._consume_task_visit('cognitive_contrasts', row0):
                             self.cursors['cognitive_contrasts'] = (p_idx + 1) % len(self.contrast_pairs)
                             picked_pair = pair_sides
@@ -3637,6 +3718,11 @@ class RubricBatchScheduler:
             'practice_since_breadth': {k: int(v) for k, v in self._practice_since_breadth.items() if v},
             'weakness_replay': bool(self.weakness_replay),
             'weakness_state': self.weakness_tracker.state_dict(),
+            'retire_saturated_after': int(self.retire_saturated_after),
+            'consecutive_all_pass': {
+                str(tid): int(cnt) for tid, cnt in sorted(self.consecutive_all_pass.items()) if int(cnt) > 0
+            },
+            'retired_saturated_tasks': sorted(self.retired_saturated_tasks),
             'rng_state': [int(ver), [int(x) for x in internal], gauss],
         }
 
@@ -3694,6 +3780,28 @@ class RubricBatchScheduler:
         saved_weak = state.get('weakness_state')
         if isinstance(saved_weak, Mapping):
             self.weakness_tracker.load_state_dict(saved_weak)
+        self.consecutive_all_pass = {}
+        saved_cap = state.get('consecutive_all_pass')
+        if isinstance(saved_cap, Mapping):
+            for tid, cnt in saved_cap.items():
+                ival = max(0, int(cnt))
+                if ival > 0:
+                    self.consecutive_all_pass[str(tid)] = ival
+        # Also recover consecutive_all_pass from curriculum_stats if saved_cap was absent.
+        if not self.consecutive_all_pass:
+            for bstats in self.curriculum_stats.values():
+                for tid, obs in bstats.items():
+                    c_val = obs.get('consecutive_all_pass')
+                    if isinstance(c_val, int) and not isinstance(c_val, bool) and c_val > 0:
+                        self.consecutive_all_pass[str(tid)] = c_val
+        self.retired_saturated_tasks = set()
+        saved_retired = state.get('retired_saturated_tasks')
+        if isinstance(saved_retired, list):
+            self.retired_saturated_tasks.update(str(x) for x in saved_retired if x)
+        if self.retire_saturated_after > 0:
+            for tid, cnt in self.consecutive_all_pass.items():
+                if cnt >= self.retire_saturated_after:
+                    self.retired_saturated_tasks.add(tid)
         rs = state.get('rng_state')
         if isinstance(rs, (list, tuple)) and len(rs) == 3:
             self.rng.setstate((int(rs[0]), tuple(int(x) for x in rs[1]), rs[2]))
@@ -6527,6 +6635,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--weakness-replay-share', type=float, default=DEFAULT_WEAKNESS_REPLAY_SHARE,
                    help=f'Share of bucket draws prioritized for active failing families/weakness modes '
                         f'(default {DEFAULT_WEAKNESS_REPLAY_SHARE}; 0.0 opts out)')
+    p.add_argument('--prompt-mean-loss', action=argparse.BooleanOptionalAction, default=True,
+                   help='INTELLECT-4 / Dr. GRPO prompt-mean 1/T_g weighting normalized to batch mean 1.0 and '
+                        'centered r_i - mean(r_g) without std-dev division (default: on; --no-prompt-mean-loss opts out)')
+    p.add_argument('--retire-saturated-after', type=int, default=rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER,
+                   help=f'Auto-retire a task_id after N consecutive 100%% all-pass draws so rollout compute stays '
+                        f'focused on the learning frontier (default {rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER}; 0 disables)')
+    p.add_argument('--audit-task-verifiers', action=argparse.BooleanOptionalAction, default=True,
+                   help='Run the 3-check Verifier Admission Gate on newly loaded evolve task specs '
+                        '(default: on; --no-audit-task-verifiers opts out)')
 
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = p.parse_args(argv)
@@ -6560,6 +6677,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--opsd-action-weight must be finite and in [0, 2]')
     if not math.isfinite(float(args.weakness_replay_share)) or not (0.0 <= float(args.weakness_replay_share) <= 1.0):
         p.error('--weakness-replay-share must be finite and in [0, 1]')
+    if int(args.retire_saturated_after) < 0:
+        p.error('--retire-saturated-after must be >= 0')
     try:
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
     except ValueError as exc:
@@ -6841,6 +6960,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     deleg_extra = load_extra_rubric_tasks(args.delegation_tasks, excluded=excluded, rubric_kind='delegation_steering', seed=int(args.seed) + 3)
     lib_extra = load_extra_rubric_tasks(args.librarian_tasks, excluded=excluded, rubric_kind='counterfactual_lift', seed=int(args.seed) + 4)
     cog_extra = load_extra_rubric_tasks(args.cognitive_tasks, excluded=excluded, rubric_kind='natlang_grpo', seed=int(args.seed) + 6)
+    evolve_audit_receipt: dict[str, Any] = {}
     evolve_extra = load_evolve_tasks(
         args.evolve_tasks,
         excluded=excluded,
@@ -6848,7 +6968,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         domain=args.evolve_domain,
         image=args.evolve_image,
         seed=int(args.seed) + 7,
+        audit_verifiers=bool(getattr(args, 'audit_task_verifiers', True)),
+        audit_receipt_out=evolve_audit_receipt,
     )
+    if evolve_audit_receipt:
+        write_json_durable(work / 'verifier-audit-receipt.json', evolve_audit_receipt)
 
     if rubric_mix.get('counterfactual_lift', 0.0) > 0.0 and args.include_memetic_tasks:
         import grpo as grpo_mod
@@ -6887,6 +7011,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         curriculum_round_size=max(4, int(args.tasks_per_step)),
         weakness_replay=bool(getattr(args, 'weakness_replay', True)),
         weakness_replay_share=float(getattr(args, 'weakness_replay_share', DEFAULT_WEAKNESS_REPLAY_SHARE)),
+        retire_saturated_after=int(getattr(args, 'retire_saturated_after', rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER)),
         excluded=excluded,
     )
     hindsight_bank = HindsightHintBank(excluded=excluded)
@@ -6926,6 +7051,30 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         # and pool never replays the opening task schedule.
         scheduler.advance(int(args.start_step) * int(args.tasks_per_step))
         scheduler_resumed_from = f'advanced:{int(args.start_step) * int(args.tasks_per_step)}'
+    # Also recover saturated-task streaks/retirements from latest.json if scheduler-state was not restored directly.
+    if (
+        (args.resume_state or int(args.start_step) > 0)
+        and not scheduler.consecutive_all_pass
+        and not scheduler.retired_saturated_tasks
+        and latest_path.is_file()
+    ):
+        try:
+            latest_payload = json.loads(latest_path.read_text(encoding='utf-8'))
+        except Exception:
+            latest_payload = None
+        if isinstance(latest_payload, Mapping):
+            raw_cap = latest_payload.get('consecutive_all_pass')
+            if isinstance(raw_cap, Mapping):
+                for tid, cnt in raw_cap.items():
+                    if int(cnt) > 0:
+                        scheduler.consecutive_all_pass[str(tid)] = int(cnt)
+            raw_ret = latest_payload.get('retired_saturated_tasks')
+            if isinstance(raw_ret, list):
+                scheduler.retired_saturated_tasks.update(str(x) for x in raw_ret if x)
+            if scheduler.retire_saturated_after > 0:
+                for tid, cnt in scheduler.consecutive_all_pass.items():
+                    if cnt >= scheduler.retire_saturated_after:
+                        scheduler.retired_saturated_tasks.add(tid)
     missing_buckets = sorted(k for k, w in rubric_mix.items() if float(w) > 0.0 and not buckets.get(k))
     local_native_server: LocalNativeStateServer | None = None
     proxy: TinkerSamplingProxy | None = None
@@ -7160,6 +7309,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'evolve_architect_remaining_draws': scheduler.remaining_draws('evolve_architect'),
                 'remaining_draws_by_bucket': {
                     k: scheduler.remaining_draws(k) for k in sorted(scheduler.active_mix)
+                },
+                'prompt_mean_loss': bool(getattr(args, 'prompt_mean_loss', True)),
+                'retire_saturated_after': int(getattr(args, 'retire_saturated_after', rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER)),
+                'retired_saturated_count': scheduler.retired_saturated_count(),
+                'retired_saturated_tasks': sorted(scheduler.retired_saturated_tasks),
+                'consecutive_all_pass': {
+                    str(tid): int(cnt) for tid, cnt in sorted(scheduler.consecutive_all_pass.items()) if int(cnt) > 0
                 },
                 'commit': _git_commit(),
             }, rc, saved_samplers, saved_states, args.keep_checkpoints,
@@ -7410,6 +7566,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 rl_think_weight=float(args.rl_think_weight),
                 tokenizer=tokenizer,
                 merge_prefix_chains=bool(getattr(args, 'merge_prefix_chains', True)),
+                prompt_mean_loss=bool(getattr(args, 'prompt_mean_loss', True)),
                 tinker_mod=tinker,
             )
 
@@ -7553,7 +7710,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'step': step,
                 'updated': updated,
                 'loss_fn': args.loss_fn,
+                'prompt_mean_loss': bool(getattr(args, 'prompt_mean_loss', True)),
                 'rl_think_weight': float(args.rl_think_weight),
+                'retired_saturated_total': scheduler.retired_saturated_count(),
+                'newly_retired_tasks': list(outcome_sched_summary.get('newly_retired_tasks') or []),
                 'episodes': len(all_eps),
                 'passed': pass_cnt,
                 'pass_rate': round(pass_cnt / n_eps, 4),

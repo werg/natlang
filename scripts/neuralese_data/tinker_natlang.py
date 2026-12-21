@@ -692,18 +692,23 @@ def build_grpo_datums(
     tokenizer: Any | None = None,
     think_close_id: int | None = None,
     merge_prefix_chains: bool = True,
+    prompt_mean_loss: bool = False,
     tinker_mod: Any | None = None,
 ) -> tuple[list[Any], dict[str, int | float]]:
     """Group rollouts by ``(task_id, group_id)``, compute group-normalized advantages, and emit Tinker RL ``Datum``s.
 
     Timed-out and truncated episodes are scored as ``0.0`` by default (never dropped), ensuring runaway reasoning
-    receives negative advantage signal. Advantages divide by ``max(std_r, min_std, adv_eps)`` (default
-    ``min_std=0.25``) and groups with ``max(r) - min(r) < min_reward_spread`` (default ``1e-4``) or all-pass groups
-    with spread ``< all_pass_min_spread`` (default ``0.05``) are skipped so tiny token/call/floating jitter cannot be
-    Z-score amplified into full policy gradients. When ``tokenizer`` or ``think_close_id`` is provided and
-    ``rl_think_weight < 1.0``, thinking tokens are multiplied by ``rl_think_weight * renorm`` and post-think tokens by
-    ``1.0 * renorm`` (per-episode ``renorm = n_tokens / (w_think * n_think + n_post_think)``) so total episode PG
-    weight stays invariant while boosting action/answer gradient share.
+    receives negative advantage signal. When ``prompt_mean_loss=True`` (INTELLECT-4 / Dr. GRPO), advantages use
+    centered ``r_i - mean(r_g)`` without std-dev division and each active prompt group ``g`` with ``T_g`` trained
+    completion tokens is weighted by ``1 / T_g`` normalized to batch token-weighted mean ``1.0`` (``T_total / (G * T_g)``)
+    so every prompt group contributes equal gradient mass regardless of trajectory length while preserving LR scale.
+    When ``prompt_mean_loss=False``, advantages divide by ``max(std_r, min_std, adv_eps)`` (default ``min_std=0.25``).
+    In both modes, groups with ``max(r) - min(r) < min_reward_spread`` (default ``1e-4``) or all-pass groups with spread
+    ``< all_pass_min_spread`` (default ``0.05``) are skipped so tiny token/call/floating jitter cannot be amplified.
+    When ``tokenizer`` or ``think_close_id`` is provided and ``rl_think_weight < 1.0``, thinking tokens are multiplied
+    by ``rl_think_weight * renorm`` and post-think tokens by ``1.0 * renorm`` (per-episode
+    ``renorm = n_tokens / (w_think * n_think + n_post_think)``) so total episode PG weight stays invariant while
+    boosting action/answer gradient share.
     """
     w_think = check_rl_think_weight(rl_think_weight)
     eff_min_std = float(min_std)
@@ -736,6 +741,8 @@ def build_grpo_datums(
         'reward_mean': 0.0,
         'min_std': eff_min_std,
         'rl_think_weight': float(w_think),
+        'prompt_mean_loss': bool(prompt_mean_loss),
+        'prompt_mean_token_weight_mean': 0.0,
         'think_tokens': 0,
         'post_think_tokens': 0,
     }
@@ -796,6 +803,7 @@ def build_grpo_datums(
     stats['groups_total'] = len(groups)
     datums: list[Any] = []
     all_rewards: list[float] = []
+    grouped_pending_chains: list[tuple[int, list[dict[str, Any]]]] = []
 
     for items in groups.values():
         # Split episode-level (supervisor / standard) baselines from per-case executor baselines in joint episodes
@@ -831,6 +839,8 @@ def build_grpo_datums(
             sd = math.sqrt(sum((r - mu) ** 2 for r in vals) / len(vals))
             if sd <= float(adv_eps):
                 return False, 0.0, 1.0
+            if prompt_mean_loss:
+                return True, mu, 1.0
             return True, mu, max(sd, eff_min_std, float(adv_eps))
 
         all_rewards.extend(ep_rewards.values())
@@ -968,14 +978,37 @@ def build_grpo_datums(
                     'seq_mask': [0.0] * pad_len + [1.0] * len(c_ids),
                 })
 
+        group_comp_tokens = sum(int(sum(chain['seq_mask'])) for chain in pending_chains)
+        if pending_chains and group_comp_tokens > 0:
+            grouped_pending_chains.append((group_comp_tokens, pending_chains))
+
+    if prompt_mean_loss and grouped_pending_chains:
+        from natlang_neuralese.rl.grpo import prompt_mean_group_weights
+
+        group_scales = prompt_mean_group_weights(
+            [toks for toks, _ in grouped_pending_chains],
+            normalize_mean=True,
+        )
+        total_tok = sum(toks for toks, _ in grouped_pending_chains)
+        weighted_sum = sum(toks * scale for (toks, _), scale in zip(grouped_pending_chains, group_scales))
+        stats['prompt_mean_token_weight_mean'] = (weighted_sum / float(total_tok)) if total_tok > 0 else 0.0
+    else:
+        group_scales = [1.0] * len(grouped_pending_chains)
+
+    for (_toks, pending_chains), g_scale in zip(grouped_pending_chains, group_scales):
         for chain in pending_chains:
             full_ids = chain['full_ids']
             input_ids = full_ids[:-1]
             target_ids = full_ids[1:]
+            chain_advs = (
+                [float(a) * float(g_scale) for a in chain['advantages']]
+                if g_scale != 1.0
+                else chain['advantages']
+            )
             lf_inputs: dict[str, Any] = {
                 'target_tokens': tinker_mod.TensorData.from_torch(torch.tensor(target_ids, dtype=torch.long)),
                 'logprobs': tinker_mod.TensorData.from_torch(torch.tensor(chain['logprobs'], dtype=torch.float32)),
-                'advantages': tinker_mod.TensorData.from_torch(torch.tensor(chain['advantages'], dtype=torch.float32)),
+                'advantages': tinker_mod.TensorData.from_torch(torch.tensor(chain_advs, dtype=torch.float32)),
             }
             if str(loss_fn) == 'gspo':
                 lf_inputs['sequence_ratio_mask'] = tinker_mod.TensorData.from_torch(
@@ -1358,6 +1391,7 @@ def cmd_grpo(args: argparse.Namespace) -> dict[str, Any]:
         loss_fn=str(args.loss_fn),
         rl_think_weight=float(args.rl_think_weight),
         tokenizer=tokenizer,
+        prompt_mean_loss=bool(getattr(args, 'prompt_mean_loss', True)),
         tinker_mod=tinker,
     )
     if not datums:
@@ -1559,6 +1593,9 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument('--rl-think-weight', type=float, default=RL_THINK_WEIGHT_DEFAULT,
                     help='Per-token PG multiplier on thinking tokens with per-episode renormalization '
                          '(default 0.20, 1.0 opts out; validated in [0.0, 1.0])')
+    pg.add_argument('--prompt-mean-loss', action=argparse.BooleanOptionalAction, default=True,
+                    help='INTELLECT-4 / Dr. GRPO prompt-mean 1/T_g weighting normalized to batch mean 1.0 and '
+                         'centered r_i - mean(r_g) without std-dev division (default: on; --no-prompt-mean-loss opts out)')
     pg.add_argument('--held-manifest', default=None)
     pg.add_argument('--allow-unverified-held', action='store_true', default=False)
     pg.set_defaults(func=cmd_grpo)

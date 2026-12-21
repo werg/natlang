@@ -4936,12 +4936,14 @@ def episode_unit_counts(episodes, decision_weight, decision_cap=8.):
 
 
 def loss_scales(episodes, norm, decision_weight, decision_cap=8., *, floor_keys=(), unit_floor=None,
-                replay_corpus_of=None, corpus_unit_floor=64.):
+                replay_corpus_of=None, corpus_unit_floor=64., episode_groups=None):
     """Per-episode loss scale factors: ``episodes`` {key: (trained tokens, trained calls, trained decisions)} ->
     {key: (factor of each token term, factor of each decision term)}. An episode's units are its tokens plus its
-    decisions times ``decision_unit``. ``episode``: every episode with units weighs 1 / episodes and its terms share
-    that weight by units (A_i times the mean over its units, averaged over episodes; a chain's factor is
-    1 / (episode units * episodes), so accumulating chain by chain is exact). ``token``: one factor 1 / all units.
+    decisions times ``decision_unit``. ``prompt_mean`` (default, INTELLECT-4): every prompt group ``g`` with positive
+    total units ``T_g`` weighs ``1 / G`` regardless of trajectory length (each token/unit in group ``g`` scales by
+    ``1 / (G * T_g)`` via ``natlang_neuralese.rl.grpo.prompt_mean_group_weights``), so long rambling trajectories
+    never drown out concise wins. ``episode``: every episode with units weighs ``1 / episodes`` and its terms share
+    that weight by units. ``token``: one factor ``1 / all units``.
 
     For think-masked ``sd_teacher`` episodes (passed in ``floor_keys``), flooring their denominator to ``unit_floor``
     (default: mean units of the step's trained non-floor, non-replay episodes) prevents 5x-30x per-action-token
@@ -4959,6 +4961,54 @@ def loss_scales(episodes, norm, decision_weight, decision_cap=8., *, floor_keys=
     replay_map = dict(replay_corpus_of) if replay_corpus_of else {}
     replay_set = {k for k in replay_map if k in units and units[k][0] > 0}
     corpus_denoms = {}
+    if norm == 'prompt_mean':
+        from natlang_neuralese.rl.grpo import prompt_mean_group_weights
+
+        # Group student episodes by prompt group; auxiliary/replay episodes form singleton groups with safe floors.
+        group_of = {}
+        group_totals = {}
+        for key, (total, _) in units.items():
+            if total <= 0:
+                continue
+            if key in replay_set or key in floor_set:
+                grp = ('__aux__', key)
+            elif episode_groups is not None and key in episode_groups:
+                grp = ('__grp__', episode_groups[key])
+            else:
+                grp = ('__ep__', key)
+            group_of[key] = grp
+            group_totals[grp] = group_totals.get(grp, 0.0) + float(total)
+        if floor_set:
+            if unit_floor is None:
+                base = [total for k, (total, _) in units.items()
+                        if total > 0 and k not in floor_set and k not in replay_set]
+                unit_floor = (sum(base) / len(base)) if base else 0.
+        else:
+            unit_floor = 0.
+        if replay_set:
+            by_corpus = collections.defaultdict(list)
+            for k in replay_set:
+                by_corpus[replay_map[k]].append(units[k][0])
+            min_floor = float(corpus_unit_floor or 0.)
+            for cname, totals in by_corpus.items():
+                corpus_denoms[cname] = max(sum(totals) / len(totals), min_floor)
+        eff_group_totals = {}
+        for key, grp in group_of.items():
+            if key in replay_set:
+                eff_group_totals[grp] = corpus_denoms[replay_map[key]]
+            elif key in floor_set:
+                eff_group_totals[grp] = max(group_totals[grp], unit_floor)
+            else:
+                eff_group_totals[grp] = group_totals[grp]
+        g_weights = prompt_mean_group_weights(eff_group_totals, normalize_mean=False)
+        scales = {}
+        for key, (total, unit) in units.items():
+            if total <= 0:
+                scales[key] = (0., 0.)
+            else:
+                gw = g_weights[group_of[key]]
+                scales[key] = (gw, unit * gw)
+        return scales
     if norm == 'episode':
         if floor_set:
             if unit_floor is None:
@@ -5189,6 +5239,122 @@ def twin_rows(chain, device):
             scale.append(np.zeros(length, np.float32))
     return (torch.from_numpy(np.concatenate(ids)).to(device), torch.from_numpy(np.concatenate(logp)).to(device),
             torch.from_numpy(np.concatenate(scale)).to(device))
+
+
+def sampler_topk_rows(chain, device):
+    """Extract captured truncated top-K sampler support ``(top_ids [n, K], top_logq [n, K], has_topk [n])`` from
+    ``chain['segs']``, or ``None`` when no segment carries sampler top-K support.
+
+    Supports both array fields (``top_ids``/``top_logq`` or ``sampler_top_ids``/``sampler_top_logq``) and
+    captured per-token list records (``natlang_top_k``).
+    """
+    import torch
+
+    def _extract_row_topk(length, row):
+        if 'top_ids' in row and 'top_logq' in row:
+            return np.asarray(row['top_ids'], np.int64), np.asarray(row['top_logq'], np.float32)
+        if 'sampler_top_ids' in row and 'sampler_top_logq' in row:
+            return np.asarray(row['sampler_top_ids'], np.int64), np.asarray(row['sampler_top_logq'], np.float32)
+        raw = row.get('natlang_top_k') or row.get('sampler_top_k')
+        if isinstance(raw, (list, tuple)) and len(raw) == length:
+            k_max = max((len(tok_entries or ()) for tok_entries in raw), default=0)
+            if k_max <= 0:
+                return None
+            ids_arr = np.full((length, k_max), -1, np.int64)
+            lp_arr = np.full((length, k_max), -np.inf, np.float32)
+            for pos, tok_entries in enumerate(raw):
+                for j, item in enumerate(tok_entries or ()):
+                    if j >= k_max:
+                        break
+                    if isinstance(item, dict):
+                        tid = item.get('id', item.get('token_id'))
+                        lp = item.get('logprob', item.get('logp'))
+                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                        lp, tid = item[0], item[1]
+                    else:
+                        continue
+                    if tid is not None and lp is not None:
+                        ids_arr[pos, j] = int(tid)
+                        lp_arr[pos, j] = float(lp)
+            return ids_arr, lp_arr
+        return None
+
+    rows = [(length, row, _extract_row_topk(length, row)) for _, length, row in chain['segs']]
+    if not any(parsed is not None for _, _, parsed in rows):
+        return None
+    width = max(parsed[0].shape[1] for _, _, parsed in rows if parsed is not None and parsed[0].ndim == 2)
+    if width <= 0:
+        return None
+    ids_parts, lp_parts, mask_parts = [], [], []
+    for length, _, parsed in rows:
+        if parsed is not None and parsed[0].shape[0] == length:
+            i_arr, lp_arr = parsed
+            pad = width - i_arr.shape[1]
+            ids_parts.append(np.pad(i_arr, ((0, 0), (0, pad)), constant_values=-1))
+            lp_parts.append(np.pad(lp_arr, ((0, 0), (0, pad)), constant_values=-np.inf))
+            mask_parts.append(np.ones(length, bool))
+        else:
+            ids_parts.append(np.full((length, width), -1, np.int64))
+            lp_parts.append(np.full((length, width), -np.inf, np.float32))
+            mask_parts.append(np.zeros(length, bool))
+    return (
+        torch.from_numpy(np.concatenate(ids_parts)).to(device),
+        torch.from_numpy(np.concatenate(lp_parts)).to(device),
+        torch.from_numpy(np.concatenate(mask_parts)).to(device),
+    )
+
+
+def chain_icepop_score_centering_loss(
+    h, positions, weight, targets, logp, actor_logp, advantage, top_ids, top_logq,
+    *, token_weights=None, trainable=None, icepop_low=0.2, icepop_high=5.0,
+    renormalize_q=False, chunk=2048,
+):
+    """Lean O(N * K) IcePop exact score centering loss over captured top-K support using hidden rows + tied head.
+
+    Recovers ``log p_theta(v) = z_v - log Z`` with ``log Z = z_y - logp`` for ``v in top_ids`` so ``[N, V]``
+    full-vocabulary logits are never materialized, then delegates to
+    ``natlang_neuralese.rl.grpo.icepop_exact_score_centering_loss``.
+    """
+    import torch
+    from natlang_neuralese.rl.grpo import icepop_exact_score_centering_loss
+
+    n = int(positions.shape[0])
+    if n == 0:
+        return torch.zeros(0, device=h.device, dtype=torch.float32), {}
+    vocab = int(weight.shape[0])
+    losses = []
+    diag_acc = {'in_band_y': [], 'centering_mass': [], 'y_in_support': []}
+    for a in range(0, n, chunk):
+        b = min(n, a + chunk)
+        rows = h[positions[a:b]].float()
+        t_chunk = targets[a:b]
+        lp_chunk = logp[a:b].float()
+        ids_chunk = top_ids[a:b]
+        safe_ids = ids_chunk.clamp(0, vocab - 1)
+        z_y = (rows * head_rows(weight, t_chunk, trainable)).sum(-1)
+        z_s = torch.einsum('nd,nkd->nk', rows, head_rows(weight, safe_ids, trainable))
+        log_z = z_y - lp_chunk
+        support_lp = z_s - log_z[:, None]
+        adv_chunk = advantage[a:b] if torch.is_tensor(advantage) and advantage.ndim > 0 else advantage
+        tw_chunk = token_weights[a:b] if token_weights is not None else None
+        loss_c, diag_c = icepop_exact_score_centering_loss(
+            None,
+            t_chunk,
+            actor_logp[a:b],
+            ids_chunk,
+            top_logq[a:b],
+            adv_chunk,
+            icepop_low=icepop_low,
+            icepop_high=icepop_high,
+            renormalize_q=renormalize_q,
+            token_weights=tw_chunk,
+            support_log_probs=support_lp,
+            sampled_log_probs=lp_chunk,
+        )
+        losses.append(loss_c)
+        for dk in diag_acc:
+            diag_acc[dk].append(diag_c[dk])
+    return torch.cat(losses), {dk: torch.cat(vs) for dk, vs in diag_acc.items()}
 
 
 def twin_context(context, header, footer, im_end, newline):
@@ -7596,6 +7762,7 @@ def train(args):
         chains, decisions, rewards, spread, dropped_stale, staleness, task_rewards = [], [], [], 0, 0, [], []
         priority_groups, priority_spread = 0, 0
         episode_units = {}   # trained episode -> [sampled tokens, calls, decisions] (loss_scales)
+        episode_groups = {}  # trained episode -> group id (for prompt_mean 1/T_g group weighting)
         episode_advantage = {}
         spread_keys = []     # per group with spread: its trained episodes' keys (spread_data)
         memetic_groups = []
@@ -7648,6 +7815,7 @@ def train(args):
                 stats['calls_too_long_dropped'] += len(episode['rows']) - sum(len(c['segs']) for c in kept)
                 key = len(episode_units)
                 spread_keys[-1].append(key)
+                episode_groups[key] = group
                 episode_advantage[key] = advantage
                 ep_tokens, _ = episode_loss_tokens(kept, include_masked=args.include_masked_in_loss_denom)
                 episode_units[key] = [ep_tokens, sum(len(c['segs']) for c in kept), 0]
@@ -7751,6 +7919,7 @@ def train(args):
             episode_units, args.loss_norm, args.decision_weight, args.decision_unit_cap,
             floor_keys=aux_floor_keys,
             replay_corpus_of=replay_corpus_of if args.aux_episode_unit_floor else None,
+            episode_groups=episode_groups,
         )
         think_renorms = episode_think_renorms(
             chains, think_close, args.rl_think_weight, args.rl_post_think_share,
@@ -8167,12 +8336,72 @@ def train(args):
                                 weight = weight.masked_fill(bad.to(weight.device), 0.)
                                 sums['second_close_masked'] += int(bad.sum())
                         sums['tail_masked'] += int(tail.sum())
-                    chain_loss, pg_weight, thinking, kl_pull = chain_pg_kl_terms(
-                        chain, logp, policy_logp, weight, advantage, token_scale,
-                        think_close=think_close, rl_think_weight=args.rl_think_weight, think_renorms=think_renorms,
-                        ref=ref, row_weight=row_weight, kl_beta=args.kl_beta, kl_estimator=args.kl_estimator,
-                        sums=sums,
+                    chain_topk = (
+                        sampler_topk_rows(chain, logp.device)
+                        if (
+                            getattr(args, 'icepop_score_centering', True)
+                            and chain.get('role') not in (*RATIO_FREE_ROLES, 'teacher')
+                        )
+                        else None
                     )
+                    if chain_topk is not None:
+                        tk_ids, tk_logq, tk_mask = chain_topk
+                        chain_positions = positions.split(counts)[k]
+                        chain_targets = targets.split(counts)[k]
+                        thinking = torch.from_numpy(chain_think_mask(chain, think_close)).to(logp.device)
+                        with torch.no_grad():
+                            think_mult = rl_think_token_multipliers(
+                                chain, thinking, think_close, args.rl_think_weight, think_renorms or {},
+                            )
+                            aux_tw = torch.ones_like(logp, dtype=torch.float32)
+                            if think_mult is not None:
+                                aux_tw = aux_tw * think_mult.to(aux_tw.dtype)
+                            if row_weight is not None:
+                                aux_tw = aux_tw * row_weight.to(aux_tw.dtype)
+                            if args.second_close == 'context' and think_close is not None:
+                                bad_sc = malformed_close_targets(chain, advantage, think_close, second_close_stops)
+                                if bad_sc is not None:
+                                    aux_tw = aux_tw.masked_fill(bad_sc.to(aux_tw.device), 0.)
+                        pg_terms = torch.zeros_like(logp, dtype=torch.float32)
+                        if bool(tk_mask.any()):
+                            adv_tk = advantage[tk_mask] if torch.is_tensor(advantage) and advantage.ndim > 0 else advantage
+                            ic_loss, ic_diag = chain_icepop_score_centering_loss(
+                                h, chain_positions[tk_mask], model.lm_head.weight, chain_targets[tk_mask],
+                                logp[tk_mask], actor[tk_mask], adv_tk, tk_ids[tk_mask], tk_logq[tk_mask],
+                                token_weights=aux_tw[tk_mask],
+                                trainable=head_override(learner.trainable_rows),
+                                icepop_low=float(getattr(args, 'icepop_low', 0.2)),
+                                icepop_high=float(getattr(args, 'icepop_high', 5.0)),
+                            )
+                            pg_terms[tk_mask] = ic_loss
+                            with torch.no_grad():
+                                sums['icepop_centered_tokens'] += int(tk_mask.sum())
+                                sums['icepop_in_band'] += int(ic_diag['in_band_y'].sum())
+                                sums['icepop_centering_mass'] += float(ic_diag['centering_mass'].sum())
+                        if bool((~tk_mask).any()):
+                            nm = ~tk_mask
+                            pg_w_nm = weight[nm] * (think_mult[nm].to(weight.dtype) if think_mult is not None else 1.0)
+                            adv_nm = advantage[nm] if torch.is_tensor(advantage) and advantage.ndim > 0 else advantage
+                            pg_terms[nm] = -(pg_w_nm * adv_nm * policy_logp[nm])
+                        kl_pull = None
+                        if ref is not None:
+                            kl_mask = torch.from_numpy(student_sampled_targets(chain)).to(logp.device)
+                            if row_weight is not None:
+                                kl_mask = kl_mask & (row_weight > 0)
+                            if bool(kl_mask.any()):
+                                d = ref - logp
+                                pg_terms = pg_terms + args.kl_beta * kl_term(d, args.kl_estimator) * kl_mask.to(logp.dtype)
+                                kl_stats(sums, d[kl_mask])
+                                kl_pull = (d.detach() if args.kl_estimator == 'k2' else d.detach().exp() - 1) * kl_mask.to(logp.dtype)
+                        chain_loss = pg_terms.sum() * token_scale
+                        pg_weight = weight if think_mult is None else (weight * think_mult.to(weight.dtype))
+                    else:
+                        chain_loss, pg_weight, thinking, kl_pull = chain_pg_kl_terms(
+                            chain, logp, policy_logp, weight, advantage, token_scale,
+                            think_close=think_close, rl_think_weight=args.rl_think_weight, think_renorms=think_renorms,
+                            ref=ref, row_weight=row_weight, kl_beta=args.kl_beta, kl_estimator=args.kl_estimator,
+                            sums=sums,
+                        )
                     if p_close_rows is not None:
                         with torch.no_grad():
                             chain_targets, chain_p_close = targets.split(counts)[k], p_close_rows.split(counts)[k]
@@ -8999,10 +9228,17 @@ def build_parser():
                    help='importance shaping on JOLT+ guided teacher episodes: luffy = p/(p+0.1) (default, preserves '
                         'gradient on novel insight tokens where pi << mu); tis = legacy min(pi/mu, rho_cap)')
     t.add_argument('--rho-cap', type=float, default=2.0)
-    t.add_argument('--loss-norm', choices=('episode', 'token'), default='episode',
-                   help='episode (default): each trained episode contributes A_i * (mean over its trained units of w * logp), '
-                        'averaged over the step\'s episodes so sum(A_i)=0 cancels cleanly without length bias; token: legacy '
-                        'one sum over all units / all units (1.7x negative length bias because failures are longer)')
+    t.add_argument('--icepop-score-centering', action=argparse.BooleanOptionalAction, default=True,
+                   help='INTELLECT-4 Sec. 3.4.1 lean top-K IcePop exact score centering whenever sampler top-K '
+                        'support logprobs are present on a rollout (default: on; --no-icepop-score-centering opts out)')
+    t.add_argument('--icepop-low', type=float, default=0.2,
+                   help='Lower bound of the IcePop masked importance ratio band (default 0.2)')
+    t.add_argument('--icepop-high', type=float, default=5.0,
+                   help='Upper bound of the IcePop masked importance ratio band (default 5.0)')
+    t.add_argument('--loss-norm', choices=('prompt_mean', 'episode', 'token'), default='prompt_mean',
+                   help='prompt_mean (default, INTELLECT-4): every prompt group contributes 1/G (each token weighted '
+                        'by 1/T_g) so long rambling trajectories never drown out concise wins; episode: each trained '
+                        'episode contributes 1/episodes; token: legacy one sum over all units / all units')
     t.add_argument('--include-masked-in-loss-denom', action='store_true', default=False,
                    help='opt-out to legacy raw segment-length denominator in episode_units and loss_tokens (default False '
                         'counts only active nonzero-weight tokens so masked teacher think / after_end tokens never dilute '

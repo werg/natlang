@@ -3,7 +3,8 @@
 
 Reuses ``TinkerSamplingProxy`` from ``tinker_rl_loop.py`` so ``natlang``, ``natlang evolve``,
 and any OpenAI-compatible client can run our trained Inkling checkpoints on Tinker with full
-tool-calling, thinking, decision scoring, and optional exact token-ID RL capture (``exact_ids``).
+tool-calling, thinking, decision scoring, optional exact token-ID RL capture (``exact_ids``),
+Tier-1 append-only session prefix preservation, and special-token-safe tool-output sanitization.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import signal
 import sys
 import threading
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 for extra in (REPO_ROOT / 'training' / 'neuralese', REPO_ROOT / 'scripts' / 'neuralese_data', REPO_ROOT):
@@ -22,9 +23,136 @@ for extra in (REPO_ROOT / 'training' / 'neuralese', REPO_ROOT / 'scripts' / 'neu
     if s not in sys.path:
         sys.path.insert(0, s)
 
+from natlang_neuralese.serve.append_only_renderer import (
+    AppendOnlySessionRenderer,
+    extract_session_id,
+    sanitize_messages_for_template,
+)
 from score_decision_teacher import load_tinker_api_key, load_tinker_renderer_and_tokenizer
 from tinker_natlang import TINKER_FREE_MODEL, await_tinker_future, close_tinker_client
 from tinker_rl_loop import TinkerSamplingProxy
+
+
+class _AppendOnlyTinkerRenderer:
+    """Wraps a ``tml_renderers`` renderer to enforce strict per-session append-only token prefixes."""
+
+    def __init__(self, inner: Any, session_renderer: AppendOnlySessionRenderer, context_local: threading.local) -> None:
+        self._inner = inner
+        self._session_renderer = session_renderer
+        self._context_local = context_local
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def render_for_completion(self, message_list: Any) -> tuple[Any, Any]:
+        spans, parser = self._inner.render_for_completion(message_list)
+        ctx = getattr(self._context_local, 'render_ctx', None)
+        if not ctx:
+            return spans, parser
+        session_id, messages, tools = ctx
+        if not session_id:
+            return spans, parser
+        try:
+            original_ids = [int(t) for sp in spans for t in getattr(sp, 'tokens', ())]
+        except Exception:
+            return spans, parser
+        if not original_ids:
+            return spans, parser
+        result = self._session_renderer.align_or_extend(
+            session_id,
+            messages,
+            original_ids,
+            tools=tools,
+        )
+        if result.prompt_ids == original_ids:
+            return spans, parser
+        # Replace token IDs while preserving the span object type expected by token_spans_to_tinker_model_input.
+        try:
+            first_span = spans[0]
+            span_cls = type(first_span)
+            rebuilt = [span_cls(tokens=result.prompt_ids)]
+            return rebuilt, parser
+        except Exception:
+            return spans, parser
+
+
+class AppendOnlyTinkerSamplingProxy(TinkerSamplingProxy):
+    """``TinkerSamplingProxy`` extended with session-ID pass-through, special-token-safe
+    sanitization on untrusted user/tool outputs, and live append-only renderer telemetry."""
+
+    def __init__(self, sampling_client: Any, renderer: Any, tokenizer: Any, *args: Any, max_sessions: int = 4096, **kwargs: Any) -> None:
+        self._ctx_local = threading.local()
+        self.session_renderer = AppendOnlySessionRenderer(
+            tokenizer,
+            max_sessions=max_sessions,
+            use_chat_template=False,
+        )
+        wrapped_renderer = _AppendOnlyTinkerRenderer(renderer, self.session_renderer, self._ctx_local)
+        super().__init__(sampling_client, wrapped_renderer, tokenizer, *args, **kwargs)
+
+    def _handle_chat_completion(self, episode_key: str, body: dict[str, Any]) -> dict[str, Any]:
+        header_session_id = getattr(self._ctx_local, 'http_session_id', None)
+        session_id = (
+            header_session_id
+            or extract_session_id(None, body)
+            or (episode_key if episode_key and episode_key != 'default' else None)
+        )
+        raw_messages = body.get('messages') or []
+        sanitized_messages, injection_count = sanitize_messages_for_template(
+            raw_messages,
+            tokenizer=self.tokenizer,
+        )
+        if injection_count > 0:
+            self.session_renderer.record_sanitized_injections(injection_count)
+        sanitized_body = dict(body)
+        sanitized_body['messages'] = sanitized_messages
+        if session_id:
+            sanitized_body.setdefault('session_id', session_id)
+        self._ctx_local.render_ctx = (session_id, sanitized_messages, sanitized_body.get('tools'))
+        try:
+            return super()._handle_chat_completion(episode_key, sanitized_body)
+        finally:
+            self._ctx_local.render_ctx = None
+
+    def start(self, host: str = '127.0.0.1', port: int = 0) -> int:
+        bound_port = super().start(host=host, port=port)
+        server = self._server
+        if server is not None:
+            base_handler_cls = server.RequestHandlerClass
+            proxy_ref = self
+
+            class _SessionAwareHandler(base_handler_cls):  # type: ignore[valid-type,misc]
+                def do_GET(self) -> None:  # noqa: N802
+                    path_only = self.path.split('?')[0].rstrip('/') or '/'
+                    ep_stripped = path_only
+                    if ep_stripped.startswith('/ep/'):
+                        ep_parts = ep_stripped.split('/', 3)
+                        if len(ep_parts) == 4:
+                            ep_stripped = '/' + ep_parts[3]
+                    if ep_stripped in ('/health', '/v1/health'):
+                        _, label = proxy_ref.get_sampling_client()
+                        payload = json.dumps(
+                            {
+                                'status': 'ok',
+                                'model': label,
+                                'context_length': proxy_ref.max_prompt_tokens,
+                                'append_only_renderer': proxy_ref.session_renderer.stats(),
+                            },
+                            ensure_ascii=False,
+                        ).encode('utf-8')
+                        self._send_raw(200, 'application/json', payload)
+                        return
+                    super().do_GET()
+
+                def do_POST(self) -> None:  # noqa: N802
+                    proxy_ref._ctx_local.http_session_id = extract_session_id(self.headers, None)
+                    try:
+                        super().do_POST()
+                    finally:
+                        proxy_ref._ctx_local.http_session_id = None
+
+            server.RequestHandlerClass = _SessionAwareHandler
+        return bound_port
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -73,7 +201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sampling_client = _create_sampling_client()
     renderer, tokenizer = load_tinker_renderer_and_tokenizer(sampling_client, args.base_model)
     label = args.model_label or (args.sampler_path.rsplit('/', 1)[-1] if args.sampler_path else args.base_model)
-    proxy = TinkerSamplingProxy(
+    proxy = AppendOnlyTinkerSamplingProxy(
         sampling_client,
         renderer,
         tokenizer,
@@ -104,6 +232,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 'model': label,
                 'sampler_path': args.sampler_path,
                 'base_model': args.base_model,
+                'append_only_renderer': proxy.session_renderer.stats(),
             },
             sort_keys=True,
         ),

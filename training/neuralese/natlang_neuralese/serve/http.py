@@ -18,6 +18,7 @@ import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .append_only_renderer import extract_session_id
 from .chat import RequestError, arguments_text, extract_image_parts
 from .engine import Engine, GenerationRequest
 from .guidance import Settings
@@ -190,6 +191,12 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                         "position_memory_hits": pm_health["position_memory_hits"],
                         "ffn_lora_active": pm_health["ffn_lora_active"],
                         "position_memory": pm_health,
+                    }
+                session_renderer = getattr(engine, "session_renderer", None)
+                if session_renderer is not None:
+                    payload = {
+                        **payload,
+                        "append_only_renderer": session_renderer.stats(),
                     }
                 return self._json(200, payload)
             if self.path == "/v1/natlang/compile-site/health":
@@ -736,11 +743,13 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 raise RequestError('bad-request', 'x_natlang_require_raw_state_splice must be a boolean')
             messages = body.get("messages") or []
             image_parts = self._check_image_parts(messages)
+            session_id = extract_session_id(self.headers, body)
             request = GenerationRequest(
                 messages=messages, tools=body.get("tools"), tool_grammar=tool_grammar,
                 response_format=response_format,
                 chat_template_kwargs=engine.template_kwargs(body.get('chat_template_kwargs')),
                 images=image_parts or None,
+                session_id=session_id,
                 max_tokens=completion_limit(body),
                 temperature=float(body.get("temperature") or 0.0), top_p=top_p, seed=body.get("seed"),
                 template=body.get("neuralese_template"),

@@ -269,6 +269,45 @@ def ensure_sanity_split(tasks: list[dict[str, Any]], sanity_ratio: float) -> Non
         train_tasks[0]['split'] = 'sanity'
 
 
+def _audit_ingested_tasks(
+    tasks: list[dict[str, Any]],
+    excluded: set[str],
+    *,
+    enabled: bool = True,
+    source_label: str = '',
+) -> list[dict[str, Any]]:
+    """Run static schema/spoiler verifier admission checks on non-holdout ingested tasks."""
+    if not enabled or not tasks:
+        return tasks
+    nd_dir = str(REPO_ROOT / 'scripts' / 'neuralese_data')
+    if nd_dir not in sys.path:
+        sys.path.insert(0, nd_dir)
+    import audit_task_verifiers as atv
+
+    audited: list[dict[str, Any]] = []
+    rejected = 0
+    excl = frozenset(excluded)
+    for row in tasks:
+        if row.get('split') == 'holdout':
+            audited.append(row)
+            continue
+        res = atv.audit_single_task(
+            row,
+            excluded=excl,
+            require_train_split=False,
+            require_verifier=False,
+            run_subprocess_verifiers=False,
+        )
+        if res['admitted']:
+            audited.append(row)
+        else:
+            rejected += 1
+    if rejected:
+        suffix = f' from {source_label}' if source_label else ''
+        print(f'Verifier admission gate rejected {rejected} task(s){suffix}')
+    return audited
+
+
 _LOCAL_OR_MOCK_NETWORK_RE = re.compile(
     r'(?:HTTPServer|http\.server|socketserver|localhost|127\.0\.0\.1|Flask\(|unittest\.mock|'
     r'monkeypatch|responses\.add|respx|pytest_httpserver)',
@@ -661,6 +700,12 @@ def cmd_from_harbor(args: argparse.Namespace) -> int:
         tasks.append(entry)
 
     ensure_sanity_split(tasks, args.sanity_ratio)
+    tasks = _audit_ingested_tasks(
+        tasks,
+        excluded,
+        enabled=bool(getattr(args, 'audit_verifiers', True)),
+        source_label=str(args.out),
+    )
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(tasks, indent=2) + '\n', encoding='utf-8')
@@ -835,6 +880,12 @@ def cmd_from_hf_terminal_lego(args: argparse.Namespace) -> int:
             tasks[-2]['split'] = 'sanity'
 
     ensure_sanity_split(tasks, args.sanity_ratio)
+    tasks = _audit_ingested_tasks(
+        tasks,
+        excluded,
+        enabled=bool(getattr(args, 'audit_verifiers', True)),
+        source_label=str(args.out),
+    )
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(tasks, indent=2) + '\n', encoding='utf-8')
@@ -890,6 +941,12 @@ def cmd_from_jsonl(args: argparse.Namespace) -> int:
             tasks.append(row)
 
     ensure_sanity_split(tasks, args.sanity_ratio)
+    tasks = _audit_ingested_tasks(
+        tasks,
+        excluded,
+        enabled=bool(getattr(args, 'audit_verifiers', True)),
+        source_label=str(args.out),
+    )
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(tasks, indent=2) + '\n', encoding='utf-8')
@@ -919,6 +976,9 @@ def main() -> int:
     p_harbor.add_argument('--manifest', action='append', default=[])
     p_harbor.add_argument('--sanity-ratio', type=float, default=0.1)
     p_harbor.add_argument('--holdout-ratio', type=float, default=0.15)
+    p_harbor.add_argument('--audit-verifiers', action=argparse.BooleanOptionalAction, default=True,
+                          help='Run static verifier/spoiler admission gate on non-holdout ingested tasks '
+                               '(default: on; --no-audit-verifiers opts out)')
     p_harbor.set_defaults(func=cmd_from_harbor)
 
     p_lego = sub.add_parser('from-hf-terminal-lego')
@@ -951,6 +1011,9 @@ def main() -> int:
     p_lego.add_argument('--manifest', action='append', default=[])
     p_lego.add_argument('--sanity-ratio', type=float, default=0.1)
     p_lego.add_argument('--holdout-ratio', type=float, default=0.15)
+    p_lego.add_argument('--audit-verifiers', action=argparse.BooleanOptionalAction, default=True,
+                        help='Run static verifier/spoiler admission gate on non-holdout ingested tasks '
+                             '(default: on; --no-audit-verifiers opts out)')
     p_lego.set_defaults(func=cmd_from_hf_terminal_lego)
 
     p_jsonl = sub.add_parser('from-jsonl')
@@ -960,6 +1023,9 @@ def main() -> int:
     p_jsonl.add_argument('--manifest', action='append', default=[])
     p_jsonl.add_argument('--sanity-ratio', type=float, default=0.1)
     p_jsonl.add_argument('--holdout-ratio', type=float, default=0.15)
+    p_jsonl.add_argument('--audit-verifiers', action=argparse.BooleanOptionalAction, default=True,
+                         help='Run static verifier/spoiler admission gate on non-holdout ingested tasks '
+                              '(default: on; --no-audit-verifiers opts out)')
     p_jsonl.set_defaults(func=cmd_from_jsonl)
 
     args = parser.parse_args()

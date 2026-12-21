@@ -53,3 +53,24 @@ export {
   windowOversizedOutput,
 } from './agent-runner.js';
 export type { ModelRunnerConfig } from './agent-runner.js';
+export {
+  SimulatedEnterpriseToolHost,
+  assertPathOutsideWorkspace,
+  createSimulatedEnterpriseToolHost,
+  normalizeSimulatedServicesConfig,
+} from './simulated-tools.js';
+export type {
+  AuditLogEntry,
+  AuditLogFilter,
+  ListOptions,
+  QueryCriteria,
+  SimulatedEndpointContext,
+  SimulatedEndpointSpec,
+  SimulatedServiceClient,
+  SimulatedServiceKind,
+  SimulatedServiceSpec,
+  SimulatedServicesConfig,
+  SimulatedServicesInput,
+  SimulatedToolsHostOptions,
+  UpdateOptions,
+} from './simulated-tools.js';
