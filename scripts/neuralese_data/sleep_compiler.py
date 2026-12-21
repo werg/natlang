@@ -2796,6 +2796,8 @@ def run_sleep_compile(
             warmstart_dir=hkb_warmstart_dir,
             writer_checkpoint=hkb_writer_checkpoint,
             encoder_device=hkb_encoder_device,
+            domain_filter=domain_root.name,
+            write_opsd_calls=False,
         )
         hkb_entries = int(hkb_summary['counts']['hkb_overlay_entries'])
 

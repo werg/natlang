@@ -346,6 +346,8 @@ def build_evolve_adaptation_artifacts(
     encoder_device: str = 'auto',
     encode_fn: Callable[[str], Any] | None = None,
     writer_identity: str | None = None,
+    domain_filter: str | None = None,
+    write_opsd_calls: bool = True,
 ) -> dict[str, Any]:
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -368,123 +370,134 @@ def build_evolve_adaptation_artifacts(
     # 1. OPSD Privileged Call Twins + Verifier-Guided Repair Rollouts
     seen_calls: set[tuple[str, str, int, bool]] = set()
     seen_repairs: set[tuple[str, str]] = set()
-    with (
-        (out_dir / 'opsd_privileged_calls.jsonl').open('w', encoding='utf-8', newline='\n') as fh_calls,
-        (out_dir / 'opsd_repair_segments.jsonl').open('w', encoding='utf-8', newline='\n') as fh_repairs,
-    ):
-        for rdir in run_dirs:
-            twin_path = Path(rdir) / 'converted' / 'opsd_twins.jsonl'
-            if not twin_path.is_file():
-                twin_path = Path(rdir) / 'opsd_twins.jsonl'
-            if not twin_path.is_file():
-                twin_path = Path(rdir) / 'evolve-opsd-twins.jsonl'
-            for twin in _iter_jsonl(twin_path):
-                if twin.get('split') != 'train' or not twin.get('answers_withheld', False):
-                    counts['dropped_excluded'] += 1
-                    continue
-                task_id = str(twin.get('task_id') or '')
-                source_group = str(twin.get('source_group') or task_id)
-                if _is_excluded_ids((task_id, source_group), excluded):
-                    counts['dropped_excluded'] += 1
-                    continue
-                facts = _sanitize_facts(twin.get('diagnostic_facts') or ())
-                if not facts:
-                    continue
-                fact_texts = [f['text'] for f in facts]
-                failed_id = str(twin.get('failed_attempt_id') or '')
-                retry_id = str(twin.get('verified_retry_attempt_id') or '')
+    opsd_calls_path = out_dir / 'opsd_privileged_calls.jsonl'
+    if not write_opsd_calls and opsd_calls_path.exists():
+        opsd_calls_path.unlink()
+    norm_domain_filter = str(domain_filter).strip() if domain_filter else None
+    fh_calls = opsd_calls_path.open('w', encoding='utf-8', newline='\n') if write_opsd_calls else None
+    try:
+        with (out_dir / 'opsd_repair_segments.jsonl').open('w', encoding='utf-8', newline='\n') as fh_repairs:
+            for rdir in run_dirs:
+                twin_path = Path(rdir) / 'converted' / 'opsd_twins.jsonl'
+                if not twin_path.is_file():
+                    twin_path = Path(rdir) / 'opsd_twins.jsonl'
+                if not twin_path.is_file():
+                    twin_path = Path(rdir) / 'evolve-opsd-twins.jsonl'
+                for twin in _iter_jsonl(twin_path):
+                    if norm_domain_filter:
+                        twin_dom = str(twin.get('domain') or '').strip()
+                        if twin_dom and twin_dom != norm_domain_filter:
+                            continue
+                    if twin.get('split') != 'train' or not twin.get('answers_withheld', False):
+                        counts['dropped_excluded'] += 1
+                        continue
+                    task_id = str(twin.get('task_id') or '')
+                    source_group = str(twin.get('source_group') or task_id)
+                    if _is_excluded_ids((task_id, source_group), excluded):
+                        counts['dropped_excluded'] += 1
+                        continue
+                    facts = _sanitize_facts(twin.get('diagnostic_facts') or ())
+                    if not facts:
+                        continue
+                    fact_texts = [f['text'] for f in facts]
+                    failed_id = str(twin.get('failed_attempt_id') or '')
+                    retry_id = str(twin.get('verified_retry_attempt_id') or '')
 
-                # 1a. Exact-ID student (verified=False) & verified retry (verified=True) calls for opsd_privileged.py
-                for is_verified, key_name, ep_id in (
-                    (False, 'student_turns', failed_id),
-                    (True, 'verified_retry_turns', retry_id),
-                ):
-                    for t in twin.get(key_name) or ():
-                        if bool(t.get('verified', False)) is not is_verified:
-                            # Fail-closed invariant in both directions: failed student turns are NEVER
-                            # verified=True, and unverified retry turns are NEVER emitted as verified=True.
-                            continue
-                        p_ids = t.get('prompt_token_ids')
-                        c_ids = t.get('completion_token_ids')
-                        if not (isinstance(p_ids, list) and p_ids and isinstance(c_ids, list) and c_ids):
-                            continue
-                        tidx = int(t.get('turn_index', 0))
-                        dedup_key = (task_id, ep_id, tidx, is_verified)
-                        if dedup_key in seen_calls:
-                            continue
-                        seen_calls.add(dedup_key)
-                        # Deterministic ~5% source-group-disjoint validation flag for `opsd_privileged.train_t1`.
-                        sg_bucket = int(hashlib.blake2b(source_group.encode('utf-8'), digest_size=2).hexdigest(), 16) % 20
-                        call_row = {
-                            'schema': 'natlang.opsd-call-twin/1',
-                            'source_schema': 'natlang.opsd-evolve-call/1',
-                            'task_id': task_id,
-                            'source_group': source_group,
-                            'domain': twin.get('domain'),
-                            'episode_id': ep_id,
-                            'turn_index': tidx,
-                            'verified': is_verified,
-                            'validation': sg_bucket == 0,
-                            'answers_withheld': True,
-                            'fact_kinds': sorted({f['kind'] for f in facts}),
-                            'facts': fact_texts,
-                            'diagnostic_facts': fact_texts,
-                            'prompt_ids': p_ids,
-                            'completion_ids': c_ids,
-                            'prompt_token_ids': p_ids,
-                            'completion_token_ids': c_ids,
-                        }
-                        fh_calls.write(json.dumps(call_row, ensure_ascii=False) + '\n')
-                        if is_verified:
-                            counts['opsd_verified_retry_exact_calls'] += 1
-                        else:
-                            counts['opsd_failed_exact_calls'] += 1
+                    # 1a. Exact-ID student (verified=False) & verified retry (verified=True) calls for opsd_privileged.py
+                    if fh_calls is not None:
+                        for is_verified, key_name, ep_id in (
+                            (False, 'student_turns', failed_id),
+                            (True, 'verified_retry_turns', retry_id),
+                        ):
+                            for t in twin.get(key_name) or ():
+                                if bool(t.get('verified', False)) is not is_verified:
+                                    # Fail-closed invariant in both directions: failed student turns are NEVER
+                                    # verified=True, and unverified retry turns are NEVER emitted as verified=True.
+                                    continue
+                                p_ids = t.get('prompt_token_ids')
+                                c_ids = t.get('completion_token_ids')
+                                if not (isinstance(p_ids, list) and p_ids and isinstance(c_ids, list) and c_ids):
+                                    continue
+                                tidx = int(t.get('turn_index', 0))
+                                dedup_key = (task_id, ep_id, tidx, is_verified)
+                                if dedup_key in seen_calls:
+                                    continue
+                                seen_calls.add(dedup_key)
+                                # Deterministic ~5% source-group-disjoint validation flag for `opsd_privileged.train_t1`.
+                                sg_bucket = int(hashlib.blake2b(source_group.encode('utf-8'), digest_size=2).hexdigest(), 16) % 20
+                                call_row = {
+                                    'schema': 'natlang.opsd-call-twin/1',
+                                    'source_schema': 'natlang.opsd-evolve-call/1',
+                                    'task_id': task_id,
+                                    'source_group': source_group,
+                                    'domain': twin.get('domain'),
+                                    'episode_id': ep_id,
+                                    'turn_index': tidx,
+                                    'verified': is_verified,
+                                    'validation': sg_bucket == 0,
+                                    'answers_withheld': True,
+                                    'fact_kinds': sorted({f['kind'] for f in facts}),
+                                    'facts': fact_texts,
+                                    'diagnostic_facts': fact_texts,
+                                    'prompt_ids': p_ids,
+                                    'completion_ids': c_ids,
+                                    'prompt_token_ids': p_ids,
+                                    'completion_token_ids': c_ids,
+                                }
+                                fh_calls.write(json.dumps(call_row, ensure_ascii=False) + '\n')
+                                if is_verified:
+                                    counts['opsd_verified_retry_exact_calls'] += 1
+                                else:
+                                    counts['opsd_failed_exact_calls'] += 1
 
-                # 1b. Verifier-guided repair rollout for tinker_segmented_distill.py
-                retry_turns = twin.get('verified_retry_turns') or []
-                if retry_turns and retry_id and (task_id, retry_id) not in seen_repairs:
-                    seen_repairs.add((task_id, retry_id))
-                    diag_block = '\n'.join(f'- [{f["kind"]}] {f["text"]}' for f in facts)
-                    diag_note = (
-                        'Prior attempt failed verification. Non-answer diagnostic feedback:\n'
-                        f'{diag_block}\nUse this diagnosis to avoid repeating the same mistake.'
-                    )
-                    built_turns: list[dict[str, Any]] = []
-                    for rt in retry_turns:
-                        if not rt.get('verified'):
-                            continue
-                        msgs = list(rt.get('prompt') or ())
-                        target = rt.get('target')
-                        if not msgs or not isinstance(target, Mapping):
-                            continue
-                        # Inject non-answer diagnostic context right after leading system message (matching OPSD placement).
-                        insert_idx = 1 if (msgs and msgs[0].get('role') == 'system') else 0
-                        conditioned_msgs = [*msgs[:insert_idx], {'role': 'user', 'content': diag_note}, *msgs[insert_idx:]]
-                        built_turns.append({
-                            'turn_index': int(rt.get('turn_index', len(built_turns))),
-                            'invocation_role': 'root',
-                            'is_decision_score': False,
-                            'truncated': False,
-                            'messages': conditioned_msgs,
-                            'tools': [],
-                            'target': dict(target),
-                        })
-                    if built_turns:
-                        ep_row = {
-                            'schema': 'natlang.rollout/1',
-                            'source_schema': 'natlang.opsd-repair/1',
-                            'episode_id': f'opsd-repair:{retry_id}',
-                            'workflow_id': f"{twin.get('domain', 'domain')}:opsd-repair:{task_id}",
-                            'task_id': task_id,
-                            'source_group': source_group,
-                            'split': 'train',
-                            'passed': True,
-                            'episode_val_score': 1.0,
-                            'answers_withheld': True,
-                            'turns': built_turns,
-                        }
-                        fh_repairs.write(json.dumps(ep_row, ensure_ascii=False) + '\n')
-                        counts['opsd_repair_episodes'] += 1
+                    # 1b. Verifier-guided repair rollout for tinker_segmented_distill.py
+                    retry_turns = twin.get('verified_retry_turns') or []
+                    if retry_turns and retry_id and (task_id, retry_id) not in seen_repairs:
+                        seen_repairs.add((task_id, retry_id))
+                        diag_block = '\n'.join(f'- [{f["kind"]}] {f["text"]}' for f in facts)
+                        diag_note = (
+                            'Prior attempt failed verification. Non-answer diagnostic feedback:\n'
+                            f'{diag_block}\nUse this diagnosis to avoid repeating the same mistake.'
+                        )
+                        built_turns: list[dict[str, Any]] = []
+                        for rt in retry_turns:
+                            if not rt.get('verified'):
+                                continue
+                            msgs = list(rt.get('prompt') or ())
+                            target = rt.get('target')
+                            if not msgs or not isinstance(target, Mapping):
+                                continue
+                            # Inject non-answer diagnostic context right after leading system message (matching OPSD placement).
+                            insert_idx = 1 if (msgs and msgs[0].get('role') == 'system') else 0
+                            conditioned_msgs = [*msgs[:insert_idx], {'role': 'user', 'content': diag_note}, *msgs[insert_idx:]]
+                            built_turns.append({
+                                'turn_index': int(rt.get('turn_index', len(built_turns))),
+                                'invocation_role': 'root',
+                                'is_decision_score': False,
+                                'truncated': False,
+                                'messages': conditioned_msgs,
+                                'tools': [],
+                                'target': dict(target),
+                            })
+                        if built_turns:
+                            ep_row = {
+                                'schema': 'natlang.rollout/1',
+                                'source_schema': 'natlang.opsd-repair/1',
+                                'episode_id': f'opsd-repair:{retry_id}',
+                                'workflow_id': f"{twin.get('domain', 'domain')}:opsd-repair:{task_id}",
+                                'task_id': task_id,
+                                'source_group': source_group,
+                                'split': 'train',
+                                'passed': True,
+                                'episode_val_score': 1.0,
+                                'answers_withheld': True,
+                                'turns': built_turns,
+                            }
+                            fh_repairs.write(json.dumps(ep_row, ensure_ascii=False) + '\n')
+                            counts['opsd_repair_episodes'] += 1
+    finally:
+        if fh_calls is not None:
+            fh_calls.close()
 
     # 2. HKB Dual-View SQLite Overlay + Librarian Curation SFT Rows
     overlay_db = out_dir / 'hkb_overlay.sqlite'

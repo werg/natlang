@@ -386,3 +386,55 @@ def test_restored_split_straddle_guard_and_view_extract(tmp_path: Path):
     assert walked['$.services[0].port'] == 8080
     html = view_extract.HtmlDoc('<div id="main"><span class="port">8080</span></div>')
     assert [n.text() for n in html.select('#main .port')] == ['8080']
+
+
+def test_domain_filter_and_skip_opsd_calls_prevent_hkb_bloat(tmp_path: Path):
+    """Per-domain HKB refresh must filter OPSD twins by domain and remove stale opsd_privileged_calls.jsonl."""
+    run_dir = tmp_path / 'run-multi'
+    conv = run_dir / 'converted'
+    conv.mkdir(parents=True)
+    twins = [
+        {
+            'task_id': 't_swe',
+            'source_group': 'g_swe',
+            'domain': 'software-engineering',
+            'split': 'train',
+            'answers_withheld': True,
+            'failed_attempt_id': 'f_swe',
+            'verified_retry_attempt_id': 'r_swe',
+            'diagnostic_facts': [{'kind': 'attempt_feedback', 'text': 'missing header'}],
+            'student_turns': [{'turn_index': 0, 'verified': False, 'prompt_token_ids': [1], 'completion_token_ids': [2]}],
+            'verified_retry_turns': [{'turn_index': 0, 'verified': True, 'prompt': [{'role': 'user', 'content': 'fix'}], 'target': {'text': 'done'}, 'prompt_token_ids': [1], 'completion_token_ids': [3]}],
+        },
+        {
+            'task_id': 't_ko',
+            'source_group': 'g_ko',
+            'domain': 'knowledge-operations',
+            'split': 'train',
+            'answers_withheld': True,
+            'failed_attempt_id': 'f_ko',
+            'verified_retry_attempt_id': 'r_ko',
+            'diagnostic_facts': [{'kind': 'attempt_feedback', 'text': 'bad invoice total'}],
+            'student_turns': [{'turn_index': 0, 'verified': False, 'prompt_token_ids': [4], 'completion_token_ids': [5]}],
+            'verified_retry_turns': [{'turn_index': 0, 'verified': True, 'prompt': [{'role': 'user', 'content': 'reconcile'}], 'target': {'text': 'ok'}, 'prompt_token_ids': [4], 'completion_token_ids': [6]}],
+        },
+    ]
+    (conv / 'opsd_twins.jsonl').write_text(''.join(json.dumps(t) + '\n' for t in twins), encoding='utf-8')
+    out_dir = tmp_path / 'out-ko'
+    out_dir.mkdir()
+    stale = out_dir / 'opsd_privileged_calls.jsonl'
+    stale.write_text('{"stale": true}\n', encoding='utf-8')
+
+    summary = build_evolve_adaptation_artifacts(
+        run_dirs=[run_dir],
+        out_dir=out_dir,
+        test_trigram_encoder=True,
+        domain_filter='knowledge-operations',
+        write_opsd_calls=False,
+    )
+    assert not stale.exists()
+    assert summary['counts']['opsd_failed_exact_calls'] == 0
+    assert summary['counts']['opsd_verified_retry_exact_calls'] == 0
+    assert summary['counts']['opsd_repair_episodes'] == 1
+    repairs = [json.loads(l) for l in (out_dir / 'opsd_repair_segments.jsonl').read_text().splitlines() if l.strip()]
+    assert [r['task_id'] for r in repairs] == ['t_ko']
