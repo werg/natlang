@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import copy
+import gzip
 import json
 import os
 from pathlib import Path
@@ -71,11 +72,25 @@ from tinker_natlang import (  # noqa: E402
 def _iter_jsonl(path: Path):
     if not path.is_file():
         return
-    with path.open('r', encoding='utf-8', newline='\n') as fh:
+    opener = gzip.open if path.suffix == '.gz' else path.open
+    with opener(path, 'rt', encoding='utf-8', newline='\n') as fh:
         for line in fh:
             s = line.strip()
             if s:
                 yield json.loads(s)
+
+
+def _extract_prompt_and_target(turn: Mapping[str, Any]) -> tuple[list[Any], dict[str, Any]] | None:
+    raw_msgs = turn.get('messages')
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        return None
+    tgt = _extract_target_message(turn)
+    if tgt is not None:
+        return raw_msgs, tgt
+    last = raw_msgs[-1]
+    if len(raw_msgs) >= 2 and isinstance(last, Mapping) and str(last.get('role') or '').lower() == 'assistant':
+        return raw_msgs[:-1], copy.deepcopy(dict(last))
+    return None
 
 
 def _extract_target_message(turn: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -125,10 +140,10 @@ def render_student_turn_ids(
             ):
                 return p_ids, c_ids
 
-    raw_msgs = turn.get('messages')
-    tgt = _extract_target_message(turn)
-    if not isinstance(raw_msgs, list) or not raw_msgs or tgt is None:
+    pt = _extract_prompt_and_target(turn)
+    if pt is None:
         return None
+    raw_msgs, tgt = pt
     msgs = [_normalize_student_message(m) for m in raw_msgs if isinstance(m, Mapping)]
     tgt_norm = _normalize_student_message(tgt)
     if not msgs:
@@ -185,10 +200,10 @@ def render_teacher_turn_ids(
     teacher_renderer: Any | None = None,
 ) -> tuple[list[int], list[int]] | None:
     """Render ``(teacher_prompt_ids, teacher_completion_ids)`` for Tinker prompt-logprob scoring."""
-    raw_msgs = turn.get('messages')
-    tgt = _extract_target_message(turn)
-    if not isinstance(raw_msgs, list) or not raw_msgs or tgt is None:
+    pt = _extract_prompt_and_target(turn)
+    if pt is None:
         return None
+    raw_msgs, tgt = pt
     tools = turn.get('tools') if isinstance(turn.get('tools'), list) and turn.get('tools') else None
 
     if teacher_renderer is not None:
@@ -674,10 +689,25 @@ def score_jsonl_to_sidecar(
                 sampling_client = sc.create_sampling_client(model_path=str(sampler_path))
             else:
                 sampling_client = sc.create_sampling_client(base_model=teacher_label)
+            if hasattr(sampling_client, 'result') and not hasattr(sampling_client, 'sample'):
+                sampling_client = sampling_client.result()
+            elif hasattr(sampling_client, 'result') and callable(getattr(sampling_client, 'result')):
+                try:
+                    sampling_client = sampling_client.result()
+                except Exception:
+                    pass
         if teacher_tokenizer is None:
+            resolved_model = teacher_label
+            if hasattr(sampling_client, 'get_base_model'):
+                try:
+                    bm = sampling_client.get_base_model()
+                    if bm:
+                        resolved_model = str(bm)
+                except Exception:
+                    pass
             teacher_renderer, teacher_tokenizer = load_tinker_renderer_and_tokenizer(
                 sampling_client,
-                model_name=teacher_label,
+                model_name=resolved_model,
             )
 
         enriched, sidecar_entries, stats = score_episodes_with_tinker_topk(
