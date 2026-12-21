@@ -481,6 +481,7 @@ def load_tinker_api_key(key_file: str | os.PathLike[str] | None = None) -> str:
         if env_key:
             return env_key
         candidates.extend([
+            Path.home() / '.config' / 'natlang' / 'tinker_api_key',
             Path.home() / 'tinker',
             Path.home() / '.tinker',
             Path.home() / '.config' / 'tinker' / 'api_key',

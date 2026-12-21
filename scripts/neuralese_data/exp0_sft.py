@@ -76,6 +76,17 @@ from natlang_neuralese.train.lfm3_learner import (
 )
 # One implementation for every learner (grpo, exp0_sft, program tune).
 from natlang_neuralese.train.reply_format import SECOND_CLOSE_STOPS, second_close_mask
+from natlang_neuralese.distill.tinker_topk import (
+    DEFAULT_KL_MODE as TINKER_TOPK_DEFAULT_MODE,
+    DEFAULT_KL_TEMP as TINKER_TOPK_DEFAULT_TEMP,
+    DEFAULT_KL_WEIGHT as TINKER_TOPK_DEFAULT_KL_WEIGHT,
+    VALID_KL_MODES as TINKER_TOPK_VALID_MODES,
+    chunked_sparse_topk_loss,
+    collate_chain_batch_topk,
+    load_topk_sidecar,
+    token_ids_sha256,
+    unpack_aligned_topk,
+)
 
 MAX_LEN = 32000
 
@@ -114,8 +125,11 @@ def chains_of(episodes, max_len=MAX_LEN):
     chains = []
     preserve_decision_passthrough = decision_passthrough_enabled()
     for episode in episodes:
+        ep_on_policy = bool(episode.get('on_policy_only', False))
         by_invocation = collections.defaultdict(list)
         for row in episode['rows']:
+            if ep_on_policy and 'on_policy_only' not in row:
+                row = {**row, 'on_policy_only': True}
             by_invocation[row['invocation']].append(row)
         for rows in by_invocation.values():
             rows.sort(key=lambda row: row['index'])
@@ -693,10 +707,108 @@ def resolve_token_override_lr_scale(requested, chains, override_ids, *, default=
     return float(default), counts, False
 
 
+def _segment_on_policy_mass(length, row):
+    raw_topk = row.get('teacher_topk')
+    if raw_topk is None:
+        return 0.0
+    unpacked = unpack_aligned_topk(raw_topk)
+    if unpacked.num_aligned == 0:
+        return 0.0
+    pos = unpacked.positions
+    pos = pos[(pos >= 0) & (pos < int(length))]
+    if not len(pos):
+        return 0.0
+    if 'weight' in row:
+        return float(np.asarray(row['weight'], dtype=np.float32)[pos].sum())
+    return float(len(pos))
+
+
 def chain_mass(chain):
     if chain.get('decision_objective'):
         return DECISION_MASS + chain.get('decision_reasoning', 0)
-    return float(sum(row['weight'].sum() if 'weight' in row else length for _, length, row in chain['segs']))
+    chain_on_pol = bool(chain.get('on_policy_only', False))
+    total = 0.0
+    for _, length, row in chain['segs']:
+        if bool(row.get('on_policy_only', chain_on_pol)):
+            total += _segment_on_policy_mass(length, row)
+        else:
+            total += float(row['weight'].sum() if 'weight' in row else length)
+    return float(total)
+
+
+def chains_have_tinker_topk(chains):
+    """Return True if any chain/segment carries aligned ``teacher_topk`` targets or ``on_policy_only`` flags."""
+    for chain in chains:
+        if chain.get('on_policy_only'):
+            return True
+        for _, _, row in chain.get('segs') or ():
+            if row.get('teacher_topk') is not None or row.get('on_policy_only'):
+                return True
+    return False
+
+
+def attach_tinker_topk_sidecar(chains, sidecar_path):
+    """Attach aligned ``teacher_topk`` (and ``on_policy_only``) entries from a sidecar onto chain segments in place."""
+    entries = load_topk_sidecar(sidecar_path)
+    by_pair = {}
+    by_sample = {}
+    by_meta = {}
+    for entry in entries:
+        if entry.get('teacher_topk') is None and not entry.get('on_policy_only'):
+            continue
+        p_sha = entry.get('prompt_sha256')
+        s_sha = entry.get('sample_sha256')
+        seq_len = int(entry.get('seq_len') or 0)
+        if p_sha and s_sha:
+            by_pair[(str(p_sha), str(s_sha))] = entry
+        if s_sha and seq_len > 0:
+            by_sample.setdefault((str(s_sha), seq_len), entry)
+        task_id = entry.get('task_id')
+        if task_id is not None and seq_len > 0:
+            inv = str(entry.get('invocation') or 'root')
+            idx = int(entry.get('index', 0))
+            by_meta.setdefault((str(task_id), inv, idx, seq_len), entry)
+
+    total_segs = 0
+    matched_segs = 0
+    aligned_tokens = 0
+    on_policy_segs = 0
+    for chain in chains:
+        ids = chain.get('ids')
+        task_id = chain.get('task')
+        for start, length, row in chain.get('segs') or ():
+            total_segs += 1
+            sample = row.get('sample')
+            if sample is None:
+                continue
+            seg_len = int(length)
+            s_sha = token_ids_sha256(sample)
+            p_sha = token_ids_sha256(ids[:int(start)]) if ids is not None else None
+            hit = by_pair.get((p_sha, s_sha)) if p_sha else None
+            if hit is None:
+                hit = by_sample.get((s_sha, seg_len))
+            if hit is None and task_id is not None:
+                inv = str(row.get('invocation') or 'root')
+                idx = int(row.get('index', 0))
+                hit = by_meta.get((str(task_id), inv, idx, seg_len))
+            if hit is None:
+                continue
+            if hit.get('teacher_topk') is not None:
+                row['teacher_topk'] = hit['teacher_topk']
+                unpacked = unpack_aligned_topk(hit['teacher_topk'])
+                aligned_tokens += unpacked.num_aligned
+            if hit.get('on_policy_only'):
+                row['on_policy_only'] = True
+                on_policy_segs += 1
+            matched_segs += 1
+    return {
+        'sidecar': str(sidecar_path),
+        'entries': len(entries),
+        'total_segments': total_segs,
+        'matched_segments': matched_segs,
+        'aligned_tokens': aligned_tokens,
+        'on_policy_segments': on_policy_segs,
+    }
 
 
 # The decision objective (``--no-decision-objective`` opts out; plans/semantic-fp/05 O3). A decision readout (natlang
@@ -1174,7 +1286,7 @@ def prefix_tree_settings(args):
 
 def step_backward(model, forward, chains, denominator, pack_tokens, activation_gb, share_prefix_tokens, fast=True,
                   mark=None, passthrough=True, mode='levels', tree_batch_tokens=None, retained_gb=None, student_top_p=1.,
-                  ambient=None):
+                  ambient=None, tinker_topk=None):
     """Forward and backward of one optimizer step's chains, the loss sum(weight * nll) / ``denominator``. Prefixes of at
     least ``share_prefix_tokens`` tokens that several chains share are computed once and every batch is packed into
     varlen rows of ``pack_tokens`` (`lfm3_fast_train.run_prefix_tree` in ``mode``, exact gradients); 0: every chain
@@ -1185,16 +1297,140 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
     ``ambient`` (a Temperature Matching step, ``ambient_teacher_rows``): {'temperature', 'head' (the teacher's output
     weight), 'rows' {chain index: teacher hidden rows of its targets}}; the loss is then sum(weight * ``tm_ce``) /
     ``denominator`` instead, and ``ambient['kl']`` collects sum(weight * KL) (telemetry).
+    ``tinker_topk`` (sparse top-K logit distillation): {'kl_weight', 'ce_weight', 'temperature', 'mode'}; when any
+    segment in a microbatch carries aligned ``teacher_topk`` or ``on_policy_only=True``, applies
+    ``chunked_sparse_topk_loss`` (pure KL with zero hard CE on ``on_policy_only`` failure chains) and accumulates
+    ``kl_loss``, ``kl_weight_mass``, ``aligned_tokens``, and ``on_policy_tokens`` telemetry.
     Returns (sum of the weighted loss, tokens computed)."""
     mark = mark or (lambda name, since: time.time())
     device = model.lm_head.weight.device
     use_static = lfm3_fast_train._use_static_buckets(model, device.type, None)
     total_nll_acc = torch.zeros((), dtype=torch.float32, device=device)
     ambient_acc = {}
+    topk_acc = {}
 
     def loss_of(h, positions, targets, weights, indices, sampled, pos_np=None):
-        mask = law_mask([chains[index] for index in indices], model.lm_head.weight.shape[0])
+        batch_chains = [chains[index] for index in indices]
+        vocab_size = int(model.lm_head.weight.shape[0])
+        mask = law_mask(batch_chains, vocab_size)
         orig_m = int(positions.shape[0])
+        topk_batch = (
+            collate_chain_batch_topk(batch_chains, device, vocab_size)
+            if tinker_topk is not None
+            else None
+        )
+        if topk_batch is not None:
+            topk_ids, topk_lps, topk_mask, on_pol_mask = topk_batch
+            if ambient is None:
+                if use_static:
+                    positions, targets, weights, sampled, _, orig_m = lfm3_fast_train.pad_head_batch(
+                        positions, targets, weights, sampled,
+                    )
+                    pad_n = int(positions.shape[0]) - orig_m
+                    if pad_n > 0:
+                        k_w = int(topk_ids.shape[1])
+                        topk_ids = torch.cat([topk_ids, torch.zeros((pad_n, k_w), dtype=torch.long, device=device)], dim=0)
+                        topk_lps = torch.cat([topk_lps, torch.full((pad_n, k_w), float('-inf'), dtype=torch.float32, device=device)], dim=0)
+                        topk_mask = torch.cat([topk_mask, torch.zeros((pad_n, k_w), dtype=torch.bool, device=device)], dim=0)
+                        on_pol_mask = torch.cat([on_pol_mask, torch.zeros((pad_n,), dtype=torch.bool, device=device)], dim=0)
+                inv_pos = None
+                if device.type == 'tpu' and pos_np is not None:
+                    inv_cpu = lfm3_fast_train.build_gather_inverse(
+                        pos_np, int(h.shape[0]), padded_len=int(positions.shape[0]), orig_len=orig_m,
+                    )
+                    inv_pos = None if inv_cpu is None else inv_cpu.to(device)
+                h_rows = (
+                    lfm3_fast_train.gather_rows(h, positions, inv_pos)
+                    if inv_pos is not None
+                    else h.index_select(0, positions)
+                )
+                distill_loss, kl_det, _ce_det, aligned_det = chunked_sparse_topk_loss(
+                    h_rows,
+                    model.lm_head.weight,
+                    targets,
+                    topk_ids,
+                    topk_lps,
+                    topk_mask,
+                    on_policy_only=on_pol_mask,
+                    kl_weight=float(tinker_topk.get('kl_weight', TINKER_TOPK_DEFAULT_KL_WEIGHT)),
+                    ce_weight=tinker_topk.get('ce_weight'),
+                    temperature=float(tinker_topk.get('temperature', TINKER_TOPK_DEFAULT_TEMP)),
+                    mode=str(tinker_topk.get('mode', TINKER_TOPK_DEFAULT_MODE)),
+                    trainable_rows=getattr(model, '_lfm3_trainable_rows', None),
+                    mask=mask,
+                )
+                pos_w = weights > 0
+                al_active = aligned_det & pos_w
+                topk_acc['kl_loss'] = topk_acc.get('kl_loss', torch.zeros((), dtype=torch.float32, device=device)) + (
+                    kl_det * weights * aligned_det.float()
+                ).sum()
+                topk_acc['kl_weight_mass'] = topk_acc.get('kl_weight_mass', torch.zeros((), dtype=torch.float32, device=device)) + (
+                    weights * aligned_det.float()
+                ).sum()
+                topk_acc['aligned_tokens'] = topk_acc.get('aligned_tokens', torch.zeros((), dtype=torch.long, device=device)) + al_active.sum()
+                topk_acc['on_policy_tokens'] = topk_acc.get('on_policy_tokens', torch.zeros((), dtype=torch.long, device=device)) + (al_active & on_pol_mask).sum()
+                return distill_loss * weights
+
+            teacher = torch.cat([ambient['rows'][index] for index in indices])
+            if use_static:
+                positions, targets, weights, sampled, teacher, orig_m = lfm3_fast_train.pad_head_batch(
+                    positions, targets, weights, sampled, extra_rows=teacher,
+                )
+                pad_n = int(positions.shape[0]) - orig_m
+                if pad_n > 0:
+                    k_w = int(topk_ids.shape[1])
+                    topk_ids = torch.cat([topk_ids, torch.zeros((pad_n, k_w), dtype=torch.long, device=device)], dim=0)
+                    topk_lps = torch.cat([topk_lps, torch.full((pad_n, k_w), float('-inf'), dtype=torch.float32, device=device)], dim=0)
+                    topk_mask = torch.cat([topk_mask, torch.zeros((pad_n, k_w), dtype=torch.bool, device=device)], dim=0)
+                    on_pol_mask = torch.cat([on_pol_mask, torch.zeros((pad_n,), dtype=torch.bool, device=device)], dim=0)
+            inv_pos = None
+            if device.type == 'tpu' and pos_np is not None:
+                inv_cpu = lfm3_fast_train.build_gather_inverse(
+                    pos_np, int(h.shape[0]), padded_len=int(positions.shape[0]), orig_len=orig_m,
+                )
+                inv_pos = None if inv_cpu is None else inv_cpu.to(device)
+            h_rows = lfm3_fast_train.gather_rows(h, positions, inv_pos) if inv_pos is not None else h.index_select(0, positions)
+            distill_loss, kl_det, _ce_det, aligned_det = chunked_sparse_topk_loss(
+                h_rows,
+                model.lm_head.weight,
+                targets,
+                topk_ids,
+                topk_lps,
+                topk_mask,
+                on_policy_only=on_pol_mask,
+                kl_weight=float(tinker_topk.get('kl_weight', TINKER_TOPK_DEFAULT_KL_WEIGHT)),
+                ce_weight=tinker_topk.get('ce_weight'),
+                temperature=float(tinker_topk.get('temperature', TINKER_TOPK_DEFAULT_TEMP)),
+                mode=str(tinker_topk.get('mode', TINKER_TOPK_DEFAULT_MODE)),
+                trainable_rows=getattr(model, '_lfm3_trainable_rows', None),
+                mask=mask,
+            )
+            pos_w = weights > 0
+            al_active = aligned_det & pos_w
+            topk_acc['kl_loss'] = topk_acc.get('kl_loss', torch.zeros((), dtype=torch.float32, device=device)) + (
+                kl_det * weights * aligned_det.float()
+            ).sum()
+            topk_acc['kl_weight_mass'] = topk_acc.get('kl_weight_mass', torch.zeros((), dtype=torch.float32, device=device)) + (
+                weights * aligned_det.float()
+            ).sum()
+            topk_acc['aligned_tokens'] = topk_acc.get('aligned_tokens', torch.zeros((), dtype=torch.long, device=device)) + al_active.sum()
+            topk_acc['on_policy_tokens'] = topk_acc.get('on_policy_tokens', torch.zeros((), dtype=torch.long, device=device)) + (al_active & on_pol_mask).sum()
+            ce, entropy = tm_ce(
+                model.lm_head.weight, h_rows, teacher,
+                ambient['head'], ambient['temperature'],
+                trainable_rows=getattr(model, '_lfm3_trainable_rows', None),
+                teacher_trainable_rows=ambient.get('teacher_trainable_rows'), mask=mask,
+            )
+            non_on_pol_w = weights * (~on_pol_mask).float()
+            ambient_acc['kl'] = ambient_acc.get('kl', torch.zeros((), dtype=torch.float32, device=device)) + ((ce.detach() - entropy) * non_on_pol_w).sum()
+            ambient_acc['tm_nll'] = ambient_acc.get('tm_nll', torch.zeros((), dtype=torch.float32, device=device)) + (ce.detach() * non_on_pol_w).sum()
+            sft_loss = distill_loss * weights
+            if ambient.get('mode') == 'additive':
+                ambient_acc['sft_nll'] = ambient_acc.get('sft_nll', torch.zeros((), dtype=torch.float32, device=device)) + sft_loss.detach().sum()
+                tm_weight = float(ambient.get('weight', 1.0))
+                return sft_loss + (tm_weight * ce * non_on_pol_w)
+            return torch.where(on_pol_mask, sft_loss, ce * weights)
+
         if ambient is None:
             if use_static:
                 positions, targets, weights, sampled, _, orig_m = lfm3_fast_train.pad_head_batch(
@@ -1250,6 +1486,9 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
         if ambient is not None:
             for k, v in ambient_acc.items():
                 ambient[k] = ambient.get(k, 0.) + float(v.item())
+        if tinker_topk is not None:
+            for k, v in topk_acc.items():
+                tinker_topk[k] = tinker_topk.get(k, 0.) + (int(v.item()) if v.dtype == torch.long else float(v.item()))
         return float(total_nll_acc.item()), sum(len(chain['ids']) for chain in chains)
     nodes = step_tree(chains, share_prefix_tokens)
     cuda_ids = {}
@@ -1294,6 +1533,9 @@ def step_backward(model, forward, chains, denominator, pack_tokens, activation_g
     if ambient is not None:
         for k, v in ambient_acc.items():
             ambient[k] = ambient.get(k, 0.) + float(v.item())
+    if tinker_topk is not None:
+        for k, v in topk_acc.items():
+            tinker_topk[k] = tinker_topk.get(k, 0.) + (int(v.item()) if v.dtype == torch.long else float(v.item()))
     return float(total_nll_acc.item()), lfm3_fast_train.tree_tokens(nodes, [tokens(i, 0) for i in range(len(chains))])
 
 
@@ -1502,6 +1744,37 @@ def train(args):
         episodes = [item[-1] for task in sorted(by_task) for item in sorted(by_task[task], key=lambda x: x[:3])[:args.max_per_task]]
     bundle = load_chain_bundle(args.chains) if args.chains else {}
     chains = bundle['chains'] if args.chains else chains_of(episodes)
+    sidecar_path = getattr(args, 'tinker_topk_sidecar', None)
+    if sidecar_path:
+        sidecar_report = attach_tinker_topk_sidecar(chains, sidecar_path)
+        print(json.dumps({'event': 'tinker_topk_sidecar_attached', **sidecar_report}), flush=True)
+    has_topk_targets = chains_have_tinker_topk(chains)
+    raw_topk_kl_weight = getattr(args, 'tinker_topk_kl_weight', None)
+    topk_temp = float(getattr(args, 'tinker_topk_temp', TINKER_TOPK_DEFAULT_TEMP))
+    topk_mode = str(getattr(args, 'tinker_topk_mode', TINKER_TOPK_DEFAULT_MODE))
+    topk_ce_weight = getattr(args, 'tinker_topk_ce_weight', None)
+    if topk_temp <= 0.0:
+        raise SystemExit('--tinker-topk-temp must be > 0')
+    if topk_mode not in TINKER_TOPK_VALID_MODES:
+        raise SystemExit(f'--tinker-topk-mode must be one of {TINKER_TOPK_VALID_MODES}')
+    if has_topk_targets:
+        eff_topk_kl_weight = TINKER_TOPK_DEFAULT_KL_WEIGHT if raw_topk_kl_weight is None else float(raw_topk_kl_weight)
+        if not 0.0 <= eff_topk_kl_weight <= 1.0:
+            raise SystemExit('--tinker-topk-kl-weight must be in [0, 1]')
+        tinker_topk_cfg = (
+            {
+                'kl_weight': eff_topk_kl_weight,
+                'ce_weight': None if topk_ce_weight is None else float(topk_ce_weight),
+                'temperature': topk_temp,
+                'mode': topk_mode,
+            }
+            if eff_topk_kl_weight > 0.0
+            else None
+        )
+        if tinker_topk_cfg is not None:
+            print(json.dumps({'event': 'tinker_topk_distill_enabled', **tinker_topk_cfg}), flush=True)
+    else:
+        tinker_topk_cfg = None
     loss_tokens = sum(length for c in chains for _, length, _ in c['segs'])
     val_sets = {Path(path).stem: load_chains(path) for path in args.val_chains}
     student_top_p = args.student_top_p
@@ -1817,6 +2090,7 @@ def train(args):
                 compiler_hook.restore_rng(compiler_entry_rng)
             ambient, decided = None, (0., 0, {'decisions': 0, 'ce': 0., 'margin': 0., 'brier': 0., 'correct': 0,
                                               'reasoning_tokens': 0, 'reasoning_nll': 0.})
+            topk_step = dict(tinker_topk_cfg) if tinker_topk_cfg is not None else None
             if step_decisions:
                 decided = decision_backward(
                     model, forward, step_decisions, denominator, cur_pack_tokens, cur_act_gib,
@@ -1827,7 +2101,7 @@ def train(args):
                     brier_weight=getattr(args, 'decision_brier_weight', 0.10),
                 )
             if not step_chains:
-                return decided[0], decided[1], ambient, decided[2]
+                return decided[0], decided[1], ambient, decided[2], topk_step
             active_chains = step_chains
             compiled_nll, compiled_toks = 0.0, 0
             if compiler_hook is not None:
@@ -1867,17 +2141,19 @@ def train(args):
                                'teacher_trainable_rows': ref_rows, 'rows': rows,
                                'mode': ambient_mode,
                                'weight': (1.0 / args.ambient_p_clean) if ambient_mode == 'additive' else 1.0}
+                use_fast_step = not bool(getattr(args, 'stock_model', False))
+                step_forward = forward if use_fast_step else hidden
                 total_nll_val, computed_val = step_backward(
-                    model, forward, active_chains, denominator, cur_pack_tokens, cur_act_gib, share_prefix_tokens,
-                    fast=True, mark=mark, passthrough=not args.no_neuralese_passthrough, mode=tree_mode,
+                    model, step_forward, active_chains, denominator, cur_pack_tokens, cur_act_gib, share_prefix_tokens,
+                    fast=use_fast_step, mark=mark, passthrough=not args.no_neuralese_passthrough, mode=tree_mode,
                     tree_batch_tokens=args.tree_batch_tokens, retained_gb=args.prefix_retained_gb,
-                    student_top_p=student_top_p, ambient=ambient,
+                    student_top_p=student_top_p, ambient=ambient, tinker_topk=topk_step,
                 )
             if ambient is not None:
                 ambient['decision_nll'] = decided[0] + compiled_nll      # the additive log line adds it to the SFT part
-            return total_nll_val + compiled_nll + decided[0], computed_val + compiled_toks + decided[1], ambient, decided[2]
+            return total_nll_val + compiled_nll + decided[0], computed_val + compiled_toks + decided[1], ambient, decided[2], topk_step
 
-        total_nll, computed, ambient, decided = run_step_with_oom_retry(
+        total_nll, computed, ambient, decided, topk_step = run_step_with_oom_retry(
             run_step_body, learner, oom_plan, on_retry=_on_oom_retry,
         )
         forward_tokens += computed
@@ -1909,12 +2185,22 @@ def train(args):
             logged_loss = total_nll / denominator
             loss_kind = 'tm'
             ambient_fields = {'tm_kl': ambient.get('kl', 0.) / max(1e-9, chain_denom)}
+        topk_fields = {}
+        if topk_step is not None:
+            aligned_cnt = int(topk_step.get('aligned_tokens', 0))
+            kl_mass = float(topk_step.get('kl_weight_mass', 0.0))
+            topk_fields['topk_aligned_tokens'] = aligned_cnt
+            topk_fields['topk_kl_loss'] = float(topk_step.get('kl_loss', 0.0)) / max(1e-9, kl_mass) if kl_mass > 0.0 else 0.0
+            on_pol_cnt = int(topk_step.get('on_policy_tokens', 0))
+            if on_pol_cnt > 0:
+                topk_fields['topk_on_policy_tokens'] = on_pol_cnt
         record = {'step': completed_step, 'of': total, 'loss': logged_loss, 'lr': args.lr * scale,
                   'marker_lr_scale': float(args.row_lr_scale),
                   'token_override_lr_scale': float(token_override_lr_scale),
                   'grad_norm': norm, 'family_grad_norms': fam_grads,
                   'loss_kind': loss_kind,
                   **ambient_fields,
+                  **topk_fields,
                   **({'decisions': decided['decisions'], 'decision_ce': decided['ce'] / decided['decisions'],
                       'decision_accuracy': decided['correct'] / decided['decisions'],
                       'decision_loss_share': DECISION_MASS * decided['ce'] / max(1e-9, total_nll)}
@@ -2344,6 +2630,19 @@ def build_arg_parser():
                         "pass 10.0 to opt out into legacy coupled scaling)")
     p.add_argument('--no-fp8-base', action='store_true', help='disable Blackwell FP8 frozen-base GEMMs (BF16 base opt-out)')
     p.add_argument('--no-compile', action='store_true', help='disable torch.compile on fast layers')
+    p.add_argument('--stock-model', action='store_true', help='use stock HF forward instead of lfm3_fast_train')
+    p.add_argument('--tinker-topk-sidecar', default=None,
+                   help='Aligned Tinker sparse top-K sidecar (.jsonl or .pkl) written by score_tinker_topk_distill.py')
+    p.add_argument('--tinker-topk-kl-weight', type=float, default=None,
+                   help='Weight on sparse top-K KL loss at aligned positions (default 0.7 automatically whenever '
+                        'chains or sidecar carry teacher_topk targets; 0.0 opts out)')
+    p.add_argument('--tinker-topk-ce-weight', type=float, default=None,
+                   help='Optional explicit hard-CE weight on aligned passing positions (default: 1.0 - kl_weight; '
+                        'always forced to 0.0 on on_policy_only failure chains)')
+    p.add_argument('--tinker-topk-temp', type=float, default=TINKER_TOPK_DEFAULT_TEMP,
+                   help='Temperature for sparse top-K KL distillation (default 1.0)')
+    p.add_argument('--tinker-topk-mode', choices=TINKER_TOPK_VALID_MODES, default=TINKER_TOPK_DEFAULT_MODE,
+                   help='Divergence for sparse top-K KL distillation: forward (default), reverse, or jsd')
     p.add_argument('--resume', action='store_true', help='resume from --state-dir (default OUT_DIR/learner-state)')
     p.add_argument('--state-dir', help='resumable learner state directory (default OUT_DIR/learner-state)')
     p.add_argument('--state-save-minutes', type=float, default=15.,

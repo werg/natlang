@@ -243,6 +243,8 @@ _SLIM_TURN_KEYS = (
     'output',
     'truncated',
     'verified',
+    'teacher_topk',
+    'on_policy_only',
 )
 
 
@@ -979,6 +981,8 @@ def export_lora_factors_to_weight_release(
             '.package_train_episodes.jsonl.tmp',
             'chains_train.pkl',
             'chains_train.pkl.tmp',
+            'teacher_topk_sidecar.jsonl',
+            '.teacher_topk_sidecar.jsonl.tmp',
         ):
             target = wdir / fname
             if target.is_file():
@@ -2069,6 +2073,68 @@ def _has_fresh_weights(
     return True, 0
 
 
+def _resolve_tinker_topk_config(
+    *,
+    enabled: bool,
+    sampler_override: str | None = None,
+    key_file: str | Path | None = None,
+    has_custom_scorer: bool = False,
+) -> dict[str, Any]:
+    """Resolve whether Tinker top-K distillation pre-scoring is active for this sleep pass."""
+    from score_decision_teacher import TINKER_FREE_MODEL, load_tinker_api_key
+
+    if not enabled:
+        return {'enabled': False, 'reason': 'opted_out', 'sampler': None}
+    sampler = (
+        str(sampler_override).strip()
+        if sampler_override and str(sampler_override).strip()
+        else (os.environ.get('NATLANG_TINKER_TOPK_SAMPLER', '').strip() or TINKER_FREE_MODEL)
+    )
+    if has_custom_scorer:
+        return {'enabled': True, 'reason': 'custom_scorer', 'sampler': sampler}
+    try:
+        key = load_tinker_api_key(key_file)
+    except FileNotFoundError:
+        key = ''
+    if not key:
+        print(
+            json.dumps({
+                'event': 'sleep_tinker_topk_skipped',
+                'reason': 'no_tinker_api_key',
+                'hint': 'Set TINKER_API_KEY or create ~/.config/natlang/tinker_api_key to enable Tinker top-K distillation.',
+            }),
+            file=sys.stderr,
+            flush=True,
+        )
+        return {'enabled': False, 'reason': 'no_tinker_api_key', 'sampler': None}
+    return {'enabled': True, 'reason': 'enabled', 'sampler': sampler}
+
+
+def _prescore_package_tinker_topk(
+    *,
+    dataset_path: Path,
+    sidecar_out: Path,
+    base_model: str,
+    sampler: str,
+    k: int = 16,
+    key_file: str | Path | None = None,
+) -> dict[str, Any]:
+    """Pre-score a package dataset with Tinker top-K prompt logprobs aligned to ``base_model``."""
+    from natlang_neuralese.distill.tinker_topk import clamp_topk
+    import score_tinker_topk_distill as stkd
+
+    is_tinker_uri = str(sampler).startswith('tinker://')
+    return stkd.score_jsonl_to_sidecar(
+        in_paths=[dataset_path],
+        student_model=str(base_model),
+        out_sidecar=sidecar_out,
+        sampler_path=str(sampler) if is_tinker_uri else None,
+        base_model=str(sampler),
+        key_file=key_file,
+        k=clamp_topk(k),
+    )
+
+
 def _build_ledgered_lora_train_command(
     *,
     pkg: str,
@@ -2082,6 +2148,8 @@ def _build_ledgered_lora_train_command(
     checkpoint: str | None,
     scratch_dir: Path | None = None,
     priority: str = 'low',
+    topk_sidecar: Path | None = None,
+    topk_kl_weight: float | None = None,
 ) -> list[str]:
     unit_suffix = dataset_sha256[:8]
     safe_pkg = ''.join(ch if (ch.isalnum() or ch == '-') else '-' for ch in pkg.lower()).strip('-') or 'pkg'
@@ -2141,6 +2209,10 @@ def _build_ledgered_lora_train_command(
         cmd.extend(['--checkpoint', str(checkpoint)])
     else:
         cmd.extend(['--checkpoint', '<CHECKPOINT_PATH>'])
+    if topk_sidecar is not None:
+        cmd.extend(['--tinker-topk-sidecar', str(topk_sidecar)])
+        if topk_kl_weight is not None:
+            cmd.extend(['--tinker-topk-kl-weight', str(float(topk_kl_weight))])
     return cmd
 
 
@@ -2218,6 +2290,12 @@ def run_sleep_compile(
     work_dir: Path | None = None,
     train_budget_gb: float = 48.0,
     train_priority: str = 'low',
+    tinker_topk_distill: bool = True,
+    tinker_topk_sampler: str | None = None,
+    tinker_topk_k: int = 16,
+    tinker_topk_kl_weight: float = 0.7,
+    tinker_topk_key_file: str | Path | None = None,
+    tinker_topk_scorer: Any | None = None,
     node_bin: str | None = None,
     python_bin: str | None = None,
     report_out: Path | None = None,
@@ -2238,6 +2316,12 @@ def run_sleep_compile(
     domain_name = domain_root.name
     py_exe = python_bin or sys.executable
     node_exe = node_bin or shutil.which('node') or 'node'
+    topk_cfg = _resolve_tinker_topk_config(
+        enabled=bool(tinker_topk_distill),
+        sampler_override=tinker_topk_sampler,
+        key_file=tinker_topk_key_file,
+        has_custom_scorer=(tinker_topk_scorer is not None),
+    )
 
     # 1. Fail-closed held-out exclusion set (`held-v2/v3/v4` manifests + reservations + domain/extra exclusions.json)
     excluded, excl_sources = load_held_exclusions(list(manifest_paths) if manifest_paths else None)
@@ -2419,12 +2503,74 @@ def run_sleep_compile(
                             '--train-adapters requires both --base-model and --checkpoint (or pass --dry-run-train).'
                         )
                     chains_path = pkg_work_dir / 'chains_train.pkl'
+                    sidecar_path = pkg_work_dir / 'teacher_topk_sidecar.jsonl'
+                    topk_pkg_report: dict[str, Any] = {
+                        'enabled': bool(topk_cfg['enabled']),
+                        'reason': str(topk_cfg['reason']),
+                        'sampler': topk_cfg['sampler'],
+                    }
                     if Path(base_model).exists():
                         _tokenize_package_jsonl_to_chains(
                             dataset_path=dataset_path,
                             chains_out=chains_path,
                             base_model=str(base_model),
                         )
+                    if topk_cfg['enabled']:
+                        if tinker_topk_scorer is not None or Path(base_model).exists():
+                            scorer_fn = tinker_topk_scorer or _prescore_package_tinker_topk
+                            try:
+                                sc_stats = scorer_fn(
+                                    dataset_path=dataset_path,
+                                    sidecar_out=sidecar_path,
+                                    base_model=str(base_model),
+                                    sampler=str(topk_cfg['sampler']),
+                                    k=int(tinker_topk_k),
+                                    key_file=tinker_topk_key_file,
+                                )
+                                if sidecar_path.is_file() and int((sc_stats or {}).get('sidecar_entries', 0)) > 0:
+                                    train_cmd = _build_ledgered_lora_train_command(
+                                        pkg=pkg,
+                                        dataset_path=dataset_path,
+                                        weights_dir=weights_dir,
+                                        dataset_sha256=dataset_sha256,
+                                        lora_rank=lora_rank,
+                                        budget_gb=train_budget_gb,
+                                        python_bin=py_exe,
+                                        base_model=base_model,
+                                        checkpoint=checkpoint,
+                                        scratch_dir=pkg_work_dir,
+                                        priority=train_priority,
+                                        topk_sidecar=sidecar_path,
+                                        topk_kl_weight=float(tinker_topk_kl_weight),
+                                    )
+                                    base_sleep_fields['train_command'] = train_cmd
+                                    topk_pkg_report.update({
+                                        'used': True,
+                                        'sidecar_entries': int((sc_stats or {}).get('sidecar_entries', 0)),
+                                        'aligned_positions_total': int((sc_stats or {}).get('aligned_positions_total', 0)),
+                                        'kl_weight': float(tinker_topk_kl_weight),
+                                    })
+                                else:
+                                    topk_pkg_report.update({'used': False, 'reason': 'zero_aligned_entries'})
+                            except Exception as exc:
+                                print(
+                                    json.dumps({
+                                        'event': 'sleep_tinker_topk_skipped',
+                                        'package_id': pkg,
+                                        'reason': 'prescore_error',
+                                        'error': f'{type(exc).__name__}: {exc}',
+                                    }),
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                topk_pkg_report.update({
+                                    'used': False,
+                                    'reason': 'prescore_error',
+                                    'error': f'{type(exc).__name__}: {exc}',
+                                })
+                        else:
+                            topk_pkg_report.update({'used': False, 'reason': 'base_model_missing'})
+                    base_sleep_fields['tinker_topk_distill'] = topk_pkg_report
                     proc = subprocess.run(train_cmd, capture_output=True, text=True, check=False)
                     train_exit_code = proc.returncode
                     if proc.returncode != 0:
@@ -2483,7 +2629,7 @@ def run_sleep_compile(
                     # Reclaim bulky per-package training scratch (`adapter/`, `chains_train.pkl`, `factors/`)
                     # immediately after the `.nnt` release is atomically persisted so multi-package passes
                     # stay bounded on NVMe disk.
-                    for scratch_item in (pkg_work_dir / 'adapter', pkg_work_dir / 'factors', chains_path):
+                    for scratch_item in (pkg_work_dir / 'adapter', pkg_work_dir / 'factors', chains_path, sidecar_path):
                         try:
                             if scratch_item.is_dir():
                                 shutil.rmtree(scratch_item, ignore_errors=True)
@@ -2517,6 +2663,7 @@ def run_sleep_compile(
                     'dataset_sha256': dataset_sha256,
                     'status': status,
                     'train_command': train_cmd,
+                    **({'tinker_topk_distill': base_sleep_fields['tinker_topk_distill']} if 'tinker_topk_distill' in base_sleep_fields else {}),
                 }
                 if release_info is not None:
                     ready_entry.update({
@@ -2717,6 +2864,7 @@ def run_sleep_compile(
         'hkb_overlay_path': str(hkb_overlay_path) if hkb_overlay_path.is_file() else None,
         'adaptation_priors_path': str(adaptation_priors_path) if adaptation_priors_path.is_file() else None,
         'meta_bank': meta_bank_summary,
+        'tinker_topk_distill': topk_cfg,
         'low_dof_candidates': low_dof_candidates,
         'low_dof_warm_started': low_dof_warm_started,
         'kb_compacted': kb_compacted,
@@ -2768,6 +2916,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--work-dir', type=Path, default=None, help='Scratch directory for per-package datasets, chains, and factor exports (keeps packages/<pkg>/.natlang/weights lean)')
     parser.add_argument('--train-budget-gb', type=float, default=48.0, help='Memory ledger budget (GiB) for emitted/invoked LoRA training commands')
     parser.add_argument('--train-priority', default='low', choices=('low', 'medium', 'high'), help='Memory ledger priority for emitted/invoked LoRA training commands (default: low)')
+    parser.add_argument('--tinker-topk-distill', action=argparse.BooleanOptionalAction, default=True,
+                        help='Pre-score package LoRA episodes with Tinker top-K teacher logprobs when a Tinker API '
+                             'key is available (default: on; --no-tinker-topk-distill opts out; gracefully skips offline)')
+    parser.add_argument('--tinker-topk-sampler', default=None,
+                        help='Override Tinker sampler path (tinker://...) or base model for package LoRA top-K distillation')
+    parser.add_argument('--tinker-topk-k', type=int, default=16,
+                        help='Teacher top-K per position for package LoRA distillation (default 16, clamped <= 20)')
+    parser.add_argument('--tinker-topk-kl-weight', type=float, default=0.7,
+                        help='KL weight passed to exp0_sft.py when Tinker top-K sidecar is present (default 0.7)')
+    parser.add_argument('--tinker-topk-key-file', type=Path, default=None,
+                        help='Optional Tinker API key file for package LoRA top-K pre-scoring')
     parser.add_argument('--refresh-hkb', action=argparse.BooleanOptionalAction, default=True,
                         help='Refresh domains/<domain>/.natlang/hkb/hkb_overlay.sqlite and adaptation-priors.json '
                              'whenever run dirs or domain KB exist (default: on; --no-refresh-hkb opts out)')
@@ -2852,6 +3011,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         work_dir=args.work_dir,
         train_budget_gb=args.train_budget_gb,
         train_priority=args.train_priority,
+        tinker_topk_distill=args.tinker_topk_distill,
+        tinker_topk_sampler=args.tinker_topk_sampler,
+        tinker_topk_k=args.tinker_topk_k,
+        tinker_topk_kl_weight=args.tinker_topk_kl_weight,
+        tinker_topk_key_file=args.tinker_topk_key_file,
         node_bin=args.node_bin,
         python_bin=args.python_bin,
         report_out=args.report_out,

@@ -156,14 +156,17 @@ def _episode_rows_from_rollout(
             p_ids, c_ids = rendered
         if len(p_ids) + len(c_ids) > max_seq_len:
             continue
-        rows.append(
-            {
-                "invocation": str(turn.get("invocation_id") or "root"),
-                "index": int(turn.get("turn_index", idx)),
-                "prompt": np.asarray(p_ids, dtype=np.int64),
-                "sample": np.asarray(c_ids, dtype=np.int64),
-            }
-        )
+        row_entry: dict[str, Any] = {
+            "invocation": str(turn.get("invocation_id") or "root"),
+            "index": int(turn.get("turn_index", idx)),
+            "prompt": np.asarray(p_ids, dtype=np.int64),
+            "sample": np.asarray(c_ids, dtype=np.int64),
+        }
+        if turn.get("teacher_topk") is not None:
+            row_entry["teacher_topk"] = turn["teacher_topk"]
+        if bool(turn.get("on_policy_only", rec.get("on_policy_only", False))):
+            row_entry["on_policy_only"] = True
+        rows.append(row_entry)
     return rows
 
 

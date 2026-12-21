@@ -53,6 +53,12 @@ from natlang_neuralese.data.decision_graph import (  # noqa: E402
     extract_decision_turn_metadata,
     is_scoring_probe_request,
 )
+from natlang_neuralese.distill.tinker_topk import (  # noqa: E402
+    DEFAULT_TOPK as DEFAULT_TOPK_SAMPLE_LOGPROBS,
+    clamp_topk as clamp_tinker_topk,
+    extract_tinker_topk_from_response,
+    pack_raw_teacher_topk,
+)
 from natlang_neuralese.rl import curriculum as rl_curriculum  # noqa: E402
 from natlang_neuralese.rl import hindsight as rl_hindsight  # noqa: E402
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
@@ -1198,6 +1204,7 @@ class TinkerSamplingProxy:
         intercept_scoring_probes: bool = True,
         score_decisions: bool = True,
         score_prompt_logprobs: bool = False,
+        capture_topk_logprobs: int = DEFAULT_TOPK_SAMPLE_LOGPROBS,
         record_captures: bool = True,
         refresh_client_fn: Callable[[], Any] | None = None,
         refresh_after_consecutive_timeouts: int = 2,
@@ -1231,6 +1238,11 @@ class TinkerSamplingProxy:
         self.intercept_scoring_probes = bool(intercept_scoring_probes)
         self.score_decisions = bool(score_decisions)
         self.score_prompt_logprobs = bool(score_prompt_logprobs)
+        self.capture_topk_logprobs: int = (
+            clamp_tinker_topk(capture_topk_logprobs)
+            if int(capture_topk_logprobs or 0) > 0
+            else 0
+        )
         self.record_captures = bool(record_captures)
         self._worker_http_fn = worker_http_fn or _http_post_json
         self._captures: dict[str, list[dict[str, Any]]] = {}
@@ -1819,7 +1831,18 @@ class TinkerSamplingProxy:
             stop=stop_ids,
         )
         client, model_label, client_gen = self._get_sampling_client_with_gen()
-        fut = client.sample(mi, num_samples=1, sampling_params=sampling_params)
+        if self.capture_topk_logprobs > 0:
+            try:
+                fut = client.sample(
+                    mi,
+                    num_samples=1,
+                    sampling_params=sampling_params,
+                    topk_sample_logprobs=self.capture_topk_logprobs,
+                )
+            except TypeError:
+                fut = client.sample(mi, num_samples=1, sampling_params=sampling_params)
+        else:
+            fut = client.sample(mi, num_samples=1, sampling_params=sampling_params)
         timeout_s = float(self.sample_timeout_s)
         resp = self._await_tinker_future(
             fut,
@@ -1841,6 +1864,12 @@ class TinkerSamplingProxy:
                 raise RuntimeError('Sampler response contained non-finite logprobs')
         else:
             comp_logprobs = []
+
+        packed_topk_sample: dict[str, Any] | None = None
+        if self.capture_topk_logprobs > 0 and comp_tokens:
+            raw_seq_topk = extract_tinker_topk_from_response(seq, prompt=False)
+            if raw_seq_topk:
+                packed_topk_sample = pack_raw_teacher_topk(raw_seq_topk, k=self.capture_topk_logprobs)
 
         native_stop = getattr(seq, 'stop_reason', None)
         is_length_truncated = bool(
@@ -1881,6 +1910,8 @@ class TinkerSamplingProxy:
             'assistant_message': assistant_msg,
             'truncated': finish_reason == 'length',
         }
+        if packed_topk_sample is not None:
+            turn_rec['topk_sample_logprobs'] = packed_topk_sample
         if inject_hindsight:
             turn_rec['privileged_hindsight_injected'] = True
             _, student_prompt_ids, _ = render_oai_request_to_inkling(student_messages, tools, self.renderer)
@@ -1927,6 +1958,8 @@ class TinkerSamplingProxy:
             if inject_hindsight:
                 capture_payload['privileged_hindsight_injected'] = True
                 capture_payload['student_prompt_ids'] = turn_rec['student_prompt_ids']
+            if packed_topk_sample is not None:
+                capture_payload['topk_sample_logprobs'] = packed_topk_sample
             response['x_natlang_rl_capture'] = capture_payload
         return response
 
@@ -6337,6 +6370,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--max-tokens-per-call', type=int, default=4096)
     p.add_argument('--no-cap-max-tokens', action='store_true', default=False,
                    help='Opt-out: allow client request max_tokens to exceed --max-tokens-per-call (default: capped)')
+    p.add_argument('--capture-topk-logprobs', action=argparse.BooleanOptionalAction, default=True,
+                   help='Piggyback top-K per-token logprobs during live rollout sampling for free soft distillation '
+                        'targets (default: on; --no-capture-topk-logprobs opts out)')
+    p.add_argument('--topk-sample-logprobs', type=int, default=DEFAULT_TOPK_SAMPLE_LOGPROBS,
+                   help='Number of top-K sample logprobs captured per generated token when --capture-topk-logprobs '
+                        'is enabled (default 16, strictly clamped <= 20)')
     p.add_argument('--seed', type=int, default=101)
 
     # Reward shaping (default-on with explicit opt-out switches)
@@ -7060,6 +7099,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             native_state_endpoint=effective_native_state_endpoint,
             sample_timeout_s=float(args.sample_timeout_s),
             score_decisions=not bool(args.no_score_decisions),
+            capture_topk_logprobs=(
+                clamp_tinker_topk(args.topk_sample_logprobs)
+                if bool(getattr(args, 'capture_topk_logprobs', True))
+                else 0
+            ),
             refresh_client_fn=_refresh_rl_sampling_client,
         )
         proxy.start()
