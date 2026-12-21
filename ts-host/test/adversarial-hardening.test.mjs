@@ -332,6 +332,8 @@ test('KB credit blocks self-grading on originTaskId and graduation hygiene rejec
     const exportsSet = new Set(['realHelper']);
     assert.equal(checkLessonGraduationHygiene('def __init__(self, pos): self.pos = pos', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Write files to /app/task_file/output/result.txt', exportsSet).ok, false);
+    assert.equal(checkLessonGraduationHygiene('AllenAI Dolci-Instruct-RL coding task (se_dolci_code_3b8fb3139e): Read `/app/prompt — Implemented process_user_ids(uuid_list) in /app/solution.py', exportsSet).ok, false);
+    assert.equal(checkLessonGraduationHygiene('BigCodeBench Python Engineering (BigCodeBench/724): Implemented task_func in /app/solution.py', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call jsonValidationShellScript() to build the script.', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call dataframeDictCode(rows) to export CSV.', exportsSet).ok, false);
     assert.equal(checkLessonGraduationHygiene('Call realHelper(input) before validating.', exportsSet).ok, true);

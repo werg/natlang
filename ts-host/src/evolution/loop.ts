@@ -543,6 +543,9 @@ export function checkLessonGraduationHygiene(
 ): { ok: true } | { ok: false; reason: string } {
   const trimmed = text.trim();
   if (!trimmed) return { ok: false, reason: 'empty lesson text' };
+  if (isTaskDiaryNoise(trimmed)) {
+    return { ok: false, reason: 'contains single-task diary or benchmark prompt header' };
+  }
   // 1. Reject raw task solution code & code blocks
   if (/```/.test(trimmed)) {
     return { ok: false, reason: 'contains fenced code block' };
@@ -553,8 +556,8 @@ export function checkLessonGraduationHygiene(
   if (/(?:;\s*){4,}/.test(trimmed) || /\bfor\s+[\w_]+\s+in\s+range\s*\(/.test(trimmed) || /\bself\.[A-Za-z_]\w*\s*=/.test(trimmed)) {
     return { ok: false, reason: 'contains inline task solution code snippet' };
   }
-  // 2. Reject hardcoded task-specific workspace/output paths
-  if (/\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-/.test(trimmed)) {
+  // 2. Reject hardcoded task-specific workspace/output/solution paths
+  if (/\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/app\/solution\.\w+|\/app\/prompt\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-/.test(trimmed)) {
     return { ok: false, reason: 'contains hardcoded task-specific path' };
   }
   // 3. Reject calls to unverified non-existent camelCase helper functions not in package exports

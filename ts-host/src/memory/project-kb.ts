@@ -841,11 +841,17 @@ export function createProjectKbCurationPolicy(
 }
 
 const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*(?:working commands|summary)\s*:/i;
+const BENCHMARK_TASK_HEADER_RE =
+  /\b(?:AllenAI\s+Dolci-Instruct-RL\s+coding\s+task|BigCodeBench\s+Python\s+Engineering|se_dolci_code_[0-9a-f]+|BigCodeBench\/\d+)\b/i;
+const TASK_SOLUTION_DIARY_RE =
+  /\bRead\s+[`'"]?\/app\/prompt\b|\bImplemented\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s+in\s+[`'"]?\/app\/solution\.\w+/i;
 
 export function isTaskDiaryNoise(text: string): boolean {
   const t = String(text ?? '').trim();
   if (!t) return true;
   if (TASK_DIARY_NOISE_RE.test(t)) return true;
+  if (BENCHMARK_TASK_HEADER_RE.test(t)) return true;
+  if (TASK_SOLUTION_DIARY_RE.test(t)) return true;
   if (/working commands:\s*(?:ls|cat|head|tail|pwd|echo|find|uname|which)\b/i.test(t)) {
     return true;
   }
