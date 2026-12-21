@@ -891,17 +891,34 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         }
         return searchOutputSync(key, full, String(pattern), maxMatches);
       },
-      listFiles: async (relDir?: string | { dir?: string; path?: string } | unknown) => {
-        const resolvedDir = containsNeuraleseRef(relDir)
-          ? (isNeuraleseRef(relDir)
-              ? await resolveTextBoundaryString(relDir)
-              : ((await resolveTextBoundaryArg(relDir)) as string | { dir?: string; path?: string }))
-          : (relDir as string | { dir?: string; path?: string } | undefined);
-        const key = `listFiles:${JSON.stringify(resolvedDir ?? '.')}`;
-        const res = await rawService.listFiles(resolvedDir);
-        recordRepeat(key, `env.listFiles(${JSON.stringify(resolvedDir ?? '.')})`, JSON.stringify(res));
-        actions.push({ tool: 'env.listFiles', args: { relDir: resolvedDir }, ok: true });
-        return res;
+      listFiles: (relDir?: string | { dir?: string; path?: string } | unknown) => {
+        const p = (async () => {
+          const resolvedDir = containsNeuraleseRef(relDir)
+            ? (isNeuraleseRef(relDir)
+                ? await resolveTextBoundaryString(relDir)
+                : ((await resolveTextBoundaryArg(relDir)) as string | { dir?: string; path?: string }))
+            : (relDir as string | { dir?: string; path?: string } | undefined);
+          const key = `listFiles:${JSON.stringify(resolvedDir ?? '.')}`;
+          try {
+            const res = await rawService.listFiles(resolvedDir);
+            recordRepeat(key, `env.listFiles(${JSON.stringify(resolvedDir ?? '.')})`, JSON.stringify(res));
+            actions.push({ tool: 'env.listFiles', args: { relDir: resolvedDir }, ok: true });
+            return res;
+          } catch (err) {
+            const errMsg = String(err instanceof Error ? err.message : err);
+            if (!errMsg.startsWith('Loop detected:')) {
+              recordRepeat(key, `env.listFiles(${JSON.stringify(resolvedDir ?? '.')})`, `err:${errMsg.slice(0, 240)}`);
+            }
+            actions.push({
+              tool: 'env.listFiles',
+              args: { relDir: resolvedDir, error: errMsg.slice(0, 240) },
+              ok: false,
+            });
+            throw err;
+          }
+        })();
+        (p as unknown as Record<symbol, unknown>)[Symbol.for('natlang.service-promise')] = true;
+        return p;
       },
       readFile: async (relPath: unknown) => {
         const resolvedPath = containsNeuraleseRef(relPath)

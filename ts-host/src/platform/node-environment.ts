@@ -36,8 +36,11 @@ const evalProcess = new Proxy(process, {
  * of it: the listener is installed when the first environment that ran eval code is open and removed when the last
  * one closes.
  */
+const SERVICE_PROMISE_TAG = Symbol.for('natlang.service-promise');
+
 class RejectionRouter {
   private readonly owners = new WeakMap<object, (reason: unknown) => void>();
+  private readonly activeReporters = new Set<(reason: unknown) => void>();
   private open = 0;
   private readonly listener = (reason: unknown, promise: Promise<unknown>) => {
     const constructor = (promise as { constructor?: object }).constructor ?? {};
@@ -45,15 +48,29 @@ class RejectionRouter {
     if (owner) return owner(reason);
     // A promise derived from a natlang call (runtime/callable.ts CallPromise): the call's failure is reported already.
     if ((constructor as Record<symbol, unknown>)[Symbol.for('natlang.call-promise')]) return;
+    // A host-realm promise returned by a service call invoked from eval code without `await` (or a sandbox
+    // EnvironmentSecurityError raised on a detached service call): record as an eval host event instead of
+    // crashing the entire host process.
+    const isTaggedServicePromise = Boolean((promise as unknown as Record<symbol, unknown>)[SERVICE_PROMISE_TAG]);
+    const isSandboxSecurityError =
+      reason instanceof Error && reason.name === 'EnvironmentSecurityError';
+    if ((isTaggedServicePromise || isSandboxSecurityError) && this.activeReporters.size > 0) {
+      for (const report of this.activeReporters) {
+        report(reason);
+        return;
+      }
+    }
     if (process.listenerCount('unhandledRejection') === 1) throw reason;
   };
   /** Take a share of the routing until the returned release is called. */
-  acquire(): () => void {
+  acquire(report?: (reason: unknown) => void): () => void {
+    if (report) this.activeReporters.add(report);
     if (this.open++ === 0) process.on('unhandledRejection', this.listener);
     let released = false;
     return () => {
       if (released) return;
       released = true;
+      if (report) this.activeReporters.delete(report);
       if (--this.open === 0) process.off('unhandledRejection', this.listener);
     };
   }
@@ -200,9 +217,10 @@ export class TypeScriptEnvironment extends RealmEnvironment {
     const context = createContext(this.makeGlobals());
     const realmPromise = runInContext('Promise', context) as PromiseConstructor;
     markRaces(realmPromise);
-    this.releaseRejections ??= rejections.acquire();
-    rejections.route(realmPromise, reason => this.packageEvents.push({
-      operation: 'eval.unhandled-rejection', message: reason instanceof Error ? reason.message : String(reason) }));
+    const report = (reason: unknown) => this.packageEvents.push({
+      operation: 'eval.unhandled-rejection', message: reason instanceof Error ? reason.message : String(reason) });
+    this.releaseRejections ??= rejections.acquire(report);
+    rejections.route(realmPromise, report);
     return context;
   }
 
