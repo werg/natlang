@@ -122,6 +122,7 @@ def build_evolve_eval_command(
     decision_head: str | None = None,
     exclusions: Path | None = None,
     executor_temperature: float = 0.0,
+    executor_top_p: float = 0.95,
 ) -> list[str]:
     cmd = [
         node_bin,
@@ -141,6 +142,8 @@ def build_evolve_eval_command(
         str(out_dir / "exports"),
         "--json",
     ]
+    if executor_temperature > 0.0 and 0.0 < float(executor_top_p) <= 1.0:
+        cmd.extend(["--executor-top-p", str(executor_top_p)])
     if max_seconds is not None and max_seconds > 0:
         cmd.extend(["--max-seconds", str(max_seconds)])
     if compile_site_url:
@@ -677,6 +680,7 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
             decision_head=args.decision_head or None,
             exclusions=exclusions if exclusions.is_file() else None,
             executor_temperature=float(getattr(args, "executor_temperature", 0.0)),
+            executor_top_p=float(getattr(args, "executor_top_p", 0.95)),
         )
 
         if args.dry_run:
@@ -1029,6 +1033,12 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=0.0,
         help="Sampling temperature for executor calls (default: 0.0; try 0.2 to break greedy repetition loops on small models)",
+    )
+    p_run.add_argument(
+        "--executor-top-p",
+        type=float,
+        default=0.95,
+        help="Nucleus sampling top_p when --executor-temperature > 0 (default: 0.95 to prevent degenerate repetition loops; 1.0 to disable)",
     )
     p_run.add_argument("--limit", type=int, default=0, help="Optional cap on tasks per suite (0 = all)")
     p_run.add_argument(

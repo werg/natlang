@@ -594,3 +594,133 @@ def test_site_loss_student_bridge_exact_gradient_and_detached_ablation():
     fd = float((loss_p - loss_m).item()) / (2.0 * eps)
     assert float(-w0_t[2, 2].item()) == pytest.approx(fd, rel=2e-2, abs=1e-3)
     assert cb.weight.grad is not None and cb.weight.grad.abs().sum().item() > 0.0
+
+
+def test_intellect4_top_p_defaults_and_serving_cost_shaping(tmp_path: Path):
+    import eval_public_10x_benchmark as eval_bench
+    import serve_tinker_openai as sto
+
+    # 1. serve_tinker_openai defaults --top-p to 0.95 (INTELLECT-4 Sec. 5 anti-repetition-loop default).
+    parsed = sto.parse_args([])
+    assert parsed.top_p == pytest.approx(0.95)
+
+    # 2. eval_public_10x_benchmark forwards --executor-top-p 0.95 when temperature > 0, omits when greedy (0.0).
+    cmd_greedy = eval_bench.build_evolve_eval_command(
+        node_bin='node',
+        work_domain=tmp_path,
+        tasks_path=tmp_path / 'tasks.json',
+        out_dir=tmp_path / 'out',
+        executor_temperature=0.0,
+    )
+    assert '--executor-top-p' not in cmd_greedy
+
+    cmd_sampled = eval_bench.build_evolve_eval_command(
+        node_bin='node',
+        work_domain=tmp_path,
+        tasks_path=tmp_path / 'tasks.json',
+        out_dir=tmp_path / 'out',
+        executor_temperature=0.2,
+    )
+    assert '--executor-top-p' in cmd_sampled
+    assert cmd_sampled[cmd_sampled.index('--executor-top-p') + 1] == '0.95'
+
+    # 3. Serving-cost token accounting (`n_out + 0.5 * n_new_in`) differentiates equal-output passes in mixed groups,
+    #    while remaining strictly zeroed on all-pass groups.
+    mixed = [
+        {'passed': True, 'timed_out': False, 'reward': 1.0, 'completion_tokens': 500, 'new_input_tokens': 200, 'model_calls': 4},
+        {'passed': True, 'timed_out': False, 'reward': 1.0, 'completion_tokens': 500, 'new_input_tokens': 4000, 'model_calls': 4},
+        {'passed': False, 'timed_out': False, 'reward': 0.0, 'completion_tokens': 1000, 'new_input_tokens': 4000, 'model_calls': 8},
+    ]
+    shaped = apply_tinker_reward_shaping(mixed, concise_pass_bonus=0.05)
+    assert shaped[0]['concise_pass_bonus'] == pytest.approx(0.05)
+    assert shaped[1]['concise_pass_bonus'] == pytest.approx(0.0)
+    assert shaped[2]['concise_pass_bonus'] == pytest.approx(0.0)
+
+    all_pass = [
+        {'passed': True, 'timed_out': False, 'reward': 1.0, 'completion_tokens': 500, 'new_input_tokens': 200, 'model_calls': 4},
+        {'passed': True, 'timed_out': False, 'reward': 1.0, 'completion_tokens': 500, 'new_input_tokens': 4000, 'model_calls': 4},
+    ]
+    shaped_ap = apply_tinker_reward_shaping(all_pass, concise_pass_bonus=0.05)
+    assert shaped_ap[0]['concise_pass_bonus'] == pytest.approx(0.0)
+    assert shaped_ap[1]['concise_pass_bonus'] == pytest.approx(0.0)
+
+
+def test_intellect4_sft_chain_builder_masks_recoverable_malformed_turns():
+    import build_evolve_lfm3_sft_chains as bsc
+
+    def _turn(idx: int, *, bad_args: bool = False, finish: str = 'stop', prev_tool_err: str | None = None):
+        msgs = [{'role': 'user', 'content': 'solve'}]
+        if prev_tool_err is not None:
+            msgs.append({'role': 'tool', 'content': prev_tool_err})
+        return {
+            'turn_index': idx,
+            'prompt_token_ids': [1, 2, 3 + idx],
+            'completion_token_ids': [10 + idx, 11 + idx],
+            'finish_reason': finish,
+            'messages': msgs,
+            'target': {
+                'role': 'assistant',
+                'tool_calls': [{'function': {'name': 'run', 'arguments': '{bad json' if bad_args else '{"ok": 1}'}}],
+            },
+        }
+
+    # Episode with 2 recoverable malformed non-final turns + clean final turn -> masks the 2 bad turns, keeps 2 good turns.
+    mask_stats: dict[str, int] = {}
+    rec_ok = {
+        'passed': True,
+        'turns': [
+            _turn(0, bad_args=True),
+            _turn(1, prev_tool_err='Tool error: invalid json arguments'),
+            _turn(2, finish='length'),
+            _turn(3),
+        ],
+    }
+    rows = bsc._episode_rows_from_rollout(
+        rec_ok,
+        tok=None,
+        vocab_size=100,
+        allow_exact_ids=True,
+        max_seq_len=128,
+        max_masked_malformed_turns=3,
+        mask_stats=mask_stats,
+    )
+    assert [r['index'] for r in rows] == [1, 3]
+    assert mask_stats['masked_malformed_turns'] == 2
+    assert mask_stats.get('dropped_malformed', 0) == 0
+
+    # Episode whose FINAL turn is truncated/malformed -> dropped whole.
+    drop_stats: dict[str, int] = {}
+    rec_bad_final = {'passed': True, 'turns': [_turn(0), _turn(1, finish='length')]}
+    assert (
+        bsc._episode_rows_from_rollout(
+            rec_bad_final,
+            tok=None,
+            vocab_size=100,
+            allow_exact_ids=True,
+            max_seq_len=128,
+            max_masked_malformed_turns=3,
+            mask_stats=drop_stats,
+        )
+        == []
+    )
+    assert drop_stats['dropped_malformed'] == 1
+
+    # Episode with >3 malformed non-final turns -> dropped whole.
+    drop_many: dict[str, int] = {}
+    rec_many = {
+        'passed': True,
+        'turns': [_turn(0, bad_args=True), _turn(1, bad_args=True), _turn(2, bad_args=True), _turn(3, bad_args=True), _turn(4)],
+    }
+    assert (
+        bsc._episode_rows_from_rollout(
+            rec_many,
+            tok=None,
+            vocab_size=100,
+            allow_exact_ids=True,
+            max_seq_len=128,
+            max_masked_malformed_turns=3,
+            mask_stats=drop_many,
+        )
+        == []
+    )
+    assert drop_many['dropped_malformed'] == 1

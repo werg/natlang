@@ -641,7 +641,7 @@ def apply_tinker_reward_shaping(
     if (c_cap <= 0.0 and i_cap <= 0.0) or total_cap <= 0.0:
         return list(episodes)
 
-    # 1. Concise pass bonus (fewer completion tokens + fewer model calls).
+    # 1. Concise pass bonus (INTELLECT-4 Sec. 3.4.2 serving-cost tokens `n_out + 0.5 * n_new_in` + fewer model calls).
     concise_map: dict[int, float] = {}
     can_concise = (
         c_cap > 0.0
@@ -649,7 +649,16 @@ def apply_tinker_reward_shaping(
         and (bool(concise_all_pass) or bool(failing))
     )
     if can_concise:
-        toks = [int(ep.get('completion_tokens') or ep.get('total_tokens') or 0) for ep in passing]
+        def _serving_cost_tokens(ep: Mapping[str, Any]) -> float:
+            out_toks = float(ep.get('completion_tokens') or ep.get('total_tokens') or 0.0)
+            new_in = ep.get('new_input_tokens')
+            if new_in is None:
+                new_in = ep.get('uncached_input_tokens')
+            if new_in is None and ep.get('prompt_tokens') is not None and ep.get('cached_prompt_tokens') is not None:
+                new_in = max(0.0, float(ep['prompt_tokens']) - float(ep['cached_prompt_tokens']))
+            return out_toks + 0.5 * max(0.0, float(new_in or 0.0))
+
+        toks = [_serving_cost_tokens(ep) for ep in passing]
         calls = [int(ep.get('model_calls') or len(ep.get('turns') or ())) for ep in passing]
         t_lo, t_hi = min(toks), max(toks)
         c_lo, c_hi = min(calls), max(calls)

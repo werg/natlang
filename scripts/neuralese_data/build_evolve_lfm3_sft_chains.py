@@ -121,6 +121,65 @@ def _tokenize_turn_with_lfm3(tok: Any, turn: dict[str, Any], vocab_size: int) ->
     return p_ids, c_ids
 
 
+_MALFORMED_TOOL_ERR_MARKERS = (
+    "invalid json",
+    "json parse",
+    "jsondecodeerror",
+    "malformed tool",
+    "invalid tool arguments",
+    "unknown tool",
+    "tool call parse",
+    "unexpected end of json",
+    "syntaxerror",
+    "schema validation failed",
+)
+
+
+def _is_malformed_turn(turn: dict[str, Any], next_turn: dict[str, Any] | None = None) -> bool:
+    """Detect a malformed/truncated assistant turn (INTELLECT-4 Sec. 3.2.1 loss-masking filter).
+
+    Matches:
+      1. Truncated completions (`finish_reason == "length"`).
+      2. Tool calls whose serialized `arguments` fail JSON parsing.
+      3. Non-final turns whose immediate tool feedback in `next_turn` reports a malformed/unknown
+         tool-call or JSON-parse error.
+    """
+    finish = str(turn.get("finish_reason") or turn.get("stop_reason") or "").strip().lower()
+    if finish == "length":
+        return True
+    if bool(turn.get("malformed_tool_call")) or bool(turn.get("format_violation")):
+        return True
+    tgt = turn.get("target")
+    if isinstance(tgt, dict):
+        tcalls = tgt.get("tool_calls")
+        if isinstance(tcalls, list):
+            for tc in tcalls:
+                if not isinstance(tc, dict):
+                    return True
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str):
+                    s = raw_args.strip()
+                    if s:
+                        try:
+                            json.loads(s)
+                        except Exception:
+                            return True
+    if isinstance(next_turn, dict):
+        next_msgs = next_turn.get("messages")
+        if isinstance(next_msgs, list) and next_msgs:
+            # Inspect trailing tool messages appended right after this turn.
+            for msg in reversed(next_msgs):
+                if not isinstance(msg, dict):
+                    break
+                if str(msg.get("role") or "") != "tool":
+                    break
+                c = str(msg.get("content") or "").lower()
+                if any(marker in c for marker in _MALFORMED_TOOL_ERR_MARKERS):
+                    return True
+    return False
+
+
 def _episode_rows_from_rollout(
     rec: dict[str, Any],
     tok: Any,
@@ -128,10 +187,29 @@ def _episode_rows_from_rollout(
     *,
     allow_exact_ids: bool,
     max_seq_len: int,
+    max_masked_malformed_turns: int = 3,
+    mask_stats: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
+    raw_turns = [t for t in (rec.get("turns") or ()) if isinstance(t, dict)]
+    if not raw_turns:
+        return []
+    skip_indices: set[int] = set()
+    if max_masked_malformed_turns > 0:
+        for i, turn in enumerate(raw_turns):
+            nxt = raw_turns[i + 1] if i + 1 < len(raw_turns) else None
+            if _is_malformed_turn(turn, nxt):
+                # Never salvage an episode whose FINAL turn is malformed/truncated, or with > cap bad turns.
+                if i == len(raw_turns) - 1 or len(skip_indices) >= max_masked_malformed_turns:
+                    if mask_stats is not None:
+                        mask_stats["dropped_malformed"] = mask_stats.get("dropped_malformed", 0) + 1
+                    return []
+                skip_indices.add(i)
+        if skip_indices and mask_stats is not None:
+            mask_stats["masked_malformed_turns"] = mask_stats.get("masked_malformed_turns", 0) + len(skip_indices)
+
     rows: list[dict[str, Any]] = []
-    for idx, turn in enumerate(rec.get("turns") or ()):
-        if not isinstance(turn, dict):
+    for idx, turn in enumerate(raw_turns):
+        if idx in skip_indices:
             continue
         p_ids: list[int] | None = None
         c_ids: list[int] | None = None
@@ -454,6 +532,12 @@ def main() -> None:
         default=False,
         help="Keep failed executor rollouts marked on_policy_only=True for pure Tinker top-K KL distillation (zero hard CE).",
     )
+    ap.add_argument(
+        "--max-masked-malformed-turns",
+        type=int,
+        default=3,
+        help="Loss-mask up to N non-final recoverable malformed tool turns in passing episodes (INTELLECT-4 Sec. 3.2.1; 0 disables).",
+    )
     args = ap.parse_args()
 
     from transformers import AutoTokenizer
@@ -475,6 +559,8 @@ def main() -> None:
         "dropped_excluded": 0,
         "dropped_failed": 0,
         "dropped_empty": 0,
+        "dropped_malformed": 0,
+        "masked_malformed_turns": 0,
     }
 
     def _ingest_file(path: Path, kind: str, round_name: str) -> None:
@@ -519,6 +605,10 @@ def main() -> None:
                     vocab_size,
                     allow_exact_ids=(kind == "exec" and is_lfm3),
                     max_seq_len=args.max_len,
+                    max_masked_malformed_turns=(
+                        0 if is_on_policy_failure else max(0, int(args.max_masked_malformed_turns))
+                    ),
+                    mask_stats=stats,
                 )
                 if not rows:
                     stats["dropped_empty"] += 1

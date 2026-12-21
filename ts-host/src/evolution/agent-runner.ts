@@ -55,6 +55,8 @@ export type ModelRunnerConfig = {
   rlCapture?: boolean;
   /** Optional sampling temperature override (e.g. >0 for RL exploration / exact token-ID capture). */
   temperature?: number;
+  /** Optional nucleus sampling override (`top_p`). Defaults to `0.95` when `temperature > 0` to prevent repetition loops (set `1.0` to opt out). */
+  topP?: number;
   /** Optional path to program weights / LoRA adapter / soft-state bundle (auto-discovered from `<domainRoot>/.natlang/weights` on native servers). */
   weightsPath?: string;
   /** Optional Mode-P T3 live compile-site JIT endpoint URL for local adapter / soft-prompt adaptation. */
@@ -383,10 +385,16 @@ async function acquireRuntime(
   const attachCapture = (inner: ModelDriver): ModelDriver =>
     wrapDriver(inner, {
       turn: async (request, signal) => {
+        const effTemp = typeof config.temperature === 'number' ? config.temperature : request.temperature;
+        const effTopP =
+          typeof config.topP === 'number' && Number.isFinite(config.topP)
+            ? config.topP
+            : (typeof effTemp === 'number' && effTemp > 0 && request.top_p === undefined ? 0.95 : undefined);
         const effReq = {
           ...request,
           ...(config.rlCapture ? { exact_ids: true as const } : {}),
           ...(typeof config.temperature === 'number' ? { temperature: config.temperature } : {}),
+          ...(effTopP !== undefined ? { top_p: effTopP } : {}),
           ...(extra.phase && request.x_natlang_phase === undefined ? { x_natlang_phase: extra.phase } : {}),
         };
         const response = await inner(effReq, signal);

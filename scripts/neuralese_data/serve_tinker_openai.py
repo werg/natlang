@@ -35,6 +35,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument('--host', default='127.0.0.1', help='Bind host (default 127.0.0.1)')
     ap.add_argument('--port', type=int, default=18710, help='Bind port (default 18710)')
     ap.add_argument('--temperature', type=float, default=0.3, help='Default sampling temperature when request omits it')
+    ap.add_argument('--top-p', type=float, default=0.95, help='Default nucleus sampling top_p when request omits it (default: 0.95 to curb repetition loops)')
     ap.add_argument('--max-tokens', type=int, default=8192, help='Default max completion tokens')
     ap.add_argument('--max-prompt-tokens', type=int, default=56000, help='Max prompt tokens before rejecting')
     ap.add_argument('--sample-timeout-s', type=float, default=120.0, help='Per-request Tinker sample timeout in seconds')
@@ -78,6 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tokenizer,
         model_label=label,
         default_temperature=float(args.temperature),
+        default_top_p=float(args.top_p),
         default_max_tokens=int(args.max_tokens),
         max_prompt_tokens=int(args.max_prompt_tokens),
         sample_timeout_s=float(args.sample_timeout_s),

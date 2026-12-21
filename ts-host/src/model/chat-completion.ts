@@ -443,6 +443,7 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
         delete wireRequest.response_format;
       }
       if (request.temperature !== undefined) wireRequest.temperature = request.temperature;
+      if (request.top_p !== undefined) wireRequest.top_p = request.top_p;
       // Weight adapters bound by the calling function's context; only Neuralese transports send them.
       if (request.adapters?.length) {
         if (!options.adapters) throw Object.assign(new Error('neuralese-native-adapters-unavailable: this call binds weight ' +

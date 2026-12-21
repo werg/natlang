@@ -15,6 +15,8 @@ export type ResponseFormatJsonSchema = {
 /** temperature is omitted unless the application configures one; the model's server keeps its own sampling. */
 /** Invocation identity is collector metadata; transports do not send it as model input. */
 export type ModelTurnRequest = { invocation_id?: string; messages: unknown[]; tools: unknown[]; temperature?: number;
+  /** Optional nucleus sampling threshold (`top_p`, e.g. 0.95 to prevent degenerate repetition loops at temperature > 0). */
+  top_p?: number;
   /** Exact allowed tools for parsing native XML replies, never included in the model-facing prompt. */
   response_tools?: unknown[];
   /** Structured JSON Schema output constraint (`readout: json`), forwarded on `/v1/chat/completions`. */

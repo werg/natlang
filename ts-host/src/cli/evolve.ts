@@ -369,6 +369,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const consolidateEveryStr = takeFlag(args, '--consolidate-every');
     const rlCapture = takeBool(args, '--rl-capture');
     const executorTempStr = takeFlag(args, '--executor-temperature');
+    const executorTopPStr = takeFlag(args, '--executor-top-p');
     const architectTempStr = takeFlag(args, '--architect-temperature');
     const weightsPath = takeFlag(args, '--weights');
     const compileSiteUrl = takeFlag(args, '--compile-site-url');
@@ -386,6 +387,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const architectRounds = architectRoundsStr ? Math.max(1, Math.min(4, Number(architectRoundsStr))) : 2;
     const consolidateEvery = consolidateEveryStr ? Math.max(0, Math.floor(Number(consolidateEveryStr))) : 6;
     const executorTemp = executorTempStr ? Number(executorTempStr) : undefined;
+    const executorTopP = executorTopPStr ? Number(executorTopPStr) : undefined;
+    if (executorTopP !== undefined && (!Number.isFinite(executorTopP) || executorTopP <= 0 || executorTopP > 1)) {
+      throw usageError(`--executor-top-p must be in (0, 1] (received "${executorTopPStr}")`);
+    }
     const architectTemp = architectTempStr
       ? Number(architectTempStr)
       : (rlCapture && typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? executorTemp : undefined);
@@ -402,6 +407,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(maxSeconds ? { maxSeconds } : {}),
       ...(rlCapture ? { rlCapture: true } : {}),
       ...(typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? { temperature: executorTemp } : {}),
+      ...(typeof executorTopP === 'number' && Number.isFinite(executorTopP) ? { topP: executorTopP } : {}),
       ...localAdaptOpts,
     });
 
