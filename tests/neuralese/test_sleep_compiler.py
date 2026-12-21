@@ -845,10 +845,14 @@ def test_sleep_compiler_work_dir_keeps_weights_dir_lean_and_cleans_scratch(tmp_p
     assert str(pkg_work / 'factors') in train_cmd
     assert str(pkg_work / 'adapter') in train_cmd
 
-    # 2. Pre-seed stray scratch files in weights_dir and verify export_lora_factors_to_weight_release removes them
-    # while leaving an external factors_dir intact
+    # 2. Pre-seed stray scratch files AND a superseded stale `.nnt` artifact in weights_dir and
+    # verify export_lora_factors_to_weight_release removes all of them while keeping the new `.nnt`
+    # and leaving an external factors_dir intact
     (weights_dir / 'package_train_episodes.jsonl').write_text('stray\n', encoding='utf-8')
     (weights_dir / 'chains_train.pkl').write_bytes(b'stray-pkl')
+    (weights_dir / 'artifacts').mkdir(parents=True, exist_ok=True)
+    stale_nnt = weights_dir / 'artifacts' / 'nnt1_superseded_stale_artifact.nnt'
+    stale_nnt.write_bytes(b'stale-nnt')
     ext_factors = tmp_path / 'ext-factors'
     _write_synthetic_factors_dir(ext_factors, base_identity=identity, rank=4, alpha=4.0, as_pt=False)
     exported = sleep_compiler.export_lora_factors_to_weight_release(
@@ -861,6 +865,9 @@ def test_sleep_compiler_work_dir_keeps_weights_dir_lean_and_cleans_scratch(tmp_p
     )
     assert 'package_train_episodes.jsonl' in exported['cleaned_scratch']
     assert 'chains_train.pkl' in exported['cleaned_scratch']
+    assert 'artifacts/nnt1_superseded_stale_artifact.nnt' in exported['cleaned_scratch']
+    assert not stale_nnt.exists()
+    assert [p.name for p in (weights_dir / 'artifacts').glob('*.nnt')] == [f"{exported['artifact_id']}.nnt"]
     assert not (weights_dir / 'package_train_episodes.jsonl').exists()
     assert not (weights_dir / 'chains_train.pkl').exists()
     assert ext_factors.is_dir() and (ext_factors / 'policy_manifest.json').is_file()

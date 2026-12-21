@@ -993,6 +993,12 @@ def export_lora_factors_to_weight_release(
             if target_dir.is_dir():
                 shutil.rmtree(target_dir)
                 cleaned_scratch.append(f'{dname}/')
+        # Prune superseded `.nnt` artifacts unreferenced by the freshly written manifest so
+        # repeated Sleep Compiler retrains don't leak ~185 MB/package on disk or in RL copytrees.
+        for stale_nnt in sorted(artifacts_dir.glob('*.nnt')):
+            if stale_nnt.name != artifact_path.name:
+                stale_nnt.unlink()
+                cleaned_scratch.append(f'artifacts/{stale_nnt.name}')
 
     return {
         'package_id': pkg,
