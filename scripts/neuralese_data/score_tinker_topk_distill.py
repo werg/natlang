@@ -72,8 +72,8 @@ from tinker_natlang import (  # noqa: E402
 def _iter_jsonl(path: Path):
     if not path.is_file():
         return
-    opener = gzip.open if path.suffix == '.gz' else path.open
-    with opener(path, 'rt', encoding='utf-8', newline='\n') as fh:
+    fh = gzip.open(path, 'rt', encoding='utf-8', newline='\n') if path.suffix == '.gz' else path.open('r', encoding='utf-8', newline='\n')
+    with fh:
         for line in fh:
             s = line.strip()
             if s:
