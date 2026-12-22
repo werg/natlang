@@ -1,0 +1,46 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "kops-long-context-aggregation",
+  "version": "0.1.0",
+  "description": "Coarse-batched semantic classification and deterministic aggregation over long context files and multi-document corpora.",
+  "include": [
+    "SKILL.md",
+    "chunkRecords.ts",
+    "classifyRecordBatch.nl"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "extract-structured-facts",
+      "verify-exact-arithmetic",
+      "coarse-batch-classification",
+      "produce-audited-decision"
+    ],
+    "matches": {
+      "files": [
+        "context.txt",
+        "corpus/index.json",
+        "question.json",
+        "answer.txt",
+        "answer.json"
+      ],
+      "extensions": [
+        ".txt",
+        ".jsonl"
+      ],
+      "tags": [
+        "long-context",
+        "context-folding",
+        "aggregation",
+        "oolong",
+        "multi-doc",
+        "deep-research",
+        "classification",
+        "counting",
+        "synthesis"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}
