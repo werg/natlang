@@ -35,7 +35,7 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve route [DOMAIN_DIR] [--workspace DIR] [--domain NAME] [--tag TAG] [--text PROMPT] [--json]
   natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
   natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
-  natlang evolve promote SOURCE_DOMAIN_DIR --into TARGET_DOMAIN_DIR [--exclusions FILE] [--json]
+  natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--exclusions FILE] [--json]
   natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
@@ -784,12 +784,14 @@ export async function evolveCommand(argv: string[]): Promise<number> {
   if (sub === 'promote') {
     const intoFlag = takeFlag(args, '--into') ?? takeFlag(args, '--dir');
     const exclusionsFile = takeFlag(args, '--exclusions');
-    const sourceArg = args.find((a) => !a.startsWith('-'));
-    if (!sourceArg || !intoFlag) {
-      throw usageError('natlang evolve promote SOURCE_DOMAIN_DIR --into TARGET_DOMAIN_DIR [--exclusions FILE] [--json]');
+    const positionals = args.filter((a) => !a.startsWith('-'));
+    const sourceArg = positionals[0];
+    const targetArg = intoFlag ?? positionals[1];
+    if (!sourceArg || !targetArg) {
+      throw usageError('natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--exclusions FILE] [--json]');
     }
     const sourceRoot = resolve(sourceArg);
-    const targetRoot = resolve(intoFlag);
+    const targetRoot = resolve(targetArg);
     if (!existsSync(sourceRoot) || !existsSync(targetRoot)) {
       throw usageError(`Both source (${sourceRoot}) and target (${targetRoot}) domain directories must exist.`);
     }

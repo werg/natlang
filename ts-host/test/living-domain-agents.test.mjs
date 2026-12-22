@@ -1436,3 +1436,28 @@ test('Stochastic evolve executor uses backend seed policy so parallel rollouts d
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('natlang evolve promote accepts both positional target and --into flag', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-promote-cli-'));
+  const src = join(workDir, 'src-domain');
+  const dst1 = join(workDir, 'dst-pos');
+  const dst2 = join(workDir, 'dst-flag');
+  try {
+    mkdirSync(join(src, 'packages', 'demo-pkg'), { recursive: true });
+    mkdirSync(join(dst1, 'packages', 'demo-pkg'), { recursive: true });
+    mkdirSync(join(dst2, 'packages', 'demo-pkg'), { recursive: true });
+    writeFileSync(join(src, 'packages', 'demo-pkg', 'helper.ts'), 'export const answer = 42;\n', 'utf8');
+
+    const cli = resolve(REPO_ROOT, 'ts-host', 'dist', 'cli', 'main.js');
+    const out1 = JSON.parse(execFileSync(process.execPath, [cli, 'evolve', 'promote', src, dst1, '--json'], { encoding: 'utf8' }));
+    assert.ok(out1.codePromoted.includes('packages/demo-pkg/helper.ts'));
+    assert.equal(readFileSync(join(dst1, 'packages', 'demo-pkg', 'helper.ts'), 'utf8'), 'export const answer = 42;\n');
+
+    const out2 = JSON.parse(execFileSync(process.execPath, [cli, 'evolve', 'promote', src, '--into', dst2, '--json'], { encoding: 'utf8' }));
+    assert.ok(out2.codePromoted.includes('packages/demo-pkg/helper.ts'));
+    assert.equal(readFileSync(join(dst2, 'packages', 'demo-pkg', 'helper.ts'), 'utf8'), 'export const answer = 42;\n');
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
