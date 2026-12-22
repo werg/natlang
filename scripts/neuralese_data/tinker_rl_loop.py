@@ -5268,7 +5268,7 @@ def run_evolve_swe_group(
             '--rl-capture',
             '--no-reference-executor',
             '--consolidate-every', '0',
-            '--sandbox', str(task_spec.get('sandbox') or 'docker'),
+            '--sandbox', 'docker' if evolve_image else str(task_spec.get('sandbox') or 'docker'),
             '--image', str(evolve_image),
             '--max-seconds', str(int(evolve_max_seconds)),
             '--executor-temperature', f'{eff_temp:.4f}',

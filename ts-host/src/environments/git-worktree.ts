@@ -41,6 +41,19 @@ export type GitWorktreeEnvironmentOptions = {
   security?: Partial<SecurityPolicy>;
 };
 
+const DEFAULT_HOST_CHILD_VMEM_KB = 4 * 1024 * 1024; // 4 GiB per-child virtual memory cap
+
+function hostBoundedBashArgs(command: string): [string, string, string, string] {
+  // Enforce a per-child virtual-memory cap so runaway model code (e.g. `dp = [0] * 10**10`)
+  // fails cleanly with MemoryError inside the subprocess instead of OOM-killing the parent RL cgroup.
+  return [
+    '-c',
+    `ulimit -v ${DEFAULT_HOST_CHILD_VMEM_KB} 2>/dev/null || true; exec bash -c "$1"`,
+    'natlang-exec',
+    command,
+  ];
+}
+
 function runSubprocess(
   command: string,
   args: readonly string[],
@@ -574,7 +587,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
       PYTHONNOUSERSITE: '1',
       ...(options.env ?? {}),
     };
-    const res = await runSubprocess('bash', ['-c', command], {
+    const res = await runSubprocess('bash', hostBoundedBashArgs(command), {
       cwd,
       timeoutMs: options.timeoutMs ?? this.security.maxCommandTimeoutMs,
       maxOutputBytes: this.security.maxOutputBytes,
@@ -608,7 +621,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
         PYTHONNOUSERSITE: '1',
         ...(this.verifierDir ? { NATLANG_VERIFIER_DIR: this.verifierDir } : {}),
       };
-      const res = await runSubprocess('bash', ['-c', cmd], {
+      const res = await runSubprocess('bash', hostBoundedBashArgs(cmd), {
         cwd: this.workspaceRoot,
         timeoutMs: this.security.maxCommandTimeoutMs,
         maxOutputBytes: this.security.maxOutputBytes,

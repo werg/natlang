@@ -281,3 +281,26 @@ test('prepareDockerVerifierCommand rewrites host venv python and read-only mount
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('GitWorktreeEnvironment caps runaway child memory so model code raises MemoryError instead of OOM-killing parent', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { GitWorktreeEnvironment } = await import('../dist/environments/git-worktree.js');
+
+  const src = mkdtempSync(join(tmpdir(), 'natlang-memcap-src-'));
+  writeFileSync(join(src, 'README.md'), 'hello\n', 'utf8');
+  const env = await GitWorktreeEnvironment.create({ id: 'memcap-test', sourceDir: src });
+  try {
+    const ok = await env.exec('python3 -c "print(123)"');
+    assert.equal(ok.exitCode, 0);
+    assert.equal(ok.stdout.trim(), '123');
+
+    const oom = await env.exec('python3 -c "x = bytearray(5 * 1024**3)"');
+    assert.notEqual(oom.exitCode, 0);
+    assert.match(oom.stderr, /MemoryError|Killed|Cannot allocate/i);
+  } finally {
+    await env.dispose();
+    rmSync(src, { recursive: true, force: true });
+  }
+});
