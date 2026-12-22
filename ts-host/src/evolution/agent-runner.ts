@@ -63,6 +63,8 @@ export type ModelRunnerConfig = {
   topP?: number;
   /** Optional explicit runtime seed policy. When omitted and `temperature > 0`, defaults to `{ mode: 'backend' }` so parallel rollouts do not share a `root: 0` derived seed. */
   seed?: NatlangRuntimeOptions['seed'];
+  /** Per-turn completion token cap preventing single-turn runaway loops on 128k-context servers (default `8192`, matching Tinker RL; set `0` to disable). */
+  maxTurnTokens?: number;
   /** Optional path to program weights / LoRA adapter / soft-state bundle (auto-discovered from `<domainRoot>/.natlang/weights` on native servers). */
   weightsPath?: string;
   /** Optional Mode-P T3 live compile-site JIT endpoint URL for local adapter / soft-prompt adaptation. */
@@ -373,6 +375,8 @@ function ensureNativeCompactionCapture(
   };
 }
 
+const DEFAULT_EVOLVE_MAX_TURN_TOKENS = 8192;
+
 async function acquireRuntime(
   config: ModelRunnerConfig,
   extra: {
@@ -396,11 +400,24 @@ async function acquireRuntime(
           typeof config.topP === 'number' && Number.isFinite(config.topP)
             ? config.topP
             : (typeof effTemp === 'number' && effTemp > 0 && request.top_p === undefined ? 0.95 : undefined);
+        const turnCap =
+          config.maxTurnTokens === 0
+            ? undefined
+            : (typeof config.maxTurnTokens === 'number' && Number.isFinite(config.maxTurnTokens) && config.maxTurnTokens > 0
+              ? Math.floor(config.maxTurnTokens)
+              : DEFAULT_EVOLVE_MAX_TURN_TOKENS);
+        const effMaxTokens =
+          turnCap === undefined
+            ? request.max_tokens
+            : (typeof request.max_tokens === 'number' && request.max_tokens > 0
+              ? Math.min(request.max_tokens, turnCap)
+              : turnCap);
         const effReq = {
           ...request,
           ...(config.rlCapture ? { exact_ids: true as const } : {}),
           ...(typeof config.temperature === 'number' ? { temperature: config.temperature } : {}),
           ...(effTopP !== undefined ? { top_p: effTopP } : {}),
+          ...(effMaxTokens !== undefined ? { max_tokens: effMaxTokens } : {}),
           ...(extra.phase && request.x_natlang_phase === undefined ? { x_natlang_phase: extra.phase } : {}),
         };
         const response = await inner(effReq, signal);

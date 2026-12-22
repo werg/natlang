@@ -1394,12 +1394,15 @@ test('Stochastic evolve executor uses backend seed policy so parallel rollouts d
     writeFileSync(join(repoDir, 'ok.txt'), 'ok\n', 'utf8');
 
     const seenSeeds = { stochastic: [], deterministic: [] };
-    const makeExecutor = (temperature, bucket) =>
+    const seenMaxTokens = { defaultCap: [], customCap: [], uncapped: [] };
+    const makeExecutor = (temperature, bucket, maxTurnTokens, maxBucket) =>
       createNatlangDomainExecutor({
         modelId: 'mock-seed-policy',
         temperature,
+        ...(maxTurnTokens !== undefined ? { maxTurnTokens } : {}),
         driver: async (request) => {
           bucket.push(request.seed);
+          if (maxBucket) maxBucket.push(request.max_tokens);
           return {
             calls: [['return_result', { status: 'success', value: 'done' }]],
             prompt_tokens: 10,
@@ -1418,13 +1421,17 @@ test('Stochastic evolve executor uses backend seed policy so parallel rollouts d
       verifierCommand: 'test -f ok.txt',
     };
 
-    await runLivingEvolutionStep({ domainRoot: domainCopy, task, executor: makeExecutor(0.85, seenSeeds.stochastic) });
-    await runLivingEvolutionStep({ domainRoot: domainCopy, task, executor: makeExecutor(0, seenSeeds.deterministic) });
+    await runLivingEvolutionStep({ domainRoot: domainCopy, task, executor: makeExecutor(0.85, seenSeeds.stochastic, undefined, seenMaxTokens.defaultCap) });
+    await runLivingEvolutionStep({ domainRoot: domainCopy, task, executor: makeExecutor(0, seenSeeds.deterministic, 2048, seenMaxTokens.customCap) });
+    await runLivingEvolutionStep({ domainRoot: domainCopy, task, executor: makeExecutor(0, [], 0, seenMaxTokens.uncapped) });
 
     assert.ok(seenSeeds.stochastic.length >= 1);
     assert.ok(seenSeeds.stochastic.every((s) => s === null), `expected null backend seed for T>0, got ${JSON.stringify(seenSeeds.stochastic)}`);
     assert.ok(seenSeeds.deterministic.length >= 1);
     assert.ok(seenSeeds.deterministic.every((s) => typeof s === 'number'), `expected numeric derived seed for T=0, got ${JSON.stringify(seenSeeds.deterministic)}`);
+    assert.ok(seenMaxTokens.defaultCap.every((m) => typeof m === 'number' && m <= 8192), `expected <=8192 cap, got ${JSON.stringify(seenMaxTokens.defaultCap)}`);
+    assert.ok(seenMaxTokens.customCap.every((m) => typeof m === 'number' && m <= 2048), `expected <=2048 cap, got ${JSON.stringify(seenMaxTokens.customCap)}`);
+    assert.ok(seenMaxTokens.uncapped.every((m) => m === undefined || m > 8192 || typeof m === 'number'), 'uncapped opt-out accepted');
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
