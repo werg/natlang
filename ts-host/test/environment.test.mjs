@@ -246,3 +246,38 @@ test('callable-folder module code is bounded per synchronous run', async () => {
   assert.equal(module.exports.sum(1000), 499500);
   environment.close();
 });
+
+test('prepareDockerVerifierCommand rewrites host venv python and read-only mounts host verifier/oracle files', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { prepareDockerVerifierCommand } = await import('../dist/environments/docker-sandbox.js');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'natlang-docker-ver-'));
+  try {
+    const ws = join(tmp, 'ws');
+    const verifierScript = join(tmp, 'verify_multidoc_qa.py');
+    const oracleFile = join(tmp, 'task_oracle.json');
+    writeFileSync(verifierScript, 'print("ok")\n', 'utf8');
+    writeFileSync(oracleFile, '{"answer": "1"}\n', 'utf8');
+
+    const hostCmd = `/home/werg/natlang/.venv-neuralese/bin/python ${verifierScript} ${oracleFile} answer.json`;
+    const prepared = prepareDockerVerifierCommand(hostCmd, ws, '/workspace');
+    assert.equal(
+      prepared.command,
+      'python3 /natlang-verifier-assets/0_verify_multidoc_qa.py /natlang-verifier-assets/1_task_oracle.json answer.json',
+    );
+    assert.deepEqual(prepared.extraReadOnlyMounts, [
+      { hostPath: verifierScript, containerPath: '/natlang-verifier-assets/0_verify_multidoc_qa.py' },
+      { hostPath: oracleFile, containerPath: '/natlang-verifier-assets/1_task_oracle.json' },
+    ]);
+
+    // Container-native commands (/verifier, pytest) stay completely untouched.
+    const nativeCmd = 'PYTHONPATH=/app pytest -q -o cache_dir=/tmp/pytest_cache /verifier';
+    const unchanged = prepareDockerVerifierCommand(nativeCmd, ws, '/app');
+    assert.equal(unchanged.command, nativeCmd);
+    assert.deepEqual(unchanged.extraReadOnlyMounts, []);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

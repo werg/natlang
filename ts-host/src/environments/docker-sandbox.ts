@@ -10,8 +10,8 @@
  */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, rmSync, statSync } from 'node:fs';
+import { basename, relative, resolve } from 'node:path';
 import { untrusted, type Untrusted } from '../runtime/surface.js';
 import {
   createTrustedPythonVerifierBootstrap,
@@ -51,6 +51,115 @@ export type DockerSandboxEnvironmentOptions = {
   verifierFn?: (workspaceRoot: string) => Promise<EnvironmentVerifierResult> | EnvironmentVerifierResult;
   security?: Partial<SecurityPolicy>;
 };
+
+export type DockerVerifierReadOnlyMount = {
+  hostPath: string;
+  containerPath: string;
+};
+
+const CONTAINER_SYSTEM_PATH_PREFIXES = [
+  '/bin/',
+  '/dev/',
+  '/etc/',
+  '/lib/',
+  '/lib64/',
+  '/proc/',
+  '/sys/',
+  '/usr/',
+  '/var/',
+  '/verifier/',
+  '/natlang-py-bootstrap/',
+  '/natlang-verifier-assets/',
+];
+
+const HOST_PYTHON_BIN_RE = /^\/(?:home|Users|root|opt|srv|mnt)\/.+\/python(?:\d+(?:\.\d+)*)?$/;
+
+function shellQuoteSingle(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Translate host-only verifier commands (e.g., `/home/.../.venv/bin/python /host/_verifiers/v.py /host/_oracle/t.json`)
+ * so they execute cleanly inside an isolated Docker verifier container without ever exposing host paths to agent `exec()`.
+ *
+ * - Host-local Python virtualenv executables are rewritten to `python3` (the container's Python).
+ * - Regular files referenced by absolute host paths outside the workspace are individually bind-mounted `:ro`
+ *   under `/natlang-verifier-assets/` ONLY for the verifier container.
+ */
+export function prepareDockerVerifierCommand(
+  command: string,
+  workspaceRoot: string,
+  containerWorkdir: string,
+): { command: string; extraReadOnlyMounts: DockerVerifierReadOnlyMount[] } {
+  const tokenRe = /'([^']*)'|"((?:\\.|[^"\\])*)"|(\S+)/g;
+  const resolvedWs = resolve(workspaceRoot);
+  const workdirPrefix = containerWorkdir.endsWith('/') ? containerWorkdir : `${containerWorkdir}/`;
+  const mountByHost = new Map<string, string>();
+  const extraReadOnlyMounts: DockerVerifierReadOnlyMount[] = [];
+
+  let seenExecutable = false;
+  let lastIndex = 0;
+  let rewritten = '';
+
+  for (const match of command.matchAll(tokenRe)) {
+    const start = match.index ?? 0;
+    const raw = match[0];
+    const single = match[1];
+    const dbl = match[2];
+    const bare = match[3];
+    const unquoted =
+      single !== undefined
+        ? single
+        : dbl !== undefined
+          ? dbl.replace(/\\(["\\$`])/g, '$1')
+          : (bare ?? '');
+
+    rewritten += command.slice(lastIndex, start);
+    lastIndex = start + raw.length;
+
+    const isEnvAssign = !seenExecutable && /^[A-Za-z_][A-Za-z0-9_]*=/.test(unquoted);
+    if (!seenExecutable && !isEnvAssign) {
+      seenExecutable = true;
+      if (HOST_PYTHON_BIN_RE.test(unquoted)) {
+        rewritten += 'python3';
+        continue;
+      }
+    }
+
+    if (
+      unquoted.startsWith('/') &&
+      unquoted !== containerWorkdir &&
+      !unquoted.startsWith(workdirPrefix) &&
+      !CONTAINER_SYSTEM_PATH_PREFIXES.some((p) => unquoted.startsWith(p))
+    ) {
+      const resolvedHost = resolve(unquoted);
+      const relToWs = relative(resolvedWs, resolvedHost);
+      const insideWs = relToWs === '' || (!relToWs.startsWith('..') && !relToWs.startsWith('/'));
+      if (!insideWs && existsSync(resolvedHost)) {
+        try {
+          if (statSync(resolvedHost).isFile()) {
+            let containerPath = mountByHost.get(resolvedHost);
+            if (!containerPath) {
+              const safeBase = basename(resolvedHost).replace(/[^A-Za-z0-9._-]/g, '_') || 'asset';
+              containerPath = `/natlang-verifier-assets/${extraReadOnlyMounts.length}_${safeBase}`;
+              mountByHost.set(resolvedHost, containerPath);
+              extraReadOnlyMounts.push({ hostPath: resolvedHost, containerPath });
+            }
+            rewritten += single !== undefined || dbl !== undefined ? shellQuoteSingle(containerPath) : containerPath;
+            continue;
+          }
+        } catch {
+          // Ignore stat failures and preserve the original token.
+        }
+      }
+    }
+
+    rewritten += raw;
+  }
+
+  rewritten += command.slice(lastIndex);
+  return { command: rewritten, extraReadOnlyMounts };
+}
 
 function forceRemoveContainer(containerName: string): Promise<void> {
   return new Promise((resolvePromise) => {
@@ -284,7 +393,14 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
 
   private dockerArgs(
     command: string,
-    options: { containerName: string; cwdRel?: string; includeVerifier: boolean; pyBootstrapDir?: string; env?: Record<string, string> },
+    options: {
+      containerName: string;
+      cwdRel?: string;
+      includeVerifier: boolean;
+      pyBootstrapDir?: string;
+      extraReadOnlyMounts?: readonly DockerVerifierReadOnlyMount[];
+      env?: Record<string, string>;
+    },
   ): string[] {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
     const gid = typeof process.getgid === 'function' ? process.getgid() : 1000;
@@ -337,6 +453,11 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
         '-e',
         'PYTHONPATH=/natlang-py-bootstrap',
       );
+    }
+    if (options.includeVerifier && options.extraReadOnlyMounts) {
+      for (const mount of options.extraReadOnlyMounts) {
+        args.push('-v', `${mount.hostPath}:${mount.containerPath}:ro`);
+      }
     }
     for (const [k, v] of Object.entries(options.env ?? {})) {
       args.push('-e', `${k}=${v}`);
@@ -400,18 +521,27 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     scrubGitHooks(this.workspaceRoot);
     scrubUntrustedPythonStartupFiles(this.workspaceRoot, this.backing.baselineFiles);
     if (this.verifierFn) return await this.verifierFn(this.workspaceRoot);
-    const cmd = verifierCommand ?? this.verifierCommand;
-    if (!cmd) throw new Error(`No verifierCommand or verifierFn configured for Docker environment "${this.id}".`);
+    const rawCmd = verifierCommand ?? this.verifierCommand;
+    if (!rawCmd) throw new Error(`No verifierCommand or verifierFn configured for Docker environment "${this.id}".`);
+    const prepared = prepareDockerVerifierCommand(rawCmd, this.workspaceRoot, this.containerWorkdir);
     const containerName = `natlang-sbx-${randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const pyBootstrapDir = createTrustedPythonVerifierBootstrap();
     this.activeContainers.add(containerName);
     let res;
     try {
-      res = await runDocker(this.dockerArgs(cmd, { containerName, includeVerifier: true, pyBootstrapDir }), {
-        timeoutMs: this.security.maxCommandTimeoutMs,
-        maxOutputBytes: this.security.maxOutputBytes,
-        containerName,
-      });
+      res = await runDocker(
+        this.dockerArgs(prepared.command, {
+          containerName,
+          includeVerifier: true,
+          pyBootstrapDir,
+          extraReadOnlyMounts: prepared.extraReadOnlyMounts,
+        }),
+        {
+          timeoutMs: this.security.maxCommandTimeoutMs,
+          maxOutputBytes: this.security.maxOutputBytes,
+          containerName,
+        },
+      );
     } finally {
       this.activeContainers.delete(containerName);
       rmSync(pyBootstrapDir, { recursive: true, force: true });
