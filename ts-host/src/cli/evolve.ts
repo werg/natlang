@@ -782,7 +782,6 @@ export async function evolveCommand(argv: string[]): Promise<number> {
   }
 
   if (sub === 'promote') {
-    const asJson = takeBool(args, '--json');
     const intoFlag = takeFlag(args, '--into') ?? takeFlag(args, '--dir');
     const exclusionsFile = takeFlag(args, '--exclusions');
     const sourceArg = args.find((a) => !a.startsWith('-'));

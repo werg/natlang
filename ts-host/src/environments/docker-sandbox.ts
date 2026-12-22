@@ -10,8 +10,8 @@
  */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, rmSync, statSync } from 'node:fs';
-import { basename, relative, resolve } from 'node:path';
+import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import { untrusted, type Untrusted } from '../runtime/surface.js';
 import {
   createTrustedPythonVerifierBootstrap,
@@ -73,6 +73,74 @@ const CONTAINER_SYSTEM_PATH_PREFIXES = [
 ];
 
 const HOST_PYTHON_BIN_RE = /^\/(?:home|Users|root|opt|srv|mnt)\/.+\/python(?:\d+(?:\.\d+)*)?$/;
+
+const BLOCKED_EXTERNAL_SYMLINK_RE =
+  /(?:^|\/)(?:_oracle|_verifiers|\.git|\.ssh|\.config|\.aws|\.gnupg|etc|proc|sys|root)(?:\/|$)|\/exclusions\.json$/i;
+
+/**
+ * Inspect a trusted task `sourceDir` ONCE at sandbox creation time and collect read-only
+ * Docker bind mounts for any pre-existing symlinks pointing to regular files outside `sourceDir`
+ * (for example large read-only SQLite databases on `/mnt/external/...`).
+ *
+ * Security invariants:
+ *  - Runs strictly against `sourceDir` BEFORE any untrusted agent code runs (never re-scanned).
+ *  - Only mounts regular files (never directories) outside `sourceDir`.
+ *  - Rejects oracle, verifier, credential, and OS system paths.
+ */
+export function collectExternalSymlinkReadOnlyMounts(
+  sourceDir: string,
+  options: { maxDepth?: number; maxEntries?: number } = {},
+): DockerVerifierReadOnlyMount[] {
+  const maxDepth = options.maxDepth ?? 6;
+  const maxEntries = options.maxEntries ?? 5000;
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(resolve(sourceDir));
+  } catch {
+    return [];
+  }
+  const rootPrefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+  const seen = new Set<string>();
+  const mounts: DockerVerifierReadOnlyMount[] = [];
+  let visited = 0;
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth || visited >= maxEntries) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (visited >= maxEntries) return;
+      visited += 1;
+      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '__pycache__') {
+        continue;
+      }
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        try {
+          const target = realpathSync(full);
+          if (target === rootReal || target.startsWith(rootPrefix)) continue;
+          if (BLOCKED_EXTERNAL_SYMLINK_RE.test(target)) continue;
+          if (!statSync(target).isFile()) continue;
+          if (!seen.has(target)) {
+            seen.add(target);
+            mounts.push({ hostPath: target, containerPath: target });
+          }
+        } catch {
+          // Ignore broken symlinks or inaccessible targets.
+        }
+      } else if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      }
+    }
+  };
+
+  walk(rootReal, 0);
+  return mounts;
+}
 
 function shellQuoteSingle(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -270,6 +338,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   private readonly verifierCommand?: string;
   private readonly verifierDir?: string;
   private readonly verifierFn?: DockerSandboxEnvironmentOptions['verifierFn'];
+  private readonly workspaceSymlinkMounts: readonly DockerVerifierReadOnlyMount[];
 
   private constructor(
     backing: GitWorktreeEnvironment,
@@ -280,6 +349,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     pidsLimit: number,
     security: SecurityPolicy,
     options: Pick<DockerSandboxEnvironmentOptions, 'verifierCommand' | 'verifierDir' | 'verifierFn'>,
+    workspaceSymlinkMounts: readonly DockerVerifierReadOnlyMount[],
   ) {
     this.backing = backing;
     this.id = backing.id;
@@ -293,10 +363,12 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     this.verifierCommand = options.verifierCommand;
     this.verifierDir = options.verifierDir ? resolve(options.verifierDir) : undefined;
     this.verifierFn = options.verifierFn;
+    this.workspaceSymlinkMounts = workspaceSymlinkMounts;
   }
 
   static async create(options: DockerSandboxEnvironmentOptions): Promise<DockerSandboxEnvironment> {
     const security = mergeSecurityPolicy(options.security);
+    const workspaceSymlinkMounts = collectExternalSymlinkReadOnlyMounts(options.sourceDir);
     const backing = await GitWorktreeEnvironment.create({
       id: options.id,
       sourceDir: options.sourceDir,
@@ -316,6 +388,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
         verifierDir: options.verifierDir,
         verifierFn: options.verifierFn,
       },
+      workspaceSymlinkMounts,
     );
   }
 
@@ -454,8 +527,16 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
         'PYTHONPATH=/natlang-py-bootstrap',
       );
     }
+    const mountedContainerPaths = new Set<string>();
+    for (const mount of this.workspaceSymlinkMounts) {
+      if (mountedContainerPaths.has(mount.containerPath)) continue;
+      mountedContainerPaths.add(mount.containerPath);
+      args.push('-v', `${mount.hostPath}:${mount.containerPath}:ro`);
+    }
     if (options.includeVerifier && options.extraReadOnlyMounts) {
       for (const mount of options.extraReadOnlyMounts) {
+        if (mountedContainerPaths.has(mount.containerPath)) continue;
+        mountedContainerPaths.add(mount.containerPath);
         args.push('-v', `${mount.hostPath}:${mount.containerPath}:ro`);
       }
     }

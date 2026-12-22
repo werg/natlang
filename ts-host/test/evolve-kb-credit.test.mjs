@@ -938,3 +938,25 @@ test('runLivingEvolutionStep feeds verified oracle outcomes into JIT support und
     rmSync(work, { recursive: true, force: true });
   }
 });
+
+test('isTaskDiaryNoise rejects ContractNLI/multi-constraint episode summaries while keeping reusable rules', async () => {
+  const { isTaskDiaryNoise } = await import('../dist/memory/project-kb.js');
+  assert.equal(
+    isTaskDiaryNoise(
+      'ContractNLI NDA clause audit (doc_id=359, 5 clauses): Read hypotheses — Wrote audit.json with 5 verdicts (nda-1 contradicted spans 12,13).',
+    ),
+    true,
+  );
+  assert.equal(
+    isTaskDiaryNoise(
+      'Multi-constraint compliance task (ko_ifmulti_24a78d2d4a, 2 simultaneous constraints): Read BRIEF — Solved min of 2√x + 1/x is 3.',
+    ),
+    true,
+  );
+  assert.equal(
+    isTaskDiaryNoise(
+      'For SQLite analytics queries, inspect schema via sqlite3 database.sqlite ".tables" and PRAGMA table_info before writing query.sql.',
+    ),
+    false,
+  );
+});

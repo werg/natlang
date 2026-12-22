@@ -304,3 +304,38 @@ test('GitWorktreeEnvironment caps runaway child memory so model code raises Memo
     rmSync(src, { recursive: true, force: true });
   }
 });
+
+test('collectExternalSymlinkReadOnlyMounts mounts safe external data files and blocks oracle/dir symlinks', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync, realpathSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { collectExternalSymlinkReadOnlyMounts } = await import('../dist/environments/docker-sandbox.js');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'natlang-docker-symlink-'));
+  try {
+    const extDataDir = join(tmp, 'ext-data');
+    const extOracleDir = join(tmp, '_oracle');
+    const ws = join(tmp, 'workspace');
+    mkdirSync(extDataDir, { recursive: true });
+    mkdirSync(extOracleDir, { recursive: true });
+    mkdirSync(ws, { recursive: true });
+
+    const dbFile = join(extDataDir, 'world.sqlite');
+    const oracleFile = join(extOracleDir, 'answer.json');
+    const internalFile = join(ws, 'local.txt');
+    writeFileSync(dbFile, 'SQLite format 3\0', 'utf8');
+    writeFileSync(oracleFile, '{"gold": 42}\n', 'utf8');
+    writeFileSync(internalFile, 'inside\n', 'utf8');
+
+    symlinkSync(dbFile, join(ws, 'database.sqlite'));
+    symlinkSync(oracleFile, join(ws, 'sneaky-oracle.json'));
+    symlinkSync(extDataDir, join(ws, 'sneaky-dir'));
+    symlinkSync(internalFile, join(ws, 'internal-link.txt'));
+
+    const mounts = collectExternalSymlinkReadOnlyMounts(ws);
+    const dbReal = realpathSync(dbFile);
+    assert.deepEqual(mounts, [{ hostPath: dbReal, containerPath: dbReal }]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

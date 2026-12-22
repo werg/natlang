@@ -26,5 +26,8 @@ export {
   scrubUntrustedPythonStartupFiles,
 } from './git-worktree.js';
 export type { GitWorktreeEnvironmentOptions } from './git-worktree.js';
-export { DockerSandboxEnvironment } from './docker-sandbox.js';
+export {
+  collectExternalSymlinkReadOnlyMounts,
+  DockerSandboxEnvironment,
+} from './docker-sandbox.js';
 export type { DockerSandboxEnvironmentOptions } from './docker-sandbox.js';
