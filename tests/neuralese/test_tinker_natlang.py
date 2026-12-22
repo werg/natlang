@@ -274,7 +274,8 @@ def test_build_grpo_datums_min_std_and_all_pass_jitter_guards():
     assert datums_tiny == []
     assert stats_tiny['skipped_small_spread'] == 1
 
-    # 3. Non-all-pass group with 0.10 budget exhaustion penalty uses min_std=0.25 floor (no ±1.73 blow-up!)
+    # 3. Zero-pass group with a penalized failure uses min_std=0.25 floor AND clamps zero-reward failed
+    # attempts to adv <= 0.0 so negative penalties can NEVER reinforce failed early-exit wrong answers!
     penalty_group = [
         {
             'task_id': 'f-2', 'group_id': 'g_pen', 'episode_id': f'ep_{i}',
@@ -287,12 +288,13 @@ def test_build_grpo_datums_min_std_and_all_pass_jitter_guards():
     assert stats_pen['groups_with_spread'] == 1
     assert stats_pen['min_std'] == pytest.approx(0.25)
     advs = [d.loss_fn_inputs['advantages'].to_torch().tolist()[-1] for d in datums_pen]
-    # mean = -0.025, std = 0.0433 < min_std=0.25 -> adv = (r - (-0.025)) / 0.25 = [+0.10, +0.10, +0.10, -0.30]
-    assert advs == pytest.approx([0.10, 0.10, 0.10, -0.30], abs=1e-5)
+    # Penalized failure keeps -0.30, while zero-reward wrong answers are clamped to 0.0 (never +0.10!).
+    assert advs == pytest.approx([0.0, 0.0, 0.0, -0.30], abs=1e-5)
 
-    # 4. Explicit opt-out min_std=1e-6 restores raw Z-score normalization
+    # 4. Explicit opt-out min_std=1e-6 keeps raw negative scale on penalized failure while still clamping failed 0.0
     datums_raw, _ = tn.build_grpo_datums(penalty_group, min_std=1e-6)
     advs_raw = [d.loss_fn_inputs['advantages'].to_torch().tolist()[-1] for d in datums_raw]
+    assert advs_raw[:-1] == pytest.approx([0.0, 0.0, 0.0], abs=1e-5)
     assert advs_raw[-1] == pytest.approx(-1.73205, abs=1e-3)
 
 

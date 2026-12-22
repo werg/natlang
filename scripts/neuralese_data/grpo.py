@@ -2278,15 +2278,18 @@ def student_neuralese_telemetry(stats):
 
 
 def apply_budget_exhaustion_penalty(episodes, penalty, stats=None):
-    """Penalize failing ``budget_exhaustion`` / ``repetition`` episodes strictly below non-exhausted attempts.
+    """Penalize failing ``budget_exhaustion`` / ``repetition`` episodes strictly below clean failures in mixed pass/fail groups.
 
-    Applies ONLY when a group has >= 1 failing episode with ``outcome in ('budget_exhaustion', 'repetition')`` AND
-    >= 1 episode that did NOT exhaust/loop, and skips memetic anchor groups so it never creates artificial spread on
-    all-exhausted groups or distorts memetic anchor comparisons. Scoped to non-teacher episodes so adding JOLT+
-    teachers never triggers penalties on an all-exhausted student group or alters student rewards."""
+    Applies ONLY when a group has >= 1 passing episode (``quality >= 1.0``) AND >= 1 failing episode with
+    ``outcome in ('budget_exhaustion', 'repetition')`` or ``repeated_actions >= 4``, and skips memetic anchor
+    groups. Zero-pass groups are NEVER penalized so group advantage normalization can never manufacture
+    positive advantage on failed early-exit wrong answers. Scoped to non-teacher episodes so adding JOLT+
+    teachers never triggers penalties on an all-failing student group or alters student rewards."""
     p = float(penalty or 0.0)
     pool = [e for e in episodes if e.get('role') != 'teacher']
     if p <= 0.0 or len(pool) < 2 or any(e.get('anchor') is not None for e in pool):
+        return 0
+    if not any(float(e.get('quality', 0.0)) >= 1.0 for e in pool):
         return 0
     exhausted = [
         e for e in pool

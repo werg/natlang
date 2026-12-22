@@ -522,10 +522,11 @@ def apply_tinker_reward_shaping(
          (50%), applied strictly on mixed (pass + fail) groups by default (``concise_all_pass=False``) so all-pass
          groups never suffer ``</think>`` collapse (matching ``grpo.apply_concise_pass_bonus``).
       5. Budget exhaustion / repetition / action-loop penalty (``budget_exhaustion_penalty=0.10`` default, ``0.0``
-         opt-out): when a group contains >= 1 failing episode that hit ``budget_exhaustion``/``repetition`` OR
-         ``repeated_actions >= 4`` (including wall-clock timeouts before ``max_model_requests``) AND >= 1
-         non-exhausted episode, subtracts ``budget_exhaustion_penalty`` from the exhausted/looping episodes without
-         fabricating spread on all-exhausted groups.
+         opt-out): ONLY when a group contains >= 1 passing episode AND >= 1 failing episode that hit
+         ``budget_exhaustion``/``repetition`` OR ``repeated_actions >= 4`` (including wall-clock timeouts before
+         ``max_model_requests``), subtracts ``budget_exhaustion_penalty`` from the exhausted/looping episodes.
+         Zero-pass groups are NEVER penalized so GRPO/GSPO normalization can never manufacture positive advantage
+         on failed early-exit wrong answers.
       6. Counterfactual lift groups (whose reward is lift in ``[-1, 1]``) and memetic anchor groups are never shifted.
       7. Total shaping bonus per episode is capped by ``max_total_shaping_bonus`` so pass/fail correctness strictly
          dominates every partial failure.
@@ -603,10 +604,11 @@ def apply_tinker_reward_shaping(
                             components=new_comps,
                         )
 
-    # 0b. Explicit budget_exhaustion / repetition / action-loop penalty (mixed groups only; skips all-exhausted groups).
+    # 0b. Explicit budget_exhaustion / repetition / action-loop penalty (mixed pass/fail groups ONLY;
+    # never fire on zero-pass groups where negative penalties would manufacture positive advantage on wrong answers).
     b_pen = max(0.0, float(budget_exhaustion_penalty or 0.0))
     penalized_ids: set[int] = set()
-    if b_pen > 0.0 and len(episodes) >= 2:
+    if b_pen > 0.0 and passing and len(episodes) >= 2:
         exhausted = [
             ep for ep in episodes
             if (not bool(ep.get('passed')) or bool(ep.get('timed_out')))

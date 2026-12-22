@@ -126,24 +126,36 @@ def test_budget_exhaustion_and_repetition_zero_graded_credit_and_penalty():
     assert grpo.episode_training_reward(0.0, 0.8, mode='graded', outcome='semantic_mismatch') == pytest.approx(0.8)
     assert grpo.episode_training_reward(1.0, 0.2, outcome='task_success') == 1.0
 
-    # Mixed failure group: budget_exhaustion & repetition penalized strictly below concise semantic_mismatch (0.0).
-    mixed_fail = [
+    # Zero-pass group (no passing episode): NO budget_exhaustion_penalty (never reward fast wrong answers!).
+    zero_pass_fail = [
+        {'quality': 0.0, 'reward': 0.0, 'outcome': 'semantic_mismatch'},
+        {'quality': 0.0, 'reward': 0.0, 'outcome': 'budget_exhaustion'},
+        {'quality': 0.0, 'reward': 0.0, 'outcome': 'repetition'},
+    ]
+    assert grpo.apply_budget_exhaustion_penalty(zero_pass_fail, 0.10) == 0
+    assert [e['reward'] for e in zero_pass_fail] == [0.0, 0.0, 0.0]
+    assert grpo.episode_advantages(zero_pass_fail) is None
+
+    # Mixed pass/fail group: budget_exhaustion & repetition penalized strictly below clean semantic_mismatch (0.0).
+    mixed_pass_fail = [
+        {'quality': 1.0, 'reward': 1.0, 'outcome': 'task_success'},
         {'quality': 0.0, 'reward': 0.0, 'outcome': 'semantic_mismatch'},
         {'quality': 0.0, 'reward': 0.0, 'outcome': 'budget_exhaustion'},
         {'quality': 0.0, 'reward': 0.0, 'outcome': 'repetition'},
     ]
     stats = collections.Counter()
-    penalized = grpo.apply_budget_exhaustion_penalty(mixed_fail, 0.10, stats=stats)
+    penalized = grpo.apply_budget_exhaustion_penalty(mixed_pass_fail, 0.10, stats=stats)
     assert penalized == 2
-    assert mixed_fail[0]['reward'] == pytest.approx(0.0)
-    assert mixed_fail[1]['reward'] == pytest.approx(-0.10)
-    assert mixed_fail[2]['reward'] == pytest.approx(-0.10)
-    assert mixed_fail[1]['budget_exhaustion_penalty'] == pytest.approx(0.10)
+    assert mixed_pass_fail[0]['reward'] == pytest.approx(1.0)
+    assert mixed_pass_fail[1]['reward'] == pytest.approx(0.0)
+    assert mixed_pass_fail[2]['reward'] == pytest.approx(-0.10)
+    assert mixed_pass_fail[3]['reward'] == pytest.approx(-0.10)
+    assert mixed_pass_fail[2]['budget_exhaustion_penalty'] == pytest.approx(0.10)
     assert stats['budget_exhaustion_penalty_episodes'] == 2
     assert stats['budget_exhaustion_penalty_groups'] == 1
-    advs = grpo.episode_advantages(mixed_fail)
+    advs = grpo.episode_advantages(mixed_pass_fail)
     assert advs is not None
-    assert advs[0] > 0.0 > advs[1] == pytest.approx(advs[2])
+    assert advs[0] > 0.0 > advs[1] > advs[2] == pytest.approx(advs[3])
 
     # All-exhausted group (including mix of budget_exhaustion + repetition): NO penalty, zero advantage!
     all_exhausted = [
@@ -243,8 +255,32 @@ def test_tinker_rubrics_budget_exhaustion_penalty_parity(tmp_path):
     assert sc_be.reward == 0.0 and sc_be.passed is False
     assert sc_rep.reward == 0.0 and sc_rep.passed is False
 
-    # apply_tinker_reward_shaping applies default 0.10 penalty even when concise_pass_bonus=0.0 & idiomatic_bonus=0.0.
+    # Zero-pass group: apply_tinker_reward_shaping must NOT penalize (never manufacture positive advantage on wrong answers).
+    zero_pass = [
+        {
+            'passed': False, 'timed_out': False, 'outcome': 'semantic_mismatch', 'reward': 0.0,
+            'rubric_kind': 'natlang_grpo',
+            'rubric_score': RubricScore('natlang_grpo', 0.0, False, False, {'base': 0.0, 'partial': 0.0}),
+            'turns': [],
+        },
+        {
+            'passed': False, 'timed_out': True, 'outcome': 'budget_exhaustion', 'reward': 0.0,
+            'rubric_kind': 'natlang_grpo',
+            'rubric_score': RubricScore('natlang_grpo', 0.0, False, True, {'base': 0.0, 'partial': 0.0}),
+            'turns': [],
+        },
+    ]
+    apply_tinker_reward_shaping(zero_pass, concise_pass_bonus=0.0, idiomatic_bonus=0.0)
+    assert [e['reward'] for e in zero_pass] == [0.0, 0.0]
+
+    # Mixed pass/fail group: apply_tinker_reward_shaping applies default 0.10 penalty even when concise/idiomatic=0.
     mixed = [
+        {
+            'passed': True, 'timed_out': False, 'outcome': 'task_success', 'reward': 1.0,
+            'rubric_kind': 'natlang_grpo',
+            'rubric_score': RubricScore('natlang_grpo', 1.0, True, False, {'base': 1.0, 'partial': 0.0}),
+            'turns': [],
+        },
         {
             'passed': False, 'timed_out': False, 'outcome': 'semantic_mismatch', 'reward': 0.0,
             'rubric_kind': 'natlang_grpo',
@@ -265,14 +301,16 @@ def test_tinker_rubrics_budget_exhaustion_penalty_parity(tmp_path):
         },
     ]
     apply_tinker_reward_shaping(mixed, concise_pass_bonus=0.0, idiomatic_bonus=0.0)
-    assert mixed[0]['reward'] == pytest.approx(0.0)
+    assert mixed[0]['reward'] == pytest.approx(1.0)
     assert mixed[0]['budget_exhaustion_penalty'] == 0.0
-    assert mixed[1]['reward'] == pytest.approx(-0.10)
-    assert mixed[1]['budget_exhaustion_penalty'] == pytest.approx(0.10)
-    assert mixed[1]['rubric_score'].reward == pytest.approx(-0.10)
-    assert mixed[1]['rubric_score'].components['budget_exhaustion_penalty'] == pytest.approx(0.10)
+    assert mixed[1]['reward'] == pytest.approx(0.0)
+    assert mixed[1]['budget_exhaustion_penalty'] == 0.0
     assert mixed[2]['reward'] == pytest.approx(-0.10)
     assert mixed[2]['budget_exhaustion_penalty'] == pytest.approx(0.10)
+    assert mixed[2]['rubric_score'].reward == pytest.approx(-0.10)
+    assert mixed[2]['rubric_score'].components['budget_exhaustion_penalty'] == pytest.approx(0.10)
+    assert mixed[3]['reward'] == pytest.approx(-0.10)
+    assert mixed[3]['budget_exhaustion_penalty'] == pytest.approx(0.10)
 
     # All-exhausted group is untouched (no bogus spread).
     all_ex = [

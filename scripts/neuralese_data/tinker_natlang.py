@@ -791,6 +791,7 @@ def build_grpo_datums(
         groups[gkey].append({
             'joint_role': row.get('joint_role'),
             'reward_scope': row.get('reward_scope'),
+            'rubric_kind': str(row.get('rubric_kind') or ''),
             'executor_case_id': str(row.get('executor_case_id')) if row.get('executor_case_id') is not None else None,
             'episode_id': str(row.get('episode_id')) if row.get('episode_id') is not None else None,
             'prompt_ids': [int(t) for t in prompt_ids],
@@ -919,6 +920,16 @@ def build_grpo_datums(
                 if not ep_valid:
                     continue
                 adv = (x['reward'] - ep_mean) / ep_denom
+            # Never reinforce a zero-reward failed attempt with positive advantage (e.g. when a zero-pass
+            # group contains negative penalties such as critical_failure or budget_exhaustion_penalty).
+            # Counterfactual-lift safe no-op SKIP (reward=0.0 vs -0.5 timeout) is deliberately exempt.
+            if (
+                x.get('passed') is False
+                and float(x['reward']) <= 0.0
+                and adv > 0.0
+                and x.get('rubric_kind') != 'counterfactual_lift'
+            ):
+                adv = 0.0
             if x['joint_role'] in roles and ekey in role_weights:
                 adv *= role_weights[ekey][roles[x['joint_role']]]
             if w_think < 1.0 and tmask is not None and ekey in ep_renorm:
