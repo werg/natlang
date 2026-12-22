@@ -61,6 +61,8 @@ export type ModelRunnerConfig = {
   temperature?: number;
   /** Optional nucleus sampling override (`top_p`). Defaults to `0.95` when `temperature > 0` to prevent repetition loops (set `1.0` to opt out). */
   topP?: number;
+  /** Optional explicit runtime seed policy. When omitted and `temperature > 0`, defaults to `{ mode: 'backend' }` so parallel rollouts do not share a `root: 0` derived seed. */
+  seed?: NatlangRuntimeOptions['seed'];
   /** Optional path to program weights / LoRA adapter / soft-state bundle (auto-discovered from `<domainRoot>/.natlang/weights` on native servers). */
   weightsPath?: string;
   /** Optional Mode-P T3 live compile-site JIT endpoint URL for local adapter / soft-prompt adaptation. */
@@ -422,6 +424,9 @@ async function acquireRuntime(
     jit.supportStore = join(extra.programRoot, '.natlang', 'jit-support.jsonl');
   };
 
+  const effectiveSeed: NatlangRuntimeOptions['seed'] | undefined =
+    config.seed ?? (typeof config.temperature === 'number' && config.temperature > 0 ? { mode: 'backend' } : undefined);
+
   if (config.driver) {
     const driverNeuralese = ensureNativeCompactionCapture(
       config.neuralese ?? (await config.driver.neuraleseRuntime?.()),
@@ -433,6 +438,7 @@ async function acquireRuntime(
         id: config.modelId ?? 'custom-driver',
         ...(config.maxTurns ? { maxTurns: config.maxTurns } : {}),
       },
+      ...(effectiveSeed ? { seed: effectiveSeed } : {}),
       ...(driverNeuralese ? { neuralese: driverNeuralese } : {}),
       programRoot: extra.programRoot,
       services: extra.services,
@@ -522,6 +528,7 @@ async function acquireRuntime(
       wrapDriver: attachCapture,
       runtime: {
         services: extra.services,
+        ...(effectiveSeed ? { seed: effectiveSeed } : {}),
         ...(extra.hostTools?.length ? { hostTools: extra.hostTools } : {}),
         ...(mergedCompiler ? { compiler: mergedCompiler } : {}),
         calls: callsOption,

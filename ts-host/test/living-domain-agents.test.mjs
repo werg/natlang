@@ -1380,3 +1380,52 @@ test('createNatlangDomainExecutor exposes direct bash, read_file, write_file, an
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('Stochastic evolve executor uses backend seed policy so parallel rollouts do not share derived root: 0 seed', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-evolve-seed-'));
+  try {
+    const domainCopy = join(workDir, 'domain');
+    cpSync(SWE_DOMAIN_ROOT, domainCopy, {
+      recursive: true,
+      filter: (src) => !src.includes('/.natlang/'),
+    });
+    const repoDir = join(workDir, 'repo');
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, 'ok.txt'), 'ok\n', 'utf8');
+
+    const seenSeeds = { stochastic: [], deterministic: [] };
+    const makeExecutor = (temperature, bucket) =>
+      createNatlangDomainExecutor({
+        modelId: 'mock-seed-policy',
+        temperature,
+        driver: async (request) => {
+          bucket.push(request.seed);
+          return {
+            calls: [['return_result', { status: 'success', value: 'done' }]],
+            prompt_tokens: 10,
+            completion_tokens: 5,
+          };
+        },
+      });
+
+    const task = {
+      id: 'seed-policy-test',
+      domain: 'software-engineering',
+      sourceGroup: 'demo-seed',
+      split: 'train',
+      prompt: 'Return done.',
+      sourceDir: repoDir,
+      verifierCommand: 'test -f ok.txt',
+    };
+
+    await runLivingEvolutionStep({ domainRoot: domainCopy, task, executor: makeExecutor(0.85, seenSeeds.stochastic) });
+    await runLivingEvolutionStep({ domainRoot: domainCopy, task, executor: makeExecutor(0, seenSeeds.deterministic) });
+
+    assert.ok(seenSeeds.stochastic.length >= 1);
+    assert.ok(seenSeeds.stochastic.every((s) => s === null), `expected null backend seed for T>0, got ${JSON.stringify(seenSeeds.stochastic)}`);
+    assert.ok(seenSeeds.deterministic.length >= 1);
+    assert.ok(seenSeeds.deterministic.every((s) => typeof s === 'number'), `expected numeric derived seed for T=0, got ${JSON.stringify(seenSeeds.deterministic)}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

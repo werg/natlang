@@ -2560,6 +2560,19 @@ def test_sampling_proxy_generates_unique_seeds_for_stochastic_calls(monkeypatch)
     proxy._handle_chat_completion('ep-greedy-seeded', {'messages': msg, 'temperature': 0.0, 'seed': 7})
     assert seen_params[-1]['seed'] == 7
 
+    # 5. Configured sibling RL episodes sharing the same client-derived seed (e.g. ts-host root: 0)
+    #    must receive distinct salted seeds when temperature > 0, while greedy stays exact.
+    salted_seeds: list[int] = []
+    for idx in range(4):
+        ep = f'step233-task0-sample{idx}'
+        proxy.configure_episode(ep)
+        proxy._handle_chat_completion(ep, {'messages': msg, 'temperature': 0.85, 'seed': 987654321})
+        salted_seeds.append(seen_params[-1]['seed'])
+    assert len(set(salted_seeds)) == 4, f'Sibling RL episodes collided on derived seed: {salted_seeds}'
+    assert all(isinstance(s, int) and 0 <= s < (1 << 31) for s in salted_seeds)
+    proxy._handle_chat_completion('step233-task0-sample0', {'messages': msg, 'temperature': 0.0, 'seed': 987654321})
+    assert seen_params[-1]['seed'] == 987654321
+
 
 
 

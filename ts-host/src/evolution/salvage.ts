@@ -62,15 +62,20 @@ function readJsonl<T>(path: string): T[] {
     .map((line) => JSON.parse(line) as T);
 }
 
+const SKIPPED_SALVAGE_DIRS = new Set(['.git', 'node_modules', 'meta-bank', 'hkb', 'weights', 'calls']);
+const SKIPPED_SALVAGE_EXTS = /\.(?:safetensors|pt|pth|bin|gguf|sqlite|sqlite-wal|sqlite-shm|db|npz|npy|parquet|arrow)$/i;
+
 function listFilesRel(root: string): string[] {
   const out: string[] = [];
   const walk = (dir: string) => {
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      if (SKIPPED_SALVAGE_DIRS.has(entry.name)) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (entry.isFile()) out.push(relative(root, full).split(sep).join('/'));
+      else if (entry.isFile() && !SKIPPED_SALVAGE_EXTS.test(entry.name)) {
+        out.push(relative(root, full).split(sep).join('/'));
+      }
     }
   };
   walk(root);

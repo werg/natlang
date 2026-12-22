@@ -20,6 +20,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -305,20 +306,26 @@ export function captureWorkspaceDiff(workspaceRoot: string): string | undefined 
   }
 }
 
+const SKIPPED_DIFF_DIRS = new Set(['.git', 'node_modules', 'meta-bank', 'hkb', 'weights', 'calls']);
+const SKIPPED_DIFF_EXTS = /\.(?:safetensors|pt|pth|bin|gguf|sqlite|sqlite-wal|sqlite-shm|db|npz|npy|parquet|arrow)$/i;
+const MAX_TREE_DIFF_FILE_BYTES = 4 * 1024 * 1024;
+
 function listTreeFiles(root: string): Map<string, string> {
   const map = new Map<string, string>();
   const walk = (dir: string) => {
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      if (SKIPPED_DIFF_DIRS.has(entry.name)) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile()) {
-        const rel = relative(root, full).split(sep).join('/');
+        if (SKIPPED_DIFF_EXTS.test(entry.name)) continue;
         try {
+          if (statSync(full).size > MAX_TREE_DIFF_FILE_BYTES) continue;
+          const rel = relative(root, full).split(sep).join('/');
           map.set(rel, readFileSync(full, 'utf8'));
         } catch {
-          // Skip unreadable binary files.
+          // Skip unreadable or oversized binary files.
         }
       }
     }

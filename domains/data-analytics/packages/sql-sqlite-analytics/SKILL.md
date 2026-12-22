@@ -9,3 +9,8 @@ Use `sqlHelper.ts` exports in `eval` (`quoteIdentifier`, `buildSchemaProbeSql`, 
    - Guard denominators with `NULLIF(denom, 0)` and exclude or handle `NULL` values explicitly (`WHERE col IS NOT NULL`, `COUNT(col)` vs `COUNT(*)`).
    - Match the exact rounding precision (`ROUND(val, 2)` or `ROUND(val, 4)`) and column projection order requested in the prompt.
 4. **Enforce deterministic ordering and clean single-statement output.** When the question asks for top-K or sorted output, include explicit tie-breakers in `ORDER BY`. Write one clean, read-only `SELECT` (or `WITH ... SELECT`) statement to `query.sql` and execute it against `database.sqlite` in read-only mode to verify non-empty, exact results.
+
+## Graduated Experience
+
+<!-- kb:kb_91e106251f46 -->
+- **[pkg:sql-sqlite-analytics | lift=0.38]** Write the final read-only SELECT into query.sql as the very last step, then verify it by running it against database.sqlite and confirming non-empty output. Do not leave query.sql as a placeholder comment.

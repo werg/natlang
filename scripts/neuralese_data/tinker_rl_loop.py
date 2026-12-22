@@ -1177,16 +1177,28 @@ def _execute_tinker_fb_and_optim(
     raise RuntimeError('unreachable')
 
 
-def resolve_sampling_seed(seed: Any, temperature: float) -> int | None:
+def resolve_sampling_seed(
+    seed: Any,
+    temperature: float,
+    *,
+    episode_salt: str | None = None,
+) -> int | None:
     """Resolve ``SamplingParams.seed`` for one Tinker completion call.
 
     Tinker samples deterministically when ``seed=None``, which collapses concurrent rollouts
     in a same-prompt RL group to bit-for-bit identical completions. Whenever the caller omits
-    ``seed`` and ``temperature > 0.0``, draw a fresh 31-bit random integer seed per call;
-    preserve explicit caller seeds and keep ``None`` at ``temperature == 0.0``.
+    ``seed`` and ``temperature > 0.0``, draw a fresh 31-bit random integer seed per call.
+    When an RL episode passes ``episode_salt`` (e.g. a unique per-rollout ``episode_key``)
+    at ``temperature > 0.0``, mix any caller-supplied deterministic seed with ``episode_salt``
+    so sibling rollouts cannot collapse onto a shared client-derived seed (e.g. ``root: 0``).
+    Un-salted explicit caller seeds and ``temperature == 0.0`` stay intact.
     """
     if seed is not None:
-        return int(seed)
+        base_seed = int(seed)
+        if episode_salt and float(temperature) > 0.0:
+            digest = hashlib.sha256(f'{episode_salt}:{base_seed}'.encode('utf-8')).digest()
+            return int.from_bytes(digest[:4], 'big') & 0x7FFFFFFF
+        return base_seed
     if float(temperature) > 0.0:
         return secrets.randbits(31)
     return None
@@ -1392,6 +1404,7 @@ class TinkerSamplingProxy:
         *,
         delegate_children: bool = False,
         explicit_child_only: bool = False,
+        episode_seed_salt: str | None = None,
     ) -> None:
         with self._lock:
             self._captures.pop(episode_key, None)
@@ -1402,6 +1415,7 @@ class TinkerSamplingProxy:
             self._episode_configs[episode_key] = {
                 'delegate_children': bool(delegate_children),
                 'explicit_child_only': bool(explicit_child_only),
+                'seed_salt': episode_key if episode_seed_salt is None else str(episode_seed_salt),
             }
 
     def set_episode_hindsight_hints(
@@ -1825,7 +1839,11 @@ class TinkerSamplingProxy:
         top_p = float(self.default_top_p if raw_top_p is None else raw_top_p)
         req_max = int(body.get('max_tokens') or body.get('max_completion_tokens') or self.default_max_tokens)
         max_tokens = min(req_max, self.default_max_tokens) if self.cap_max_tokens else req_max
-        seed = resolve_sampling_seed(body.get('seed'), temperature)
+        seed = resolve_sampling_seed(
+            body.get('seed'),
+            temperature,
+            episode_salt=str(ep_cfg.get('seed_salt') or '') or None,
+        )
 
         student_messages, stripped_inbound = strip_privileged_hindsight_from_messages(messages)
         hindsight_block = str(ep_cfg.get('hindsight_block') or '').strip()
