@@ -2122,6 +2122,7 @@ def train(args):
                         passthrough=not args.no_neuralese_passthrough,
                         adapters=learner.bundles,
                         trainable_rows=learner.trainable_rows,
+                        activation_gib=cur_act_gib,
                     )
                     mark('compiler_joint', t_cmp)
                     compiler_step_report = {**part_counts, **cmp_summary}

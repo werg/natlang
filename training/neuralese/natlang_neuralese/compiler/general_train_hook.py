@@ -598,10 +598,15 @@ class GeneralCompilerHook:
         passthrough: bool = True,
         adapters: Any = None,
         trainable_rows: Any = None,
+        activation_gib: float | None = None,
+        ce_chunk_tokens: int = 512,
     ) -> tuple[float, int, dict[str, float]]:
         """Run joint forward+backward on compressed ``inputs_embeds`` for all ``compiled_items``.
 
         Gradients accumulate into BOTH ``self.module`` (FP32) AND ``model``'s live LoRA weights.
+        Applies ``lfm3_fast.set_checkpointing`` under ``activation_gib`` before each backbone forward
+        and computes cross-entropy in ``ce_chunk_tokens`` slices so long compiled chains never spike
+        unified memory with uncheckpointed 24-layer activations or full-vocab FP32 logits.
         Chains carrying non-overlapping Neuralese ``imports`` have their post-header import positions shifted
         via ``shift_chain_imports`` and execute through ``forward_with_imports`` or ``lfm3_fast.hidden`` (skipping
         only if the backward caller's model cannot handle imports)."""
@@ -624,6 +629,14 @@ class GeneralCompilerHook:
         n_with_imports = 0
         n_skipped_imports = 0
         can_lfm3_fast = _supports_lfm3_fast_inputs_embeds(model)
+        eff_act_gib = (
+            float(activation_gib)
+            if activation_gib is not None
+            else (10.0 if device.type == 'cuda' else None)
+        )
+        chunk_sz = max(1, int(ce_chunk_tokens))
+        denom_f = float(max(1e-6, denominator))
+        backbone_layers = getattr(getattr(model, 'model', None), 'layers', None)
 
         for chain, span in compiled_items:
             imports = chain.get('imports') or ()
@@ -648,7 +661,8 @@ class GeneralCompilerHook:
             positions = torch.cat(pos_list)
             targets = torch.cat(tgt_list)
             weights = torch.cat(w_list)
-            embeds = embed_layer(ids_t)
+            with torch.no_grad():
+                embeds = embed_layer(ids_t)
             rel_body = self._split_cache.get(id(chain))
             seg_ids = (
                 build_header_segment_ids(span[1] - span[0], rel_body, device=device)
@@ -659,48 +673,76 @@ class GeneralCompilerHook:
                 embeds, positions, span, self.module, segment_ids=seg_ids,
             )
             k_eff = int(metrics['compiled_tokens'])
-            if imports:
-                shifted_imports = shift_chain_imports(imports, span, k_eff, sources=sources)
-                if forward_with_imports is not None:
-                    h = forward_with_imports(model, new_embeds, shifted_imports, sources, passthrough=passthrough)
-                else:
+            new_len = int(new_embeds.shape[0])
+            saved_ckpt_flags: list[bool] | None = None
+            try:
+                if imports:
+                    shifted_imports = shift_chain_imports(imports, span, k_eff, sources=sources)
+                    if forward_with_imports is not None:
+                        h = forward_with_imports(model, new_embeds, shifted_imports, sources, passthrough=passthrough)
+                    else:
+                        from ..train import lfm3_fast as lfm3_fast_train
+
+                        plan = lfm3_fast_train.passthrough_plan(
+                            [(0, shifted_imports, sources)],
+                            int(new_embeds.shape[0]),
+                            frozen_all=not bool(passthrough),
+                        )
+                        if plan['fixed']:
+                            raise ValueError('fixed native state imports must stay on the uncompiled SFT path')
+                        lengths = [int(new_embeds.shape[0])]
+                        embed_parts = [new_embeds]
+                        for doc_ids in plan['documents']:
+                            d_t = torch.from_numpy(np.asarray(doc_ids, dtype=np.int64)).to(device)
+                            with torch.no_grad():
+                                embed_parts.append(embed_layer(d_t))
+                            lengths.append(int(d_t.shape[0]))
+                        cat_embeds = torch.cat(embed_parts, dim=0)
+                        imp_tensors = lfm3_fast_train.passthrough_tensors(plan, device)
+                        if eff_act_gib is not None and backbone_layers is not None:
+                            saved_ckpt_flags = [bool(getattr(ly, 'gradient_checkpointing', False)) for ly in backbone_layers]
+                            lfm3_fast_train.set_checkpointing(model, int(cat_embeds.shape[0]), eff_act_gib)
+                        kw = {k: v for k, v in (('adapters', adapters), ('trainable_rows', trainable_rows)) if v is not None}
+                        h_all = lfm3_fast_train.hidden(
+                            model, None, lengths=lengths, imports=imp_tensors, inputs_embeds=cat_embeds, **kw,
+                        )
+                        h = h_all[: int(new_embeds.shape[0])]
+                    n_with_imports += 1
+                elif can_lfm3_fast and (adapters is not None or trainable_rows is not None):
                     from ..train import lfm3_fast as lfm3_fast_train
 
-                    plan = lfm3_fast_train.passthrough_plan(
-                        [(0, shifted_imports, sources)],
-                        int(new_embeds.shape[0]),
-                        frozen_all=not bool(passthrough),
-                    )
-                    if plan['fixed']:
-                        raise ValueError('fixed native state imports must stay on the uncompiled SFT path')
-                    lengths = [int(new_embeds.shape[0])]
-                    embed_parts = [new_embeds]
-                    for doc_ids in plan['documents']:
-                        d_t = torch.from_numpy(np.asarray(doc_ids, dtype=np.int64)).to(device)
-                        embed_parts.append(embed_layer(d_t))
-                        lengths.append(int(d_t.shape[0]))
-                    cat_embeds = torch.cat(embed_parts, dim=0)
-                    imp_tensors = lfm3_fast_train.passthrough_tensors(plan, device)
+                    if eff_act_gib is not None and backbone_layers is not None:
+                        saved_ckpt_flags = [bool(getattr(ly, 'gradient_checkpointing', False)) for ly in backbone_layers]
+                        lfm3_fast_train.set_checkpointing(model, int(new_embeds.shape[0]), eff_act_gib)
                     kw = {k: v for k, v in (('adapters', adapters), ('trainable_rows', trainable_rows)) if v is not None}
-                    h_all = lfm3_fast_train.hidden(
-                        model, None, lengths=lengths, imports=imp_tensors, inputs_embeds=cat_embeds, **kw,
-                    )
-                    h = h_all[: int(new_embeds.shape[0])]
-                n_with_imports += 1
-            elif can_lfm3_fast and (adapters is not None or trainable_rows is not None):
-                from ..train import lfm3_fast as lfm3_fast_train
+                    h = lfm3_fast_train.hidden(model, None, inputs_embeds=new_embeds, **kw)
+                else:
+                    backbone = getattr(model, 'model', model)
+                    h = backbone(inputs_embeds=new_embeds.unsqueeze(0), use_cache=False).last_hidden_state[0]
 
-                kw = {k: v for k, v in (('adapters', adapters), ('trainable_rows', trainable_rows)) if v is not None}
-                h = lfm3_fast_train.hidden(model, None, inputs_embeds=new_embeds, **kw)
-            else:
-                backbone = getattr(model, 'model', model)
-                h = backbone(inputs_embeds=new_embeds.unsqueeze(0), use_cache=False).last_hidden_state[0]
-
-            logits = lm_head(h[shifted_pos]).float()
-            nll = F.cross_entropy(logits, targets, reduction='none') * weights
-            (nll.sum() / float(max(1e-6, denominator))).backward()
-            total_nll += float(nll.sum().detach().item())
-            total_tokens += int(new_embeds.shape[0])
+                # Chunked cross-entropy backward: bit-exact gradients for lm_head, backbone LoRA, and
+                # GeneralPromptBottleneck without materializing [N_pos, V] FP32 logits in one tensor.
+                h_sel = h[shifted_pos]
+                n_pos = int(shifted_pos.shape[0])
+                chain_nll = 0.0
+                if n_pos > 0:
+                    h_sel_det = h_sel.detach().requires_grad_(True)
+                    for c0 in range(0, n_pos, chunk_sz):
+                        c1 = min(n_pos, c0 + chunk_sz)
+                        chunk_logits = lm_head(h_sel_det[c0:c1]).float()
+                        chunk_nll = F.cross_entropy(chunk_logits, targets[c0:c1], reduction='none') * weights[c0:c1]
+                        chain_nll += float(chunk_nll.sum().detach().item())
+                        (chunk_nll.sum() / denom_f).backward()
+                        del chunk_logits, chunk_nll
+                    h_sel.backward(h_sel_det.grad)
+                    del h_sel_det
+                del h_sel, h, new_embeds, embeds
+            finally:
+                if saved_ckpt_flags is not None and backbone_layers is not None:
+                    for ly, flag in zip(backbone_layers, saved_ckpt_flags):
+                        ly.gradient_checkpointing = flag
+            total_nll += chain_nll
+            total_tokens += new_len
             total_hdr += metrics['header_tokens']
             total_cmp += metrics['compiled_tokens']
             n_compiled += 1

@@ -538,3 +538,52 @@ def test_detect_header_token_span_handles_long_full_natlang_system_prompt():
     assert end > start + 20
 
 
+def test_backward_compiled_items_chunked_ce_matches_full_ce_gradients():
+    """Chunked cross-entropy backward in GeneralCompilerHook must match unchunked CE gradients to fp32 precision."""
+    prompt_text = (
+        'sys0 sys1 '
+        'You are inside this call: g(x): string Instructions: rule1 rule2 rule3 rule4 rule5 rule6 '
+        '\n\nIn eval you can use x val'
+    )
+    targets_text = 't0 t1 t2 t3 t4 t5 t6'
+    tok = _TinyWordTokenizer(prompt_text.split(' ') + targets_text.split(' '))
+    prompt_ids = tok.encode(prompt_text)
+    target_ids = tok.encode(targets_text)
+    chain = {
+        'ids': np.asarray(prompt_ids + target_ids, dtype=np.int32),
+        'segs': [(len(prompt_ids), len(target_ids), {'sample': np.asarray(target_ids, dtype=np.int32)})],
+        'imports': [], 'sources': {}, 'task': 't_chunk', 'round': 'rl:1',
+    }
+
+    torch.manual_seed(42)
+    m_full = _TinyCausalLM(len(tok.vocab), hidden_dim=16)
+    torch.manual_seed(42)
+    m_chunk = _TinyCausalLM(len(tok.vocab), hidden_dim=16)
+
+    cfg = GeneralCompilerHookConfig(
+        hidden_dim=16, compressed_tokens=3, num_slots=4, value_dim=16, num_heads=2,
+        subspace_components=0, site_drop_prob=0.0, min_header_tokens=4, lr=1e-2,
+    )
+    h_full = GeneralCompilerHook(cfg, tok, device='cpu', seed=3)
+    h_chunk = GeneralCompilerHook(cfg, tok, device='cpu', seed=3)
+    h_chunk.module.load_state_dict(h_full.module.state_dict())
+
+    _, comp_full, _ = h_full.partition_step_chains([chain])
+    _, comp_chunk, _ = h_chunk.partition_step_chains([chain])
+
+    nll_full, toks_full, _ = h_full.backward_compiled_items(m_full, comp_full, denominator=7.0, ce_chunk_tokens=1024)
+    nll_chunk, toks_chunk, _ = h_chunk.backward_compiled_items(m_chunk, comp_chunk, denominator=7.0, ce_chunk_tokens=2)
+
+    assert toks_full == toks_chunk
+    assert abs(nll_full - nll_chunk) < 1e-5
+    for p1, p2 in zip(m_full.parameters(), m_chunk.parameters()):
+        if p1.grad is not None or p2.grad is not None:
+            assert p1.grad is not None and p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-4)
+    for p1, p2 in zip(h_full.module.parameters(), h_chunk.module.parameters()):
+        if p1.grad is not None or p2.grad is not None:
+            assert p1.grad is not None and p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-4)
+
+
+
