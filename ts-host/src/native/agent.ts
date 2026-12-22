@@ -88,6 +88,33 @@ export const EDIT_CODE_DESCRIPTION = 'Edit a function in the program\'s codebase
  * thought for the same reason.
  */
 const thought = (reasoning: string | undefined) => reasoning ? { reasoning_content: reasoning } : {};
+/**
+ * Trim a severe verbatim repetition loop at the tail of a length-truncated, zero-action reply before it enters
+ * conversation history. Only triggers on pathological repeating tails (e.g. a 10+ char span repeated >= 6 times
+ * consecutively, or a 4+ char span repeated >= 12 times consecutively), leaving normal incomplete thoughts untouched.
+ */
+export function trimDegenerateRepetitionTail(value: string | undefined): { text: string | undefined; trimmed: boolean } {
+  if (!value || value.length < 400) return { text: value, trimmed: false };
+  const tailWindow = value.slice(-Math.min(value.length, 4096));
+  // Match a repeating unit at the tail (allowing a partial final occurrence of the same unit cut off at max_tokens).
+  const match = /([\s\S]{10,240}?)(?:\1){5,}[\s\S]{0,240}$/.exec(tailWindow)
+    ?? /([\s\S]{4,9}?)(?:\1){11,}[\s\S]{0,64}$/.exec(tailWindow);
+  if (!match) return { text: value, trimmed: false };
+  const unit = match[1]!;
+  // Confirm the trailing fragment after the last full repeat is either empty or a prefix of the repeating unit.
+  const fullRepeatsEnd = match.index + unit.length * 6;
+  const remainder = tailWindow.slice(Math.min(tailWindow.length, match.index));
+  const repeatCount = Math.floor(remainder.length / unit.length);
+  if (repeatCount < 6) return { text: value, trimmed: false };
+  const firstOffset = value.length - tailWindow.length + match.index;
+  // Walk backwards from firstOffset while the exact same unit immediately precedes it.
+  let start = firstOffset;
+  while (start >= unit.length && value.slice(start - unit.length, start) === unit) start -= unit.length;
+  // Keep up to 2 occurrences of the unit + a concise marker so history retains the pre-loop thought without 30 KB spam.
+  const keepEnd = Math.min(value.length, start + unit.length * 2, Math.max(fullRepeatsEnd, start + 300));
+  const prefix = value.slice(0, keepEnd).trimEnd();
+  return { text: `${prefix}\n[truncated after repetition loop]`, trimmed: true };
+}
 /** Exact provider proof of an immediate empty EOS; an empty decoded string alone is not sufficient. */
 function immediateEmptyEos(response: ModelTurn): boolean {
   if (response.completion_tokens !== 0 || response.truncated || response.text !== '' ||
@@ -3740,9 +3767,25 @@ export class NativeToolAgent {
         // Code written into a reply has not run; saying so is what a model that wrote its eval out as text needs.
         const unrun = /```(?:ts|typescript|js|javascript)?\s*\n/.test(response.text ?? '') ?
           'The code in your reply was not run: code runs only when you call eval with it. ' : '';
+        let historyText = response.text ?? '';
+        let historyReasoning = response.reasoning;
+        let repetitionTrimmed = false;
+        if (response.truncated) {
+          const trimmedText = trimDegenerateRepetitionTail(historyText);
+          const trimmedReasoning = trimDegenerateRepetitionTail(historyReasoning);
+          if (trimmedText.trimmed) {
+            historyText = trimmedText.text ?? '';
+            repetitionTrimmed = true;
+          }
+          if (trimmedReasoning.trimmed) {
+            historyReasoning = trimmedReasoning.text;
+            repetitionTrimmed = true;
+          }
+        }
         const feedback = response.truncated ? (continued ? `Your reply was cut off after ${messageTokens} tokens before any tool call, and this conversation has no room left to continue it. ` :
+          repetitionTrimmed ? `Your reply was cut off ${limit === null ? 'at the length limit' : `at the ${limit}-token limit`} while repeating itself before any tool call. Stop repeating and ` :
           `Your reply was cut off ${limit === null ? 'at the length limit' : `at the ${limit}-token limit`} before any tool call. `) +
-          (missing ? 'Take the next step with one tool call.' : STAGED_ANSWER) :
+          (missing ? (repetitionTrimmed ? 'take the next step with one tool call.' : 'Take the next step with one tool call.') : STAGED_ANSWER) :
           unrun + (missing || STAGED_ANSWER);
         if (response.truncated && ++failureRepairs > (this.options.maxFailureRepairs ?? Infinity)) {
           session.runtime.trace.emit('model_incomplete', { call_id: callId, turn: turns,
@@ -3759,7 +3802,7 @@ export class NativeToolAgent {
           return `model_incomplete: no_action (${repliesWithoutAction} replies in a row called no tool and returned no result` +
             (said ? `; the last one said: ${JSON.stringify(said.length > 200 ? said.slice(0, 200) + '...' : said)})` : ')');
         }
-        messages.push({ role: 'assistant', content: response.text ?? '', ...thought(response.reasoning) }, { role: 'user', content: feedback });
+        messages.push({ role: 'assistant', content: historyText, ...thought(historyReasoning) }, { role: 'user', content: feedback });
         continue;
       }
       repliesWithoutAction = 0;

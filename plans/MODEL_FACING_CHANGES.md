@@ -3,6 +3,14 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-22 — Truncated-thinking channel separation and repetition-loop tail trimming
+
+Autopsy of Step-160 held-out traces surfaced 8/30 tasks (including 4/5 `terminal_bench_2_1` and 3/5 `aider_polyglot`) hitting 30k-character `<|content_thinking|>` runaway loops for up to 10 consecutive turns (burning 350k–499k tokens before timeout):
+
+- **Prevent raw thinking/control-token duplication into `content`** (`scripts/neuralese_data/tinker_rl_loop.py`, `parse_inkling_tokens_to_oai_message`). When a length-truncated Inkling completion was already parsed into `reasoning_content` by `_parse_inkling_raw_text_fallback`, a fallback branch copied the raw decoded string (including `<|content_thinking|>` / `<|end_message|>` control markers and 29k chars of reasoning) into `content`, doubling every truncated thought into assistant content across subsequent turns. Truncated thinking-only replies now keep `content: ''` with `reasoning_content` cleanly separated, and unparsed fallbacks strip raw Inkling control tokens.
+- **Trim severe verbatim repetition tails on truncated zero-action turns** (`ts-host/src/native/agent.ts`, `trimDegenerateRepetitionTail`). When a length-truncated zero-action reply ends in a pathological verbatim repetition loop (`>= 6` back-to-back copies of a 10+ char span, or `>= 12` copies of a 4+ char span), only the repeated tail is replaced with `[truncated after repetition loop]` before appending to history, paired with a one-sentence recovery instruction (`"Stop repeating and take the next step with one tool call."`). Non-looping truncated thoughts are unchanged.
+- **Verification.** Covered in `tests/neuralese/test_tinker_rl_loop.py` and `ts-host/test/truncated-continuation.test.mjs`.
+
 ### 2026-12-20 — Graceful `compact_history` note clamping and non-truncated bare tool-envelope parsing
 
 Live autopsy of our 187-task Public 10x Benchmark baseline (`inkling-step39-living`) surfaced two runtime traps that killed otherwise completed episodes:

@@ -387,10 +387,14 @@ def parse_inkling_tokens_to_oai_message(
         fb = _parse_inkling_raw_text_fallback(text, allow_missing_brace_repair=False)
         if fb is not None:
             fb.pop('tool_calls', None)
-            if fb.get('content') is None and text:
-                fb['content'] = text
+            # Never duplicate raw decoded `<|content_thinking|>` / control tokens into `content`
+            # when `reasoning_content` was already extracted; doing so leaks special tokens into
+            # assistant content and doubles thinking loops across subsequent turns.
+            if fb.get('content') is None:
+                fb['content'] = ''
             return fb
-        return {'role': 'assistant', 'content': text}
+        cleaned = re.sub(r'<\|[^|]+\|>', '', text).strip()
+        return {'role': 'assistant', 'content': cleaned}
 
     try:
         parsed = parser.parse_tokens([int(t) for t in comp_tokens])

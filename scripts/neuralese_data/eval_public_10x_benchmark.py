@@ -293,27 +293,29 @@ def _load_suite_reports_merged(arm_dirs: Sequence[Path]) -> dict[str, tuple[Path
     return merged
 
 
-def _inspect_calls_sqlite_quiesce_causes(suite_path: Path) -> collections.Counter[str]:
-    """Read root-call runtime quiesce reasons from `<suite_path>/calls/calls.sqlite` if present."""
+def _inspect_calls_sqlite_trace_telemetry(
+    suite_path: Path,
+) -> tuple[collections.Counter[str], list[list[str]], collections.Counter[str]]:
+    """Read root-call runtime quiesce reasons, applied KB IDs, and RLM action primitive hits from `<suite_path>/calls/calls.sqlite`."""
     counts: collections.Counter[str] = collections.Counter()
+    per_call_kb_ids: list[list[str]] = []
+    rlm_action_hits: collections.Counter[str] = collections.Counter()
     calls_dir = suite_path / "calls"
     db_path = calls_dir / "calls.sqlite"
     if not db_path.is_file():
-        return counts
+        return counts, per_call_kb_ids, rlm_action_hits
     try:
         con = sqlite3.connect(str(db_path))
         rows = con.execute(
-            "SELECT outcome, events_hash FROM calls WHERE parent_call_id IS NULL"
+            "SELECT outcome, events_hash FROM calls WHERE parent_call_id IS NULL ORDER BY rowid ASC"
         ).fetchall()
         con.close()
     except Exception:
-        return counts
+        return counts, per_call_kb_ids, rlm_action_hits
     blobs_dir = calls_dir / "blobs"
     for outcome, eh in rows:
-        if outcome == "done":
-            counts["completed_done"] += 1
-            continue
         detail = ""
+        kb_ids: list[str] = []
         if isinstance(eh, str) and len(eh) >= 16:
             prefix_dir = blobs_dir / eh[:2]
             if prefix_dir.is_dir():
@@ -321,12 +323,25 @@ def _inspect_calls_sqlite_quiesce_causes(suite_path: Path) -> collections.Counte
                 if cand is not None:
                     try:
                         for line in cand.read_text(encoding="utf-8", errors="ignore").splitlines():
-                            if '"transition":"quiesced"' in line or '"transition": "quiesced"' in line:
+                            if '"experience_kb"' in line:
+                                ev = json.loads(line)
+                                if ev.get("kind") == "experience_kb":
+                                    ids = ev.get("applied_ids") or ev.get("retrieved_ids") or []
+                                    if isinstance(ids, list):
+                                        kb_ids.extend(str(x) for x in ids if isinstance(x, str) and x)
+                            elif '"kind":"action"' in line or '"kind": "action"' in line:
+                                for kw in ("askBatch", "spawnInspector", "compressOutput", "iterateOn"):
+                                    if kw in line:
+                                        rlm_action_hits[kw] += 1
+                            elif not detail and ('"transition":"quiesced"' in line or '"transition": "quiesced"' in line):
                                 ev = json.loads(line)
                                 detail = str(ev.get("detail") or "")
-                                break
                     except Exception:
                         pass
+        per_call_kb_ids.append(kb_ids)
+        if outcome == "done":
+            counts["completed_done"] += 1
+            continue
         low = detail.lower()
         if "return_result{" in low or "no_action" in low:
             counts["quiesced_return_result_or_no_action"] += 1
@@ -338,6 +353,12 @@ def _inspect_calls_sqlite_quiesce_causes(suite_path: Path) -> collections.Counte
             counts["quiesced_timeout_or_proxy"] += 1
         else:
             counts[f"quiesced_or_{outcome or 'other'}"] += 1
+    return counts, per_call_kb_ids, rlm_action_hits
+
+
+def _inspect_calls_sqlite_quiesce_causes(suite_path: Path) -> collections.Counter[str]:
+    """Read root-call runtime quiesce reasons from `<suite_path>/calls/calls.sqlite` if present."""
+    counts, _, _ = _inspect_calls_sqlite_trace_telemetry(suite_path)
     return counts
 
 
@@ -366,11 +387,15 @@ def diagnose_arm(
 
     for suite, (suite_path, report) in sorted(suites_data.items()):
         results = report.get("results") or []
+        s_quiesce, s_trace_kb_ids, s_trace_rlm_hits = _inspect_calls_sqlite_trace_telemetry(suite_path)
+        runtime_quiesce_counts.update(s_quiesce)
+        rlm_hits.update(s_trace_rlm_hits)
+
         s_failures: collections.Counter[str] = collections.Counter()
         s_tokens: list[int] = []
         s_turns: list[int] = []
         s_passed = 0
-        for r in results:
+        for idx, r in enumerate(results):
             tid = str(r.get("taskId") or r.get("id") or "")
             ok = bool(r.get("finalPassed") if "finalPassed" in r else r.get("passed"))
             mode = classify_failure_mode(r)
@@ -405,7 +430,7 @@ def diagnose_arm(
                     pkg_stats[str(pkg)]["passed"] += 1
             if r.get("compiledHit"):
                 compiled_hits += 1
-            applied_kb = r.get("appliedKbIds") or ()
+            applied_kb = r.get("appliedKbIds") or (s_trace_kb_ids[idx] if idx < len(s_trace_kb_ids) else ())
             if applied_kb:
                 kb_applied_total += 1
                 if ok:
@@ -425,9 +450,6 @@ def diagnose_arm(
             txt = traj_path.read_text(encoding="utf-8", errors="ignore")
             for kw in ("askBatch", "spawnInspector", "compressOutput", "iterateOn"):
                 rlm_hits[kw] += txt.count(kw)
-
-        s_quiesce = _inspect_calls_sqlite_quiesce_causes(suite_path)
-        runtime_quiesce_counts.update(s_quiesce)
 
         tot = len(results)
         suite_breakdown[suite] = {

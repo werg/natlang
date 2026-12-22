@@ -170,6 +170,8 @@ export type EvolutionStepResult = {
   eligibility: TaskEligibility;
   split?: EvolutionSplit;
   mountedPackages: string[];
+  appliedKbIds?: string[];
+  compiledHit?: boolean;
   initialPassed: boolean;
   finalPassed: boolean;
   initialScore: number;
@@ -1724,6 +1726,8 @@ export async function runLivingEvolutionStep(options: {
       eligibility: elig.eligibility,
       ...(task.split ? { split: task.split } : {}),
       mountedPackages: bundle.mountedNames,
+      ...(finalRun.appliedKbIds?.length ? { appliedKbIds: finalRun.appliedKbIds } : initialRun.appliedKbIds?.length ? { appliedKbIds: initialRun.appliedKbIds } : {}),
+      ...(finalRun.compiledHit || initialRun.compiledHit ? { compiledHit: true } : {}),
       initialPassed,
       finalPassed,
       initialScore,

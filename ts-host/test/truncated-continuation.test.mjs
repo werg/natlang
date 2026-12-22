@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { NativeToolAgent } from '../dist/native/agent.js';
+import { NativeToolAgent, trimDegenerateRepetitionTail } from '../dist/native/agent.js';
 import { executeProgram, completedActionProgress } from '../dist/teacher/collector.js';
 import { interpreter, lambda } from './support/natlang.mjs';
 
@@ -78,4 +78,33 @@ test('a text-typed call reading an absent function is told to use return_result'
   const result = await interpreter({ agent: session => agent.run(session) }).run(lambda({ type: '() => string', instructions: 'Write brief guidance.' }));
   assert.match(JSON.stringify(requests[1].messages.slice(-2)), /no-such-function[^"]*This call returns text: send the text itself as the value of return_result/);
   assert.equal(result.value, 'Brief guidance.');
+});
+
+test('truncated zero-action repetition loops trim the degenerate tail before history injection', async () => {
+  const loopUnit = 'The user wants me to implement the House class.\n\n';
+  const degenerateReasoning = 'Initial analysis of house.js.\n' + loopUnit.repeat(80);
+  const trimmed = trimDegenerateRepetitionTail(degenerateReasoning);
+  assert.equal(trimmed.trimmed, true);
+  assert.ok(trimmed.text.length < 500);
+  assert.match(trimmed.text, /Initial analysis of house\.js\./);
+  assert.match(trimmed.text, /\[truncated after repetition loop\]$/);
+  // Normal non-looping truncated thought stays untouched.
+  const normal = trimDegenerateRepetitionTail('Step 1: inspect files. Step 2: check tests. Step 3: edit module.');
+  assert.equal(normal.trimmed, false);
+
+  const { result, requests } = await runReplies(index => index === 1 ? ({
+    calls: [],
+    text: '',
+    reasoning: degenerateReasoning,
+    truncated: true,
+    completion_tokens: 8192,
+    raw_response: { choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: degenerateReasoning } }] },
+  }) : done, { maxTurns: 4 });
+  assert.equal(result.value, 1);
+  assert.equal(requests.length, 2);
+  const prevAssistant = requests[1].messages.at(-2);
+  assert.equal(prevAssistant.role, 'assistant');
+  assert.ok(String(prevAssistant.reasoning_content).length < 500);
+  assert.match(String(prevAssistant.reasoning_content), /\[truncated after repetition loop\]$/);
+  assert.match(requests[1].messages.at(-1).content, /while repeating itself before any tool call\. Stop repeating and take the next step with one tool call\./);
 });

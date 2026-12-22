@@ -1867,6 +1867,19 @@ def test_extract_bare_and_fallback_tool_calls_never_repair_truncated_missing_bra
     )
     assert not msg_trunc.get('tool_calls')
 
+    # Truncated thinking-only completions must NEVER duplicate raw `<|content_thinking|>` tokens into `content`.
+    class FakeTruncatedThinkingTokenizer:
+        def decode(self, _tokens):
+            return '<|message_model|><|content_thinking|>Let me analyze the house class.' + (' Repeat.' * 200)
+
+    msg_think = trl.parse_inkling_tokens_to_oai_message(
+        [1, 2, 3], object(), FakeTruncatedThinkingTokenizer(), truncated=True
+    )
+    assert msg_think.get('content') == ''
+    assert 'Let me analyze the house class.' in str(msg_think.get('reasoning_content') or '')
+    assert '<|content_thinking|>' not in str(msg_think.get('content') or '')
+    assert '<|content_thinking|>' not in str(msg_think.get('reasoning_content') or '')
+
     # Non-truncated EOS stop with 1 missing closing `}` on nested return_result IS rescued when enabled.
     class FakeMissingOneTokenizer:
         def decode(self, _tokens):
