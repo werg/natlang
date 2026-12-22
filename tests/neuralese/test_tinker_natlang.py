@@ -428,6 +428,16 @@ def test_prune_old_checkpoints_fails_closed_on_corrupt_or_missing_protected_file
     assert out3 == []
     assert deleted == []
 
+    # 4. Dict containing both 'checkpoints' and 'protected' unions both lists!
+    both_file = tmp_path / 'both_protected.json'
+    both_file.write_text(
+        json.dumps({'checkpoints': ['tinker://r/w/1'], 'protected': ['tinker://r/w/2']}),
+        encoding='utf-8',
+    )
+    monkeypatch.setenv('NATLANG_PROTECTED_TINKER_CHECKPOINTS', str(both_file))
+    loaded = tn.load_protected_tinker_checkpoints()
+    assert loaded == {'tinker://r/w/1', 'tinker://r/w/2'}
+
 
 def test_publish_recovery_pointer_retains_milestone_samplers_separately(tmp_path):
     deleted: list[str] = []

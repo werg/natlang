@@ -1102,9 +1102,15 @@ def load_protected_tinker_checkpoints(path: str | os.PathLike[str] | None = None
         raise OSError(f'Protected Tinker checkpoints path is not a regular file: {cfg_path}')
     raw = json.loads(cfg_path.read_text(encoding='utf-8'))
     if isinstance(raw, dict):
-        items = raw.get('checkpoints')
-        if not isinstance(items, list):
-            raise ValueError(f'Protected Tinker checkpoints JSON dict must contain a list under "checkpoints": {cfg_path}')
+        ckpts = raw.get('checkpoints')
+        prot = raw.get('protected')
+        if ckpts is not None and not isinstance(ckpts, list):
+            raise ValueError(f'Protected Tinker checkpoints JSON "checkpoints" must be a list: {cfg_path}')
+        if prot is not None and not isinstance(prot, list):
+            raise ValueError(f'Protected Tinker checkpoints JSON "protected" must be a list: {cfg_path}')
+        if ckpts is None and prot is None:
+            raise ValueError(f'Protected Tinker checkpoints JSON dict must contain a list under "checkpoints" or "protected": {cfg_path}')
+        items = list(ckpts or ()) + list(prot or ())
     elif isinstance(raw, list):
         items = raw
     else:
