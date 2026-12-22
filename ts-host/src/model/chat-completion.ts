@@ -752,7 +752,10 @@ export type HttpChatOptions = { endpoint: string; model: string; apiKey?: string
   /** Exact chat-completions URL for APIs whose route is not `{endpoint}/v1/chat/completions`. */
   chatCompletionsUrl?: string;
   /** Stream responses (default). Streaming sends headers at once, so no idle timeout on the way can fire. */
-  stream?: boolean };
+  stream?: boolean;
+  /** Forward `meta.invocation_id` as `X-NatLang-Session-ID` for server-side append-only prefix caching.
+   * Defaults to `true` in Node (non-browser) runtimes and `false` in browsers to avoid third-party CORS preflight issues. */
+  sendSessionHeader?: boolean };
 
 /** Accept a server root, the conventional OpenAI `/v1` API base, or a full `/chat/completions` URL. */
 export function openAIEndpointRoot(endpoint: string): string {
@@ -764,13 +767,16 @@ export function httpChatTransport(options: HttpChatOptions): ChatTransport {
   if (!options.endpoint || !options.model) throw new Error('model endpoint and ID are required');
   const url = options.chatCompletionsUrl ?? openAIEndpointRoot(options.endpoint) + '/v1/chat/completions';
   const streams = options.stream ?? true;
-  return async (body, signal) => {
+  const sendSessionHeader = options.sendSessionHeader ?? !(typeof globalThis !== 'undefined' && 'window' in globalThis);
+  return async (body, signal, meta) => {
     // A request may ask for one whole body (`stream: false`, a continued reply); otherwise the transport's setting holds.
     const stream = streams && body.stream !== false;
     let response: Response;
     try {
       response = await fetchModel(url, { method: 'POST', signal, headers: { 'content-type': 'application/json',
-        ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}), ...options.headers },
+        ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
+        ...(sendSessionHeader && meta?.invocation_id ? { 'x-natlang-session-id': meta.invocation_id } : {}),
+        ...options.headers },
         body: JSON.stringify({ ...body, model: options.model,
           ...(stream ? { stream: true, stream_options: { include_usage: true } } : {}) }) });
     } catch (error) {

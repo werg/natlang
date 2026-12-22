@@ -155,6 +155,19 @@ test('requests carry the model, auth and custom headers, aliases, sampling field
   } finally { await server.close(); }
 });
 
+test('httpChatTransport forwards invocation_id as x-natlang-session-id in Node unless opted out', async () => {
+  const server = await mock(({ res }) => json(res, { choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }));
+  try {
+    const model = chatCompletionModelTurn(httpChatTransport({ endpoint: server.root, model: 'm', stream: false }));
+    await model(request({ invocation_id: 'inv-session-42' }));
+    assert.equal(server.seen[0].headers['x-natlang-session-id'], 'inv-session-42');
+
+    const optedOut = chatCompletionModelTurn(httpChatTransport({ endpoint: server.root, model: 'm', stream: false, sendSessionHeader: false }));
+    await optedOut(request({ invocation_id: 'inv-session-99' }));
+    assert.equal(server.seen[1].headers['x-natlang-session-id'], undefined);
+  } finally { await server.close(); }
+});
+
 // --- request limit -------------------------------------------------------------------------------------------------
 
 test('concurrency bounds requests in flight, and a streamed reply holds its slot until it is read to the end', async () => {

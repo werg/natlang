@@ -636,7 +636,7 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
         if (onDelta && emitted) { onDelta({ type: 'reset' }); emitted = false; }
         const requestBody = adapters.length ? { ...body, messages: preparedMessages, x_natlang_adapters: adapters } :
           { ...body, messages: preparedMessages };
-        const answer = await inner(requestBody, signal);
+        const answer = await inner(requestBody, signal, meta);
         return isStream(answer) ? await assembleChatCompletion(answer, onDelta) : answer;
       }, nativeUploaded), uploaded);
     if (implicitNativeReadOccurrences.length)

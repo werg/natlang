@@ -767,7 +767,6 @@ class Engine:
             and request.privileged_context is None
             and request.template is None
             and not request.images
-            and not getattr(request, "native_recording", False)
             and not self._messages_contain_non_text_parts(request.messages)
         ):
             from ..data.prompt_rendering import apply_prompt_rendering
