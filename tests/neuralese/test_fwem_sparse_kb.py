@@ -849,4 +849,28 @@ def test_position_memory_runtime_posmem_v5_compat_and_memory_token_reader_activa
             assert sg_tok.pow(2).mean(dim=-1).sqrt().item() == pytest.approx(expected_emb_rms, rel=1e-4)
             assert sg_pm.health_payload()["memory_token_reader_active"] is True
             assert sg_pm.health_payload()["memory_token_reads"] == 1
+            assert "embed_rms_target" in sg_pm.health_payload()
+
+    # 5. Regression: embed_rms_target round-trips in both native and SGLang loaders & Lfm3ShortConv has no kv_edit bug.
+    rms_dir = _export_posmem_v5_dir(tmp_path / "posmem_rms", ff_dim=actual_ff_dim)
+    rms_pt = rms_dir / "position-memory.pt"
+    rms_blob = torch.load(rms_pt, map_location="cpu", weights_only=True)
+    rms_blob["embed_rms_target"] = 0.0205
+    torch.save(rms_blob, rms_pt)
+    with torch.inference_mode():
+        rt_rms = PositionMemoryRuntime.from_dir(rms_dir, engine.shared_model, device="cpu")
+        try:
+            assert rt_rms.reader.embed_rms_target == pytest.approx(0.0205, rel=1e-6)
+            assert rt_rms.health_payload()["embed_rms_target"] == pytest.approx(0.0205, rel=1e-6)
+        finally:
+            rt_rms.close()
+    if sglang_pm_path.is_file():
+        sg_rms = mod_sg.NatlangPositionMemory.from_dir(rms_dir, sg_cfg, device="cpu")
+        assert sg_rms.reader.embed_rms_target == pytest.approx(0.0205, rel=1e-6)
+        assert sg_rms.health_payload()["embed_rms_target"] == pytest.approx(0.0205, rel=1e-6)
+        lfm3_src = (sglang_pm_path.parent / "lfm3.py").read_text(encoding="utf-8")
+        conv_idx = lfm3_src.index("class Lfm3ShortConv")
+        dec_idx = lfm3_src.index("class Lfm3DecoderLayer")
+        assert "_NATLANG_POSITION_MEMORY.kv_edit" not in lfm3_src[conv_idx:dec_idx]
+
 

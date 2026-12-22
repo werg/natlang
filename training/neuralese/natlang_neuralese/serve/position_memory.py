@@ -312,6 +312,7 @@ class PositionMemoryRuntime:
                 "top_k": eff_top_k,
                 "threshold": eff_threshold,
                 "ffn_lora_rank": int(getattr(reader, "ffn_lora_rank", 0)),
+                "embed_rms_target": getattr(reader, "embed_rms_target", None),
             }
             if mtr is not None:
                 cache_identity_fields["memory_token_reader_active"] = True
@@ -513,6 +514,7 @@ class PositionMemoryRuntime:
             "memory_token_reader_active": self.memory_token_reader_active,
             "memory_token_reads": mem_reads,
             "embedding_rms": self.embedding_rms,
+            "embed_rms_target": getattr(self.reader, "embed_rms_target", None),
             "query_layer": self.query_layer,
             "scope": self.scope,
             "top_k": self.top_k,
