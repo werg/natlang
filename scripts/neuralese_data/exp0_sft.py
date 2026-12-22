@@ -2022,32 +2022,42 @@ def train(args):
         if mark_round_done and round_id and round_id not in rounds_now:
             rounds_now.append(round_id)
         compiler_meta = None
+        extra_state_files = None
+        tmp_cmp_path = None
         if compiler_hook is not None:
-            # Write sidecar atomically inside state_dir BEFORE save_learner_state commits learner_manifest.json,
-            # so a crash between writes can never leave learner_manifest pointing at a mismatched or missing sidecar.
+            # Stage the sidecar outside state_dir and pass it via extra_files so save_learner_state
+            # copies it into its staging directory BEFORE the atomic os.replace(stage, state_dir).
+            # Writing directly into state_dir before save_learner_state gets rotated away into .prev!
             cmp_filename = 'compiler-hook-state.pt'
-            cmp_sha = compiler_hook.save(state_dir / cmp_filename, step=next_step_idx)
+            tmp_cmp_path = state_dir.parent / f'.{state_dir.name}.{cmp_filename}.staging'
+            cmp_sha = compiler_hook.save(tmp_cmp_path, step=next_step_idx)
             compiler_meta = {'filename': cmp_filename, 'step': int(next_step_idx), 'sha256': cmp_sha}
-        save_learner_state(
-            state_dir, learner, optimizer, learner_step=next_step_idx,
-            source_checkpoint_id=str(args.checkpoint), source_step=int(state['step']),
-            base_weights_sha256=source_sha, objective_version='sft_ambient_v1',
-            optimizer_config={'lr': args.lr, 'betas': [0.9, 0.95], 'eps': 1e-8, 'weight_decay': args.weight_decay,
-                              'clip': args.clip, 'warmup': args.warmup, 'min_lr_fraction': args.min_lr_fraction,
-                              'marker_lr_scale': float(args.row_lr_scale),
-                              'token_override_lr_scale': float(token_override_lr_scale),
-                              'token_override_auto_zeroed': bool(override_auto_zeroed)},
-            ambient_state={'seed': args.seed, 'step': next_step_idx, 'p_clean': args.ambient_p_clean,
-                           'temperature': args.ambient_temperature},
-            data_manifest_sha256=chains_sha,
-            batch_cursor={'next_step': next_step_idx, 'total_steps': total},
-            trained_rounds=rounds_now,
-            ref_bundles=ref_bundles, ref_rows=ref_rows,
-            trainer_state={'oom_plan': oom_plan.to_dict(), 'best': best, 'decision_objective': decision_on,
-                           'decision_reasoning': reasoning_on, 'ambient_mode': ambient_mode,
-                           **({'compiler_hook': compiler_meta} if compiler_meta is not None else {}),
-                           'schedule': {'total': total, 'steps': len(steps), 'replanned': replanned}},
-        )
+            extra_state_files = {cmp_filename: tmp_cmp_path}
+        try:
+            save_learner_state(
+                state_dir, learner, optimizer, learner_step=next_step_idx,
+                source_checkpoint_id=str(args.checkpoint), source_step=int(state['step']),
+                base_weights_sha256=source_sha, objective_version='sft_ambient_v1',
+                optimizer_config={'lr': args.lr, 'betas': [0.9, 0.95], 'eps': 1e-8, 'weight_decay': args.weight_decay,
+                                  'clip': args.clip, 'warmup': args.warmup, 'min_lr_fraction': args.min_lr_fraction,
+                                  'marker_lr_scale': float(args.row_lr_scale),
+                                  'token_override_lr_scale': float(token_override_lr_scale),
+                                  'token_override_auto_zeroed': bool(override_auto_zeroed)},
+                ambient_state={'seed': args.seed, 'step': next_step_idx, 'p_clean': args.ambient_p_clean,
+                               'temperature': args.ambient_temperature},
+                data_manifest_sha256=chains_sha,
+                batch_cursor={'next_step': next_step_idx, 'total_steps': total},
+                trained_rounds=rounds_now,
+                ref_bundles=ref_bundles, ref_rows=ref_rows,
+                trainer_state={'oom_plan': oom_plan.to_dict(), 'best': best, 'decision_objective': decision_on,
+                               'decision_reasoning': reasoning_on, 'ambient_mode': ambient_mode,
+                               **({'compiler_hook': compiler_meta} if compiler_meta is not None else {}),
+                               'schedule': {'total': total, 'steps': len(steps), 'replanned': replanned}},
+                extra_files=extra_state_files,
+            )
+        finally:
+            if tmp_cmp_path is not None:
+                tmp_cmp_path.unlink(missing_ok=True)
         last_state_save = time.time()
         phase['state_save'] += last_state_save - t_save
 

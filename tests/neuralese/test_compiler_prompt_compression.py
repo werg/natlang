@@ -629,5 +629,32 @@ def test_general_compiler_hook_caps_compiled_chains_per_step():
     assert GeneralCompilerHookConfig.from_dict(cfg_cap.to_dict()).max_compiled_chains_per_step == 4
 
 
+def test_save_learner_state_preserves_compiler_sidecar_across_atomic_swap(tmp_path: Path):
+    """extra_files must survive save_learner_state's atomic staging-dir swap (regression for .prev rotation)."""
+    from natlang_neuralese.train.learner_state import save_learner_state
+    from test_lfm3_lora_core import _make_learner
+
+    learner = _make_learner(rank=2, alpha=4.0, seed=1)
+    tok = _TinyWordTokenizer(['a', 'b'])
+    hook = GeneralCompilerHook(
+        GeneralCompilerHookConfig(hidden_dim=8, compressed_tokens=2, num_slots=2, value_dim=8, num_heads=2),
+        tok, device='cpu', seed=0,
+    )
+    state_dir = tmp_path / 'learner-state'
+    staging = tmp_path / '.compiler-hook-state.pt.staging'
+    for step in (1, 2):
+        sha = hook.save(staging, step=step)
+        save_learner_state(
+            state_dir, learner, learner_step=step, source_checkpoint_id='ckpt',
+            extra_files={'compiler-hook-state.pt': staging},
+        )
+        staging.unlink(missing_ok=True)
+        sidecar = state_dir / 'compiler-hook-state.pt'
+        assert sidecar.is_file()
+        hook2 = GeneralCompilerHook(hook.config, tok, device='cpu', seed=9)
+        assert hook2.load(sidecar, expected_step=step, expected_sha256=sha) == step
+
+
+
 
 

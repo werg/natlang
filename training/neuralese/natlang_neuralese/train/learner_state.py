@@ -115,7 +115,8 @@ def save_learner_state(state_dir, learner: Lfm3Learner, optimizer: torch.optim.O
                        ref_bundles: tuple[LayerAdapterBundle, ...] | None = None,
                        ref_rows: TrainableRows | None = None,
                        keep_previous: bool = True, extra_meta: dict | None = None,
-                       trainer_state: dict | None = None) -> Path:
+                       trainer_state: dict | None = None,
+                       extra_files: dict[str, str | Path] | None = None) -> Path:
     """Atomically save resumable LoRA+rows learner state into ``state_dir`` (staging dir -> atomic manifest commit).
 
     ``trainer_state``: the trainer's own resume state (any ``torch.save``-able dict: e.g. exp0_sft's OOM plan, replanned
@@ -181,6 +182,11 @@ def save_learner_state(state_dir, learner: Lfm3Learner, optimizer: torch.optim.O
             'hardware_profile': hardware_profile(learner.device),
             **(extra_meta or {}),
         }
+        if extra_files:
+            for rel_name, src_path in extra_files.items():
+                dst_path = stage / str(rel_name)
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(Path(src_path), dst_path)
         if objective_version == 'natlang_grpo_disaggregated_v1':
             manifest['recovery_sha256'] = {p.name: sha256_file_hex(p) for p in stage.glob('*.pt')}
         # Commit manifest last inside staging, then atomically rotate root -> root.prev, stage -> root.
