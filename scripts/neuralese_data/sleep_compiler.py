@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import gc
 import glob
+import gzip
 import json
 import math
 import uuid
@@ -117,10 +118,26 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + '\n')
 
 
-def _iter_jsonl(path: Path):
-    if not path.is_file():
+def _open_jsonl_text(path: Path):
+    if path.suffix == '.gz':
+        return gzip.open(path, 'rt', encoding='utf-8', newline='\n')
+    return path.open('r', encoding='utf-8', newline='\n')
+
+
+def _first_existing_jsonl(candidates: Sequence[Path]) -> Path | None:
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+        gz = cand.with_name(cand.name + '.gz')
+        if gz.is_file():
+            return gz
+    return None
+
+
+def _iter_jsonl(path: Path | None):
+    if path is None or not path.is_file():
         return
-    with path.open('r', encoding='utf-8', newline='\n') as fh:
+    with _open_jsonl_text(path) as fh:
         for line in fh:
             line = line.strip()
             if line:
@@ -1932,16 +1949,16 @@ def _collect_verified_episodes_by_package(
                 rdir / 'opsd_twins.jsonl',
                 rdir / 'evolve-opsd-twins.jsonl',
             ]
-            opsd_path = next((p for p in opsd_candidates if p.is_file()), None)
+            opsd_path = _first_existing_jsonl(opsd_candidates)
 
             exec_candidates = [
                 rdir / 'converted' / 'executor_rollouts.jsonl',
                 rdir / 'executor_rollouts.jsonl',
                 rdir / 'executor_trajectories.jsonl',
             ]
-            exec_path = next((p for p in exec_candidates if p.is_file()), None)
+            exec_path = _first_existing_jsonl(exec_candidates)
             if exec_path is not None:
-                with exec_path.open('r', encoding='utf-8', newline='\n') as fh:
+                with _open_jsonl_text(exec_path) as fh:
                     for raw_line in fh:
                         line = raw_line.strip()
                         if not line:

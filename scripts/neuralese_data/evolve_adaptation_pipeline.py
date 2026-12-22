@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import gzip
 import hashlib
 import json
 import os
@@ -282,10 +283,25 @@ def resolve_hkb_writer(
     return fn, wid, {**meta, 'writer_identity': wid}
 
 
-def _iter_jsonl(path: Path):
-    if not path.is_file():
+def _first_existing_jsonl(candidates: Sequence[Path]) -> Path | None:
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+        gz = cand.with_name(cand.name + '.gz')
+        if gz.is_file():
+            return gz
+    return None
+
+
+def _iter_jsonl(path: Path | None):
+    if path is None or not path.is_file():
         return
-    with path.open('r', encoding='utf-8', newline='\n') as fh:
+    opener = (
+        (lambda p: gzip.open(p, 'rt', encoding='utf-8', newline='\n'))
+        if path.suffix == '.gz'
+        else (lambda p: p.open('r', encoding='utf-8', newline='\n'))
+    )
+    with opener(path) as fh:
         for line in fh:
             line = line.strip()
             if line:
@@ -378,11 +394,11 @@ def build_evolve_adaptation_artifacts(
     try:
         with (out_dir / 'opsd_repair_segments.jsonl').open('w', encoding='utf-8', newline='\n') as fh_repairs:
             for rdir in run_dirs:
-                twin_path = Path(rdir) / 'converted' / 'opsd_twins.jsonl'
-                if not twin_path.is_file():
-                    twin_path = Path(rdir) / 'opsd_twins.jsonl'
-                if not twin_path.is_file():
-                    twin_path = Path(rdir) / 'evolve-opsd-twins.jsonl'
+                twin_path = _first_existing_jsonl((
+                    Path(rdir) / 'converted' / 'opsd_twins.jsonl',
+                    Path(rdir) / 'opsd_twins.jsonl',
+                    Path(rdir) / 'evolve-opsd-twins.jsonl',
+                ))
                 for twin in _iter_jsonl(twin_path):
                     if norm_domain_filter:
                         twin_dom = str(twin.get('domain') or '').strip()
@@ -514,9 +530,10 @@ def build_evolve_adaptation_artifacts(
         for rdir in run_dirs:
             rpath = Path(rdir)
             # 2a. Librarian curation rows
-            kb_cur_path = rpath / 'converted' / 'kb_curation_rows.jsonl'
-            if not kb_cur_path.is_file():
-                kb_cur_path = rpath / 'kb_curation_rows.jsonl'
+            kb_cur_path = _first_existing_jsonl((
+                rpath / 'converted' / 'kb_curation_rows.jsonl',
+                rpath / 'kb_curation_rows.jsonl',
+            ))
             for row in _iter_jsonl(kb_cur_path):
                 scope = str(row.get('scope') or '')
                 if not SCOPE.fullmatch(scope):
@@ -720,9 +737,10 @@ def build_evolve_adaptation_artifacts(
         lambda: {'total': 0.0, 'admitted': 0.0, 'pass_lift_sum': 0.0, 'token_sum': 0.0}
     )
     for rdir in run_dirs:
-        ap = Path(rdir) / 'converted' / 'adaptation_meta_rows.jsonl'
-        if not ap.is_file():
-            ap = Path(rdir) / 'adaptation_meta_rows.jsonl'
+        ap = _first_existing_jsonl((
+            Path(rdir) / 'converted' / 'adaptation_meta_rows.jsonl',
+            Path(rdir) / 'adaptation_meta_rows.jsonl',
+        ))
         for row in _iter_jsonl(ap):
             if row.get('split') != 'train':
                 counts['dropped_excluded'] += 1

@@ -438,3 +438,61 @@ def test_domain_filter_and_skip_opsd_calls_prevent_hkb_bloat(tmp_path: Path):
     assert summary['counts']['opsd_repair_episodes'] == 1
     repairs = [json.loads(l) for l in (out_dir / 'opsd_repair_segments.jsonl').read_text().splitlines() if l.strip()]
     assert [r['task_id'] for r in repairs] == ['t_ko']
+
+
+def test_gzipped_converted_jsonl_streams_are_read_by_pipeline_and_sleep_compiler(tmp_path: Path):
+    """Both evolve_adaptation_pipeline and sleep_compiler must consume gzipped converted/*.jsonl.gz streams."""
+    import gzip
+    import sleep_compiler as sc
+
+    run_dir = tmp_path / 'run-gz'
+    conv = run_dir / 'converted'
+    conv.mkdir(parents=True)
+    twin = {
+        'task_id': 't_ko_gz',
+        'source_group': 'g_ko_gz',
+        'domain': 'knowledge-operations',
+        'split': 'train',
+        'answers_withheld': True,
+        'failed_attempt_id': 'f_ko_gz',
+        'verified_retry_attempt_id': 'r_ko_gz',
+        'diagnostic_facts': [{'kind': 'attempt_feedback', 'text': 'mismatch'}],
+        'student_turns': [{'turn_index': 0, 'verified': False, 'prompt_token_ids': [1], 'completion_token_ids': [2]}],
+        'verified_retry_turns': [{'turn_index': 0, 'verified': True, 'prompt': [{'role': 'user', 'content': 'fix'}], 'target': {'text': 'ok'}, 'prompt_token_ids': [1], 'completion_token_ids': [3]}],
+    }
+    rollout = {
+        'episode_id': 'ep_ko_gz_1',
+        'task_id': 't_ko_gz',
+        'source_group': 'g_ko_gz',
+        'domain': 'knowledge-operations',
+        'split': 'train',
+        'passed': True,
+        'answers_withheld': True,
+        'mounted_packages': ['ops-invoicing'],
+        'turns': [{'prompt': [{'role': 'user', 'content': 'reconcile'}], 'target': {'text': 'done'}}],
+    }
+    with gzip.open(conv / 'opsd_twins.jsonl.gz', 'wt', encoding='utf-8') as fh:
+        fh.write(json.dumps(twin) + '\n')
+    with gzip.open(conv / 'executor_rollouts.jsonl.gz', 'wt', encoding='utf-8') as fh:
+        fh.write(json.dumps(rollout) + '\n')
+
+    out_dir = tmp_path / 'out-gz'
+    summary = build_evolve_adaptation_artifacts(
+        run_dirs=[run_dir],
+        out_dir=out_dir,
+        test_trigram_encoder=True,
+        domain_filter='knowledge-operations',
+        write_opsd_calls=False,
+    )
+    assert summary['counts']['opsd_repair_episodes'] == 1
+
+    by_pkg, unmatched, dropped = sc._collect_verified_episodes_by_package(
+        run_dirs=[run_dir],
+        valid_packages={'ops-invoicing'},
+        excluded=set(),
+    )
+    assert dropped == 0
+    assert unmatched == {}
+    assert len(by_pkg['ops-invoicing']) >= 1
+    assert any(ep['task_id'] == 't_ko_gz' for ep in by_pkg['ops-invoicing'])
+
