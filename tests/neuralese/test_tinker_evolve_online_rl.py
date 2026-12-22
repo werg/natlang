@@ -1638,3 +1638,30 @@ def test_evolve_architect_keeps_neuralese_active_and_architect_turns_trainable_w
     # Architect turn MUST remain trainable in grpo_turns even with populated hindsight hints!
     assert len(grpo_turns) == 1
     assert len(eps) == 1 and eps[0]['passed'] is True
+
+
+def test_score_evolve_architect_no_change_failure_earns_zero():
+    """Failing non-transfer architect episodes MUST earn 0.0 (never 0.02), whether or not they edited files."""
+    sc_no_change = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=False,
+        initial_score=0.0,
+        final_score=0.0,
+        architect_intervened=True,
+        architect_admitted=False,
+        changed_files=(),
+    )
+    sc_tried_and_failed = tr.score_evolve_architect_rubric(
+        initial_passed=False,
+        final_passed=False,
+        initial_score=0.0,
+        final_score=0.0,
+        architect_intervened=True,
+        architect_admitted=False,
+        changed_files=('packages/sys-archives/tar.ts',),
+    )
+    assert sc_no_change.passed is False
+    assert sc_no_change.reward == 0.0
+    assert sc_tried_and_failed.reward == 0.0
+    assert sc_no_change.reward <= sc_tried_and_failed.reward
+

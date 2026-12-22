@@ -550,3 +550,57 @@ def test_serve_tinker_openai_proxy_sanitizes_and_tracks_sessions(monkeypatch: py
         assert health["append_only_renderer"]["sessions_active"] == 1
     finally:
         proxy.stop()
+
+
+def test_append_only_tinker_proxy_assigns_unique_random_seeds_for_stochastic_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """serve_tinker_openai.AppendOnlyTinkerSamplingProxy must mint unique 31-bit seeds when seed=None & T>0."""
+    import serve_tinker_openai
+    from tinker_rl_loop import TinkerSamplingProxy
+
+    tok = _ChatMLMockTokenizer(with_chat_template=False)
+    observed_bodies: list[dict[str, Any]] = []
+
+    class _FakeSpan:
+        def __init__(self, tokens: list[int]) -> None:
+            self.tokens = list(tokens)
+
+    class _FakeInnerRenderer:
+        def render_for_completion(self, ml: Any) -> tuple[list[_FakeSpan], None]:
+            return [_FakeSpan([10, 20])], None
+
+    def _fake_super_handle(self: Any, episode_key: str, body: dict[str, Any]) -> dict[str, Any]:
+        observed_bodies.append(dict(body))
+        return {
+            "id": "cmpl-seed",
+            "object": "chat.completion",
+            "model": self.model_label,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+        }
+
+    monkeypatch.setattr(TinkerSamplingProxy, "_handle_chat_completion", _fake_super_handle)
+
+    proxy = serve_tinker_openai.AppendOnlyTinkerSamplingProxy(
+        sampling_client=object(),
+        renderer=_FakeInnerRenderer(),
+        tokenizer=tok,
+        model_label="inkling-seed-test",
+        default_temperature=0.3,
+    )
+    msg = [{"role": "user", "content": "hi"}]
+
+    for idx in range(5):
+        proxy._handle_chat_completion(f"ep-{idx}", {"messages": msg})
+
+    seeds = [b.get("seed") for b in observed_bodies[:5]]
+    assert all(isinstance(s, int) and 0 <= s < (1 << 31) for s in seeds)
+    assert len(set(seeds)) >= 4
+
+    # Explicit seed preserved verbatim.
+    proxy._handle_chat_completion("ep-explicit", {"messages": msg, "temperature": 0.7, "seed": 4242})
+    assert observed_bodies[-1]["seed"] == 4242
+
+    # Greedy temperature=0.0 with omitted seed keeps seed unset (None).
+    proxy._handle_chat_completion("ep-greedy", {"messages": msg, "temperature": 0.0})
+    assert observed_bodies[-1].get("seed") is None
+

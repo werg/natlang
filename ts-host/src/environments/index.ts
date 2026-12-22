@@ -20,8 +20,11 @@ export {
 } from './security.js';
 export type { CommandPolicyOptions } from './security.js';
 export {
+  createTrustedPythonVerifierBootstrap,
   GitWorktreeEnvironment,
   HARDENED_GIT_FLAGS,
+  sanitizeGitConfigContent,
+  sanitizeGitConfigForHost,
   scrubGitHooks,
   scrubUntrustedPythonStartupFiles,
 } from './git-worktree.js';

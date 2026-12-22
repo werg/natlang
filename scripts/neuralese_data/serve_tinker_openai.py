@@ -30,7 +30,7 @@ from natlang_neuralese.serve.append_only_renderer import (
 )
 from score_decision_teacher import load_tinker_api_key, load_tinker_renderer_and_tokenizer
 from tinker_natlang import TINKER_FREE_MODEL, await_tinker_future, close_tinker_client
-from tinker_rl_loop import TinkerSamplingProxy
+from tinker_rl_loop import TinkerSamplingProxy, resolve_sampling_seed
 
 
 class _AppendOnlyTinkerRenderer:
@@ -106,6 +106,11 @@ class AppendOnlyTinkerSamplingProxy(TinkerSamplingProxy):
             self.session_renderer.record_sanitized_injections(injection_count)
         sanitized_body = dict(body)
         sanitized_body['messages'] = sanitized_messages
+        raw_temp = sanitized_body.get('temperature')
+        eff_temperature = float(self.default_temperature if raw_temp is None else raw_temp)
+        resolved_seed = resolve_sampling_seed(sanitized_body.get('seed'), eff_temperature)
+        if resolved_seed is not None:
+            sanitized_body['seed'] = resolved_seed
         if session_id:
             sanitized_body.setdefault('session_id', session_id)
         self._ctx_local.render_ctx = (session_id, sanitized_messages, sanitized_body.get('tools'))

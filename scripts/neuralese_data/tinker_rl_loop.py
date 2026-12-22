@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import random
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -1176,6 +1177,21 @@ def _execute_tinker_fb_and_optim(
     raise RuntimeError('unreachable')
 
 
+def resolve_sampling_seed(seed: Any, temperature: float) -> int | None:
+    """Resolve ``SamplingParams.seed`` for one Tinker completion call.
+
+    Tinker samples deterministically when ``seed=None``, which collapses concurrent rollouts
+    in a same-prompt RL group to bit-for-bit identical completions. Whenever the caller omits
+    ``seed`` and ``temperature > 0.0``, draw a fresh 31-bit random integer seed per call;
+    preserve explicit caller seeds and keep ``None`` at ``temperature == 0.0``.
+    """
+    if seed is not None:
+        return int(seed)
+    if float(temperature) > 0.0:
+        return secrets.randbits(31)
+    return None
+
+
 class TinkerSamplingProxy:
     """Thread-safe local ``127.0.0.1`` OpenAI chat proxy recording exact Tinker token IDs & logprobs per episode.
 
@@ -1803,11 +1819,13 @@ class TinkerSamplingProxy:
                     self.worker_fallback_count += 1
                     self._step_worker_fallback_count += 1
 
-        temperature = float(body.get('temperature', self.default_temperature))
-        top_p = float(body.get('top_p', self.default_top_p))
+        raw_temp = body.get('temperature')
+        temperature = float(self.default_temperature if raw_temp is None else raw_temp)
+        raw_top_p = body.get('top_p')
+        top_p = float(self.default_top_p if raw_top_p is None else raw_top_p)
         req_max = int(body.get('max_tokens') or body.get('max_completion_tokens') or self.default_max_tokens)
         max_tokens = min(req_max, self.default_max_tokens) if self.cap_max_tokens else req_max
-        seed = body.get('seed')
+        seed = resolve_sampling_seed(body.get('seed'), temperature)
 
         student_messages, stripped_inbound = strip_privileged_hindsight_from_messages(messages)
         hindsight_block = str(ep_cfg.get('hindsight_block') or '').strip()
@@ -1831,7 +1849,7 @@ class TinkerSamplingProxy:
             max_tokens=eff_max_tokens,
             temperature=temperature,
             top_p=top_p,
-            seed=None if seed is None else int(seed),
+            seed=seed,
             stop=stop_ids,
         )
         client, model_label, client_gen = self._get_sampling_client_with_gen()

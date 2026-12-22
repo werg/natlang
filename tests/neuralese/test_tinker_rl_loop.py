@@ -2504,6 +2504,64 @@ def test_parse_args_default_temperature_avoids_multiturn_gibberish():
     assert args.temperature == pytest.approx(0.6)
 
 
+def test_sampling_proxy_generates_unique_seeds_for_stochastic_calls(monkeypatch):
+    """Stochastic calls with seed=None must receive distinct 31-bit random seeds; explicit seed and T=0 stay intact."""
+    import types
+
+    seen_params: list[dict[str, Any]] = []
+
+    class _FakeFuture:
+        def __init__(self, val):
+            self._val = val
+
+        def result(self):
+            return self._val
+
+    class _RecordingClient:
+        def sample(self, _mi, *, num_samples=1, sampling_params=None, **_kw):
+            seen_params.append(dict(sampling_params))
+            seq = types.SimpleNamespace(tokens=[10], logprobs=[-0.2], stop_reason='stop')
+            return _FakeFuture(types.SimpleNamespace(sequences=[seq]))
+
+    fake_tinker = types.SimpleNamespace(types=types.SimpleNamespace(SamplingParams=lambda **kw: kw))
+    monkeypatch.setitem(sys.modules, 'tinker', fake_tinker)
+    monkeypatch.setattr(trl, 'render_oai_request_to_inkling', lambda *_a, **_kw: ('mi', [1, 2], None))
+    monkeypatch.setattr(
+        trl, 'parse_inkling_tokens_to_oai_message',
+        lambda *_a, **_kw: {'role': 'assistant', 'content': 'ok'},
+    )
+
+    proxy = trl.TinkerSamplingProxy(
+        _RecordingClient(),
+        renderer=object(),
+        tokenizer=object(),
+        default_temperature=0.6,
+    )
+    msg = [{'role': 'user', 'content': 'solve'}]
+
+    # 1. Consecutive calls with seed=None and temperature > 0 (explicit and default) get unique 31-bit random seeds.
+    for idx in range(6):
+        req = {'messages': msg} if idx == 0 else {'messages': msg, 'temperature': 0.8}
+        proxy._handle_chat_completion(f'ep-rand-{idx}', req)
+
+    stoch_seeds = [p['seed'] for p in seen_params[:6]]
+    assert all(isinstance(s, int) and 0 <= s < (1 << 31) for s in stoch_seeds)
+    assert len(set(stoch_seeds)) >= 5, f'Expected unique stochastic seeds, got {stoch_seeds}'
+
+    # 2. Explicit seed is preserved verbatim (even when temperature > 0).
+    proxy._handle_chat_completion('ep-explicit', {'messages': msg, 'temperature': 0.8, 'seed': 123456})
+    assert seen_params[-1]['seed'] == 123456
+
+    # 3. Greedy temperature=0.0 with seed=None preserves seed=None.
+    proxy._handle_chat_completion('ep-greedy', {'messages': msg, 'temperature': 0.0})
+    assert seen_params[-1]['seed'] is None
+
+    # 4. Greedy temperature=0.0 with explicit seed=7 preserves seed=7.
+    proxy._handle_chat_completion('ep-greedy-seeded', {'messages': msg, 'temperature': 0.0, 'seed': 7})
+    assert seen_params[-1]['seed'] == 7
+
+
+
 
 
 

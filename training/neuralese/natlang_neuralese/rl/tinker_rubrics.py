@@ -1188,8 +1188,6 @@ def score_evolve_architect_rubric(
         # earn partial end-to-end credit (0.625) strictly below solving Task 1 (>= 1.0) and admitted Task-1 repair (>= 0.75).
         transfer_repair_credit = 0.625
         base_reward = transfer_repair_credit
-    elif base_reward <= 0.0 and architect_intervened and not changed_files:
-        base_reward = 0.02
     return RubricScore(
         family='evolve_architect',
         reward=base_reward,

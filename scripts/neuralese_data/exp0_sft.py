@@ -1632,15 +1632,63 @@ def load_chains(path):
     return load_chain_bundle(path)['chains']
 
 
-def validation_loss(model, forward, chains, pack_tokens=0, student_top_p=1.):
+def _filter_validation_token_chains(chains):
+    """Filter validation token chains, excluding ``decision_objective`` and ``on_policy_only`` failure segments.
+
+    Returns ``(eval_chains, stats)`` where ``eval_chains`` contains strictly non-``on_policy_only`` passing
+    segments, falling back cleanly to all non-decision chains only if a val set has zero passing segments.
+    """
+    token_chains = [c for c in chains if not c.get('decision_objective')]
+    filtered = []
+    skipped_segments = 0
+    skipped_chains = 0
+    for c in token_chains:
+        chain_on_pol = bool(c.get('on_policy_only', False))
+        segs = list(c.get('segs') or ())
+        if not segs:
+            if chain_on_pol:
+                skipped_chains += 1
+            else:
+                filtered.append(c)
+            continue
+        kept_segs = [
+            seg for seg in segs
+            if not bool((seg[2] if isinstance(seg[2], dict) else {}).get('on_policy_only', chain_on_pol))
+        ]
+        n_skipped = len(segs) - len(kept_segs)
+        if n_skipped > 0:
+            skipped_segments += n_skipped
+        if not kept_segs:
+            skipped_chains += 1
+            continue
+        if len(kept_segs) == len(segs) and not chain_on_pol:
+            filtered.append(c)
+        else:
+            cleaned = {k: v for k, v in c.items() if k != 'on_policy_only'}
+            cleaned['segs'] = kept_segs
+            filtered.append(cleaned)
+    fallback = bool(token_chains and not filtered)
+    eval_chains = token_chains if fallback else filtered
+    stats = {
+        'val_skipped_on_policy_only': int(skipped_segments),
+        'val_skipped_on_policy_only_chains': int(skipped_chains),
+        'val_fallback_all_on_policy_only': fallback,
+    }
+    return eval_chains, stats
+
+
+def validation_loss(model, forward, chains, pack_tokens=0, student_top_p=1., *, stats=None):
     """Weighted mean NLL over prebuilt validation chains (no gradient; packed rows on the fast path), under the
     training objective (``targets_nll``). Excludes decision-objective chains (scored separately by
-    ``decision_validation``) so decision rows are neither scored as token CE nor double-counted across field steps."""
+    ``decision_validation``) and ``on_policy_only`` failure chains/segments (falling back cleanly only if a
+    validation set has zero passing segments) so checkpoint selection never optimizes imitating failures."""
     device = model.lm_head.weight.device
-    token_chains = [c for c in chains if not c.get('decision_objective')]
+    eval_chains, filter_stats = _filter_validation_token_chains(chains)
+    if stats is not None:
+        stats.update(filter_stats)
     total, mass = 0., 0.
     with torch.no_grad():
-        for row in packed_rows(token_chains, pack_tokens):
+        for row in packed_rows(eval_chains, pack_tokens):
             ids, positions, targets, weights, lengths, imports = row_inputs(row, device)
             h = forward(model, ids, lengths, imports) if imports is not None or len(lengths) > 1 else forward(model, ids)
             nll = targets_nll(model, h, positions, targets, sampled_mask_if_any(row, device), student_top_p,
@@ -1648,6 +1696,24 @@ def validation_loss(model, forward, chains, pack_tokens=0, student_top_p=1.):
             total += (nll * weights).sum().item()
             mass += weights.sum().item()
     return total / max(mass, 1e-9)
+
+
+def _evaluate_val_sets(model, forward, val_sets, pack_tokens=0, student_top_p=1.):
+    """Evaluate all ``val_sets`` and return ``val_loss:<name>`` plus ``val_skipped_on_policy_only`` telemetry."""
+    out = {}
+    total_skipped = 0
+    for name, c in val_sets.items():
+        v_stats = {}
+        out[f'val_loss:{name}'] = validation_loss(model, forward, c, pack_tokens, student_top_p, stats=v_stats)
+        skipped = int(v_stats.get('val_skipped_on_policy_only', 0))
+        if skipped > 0:
+            total_skipped += skipped
+            out[f'val_skipped_on_policy_only:{name}'] = skipped
+            if v_stats.get('val_fallback_all_on_policy_only'):
+                out[f'val_fallback_all_on_policy_only:{name}'] = True
+    if total_skipped > 0:
+        out['val_skipped_on_policy_only'] = total_skipped
+    return out
 
 
 def resumed_decision_objective(args, wanted, key='decision_objective'):
@@ -1980,7 +2046,7 @@ def train(args):
     log = open(out_dir / 'train.jsonl', 'a')
     if val_sets and start_step == 0:
         model.eval()
-        record = {'step': 0, **{f'val_loss:{name}': validation_loss(model, forward, c, pack_tokens, student_top_p) for name, c in val_sets.items()},
+        record = {'step': 0, **_evaluate_val_sets(model, forward, val_sets, pack_tokens, student_top_p),
                   **decision_validation(model, forward, val_sets, pack_tokens, args.activation_gb,
                                         passthrough=not args.no_neuralese_passthrough)}
         model.train()
@@ -2136,7 +2202,14 @@ def train(args):
                         activation_gib=cur_act_gib,
                     )
                     mark('compiler_joint', t_cmp)
-                    compiler_step_report = {**part_counts, **cmp_summary}
+                    compiler_step_report = {
+                        **part_counts,
+                        **cmp_summary,
+                        'skipped_on_policy_only': (
+                            int(part_counts.get('skipped_on_policy_only', 0))
+                            + int(cmp_summary.get('skipped_on_policy_only', 0))
+                        ),
+                    }
                 else:
                     compiler_step_report = {**part_counts, 'tokens_saved': 0.0, 'mean_compression_ratio': 1.0}
             total_nll_val, computed_val = 0.0, 0
@@ -2237,7 +2310,7 @@ def train(args):
             record['saved_state_step'] = completed_step
         if val_sets and (completed_step % args.val_every == 0 or completed_step == len(steps)):
             model.eval()
-            record.update({f'val_loss:{name}': validation_loss(model, forward, c, oom_plan.pack_tokens, student_top_p) for name, c in val_sets.items()})
+            record.update(_evaluate_val_sets(model, forward, val_sets, oom_plan.pack_tokens, student_top_p))
             record.update(decision_validation(model, forward, val_sets, oom_plan.pack_tokens, oom_plan.activation_gib,
                                               passthrough=not args.no_neuralese_passthrough))
             model.train()
@@ -2319,12 +2392,12 @@ def detect_compiler_joint_eligibility(
     sample_limit: int = 256,
 ) -> dict:
     """Auto-detect whether training ``chains`` contain compressible Natlang call-site headers for ``--compiler-joint``."""
-    from natlang_neuralese.compiler.general_train_hook import detect_header_span_and_split
+    from natlang_neuralese.compiler.general_train_hook import chain_has_on_policy_only, detect_header_span_and_split
 
     scanned = 0
     matched = 0
     for chain in chains:
-        if chain.get('decision_objective'):
+        if chain.get('decision_objective') or chain_has_on_policy_only(chain):
             continue
         ids = chain.get('ids')
         if ids is None:

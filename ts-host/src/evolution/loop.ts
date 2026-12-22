@@ -28,7 +28,7 @@ import {
   DockerSandboxEnvironment,
   GitWorktreeEnvironment,
   HARDENED_GIT_FLAGS,
-  scrubGitHooks,
+  sanitizeGitConfigForHost,
   type EnvironmentVerifierResult,
   type ResettableEnvironment,
   type SecurityPolicy,
@@ -285,14 +285,19 @@ function readGitProvenance(dir: string): { codeRevision?: string; codeDirty?: bo
   }
 }
 
-function captureWorkspaceDiff(workspaceRoot: string): string | undefined {
+export function captureWorkspaceDiff(workspaceRoot: string): string | undefined {
   try {
-    scrubGitHooks(workspaceRoot);
+    if (!sanitizeGitConfigForHost(workspaceRoot)) return undefined;
     const out = execFileSync('git', [...HARDENED_GIT_FLAGS, 'diff', '--no-ext-diff', '--no-textconv', '--no-color'], {
       cwd: workspaceRoot,
       stdio: ['ignore', 'pipe', 'ignore'],
       maxBuffer: 1024 * 1024,
-      env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' },
+      env: {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_TERMINAL_PROMPT: '0',
+      },
     }).toString('utf8');
     return out.trim() ? out.slice(0, 16_000) : undefined;
   } catch {

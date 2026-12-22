@@ -16,7 +16,7 @@ import { untrusted, type Untrusted } from '../runtime/surface.js';
 import {
   createTrustedPythonVerifierBootstrap,
   GitWorktreeEnvironment,
-  scrubGitHooks,
+  sanitizeGitConfigForHost,
   scrubUntrustedPythonStartupFiles,
 } from './git-worktree.js';
 import { checkCommandPolicy, resolveWorkspacePath } from './security.js';
@@ -509,14 +509,15 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
       '-e',
       'PYTHONNOUSERSITE=1',
     ];
+    if (options.includeVerifier) {
+      args.push('-e', `NATLANG_WORKSPACE=${this.containerWorkdir}`);
+    }
     if (options.includeVerifier && this.verifierDir) {
       args.push(
         '-v',
         `${this.verifierDir}:/verifier:ro`,
         '-e',
         'NATLANG_VERIFIER_DIR=/verifier',
-        '-e',
-        `NATLANG_WORKSPACE=${this.containerWorkdir}`,
       );
     }
     if (options.includeVerifier && options.pyBootstrapDir) {
@@ -599,7 +600,7 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
   }
 
   async verify(verifierCommand?: string): Promise<EnvironmentVerifierResult> {
-    scrubGitHooks(this.workspaceRoot);
+    sanitizeGitConfigForHost(this.workspaceRoot);
     scrubUntrustedPythonStartupFiles(this.workspaceRoot, this.backing.baselineFiles);
     if (this.verifierFn) return await this.verifierFn(this.workspaceRoot);
     const rawCmd = verifierCommand ?? this.verifierCommand;

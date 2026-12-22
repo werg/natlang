@@ -34,6 +34,7 @@ import math
 from pathlib import Path
 import random
 import re
+import secrets
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -521,18 +522,22 @@ def sample_and_score_segment(
     end_token = int(tokenizer.encode_special('end_message')) if renderer is not None else None
     stops = [end_token] if end_token is not None else list(stop_sequences)
     sp_cls = getattr(tinker_mod, 'SamplingParams', None)
+    eff_temp = float(temperature)
+    sample_seed = secrets.randbits(31) if eff_temp > 0.0 else None
     sampling_params = (
         sp_cls(
             max_tokens=int(max_thought_tokens),
-            temperature=float(temperature),
+            temperature=eff_temp,
             top_p=float(top_p),
+            seed=sample_seed,
             stop=stops,
         )
         if sp_cls is not None
         else {
             'max_tokens': int(max_thought_tokens),
-            'temperature': float(temperature),
+            'temperature': eff_temp,
             'top_p': float(top_p),
+            'seed': sample_seed,
             'stop': stops,
         }
     )

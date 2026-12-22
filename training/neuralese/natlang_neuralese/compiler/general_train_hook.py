@@ -498,6 +498,25 @@ def splice_compressed_header_chain(
     return new_embeds, shifted_positions, coeffs, metrics
 
 
+def _segment_is_on_policy_only(seg_row: Any, chain_on_policy: bool = False) -> bool:
+    """Return True if a segment carries ``on_policy_only=True`` (explicitly or inherited from chain)."""
+    if isinstance(seg_row, Mapping):
+        return bool(seg_row.get('on_policy_only', chain_on_policy))
+    return bool(chain_on_policy)
+
+
+def chain_has_on_policy_only(chain: Mapping[str, Any]) -> bool:
+    """Return True if a chain or any of its supervised segments carries ``on_policy_only=True``."""
+    chain_flag = bool(chain.get('on_policy_only', False))
+    if chain_flag:
+        return True
+    for seg in chain.get('segs') or ():
+        seg_row = seg[2] if isinstance(seg, (tuple, list)) and len(seg) >= 3 else None
+        if _segment_is_on_policy_only(seg_row, chain_flag):
+            return True
+    return False
+
+
 def _supports_lfm3_fast_inputs_embeds(model: nn.Module) -> bool:
     inner = getattr(model, 'model', None)
     return bool(
@@ -575,8 +594,13 @@ class GeneralCompilerHook:
             'compiled': 0,
             'compiled_with_imports': 0,
             'imports_unsupported': 0,
+            'skipped_on_policy_only': 0,
         }
         for ch in chains:
+            if chain_has_on_policy_only(ch):
+                counts['skipped_on_policy_only'] += 1
+                uncompiled.append(ch)
+                continue
             imports = ch.get('imports') or ()
             sources = ch.get('sources') or {}
             if imports and (not supports_imports or any(sources.get(key) is None for _, key in imports)):
@@ -635,6 +659,7 @@ class GeneralCompilerHook:
                 'compiled_chains': 0.0,
                 'compiled_with_imports': 0.0,
                 'skipped_unsupported_imports': 0.0,
+                'skipped_on_policy_only': 0.0,
                 'tokens_saved': 0.0,
                 'mean_compression_ratio': 1.0,
             }
@@ -648,6 +673,7 @@ class GeneralCompilerHook:
         n_compiled = 0
         n_with_imports = 0
         n_skipped_imports = 0
+        n_skipped_on_policy_only = 0
         can_lfm3_fast = _supports_lfm3_fast_inputs_embeds(model)
         eff_act_gib = (
             float(activation_gib)
@@ -659,6 +685,10 @@ class GeneralCompilerHook:
         backbone_layers = getattr(getattr(model, 'model', None), 'layers', None)
 
         for chain, span in compiled_items:
+            chain_on_pol = bool(chain.get('on_policy_only', False))
+            if chain_on_pol:
+                n_skipped_on_policy_only += 1
+                continue
             imports = chain.get('imports') or ()
             sources = chain.get('sources') or {}
             if imports and forward_with_imports is None and not can_lfm3_fast:
@@ -670,7 +700,11 @@ class GeneralCompilerHook:
 
             ids_t = torch.from_numpy(np.asarray(chain['ids'], dtype=np.int64)).to(device)
             pos_list, tgt_list, w_list = [], [], []
+            skipped_seg_on_pol = False
             for start, length, seg_row in chain['segs']:
+                if _segment_is_on_policy_only(seg_row, chain_on_pol):
+                    skipped_seg_on_pol = True
+                    continue
                 s, l = int(start), int(length)
                 pos_list.append(torch.arange(s - 1, s + l - 1, dtype=torch.long, device=device))
                 tgt_list.append(torch.from_numpy(np.asarray(seg_row['sample'], dtype=np.int64)).to(device))
@@ -678,6 +712,10 @@ class GeneralCompilerHook:
                     w_list.append(torch.from_numpy(np.asarray(seg_row['weight'], dtype=np.float32)).to(device))
                 else:
                     w_list.append(torch.ones(l, dtype=torch.float32, device=device))
+            if skipped_seg_on_pol:
+                n_skipped_on_policy_only += 1
+            if not pos_list:
+                continue
             positions = torch.cat(pos_list)
             targets = torch.cat(tgt_list)
             weights = torch.cat(w_list)
@@ -771,6 +809,7 @@ class GeneralCompilerHook:
             'compiled_chains': float(n_compiled),
             'compiled_with_imports': float(n_with_imports),
             'skipped_unsupported_imports': float(n_skipped_imports),
+            'skipped_on_policy_only': float(n_skipped_on_policy_only),
             'mean_header_tokens': round(total_hdr / denom_cnt, 2) if n_compiled else 0.0,
             'mean_compiled_tokens': round(total_cmp / denom_cnt, 2) if n_compiled else 0.0,
             'tokens_saved': round(total_hdr - total_cmp, 2),

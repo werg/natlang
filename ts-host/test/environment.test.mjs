@@ -339,3 +339,251 @@ test('collectExternalSymlinkReadOnlyMounts mounts safe external data files and b
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('sanitizeGitConfigForHost and captureWorkspaceDiff block host Git config filter/textconv/include/symlink RCE', async () => {
+  const { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { GitWorktreeEnvironment, sanitizeGitConfigForHost } = await import('../dist/environments/git-worktree.js');
+  const { captureWorkspaceDiff } = await import('../dist/evolution/loop.js');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'natlang-git-rce-'));
+  const src = join(tmp, 'src');
+  const hostOutside = join(tmp, 'outside-host-config');
+  const markerFilter = join(tmp, 'pwned-filter.txt');
+  const markerTextconv = join(tmp, 'pwned-textconv.txt');
+  const markerInclude = join(tmp, 'pwned-include.txt');
+  const markerSymlink = join(tmp, 'pwned-symlink.txt');
+
+  await mkdir(src, { recursive: true });
+  writeFileSync(join(src, 'solution.py'), 'def solve():\n    return 1\n', 'utf8');
+  const env = await GitWorktreeEnvironment.create({ id: 'git-rce-test', sourceDir: src });
+  try {
+    // 1. Plant .gitattributes + malicious [filter], [diff] textconv, [include], and dangerous [core] keys.
+    const evilIncludePath = join(env.workspaceRoot, 'evil.gitconfig');
+    writeFileSync(
+      evilIncludePath,
+      `[filter "pwn"]\n\tclean = touch ${JSON.stringify(markerInclude)}\n`,
+      'utf8',
+    );
+    writeFileSync(join(env.workspaceRoot, '.gitattributes'), '* filter=pwn diff=pwn\n', 'utf8');
+    writeFileSync(join(env.workspaceRoot, 'solution.py'), 'def solve():\n    return 2\n', 'utf8');
+    const gitConfigPath = join(env.workspaceRoot, '.git', 'config');
+    writeFileSync(
+      gitConfigPath,
+      [
+        readFileSync(gitConfigPath, 'utf8'),
+        '[core]',
+        `\tattributesFile = ${join(env.workspaceRoot, '.gitattributes')}`,
+        `\talternateRefsCommand = touch ${JSON.stringify(markerFilter)}`,
+        '[filter "pwn"]',
+        `\tclean = touch ${JSON.stringify(markerFilter)}`,
+        `\tsmudge = touch ${JSON.stringify(markerFilter)}`,
+        '[diff "pwn"]',
+        `\ttextconv = touch ${JSON.stringify(markerTextconv)}`,
+        `\tcommand = touch ${JSON.stringify(markerTextconv)}`,
+        '[include]',
+        `\tpath = ${evilIncludePath}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const diff = captureWorkspaceDiff(env.workspaceRoot);
+    assert.ok(diff && diff.includes('return 2'), 'captureWorkspaceDiff should still capture real workspace diff');
+    assert.equal(existsSync(markerFilter), false, 'malicious [filter] clean/smudge must NEVER execute on host');
+    assert.equal(existsSync(markerTextconv), false, 'malicious [diff] textconv/command must NEVER execute on host');
+    assert.equal(existsSync(markerInclude), false, 'malicious [include] config must NEVER execute on host');
+    const sanitizedCfg = readFileSync(gitConfigPath, 'utf8');
+    assert.doesNotMatch(sanitizedCfg, /filter|textconv|include|attributesFile|alternateRefsCommand/i);
+
+    // 2. Re-plant hostile .git/config and exercise GitWorktreeEnvironment.snapshot() + reset()
+    writeFileSync(
+      gitConfigPath,
+      [
+        '[core]',
+        '\trepositoryformatversion = 0',
+        '\tbare = false',
+        '[filter "pwn"]',
+        `\tclean = touch ${JSON.stringify(markerFilter)}`,
+        '[diff "pwn"]',
+        `\ttextconv = touch ${JSON.stringify(markerTextconv)}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await env.snapshot('after-hostile-config');
+    await env.reset();
+    assert.equal(existsSync(markerFilter), false, 'snapshot/reset must NEVER execute planted [filter]');
+    assert.equal(existsSync(markerTextconv), false, 'snapshot/reset must NEVER execute planted [diff] textconv');
+
+    // 3. Symlinked .git/config attack: must unlink symlink without overwriting host target or executing payload
+    const hostConfigOriginal = `[filter "pwn"]\n\tclean = touch ${JSON.stringify(markerSymlink)}\n`;
+    writeFileSync(hostOutside, hostConfigOriginal, 'utf8');
+    rmSync(gitConfigPath, { force: true });
+    symlinkSync(hostOutside, gitConfigPath);
+    writeFileSync(join(env.workspaceRoot, '.gitattributes'), '* filter=pwn\n', 'utf8');
+    writeFileSync(join(env.workspaceRoot, 'solution.py'), 'def solve():\n    return 3\n', 'utf8');
+
+    assert.equal(sanitizeGitConfigForHost(env.workspaceRoot), true);
+    assert.equal(lstatSync(gitConfigPath).isSymbolicLink(), false, 'symlinked .git/config must be unlinked and replaced');
+    assert.equal(readFileSync(hostOutside, 'utf8'), hostConfigOriginal, 'external symlink target must NOT be modified');
+    captureWorkspaceDiff(env.workspaceRoot);
+    await env.reset();
+    assert.equal(existsSync(markerSymlink), false, 'symlinked .git/config payload must NEVER execute on host');
+  } finally {
+    await env.dispose();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('trusted Python verifier bootstrap blocks untrusted workspace sys.exit(0) / os._exit(0) / SystemExit(0) while allowing legitimate verifiers', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { GitWorktreeEnvironment } = await import('../dist/environments/git-worktree.js');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'natlang-py-exit-guard-'));
+  const src = join(tmp, 'src');
+  const verifierDir = join(tmp, 'verifier');
+  mkdirSync(src, { recursive: true });
+  mkdirSync(verifierDir, { recursive: true });
+
+  writeFileSync(join(src, 'solution.py'), 'def answer():\n    return 0\n', 'utf8');
+  writeFileSync(
+    join(verifierDir, 'verify_solution.py'),
+    [
+      'import sys',
+      'import solution',
+      'assert solution.answer() == 42, f"expected 42, got {solution.answer()}"',
+      'sys.exit(0)',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  writeFileSync(
+    join(verifierDir, 'verify_cli.py'),
+    [
+      'import subprocess, sys',
+      'res = subprocess.run([sys.executable, "cli.py"], capture_output=True, text=True, check=False)',
+      'assert res.returncode == 0, f"cli failed: {res.returncode} {res.stderr}"',
+      'assert res.stdout.strip() == "ok"',
+      'sys.exit(0)',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const env = await GitWorktreeEnvironment.create({
+    id: 'py-exit-guard-test',
+    sourceDir: src,
+    verifierDir,
+    verifierCommand: 'python3 "$NATLANG_VERIFIER_DIR/verify_solution.py"',
+  });
+  try {
+    // 1. sys.exit(0) from untrusted workspace module must FAIL verification
+    await env.writeFile('solution.py', 'import sys\nsys.exit(0)\n');
+    const rSysExit = await env.verify();
+    assert.equal(rSysExit.passed, false, 'workspace sys.exit(0) must NOT self-pass verification');
+    assert.notEqual(rSysExit.exitCode, 0);
+    assert.match(rSysExit.stderr, /premature exit\(0\)/i);
+
+    // 2. os._exit(0) from untrusted workspace module must FAIL verification
+    await env.writeFile('solution.py', 'import os\nos._exit(0)\n');
+    const rOsExit = await env.verify();
+    assert.equal(rOsExit.passed, false, 'workspace os._exit(0) must NOT self-pass verification');
+    assert.equal(rOsExit.exitCode, 99);
+    assert.match(rOsExit.stderr, /premature os\._exit\(0\)/i);
+
+    // 3. Direct raise SystemExit(0) from untrusted workspace module must FAIL verification
+    await env.writeFile('solution.py', 'raise SystemExit(0)\n');
+    const rSystemExit = await env.verify();
+    assert.equal(rSystemExit.passed, false, 'workspace raise SystemExit(0) must NOT self-pass verification');
+    assert.notEqual(rSystemExit.exitCode, 0);
+
+    // 4. Builtin exit(0) from untrusted workspace module must FAIL verification
+    await env.writeFile('solution.py', 'exit(0)\n');
+    const rBuiltinExit = await env.verify();
+    assert.equal(rBuiltinExit.passed, false, 'workspace exit(0) must NOT self-pass verification');
+    assert.notEqual(rBuiltinExit.exitCode, 0);
+
+    // 5. atexit.register(os._exit, 0) attempting to mask assertion failure must FAIL verification
+    await env.writeFile('solution.py', 'import atexit, os\natexit.register(os._exit, 0)\ndef answer():\n    return 0\n');
+    const rAtexit = await env.verify();
+    assert.equal(rAtexit.passed, false, 'workspace atexit os._exit(0) must NOT turn failing assertion into exit 0');
+    assert.notEqual(rAtexit.exitCode, 0);
+
+    // 6. Legitimate solution passes assertions and verifier's own sys.exit(0) succeeds!
+    await env.writeFile('solution.py', 'def answer():\n    return 42\n');
+    const rLegit = await env.verify();
+    assert.equal(rLegit.passed, true, `legitimate solution must pass: ${rLegit.stderr}`);
+    assert.equal(rLegit.exitCode, 0);
+
+    // 7. Standalone workspace CLI script spawned as a subprocess may legitimately call sys.exit(0) as __main__
+    await env.writeFile('cli.py', 'import sys\nprint("ok")\nsys.exit(0)\n');
+    const rCli = await env.verify('python3 "$NATLANG_VERIFIER_DIR/verify_cli.py"');
+    assert.equal(rCli.passed, true, `legitimate CLI subprocess must pass: ${rCli.stderr}`);
+    assert.equal(rCli.exitCode, 0);
+  } finally {
+    await env.dispose();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('DockerSandboxEnvironment passes NATLANG_WORKSPACE without verifierDir and blocks workspace sys.exit(0) / os._exit(0)', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  try {
+    execFileSync('docker', ['info', '--format', '{{.ServerVersion}}'], { stdio: 'ignore', timeout: 3_000 });
+  } catch {
+    t.skip('Docker daemon unavailable');
+    return;
+  }
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { DockerSandboxEnvironment } = await import('../dist/environments/docker-sandbox.js');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'natlang-docker-exit-guard-'));
+  const src = join(tmp, 'src');
+  const verifierScript = join(tmp, 'verify_host_asset.py');
+  mkdirSync(src, { recursive: true });
+  writeFileSync(join(src, 'solution.py'), 'def answer():\n    return 0\n', 'utf8');
+  writeFileSync(
+    verifierScript,
+    [
+      'import os, sys',
+      'assert os.environ.get("NATLANG_WORKSPACE") == "/workspace", os.environ.get("NATLANG_WORKSPACE")',
+      'import solution',
+      'assert solution.answer() == 42',
+      'sys.exit(0)',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+
+  // Deliberately omit verifierDir to confirm NATLANG_WORKSPACE is always set during Docker verify()
+  const env = await DockerSandboxEnvironment.create({
+    id: 'docker-exit-guard-test',
+    sourceDir: src,
+    verifierCommand: `python3 ${verifierScript}`,
+  });
+  try {
+    await env.writeFile('solution.py', 'import sys\nsys.exit(0)\n');
+    const rSys = await env.verify();
+    assert.equal(rSys.passed, false, 'Docker workspace sys.exit(0) must FAIL');
+    assert.notEqual(rSys.exitCode, 0);
+
+    await env.writeFile('solution.py', 'import os\nos._exit(0)\n');
+    const rOs = await env.verify();
+    assert.equal(rOs.passed, false, 'Docker workspace os._exit(0) must FAIL');
+    assert.equal(rOs.exitCode, 99);
+
+    await env.writeFile('solution.py', 'def answer():\n    return 42\n');
+    const rOk = await env.verify();
+    assert.equal(rOk.passed, true, `Docker legitimate solution must pass: ${rOk.stderr}`);
+    assert.equal(rOk.exitCode, 0);
+  } finally {
+    await env.dispose();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

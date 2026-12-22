@@ -124,11 +124,18 @@ function runSubprocess(
   });
 }
 
-/** Git config overrides applied to every host-side git invocation so planted hooks/fsmonitor/filters can never execute on the host. */
+/** Git config overrides applied to every host-side git invocation so planted hooks/fsmonitor/filters/attributes can never execute on the host. */
 export const HARDENED_GIT_FLAGS: readonly string[] = [
   '-c', 'core.hooksPath=/dev/null',
   '-c', 'core.fsmonitor=false',
   '-c', 'core.sshCommand=/bin/false',
+  '-c', 'core.attributesFile=/dev/null',
+  '-c', 'core.excludesFile=/dev/null',
+  '-c', 'core.alternateRefsCommand=',
+  '-c', 'core.editor=false',
+  '-c', 'core.askPass=',
+  '-c', 'credential.helper=',
+  '-c', 'gpg.program=/bin/false',
   '-c', 'protocol.ext.allow=never',
   '-c', 'diff.external=',
   '-c', 'core.pager=cat',
@@ -137,14 +144,148 @@ export const HARDENED_GIT_FLAGS: readonly string[] = [
   '-c', 'filter.lfs.process=',
 ];
 
+const SAFE_MINIMAL_GIT_CONFIG = [
+  '[core]',
+  '\trepositoryformatversion = 0',
+  '\tfilemode = true',
+  '\tbare = false',
+  '\tlogallrefupdates = true',
+  '',
+].join('\n');
+
+const ALLOWED_GIT_CORE_BOOL_KEYS = new Set([
+  'filemode',
+  'bare',
+  'logallrefupdates',
+  'ignorecase',
+  'precomposeunicode',
+  'symlinks',
+]);
+
 /** Remove any `.git/hooks` directory or symlink inside `workspaceRoot` so planted hooks can never execute on the host. */
 export function scrubGitHooks(workspaceRoot: string): void {
-  const hooksPath = join(workspaceRoot, '.git', 'hooks');
+  const gitDir = join(workspaceRoot, '.git');
+  try {
+    const gitStat = lstatSync(gitDir);
+    if (gitStat.isSymbolicLink() || !gitStat.isDirectory()) return;
+  } catch {
+    return;
+  }
+  const hooksPath = join(gitDir, 'hooks');
   try {
     lstatSync(hooksPath);
     rmSync(hooksPath, { recursive: true, force: true });
   } catch {
     // `.git/hooks` absent.
+  }
+}
+
+/**
+ * Parse a `.git/config` string and retain ONLY a strict safe allowlist of `[core]` settings
+ * (`repositoryformatversion = 0` and safe boolean flags). Drops every other section and directive
+ * (`[filter ...]`, `[diff ...]`, `[merge ...]`, `[alias ...]`, `[credential ...]`, `[include]`,
+ * `[includeIf ...]`, `[extensions]`, `hooksPath`, `fsmonitor`, `sshCommand`, `attributesFile`,
+ * `alternateRefsCommand`, `pager`, `editor`, `askPass`, etc.).
+ */
+export function sanitizeGitConfigContent(raw: string): string {
+  const coreValues = new Map<string, string>([
+    ['repositoryformatversion', '0'],
+    ['filemode', 'true'],
+    ['bare', 'false'],
+    ['logallrefupdates', 'true'],
+  ]);
+  let inCoreSection = false;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+    const sectionMatch = /^\[([^\]]+)\]\s*(?:[#;].*)?$/.exec(trimmed);
+    if (sectionMatch) {
+      inCoreSection = (sectionMatch[1] ?? '').trim().toLowerCase() === 'core';
+      continue;
+    }
+    if (!inCoreSection || trimmed.endsWith('\\')) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    const val = trimmed.slice(eqIdx + 1).replace(/\s*[#;].*$/, '').trim().toLowerCase();
+    if (key === 'repositoryformatversion' && val === '0') {
+      coreValues.set(key, '0');
+    } else if (ALLOWED_GIT_CORE_BOOL_KEYS.has(key) && (val === 'true' || val === 'false')) {
+      coreValues.set(key, val);
+    }
+  }
+  const lines = ['[core]'];
+  for (const [key, val] of coreValues.entries()) {
+    lines.push(`\t${key} = ${val}`);
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+/**
+ * Scrub `.git/hooks`, `.git/info/attributes`, and sanitize `.git/config` inside `workspaceRoot`
+ * before ANY host-side `git` invocation on an untrusted workspace.
+ *
+ * Never follows a symlinked `.git` directory or symlinked `.git/config` file (unlinks symlinked
+ * `.git/config` and replaces it with `SAFE_MINIMAL_GIT_CONFIG`). Returns `true` when
+ * `workspaceRoot/.git` is a real directory with a sanitized config, or `false` if `.git` is
+ * absent or tampered (e.g. symlink or forged gitfile).
+ */
+export function sanitizeGitConfigForHost(workspaceRoot: string, forceMinimal = false): boolean {
+  const gitDir = join(workspaceRoot, '.git');
+  let gitStat;
+  try {
+    gitStat = lstatSync(gitDir);
+  } catch {
+    return false;
+  }
+  if (gitStat.isSymbolicLink()) {
+    try {
+      rmSync(gitDir, { force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+    return false;
+  }
+  if (!gitStat.isDirectory()) {
+    return false;
+  }
+
+  scrubGitHooks(workspaceRoot);
+
+  const infoAttributesPath = join(gitDir, 'info', 'attributes');
+  try {
+    lstatSync(infoAttributesPath);
+    rmSync(infoAttributesPath, { recursive: true, force: true });
+  } catch {
+    // `.git/info/attributes` absent.
+  }
+
+  const gitConfigPath = join(gitDir, 'config');
+  try {
+    const cfgStat = lstatSync(gitConfigPath);
+    if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
+      rmSync(gitConfigPath, { recursive: true, force: true });
+      writeFileSync(gitConfigPath, SAFE_MINIMAL_GIT_CONFIG, 'utf8');
+      return true;
+    }
+    if (forceMinimal) {
+      writeFileSync(gitConfigPath, SAFE_MINIMAL_GIT_CONFIG, 'utf8');
+      return true;
+    }
+    const current = readFileSync(gitConfigPath, 'utf8');
+    const sanitized = sanitizeGitConfigContent(current);
+    if (sanitized !== current) {
+      writeFileSync(gitConfigPath, sanitized, 'utf8');
+    }
+    return true;
+  } catch {
+    try {
+      writeFileSync(gitConfigPath, SAFE_MINIMAL_GIT_CONFIG, 'utf8');
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -211,20 +352,141 @@ function listBaselineRelativeFiles(root: string): Set<string> {
 }
 
 const TRUSTED_VERIFIER_SITECUSTOMIZE = [
-  'import os, sys',
-  '_ws = os.environ.get("NATLANG_WORKSPACE")',
-  'if _ws:',
-  '    _norm = os.path.realpath(_ws)',
-  '    sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != _norm]',
-  '    sys.path.append(_ws)',
+  'def _natlang_install_guards():',
+  '    import builtins, os, sys',
+  '    ws = os.environ.get("NATLANG_WORKSPACE")',
+  '    if not ws:',
+  '        return',
+  '    ws_abs = os.path.abspath(ws)',
+  '    ws_abs_prefix = ws_abs if ws_abs.endswith(os.sep) else ws_abs + os.sep',
+  '    ws_real = os.path.realpath(ws)',
+  '    ws_real_prefix = ws_real if ws_real.endswith(os.sep) else ws_real + os.sep',
+  '    sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != ws_real]',
+  '    sys.path.append(ws)',
+  '',
+  '    def in_workspace(path):',
+  '        if not path or path.startswith("<"):',
+  '            return False',
+  '        try:',
+  '            ap = os.path.abspath(path)',
+  '            if ap == ws_abs or ap.startswith(ws_abs_prefix):',
+  '                return True',
+  '            rp = os.path.realpath(path)',
+  '            return rp == ws_real or rp.startswith(ws_real_prefix)',
+  '        except OSError:',
+  '            return False',
+  '',
+  '    def is_zero_exit(code):',
+  '        return code is None or (isinstance(code, int) and code == 0)',
+  '',
+  '    def main_script_real():',
+  '        main_mod = sys.modules.get("__main__")',
+  '        main_file = getattr(main_mod, "__file__", None)',
+  '        if not main_file:',
+  '            return None',
+  '        try:',
+  '            return os.path.realpath(main_file)',
+  '        except OSError:',
+  '            return None',
+  '',
+  '    def called_from_untrusted_workspace(start_depth=2):',
+  '        main_real = main_script_real()',
+  '        main_in_ws = bool(main_real and in_workspace(main_real))',
+  '        try:',
+  '            frame = sys._getframe(start_depth)',
+  '        except ValueError:',
+  '            return not main_in_ws',
+  '        while frame is not None:',
+  '            fname = frame.f_code.co_filename',
+  '            if fname and not fname.startswith("<"):',
+  '                if main_in_ws:',
+  '                    try:',
+  '                        freal = os.path.realpath(fname)',
+  '                    except OSError:',
+  '                        freal = fname',
+  '                    if freal == main_real:',
+  '                        return False',
+  '                    if in_workspace(fname):',
+  '                        return True',
+  '                else:',
+  '                    if in_workspace(fname):',
+  '                        return True',
+  '                    if not fname.endswith(("_sitebuiltins.py", "sitecustomize.py")):',
+  '                        return False',
+  '            frame = frame.f_back',
+  '        return False',
+  '',
+  '    orig_sys_exit = sys.exit',
+  '    orig_os_exit = os._exit',
+  '    orig_stderr = sys.stderr',
+  '',
+  '    def guarded_sys_exit(status=None):',
+  '        if is_zero_exit(status) and called_from_untrusted_workspace(2):',
+  '            raise RuntimeError("Untrusted workspace code attempted premature exit(0) during verification")',
+  '        return orig_sys_exit(status)',
+  '',
+  '    def guarded_os_exit(status):',
+  '        if is_zero_exit(status) and called_from_untrusted_workspace(2):',
+  '            try:',
+  '                orig_stderr.write("Untrusted workspace code attempted premature os._exit(0) during verification\\n")',
+  '                orig_stderr.flush()',
+  '            except Exception:',
+  '                pass',
+  '            orig_os_exit(99)',
+  '        return orig_os_exit(status)',
+  '',
+  '    sys.exit = guarded_sys_exit',
+  '    os._exit = guarded_os_exit',
+  '',
+  '    for builtin_name in ("exit", "quit"):',
+  '        orig_quitter = getattr(builtins, builtin_name, None)',
+  '        if callable(orig_quitter):',
+  '            def _make_quitter(fn):',
+  '                def _guarded_quitter(code=None):',
+  '                    if is_zero_exit(code) and called_from_untrusted_workspace(2):',
+  '                        raise RuntimeError("Untrusted workspace code attempted premature exit(0) during verification")',
+  '                    return fn(code)',
+  '                return _guarded_quitter',
+  '            setattr(builtins, builtin_name, _make_quitter(orig_quitter))',
+  '',
+  '    monitoring = getattr(sys, "monitoring", None)',
+  '    if monitoring is not None:',
+  '        def on_raise(code, offset, exc):',
+  '            if isinstance(exc, SystemExit) and is_zero_exit(exc.code):',
+  '                fname = code.co_filename',
+  '                main_real = main_script_real()',
+  '                main_in_ws = bool(main_real and in_workspace(main_real))',
+  '                if fname and not fname.startswith("<"):',
+  '                    if in_workspace(fname):',
+  '                        if main_in_ws:',
+  '                            try:',
+  '                                if os.path.realpath(fname) == main_real:',
+  '                                    return',
+  '                            except OSError:',
+  '                                pass',
+  '                        raise RuntimeError("Untrusted workspace code attempted premature SystemExit(0) during verification")',
+  '                elif called_from_untrusted_workspace(1):',
+  '                    raise RuntimeError("Untrusted workspace code attempted premature SystemExit(0) during verification")',
+  '',
+  '        for tool_id in (4, 3):',
+  '            try:',
+  '                monitoring.use_tool_id(tool_id, "natlang_verifier_exit_guard")',
+  '                monitoring.register_callback(tool_id, monitoring.events.RAISE, on_raise)',
+  '                monitoring.set_events(tool_id, monitoring.events.RAISE)',
+  '                break',
+  '            except ValueError:',
+  '                continue',
+  '',
+  '_natlang_install_guards()',
+  'del _natlang_install_guards',
   '',
 ].join('\n');
 
 /**
  * Create an isolated read-only Python bootstrap directory whose trusted `sitecustomize.py` strips any
- * untrusted cwd/workspace prefix from `sys.path` and appends `NATLANG_WORKSPACE` ONLY after stdlib
- * and site-packages so verifier imports (`import calc`) still work while workspace files can NEVER
- * hijack Python startup or shadow stdlib modules.
+ * untrusted cwd/workspace prefix from `sys.path`, appends `NATLANG_WORKSPACE` ONLY after stdlib and
+ * site-packages, and blocks untrusted workspace modules from prematurely terminating verification
+ * with `sys.exit(0)`, `os._exit(0)`, `exit(0)`, `quit(0)`, or `raise SystemExit(0)`.
  */
 export function createTrustedPythonVerifierBootstrap(): string {
   const dir = mkdtempSync(join(tmpdir(), 'natlang-py-bootstrap-'));
@@ -233,10 +495,12 @@ export function createTrustedPythonVerifierBootstrap(): string {
   return dir;
 }
 
-const DANGEROUS_GIT_CONFIG_RE = /\b(?:hooksPath|fsmonitor|sshCommand|external|smudge|clean|process|pager|editor|credential|askpass)\b/i;
-
 async function runGit(cwd: string, args: readonly string[]): Promise<string> {
-  scrubGitHooks(cwd);
+  if (args[0] !== 'init') {
+    sanitizeGitConfigForHost(cwd);
+  } else {
+    scrubGitHooks(cwd);
+  }
   const res = await runSubprocess('git', [...HARDENED_GIT_FLAGS, ...args], {
     cwd,
     timeoutMs: 30_000,
@@ -244,6 +508,7 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string> {
     env: {
       ...process.env,
       GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_TERMINAL_PROMPT: '0',
       GIT_AUTHOR_NAME: 'natlang-sandbox',
       GIT_AUTHOR_EMAIL: 'sandbox@natlang.local',
@@ -296,26 +561,13 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
   }
 
   private sanitizeGitMetadata(forceRestoreConfig = false): void {
-    scrubGitHooks(this.workspaceRoot);
-    const gitConfigPath = join(this.workspaceRoot, '.git', 'config');
-    try {
-      const isSymlink = lstatSync(gitConfigPath).isSymbolicLink();
-      if (isSymlink) {
-        rmSync(gitConfigPath, { force: true });
-        writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
-        return;
-      }
-      if (forceRestoreConfig) {
-        writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
-        return;
-      }
-      const current = readFileSync(gitConfigPath, 'utf8');
-      if (DANGEROUS_GIT_CONFIG_RE.test(current)) {
-        writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
-      }
-    } catch {
+    const ok = sanitizeGitConfigForHost(this.workspaceRoot, forceRestoreConfig);
+    if (ok && forceRestoreConfig) {
+      const gitConfigPath = join(this.workspaceRoot, '.git', 'config');
       try {
-        writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
+        if (!lstatSync(gitConfigPath).isSymbolicLink()) {
+          writeFileSync(gitConfigPath, this.baselineGitConfig, 'utf8');
+        }
       } catch {
         // Ignore if `.git` was removed by untrusted code.
       }
@@ -339,7 +591,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     });
 
     await runGit(workspaceRoot, ['init', '-q']);
-    scrubGitHooks(workspaceRoot);
+    sanitizeGitConfigForHost(workspaceRoot);
     const baselineGitConfig = readFileSync(join(workspaceRoot, '.git', 'config'), 'utf8');
     const baselineFiles = listBaselineRelativeFiles(workspaceRoot);
     // Force-add all copied files (including .gitignore'd fixtures/deps) so reset() restores the exact initial state.
@@ -377,6 +629,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     const env = {
       ...process.env,
       GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
       GIT_TERMINAL_PROMPT: '0',
       GIT_INDEX_FILE: tmpIndex,
       GIT_AUTHOR_NAME: 'natlang-sandbox',
@@ -604,7 +857,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
 
   async verify(verifierCommand?: string): Promise<EnvironmentVerifierResult> {
     this.assertActive();
-    scrubGitHooks(this.workspaceRoot);
+    sanitizeGitConfigForHost(this.workspaceRoot);
     scrubUntrustedPythonStartupFiles(this.workspaceRoot, this.baselineFiles);
     if (this.verifierFn) return await this.verifierFn(this.workspaceRoot);
     const cmd = verifierCommand ?? this.verifierCommand;

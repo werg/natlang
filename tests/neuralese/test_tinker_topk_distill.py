@@ -913,3 +913,90 @@ def test_tinker_rl_loop_proxy_piggyback_topk_capture_and_fallback(tmp_path: Path
     assert args_default.topk_sample_logprobs == 16
     args_off = tinker_rl_loop.parse_args(['--work', str(tmp_path), '--no-capture-topk-logprobs'])
     assert args_off.capture_topk_logprobs is False
+
+
+def test_exp0_sft_validation_loss_excludes_on_policy_only_and_falls_back_cleanly():
+    """exp0_sft validation_loss must exclude on_policy_only=True failure chains/segments and fall back cleanly if empty."""
+    import exp0_sft
+
+    torch.manual_seed(23)
+    vocab, hidden = 24, 12
+
+    class _ToyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = torch.nn.Embedding(vocab, hidden)
+            self.lm_head = torch.nn.Linear(hidden, vocab, bias=False)
+
+        def forward_hidden(self, ids: torch.Tensor, _lengths=None, _imports=None) -> torch.Tensor:
+            return self.embed(ids)
+
+    model = _ToyModel().eval()
+    forward = lambda m, ids, lengths=None, imports=None: m.forward_hidden(ids, lengths, imports)
+
+    p_pass = np.array([1, 2, 3], dtype=np.int32)
+    s_pass = np.array([4, 5, 6], dtype=np.int32)
+    p_fail = np.array([7, 8, 9], dtype=np.int32)
+    s_fail_a = np.array([10, 11, 12], dtype=np.int32)
+    s_fail_b = np.array([15, 16, 17], dtype=np.int32)
+
+    pass_chain = {
+        'ids': np.concatenate([p_pass, s_pass]),
+        'segs': [(len(p_pass), len(s_pass), {'sample': s_pass})],
+    }
+    fail_chain_level = {
+        'on_policy_only': True,
+        'ids': np.concatenate([p_fail, s_fail_a]),
+        'segs': [(len(p_fail), len(s_fail_a), {'sample': s_fail_a})],
+    }
+    fail_seg_level_a = {
+        'ids': np.concatenate([p_pass, s_pass, s_fail_a]),
+        'segs': [
+            (len(p_pass), len(s_pass), {'sample': s_pass, 'on_policy_only': False}),
+            (len(p_pass) + len(s_pass), len(s_fail_a), {'sample': s_fail_a, 'on_policy_only': True}),
+        ],
+    }
+    fail_seg_level_b = {
+        'ids': np.concatenate([p_pass, s_pass, s_fail_b]),
+        'segs': [
+            (len(p_pass), len(s_pass), {'sample': s_pass, 'on_policy_only': False}),
+            (len(p_pass) + len(s_pass), len(s_fail_b), {'sample': s_fail_b, 'on_policy_only': True}),
+        ],
+    }
+
+    pure_pass_loss = exp0_sft.validation_loss(model, forward, [pass_chain])
+    stats_a: dict = {}
+    mixed_loss_a = exp0_sft.validation_loss(
+        model, forward, [pass_chain, fail_chain_level, fail_seg_level_a], stats=stats_a,
+    )
+    stats_b: dict = {}
+    mixed_loss_b = exp0_sft.validation_loss(
+        model, forward, [pass_chain, fail_chain_level, fail_seg_level_b], stats=stats_b,
+    )
+
+    # Validation loss matches pure passing segments exactly; mutating failure targets has ZERO effect.
+    assert mixed_loss_a == pytest.approx(pure_pass_loss, abs=1e-6)
+    assert mixed_loss_b == pytest.approx(pure_pass_loss, abs=1e-6)
+    assert stats_a['val_skipped_on_policy_only'] == 2
+    assert stats_a['val_skipped_on_policy_only_chains'] == 1
+    assert stats_a['val_fallback_all_on_policy_only'] is False
+
+    # _evaluate_val_sets logs val_skipped_on_policy_only cleanly and handles all-on_policy_only fallback.
+    eval_rec = exp0_sft._evaluate_val_sets(
+        model,
+        forward,
+        {
+            'mixed': [pass_chain, fail_chain_level, fail_seg_level_a],
+            'only_fail': [fail_chain_level],
+        },
+        pack_tokens=0,
+        student_top_p=1.0,
+    )
+    assert eval_rec['val_loss:mixed'] == pytest.approx(pure_pass_loss, abs=1e-6)
+    assert eval_rec['val_skipped_on_policy_only:mixed'] == 2
+    assert 'val_fallback_all_on_policy_only:mixed' not in eval_rec
+    assert math.isfinite(eval_rec['val_loss:only_fail']) and eval_rec['val_loss:only_fail'] > 0.0
+    assert eval_rec['val_skipped_on_policy_only:only_fail'] == 1
+    assert eval_rec['val_fallback_all_on_policy_only:only_fail'] is True
+    assert eval_rec['val_skipped_on_policy_only'] == 3
+

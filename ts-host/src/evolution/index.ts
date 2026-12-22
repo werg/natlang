@@ -16,6 +16,7 @@ export type {
   TaskEligibilityResult,
 } from './exporter.js';
 export {
+  captureWorkspaceDiff,
   checkLessonGraduationHygiene,
   collectPackageExportedHelpers,
   consolidateDomainWorkspace,

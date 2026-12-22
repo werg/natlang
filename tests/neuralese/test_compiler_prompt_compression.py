@@ -655,6 +655,101 @@ def test_save_learner_state_preserves_compiler_sidecar_across_atomic_swap(tmp_pa
         assert hook2.load(sidecar, expected_step=step, expected_sha256=sha) == step
 
 
+def test_general_compiler_hook_skips_on_policy_only_chains_and_segments():
+    """GeneralCompilerHook must never train hard CE on on_policy_only=True failure chains or segments."""
+    prompt_text = (
+        'sys0 sys1 '
+        'You are inside this call: demo_site(x): string Instructions: rule1 rule2 rule3 rule4 rule5 rule6 '
+        '\n\nIn eval you can use x val'
+    )
+    target_text = 'good_a good_b good_c'
+    fail_text = 'bad_x bad_y bad_z'
+    tok = _TinyWordTokenizer(prompt_text.split(' ') + target_text.split(' ') + fail_text.split(' '))
+
+    p_ids = tok.encode(prompt_text)
+    t_ids = tok.encode(target_text)
+    f_ids = tok.encode(fail_text)
+
+    passing_chain = {
+        'task': 'pass_1',
+        'ids': np.array(p_ids + t_ids, dtype=np.int32),
+        'segs': [(len(p_ids), len(t_ids), {'sample': np.array(t_ids, dtype=np.int32)})],
+    }
+    chain_level_fail = {
+        'task': 'fail_chain',
+        'on_policy_only': True,
+        'ids': np.array(p_ids + f_ids, dtype=np.int32),
+        'segs': [(len(p_ids), len(f_ids), {'sample': np.array(f_ids, dtype=np.int32)})],
+    }
+    seg_level_fail = {
+        'task': 'fail_seg',
+        'ids': np.array(p_ids + f_ids, dtype=np.int32),
+        'segs': [(len(p_ids), len(f_ids), {'sample': np.array(f_ids, dtype=np.int32), 'on_policy_only': True})],
+    }
+
+    cfg = GeneralCompilerHookConfig(
+        hidden_dim=16, compressed_tokens=3, num_slots=4, value_dim=16, num_heads=2,
+        subspace_components=0, site_drop_prob=0.0, min_header_tokens=4, max_compiled_chains_per_step=0,
+    )
+    hook = GeneralCompilerHook(cfg, tok, device='cpu', seed=7)
+
+    uncomp, comp, counts = hook.partition_step_chains([passing_chain, chain_level_fail, seg_level_fail])
+    assert [c['task'] for c, _ in comp] == ['pass_1']
+    assert [c['task'] for c in uncomp] == ['fail_chain', 'fail_seg']
+    assert counts['skipped_on_policy_only'] == 2
+    assert counts['compiled'] == 1
+
+    # Direct backward_compiled_items defense-in-depth: chain-level & all-segment on_policy_only items produce zero grad.
+    span = hook.header_span_of(passing_chain)
+    assert span is not None
+    model = _TinyCausalLM(len(tok.vocab), hidden_dim=16)
+    model.zero_grad()
+    hook.zero_grad()
+    nll, toks, summary = hook.backward_compiled_items(
+        model,
+        [(chain_level_fail, span), (seg_level_fail, span)],
+        denominator=1.0,
+    )
+    assert nll == 0.0 and toks == 0
+    assert summary['compiled_chains'] == 0.0
+    assert summary['skipped_on_policy_only'] == 2.0
+    assert all(p.grad is None for p in hook.module.parameters())
+
+    # Mixed-segment chain passed directly: on_policy_only segment must contribute 0 to loss and gradients.
+    mixed_a = {
+        'task': 'mixed',
+        'ids': np.array(p_ids + t_ids + f_ids, dtype=np.int32),
+        'segs': [
+            (len(p_ids), len(t_ids), {'sample': np.array(t_ids, dtype=np.int32), 'on_policy_only': False}),
+            (len(p_ids) + len(t_ids), len(f_ids), {'sample': np.array(f_ids, dtype=np.int32), 'on_policy_only': True}),
+        ],
+    }
+    alt_f_ids = list(reversed(f_ids))
+    mixed_b = {
+        'task': 'mixed',
+        'ids': np.array(p_ids + t_ids + alt_f_ids, dtype=np.int32),
+        'segs': [
+            (len(p_ids), len(t_ids), {'sample': np.array(t_ids, dtype=np.int32), 'on_policy_only': False}),
+            (len(p_ids) + len(t_ids), len(alt_f_ids), {'sample': np.array(alt_f_ids, dtype=np.int32), 'on_policy_only': True}),
+        ],
+    }
+    model.zero_grad()
+    hook.zero_grad()
+    nll_a, _, sum_a = hook.backward_compiled_items(model, [(mixed_a, span)], denominator=float(len(t_ids)))
+    grad_a = [p.grad.detach().clone() for p in hook.module.parameters() if p.grad is not None]
+    assert sum_a['skipped_on_policy_only'] == 1.0 and sum_a['compiled_chains'] == 1.0
+
+    model.zero_grad()
+    hook.zero_grad()
+    nll_b, _, sum_b = hook.backward_compiled_items(model, [(mixed_b, span)], denominator=float(len(t_ids)))
+    grad_b = [p.grad.detach().clone() for p in hook.module.parameters() if p.grad is not None]
+    assert nll_a == pytest.approx(nll_b, abs=1e-6)
+    assert len(grad_a) == len(grad_b) and len(grad_a) > 0
+    for ga, gb in zip(grad_a, grad_b):
+        torch.testing.assert_close(ga, gb, atol=1e-6, rtol=1e-5)
+
+
+
 
 
 
