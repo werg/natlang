@@ -586,4 +586,48 @@ def test_backward_compiled_items_chunked_ce_matches_full_ce_gradients():
             assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-4)
 
 
+def test_general_compiler_hook_caps_compiled_chains_per_step():
+    """Surplus eligible chains above max_compiled_chains_per_step route to uncompiled without dropping any chain."""
+    prompt_text = (
+        'sys_tok0 sys_tok1 '
+        'You are inside this call: h(x): string Instructions: rule1 rule2 rule3 rule4 rule5 rule6 '
+        '\n\nIn eval you can use x val'
+    )
+    tok = _TinyWordTokenizer(prompt_text.split(' ') + ['ans0', 'ans1'])
+    prompt_ids = tok.encode(prompt_text)
+    target_ids = tok.encode('ans0 ans1')
+    chains = [
+        {
+            'ids': np.asarray(prompt_ids + target_ids, dtype=np.int32),
+            'segs': [(len(prompt_ids), len(target_ids), {'sample': np.asarray(target_ids, dtype=np.int32)})],
+            'imports': [], 'sources': {}, 'task': f'cap_{i}',
+        }
+        for i in range(12)
+    ]
+
+    cfg_cap = GeneralCompilerHookConfig(
+        hidden_dim=16, compressed_tokens=3, num_slots=4, value_dim=16, num_heads=2,
+        subspace_components=0, site_drop_prob=0.0, min_header_tokens=4, max_compiled_chains_per_step=4,
+    )
+    hook_cap = GeneralCompilerHook(cfg_cap, tok, device='cpu', seed=5)
+    uncomp, comp, counts = hook_cap.partition_step_chains(chains)
+    assert len(comp) == 4
+    assert len(uncomp) == 8
+    assert counts['compiled'] == 4
+    assert counts['capped_to_uncompiled'] == 8
+    seen_tasks = {c['task'] for c in uncomp} | {c['task'] for c, _ in comp}
+    assert len(seen_tasks) == 12
+
+    # Opt-out: 0 means unlimited
+    cfg_unlim = GeneralCompilerHookConfig(
+        hidden_dim=16, compressed_tokens=3, num_slots=4, value_dim=16, num_heads=2,
+        subspace_components=0, site_drop_prob=0.0, min_header_tokens=4, max_compiled_chains_per_step=0,
+    )
+    hook_unlim = GeneralCompilerHook(cfg_unlim, tok, device='cpu', seed=5)
+    uncomp_u, comp_u, counts_u = hook_unlim.partition_step_chains(chains)
+    assert len(comp_u) == 12 and len(uncomp_u) == 0 and counts_u['capped_to_uncompiled'] == 0
+    assert GeneralCompilerHookConfig.from_dict(cfg_cap.to_dict()).max_compiled_chains_per_step == 4
+
+
+
 

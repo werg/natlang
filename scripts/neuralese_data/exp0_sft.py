@@ -1879,6 +1879,7 @@ def train(args):
                 lr=float(getattr(args, 'compiler_lr', 2e-4)),
                 use_positional_encoding=bool(getattr(args, 'compiler_positional_encoding', True)),
                 compress_body_only=bool(getattr(args, 'compiler_compress_body_only', True)),
+                max_compiled_chains_per_step=int(getattr(args, 'compiler_max_chains_per_step', 8)),
             )
             compiler_hook = GeneralCompilerHook(hook_cfg, hook_tok, device=model.lm_head.weight.device, seed=args.seed)
             print(json.dumps({'event': 'compiler_joint_enabled', **cmp_detect}), flush=True)
@@ -2738,6 +2739,8 @@ def build_arg_parser():
                    help='Opt-out: allow --compiler-joint with --compiler-subspace-components > 0 even though coeff_head is unused in forward')
     p.add_argument('--compiler-site-drop', type=float, default=0.25,
                    help='With --compiler-joint: probability of leaving a header unstripped so raw-prompt fluency stays intact (default: 0.25)')
+    p.add_argument('--compiler-max-chains-per-step', type=int, default=8,
+                   help='With --compiler-joint: cap unbatched compiled forwards per optimizer step, routing surplus chains to the fast packed path (0=unlimited, default: 8)')
     p.add_argument('--compiler-lr', type=float, default=2e-4,
                    help='With --compiler-joint: AdamW learning rate for GeneralPromptBottleneck (default: 2e-4)')
     p.add_argument('--compiler-positional-encoding', action=argparse.BooleanOptionalAction, default=True,

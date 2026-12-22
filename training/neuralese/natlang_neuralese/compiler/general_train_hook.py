@@ -207,6 +207,7 @@ class GeneralCompilerHookConfig:
     allow_imports: bool = True
     use_positional_encoding: bool = True
     compress_body_only: bool = True
+    max_compiled_chains_per_step: int = 8
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -222,6 +223,7 @@ class GeneralCompilerHookConfig:
             'allow_imports': bool(self.allow_imports),
             'use_positional_encoding': bool(self.use_positional_encoding),
             'compress_body_only': bool(self.compress_body_only),
+            'max_compiled_chains_per_step': int(self.max_compiled_chains_per_step),
         }
 
     @classmethod
@@ -231,6 +233,7 @@ class GeneralCompilerHookConfig:
         # Legacy saved configs predating positional encoding / body-only compression keep full-header behavior.
         kwargs.setdefault('use_positional_encoding', False)
         kwargs.setdefault('compress_body_only', False)
+        kwargs.setdefault('max_compiled_chains_per_step', 0)
         return cls(**kwargs)
 
 
@@ -565,7 +568,14 @@ class GeneralCompilerHook:
         """Split ``chains`` into ``(uncompiled_chains, compiled_items, counts)`` applying ``site_drop_prob``."""
         uncompiled: list[dict[str, Any]] = []
         compiled: list[tuple[dict[str, Any], tuple[int, int]]] = []
-        counts = {'no_header': 0, 'site_dropped': 0, 'compiled': 0, 'compiled_with_imports': 0, 'imports_unsupported': 0}
+        counts = {
+            'no_header': 0,
+            'site_dropped': 0,
+            'capped_to_uncompiled': 0,
+            'compiled': 0,
+            'compiled_with_imports': 0,
+            'imports_unsupported': 0,
+        }
         for ch in chains:
             imports = ch.get('imports') or ()
             sources = ch.get('sources') or {}
@@ -582,10 +592,20 @@ class GeneralCompilerHook:
                 counts['site_dropped'] += 1
                 uncompiled.append(ch)
                 continue
-            counts['compiled'] += 1
-            if ch.get('imports'):
-                counts['compiled_with_imports'] += 1
             compiled.append((ch, span))
+        max_compiled = int(getattr(self.config, 'max_compiled_chains_per_step', 0))
+        if max_compiled > 0 and len(compiled) > max_compiled:
+            keep_indices = set(self.rng.sample(range(len(compiled)), max_compiled))
+            kept: list[tuple[dict[str, Any], tuple[int, int]]] = []
+            for idx, item in enumerate(compiled):
+                if idx in keep_indices:
+                    kept.append(item)
+                else:
+                    uncompiled.append(item[0])
+                    counts['capped_to_uncompiled'] += 1
+            compiled = kept
+        counts['compiled'] = len(compiled)
+        counts['compiled_with_imports'] = sum(1 for ch, _ in compiled if ch.get('imports'))
         return uncompiled, compiled, counts
 
     def backward_compiled_items(
