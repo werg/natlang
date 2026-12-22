@@ -644,3 +644,54 @@ def test_engine_prompt_plan_uses_append_only_renderer_for_plain_text_native_reco
     assert stats["sanitized_injections"] == 1
 
 
+def test_append_only_tinker_renderer_handles_real_tml_token_spans() -> None:
+    """_AppendOnlyTinkerRenderer must extract and rebuild real tml_renderers.chat.TokenSpan(span=EncodedTextTokenSpan(...))."""
+    import threading
+    import serve_tinker_openai
+    from tml_renderers import chat as tr_chat, tinker as tr_tinker
+
+    tok = _ChatMLMockTokenizer(with_chat_template=False)
+    sr = AppendOnlySessionRenderer(tok, max_sessions=16, use_chat_template=False)
+    ctx_local = threading.local()
+
+    turns_ids = [
+        [10, 20, 30],
+        # Simulate a Jinja template drift on turn 2 where prefix changed from [10,20,30] to [10,99,30,40,50].
+        [10, 99, 30, 40, 50],
+    ]
+    call_idx = {"n": 0}
+
+    class _RealSpanInner:
+        def render_for_completion(self, ml: Any) -> tuple[list[Any], None]:
+            ids = turns_ids[call_idx["n"]]
+            call_idx["n"] += 1
+            return [tr_chat.TokenSpan(span=tr_chat.EncodedTextTokenSpan(tokens=ids))], None
+
+    wrapped = serve_tinker_openai._AppendOnlyTinkerRenderer(_RealSpanInner(), sr, ctx_local)
+
+    m0 = [{"role": "user", "content": "hi"}]
+    ctx_local.render_ctx = ("sess-real-span", m0, None)
+    s0, _ = wrapped.render_for_completion(m0)
+    mi0 = tr_tinker.token_spans_to_tinker_model_input(s0)
+    ids0 = [int(t) for ch in mi0.chunks for t in ch.tokens]
+    assert ids0 == [10, 20, 30]
+
+    m1 = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "tool", "content": "result"},
+    ]
+    ctx_local.render_ctx = ("sess-real-span", m1, None)
+    s1, _ = wrapped.render_for_completion(m1)
+    mi1 = tr_tinker.token_spans_to_tinker_model_input(s1)
+    ids1 = [int(t) for ch in mi1.chunks for t in ch.tokens]
+    # Prefix must be strictly preserved despite inner renderer drift!
+    assert ids1[: len(ids0)] == ids0
+    stats = sr.stats()
+    assert stats["sessions_active"] == 1
+    assert stats["full_renders"] == 1
+    assert stats["prefix_extensions"] == 1
+    assert stats["prefix_breaks"] == 0
+
+
+

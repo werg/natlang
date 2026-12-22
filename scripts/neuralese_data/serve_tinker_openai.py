@@ -44,6 +44,32 @@ class _AppendOnlyTinkerRenderer:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
+    @staticmethod
+    def _extract_plain_text_ids(spans: Any) -> list[int] | None:
+        """Extract flat token IDs when every span is plain text (real ``tml_renderers.chat.TokenSpan`` or mock)."""
+        out: list[int] = []
+        for sp in spans:
+            inner = getattr(sp, 'span', None)
+            if inner is not None:
+                toks = getattr(inner, 'tokens', None)
+                if toks is None:
+                    # Non-text span (e.g. image or DMEL): leave untouched.
+                    return None
+                out.extend(int(t) for t in toks)
+            else:
+                toks = getattr(sp, 'tokens', None)
+                if toks is None:
+                    return None
+                out.extend(int(t) for t in toks)
+        return out
+
+    @staticmethod
+    def _rebuild_single_span(first_span: Any, prompt_ids: list[int]) -> list[Any]:
+        inner = getattr(first_span, 'span', None)
+        if inner is not None:
+            return [type(first_span)(span=type(inner)(tokens=list(prompt_ids)))]
+        return [type(first_span)(tokens=list(prompt_ids))]
+
     def render_for_completion(self, message_list: Any) -> tuple[Any, Any]:
         spans, parser = self._inner.render_for_completion(message_list)
         ctx = getattr(self._context_local, 'render_ctx', None)
@@ -53,7 +79,7 @@ class _AppendOnlyTinkerRenderer:
         if not session_id:
             return spans, parser
         try:
-            original_ids = [int(t) for sp in spans for t in getattr(sp, 'tokens', ())]
+            original_ids = self._extract_plain_text_ids(spans)
         except Exception:
             return spans, parser
         if not original_ids:
@@ -68,9 +94,7 @@ class _AppendOnlyTinkerRenderer:
             return spans, parser
         # Replace token IDs while preserving the span object type expected by token_spans_to_tinker_model_input.
         try:
-            first_span = spans[0]
-            span_cls = type(first_span)
-            rebuilt = [span_cls(tokens=result.prompt_ids)]
+            rebuilt = self._rebuild_single_span(spans[0], result.prompt_ids)
             return rebuilt, parser
         except Exception:
             return spans, parser
