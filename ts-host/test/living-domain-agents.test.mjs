@@ -1610,3 +1610,67 @@ test('validateDomainTypeScriptSource and evolve promote reject syntax-broken and
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('evolve promote and compactLessons normalize domain:domain-* scopes using domainPackage.domain', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-promote-domain-scope-'));
+  const src = join(workDir, 'src');
+  const dst = join(workDir, 'dst');
+  try {
+    mkdirSync(join(src, '.natlang', 'kb'), { recursive: true });
+    mkdirSync(join(dst, '.natlang', 'kb'), { recursive: true });
+    const manifest = JSON.stringify({
+      schema: 'natlang.package/v2',
+      name: 'domain-software-engineering',
+      version: '0.1.0',
+      domainPackage: { domain: 'software-engineering' },
+    });
+    writeFileSync(join(src, 'natlang.json'), manifest, 'utf8');
+    writeFileSync(join(dst, 'natlang.json'), manifest, 'utf8');
+    const now = new Date().toISOString();
+    writeFileSync(
+      join(src, '.natlang', 'kb', 'store.json'),
+      JSON.stringify({
+        schema: 'natlang.project-kb/1',
+        entries: [
+          {
+            recordId: 'kb_phantom_1',
+            scope: 'pkg:nonexistent-pkg',
+            kind: 'repair',
+            text: 'Check real command exit codes and stdout before finalizing edits.',
+            taskIds: ['t1'],
+            sourceGroups: ['g1'],
+            weight: 1,
+            uses: 1,
+            observedLift: 0.25,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            recordId: 'kb_double_domain_1',
+            scope: 'domain:domain-software-engineering',
+            kind: 'repair',
+            text: 'Verify every generated artifact exists on disk with expected schema before stopping.',
+            taskIds: ['t2'],
+            sourceGroups: ['g2'],
+            weight: 1,
+            uses: 1,
+            observedLift: 0.25,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ],
+        history: [],
+      }),
+      'utf8',
+    );
+    const cli = resolve(REPO_ROOT, 'ts-host', 'dist', 'cli', 'main.js');
+    const out = JSON.parse(execFileSync(process.execPath, [cli, 'evolve', 'promote', src, dst, '--json'], { encoding: 'utf8' }));
+    assert.ok(out.kbCompacted.rehomedPhantomScopes >= 2);
+    const dstStore = JSON.parse(readFileSync(join(dst, '.natlang', 'kb', 'store.json'), 'utf8'));
+    const scopes = dstStore.entries.map((e) => e.scope);
+    assert.deepEqual(scopes, ['domain:software-engineering', 'domain:software-engineering']);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

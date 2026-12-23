@@ -1866,7 +1866,7 @@ export function consolidateDomainWorkspace(
   const allDomainExports = new Set<string>(kernelExports);
   for (const s of pkgExportsById.values()) for (const h of s) allDomainExports.add(h);
   const domainFallbackScope = options.domain
-    ? (`domain:${options.domain}` as ExperienceScope)
+    ? (`domain:${String(options.domain).replace(/^@[^/]+\//, '').replace(/^domain-/, '')}` as ExperienceScope)
     : undefined;
 
   const domainMemory = openUnifiedMemory(root);

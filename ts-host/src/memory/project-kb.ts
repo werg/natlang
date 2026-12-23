@@ -1834,6 +1834,10 @@ export class ProjectKbStore {
         continue;
       }
       let scope = raw.scope;
+      if (scope.startsWith('domain:domain-')) {
+        scope = `domain:${scope.slice('domain:domain-'.length)}` as ExperienceScope;
+        rehomedPhantomScopes += 1;
+      }
       if (validPkgSet && fallbackScope && scope.startsWith('pkg:')) {
         const pkgId = scope.slice('pkg:'.length);
         if (!validPkgSet.has(pkgId)) {

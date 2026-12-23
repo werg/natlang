@@ -884,9 +884,20 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     });
     const validPackages = discoverDomainPackages(targetRoot).map((p) => p.id);
     const targetManifest = existsSync(join(targetRoot, 'natlang.json'))
-      ? (JSON.parse(readFileSync(join(targetRoot, 'natlang.json'), 'utf8')) as { name?: string })
+      ? (JSON.parse(readFileSync(join(targetRoot, 'natlang.json'), 'utf8')) as {
+          name?: string;
+          domain?: string;
+          domainPackage?: { domain?: string };
+        })
       : {};
-    const domainName = String(targetManifest.name ?? 'software-engineering').replace(/^@[^/]+\//, '');
+    const domainName = String(
+      targetManifest.domainPackage?.domain ??
+        targetManifest.domain ??
+        targetManifest.name ??
+        'software-engineering',
+    )
+      .replace(/^@[^/]+\//, '')
+      .replace(/^domain-/, '');
     const compacted = dstMemory.compactLessons({
       dropTaskDiaries: true,
       pruneNegativeLift: true,
