@@ -18,6 +18,7 @@ import {
   runArchitecturalConsolidation,
   runLivingEvolutionStep,
   salvageRejectedArchitectRuns,
+  validateDomainTypeScriptSource,
   type DomainTaskSpec,
   type EvolutionSelectionStrategy,
   type QuickSanityCheckContext,
@@ -844,12 +845,20 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         }
         discoverDomainPackages(stageDir);
         const check = checkProject(stageDir);
-        if (check.diagnostics.some((d) => d.severity === 'error')) {
-          codeRejectedReason = check.diagnostics
-            .filter((d) => d.severity === 'error')
-            .slice(0, 5)
-            .map((d) => `${d.file ?? ''}: ${d.message}`)
-            .join('; ');
+        const tsHelperErrors: string[] = [];
+        for (const rel of changedCodeFiles) {
+          if (!rel.endsWith('.ts') || rel.endsWith('.d.ts')) continue;
+          const v = validateDomainTypeScriptSource(rel, readFileSync(join(stageDir, rel), 'utf8'));
+          if (!v.ok) tsHelperErrors.push(v.errors.join(' '));
+        }
+        if (check.diagnostics.some((d) => d.severity === 'error') || tsHelperErrors.length > 0) {
+          codeRejectedReason = [
+            ...check.diagnostics
+              .filter((d) => d.severity === 'error')
+              .slice(0, 5)
+              .map((d) => `${d.file ?? ''}: ${d.message}`),
+            ...tsHelperErrors.slice(0, 3),
+          ].join('; ');
         } else {
           for (const rel of changedCodeFiles) {
             const dst = join(targetRoot, rel);

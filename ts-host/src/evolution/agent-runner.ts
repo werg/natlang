@@ -8,6 +8,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import ts from 'typescript';
 import { checkProject } from '../compiler/node-project.js';
 import { natlangRuntime } from '../configured-runtime.js';
 import { namedModelEnvironment } from '../model/config.js';
@@ -1726,6 +1727,55 @@ function listCandidateFiles(root: string): string[] {
 const MAX_SKILL_CHARS = 4500;
 const MAX_KB_ENTRY_CHARS = 750;
 
+const BACKSLASH_ESCAPE_HINT =
+  'Hint: when passing TypeScript code inside a JS string to domainFs.writeFile(...), use String.raw`...` or double backslashes (\\\\s, \\\\d, \\\\w, \\\\n, \\\\r) so regexes and newlines are not stripped by JS string parsing.';
+
+/**
+ * Validate a living-domain TypeScript helper before writing or promoting it.
+ * Catches both TypeScript syntax errors (e.g. raw newlines inside regex/string literals)
+ * and common JS-string double-unescaping bugs in regex literals (e.g. `/s+/` instead of `/\\s+/`).
+ */
+export function validateDomainTypeScriptSource(
+  relPath: string,
+  content: string,
+): { ok: true; errors: [] } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const parseDiags = (sf as unknown as { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? [];
+  for (const d of parseDiags.slice(0, 5)) {
+    const pos = typeof d.start === 'number' ? sf.getLineAndCharacterOfPosition(d.start) : undefined;
+    const loc = pos ? ` (line ${pos.line + 1}, col ${pos.character + 1})` : '';
+    errors.push(`TypeScript syntax error in "${relPath}"${loc}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`);
+  }
+
+  // Detect common stripped-backslash regex literals produced when JS string parsing eats `\s`, `\d`, `\w`.
+  if (errors.length === 0) {
+    const visit = (node: ts.Node) => {
+      if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
+        const text = node.getText(sf);
+        const strippedMatch =
+          /^\/(?:s\+|d\+|w\+|\^d\{\d+(?:,\d*)?\}\$|\(\?<=[^)]+\)s\+)\/[gimsuvy]*$/.test(text) ||
+          /\[\^?(?:a-z0-9|0-9a-z|a-z|A-Za-z0-9)?s\]/.test(text) ||
+          /\[\^ws\]|\[\^sw\]/.test(text);
+        if (strippedMatch) {
+          const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+          errors.push(
+            `Suspicious stripped-backslash regex literal ${text} in "${relPath}" (line ${pos.line + 1}): expected escaped shorthand (\\s, \\d, \\w).`,
+          );
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+
+  if (errors.length > 0) {
+    errors.push(BACKSLASH_ESCAPE_HINT);
+    return { ok: false, errors };
+  }
+  return { ok: true, errors: [] };
+}
+
 function createCandidateDomainFs(candidateDomainRoot: string, defaultDomain: string) {
   const safeResolve = (relPath: string): string => {
     const abs = resolve(candidateDomainRoot, relPath);
@@ -1769,6 +1819,12 @@ function createCandidateDomainFs(candidateDomainRoot: string, defaultDomain: str
         throw new Error(
           `SKILL.md is ${content.length} chars (max ${MAX_SKILL_CHARS}); keep SKILL.md concise with universal rules and move topic-specific details into a crisp .ts helper, a sub-package, or kb.add(...) instead.`,
         );
+      }
+      if (relPath.endsWith('.ts') && !relPath.endsWith('.d.ts')) {
+        const check = validateDomainTypeScriptSource(relPath, content);
+        if (!check.ok) {
+          throw new Error(check.errors.join(' '));
+        }
       }
       const abs = safeResolve(relPath);
       mkdirSync(dirname(abs), { recursive: true });
@@ -1826,13 +1882,28 @@ function createCandidateDomainFs(candidateDomainRoot: string, defaultDomain: str
     },
     checkDomain: () => {
       const res = checkProject(candidateDomainRoot);
+      const diagnostics: Array<{ severity: string; file?: string; message: string }> = res.diagnostics.map((d) => ({
+        severity: d.severity,
+        file: d.file ? relative(candidateDomainRoot, d.file) : undefined,
+        message: d.message,
+      }));
+      for (const rel of listCandidateFiles(candidateDomainRoot)) {
+        if (!rel.endsWith('.ts') || rel.endsWith('.d.ts')) continue;
+        if (!rel.startsWith('packages/') && !rel.startsWith('kernel/')) continue;
+        try {
+          const check = validateDomainTypeScriptSource(rel, readFileSync(join(candidateDomainRoot, rel), 'utf8'));
+          if (!check.ok) {
+            for (const msg of check.errors) {
+              diagnostics.push({ severity: 'error', file: rel, message: msg });
+            }
+          }
+        } catch (err) {
+          diagnostics.push({ severity: 'error', file: rel, message: err instanceof Error ? err.message : String(err) });
+        }
+      }
       return {
-        ok: res.diagnostics.filter((d) => d.severity === 'error').length === 0,
-        diagnostics: res.diagnostics.map((d) => ({
-          severity: d.severity,
-          file: d.file ? relative(candidateDomainRoot, d.file) : undefined,
-          message: d.message,
-        })),
+        ok: diagnostics.filter((d) => d.severity === 'error').length === 0,
+        diagnostics,
       };
     },
   };

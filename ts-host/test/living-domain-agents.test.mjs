@@ -41,7 +41,7 @@ import {
   whichScopesCrisp,
 } from '../dist/memory/experience-kb.js';
 import { entryMatchesMountedContext } from '../dist/memory/project-kb.js';
-import { salvageRejectedArchitectRuns } from '../dist/evolution/index.js';
+import { salvageRejectedArchitectRuns, validateDomainTypeScriptSource } from '../dist/evolution/index.js';
 import { evolveCommand } from '../dist/cli/evolve.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -1566,6 +1566,46 @@ test('runLivingEvolutionStep triggers Architect on expensive passes by default a
     assert.equal(admittedRes.architectAdmitted, true);
     assert.equal(admittedRes.costs.servingTokens, 40_000);
     assert.equal(existsSync(join(domainDir, 'packages', 'demo-pkg', 'fastHelper.ts')), true);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('validateDomainTypeScriptSource and evolve promote reject syntax-broken and stripped-backslash regex helpers', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const brokenNewlineRegex = 'export const split = (s: string) => s.split(/\r?\n/);\n';
+  const strippedRegex = 'export const norm = (s: string) => s.replace(/[^a-z0-9s]/g, " ").split(/s+/);\n';
+  const strippedDigits = 'export const isYear = (s: string) => /^d{4}$/.test(s);\n';
+  const validTs = String.raw`export const norm = (s: string) => s.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/);` + '\n' +
+    String.raw`export const isYear = (s: string) => /^\d{4}$/.test(s);` + '\n';
+
+  const r1 = validateDomainTypeScriptSource('packages/demo/broken.ts', brokenNewlineRegex);
+  assert.equal(r1.ok, false);
+  assert.ok(r1.errors.some((e) => e.includes('String.raw')));
+
+  const r2 = validateDomainTypeScriptSource('packages/demo/norm.ts', strippedRegex);
+  assert.equal(r2.ok, false);
+  assert.ok(r2.errors.some((e) => e.includes('stripped-backslash')));
+
+  const r3 = validateDomainTypeScriptSource('packages/demo/year.ts', strippedDigits);
+  assert.equal(r3.ok, false);
+
+  const r4 = validateDomainTypeScriptSource('packages/demo/valid.ts', validTs);
+  assert.equal(r4.ok, true);
+
+  // End-to-end: natlang evolve promote refuses to promote a syntax-broken .ts helper
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-promote-ts-guard-'));
+  const src = join(workDir, 'src');
+  const dst = join(workDir, 'dst');
+  try {
+    mkdirSync(join(src, 'packages', 'demo'), { recursive: true });
+    mkdirSync(join(dst, 'packages', 'demo'), { recursive: true });
+    writeFileSync(join(src, 'packages', 'demo', 'bad.ts'), brokenNewlineRegex, 'utf8');
+    const cli = resolve(REPO_ROOT, 'ts-host', 'dist', 'cli', 'main.js');
+    const out = JSON.parse(execFileSync(process.execPath, [cli, 'evolve', 'promote', src, dst, '--json'], { encoding: 'utf8' }));
+    assert.deepEqual(out.codePromoted, []);
+    assert.ok(String(out.codeRejectedReason || '').includes('TypeScript syntax error'));
+    assert.equal(existsSync(join(dst, 'packages', 'demo', 'bad.ts')), false);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
