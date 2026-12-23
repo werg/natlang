@@ -371,6 +371,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const executorTempStr = takeFlag(args, '--executor-temperature');
     const executorTopPStr = takeFlag(args, '--executor-top-p');
     const architectTempStr = takeFlag(args, '--architect-temperature');
+    const expensivePassTurnsStr = takeFlag(args, '--expensive-pass-turns');
+    const expensivePassTokensStr = takeFlag(args, '--expensive-pass-tokens');
     const weightsPath = takeFlag(args, '--weights');
     const compileSiteUrl = takeFlag(args, '--compile-site-url');
     const decisionHead = takeFlag(args, '--decision-head');
@@ -385,6 +387,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
 
     const maxSeconds = maxSecondsStr ? Number(maxSecondsStr) : undefined;
     const architectRounds = architectRoundsStr ? Math.max(1, Math.min(4, Number(architectRoundsStr))) : 2;
+    const expensivePassMinTurns = expensivePassTurnsStr !== undefined ? Math.max(0, Math.floor(Number(expensivePassTurnsStr))) : undefined;
+    const expensivePassMinTokens = expensivePassTokensStr !== undefined ? Math.max(0, Math.floor(Number(expensivePassTokensStr))) : undefined;
     const consolidateEvery = consolidateEveryStr ? Math.max(0, Math.floor(Number(consolidateEveryStr))) : 6;
     const executorTemp = executorTempStr ? Number(executorTempStr) : undefined;
     const executorTopP = executorTopPStr ? Number(executorTopPStr) : undefined;
@@ -628,6 +632,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         ...(referenceExecutor ? { referenceExecutor } : {}),
         architect,
         maxArchitectRounds: architectRounds,
+        ...(expensivePassMinTurns !== undefined ? { expensivePassMinTurns } : {}),
+        ...(expensivePassMinTokens !== undefined ? { expensivePassMinTokens } : {}),
         strategy,
         quickSanityCheck,
         excludedIds,

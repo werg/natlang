@@ -1461,3 +1461,112 @@ test('natlang evolve promote accepts both positional target and --into flag', as
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('runLivingEvolutionStep triggers Architect on expensive passes by default and admits only faster/cheaper passing refactors', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-expensive-pass-'));
+  const domainDir = join(workDir, 'domain');
+  const repoDir = join(workDir, 'repo');
+  try {
+    mkdirSync(join(domainDir, 'packages', 'demo-pkg'), { recursive: true });
+    writeFileSync(
+      join(domainDir, 'natlang.json'),
+      JSON.stringify({ name: 'demo-domain', version: '0.1.0' }, null, 2),
+      'utf8',
+    );
+    writeFileSync(
+      join(domainDir, 'packages', 'demo-pkg', 'natlang.json'),
+      JSON.stringify(
+        {
+          name: 'demo-pkg',
+          version: '0.1.0',
+          include: ['SKILL.md'],
+          domainPackage: { domain: 'software-engineering', tags: ['demo'] },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    writeFileSync(join(domainDir, 'packages', 'demo-pkg', 'SKILL.md'), '# Demo\n', 'utf8');
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, 'input.txt'), 'hello\n', 'utf8');
+
+    const task = {
+      id: 'expensive-pass-task-1',
+      domain: 'software-engineering',
+      sourceGroup: 'demo-expensive',
+      split: 'train',
+      prompt: 'Create ok.txt in workspace.',
+      sourceDir: repoDir,
+      verifierCommand: 'test -f ok.txt',
+      packages: ['demo-pkg'],
+    };
+
+    // 1. Cheap pass (3 turns / 12k tokens) must NOT wake the Architect.
+    let cheapArchCalled = 0;
+    const cheapRes = await runLivingEvolutionStep({
+      domainRoot: domainDir,
+      task,
+      executor: async ({ env }) => {
+        await env.writeFile('ok.txt', 'ok\n');
+        return { output: 'done', turns: 3, tokens: 12_000 };
+      },
+      architect: async () => {
+        cheapArchCalled++;
+        return null;
+      },
+      quickSanityCheck: async () => ({ ok: true }),
+    });
+    assert.equal(cheapRes.finalPassed, true);
+    assert.equal(cheapArchCalled, 0);
+
+    // 2. Expensive pass (14 turns / 180k tokens) triggers Architect with triggerReason='expensive_pass';
+    //    when the retry fails to cut cost (13 turns / 170k tokens), the edit is REJECTED while preserving pass.
+    let seenTrigger = null;
+    const rejectedRes = await runLivingEvolutionStep({
+      domainRoot: domainDir,
+      task: { ...task, id: 'expensive-pass-task-2' },
+      executor: async ({ env, attemptIndex }) => {
+        await env.writeFile('ok.txt', 'ok\n');
+        return attemptIndex === 0
+          ? { output: 'done slow', turns: 14, tokens: 180_000 }
+          : { output: 'still slow', turns: 13, tokens: 170_000 };
+      },
+      architect: async ({ candidateDomainRoot, triggerReason }) => {
+        seenTrigger = triggerReason;
+        writeFileSync(join(candidateDomainRoot, 'packages', 'demo-pkg', 'slowHelper.ts'), 'export const x = 1;\n', 'utf8');
+        return { actionKind: 'refactor', decisionSummary: 'extracted helper' };
+      },
+      quickSanityCheck: async () => ({ ok: true }),
+    });
+    assert.equal(seenTrigger, 'expensive_pass');
+    assert.equal(rejectedRes.finalPassed, true);
+    assert.equal(rejectedRes.architectIntervened, true);
+    assert.equal(rejectedRes.architectAdmitted, false);
+    assert.equal(existsSync(join(domainDir, 'packages', 'demo-pkg', 'slowHelper.ts')), false);
+
+    // 3. Expensive pass (14 turns / 180k tokens) whose refactored retry passes in 3 turns / 40k tokens IS ADMITTED.
+    const admittedRes = await runLivingEvolutionStep({
+      domainRoot: domainDir,
+      task: { ...task, id: 'expensive-pass-task-3' },
+      executor: async ({ env, attemptIndex }) => {
+        await env.writeFile('ok.txt', 'ok\n');
+        return attemptIndex === 0
+          ? { output: 'done slow', turns: 14, tokens: 180_000 }
+          : { output: 'done fast', turns: 3, tokens: 40_000 };
+      },
+      architect: async ({ candidateDomainRoot }) => {
+        writeFileSync(join(candidateDomainRoot, 'packages', 'demo-pkg', 'fastHelper.ts'), 'export const fast = () => 1;\n', 'utf8');
+        return { actionKind: 'compile', decisionSummary: 'extracted crisp fast helper' };
+      },
+      quickSanityCheck: async () => ({ ok: true }),
+    });
+    assert.equal(admittedRes.finalPassed, true);
+    assert.equal(admittedRes.architectIntervened, true);
+    assert.equal(admittedRes.architectAdmitted, true);
+    assert.equal(admittedRes.costs.servingTokens, 40_000);
+    assert.equal(existsSync(join(domainDir, 'packages', 'demo-pkg', 'fastHelper.ts')), true);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

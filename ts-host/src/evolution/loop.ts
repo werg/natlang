@@ -158,6 +158,12 @@ export type DomainArchitectFn = (ctx: {
   causalSummary?: string;
   /** Structured causal culprit attribution for the failed attempt. */
   causalAttribution?: FailedAttemptCausalSummary;
+  /** Why the Architect was triggered (`'failure'` on failing attempts, `'expensive_pass'` on slow/high-token passes). */
+  triggerReason?: 'failure' | 'expensive_pass';
+  /** Turns spent on the initial executor attempt. */
+  initialTurns?: number;
+  /** Tokens spent on the initial executor attempt. */
+  initialTokens?: number;
 }) => Promise<ArchitectInterventionResult | null> | ArchitectInterventionResult | null;
 
 export type QuickSanityCheckContext = {
@@ -657,6 +663,12 @@ export async function runLivingEvolutionStep(options: {
   architect?: DomainArchitectFn;
   /** Maximum interactive Architect refinement rounds per failing task (default 2; pass 1 to opt out). */
   maxArchitectRounds?: number;
+  /** Trigger the Architect to refactor passing attempts that took at least this many turns (default 10; 0 disables). */
+  expensivePassMinTurns?: number;
+  /** Trigger the Architect to refactor passing attempts that consumed at least this many tokens (default 120000; 0 disables). */
+  expensivePassMinTokens?: number;
+  /** Minimum serving-token reduction fraction required to admit an expensive-pass refactor (default 0.20). */
+  expensivePassMinSavingsRatio?: number;
   /** Candidate selection strategy: `'pareto'` (default; nondominated Pareto front over quality & serving cost) or `'greedy'` (accept first verified improvement). */
   strategy?: EvolutionSelectionStrategy;
   /** Sanity check run against the isolated `candidateDomainRoot` before publishing any shared package edit. */
@@ -915,7 +927,15 @@ export async function runLivingEvolutionStep(options: {
         initialTraceLower.includes('not available in the sandbox') ||
         initialTraceLower.includes('no sudo') ||
         initialTraceLower.includes('temporary failure in name resolution'));
-    if (!initialPassed && elig.canLearn && options.architect && !isEnvironmentBlocked && !initialInfraFailure) {
+    const expensivePassMinTurns = options.expensivePassMinTurns ?? 10;
+    const expensivePassMinTokens = options.expensivePassMinTokens ?? 120_000;
+    const expensivePassMinSavingsRatio = Math.max(0.05, Math.min(0.9, options.expensivePassMinSavingsRatio ?? 0.2));
+    const isExpensivePass =
+      initialPassed &&
+      !initialCritical &&
+      ((expensivePassMinTurns > 0 && costs.initialTurns >= expensivePassMinTurns) ||
+        (expensivePassMinTokens > 0 && costs.initialTokens >= expensivePassMinTokens));
+    if ((!initialPassed || isExpensivePass) && elig.canLearn && options.architect && !isEnvironmentBlocked && !initialInfraFailure) {
       const candidateDomainRoot = mkdtempSync(join(tmpdir(), 'natlang-candidate-domain-'));
       copyDomainForCandidate(domainRoot, candidateDomainRoot);
 
@@ -937,7 +957,7 @@ export async function runLivingEvolutionStep(options: {
         return added;
       };
 
-      const maxRounds = Math.max(1, Math.min(4, Math.floor(options.maxArchitectRounds ?? 2)));
+      const maxRounds = isExpensivePass ? 1 : Math.max(1, Math.min(4, Math.floor(options.maxArchitectRounds ?? 2)));
       const activeRetryExecutor = options.retryExecutor ?? options.executor;
       let previousRoundFeedback: string | undefined;
       let latestFailedRun = initialRun;
@@ -1090,22 +1110,24 @@ export async function runLivingEvolutionStep(options: {
       try {
         for (let round = 1; round <= maxRounds; round++) {
           let causalAttribution: FailedAttemptCausalSummary | undefined;
-          try {
-            causalAttribution = attributeFailedAttemptCausal({
-              taskId: task.id,
-              actions: latestFailedRun.actions,
-              trajectory: latestFailedRun.trajectory,
-              executionGraph: latestFailedRun.executionGraph,
-              calledProcedures: latestFailedRun.calledProcedures,
-              appliedKbIds: latestFailedRun.appliedKbIds,
-              milestones: latestFailedMilestones,
-              traceSummary: latestFailedRun.traceSummary,
-              failureMode: latestFailedRun.failureMode,
-              verifierSummary: latestFailedVerification.summary,
-              verifierStderr: latestFailedVerification.stderr,
-            });
-          } catch {
-            causalAttribution = undefined;
+          if (!isExpensivePass) {
+            try {
+              causalAttribution = attributeFailedAttemptCausal({
+                taskId: task.id,
+                actions: latestFailedRun.actions,
+                trajectory: latestFailedRun.trajectory,
+                executionGraph: latestFailedRun.executionGraph,
+                calledProcedures: latestFailedRun.calledProcedures,
+                appliedKbIds: latestFailedRun.appliedKbIds,
+                milestones: latestFailedMilestones,
+                traceSummary: latestFailedRun.traceSummary,
+                failureMode: latestFailedRun.failureMode,
+                verifierSummary: latestFailedVerification.summary,
+                verifierStderr: latestFailedVerification.stderr,
+              });
+            } catch {
+              causalAttribution = undefined;
+            }
           }
 
           const intervention = await options.architect({
@@ -1118,6 +1140,9 @@ export async function runLivingEvolutionStep(options: {
             initialRubric: latestFailedRubric,
             milestones: latestFailedMilestones,
             round,
+            triggerReason: isExpensivePass ? 'expensive_pass' : 'failure',
+            initialTurns: costs.initialTurns,
+            initialTokens: costs.initialTokens,
             ...(previousRoundFeedback ? { previousRoundFeedback } : {}),
             ...(causalAttribution ? { causalSummary: causalAttribution.summary, causalAttribution } : {}),
           });
@@ -1255,7 +1280,17 @@ export async function runLivingEvolutionStep(options: {
           const { changedFiles, deletedFiles, fileDiffs } = preDiff;
           const newlyAddedKbRecords = isLocalRepair ? [] : collectAddedKbRecords(changedFiles);
 
-          const studentImproved = secondScore > initialScore || (secondPassed && !initialPassed);
+          const tokenReduced =
+            costs.initialTokens > 0 &&
+            roundRetryTokens <= costs.initialTokens * (1 - expensivePassMinSavingsRatio);
+          const turnsReduced =
+            costs.initialTurns >= 4 &&
+            roundRetryTurns <= Math.max(1, costs.initialTurns - 2) &&
+            roundRetryTurns <= costs.initialTurns * 0.75 &&
+            (costs.initialTokens <= 0 || roundRetryTokens <= costs.initialTokens);
+          const studentImproved = isExpensivePass
+            ? Boolean(secondPassed && !secondCritical && secondScore >= initialScore && (tokenReduced || turnsReduced))
+            : secondScore > initialScore || (secondPassed && !initialPassed);
           let referenceImproved = false;
           let referenceCritical = false;
           let referenceScore = secondScore;
@@ -1268,7 +1303,8 @@ export async function runLivingEvolutionStep(options: {
           // test the candidate codebase with the stronger reference executor (e.g. Terra/Inkling) so
           // a sound Architect codebase isn't discarded for student syntax fumbling — and capture the
           // reference executor's passing trace as verified teacher data to train the student!
-          if (!isLocalRepair && !secondCritical && !studentImproved && options.referenceExecutor) {
+          // (Skipped on expensive-pass refactors, where the student itself must run faster/cheaper.)
+          if (!isExpensivePass && !isLocalRepair && !secondCritical && !studentImproved && options.referenceExecutor) {
             await env.reset();
             const candidateBundle = mountForRoot(candidateDomainRoot);
             activeCandidateBundle = candidateBundle;
@@ -1389,11 +1425,24 @@ export async function runLivingEvolutionStep(options: {
 
           const roundAdmitted = !effectiveCritical && improved && sanityOk;
           const effectivePassed = studentImproved ? secondPassed : referenceImproved ? referencePassed : secondPassed;
-          const admittedLift = effectiveAfterScore - initialScore;
+          const tokenSavingsFrac =
+            costs.initialTokens > 0 ? Math.max(0, (costs.initialTokens - roundRetryTokens) / costs.initialTokens) : 0;
+          const turnSavingsFrac =
+            costs.initialTurns > 0 ? Math.max(0, (costs.initialTurns - roundRetryTurns) / costs.initialTurns) : 0;
+          const admittedLift = isExpensivePass
+            ? studentImproved
+              ? Number(Math.max(0.1, Math.min(0.5, Math.max(tokenSavingsFrac, turnSavingsFrac) * 0.5)).toFixed(4))
+              : 0
+            : effectiveAfterScore - initialScore;
           const retryApplied = studentImproved
             ? (secondRun.appliedKbIds ?? [])
             : (referenceRun?.appliedKbIds ?? []);
           const roundServingTokens = studentImproved ? roundRetryTokens : (referenceRun?.tokens ?? roundRetryTokens);
+          const tokenCostMult = Math.max(1, roundServingTokens) / Math.max(1, costs.initialTokens);
+          const turnCostMult = costs.initialTurns > 0 ? Math.max(1, roundRetryTurns) / costs.initialTurns : tokenCostMult;
+          const roundServingCostMultiplier = Number(
+            (isExpensivePass ? Math.min(tokenCostMult, turnCostMult) : tokenCostMult).toFixed(4),
+          );
           if (roundAdmitted) {
             if (selectionStrategy === 'pareto') {
               let snapDir: string | undefined;
@@ -1408,7 +1457,7 @@ export async function runLivingEvolutionStep(options: {
                 passed: effectivePassed,
                 quality: effectiveAfterScore,
                 gatesPassed: sanityOk && !effectiveCritical,
-                servingCostMultiplier: Number((Math.max(1, roundServingTokens) / Math.max(1, costs.initialTokens)).toFixed(4)),
+                servingCostMultiplier: roundServingCostMultiplier,
                 frontierSpend: roundDiagTokens + roundArchTokens,
                 regressions: sanityOk ? 0 : 1,
                 criticalFailure: effectiveCritical,
@@ -1438,7 +1487,7 @@ export async function runLivingEvolutionStep(options: {
                 passed: effectivePassed,
                 quality: effectiveAfterScore,
                 gatesPassed: sanityOk && !effectiveCritical,
-                servingCostMultiplier: Number((Math.max(1, roundServingTokens) / Math.max(1, costs.initialTokens)).toFixed(4)),
+                servingCostMultiplier: roundServingCostMultiplier,
                 frontierSpend: roundDiagTokens + roundArchTokens,
                 regressions: 0,
                 criticalFailure: false,
@@ -1466,9 +1515,11 @@ export async function runLivingEvolutionStep(options: {
             rejectReason = effectiveCritical
               ? 'blocked: introduced critical failure'
               : !improved
-                ? options.referenceExecutor && !isLocalRepair
-                  ? `rejected: neither student nor reference executor passed (${initialScore} -> student:${secondScore}, ref:${referenceScore})`
-                  : `rejected: no improvement (${initialScore} -> ${secondScore})`
+                ? isExpensivePass
+                  ? `rejected: expensive-pass refactor did not preserve pass with >=${Math.round(expensivePassMinSavingsRatio * 100)}% cost reduction (${costs.initialTurns}t/${costs.initialTokens}tok -> ${roundRetryTurns}t/${roundRetryTokens}tok, passed=${secondPassed})`
+                  : options.referenceExecutor && !isLocalRepair
+                    ? `rejected: neither student nor reference executor passed (${initialScore} -> student:${secondScore}, ref:${referenceScore})`
+                    : `rejected: no improvement (${initialScore} -> ${secondScore})`
                 : rejectReason;
           }
 

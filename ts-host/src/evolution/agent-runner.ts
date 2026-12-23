@@ -722,7 +722,7 @@ Investigate \`question\` using ONLY read-only file/output inspection (\`read_fil
 `;
 
 const ARCHITECT_NL_SOURCE = `---
-description: Evolve the candidate living domain codebase after a failed executor attempt using NatLang-native architecture (crisp TS helpers, callable .nl folders, composable sub-packages, and scoped KB).
+description: Evolve the candidate living domain codebase after a failed or expensive executor attempt using NatLang-native architecture (crisp TS helpers, callable .nl folders, composable sub-packages, and scoped KB).
 args:
   taskPrompt: string
   verifierOutput: string
@@ -1861,7 +1861,19 @@ export function createNatlangDomainArchitect(
     decisionSummary: string;
   }>;
 
-  return async ({ task, env, candidateDomainRoot, bundle, initialRun, initialVerification, previousRoundFeedback, causalSummary }) => {
+  return async ({
+    task,
+    env,
+    candidateDomainRoot,
+    bundle,
+    initialRun,
+    initialVerification,
+    previousRoundFeedback,
+    causalSummary,
+    triggerReason,
+    initialTurns,
+    initialTokens,
+  }) => {
     const traces: InvocationTrace[] = [];
     const capturedTurns: Record<string, unknown>[] = [];
     const { safeResolve, domainFs } = createCandidateDomainFs(candidateDomainRoot, task.domain);
@@ -2021,10 +2033,14 @@ export function createNatlangDomainArchitect(
           }
         } catch { /* ignore malformed priors */ }
       }
+      const expensivePassBlock =
+        triggerReason === 'expensive_pass'
+          ? `EXPENSIVE PASS REFACTORING: The student PASSED this task, but spent ${initialTurns ?? initialRun.turns ?? 0} turns / ${initialTokens ?? initialRun.tokens ?? 0} tokens. Extract the recurring deterministic mechanics (parsing, batching, validation, command/SQL builders) into a crisp TypeScript helper (\`packages/<pkg>/<name>.ts\`) or callable \`.nl\` workflow plus a 1-sentence scoped KB pointer so future runs solve this class of task in 1-3 turns with much lower token cost. Return actionKind "refactor" or "compile".`
+          : '';
       const appliedKbBlock = initialRun.appliedKbIds?.length
-        ? `KB records injected during failed attempt: ${initialRun.appliedKbIds.join(', ')} (inspect with kb.list() and REPLACE/MERGE if incomplete or misleading)`
+        ? `KB records injected during ${triggerReason === 'expensive_pass' ? 'expensive passing' : 'failed'} attempt: ${initialRun.appliedKbIds.join(', ')} (inspect with kb.list() and REPLACE/MERGE if incomplete or misleading)`
         : '';
-      const enrichedFeedback = [previousRoundFeedback ?? '', causalSummary ?? '', appliedKbBlock, priorsBlock].filter(Boolean).join('\n');
+      const enrichedFeedback = [expensivePassBlock, previousRoundFeedback ?? '', causalSummary ?? '', appliedKbBlock, priorsBlock].filter(Boolean).join('\n');
       try {
         out = await acquired.runtime.run(
           () =>
