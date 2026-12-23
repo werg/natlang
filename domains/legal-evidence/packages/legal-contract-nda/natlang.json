@@ -28,8 +28,7 @@
         "nda",
         "contractnli",
         "entailment",
-        "clause-audit",
-        "citations"
+        "clause-audit"
       ]
     },
     "skill": "SKILL.md",

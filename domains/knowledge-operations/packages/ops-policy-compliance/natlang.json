@@ -18,12 +18,11 @@
     ],
     "matches": {
       "files": [],
-      "extensions": [
-        ".json"
-      ],
       "tags": [
         "policy",
         "policy_gate",
+        "policy-compliance",
+        "instruction-following",
         "compliance",
         "approval",
         "governance",

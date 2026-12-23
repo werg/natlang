@@ -17,9 +17,6 @@
     ],
     "matches": {
       "files": [],
-      "extensions": [
-        ".json"
-      ],
       "tags": [
         "incident",
         "incident_triage",

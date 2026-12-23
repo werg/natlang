@@ -19,7 +19,6 @@
     "matches": {
       "files": [],
       "extensions": [
-        ".json",
         ".csv"
       ],
       "tags": [

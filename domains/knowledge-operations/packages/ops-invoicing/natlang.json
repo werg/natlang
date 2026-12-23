@@ -17,9 +17,6 @@
     ],
     "matches": {
       "files": [],
-      "extensions": [
-        ".json"
-      ],
       "tags": [
         "invoice",
         "invoice_triage",

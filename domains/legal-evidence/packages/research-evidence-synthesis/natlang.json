@@ -27,8 +27,7 @@
         "fact-verification",
         "multi-doc",
         "synthesis",
-        "contradiction",
-        "citations"
+        "contradiction"
       ]
     },
     "skill": "SKILL.md",
