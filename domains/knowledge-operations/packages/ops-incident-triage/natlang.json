@@ -5,7 +5,8 @@
   "description": "Operational incident severity classification, SLA escalation, dependency impact analysis, and noisy-alert deduplication.",
   "include": [
     "SKILL.md",
-    "triageIncident.nl"
+    "triageIncident.nl",
+    "triageIncident.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",

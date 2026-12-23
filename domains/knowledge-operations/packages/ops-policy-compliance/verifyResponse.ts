@@ -11,6 +11,7 @@ export function verifyResponse(draft: string, constraints: {
   maxWords?: number;
   requiredPunctuation?: string[];
   forbiddenPunctuation?: string[];
+  startEndWord?: string;
 }): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   const text = draft;
@@ -38,6 +39,12 @@ export function verifyResponse(draft: string, constraints: {
   }
   if (constraints.forbiddenPunctuation) for (const p of constraints.forbiddenPunctuation) {
     if (text.includes(p)) errors.push("forbidden punctuation present: " + p);
+  }
+  if (constraints.startEndWord !== undefined) {
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    const first = words[0] ? words[0].replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
+    const last = words[words.length - 1] ? words[words.length - 1].replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
+    if (first !== constraints.startEndWord.toUpperCase() || last !== constraints.startEndWord.toUpperCase()) errors.push('response must start and end with the same word: ' + constraints.startEndWord);
   }
   return { ok: errors.length === 0, errors };
 }
