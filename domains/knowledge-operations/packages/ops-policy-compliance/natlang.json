@@ -5,7 +5,8 @@
   "description": "Access, expense, and compliance policy gating with explicit exception auditing and prompt-injection defense.",
   "include": [
     "SKILL.md",
-    "evaluatePolicyGate.nl"
+    "evaluatePolicyGate.nl",
+    "verifyResponse.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",
