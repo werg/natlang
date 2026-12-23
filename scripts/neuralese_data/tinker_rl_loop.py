@@ -102,8 +102,10 @@ DEFAULT_EVOLVE_DOMAIN = 'domains/software-engineering'
 DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
 DEFAULT_EVOLVE_MAX_SECONDS = 240
 DEFAULT_EVOLVE_MAX_EPOCHS = 1
-DEFAULT_OPSD_MAX_DATUMS_PER_STEP = 8
-DEFAULT_OPSD_ACTION_WEIGHT = 0.35
+DEFAULT_OPSD_MAX_DATUMS_PER_STEP = 4
+DEFAULT_OPSD_ACTION_WEIGHT = 0.12
+DEFAULT_OPSD_MAX_EPISODE_TURNS = 16
+DEFAULT_OPSD_MAX_DATUMS_PER_TWIN = 2
 DEFAULT_WEAKNESS_REPLAY_SHARE = 0.15
 
 CURRICULUM_V2_BUCKETS = frozenset({
@@ -5856,17 +5858,22 @@ def build_opsd_twin_ce_datums(
     excluded: frozenset[str] = frozenset(),
     max_datums: int = DEFAULT_OPSD_MAX_DATUMS_PER_STEP,
     action_weight: float = DEFAULT_OPSD_ACTION_WEIGHT,
+    max_episode_turns: int = DEFAULT_OPSD_MAX_EPISODE_TURNS,
+    max_datums_per_twin: int = DEFAULT_OPSD_MAX_DATUMS_PER_TWIN,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     tinker_mod: Any | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
-    """Convert verified passing OPSD retry turns into masked action-NLL Tinker CE datums (Item 3).
+    """Convert concise verified passing OPSD retry turns into masked action-NLL Tinker CE datums (Item 3).
 
     Enforces strict invariants:
       - Fail-closed held-out exclusion (zero held-out leakage).
       - Requires ``answers_withheld=True`` on every twin and ``verified=True`` on every retry turn.
-      - NEVER trains CE on ``student_turns`` (``verified=False``).
+      - NEVER trains CE on ``student_turns`` (``verified=False``) or bloated context-rot episodes
+        exceeding ``max_episode_turns`` (default 16).
       - Reuses ``tinker_segmented_distill.extract_segments_from_trajectory`` to strip reasoning from history
         and mask out broken edit turns (``include_action_nll=False``).
+      - Prioritizes verified repair turns and shortest clean trajectories (capped per twin so one episode
+        cannot monopolize the step CE budget).
       - Applies ``0.0`` CE weight on prompt/history tokens and ``action_weight`` ONLY on verified action tokens.
     """
     import tinker_segmented_distill as tsd
@@ -5876,6 +5883,7 @@ def build_opsd_twin_ce_datums(
         'twins_deduped': 0,
         'skipped_held': 0,
         'skipped_answers_not_withheld': 0,
+        'skipped_bloated_twins': 0,
         'skipped_unverified_turns': 0,
         'skipped_renderer_errors': 0,
         'masked_broken_turns': 0,
@@ -5884,14 +5892,16 @@ def build_opsd_twin_ce_datums(
     }
     cap = int(max_datums)
     base_weight = float(action_weight)
+    max_ep_turns = int(max_episode_turns)
+    per_twin_cap = max(1, int(max_datums_per_twin))
     if not twins or cap <= 0 or base_weight <= 0.0:
         return [], stats
     if tinker_mod is None:
         import tinker as tinker_mod
 
-    candidate_segments: list[tuple[bool, int, Any, Mapping[str, Any]]] = []
+    candidate_segments: list[tuple[bool, int, int, str, Any, Mapping[str, Any]]] = []
     seen_retry_keys: set[tuple[str, str]] = set()
-    for twin in twins:
+    for twin_idx, twin in enumerate(twins):
         if not isinstance(twin, Mapping):
             continue
         if twin.get('answers_withheld') is not True:
@@ -5910,6 +5920,9 @@ def build_opsd_twin_ce_datums(
             seen_retry_keys.add(dedup_key)
 
         raw_retry = list(twin.get('verified_retry_turns') or ())
+        if max_ep_turns > 0 and len(raw_retry) > max_ep_turns:
+            stats['skipped_bloated_twins'] += 1
+            continue
         verified_turns: list[dict[str, Any]] = []
         for rt in raw_retry:
             if not isinstance(rt, Mapping) or rt.get('verified') is not True:
@@ -5941,21 +5954,27 @@ def build_opsd_twin_ce_datums(
             'reward': 1.0,
             'turns': verified_turns,
         }
+        twin_key = f'{tid}:{retry_id or twin_idx}'
+        ep_len = len(verified_turns)
         segments = tsd.extract_segments_from_trajectory(ep_for_seg, min_val_score=0.0, excluded=excluded)
         for seg in segments:
             if not seg.include_action_nll:
                 stats['masked_broken_turns'] += 1
                 continue
             src_turn = verified_turns[seg.turn_index] if 0 <= seg.turn_index < len(verified_turns) else {}
-            candidate_segments.append((bool(seg.is_repair_turn), int(seg.turn_index), seg, src_turn))
+            candidate_segments.append((bool(seg.is_repair_turn), ep_len, int(seg.turn_index), twin_key, seg, src_turn))
 
-    # Prioritize verified repair turns first, then later decisive turns, bounded by max_datums.
-    candidate_segments.sort(key=lambda item: (not item[0], -item[1]))
+    # Prioritize verified repair turns first, then shortest clean episodes (never bloated late-turn tails),
+    # capped per twin so a single trajectory cannot monopolize the step's CE budget.
+    candidate_segments.sort(key=lambda item: (not item[0], item[1], item[2]))
 
     ce_specs: list[dict[str, Any]] = []
-    for is_repair, _t_idx, seg, src_turn in candidate_segments:
+    used_per_twin: dict[str, int] = {}
+    for is_repair, _ep_len, _t_idx, twin_key, seg, src_turn in candidate_segments:
         if len(ce_specs) >= cap:
             break
+        if used_per_twin.get(twin_key, 0) >= per_twin_cap:
+            continue
         prompt_ids: list[int] = []
         action_ids: list[int] = []
         if renderer is not None:
@@ -6011,6 +6030,7 @@ def build_opsd_twin_ce_datums(
             'weights': weights,
             'role': 'opsd_verified_action_nll',
         })
+        used_per_twin[twin_key] = used_per_twin.get(twin_key, 0) + 1
         if is_repair:
             stats['repair_turns_used'] += 1
 

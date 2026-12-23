@@ -98,8 +98,8 @@ def test_tinker_rl_and_exp0_sft_default_on_flags_and_opt_outs(tmp_path: Path):
     args = trl.parse_args(['--work', str(tmp_path)])
     assert args.curriculum_v2 is True
     assert args.train_opsd_twins is True
-    assert args.opsd_max_datums_per_step == 8
-    assert args.opsd_action_weight == pytest.approx(0.35)
+    assert args.opsd_max_datums_per_step == 4
+    assert args.opsd_action_weight == pytest.approx(0.12)
     assert args.hindsight_hints is True
     assert args.weakness_replay is True
     assert args.weakness_replay_share == pytest.approx(0.15)
@@ -399,6 +399,56 @@ def test_live_opsd_twin_ce_datum_conversion_masking_and_fb_folding():
     assert calls == [('gspo', 1), ('cross_entropy', 1), ('optim_step', 1)]
     assert metrics['opsd_ce_datums'] == 1
     assert metrics['opsd_ce_chunks'] == 1
+
+
+def test_build_opsd_twin_ce_datums_filters_bloated_twins_and_caps_per_twin():
+    tok = _WordTokenizer()
+    fake_tinker = _FakeTinkerMod()
+
+    def _mk_twin(tid: str, n_turns: int, tag: str) -> dict:
+        turns = []
+        for idx in range(n_turns):
+            turns.append({
+                'verified': True,
+                'prompt': [{'role': 'user', 'content': f'Solve {tid} turn {idx}'}],
+                'tools': [],
+                'target': {'role': 'assistant', 'content': f'{tag}_turn_{idx}'},
+            })
+        return {
+            'task_id': tid,
+            'verified_retry_attempt_id': f'retry_{tid}',
+            'source_group': f'sg_{tid}',
+            'split': 'train',
+            'answers_withheld': True,
+            'student_turns': [],
+            'verified_retry_turns': turns,
+        }
+
+    bloated = _mk_twin('bloated_25', 25, 'BLOATED')
+    medium = _mk_twin('medium_6', 6, 'MEDIUM')
+    concise = _mk_twin('concise_3', 3, 'CONCISE')
+
+    ce_datums, stats = trl.build_opsd_twin_ce_datums(
+        [bloated, medium, concise],
+        renderer=None,
+        tokenizer=tok,
+        max_datums=4,
+        action_weight=0.12,
+        max_episode_turns=16,
+        max_datums_per_twin=2,
+        tinker_mod=fake_tinker,
+    )
+    assert stats['skipped_bloated_twins'] == 1
+    assert stats['datums_built'] == 4
+    decoded = [
+        tok.decode([t for t, w in zip(d.loss_fn_inputs['target_tokens'], d.loss_fn_inputs['weights']) if w > 0.0])
+        for d in ce_datums
+    ]
+    assert all('BLOATED' not in s for s in decoded)
+    # Concise twin comes first (capped at 2 datums), then medium twin fills the remaining 2 slots.
+    assert sum('CONCISE' in s for s in decoded) == 2
+    assert sum('MEDIUM' in s for s in decoded) == 2
+    assert 'CONCISE' in decoded[0]
 
 
 # --------------------------------------------------------------------------- Item 1: Hindsight Hints
