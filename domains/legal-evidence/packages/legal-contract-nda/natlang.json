@@ -22,10 +22,6 @@
         "hypotheses.json",
         "audit.json"
       ],
-      "extensions": [
-        ".txt",
-        ".json"
-      ],
       "tags": [
         "legal",
         "contract",

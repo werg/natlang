@@ -21,11 +21,6 @@
         "corpus_subset.json",
         "verdicts.json"
       ],
-      "extensions": [
-        ".json",
-        ".jsonl",
-        ".md"
-      ],
       "tags": [
         "evidence",
         "scifact",
