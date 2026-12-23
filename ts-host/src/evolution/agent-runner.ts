@@ -1757,8 +1757,10 @@ export function validateDomainTypeScriptSource(
     errors.push(`TypeScript syntax error in "${relPath}"${loc}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`);
   }
 
-  // Detect common stripped-backslash regex literals produced when JS string parsing eats `\s`, `\d`, `\w`.
-  if (errors.length === 0) {
+  // Detect common stripped-backslash regex literals produced when JS string parsing eats `\s`, `\d`, `\w`,
+  // and reject zero-parameter exported helpers that merely emit a hardcoded single-task program/test script.
+  let hasSyntaxOrEscapeError = errors.length > 0;
+  if (!hasSyntaxOrEscapeError) {
     const visit = (node: ts.Node) => {
       if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
         const text = node.getText(sf);
@@ -1771,6 +1773,25 @@ export function validateDomainTypeScriptSource(
           errors.push(
             `Suspicious stripped-backslash regex literal ${text} in "${relPath}" (line ${pos.line + 1}): expected escaped shorthand (\\s, \\d, \\w).`,
           );
+          hasSyntaxOrEscapeError = true;
+        }
+      }
+      if (
+        ts.isFunctionDeclaration(node) &&
+        node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) &&
+        node.parameters.length === 0 &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        const isHardcodedForeignProgram =
+          (/(?:#include\s*<[\w./]+>[\s\S]*\bint\s+main\s*\()/.test(bodyText) ||
+            /\bif\s+__name__\s*==\s*['"]__main__['"]/.test(bodyText) ||
+            /\bTest\s*1\b[\s\S]{0,240}\bTest\s*2\b/.test(bodyText));
+        if (isHardcodedForeignProgram) {
+          const fnName = node.name?.getText(sf) || 'anonymous';
+          errors.push(
+            `Exported helper "${fnName}()" in "${relPath}" takes no parameters and returns a hardcoded single-task program or test fixture; write a parameterized, reusable helper instead.`,
+          );
         }
       }
       ts.forEachChild(node, visit);
@@ -1779,7 +1800,7 @@ export function validateDomainTypeScriptSource(
   }
 
   if (errors.length > 0) {
-    errors.push(BACKSLASH_ESCAPE_HINT);
+    if (hasSyntaxOrEscapeError) errors.push(BACKSLASH_ESCAPE_HINT);
     return { ok: false, errors };
   }
   return { ok: true, errors: [] };

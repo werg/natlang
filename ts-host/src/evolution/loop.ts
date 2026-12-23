@@ -562,9 +562,16 @@ export function checkLessonGraduationHygiene(
   if (/(?:;\s*){4,}/.test(trimmed) || /\bfor\s+[\w_]+\s+in\s+range\s*\(/.test(trimmed) || /\bself\.[A-Za-z_]\w*\s*=/.test(trimmed)) {
     return { ok: false, reason: 'contains inline task solution code snippet' };
   }
-  // 2. Reject hardcoded task-specific workspace/output/solution paths
+  // 2. Reject hardcoded task-specific workspace/output/solution paths and single-task fixture spoilers
   if (/\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/app\/solution\.\w+|\/app\/prompt\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-/.test(trimmed)) {
     return { ok: false, reason: 'contains hardcoded task-specific path' };
+  }
+  if (
+    /\bprint\s+"[^"]+"\s+and\s+"[^"]+"/i.test(trimmed) ||
+    /\bTest\s*1\b[\s\S]{0,160}\bTest\s*2\b/i.test(trimmed) ||
+    /\b[a-z0-9_]+\.py\b[\s\S]{0,160}\btime\.sleep\s*\(/i.test(trimmed)
+  ) {
+    return { ok: false, reason: 'contains single-task hardcoded print contract or test fixture' };
   }
   // 3. Reject calls to unverified non-existent camelCase helper functions not in package exports
   if (exportedHelpers) {
@@ -1913,21 +1920,49 @@ export function consolidateDomainWorkspace(
       .sort((a, b) => b.observedLift * Math.log2(b.uses + 1) - a.observedLift * Math.log2(a.uses + 1))
       .slice(0, 6);
 
-    const bySkillPath = new Map<string, { label: string; items: ProjectKbEntry[] }>();
+    const tokenizeForSkillDedup = (s: string): Set<string> =>
+      new Set(
+        s
+          .replace(/^-\s*\*\*\[[^\]]+\]\*\*\s*/, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 3),
+      );
+    const skillJaccard = (a: Set<string>, b: Set<string>): number => {
+      if (!a.size || !b.size) return 0;
+      let inter = 0;
+      for (const w of a) if (b.has(w)) inter++;
+      return inter / (a.size + b.size - inter);
+    };
+
+    const bySkillPath = new Map<string, { label: string; items: ProjectKbEntry[]; existingTokens: Set<string>[] }>();
     for (const entry of toGraduate) {
       const pkgId = entry.scope.startsWith('pkg:') ? entry.scope.slice('pkg:'.length) : undefined;
       const destSkillPath = (pkgId && pkgSkillById.get(pkgId)) || target.skillPath;
       const existingSkill = existsSync(destSkillPath) ? readFileSync(destSkillPath, 'utf8') : '';
       if (existingSkill.includes(`<!-- kb:${entry.recordId} -->`)) continue;
-      const bucket = bySkillPath.get(destSkillPath) ?? {
-        label: pkgId && pkgSkillById.has(pkgId) ? `pkg:${pkgId}` : target.name,
-        items: [],
-      };
+      let bucket = bySkillPath.get(destSkillPath);
+      if (!bucket) {
+        const existingBullets = existingSkill
+          .split('\n')
+          .filter((line) => line.startsWith('- **[') || line.startsWith('- '))
+          .map(tokenizeForSkillDedup);
+        bucket = {
+          label: pkgId && pkgSkillById.has(pkgId) ? `pkg:${pkgId}` : target.name,
+          items: [],
+          existingTokens: existingBullets,
+        };
+        bySkillPath.set(destSkillPath, bucket);
+      }
+      const candTokens = tokenizeForSkillDedup(entry.text);
+      if (bucket.existingTokens.some((prev) => skillJaccard(prev, candTokens) >= 0.55)) continue;
+      bucket.existingTokens.push(candTokens);
       bucket.items.push(entry);
-      bySkillPath.set(destSkillPath, bucket);
     }
 
     for (const [skillPath, bucket] of bySkillPath) {
+      if (!bucket.items.length) continue;
       const existingSkill = existsSync(skillPath) ? readFileSync(skillPath, 'utf8') : '';
       const additions = bucket.items.map(
         (e) => `\n<!-- kb:${e.recordId} -->\n- **[${e.scope} | lift=${e.observedLift.toFixed(2)}]** ${e.text}\n`,

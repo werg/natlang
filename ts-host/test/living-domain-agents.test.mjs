@@ -41,7 +41,11 @@ import {
   whichScopesCrisp,
 } from '../dist/memory/experience-kb.js';
 import { entryMatchesMountedContext } from '../dist/memory/project-kb.js';
-import { salvageRejectedArchitectRuns, validateDomainTypeScriptSource } from '../dist/evolution/index.js';
+import {
+  checkLessonGraduationHygiene,
+  salvageRejectedArchitectRuns,
+  validateDomainTypeScriptSource,
+} from '../dist/evolution/index.js';
 import { evolveCommand } from '../dist/cli/evolve.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -1595,8 +1599,33 @@ test('validateDomainTypeScriptSource and evolve promote reject syntax-broken and
   assert.equal(rCtrl.ok, false);
   assert.ok(rCtrl.errors.some((e) => e.includes('0x08')));
 
+  const hardcodedCppTask = [
+    'export function buildHashCombineCpp(): string {',
+    '  return [',
+    "    '#include <cstdint>',",
+    "    'int main() {',",
+    "    '  std::cout << \"Test 1 (seed=0): \" << 1;',",
+    "    '  std::cout << \"Test 2 (seed=1): \" << 2;',",
+    "    '}',",
+    "  ].join('\\n');",
+    '}',
+  ].join('\n');
+  const rHardcoded = validateDomainTypeScriptSource('packages/build-c-cpp/hashCombine.ts', hardcodedCppTask);
+  assert.equal(rHardcoded.ok, false);
+  assert.ok(rHardcoded.errors.some((e) => e.includes('hardcoded single-task program')));
+
   const r4 = validateDomainTypeScriptSource('packages/demo/valid.ts', validTs);
   assert.equal(r4.ok, true);
+
+  // Hygiene gate rejects single-task print-contract spoilers while accepting general lessons
+  const rSpoiler = checkLessonGraduationHygiene(
+    'Python threading io_bound.py race condition GIL demo: 5 tasks x time.sleep(0.1). Print "Sequential time:" and "Threaded time:".',
+  );
+  assert.equal(rSpoiler.ok, false);
+  const rGeneral = checkLessonGraduationHygiene(
+    'When testing concurrent I/O in Python, spawn one worker thread per independent task and join all workers before measuring elapsed wall-clock time.',
+  );
+  assert.equal(rGeneral.ok, true);
 
   // End-to-end: natlang evolve promote refuses to promote a syntax-broken .ts helper
   const workDir = mkdtempSync(join(tmpdir(), 'natlang-promote-ts-guard-'));
