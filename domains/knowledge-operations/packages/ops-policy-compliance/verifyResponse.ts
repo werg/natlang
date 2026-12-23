@@ -12,6 +12,9 @@ export function verifyResponse(draft: string, constraints: {
   requiredPunctuation?: string[];
   forbiddenPunctuation?: string[];
   startEndWord?: string;
+  sections?: number;
+  minAllCapsWords?: number;
+  endWord?: string;
 }): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   const text = draft;
@@ -39,6 +42,19 @@ export function verifyResponse(draft: string, constraints: {
   }
   if (constraints.forbiddenPunctuation) for (const p of constraints.forbiddenPunctuation) {
     if (text.includes(p)) errors.push("forbidden punctuation present: " + p);
+  }
+  if (constraints.sections !== undefined) {
+    const secs = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
+    if (secs.length !== constraints.sections) errors.push('need exactly ' + constraints.sections + ' sections (blank-line separated), got ' + secs.length);
+  }
+  if (constraints.minAllCapsWords !== undefined) {
+    const caps = text.split(/\s+/).filter(w => /[A-Z]/.test(w) && w === w.toUpperCase());
+    if (caps.length < constraints.minAllCapsWords) errors.push('need >= ' + constraints.minAllCapsWords + ' all-caps words, got ' + caps.length);
+  }
+  if (constraints.endWord !== undefined) {
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    const last = words[words.length - 1] ? words[words.length - 1].replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
+    if (last !== constraints.endWord.toUpperCase()) errors.push('response must end with: ' + constraints.endWord);
   }
   if (constraints.startEndWord !== undefined) {
     const words = text.trim().split(/\s+/).filter(Boolean);

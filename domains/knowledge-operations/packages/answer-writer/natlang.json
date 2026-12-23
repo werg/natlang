@@ -1,0 +1,29 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "answer-writer",
+  "version": "0.1.0",
+  "description": "Multi-hop and deep-research answer.json writer: build, validate, and emit the exact {\"answer\": \"...\"} artifact.",
+  "include": [
+    "SKILL.md",
+    "answerWriter.ts",
+    "answerWriter.nl"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "extract-structured-facts",
+      "produce-audited-decision"
+    ],
+    "matches": {
+      "tags": [
+        "answer-writer",
+        "multi-hop",
+        "deep-research",
+        "answer-json",
+        "synthesis"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}
