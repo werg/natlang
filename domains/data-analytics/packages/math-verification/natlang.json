@@ -1,0 +1,28 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "data-ana-math-verification",
+  "version": "0.1.0",
+  "description": "Deterministic math/quantitative reasoning: read problem.md, verify derivation with a quick Python script, write the final answer to answer.txt.",
+  "include": [
+    "SKILL.md",
+    "verify-answer.ts",
+    "verify-answer.nl"
+  ],
+  "domainPackage": {
+    "domain": "data-analytics",
+    "provides": [
+      "verify-answer-file",
+      "verify-math-derivation"
+    ],
+    "matches": {
+      "tags": [
+        "math",
+        "verification",
+        "answer",
+        "quantitative"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}
