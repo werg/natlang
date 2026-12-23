@@ -5,6 +5,33 @@
 export interface ContextRecord {
   readonly id: string;
   readonly text: string;
+  readonly fields?: Record<string, string>;
+}
+
+/**
+ * Parse newline-delimited records (including `Key: Value || Key: Value` pipe-separated lines)
+ * deterministically inside `eval` without shelling out to bash/python.
+ */
+export function parsePipeRecords(rawText: string, filterLine?: (line: string, fields: Record<string, string>) => boolean): ContextRecord[] {
+  const out: ContextRecord[] = [];
+  const lines = rawText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
+    if (!line || !line.includes('||')) continue;
+    const fields: Record<string, string> = {};
+    for (const seg of line.split('||')) {
+      const idx = seg.indexOf(':');
+      if (idx > 0) {
+        const key = seg.slice(0, idx).trim();
+        const val = seg.slice(idx + 1).trim();
+        if (key) fields[key] = val;
+      }
+    }
+    if (filterLine && !filterLine(line, fields)) continue;
+    const text = fields.Instance ?? fields.Text ?? fields.Content ?? line;
+    out.push({ id: String(out.length + 1), text, fields });
+  }
+  return out;
 }
 
 export interface BatchOptions {

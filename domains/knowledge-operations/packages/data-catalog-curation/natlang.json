@@ -5,7 +5,8 @@
   "description": "Catalog record normalization, SKU/unit standardization, schema validation, deduplication, and entity matching.",
   "include": [
     "SKILL.md",
-    "normalizeCatalogRecord.nl"
+    "normalizeCatalogRecord.nl",
+    "normalizeMatch.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",
