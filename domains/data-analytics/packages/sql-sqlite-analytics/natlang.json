@@ -8,7 +8,8 @@
     "sqlHelper.ts",
     "reviewSqlPlan.nl",
     "sql-inspect-before-write.ts",
-    "verify-query.ts"
+    "verify-query.ts",
+    "sqliteCommand.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",

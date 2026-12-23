@@ -16,3 +16,6 @@ Use `sqlHelper.ts` exports in `eval` (`quoteIdentifier`, `buildSchemaProbeSql`, 
 
 <!-- kb:kb_6a8518f63fc4 -->
 - **[pkg:sql-sqlite-analytics | lift=0.38]** SQLite analytics: inspect the actual database schema first with `SELECT name FROM sqlite_master WHERE type='table'`, then inspect `PRAGMA table_info` and sample rows before writing the final SQL file.
+
+<!-- kb:kb_f4ba86454f8e -->
+- **[pkg:sql-sqlite-analytics | lift=0.25]** BIRD-SQL: the real database file is the exact filename listed by ls (e.g. database.?sqlite), never a guessed database.sqlite. Run sqlite3 "<exact-filename>" ".tables" and PRAGMA table_info(<table>), then write the single read-only SELECT into query.sql and run it back.
