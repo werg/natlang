@@ -6,7 +6,8 @@
   "include": [
     "SKILL.md",
     "sqlHelper.ts",
-    "reviewSqlPlan.nl"
+    "reviewSqlPlan.nl",
+    "sql-inspect-before-write.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",

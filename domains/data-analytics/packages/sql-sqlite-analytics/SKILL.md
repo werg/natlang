@@ -14,3 +14,6 @@ Use `sqlHelper.ts` exports in `eval` (`quoteIdentifier`, `buildSchemaProbeSql`, 
 
 <!-- kb:kb_91e106251f46 -->
 - **[pkg:sql-sqlite-analytics | lift=0.38]** Write the final read-only SELECT into query.sql as the very last step, then verify it by running it against database.sqlite and confirming non-empty output. Do not leave query.sql as a placeholder comment.
+
+<!-- kb:kb_6a8518f63fc4 -->
+- **[pkg:sql-sqlite-analytics | lift=0.38]** BIRD-SQL analytics: inspect the actual database schema first with `SELECT name FROM sqlite_master WHERE type='table'`, then inspect `PRAGMA table_info` and sample rows before writing `query.sql`.

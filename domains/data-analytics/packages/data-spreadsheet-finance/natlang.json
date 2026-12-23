@@ -6,7 +6,8 @@
   "include": [
     "SKILL.md",
     "financeMath.ts",
-    "auditFinancialReport.nl"
+    "auditFinancialReport.nl",
+    "financial-reconciliation.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",
