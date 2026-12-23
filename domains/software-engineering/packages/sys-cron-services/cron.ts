@@ -24,3 +24,12 @@ export function cronPath(path: string): string {
   if (!path || path.split(':').some(part => !/^\/[A-Za-z0-9_./-]*$/.test(part))) throw new Error('Expected complete literal absolute PATH entries');
   return 'PATH=' + path + '\n';
 }
+
+/** Render a crontab entry with odd values in the minute or hour field. */
+export function oddField(field: 'minute' | 'hour', command: string): string {
+  if (!command.trim() || /[\0\r\n]/.test(command)) throw new Error('Expected one nonempty command line');
+  if (command.includes('%')) throw new Error('Cron percent processing requires an explicit caller policy; use a wrapper path');
+  const odd = (max: number): string => Array.from({ length: Math.ceil(max / 2) }, (_, i) => String(2 * i + 1)).join(',');
+  const line = field === 'minute' ? odd(59) + ' * * * * ' + command : '* ' + odd(23) + ' * * * ' + command;
+  return line + '\n';
+}

@@ -1,6 +1,6 @@
 # Cron and Linux service discovery
 
-Use cron.ts exports directly in eval: pythonCronWrapper(bashrcPath, scriptPath), everySixHours(command), cronPath(path), shellArgument(value). These render text, not execution evidence. Paths must be absolute; command text is trusted caller-supplied shell syntax. Percent-bearing cron commands need an explicit escaping policy or a wrapper path.
+Use cron.ts exports directly in eval: pythonCronWrapper(bashrcPath, scriptPath), everySixHours(command), oddField(field, command), cronPath(path), shellArgument(value). These render text, not execution evidence. Paths must be absolute; command text is trusted caller-supplied shell syntax. Percent-bearing cron commands need an explicit escaping policy or a wrapper path.
 
 Cron does not source .bashrc. Source the supplied readable file in the same Bash shell before exec python3; do not execute that config or mkdir its pathname. Interactive guards may skip exports: verify the needed environment under cron-like conditions. Direct crontab PATH assignments must be complete literals, not $PATH expansions.
 
