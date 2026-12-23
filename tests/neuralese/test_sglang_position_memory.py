@@ -179,3 +179,76 @@ def test_position_memory_cache_key_and_request_override_forwarding():
     req_on.natlang_position_memory = True
     assert SglangEngine._request_position_memory_override(req_on) is True
     assert SglangEngine._request_position_memory_override(GenerationRequest(messages=[])) is None
+
+
+def test_sglang_position_memory_health_merges_live_sglang_and_native_counters(monkeypatch) -> None:
+    """position_memory_health polls SGLang /server_info and merges live GPU counters with native fallback."""
+    import io
+    import json
+    import threading
+    import urllib.request
+    from types import SimpleNamespace
+
+    from natlang_neuralese.serve.sglang_actor import SglangEngine
+
+    eng = SglangEngine.__new__(SglangEngine)
+    eng._sglang_lock = threading.Lock()
+    eng.sglang_url = "http://127.0.0.1:19999"
+    eng.sglang_position_memory_active = True
+    eng.sglang_position_memory_dir = "/tmp/pm-v7"
+    eng.sglang_position_memory_info = None
+    eng.position_memory = SimpleNamespace(
+        health_payload=lambda: {
+            "position_memory_active": True,
+            "position_memory_hits": 5,
+            "position_memory_tokens": 100,
+            "position_memory_queries": 10,
+            "memory_token_reads": 2,
+            "ffn_lora_active": True,
+        }
+    )
+
+    sglang_resp = {
+        "internal_states": [
+            {
+                "natlang_position_memory": {
+                    "position_memory_active": True,
+                    "position_memory_dir": "/tmp/pm-v7",
+                    "position_memory_hits": 42,
+                    "position_memory_tokens": 400,
+                    "position_memory_queries": 30,
+                    "memory_token_reads": 8,
+                    "ffn_lora_active": True,
+                    "ffn_lora_rank": 16,
+                    "ffn_lora_norm": 0.123,
+                    "ffn_lora_gate_scale": 1.45,
+                    "kb_records": 512,
+                }
+            }
+        ]
+    }
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda url, timeout=None: _FakeResp(json.dumps(sglang_resp).encode()),
+    )
+
+    health = eng.position_memory_health()
+    assert health is not None
+    assert health["backend"] == "sglang"
+    assert health["position_memory_hits"] == 47
+    assert health["sglang_position_memory_hits"] == 42
+    assert health["native_fallback_position_memory_hits"] == 5
+    assert health["position_memory_tokens"] == 500
+    assert health["memory_token_reads"] == 10
+    assert health["ffn_lora_active"] is True
+    assert health["ffn_lora_norm"] == 0.123
+    assert health["kb_records"] == 512

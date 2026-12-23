@@ -755,6 +755,63 @@ class SglangEngine(Engine):
                 se['position_memory_dir'] = self.sglang_position_memory_dir
         return result
 
+    def position_memory_health(self):
+        """Live Position-Memory health payload from the bound SGLang worker, merged with any native-fallback stats."""
+        sglang_info = None
+        if getattr(self, 'sglang_position_memory_active', False) and getattr(self, 'sglang_url', ''):
+            try:
+                with urllib.request.urlopen(self.sglang_url + '/server_info', timeout=1.5) as response:
+                    server_info = json.loads(response.read())
+                internal_states = server_info.get('internal_states') if isinstance(server_info, dict) else None
+                if isinstance(internal_states, list):
+                    for st in internal_states:
+                        if isinstance(st, dict) and isinstance(st.get('natlang_position_memory'), dict):
+                            sglang_info = dict(st['natlang_position_memory'])
+                            with self._sglang_lock:
+                                self.sglang_position_memory_info = sglang_info
+                            break
+            except Exception:
+                sglang_info = None
+        if sglang_info is None and isinstance(getattr(self, 'sglang_position_memory_info', None), dict):
+            sglang_info = dict(self.sglang_position_memory_info)
+
+        native_pm = getattr(self, 'position_memory', None)
+        native_info = native_pm.health_payload() if native_pm is not None else None
+
+        if sglang_info is None and native_info is None:
+            if getattr(self, 'sglang_position_memory_active', False):
+                return {
+                    'position_memory_active': True,
+                    'position_memory_dir': getattr(self, 'sglang_position_memory_dir', None),
+                    'position_memory_hits': 0,
+                    'position_memory_tokens': 0,
+                    'position_memory_queries': 0,
+                    'position_memory_hit_rate': 0.0,
+                    'ffn_lora_active': False,
+                    'backend': 'sglang',
+                }
+            return None
+
+        if sglang_info is not None:
+            merged = dict(sglang_info)
+            merged['backend'] = 'sglang'
+            if native_info is not None:
+                hits = int(sglang_info.get('position_memory_hits', 0) or 0) + int(native_info.get('position_memory_hits', 0) or 0)
+                tokens = int(sglang_info.get('position_memory_tokens', 0) or 0) + int(native_info.get('position_memory_tokens', 0) or 0)
+                queries = int(sglang_info.get('position_memory_queries', 0) or 0) + int(native_info.get('position_memory_queries', 0) or 0)
+                mem_reads = int(sglang_info.get('memory_token_reads', 0) or 0) + int(native_info.get('memory_token_reads', 0) or 0)
+                merged['position_memory_hits'] = hits
+                merged['position_memory_tokens'] = tokens
+                merged['position_memory_queries'] = queries
+                merged['position_memory_hit_rate'] = (hits / tokens) if tokens > 0 else 0.0
+                merged['memory_token_reads'] = mem_reads
+                merged['sglang_position_memory_hits'] = int(sglang_info.get('position_memory_hits', 0) or 0)
+                merged['native_fallback_position_memory_hits'] = int(native_info.get('position_memory_hits', 0) or 0)
+            return merged
+
+        assert native_info is not None
+        return {**native_info, 'backend': 'native'}
+
     def sentinel(self, token_ids, *, load_native=False):
         """Log-probabilities of ``token_ids[1:]`` under SGLang and, when resident (``load_native``: loaded first), the
         native engine: the check that both engines compute with the weights they attest (``grpo.WeightSync`` compares

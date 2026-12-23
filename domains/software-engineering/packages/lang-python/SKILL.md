@@ -19,3 +19,9 @@
 
 <!-- kb:kb_a00c0ef414ca -->
 - **[pkg:lang-python | lift=0.50]** For summing one signed integer per line, use Python arbitrary-precision int with a streaming reduction: with open(input_path) as source: total = sum(int(line) for line in source). Bind input_path and output_path to the actual task paths first; create the output parent with pathlib.Path(output_path).parent.mkdir(parents=True, exist_ok=True), then write str(total) + "\n". Execute this against the complete file, not a tool preview. Avoid shell per-line loops and floating-point or fixed-width accumulators for unrestricted integers. Independently recompute from the source and compare with int(saved_output); reading back a written value does not verify its sum.
+
+<!-- kb:kb_8eed623fe4d1 -->
+- **[pkg:lang-python | lift=0.38]** When implementing a Python function, read the exact function name and signature from the task prompt (e.g. calculate_ewma(data, window)) and define EXACTLY that name in solution.py — do not rename it. After writing, verify with: python3 -c "import solution; print(solution.<exact_name>([1,2,3], 2))". If the verifier reports NameError, the function name in solution.py does not match the prompt.
+
+<!-- kb:kb_87f64f089e0c -->
+- **[pkg:lang-python | lift=0.31]** When the task asks to implement a Python function (e.g. task_func) in solution.py, immediately write the file with the required function via env.writeFile — do NOT run ls or read the missing file first. The file does not exist yet; reading it returns an error. Write the file first, then verify with python3 -c "import solution; print(solution.<exact_name>(...))".

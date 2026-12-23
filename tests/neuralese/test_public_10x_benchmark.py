@@ -443,3 +443,54 @@ def test_fast_pulse_selection_and_diagnosis_autopsy(tmp_path: Path) -> None:
     assert diag["comparison"]["regressions"] == []
     md = eval10x.render_diagnosis_markdown(diag)
     assert "Paired Hill-Climbing Diff vs Baseline" in md
+
+
+def test_run_arm_skip_existing_reuses_completed_suite_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    suite_dir = tmp_path / "suites"
+    (suite_dir / "bigcodebench_hard").mkdir(parents=True)
+    tasks = [{"id": "t1", "domain": "software-engineering"}, {"id": "t2", "domain": "software-engineering"}]
+    (suite_dir / "bigcodebench_hard" / "tasks.json").write_text(json.dumps(tasks), encoding="utf-8")
+
+    out_dir = tmp_path / "arm_out"
+    (out_dir / "bigcodebench_hard").mkdir(parents=True)
+    (out_dir / "bigcodebench_hard" / "run_report.json").write_text(
+        json.dumps(
+            {
+                "passed": 1,
+                "total": 2,
+                "results": [
+                    {"taskId": "t1", "finalPassed": True, "costs": {"initialTokens": 1000, "initialTurns": 1}},
+                    {"taskId": "t2", "finalPassed": False, "costs": {"initialTokens": 1200, "initialTurns": 2}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    called = []
+    monkeypatch.setattr(eval10x, "find_dev_node_bin", lambda: "node")
+    monkeypatch.setattr(eval10x.subprocess, "run", lambda *a, **k: called.append(a))
+
+    rc = eval10x.main(
+        [
+            "run-arm",
+            "--arm",
+            "resume_test",
+            "--suite-dir",
+            str(suite_dir),
+            "--suites",
+            "bigcodebench_hard",
+            "--server",
+            "http://127.0.0.1:9999/v1",
+            "--model",
+            "test-model",
+            "--out-dir",
+            str(out_dir),
+            "--skip-existing",
+        ]
+    )
+    assert rc == 0
+    assert called == []
+    summary = json.loads((out_dir / "arm_summary.json").read_text(encoding="utf-8"))
+    assert summary["suites"]["bigcodebench_hard"]["skipped_existing"] is True
+    assert summary["suites"]["bigcodebench_hard"]["passed"] == 1

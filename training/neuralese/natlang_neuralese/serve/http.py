@@ -182,14 +182,20 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 return self._send(200, body.encode(), "text/plain; version=0.0.4")
             if self.path in ("/health", "/v1/health"):
                 payload = request_gate.health_payload() if request_gate is not None else {"status": "ok"}
-                pm = getattr(engine, "position_memory", None)
-                if pm is not None:
-                    pm_health = pm.health_payload()
+                pm_health = None
+                pm_health_fn = getattr(engine, "position_memory_health", None)
+                if callable(pm_health_fn):
+                    pm_health = pm_health_fn()
+                else:
+                    pm = getattr(engine, "position_memory", None)
+                    if pm is not None:
+                        pm_health = pm.health_payload()
+                if isinstance(pm_health, dict) and pm_health.get("position_memory_active", True):
                     payload = {
                         **payload,
                         "position_memory_active": True,
-                        "position_memory_hits": pm_health["position_memory_hits"],
-                        "ffn_lora_active": pm_health["ffn_lora_active"],
+                        "position_memory_hits": int(pm_health.get("position_memory_hits", 0) or 0),
+                        "ffn_lora_active": bool(pm_health.get("ffn_lora_active", False)),
                         "position_memory": pm_health,
                     }
                 session_renderer = getattr(engine, "session_renderer", None)

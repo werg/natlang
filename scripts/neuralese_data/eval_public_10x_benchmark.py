@@ -675,13 +675,35 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         sub_out = out_dir / suite
         sub_out.mkdir(parents=True, exist_ok=True)
         run_tasks_path = sub_out / "tasks_run.json"
-        _save_json(run_tasks_path, raw_tasks)
-
         domain_name = (
             str(raw_tasks[0].get("domain") or SUITE_DEFAULT_DOMAIN.get(suite, "software-engineering"))
             if raw_tasks
             else SUITE_DEFAULT_DOMAIN.get(suite, "software-engineering")
         )
+        existing_report = sub_out / "run_report.json"
+        if getattr(args, "skip_existing", False) and existing_report.is_file():
+            try:
+                cached_report = json.loads(existing_report.read_text(encoding="utf-8"))
+                cached_results = cached_report.get("results") if isinstance(cached_report, dict) else None
+                if (
+                    isinstance(cached_report, dict)
+                    and not cached_report.get("error")
+                    and isinstance(cached_results, list)
+                    and len(cached_results) == len(raw_tasks)
+                ):
+                    arm_suites[suite] = {
+                        "category": SUITE_CATEGORY.get(suite, "other"),
+                        "domain": domain_name,
+                        "returncode": 0,
+                        "report_path": str(existing_report),
+                        "skipped_existing": True,
+                        **_extract_suite_metrics(cached_report),
+                    }
+                    continue
+            except Exception:
+                pass
+        _save_json(run_tasks_path, raw_tasks)
+
         work_domain = sub_out / "domain_work"
         _prepare_work_domain(
             work_domain=work_domain,
@@ -1067,6 +1089,11 @@ def main(argv: list[str] | None = None) -> int:
         "--fast-pulse",
         action="store_true",
         help="Run a deterministic stratified fast-pulse subset (~5 tasks/suite = 30 total) for rapid hill-climbing",
+    )
+    p_run.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="Skip any suite whose existing run_report.json already completed all requested tasks without error",
     )
     p_run.add_argument(
         "--pulse-per-suite",
