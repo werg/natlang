@@ -5611,6 +5611,7 @@ def run_evolve_swe_group(
             call_budget=int(max_model_requests),
             completion_tokens=c_toks,
             token_budget=int(inkling_token_budget),
+            efficiency_bonus_cap=0.0 if float(concise_pass_bonus) <= 0.0 else None,
         )
         idiomatic_sig = extract_idiomatic_signals(rec_turns, scored_row=scored_stub)
 
@@ -6347,6 +6348,7 @@ def run_task_group(
             confirmation_result=confirm_res,
             program_chars=prog_chars,
             char_budget=int(authoring_char_budget),
+            efficiency_bonus_cap=0.0 if float(concise_pass_bonus) <= 0.0 else None,
         )
 
         if confirm_res and confirm_res.get('case_outcomes') and joint_selfplay_ratio > 0:

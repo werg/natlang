@@ -724,3 +724,43 @@ def test_intellect4_sft_chain_builder_masks_recoverable_malformed_turns():
         == []
     )
     assert drop_many['dropped_malformed'] == 1
+
+
+def test_efficiency_bonus_cap_zero_disables_shortening_pressure_in_evolve_rubrics():
+    for rubric in ('evolve_swe', 'evolve_architect'):
+        row = {
+            'outcome': 'task_success',
+            'reward': 1.0,
+            'initial_passed': True,
+        }
+        _, short_zero = score_episode_by_rubric(
+            rubric,
+            scored_row=row,
+            model_calls=4,
+            call_budget=40,
+            completion_tokens=1000,
+            token_budget=30000,
+            efficiency_bonus_cap=0.0,
+        )
+        _, thorough_zero = score_episode_by_rubric(
+            rubric,
+            scored_row=row,
+            model_calls=14,
+            call_budget=40,
+            completion_tokens=10000,
+            token_budget=30000,
+            efficiency_bonus_cap=0.0,
+        )
+        assert short_zero.components['efficiency'] == pytest.approx(0.0)
+        assert thorough_zero.components['efficiency'] == pytest.approx(0.0)
+        assert short_zero.reward == pytest.approx(thorough_zero.reward)
+
+        _, short_default = score_episode_by_rubric(
+            rubric,
+            scored_row=row,
+            model_calls=4,
+            call_budget=40,
+            completion_tokens=1000,
+            token_budget=30000,
+        )
+        assert short_default.components['efficiency'] > 0.0

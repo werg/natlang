@@ -1264,12 +1264,14 @@ def score_episode_by_rubric(
     program_chars: int | None = None,
     char_budget: int | None = None,
     counterfactual_result: Mapping[str, Any] | None = None,
+    efficiency_bonus_cap: float | None = None,
 ) -> tuple[str, RubricScore]:
     """Dispatch episode scoring to the requested canonical Tinker rubric and return ``(outcome, RubricScore)``."""
     canon = _RUBRIC_ALIASES.get(str(rubric_kind or 'natlang_grpo').strip().lower(), 'natlang_grpo')
     outcome, _quality, graded, passed, is_to = _extract_outcome_fields(scored_row, any_truncated=any_truncated)
     eff_comp_tokens = completion_tokens if completion_tokens is not None else inkling_tokens
     eff_tok_budget = token_budget if token_budget is not None else inkling_token_budget
+    eff_cap_05 = 0.05 if efficiency_bonus_cap is None else max(0.0, float(efficiency_bonus_cap))
 
     if canon == 'evolve_swe':
         sc = scored_row or {}
@@ -1286,6 +1288,7 @@ def score_episode_by_rubric(
             call_budget=call_budget,
             completion_tokens=eff_comp_tokens,
             token_budget=eff_tok_budget,
+            efficiency_bonus_cap=eff_cap_05,
             nested_child_calls=int(sc.get('nested_child_calls') or sc.get('nestedChildCalls') or 0),
             called_procedures=int(sc.get('called_procedures_count') or len(sc.get('calledProcedures') or ())),
             applied_kb_count=int(sc.get('applied_kb_count') or len(sc.get('appliedKbIds') or ())),
@@ -1317,6 +1320,7 @@ def score_episode_by_rubric(
             call_budget=call_budget,
             completion_tokens=eff_comp_tokens,
             token_budget=eff_tok_budget,
+            efficiency_bonus_cap=eff_cap_05,
         )
         return outcome, score
 
@@ -1346,6 +1350,7 @@ def score_episode_by_rubric(
             call_budget=call_budget,
             completion_tokens=eff_comp_tokens,
             token_budget=eff_tok_budget,
+            efficiency_bonus_cap=eff_cap_05,
             max_partial_credit=max_partial_credit,
         )
         return outcome, score
