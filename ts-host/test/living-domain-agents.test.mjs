@@ -1590,6 +1590,11 @@ test('validateDomainTypeScriptSource and evolve promote reject syntax-broken and
   const r3 = validateDomainTypeScriptSource('packages/demo/year.ts', strippedDigits);
   assert.equal(r3.ok, false);
 
+  const backspaceRegex = 'export const letter = (s: string) => s.match(/^([A-D])\x08/i);\n';
+  const rCtrl = validateDomainTypeScriptSource('packages/demo/letter.ts', backspaceRegex);
+  assert.equal(rCtrl.ok, false);
+  assert.ok(rCtrl.errors.some((e) => e.includes('0x08')));
+
   const r4 = validateDomainTypeScriptSource('packages/demo/valid.ts', validTs);
   assert.equal(r4.ok, true);
 

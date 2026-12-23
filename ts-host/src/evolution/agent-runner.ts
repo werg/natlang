@@ -1740,6 +1740,15 @@ export function validateDomainTypeScriptSource(
   content: string,
 ): { ok: true; errors: [] } | { ok: false; errors: string[] } {
   const errors: string[] = [];
+  // Detect raw ASCII control characters produced when JS string parsing eats `\b` (\x08), `\f` (\x0c), `\v` (\x0b), or `\0` (\x00).
+  const ctrlMatch = /[\x00-\x08\x0b\x0c\x0e-\x1f]/.exec(content);
+  if (ctrlMatch) {
+    const codeHex = '0x' + ctrlMatch[0].charCodeAt(0).toString(16).padStart(2, '0');
+    const lineNum = content.slice(0, ctrlMatch.index).split('\n').length;
+    errors.push(
+      `Raw ASCII control character (${codeHex}) in "${relPath}" (line ${lineNum}): likely an unescaped \\b, \\f, \\v, or \\0 inside a JS string literal.`,
+    );
+  }
   const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const parseDiags = (sf as unknown as { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? [];
   for (const d of parseDiags.slice(0, 5)) {
