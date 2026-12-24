@@ -1204,3 +1204,48 @@ def test_evolve_swe_degrades_gracefully_when_native_state_worker_offline(tmp_pat
         subprocess_run_fn=_fake_run,
     )
     assert seen_cfg_exists == [False, True]
+
+
+def test_apply_reference_kl_with_recovery_rebuilds_closed_ref_client():
+    import torch
+    import tinker
+
+    class _ClosedRefClient:
+        def compute_logprobs(self, *_a, **_kw):
+            raise RuntimeError('Internal client holder is closed')
+
+    class _HealthyRefClient:
+        def compute_logprobs(self, model_input, prompt_logprobs_last_n=None):
+            _ = prompt_logprobs_last_n
+            n = sum(len(ch.tokens) for ch in model_input.chunks)
+            return _FakeFuture([-0.5] * n)
+
+    datum = tinker.Datum(
+        model_input=tinker.ModelInput.from_ints([1, 2, 3, 4]),
+        loss_fn_inputs={
+            'target_tokens': tinker.TensorData.from_torch(torch.tensor([2, 3, 4, 5], dtype=torch.long)),
+            'logprobs': tinker.TensorData.from_torch(torch.tensor([0.0, 0.0, -0.2, -0.3], dtype=torch.float32)),
+            'advantages': tinker.TensorData.from_torch(torch.tensor([0.0, 0.0, 0.5, 0.5], dtype=torch.float32)),
+            'sequence_ratio_mask': tinker.TensorData.from_torch(torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.float32)),
+        },
+    )
+    recovered_calls = [0]
+
+    def _recover():
+        recovered_calls[0] += 1
+        return _HealthyRefClient()
+
+    stats, new_client = trl.apply_reference_kl_with_recovery(
+        [datum],
+        ref_client=_ClosedRefClient(),
+        kl_coef=0.04,
+        recover_client_fn=_recover,
+        tinker_mod=tinker,
+    )
+    assert recovered_calls == [1]
+    assert isinstance(new_client, _HealthyRefClient)
+    assert stats['kl_ref_recovered'] is True
+    assert stats['kl_datums_scored'] == 1
+    assert stats['kl_datums_failed'] == 0
+    assert stats['kl_tokens_scored'] == 2
+    assert stats['mean_kl_to_ref'] > 0.0

@@ -1240,6 +1240,51 @@ def apply_reference_kl_to_grpo_datums(
     return stats
 
 
+def apply_reference_kl_with_recovery(
+    datums: Sequence[Any],
+    *,
+    ref_client: Any | None,
+    kl_coef: float = DEFAULT_KL_COEF,
+    kl_clip: float = DEFAULT_KL_LOG_RATIO_CLIP,
+    timeout_s: float = 90.0,
+    recover_client_fn: Callable[[], Any] | None = None,
+    tinker_mod: Any | None = None,
+) -> tuple[dict[str, Any], Any | None]:
+    """Run ``apply_reference_kl_to_grpo_datums`` and auto-rebuild ``ref_client`` once if all datums fail.
+
+    Guards against a closed Tinker ServiceClient / InternalClientHolder silently disabling KL
+    regularization for the remainder of a long RL run.
+    """
+    stats = apply_reference_kl_to_grpo_datums(
+        datums,
+        ref_client=ref_client,
+        kl_coef=kl_coef,
+        kl_clip=kl_clip,
+        timeout_s=timeout_s,
+        tinker_mod=tinker_mod,
+    )
+    if (
+        recover_client_fn is not None
+        and float(kl_coef) > 0.0
+        and datums
+        and int(stats.get('kl_datums_scored') or 0) == 0
+        and int(stats.get('kl_datums_failed') or 0) > 0
+    ):
+        fresh_client = recover_client_fn()
+        if fresh_client is not None:
+            ref_client = fresh_client
+            stats = apply_reference_kl_to_grpo_datums(
+                datums,
+                ref_client=ref_client,
+                kl_coef=kl_coef,
+                kl_clip=kl_clip,
+                timeout_s=timeout_s,
+                tinker_mod=tinker_mod,
+            )
+            stats['kl_ref_recovered'] = True
+    return stats, ref_client
+
+
 def _execute_tinker_fb_and_optim(
     tc: Any,
     chunks: Sequence[Sequence[Any]],
@@ -7385,6 +7430,42 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         rc = tinker.RestClient()
         sampler_sc: Any = None
         sampler_sc_lock = threading.Lock()
+        kl_ref_sc: Any = None
+        kl_ref_sc_lock = threading.Lock()
+
+        def _create_kl_ref_client_managed(
+            model_path: str | None,
+            *,
+            reset_session: bool = False,
+            op_name: str = 'create_kl_ref_sampling_client',
+            timeout_s: float = 60.0,
+        ) -> Any:
+            """Keep the frozen KL reference sampler on its own isolated ServiceClient.
+
+            Never share ``sampler_sc`` with ``kl_ref_client``: resetting ``sampler_sc`` during
+            rollout retries otherwise closes ``kl_ref_client``'s InternalClientHolder and
+            silently disables KL regularization on all subsequent steps.
+            """
+            nonlocal kl_ref_sc
+            with kl_ref_sc_lock:
+                if reset_session and kl_ref_sc is not None:
+                    close_tinker_client(kl_ref_sc)
+                    kl_ref_sc = None
+                if kl_ref_sc is None:
+                    kl_ref_sc = tinker.ServiceClient()
+                cur_kl_sc = kl_ref_sc
+            try:
+                if model_path and str(model_path).startswith('tinker://'):
+                    created = cur_kl_sc.create_sampling_client(model_path=str(model_path))
+                else:
+                    created = cur_kl_sc.create_sampling_client(base_model=args.base_model)
+                return await_tinker_future(created, timeout_s=float(timeout_s), op_name=op_name)
+            except Exception:
+                with kl_ref_sc_lock:
+                    if kl_ref_sc is cur_kl_sc:
+                        close_tinker_client(kl_ref_sc)
+                        kl_ref_sc = None
+                raise
 
         def _create_sampling_client_managed(
             model_path: str | None,
@@ -7464,7 +7545,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         if kl_coef > 0.0:
             kl_ref_sampler_path = str(getattr(args, 'kl_ref_sampler', None) or init_sampler_path)
             kl_ref_client = _retry_tinker_op(
-                lambda: _create_sampling_client_managed(
+                lambda: _create_kl_ref_client_managed(
                     kl_ref_sampler_path,
                     reset_session=False,
                     op_name='init_kl_ref_sampling_client',
@@ -7841,11 +7922,21 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
             kl_stats: dict[str, Any] = {'kl_coef': kl_coef, 'kl_tokens_scored': 0, 'mean_kl_to_ref': 0.0}
             if datums and kl_coef > 0.0 and kl_ref_client is not None:
-                kl_stats = apply_reference_kl_to_grpo_datums(
+                kl_stats, kl_ref_client = apply_reference_kl_with_recovery(
                     datums,
                     ref_client=kl_ref_client,
                     kl_coef=kl_coef,
                     timeout_s=min(90.0, train_timeout_s),
+                    recover_client_fn=lambda: _retry_tinker_op(
+                        lambda: _create_kl_ref_client_managed(
+                            kl_ref_sampler_path,
+                            reset_session=True,
+                            op_name='recover_kl_ref_sampling_client',
+                            timeout_s=min(120.0, train_timeout_s),
+                        ),
+                        timeout_s=min(120.0, train_timeout_s),
+                        op_name='recover_kl_ref_sampling_client',
+                    ),
                     tinker_mod=tinker,
                 )
 
@@ -8055,6 +8146,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             proxy.stop()
         if local_native_server is not None:
             local_native_server.stop()
+        close_tinker_client(kl_ref_sc)
         close_tinker_client(sampler_sc)
         close_tinker_client(sc)
         close_tinker_client(rc)
