@@ -1838,6 +1838,29 @@ export type ConsolidationReport = {
   packageCount: number;
 };
 
+export function isDuplicateGraduatedSkillBullet(existingBullet: string, candidateBullet: string): boolean {
+  const wordsOf = (s: string): string[] =>
+    s
+      .replace(/^-\s*\*\*\[[^\]]+\]\*\*\s*/, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 3);
+  const aList = wordsOf(existingBullet);
+  const bList = wordsOf(candidateBullet);
+  if (!aList.length || !bList.length) return false;
+  if (aList.length >= 5 && bList.length >= 5 && aList.slice(0, 5).join(' ') === bList.slice(0, 5).join(' ')) {
+    return true;
+  }
+  const a = new Set(aList);
+  const b = new Set(bList);
+  let inter = 0;
+  for (const w of a) if (b.has(w)) inter++;
+  const jaccard = inter / (a.size + b.size - inter);
+  const overlap = inter / Math.min(a.size, b.size);
+  return jaccard >= 0.55 || (Math.min(a.size, b.size) >= 6 && overlap >= 0.5);
+}
+
 /**
  * Periodic cleanup & compression ("sleep") pass for a living domain codebase.
  * Includes originating `taskIds` and `sourceGroups` on KB curation exports so exclusions apply cleanly.
@@ -1920,25 +1943,7 @@ export function consolidateDomainWorkspace(
       .sort((a, b) => b.observedLift * Math.log2(b.uses + 1) - a.observedLift * Math.log2(a.uses + 1))
       .slice(0, 6);
 
-    const tokenizeForSkillDedup = (s: string): Set<string> =>
-      new Set(
-        s
-          .replace(/^-\s*\*\*\[[^\]]+\]\*\*\s*/, '')
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, ' ')
-          .split(/\s+/)
-          .filter((w) => w.length >= 3),
-      );
-    const skillDuplicate = (a: Set<string>, b: Set<string>): boolean => {
-      if (!a.size || !b.size) return false;
-      let inter = 0;
-      for (const w of a) if (b.has(w)) inter++;
-      const jaccard = inter / (a.size + b.size - inter);
-      const overlap = inter / Math.min(a.size, b.size);
-      return jaccard >= 0.55 || (Math.min(a.size, b.size) >= 6 && overlap >= 0.6);
-    };
-
-    const bySkillPath = new Map<string, { label: string; items: ProjectKbEntry[]; existingTokens: Set<string>[] }>();
+    const bySkillPath = new Map<string, { label: string; items: ProjectKbEntry[]; existingBullets: string[] }>();
     for (const entry of toGraduate) {
       const pkgId = entry.scope.startsWith('pkg:') ? entry.scope.slice('pkg:'.length) : undefined;
       const destSkillPath = (pkgId && pkgSkillById.get(pkgId)) || target.skillPath;
@@ -1948,18 +1953,16 @@ export function consolidateDomainWorkspace(
       if (!bucket) {
         const existingBullets = existingSkill
           .split('\n')
-          .filter((line) => line.startsWith('- **[') || line.startsWith('- '))
-          .map(tokenizeForSkillDedup);
+          .filter((line) => line.startsWith('- **[') || line.startsWith('- '));
         bucket = {
           label: pkgId && pkgSkillById.has(pkgId) ? `pkg:${pkgId}` : target.name,
           items: [],
-          existingTokens: existingBullets,
+          existingBullets,
         };
         bySkillPath.set(destSkillPath, bucket);
       }
-      const candTokens = tokenizeForSkillDedup(entry.text);
-      if (bucket.existingTokens.some((prev) => skillDuplicate(prev, candTokens))) continue;
-      bucket.existingTokens.push(candTokens);
+      if (bucket.existingBullets.some((prev) => isDuplicateGraduatedSkillBullet(prev, entry.text))) continue;
+      bucket.existingBullets.push(entry.text);
       bucket.items.push(entry);
     }
 

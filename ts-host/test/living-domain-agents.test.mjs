@@ -43,6 +43,7 @@ import {
 import { entryMatchesMountedContext } from '../dist/memory/project-kb.js';
 import {
   checkLessonGraduationHygiene,
+  isDuplicateGraduatedSkillBullet,
   salvageRejectedArchitectRuns,
   validateDomainTypeScriptSource,
 } from '../dist/evolution/index.js';
@@ -1637,6 +1638,16 @@ test('validateDomainTypeScriptSource and evolve promote reject syntax-broken and
     'When testing concurrent I/O in Python, spawn one worker thread per independent task and join all workers before measuring elapsed wall-clock time.',
   );
   assert.equal(rGeneral.ok, true);
+
+  // Paraphrased duplicate bullets sharing a task prefix or >=50% content overlap are deduplicated
+  const existingMathBullet =
+    '- **[pkg:data-spreadsheet-finance | lift=0.25]** Math/quantitative reasoning task: read problem.md, verify the derivation with a quick Python script, then write ONLY the final simplified answer to answer.txt.';
+  const paraphrasedMathBullet =
+    'Math/quantitative reasoning task: read problem.md, write a quick Python verification script to double-check your derivation/edge cases, then write ONLY the final simplified answer (number, fraction, or exact expression) to answer.txt. Do not write report.json.';
+  const distinctFinanceBullet =
+    'Convert native currency amounts using fx_rates.csv before summing department totals and round only at the final line item.';
+  assert.equal(isDuplicateGraduatedSkillBullet(existingMathBullet, paraphrasedMathBullet), true);
+  assert.equal(isDuplicateGraduatedSkillBullet(existingMathBullet, distinctFinanceBullet), false);
 
   // End-to-end: natlang evolve promote refuses to promote a syntax-broken .ts helper
   const workDir = mkdtempSync(join(tmpdir(), 'natlang-promote-ts-guard-'));

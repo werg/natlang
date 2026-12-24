@@ -21,6 +21,7 @@ export {
   collectPackageExportedHelpers,
   consolidateDomainWorkspace,
   createTaskEnvironment,
+  isDuplicateGraduatedSkillBullet,
   normalizeVerifierCommand,
   preflightDomainTask,
   runArchitecturalConsolidation,
