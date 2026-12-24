@@ -140,10 +140,101 @@ def test_tinker_build_grpo_datums_prompt_mean_invariance_no_std_div_and_opsd_saf
     # Verify tinker_rl_loop CLI flag default is True and --no-prompt-mean-loss opts out cleanly.
     args_default = trl.parse_args(['--work', '/tmp/rl_pm_test'])
     assert args_default.prompt_mean_loss is True
+    assert args_default.episode_mean_loss is True
     assert args_default.retire_saturated_after == 2
-    args_optout = trl.parse_args(['--work', '/tmp/rl_pm_test', '--no-prompt-mean-loss', '--retire-saturated-after', '0'])
+    args_optout = trl.parse_args(['--work', '/tmp/rl_pm_test', '--no-prompt-mean-loss', '--no-episode-mean-loss', '--retire-saturated-after', '0'])
     assert args_optout.prompt_mean_loss is False
+    assert args_optout.episode_mean_loss is False
     assert args_optout.retire_saturated_after == 0
+
+
+def test_tinker_build_grpo_datums_episode_mean_eliminates_within_group_length_bias():
+    # Mixed group where one passing rollout is 6x longer than another passing rollout
+    # and the two failures have different lengths too.
+    rollouts = []
+    specs = [
+        ('ep_pass_crisp', 1.0, True, 2),    # 10 completion tokens
+        ('ep_pass_bloat', 1.0, True, 12),   # 60 completion tokens (6x longer!)
+        ('ep_fail_short', 0.0, False, 3),   # 15 completion tokens
+        ('ep_fail_long', 0.0, False, 7),    # 35 completion tokens
+    ]
+    for ep_name, rew, passed, n_turns in specs:
+        for t in range(n_turns):
+            rollouts.append({
+                'task_id': 'task_skew',
+                'group_id': 'g1',
+                'episode_id': ep_name,
+                'prompt_ids': [1, 2, 10 + t],
+                'completion_ids': [20, 21, 22, 23, 24],
+                'sampling_logprobs': [-0.2] * 5,
+                'reward': rew,
+                'passed': passed,
+            })
+
+    datums, stats = tn.build_grpo_datums(
+        rollouts,
+        loss_fn='gspo',
+        rl_think_weight=1.0,
+        merge_prefix_chains=False,
+        prompt_mean_loss=True,
+        episode_mean_loss=True,
+    )
+    assert stats['episode_mean_loss'] is True
+    assert stats['prompt_mean_token_weight_mean'] == pytest.approx(1.0, rel=1e-6)
+
+    # Sum token advantages per episode: crisp pass (2 turns) and bloated pass (12 turns)
+    # MUST receive exact equal total positive gradient mass, and total group sum MUST be 0.0!
+    idx = 0
+    ep_adv_sums = {}
+    for ep_name, _rew, _passed, n_turns in specs:
+        ep_adv_sums[ep_name] = sum(
+            float(d.loss_fn_inputs['advantages'].to_torch().sum())
+            for d in datums[idx:idx + n_turns]
+        )
+        idx += n_turns
+
+    assert ep_adv_sums['ep_pass_crisp'] > 0.0
+    assert ep_adv_sums['ep_pass_crisp'] == pytest.approx(ep_adv_sums['ep_pass_bloat'], rel=1e-5)
+    assert ep_adv_sums['ep_fail_short'] == pytest.approx(ep_adv_sums['ep_fail_long'], rel=1e-5)
+    assert sum(ep_adv_sums.values()) == pytest.approx(0.0, abs=1e-4)
+
+    # Extreme micro-episode outlier (1 token vs 200 tokens) must respect episode_mean_max_scale cap.
+    outlier_rollouts = [
+        {
+            'task_id': 'task_out',
+            'group_id': 'g2',
+            'episode_id': 'ep_tiny',
+            'prompt_ids': [1, 2],
+            'completion_ids': [10],
+            'sampling_logprobs': [-0.1],
+            'reward': 1.0,
+            'passed': True,
+        },
+        {
+            'task_id': 'task_out',
+            'group_id': 'g2',
+            'episode_id': 'ep_huge',
+            'prompt_ids': [1, 2],
+            'completion_ids': [11] * 200,
+            'sampling_logprobs': [-0.1] * 200,
+            'reward': 0.0,
+            'passed': False,
+        },
+    ]
+    out_datums, out_stats = tn.build_grpo_datums(
+        outlier_rollouts,
+        loss_fn='gspo',
+        rl_think_weight=1.0,
+        merge_prefix_chains=False,
+        prompt_mean_loss=True,
+        episode_mean_loss=True,
+        episode_mean_max_scale=8.0,
+    )
+    assert len(out_datums) == 2
+    tiny_tok_adv = float(out_datums[0].loss_fn_inputs['advantages'].to_torch()[-1])
+    # Without cap, raw scale would be ~100.5x (+50.25); with cap=8.0, bounded well under +10!
+    assert 0.0 < tiny_tok_adv < 10.0
+    assert out_stats['episode_mean_max_scale_applied'] <= 16.0
 
 
 def test_local_grpo_loss_scales_prompt_mean_invariance():

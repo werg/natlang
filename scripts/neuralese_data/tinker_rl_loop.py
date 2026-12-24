@@ -6884,6 +6884,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--prompt-mean-loss', action=argparse.BooleanOptionalAction, default=True,
                    help='INTELLECT-4 / Dr. GRPO prompt-mean 1/T_g weighting normalized to batch mean 1.0 and '
                         'centered r_i - mean(r_g) without std-dev division (default: on; --no-prompt-mean-loss opts out)')
+    p.add_argument('--episode-mean-loss', action=argparse.BooleanOptionalAction, default=True,
+                   help='Per-episode 1/T_e token normalization within each GRPO group so long rambling rollouts '
+                        'cannot dominate concise rollouts or inject positive length drift (default: on; '
+                        '--no-episode-mean-loss opts out)')
     p.add_argument('--retire-saturated-after', type=int, default=rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER,
                    help=f'Auto-retire a task_id after N consecutive 100%% all-pass draws so rollout compute stays '
                         f'focused on the learning frontier (default {rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER}; 0 disables)')
@@ -7574,6 +7578,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     k: scheduler.remaining_draws(k) for k in sorted(scheduler.active_mix)
                 },
                 'prompt_mean_loss': bool(getattr(args, 'prompt_mean_loss', True)),
+                'episode_mean_loss': bool(getattr(args, 'episode_mean_loss', True)),
                 'retire_saturated_after': int(getattr(args, 'retire_saturated_after', rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER)),
                 'retired_saturated_count': scheduler.retired_saturated_count(),
                 'retired_saturated_tasks': sorted(scheduler.retired_saturated_tasks),
@@ -7830,6 +7835,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 tokenizer=tokenizer,
                 merge_prefix_chains=bool(getattr(args, 'merge_prefix_chains', True)),
                 prompt_mean_loss=bool(getattr(args, 'prompt_mean_loss', True)),
+                episode_mean_loss=bool(getattr(args, 'episode_mean_loss', True)),
                 tinker_mod=tinker,
             )
 
@@ -7985,6 +7991,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'updated': updated,
                 'loss_fn': args.loss_fn,
                 'prompt_mean_loss': bool(getattr(args, 'prompt_mean_loss', True)),
+                'episode_mean_loss': bool(getattr(args, 'episode_mean_loss', True)),
+                'episode_mean_max_scale_applied': float(stats.get('episode_mean_max_scale_applied', 1.0)),
                 'rl_think_weight': float(args.rl_think_weight),
                 'retired_saturated_total': scheduler.retired_saturated_count(),
                 'newly_retired_tasks': list(outcome_sched_summary.get('newly_retired_tasks') or []),

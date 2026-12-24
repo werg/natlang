@@ -693,6 +693,8 @@ def build_grpo_datums(
     think_close_id: int | None = None,
     merge_prefix_chains: bool = True,
     prompt_mean_loss: bool = False,
+    episode_mean_loss: bool | None = None,
+    episode_mean_max_scale: float = 8.0,
     tinker_mod: Any | None = None,
 ) -> tuple[list[Any], dict[str, int | float]]:
     """Group rollouts by ``(task_id, group_id)``, compute group-normalized advantages, and emit Tinker RL ``Datum``s.
@@ -702,6 +704,10 @@ def build_grpo_datums(
     centered ``r_i - mean(r_g)`` without std-dev division and each active prompt group ``g`` with ``T_g`` trained
     completion tokens is weighted by ``1 / T_g`` normalized to batch token-weighted mean ``1.0`` (``T_total / (G * T_g)``)
     so every prompt group contributes equal gradient mass regardless of trajectory length while preserving LR scale.
+    When ``episode_mean_loss`` is enabled (default ``True`` whenever ``prompt_mean_loss=True``), each active episode
+    within a group is additionally weighted by ``(T_g / K_g) / T_e`` (capped above by ``episode_mean_max_scale`` and
+    renormalized to preserve ``T_g``) so long rambling passes cannot dominate crisp concise passes within the same
+    group and within-group net advantage sum stays zero-bias.
     When ``prompt_mean_loss=False``, advantages divide by ``max(std_r, min_std, adv_eps)`` (default ``min_std=0.25``).
     In both modes, groups with ``max(r) - min(r) < min_reward_spread`` (default ``1e-4``) or all-pass groups with spread
     ``< all_pass_min_spread`` (default ``0.05``) are skipped so tiny token/call/floating jitter cannot be amplified.
@@ -720,6 +726,10 @@ def build_grpo_datums(
         raise ValueError(f'min_reward_spread must be finite and >= 0, got {min_reward_spread!r}')
     if not math.isfinite(eff_all_pass_spread) or eff_all_pass_spread < 0.0:
         raise ValueError(f'all_pass_min_spread must be finite and >= 0, got {all_pass_min_spread!r}')
+    use_ep_mean = bool(prompt_mean_loss) if episode_mean_loss is None else bool(episode_mean_loss)
+    max_ep_scale = float(episode_mean_max_scale)
+    if not math.isfinite(max_ep_scale) or max_ep_scale < 1.0:
+        raise ValueError(f'episode_mean_max_scale must be finite and >= 1.0, got {episode_mean_max_scale!r}')
     if tinker_mod is None:
         import tinker as tinker_mod
 
@@ -742,6 +752,8 @@ def build_grpo_datums(
         'min_std': eff_min_std,
         'rl_think_weight': float(w_think),
         'prompt_mean_loss': bool(prompt_mean_loss),
+        'episode_mean_loss': use_ep_mean,
+        'episode_mean_max_scale_applied': 1.0,
         'prompt_mean_token_weight_mean': 0.0,
         'think_tokens': 0,
         'post_think_tokens': 0,
@@ -909,6 +921,36 @@ def build_grpo_datums(
             from natlang_neuralese.rl.workflow_rubric import compute_split_joint_credit_weights
             for key, (sup, exe) in role_mass.items():
                 role_weights[key] = compute_split_joint_credit_weights([sup], [exe], target_supervisor_share=joint_supervisor_share)
+        # Per-episode token normalization within the group: give every episode equal gradient mass
+        # regardless of how many completion tokens or turns it consumed, preventing rambling passes
+        # from dominating concise passes and keeping within-group net advantage sum zero-biased.
+        ep_unit_scale: dict[tuple[Any, ...], float] = {}
+        if use_ep_mean:
+            unit_tokens: dict[tuple[Any, ...], int] = defaultdict(int)
+            for ekey, x in zip(item_keys, items):
+                is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
+                if (is_exec_case and not exec_valid) or ((not is_exec_case) and not ep_valid):
+                    continue
+                ukey: tuple[Any, ...] = (
+                    ('exec', ekey, str(x['executor_case_id'])) if is_exec_case else ('ep', ekey)
+                )
+                unit_tokens[ukey] += len(x['completion_ids'])
+            if len(unit_tokens) >= 2:
+                group_tot = float(sum(unit_tokens.values()))
+                mean_u = group_tot / float(len(unit_tokens))
+                raw_scales = {
+                    ukey: min(max_ep_scale, mean_u / float(toks))
+                    for ukey, toks in unit_tokens.items()
+                    if toks > 0
+                }
+                weighted_tot = sum(float(unit_tokens[ukey]) * sc for ukey, sc in raw_scales.items())
+                renorm_u = (group_tot / weighted_tot) if weighted_tot > 0.0 else 1.0
+                for ukey, sc in raw_scales.items():
+                    final_sc = sc * renorm_u
+                    ep_unit_scale[ukey] = final_sc
+                    if final_sc > float(stats['episode_mean_max_scale_applied']):
+                        stats['episode_mean_max_scale_applied'] = round(final_sc, 4)
+
         pending_chains: list[dict[str, Any]] = []
         for ekey, x, tmask in zip(item_keys, items, item_masks):
             is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
@@ -916,10 +958,12 @@ def build_grpo_datums(
                 if not exec_valid:
                     continue
                 adv = (x['reward'] - exec_mean) / exec_denom
+                ukey = ('exec', ekey, str(x['executor_case_id']))
             else:
                 if not ep_valid:
                     continue
                 adv = (x['reward'] - ep_mean) / ep_denom
+                ukey = ('ep', ekey)
             # Never reinforce a zero-reward failed attempt with positive advantage (e.g. when a zero-pass
             # group contains negative penalties such as critical_failure or budget_exhaustion_penalty).
             # Counterfactual-lift safe no-op SKIP (reward=0.0 vs -0.5 timeout) is deliberately exempt.
@@ -930,6 +974,8 @@ def build_grpo_datums(
                 and x.get('rubric_kind') != 'counterfactual_lift'
             ):
                 adv = 0.0
+            if ukey in ep_unit_scale:
+                adv *= ep_unit_scale[ukey]
             if x['joint_role'] in roles and ekey in role_weights:
                 adv *= role_weights[ekey][roles[x['joint_role']]]
             if w_think < 1.0 and tmask is not None and ekey in ep_renorm:

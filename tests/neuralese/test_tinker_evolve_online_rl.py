@@ -1545,9 +1545,13 @@ def test_scheduler_max_epochs_caps_cognitive_contrasts_and_resets_visits_on_load
     assert sched.task_visits['cognitive_contrasts'] == {}
 
 
-def test_evolve_architect_keeps_neuralese_active_and_architect_turns_trainable_with_populated_hint_bank(tmp_path: Path):
+def test_evolve_architect_keeps_neuralese_active_and_architect_turns_trainable_with_populated_hint_bank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     from tml_renderers import chat as tr_chat, tinker as tr_tinker
     from tml_renderers.renderers import Inkling2
+
+    monkeypatch.setattr(trl, '_probe_native_state_endpoint_alive', lambda *_a, **_kw: True)
 
     domain_dir = tmp_path / 'domain'
     (domain_dir / '.natlang').mkdir(parents=True)
