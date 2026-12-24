@@ -1734,3 +1734,83 @@ test('evolve promote and compactLessons normalize domain:domain-* scopes using d
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('createNatlangDomainArchitect accepts object-style kb.remove({ recordId }) and kb.list({ pkg }) without TypeError', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'natlang-arch-kb-obj-'));
+  const domainCopy = join(workDir, 'domain');
+  const repoDir = join(workDir, 'repo');
+  cpSync(SWE_DOMAIN_ROOT, domainCopy, { recursive: true });
+  rmSync(join(domainCopy, '.natlang', 'kb'), { recursive: true, force: true });
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, 'app.py'), 'def add(a, b): return a + b\n', 'utf8');
+
+  try {
+    const added = openProjectKb(domainCopy).curate({
+      action: 'ADD_NEW',
+      scope: 'pkg:lang-python',
+      kind: 'repair',
+      text: 'Outdated misleading note that should be retired by the architect.',
+      taskIds: ['seed-task'],
+    });
+    assert.ok(added.recordId);
+
+    const env = {
+      asNatlangService: () => ({
+        listFiles: async () => ['app.py'],
+        readFile: async () => 'def add(a, b): return a + b\n',
+        exists: async (p) => p === 'app.py',
+      }),
+    };
+    const bundle = mountDomainPackages(domainCopy, ['lang-python'], { domain: 'software-engineering' });
+    let stepCalls = 0;
+    const architect = createNatlangDomainArchitect({
+      modelId: 'mock-arch-kb-obj',
+      driver: async () => {
+        stepCalls += 1;
+        return {
+          calls: [
+            [
+              'eval',
+              {
+                code: `const listed = await kb.list({ pkg: 'lang-python' });
+const rem = await kb.remove({ recordId: '${added.recordId}' });
+const added2 = await kb.add({ scope: 'pkg:lang-python', kind: 'repair', lesson: 'Run pytest directly to verify Python edits before returning.' });
+return { actionKind: 'shared_package_edit', decisionSummary: 'removed=' + rem.removed + ' listed=' + Array.isArray(listed) + ' added=' + Boolean(added2.recordId) };`,
+                finish: true,
+              },
+            ],
+          ],
+          prompt_tokens: 20,
+          completion_tokens: 25,
+        };
+      },
+    });
+
+    const res = await architect({
+      task: {
+        id: 'arch-kb-obj-1',
+        domain: 'software-engineering',
+        split: 'train',
+        prompt: 'Fix pytest failure in app.py',
+        tags: ['python'],
+        verify: async () => ({ passed: false, score: 0, summary: 'pytest failed' }),
+      },
+      env,
+      bundle,
+      candidateDomainRoot: domainCopy,
+      initialRun: { modelId: 'mock', turns: 2, tokens: 100, appliedKbIds: [added.recordId] },
+      initialVerification: { passed: false, score: 0, summary: 'pytest failed' },
+      round: 1,
+    });
+
+    assert.equal(stepCalls, 1);
+    assert.match(res.decisionSummary, /removed=true/);
+    assert.match(res.decisionSummary, /listed=true/);
+    assert.match(res.decisionSummary, /added=true/);
+    const remaining = openProjectKb(domainCopy).list();
+    assert.ok(!remaining.some((e) => e.recordId === added.recordId), 'old record must be retired');
+    assert.ok(remaining.some((e) => e.text.includes('Run pytest directly')), 'new lesson must be persisted');
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

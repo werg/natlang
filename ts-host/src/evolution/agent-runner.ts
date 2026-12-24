@@ -745,7 +745,7 @@ You are the Architect growing a modular, NatLang-native living domain codebase f
    - **\`SKILL.md\` (hard cap 4,500 chars):** Edit ONLY for truly universal cross-task mechanics; never bloat \`SKILL.md\` or hardcode task-specific paths.
 3. If \`previousRoundFeedback\` reports a sanity regression after editing \`SKILL.md\`, revert the \`SKILL.md\` edit and isolate the fix inside a crisp \`.ts\` helper, a tightly-tagged sub-package, or a scoped \`kb.add\` lesson. If it reports a failed retry, inspect the student's latest workspace with \`workspace\` and sharpen the exact missing detail.
 4. Keep every helper, procedure, and lesson general, concise, and directly executable for a small 1.7B model.
-5. Return \`{ actionKind, decisionSummary }\` summarizing the architectural improvement.
+5. You MUST actually persist your edit via \`kb.add(...)\`, \`kb.remove(...)\`, \`domainFs.writeFile(...)\`, or \`domainFs.scaffoldPackage(...)\` BEFORE calling \`return_result\` (merely describing a fix in \`decisionSummary\` writes nothing and rejects the round). Return \`{ actionKind, decisionSummary }\` summarizing the concrete improvement you wrote.
 `;
 
 const CONSOLIDATOR_NL_SOURCE = `---
@@ -2023,29 +2023,64 @@ export function createNatlangDomainArchitect(
 
     const candidateMemory = openUnifiedMemory(candidateDomainRoot);
     const kbTargetMemory = (pkg?: string) => candidateMemory.forSubRoot(kbTargetRoot(pkg));
+    const normalizePkgArg = (arg?: string | { pkg?: string; package?: string }): string | undefined => {
+      if (typeof arg === 'string') return arg.trim() || undefined;
+      if (arg && typeof arg === 'object') {
+        const raw = arg.pkg ?? arg.package;
+        return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+      }
+      return undefined;
+    };
+    const normalizeRemoveArgs = (
+      recordIdOrReq: string | { recordId?: string; id?: string; pkg?: string; package?: string },
+      pkg?: string,
+    ): { recordId: string; pkg?: string } => {
+      if (typeof recordIdOrReq === 'string') {
+        const id = recordIdOrReq.trim();
+        if (!id) throw new Error('kb.remove requires a non-empty recordId string.');
+        return { recordId: id, pkg: normalizePkgArg(pkg) };
+      }
+      if (recordIdOrReq && typeof recordIdOrReq === 'object') {
+        const rawId = recordIdOrReq.recordId ?? recordIdOrReq.id;
+        const id = typeof rawId === 'string' ? rawId.trim() : '';
+        if (!id) throw new Error('kb.remove({ recordId }) requires a non-empty string recordId.');
+        return { recordId: id, pkg: normalizePkgArg(pkg) ?? normalizePkgArg(recordIdOrReq) };
+      }
+      throw new Error('kb.remove expects a recordId string or { recordId, pkg? } object.');
+    };
 
     const kb = {
-      list: (pkg?: string) => kbTargetMemory(pkg).listLessons(),
-      remove: (recordId: string, pkg?: string) => kbTargetMemory(pkg).retireLesson(recordId),
+      list: (pkg?: string | { pkg?: string; package?: string }) => kbTargetMemory(normalizePkgArg(pkg)).listLessons(),
+      remove: (
+        recordIdOrReq: string | { recordId?: string; id?: string; pkg?: string; package?: string },
+        pkg?: string,
+      ) => {
+        const norm = normalizeRemoveArgs(recordIdOrReq, pkg);
+        return kbTargetMemory(norm.pkg).retireLesson(norm.recordId);
+      },
       add: (req: {
         scope?: string;
-        text: string;
+        text?: string;
+        lesson?: string;
+        content?: string;
         kind?: 'success' | 'repair' | 'doc' | 'guidance';
         pkg?: string;
+        package?: string;
         action?: 'ADD_NEW' | 'REPLACE' | 'MERGE';
         targetRecordId?: string;
       }) => {
-        const text = String(req.text ?? '').trim();
+        const pkgName = normalizePkgArg(req);
+        const text = String(req.text ?? req.lesson ?? req.content ?? '').trim();
         if (text.length > MAX_KB_ENTRY_CHARS) {
           throw new Error(
             `KB entry is ${text.length} chars (max ${MAX_KB_ENTRY_CHARS}); keep each lesson concise (~250-550 chars) and dense with exact tool/topic keywords.`,
           );
         }
-        const scopeRaw = req.scope ?? (req.pkg ? `pkg:${req.pkg}` : `domain:${task.domain}`);
+        const scopeRaw = req.scope ?? (pkgName ? `pkg:${pkgName}` : `domain:${task.domain}`);
         if (!isExperienceScope(scopeRaw)) {
           throw new Error(`Invalid KB scope "${scopeRaw}".`);
         }
-        const memory = kbTargetMemory(req.pkg);
+        const memory = kbTargetMemory(pkgName);
         const res = memory.addLesson({
           action: req.action ?? 'ADD_NEW',
           ...(req.targetRecordId ? { targetRecordId: req.targetRecordId } : {}),
@@ -2242,25 +2277,60 @@ export function createNatlangDomainConsolidator(
 
     const candidateMemory = openUnifiedMemory(candidateDomainRoot);
     const kbTargetMemory = (pkg?: string) => candidateMemory.forSubRoot(kbTargetRoot(pkg));
+    const normalizePkgArg = (arg?: string | { pkg?: string; package?: string }): string | undefined => {
+      if (typeof arg === 'string') return arg.trim() || undefined;
+      if (arg && typeof arg === 'object') {
+        const raw = arg.pkg ?? arg.package;
+        return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+      }
+      return undefined;
+    };
+    const normalizeRemoveArgs = (
+      recordIdOrReq: string | { recordId?: string; id?: string; pkg?: string; package?: string },
+      pkg?: string,
+    ): { recordId: string; pkg?: string } => {
+      if (typeof recordIdOrReq === 'string') {
+        const id = recordIdOrReq.trim();
+        if (!id) throw new Error('kb.remove requires a non-empty recordId string.');
+        return { recordId: id, pkg: normalizePkgArg(pkg) };
+      }
+      if (recordIdOrReq && typeof recordIdOrReq === 'object') {
+        const rawId = recordIdOrReq.recordId ?? recordIdOrReq.id;
+        const id = typeof rawId === 'string' ? rawId.trim() : '';
+        if (!id) throw new Error('kb.remove({ recordId }) requires a non-empty string recordId.');
+        return { recordId: id, pkg: normalizePkgArg(pkg) ?? normalizePkgArg(recordIdOrReq) };
+      }
+      throw new Error('kb.remove expects a recordId string or { recordId, pkg? } object.');
+    };
 
     const kb = {
-      list: (pkg?: string) => kbTargetMemory(pkg).listLessons(),
-      remove: (recordId: string, pkg?: string) => kbTargetMemory(pkg).retireLesson(recordId),
+      list: (pkg?: string | { pkg?: string; package?: string }) => kbTargetMemory(normalizePkgArg(pkg)).listLessons(),
+      remove: (
+        recordIdOrReq: string | { recordId?: string; id?: string; pkg?: string; package?: string },
+        pkg?: string,
+      ) => {
+        const norm = normalizeRemoveArgs(recordIdOrReq, pkg);
+        return kbTargetMemory(norm.pkg).retireLesson(norm.recordId);
+      },
       add: (req: {
         scope?: string;
-        text: string;
+        text?: string;
+        lesson?: string;
+        content?: string;
         kind?: 'success' | 'repair' | 'doc' | 'guidance';
         pkg?: string;
+        package?: string;
         action?: 'ADD_NEW' | 'REPLACE' | 'MERGE';
         targetRecordId?: string;
       }) => {
-        const text = String(req.text ?? '').trim();
+        const pkgName = normalizePkgArg(req);
+        const text = String(req.text ?? req.lesson ?? req.content ?? '').trim();
         if (text.length > MAX_KB_ENTRY_CHARS) {
           throw new Error(`KB entry is ${text.length} chars (max ${MAX_KB_ENTRY_CHARS}).`);
         }
-        const scopeRaw = req.scope ?? (req.pkg ? `pkg:${req.pkg}` : `domain:${domain}`);
+        const scopeRaw = req.scope ?? (pkgName ? `pkg:${pkgName}` : `domain:${domain}`);
         if (!isExperienceScope(scopeRaw)) throw new Error(`Invalid KB scope "${scopeRaw}".`);
-        return kbTargetMemory(req.pkg).addLesson({
+        return kbTargetMemory(pkgName).addLesson({
           action: req.action ?? 'ADD_NEW',
           ...(req.targetRecordId ? { targetRecordId: req.targetRecordId } : {}),
           scope: scopeRaw as ExperienceScope,

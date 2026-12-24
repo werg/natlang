@@ -377,7 +377,7 @@ export class UnifiedMemoryFacade {
     recordId: string,
     options: { siteId?: string; scope?: ExperienceScope; modelIdentity?: string } = {},
   ): DurableSupportRecord | null {
-    if (!this.jitStore || !recordId.trim()) return null;
+    if (!this.jitStore || typeof recordId !== 'string' || !recordId.trim()) return null;
     const explicitModel = options.modelIdentity?.trim() ?? this.modelIdentity;
     const candidateSiteIds = new Set<string>();
     if (options.siteId?.trim()) candidateSiteIds.add(options.siteId.trim());
@@ -542,10 +542,14 @@ export class UnifiedMemoryFacade {
    * and invalidate any stale compiled-site artifacts tied to that lesson's scope.
    */
   retireLesson(recordId: string, options: UnifiedRetireLessonOptions = {}): UnifiedRetireLessonResult {
-    const existing = this.projectKb.list().find((e) => e.recordId === recordId);
+    const cleanId = typeof recordId === 'string' ? recordId.trim() : '';
+    if (!cleanId) {
+      return { ...this.projectKb.remove(''), retractedFromJit: false, invalidatedArtifacts: [] };
+    }
+    const existing = this.projectKb.list().find((e) => e.recordId === cleanId);
     const scope = options.scope ?? existing?.scope;
-    const removedRes = this.projectKb.remove(recordId);
-    const retracted = this.retractLessonFromJit(recordId, {
+    const removedRes = this.projectKb.remove(cleanId);
+    const retracted = this.retractLessonFromJit(cleanId, {
       scope,
       siteId: options.siteId,
       modelIdentity: options.modelIdentity,
