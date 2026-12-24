@@ -562,16 +562,21 @@ export function checkLessonGraduationHygiene(
   if (/(?:;\s*){4,}/.test(trimmed) || /\bfor\s+[\w_]+\s+in\s+range\s*\(/.test(trimmed) || /\bself\.[A-Za-z_]\w*\s*=/.test(trimmed)) {
     return { ok: false, reason: 'contains inline task solution code snippet' };
   }
-  // 2. Reject hardcoded task-specific workspace/output/solution paths and single-task fixture spoilers
-  if (/\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/app\/solution\.\w+|\/app\/prompt\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-/.test(trimmed)) {
+  // 2. Reject hardcoded task-specific workspace/output/solution paths, benchmark task IDs, and single-task fixture spoilers
+  if (
+    /\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/app\/solution\.\w+|\/app\/prompt\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-|\/workspace\/[A-Za-z0-9._-]+/.test(
+      trimmed,
+    )
+  ) {
     return { ok: false, reason: 'contains hardcoded task-specific path' };
   }
   if (
+    /\bOpenThoughts-Agent\b|\btask_\d{3,}\b|\bNo other files modified\b/i.test(trimmed) ||
     /\bprint\s+"[^"]+"\s+and\s+"[^"]+"/i.test(trimmed) ||
     /\bTest\s*1\b[\s\S]{0,160}\bTest\s*2\b/i.test(trimmed) ||
     /\b[a-z0-9_]+\.py\b[\s\S]{0,160}\btime\.sleep\s*\(/i.test(trimmed)
   ) {
-    return { ok: false, reason: 'contains single-task hardcoded print contract or test fixture' };
+    return { ok: false, reason: 'contains single-task hardcoded print contract, task ID, or test fixture' };
   }
   // 3. Reject calls to unverified non-existent camelCase helper functions not in package exports
   if (exportedHelpers) {

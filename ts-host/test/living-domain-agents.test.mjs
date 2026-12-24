@@ -1634,6 +1634,10 @@ test('validateDomainTypeScriptSource and evolve promote reject syntax-broken and
     'Python threading io_bound.py race condition GIL demo: 5 tasks x time.sleep(0.1). Print "Sequential time:" and "Threaded time:".',
   );
   assert.equal(rSpoiler.ok, false);
+  const rWorkspaceTaskSpoiler = checkLessonGraduationHygiene(
+    'Terminal automation task (OpenThoughts-Agent-v1-RL task_5256): Created /workspace/word.txt containing a single y. No other files modified.',
+  );
+  assert.equal(rWorkspaceTaskSpoiler.ok, false);
   const rGeneral = checkLessonGraduationHygiene(
     'When testing concurrent I/O in Python, spawn one worker thread per independent task and join all workers before measuring elapsed wall-clock time.',
   );
