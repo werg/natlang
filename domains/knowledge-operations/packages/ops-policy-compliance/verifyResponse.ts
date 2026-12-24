@@ -13,8 +13,13 @@ export function verifyResponse(draft: string, constraints: {
   forbiddenPunctuation?: string[];
   startEndWord?: string;
   sections?: number;
+  bulletCount?: number;
   minAllCapsWords?: number;
   endWord?: string;
+  titleMarker?: boolean;
+  firstWord?: string;
+  paragraphs?: number;
+  paragraphStartWord?: { index: number; word: string };
 }): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   const text = draft;
@@ -43,24 +48,44 @@ export function verifyResponse(draft: string, constraints: {
   if (constraints.forbiddenPunctuation) for (const p of constraints.forbiddenPunctuation) {
     if (text.includes(p)) errors.push("forbidden punctuation present: " + p);
   }
+  if (constraints.bulletCount !== undefined) {
+    const bullets = text.split(/\n/).filter(l => /^\s*[*\-]\s+/.test(l));
+    if (bullets.length !== constraints.bulletCount) errors.push("need exactly " + constraints.bulletCount + " bullet points (lines starting with * or -), got " + bullets.length);
+  }
   if (constraints.sections !== undefined) {
     const secs = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
-    if (secs.length !== constraints.sections) errors.push('need exactly ' + constraints.sections + ' sections (blank-line separated), got ' + secs.length);
+    if (secs.length !== constraints.sections) errors.push("need exactly " + constraints.sections + " sections (blank-line separated), got " + secs.length);
   }
   if (constraints.minAllCapsWords !== undefined) {
     const caps = text.split(/\s+/).filter(w => /[A-Z]/.test(w) && w === w.toUpperCase());
-    if (caps.length < constraints.minAllCapsWords) errors.push('need >= ' + constraints.minAllCapsWords + ' all-caps words, got ' + caps.length);
+    if (caps.length < constraints.minAllCapsWords) errors.push("need >= " + constraints.minAllCapsWords + " all-caps words, got " + caps.length);
   }
   if (constraints.endWord !== undefined) {
     const words = text.trim().split(/\s+/).filter(Boolean);
-    const last = words[words.length - 1] ? words[words.length - 1].replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
-    if (last !== constraints.endWord.toUpperCase()) errors.push('response must end with: ' + constraints.endWord);
+    const last = words[words.length - 1] ? words[words.length - 1].replace(/[^A-Za-z0-9]/g, "").toUpperCase() : "";
+    if (last !== constraints.endWord.toUpperCase()) errors.push("response must end with: " + constraints.endWord);
   }
   if (constraints.startEndWord !== undefined) {
     const words = text.trim().split(/\s+/).filter(Boolean);
-    const first = words[0] ? words[0].replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
-    const last = words[words.length - 1] ? words[words.length - 1].replace(/[^A-Za-z0-9]/g, '').toUpperCase() : '';
-    if (first !== constraints.startEndWord.toUpperCase() || last !== constraints.startEndWord.toUpperCase()) errors.push('response must start and end with the same word: ' + constraints.startEndWord);
+    const first = words[0] ? words[0].replace(/[^A-Za-z0-9]/g, "").toUpperCase() : "";
+    const last = words[words.length - 1] ? words[words.length - 1].replace(/[^A-Za-z0-9]/g, "").toUpperCase() : "";
+    if (first !== constraints.startEndWord.toUpperCase() || last !== constraints.startEndWord.toUpperCase()) errors.push("response must start and end with the same word: " + constraints.startEndWord);
+  }
+  if (constraints.titleMarker && !/<<[^>]+>>/.test(text)) errors.push("missing <<title>> marker");
+  if (constraints.firstWord !== undefined) {
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    const first = words[0] ? words[0].replace(/[^A-Za-z0-9]/g, "").toLowerCase() : "";
+    if (first !== constraints.firstWord.toLowerCase()) errors.push("response must start with: " + constraints.firstWord);
+  }
+  if (constraints.paragraphs !== undefined) {
+    const paras = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
+    if (paras.length !== constraints.paragraphs) errors.push("need exactly " + constraints.paragraphs + " paragraphs (blank-line separated), got " + paras.length);
+  }
+  if (constraints.paragraphStartWord !== undefined) {
+    const paras = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
+    const p = paras[constraints.paragraphStartWord.index - 1];
+    const first = p ? (p.split(/\s+/).filter(Boolean)[0] || "").replace(/[^A-Za-z0-9]/g, "").toLowerCase() : "";
+    if (first !== constraints.paragraphStartWord.word.toLowerCase()) errors.push("paragraph " + constraints.paragraphStartWord.index + " must start with: " + constraints.paragraphStartWord.word);
   }
   return { ok: errors.length === 0, errors };
 }
