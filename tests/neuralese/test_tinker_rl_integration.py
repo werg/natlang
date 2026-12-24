@@ -451,6 +451,46 @@ def test_build_opsd_twin_ce_datums_filters_bloated_twins_and_caps_per_twin():
     assert 'CONCISE' in decoded[0]
 
 
+def test_apply_reference_kl_to_grpo_datums_shapes_only_completion_tokens_and_logs_k3_kl():
+    fake_tinker = _FakeTinkerMod()
+    seen_calls: list[tuple[list[int], int | None]] = []
+
+    class _FakeRefClient:
+        def compute_logprobs(self, prompt, prompt_logprobs_last_n=None):
+            ids = prompt.to_ints()
+            seen_calls.append((ids, prompt_logprobs_last_n))
+            # Return None for prefix tokens and exact ref_lp = -2.0 for completion tokens
+            # full_ids = [10, 11, 20, 21] -> indices 2, 3 are completion targets (j=1, 2)
+            return _FakeFuture([None, None, -2.0, -3.0])
+
+    # input_ids=[10, 11, 20], target_ids=[11, 20, 21] -> full_ids=[10, 11, 20, 21]
+    # j=0 is prompt token (mask=0, adv=0), j=1,2 are completion tokens (mask=1, samp_lp=-1.0,-1.0)
+    datum = fake_tinker.Datum(
+        fake_tinker.ModelInput.from_ints([10, 11, 20]),
+        {
+            'target_tokens': [11, 20, 21],
+            'logprobs': [0.0, -1.0, -1.0],
+            'advantages': [0.0, 1.0, 1.0],
+            'sequence_ratio_mask': [0.0, 1.0, 1.0],
+        },
+    )
+    stats = trl.apply_reference_kl_to_grpo_datums(
+        [datum],
+        ref_client=_FakeRefClient(),
+        kl_coef=0.1,
+        kl_clip=5.0,
+        tinker_mod=fake_tinker,
+    )
+    assert seen_calls == [([10, 11, 20, 21], 2)]
+    assert stats['kl_tokens_scored'] == 2
+    assert stats['kl_datums_scored'] == 1
+    assert stats['kl_datums_failed'] == 0
+    assert stats['mean_kl_to_ref'] > 0.0
+    assert stats['mean_log_ratio_to_ref'] == pytest.approx(1.5)
+    # Prompt token j=0 stays 0.0; j=1 gets 1.0 - 0.1*(-1.0 - -2.0)=0.9; j=2 gets 1.0 - 0.1*(-1.0 - -3.0)=0.8
+    assert datum.loss_fn_inputs['advantages'] == pytest.approx([0.0, 0.9, 0.8])
+
+
 # --------------------------------------------------------------------------- Item 1: Hindsight Hints
 
 

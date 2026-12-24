@@ -106,6 +106,9 @@ DEFAULT_OPSD_MAX_DATUMS_PER_STEP = 4
 DEFAULT_OPSD_ACTION_WEIGHT = 0.12
 DEFAULT_OPSD_MAX_EPISODE_TURNS = 16
 DEFAULT_OPSD_MAX_DATUMS_PER_TWIN = 2
+DEFAULT_KL_COEF = 0.02
+DEFAULT_KL_LOG_RATIO_CLIP = 5.0
+DEFAULT_WEIGHT_DECAY = 0.01
 DEFAULT_WEAKNESS_REPLAY_SHARE = 0.15
 
 CURRICULUM_V2_BUCKETS = frozenset({
@@ -1063,6 +1066,142 @@ def _retry_tinker_op(
                 sleep_fn(delay)
     assert last_exc is not None
     raise last_exc
+
+
+def _tensor_data_to_list(val: Any) -> list[Any]:
+    if isinstance(val, list):
+        return list(val)
+    if isinstance(val, tuple):
+        return list(val)
+    if hasattr(val, 'to_torch'):
+        return val.to_torch().detach().cpu().tolist()
+    if hasattr(val, 'data'):
+        return list(val.data)
+    return list(val)
+
+
+def _model_input_to_ints(mi: Any) -> list[int]:
+    if hasattr(mi, 'to_ints'):
+        return [int(t) for t in mi.to_ints()]
+    chunks = getattr(mi, 'chunks', None) or ()
+    return [int(t) for ch in chunks for t in getattr(ch, 'tokens', ())]
+
+
+def apply_reference_kl_to_grpo_datums(
+    datums: Sequence[Any],
+    *,
+    ref_client: Any | None,
+    kl_coef: float = DEFAULT_KL_COEF,
+    kl_clip: float = DEFAULT_KL_LOG_RATIO_CLIP,
+    timeout_s: float = 90.0,
+    tinker_mod: Any | None = None,
+) -> dict[str, Any]:
+    """Apply exact per-token reverse-KL regularization against a frozen reference policy.
+
+    Uses Tinker's prefix-cached ``ref_client.compute_logprobs(..., prompt_logprobs_last_n=last_n)``
+    to score only completion tokens on each datum concurrently, then shapes each active completion
+    token's advantage via ``adv_t <- adv_t - kl_coef * clamp(log pi_old(y_t) - log pi_ref(y_t), -kl_clip, kl_clip)``.
+    Returns diagnostic KL telemetry (including non-negative Schulman k3 KL) without mutating
+    non-completion tokens.
+    """
+    beta = float(kl_coef)
+    clip = max(0.1, float(kl_clip))
+    stats: dict[str, Any] = {
+        'kl_coef': beta,
+        'kl_tokens_scored': 0,
+        'kl_datums_scored': 0,
+        'kl_datums_failed': 0,
+        'mean_kl_to_ref': 0.0,
+        'mean_log_ratio_to_ref': 0.0,
+    }
+    if beta <= 0.0 or ref_client is None or not datums:
+        return stats
+    if tinker_mod is None:
+        import tinker as tinker_mod
+
+    import torch
+
+    pending: list[tuple[Any, list[int], list[float], list[float], Any]] = []
+    for datum in datums:
+        lf = getattr(datum, 'loss_fn_inputs', None)
+        if not isinstance(lf, dict):
+            continue
+        input_ids = _model_input_to_ints(datum.model_input)
+        target_ids = [int(t) for t in _tensor_data_to_list(lf['target_tokens'])]
+        samp_lps = [float(x) for x in _tensor_data_to_list(lf['logprobs'])]
+        advs = [float(x) for x in _tensor_data_to_list(lf['advantages'])]
+        if not input_ids or not target_ids or len(target_ids) != len(advs) or len(samp_lps) != len(advs):
+            continue
+        seq_mask = (
+            [float(x) for x in _tensor_data_to_list(lf['sequence_ratio_mask'])]
+            if 'sequence_ratio_mask' in lf
+            else None
+        )
+        active = [
+            j
+            for j in range(len(advs))
+            if (seq_mask[j] > 0.0 if (seq_mask is not None and len(seq_mask) == len(advs)) else (advs[j] != 0.0 or samp_lps[j] != 0.0))
+        ]
+        if not active:
+            continue
+        full_ids = input_ids + [int(target_ids[-1])]
+        first_j = active[0]
+        last_n = len(target_ids) - first_j
+        if last_n < 1 or last_n >= len(full_ids):
+            last_n = None
+        try:
+            fut = ref_client.compute_logprobs(
+                tinker_mod.ModelInput.from_ints(full_ids),
+                prompt_logprobs_last_n=last_n,
+            )
+            pending.append((datum, active, samp_lps, advs, fut))
+        except Exception:
+            stats['kl_datums_failed'] += 1
+
+    sum_k3_kl = 0.0
+    sum_log_ratio = 0.0
+    total_scored = 0
+    for datum, active, samp_lps, advs, fut in pending:
+        try:
+            ref_lps = await_tinker_future(fut, timeout_s=float(timeout_s), op_name='kl_ref_compute_logprobs')
+        except Exception:
+            stats['kl_datums_failed'] += 1
+            continue
+        if not isinstance(ref_lps, Sequence) or len(ref_lps) < (len(advs) + 1):
+            stats['kl_datums_failed'] += 1
+            continue
+        scored_here = 0
+        new_advs = list(advs)
+        for j in active:
+            rlp = ref_lps[j + 1]
+            if rlp is None:
+                continue
+            rlp_f = float(rlp)
+            if not math.isfinite(rlp_f):
+                continue
+            diff = float(samp_lps[j]) - rlp_f
+            clipped = max(-clip, min(clip, diff))
+            new_advs[j] = float(new_advs[j]) - beta * clipped
+            neg_diff = max(-10.0, min(10.0, -diff))
+            sum_k3_kl += max(0.0, math.exp(neg_diff) - neg_diff - 1.0)
+            sum_log_ratio += diff
+            scored_here += 1
+        if scored_here > 0:
+            orig_adv = datum.loss_fn_inputs['advantages']
+            if isinstance(orig_adv, list):
+                datum.loss_fn_inputs['advantages'] = new_advs
+            else:
+                datum.loss_fn_inputs['advantages'] = tinker_mod.TensorData.from_torch(
+                    torch.tensor(new_advs, dtype=torch.float32)
+                )
+            stats['kl_datums_scored'] += 1
+            total_scored += scored_here
+
+    stats['kl_tokens_scored'] = total_scored
+    if total_scored > 0:
+        stats['mean_kl_to_ref'] = round(sum_k3_kl / float(total_scored), 5)
+        stats['mean_log_ratio_to_ref'] = round(sum_log_ratio / float(total_scored), 5)
+    return stats
 
 
 def _execute_tinker_fb_and_optim(
@@ -6509,6 +6648,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         '(default 0.20, 1.0 opts out; validated in [0.0, 1.0])')
     p.add_argument('--lora-rank', type=int, default=64)
     p.add_argument('--lr', type=float, default=1e-5)
+    p.add_argument('--weight-decay', type=float, default=DEFAULT_WEIGHT_DECAY,
+                   help=f'AdamW weight decay on LoRA parameters (default {DEFAULT_WEIGHT_DECAY}; 0.0 opts out)')
+    p.add_argument('--kl-coef', type=float, default=DEFAULT_KL_COEF,
+                   help=f'Exact per-token reverse-KL regularization coefficient against the frozen reference sampler '
+                        f'(default {DEFAULT_KL_COEF}; 0.0 opts out)')
+    p.add_argument('--kl-ref-sampler', default=None,
+                   help='Optional explicit Tinker sampler path for KL reference policy (defaults to initial starting checkpoint when --kl-coef > 0)')
     p.add_argument('--grad-clip-norm', type=float, default=1.0)
     p.add_argument('--group-size', type=int, default=4, help='Episodes sampled per task per step (default 4)')
     p.add_argument('--tasks-per-step', type=int, default=4, help='Tasks rolled out per GRPO step (default 4)')
@@ -7270,9 +7416,26 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             timeout_s=min(120.0, train_timeout_s),
             op_name='init_create_sampling_client',
         )
+        kl_coef = float(getattr(args, 'kl_coef', DEFAULT_KL_COEF))
+        kl_ref_sampler_path: str | None = None
+        kl_ref_client: Any | None = None
+        if kl_coef > 0.0:
+            kl_ref_sampler_path = str(getattr(args, 'kl_ref_sampler', None) or init_sampler_path)
+            kl_ref_client = _retry_tinker_op(
+                lambda: _create_sampling_client_managed(
+                    kl_ref_sampler_path,
+                    reset_session=False,
+                    op_name='init_kl_ref_sampling_client',
+                    timeout_s=min(120.0, train_timeout_s),
+                ),
+                timeout_s=min(120.0, train_timeout_s),
+                op_name='init_kl_ref_sampling_client',
+            )
         prev_samplers, prev_states, prev_milestones = load_persisted_remote_checkpoints(work)
         prev_external_weights, prev_external_path = load_persisted_external_checkpoints(work)
-        saved_samplers: list[str] = [p for p in prev_samplers if p != init_sampler_path] + [init_sampler_path]
+        saved_samplers: list[str] = [p for p in prev_samplers if p != init_sampler_path and p != kl_ref_sampler_path]
+        if init_sampler_path != kl_ref_sampler_path:
+            saved_samplers.append(init_sampler_path)
         saved_milestone_samplers: list[str] = list(prev_milestones)
         saved_states: list[str] = list(prev_states)
         saved_external_weights: list[str] = list(prev_external_weights)
@@ -7632,6 +7795,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 tinker_mod=tinker,
             )
 
+            kl_stats: dict[str, Any] = {'kl_coef': kl_coef, 'kl_tokens_scored': 0, 'mean_kl_to_ref': 0.0}
+            if datums and kl_coef > 0.0 and kl_ref_client is not None:
+                kl_stats = apply_reference_kl_to_grpo_datums(
+                    datums,
+                    ref_client=kl_ref_client,
+                    kl_coef=kl_coef,
+                    timeout_s=min(90.0, train_timeout_s),
+                    tinker_mod=tinker,
+                )
+
             fb_metrics: dict[str, Any] = {}
             updated = False
             if datums or opsd_ce_datums:
@@ -7696,6 +7869,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     loss_fn=str(args.loss_fn),
                     adam_params=tinker.AdamParams(
                         learning_rate=float(args.lr),
+                        weight_decay=float(getattr(args, 'weight_decay', DEFAULT_WEIGHT_DECAY)),
                         grad_clip_norm=float(args.grad_clip_norm),
                     ),
                     step=step,
@@ -7795,6 +7969,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'mean_completion_tokens': round(sum(int(e.get('completion_tokens') or 0) for e in all_eps) / n_eps, 1),
                 'worker_calls': sum(int(e.get('worker_calls') or 0) for e in all_eps),
                 'turns_trained': len(datums),
+                'kl_stats': kl_stats,
                 'opsd_ce_datums_trained': len(opsd_ce_datums),
                 'opsd_ce_stats': opsd_ce_stats,
                 'hindsight_hints_added': int(hindsight_added),
