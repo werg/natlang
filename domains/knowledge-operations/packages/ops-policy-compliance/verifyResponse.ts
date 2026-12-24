@@ -19,6 +19,7 @@ export function verifyResponse(draft: string, constraints: {
   titleMarker?: boolean;
   firstWord?: string;
   paragraphs?: number;
+  paragraphDivider?: string;
   paragraphStartWord?: { index: number; word: string };
 }): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -78,8 +79,14 @@ export function verifyResponse(draft: string, constraints: {
     if (first !== constraints.firstWord.toLowerCase()) errors.push("response must start with: " + constraints.firstWord);
   }
   if (constraints.paragraphs !== undefined) {
-    const paras = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
-    if (paras.length !== constraints.paragraphs) errors.push("need exactly " + constraints.paragraphs + " paragraphs (blank-line separated), got " + paras.length);
+    if (constraints.paragraphDivider) {
+      const esc = constraints.paragraphDivider.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const paras = text.split(new RegExp("\\n\\s*" + esc + "\\s*\\n")).map(s => s.trim()).filter(Boolean);
+      if (paras.length !== constraints.paragraphs) errors.push("need exactly " + constraints.paragraphs + " paragraphs (separated by " + constraints.paragraphDivider + "), got " + paras.length);
+    } else {
+      const paras = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
+      if (paras.length !== constraints.paragraphs) errors.push("need exactly " + constraints.paragraphs + " paragraphs (blank-line separated), got " + paras.length);
+    }
   }
   if (constraints.paragraphStartWord !== undefined) {
     const paras = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
