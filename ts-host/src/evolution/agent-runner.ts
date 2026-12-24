@@ -1779,18 +1779,34 @@ export function validateDomainTypeScriptSource(
       if (
         ts.isFunctionDeclaration(node) &&
         node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) &&
-        node.parameters.length === 0 &&
         node.body
       ) {
+        const fnName = node.name?.getText(sf) || 'anonymous';
         const bodyText = node.body.getText(sf);
-        const isHardcodedForeignProgram =
-          (/(?:#include\s*<[\w./]+>[\s\S]*\bint\s+main\s*\()/.test(bodyText) ||
-            /\bif\s+__name__\s*==\s*['"]__main__['"]/.test(bodyText) ||
-            /\bTest\s*1\b[\s\S]{0,240}\bTest\s*2\b/.test(bodyText));
-        if (isHardcodedForeignProgram) {
-          const fnName = node.name?.getText(sf) || 'anonymous';
+        if (node.parameters.length === 0) {
+          const isHardcodedForeignProgram =
+            (/(?:#include\s*<[\w./]+>[\s\S]*\bint\s+main\s*\()/.test(bodyText) ||
+              /\bif\s+__name__\s*==\s*['"]__main__['"]/.test(bodyText) ||
+              /\bTest\s*1\b[\s\S]{0,240}\bTest\s*2\b/.test(bodyText));
+          if (isHardcodedForeignProgram) {
+            errors.push(
+              `Exported helper "${fnName}()" in "${relPath}" takes no parameters and returns a hardcoded single-task program or test fixture; write a parameterized, reusable helper instead.`,
+            );
+          }
+        }
+        const isPuzzleWinnerName =
+          /^(?:determine|find|get|compute|check|solve)?(?:game)?winner$|^whoWins$|^solve(?:Problem|Task|Puzzle|Game|Case|Test)$/i.test(fnName);
+        const hasContestantPair =
+          /(['"`])(?:Akash|Chef|Chefina|Alice|Bob|First|Second|Player\s*1|Player\s*2)\1[\s\S]{0,80}(['"`])(?:Friend|Chef|Chefina|Alice|Bob|First|Second|Player\s*1|Player\s*2)\2/.test(
+            bodyText,
+          );
+        const hasTernaryStringReturn =
+          /\breturn\b[^;\n]*\?\s*['"`][A-Z][a-zA-Z0-9 _-]{1,24}['"`]\s*:\s*['"`][A-Z][a-zA-Z0-9 _-]{1,24}['"`]/.test(
+            bodyText,
+          );
+        if (hasContestantPair || (isPuzzleWinnerName && hasTernaryStringReturn)) {
           errors.push(
-            `Exported helper "${fnName}()" in "${relPath}" takes no parameters and returns a hardcoded single-task program or test fixture; write a parameterized, reusable helper instead.`,
+            `Exported helper "${fnName}" in "${relPath}" hardcodes single-task puzzle/contest contestant labels; write a reusable domain utility parameterized over its outputs instead.`,
           );
         }
       }

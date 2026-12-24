@@ -1614,6 +1614,17 @@ test('validateDomainTypeScriptSource and evolve promote reject syntax-broken and
   assert.equal(rHardcoded.ok, false);
   assert.ok(rHardcoded.errors.some((e) => e.includes('hardcoded single-task program')));
 
+  const puzzleSpoiler = [
+    'export function determineWinner(nums: number[], k: number): string {',
+    '  let total = 0;',
+    '  for (const x of nums) { let n = x; while (n > 0 && n % k === 0) { n = Math.floor(n / k); total += 1; } }',
+    '  return total % 2 === 1 ? "Akash" : "Friend";',
+    '}',
+  ].join('\n');
+  const rPuzzle = validateDomainTypeScriptSource('packages/lang-python/determineWinner.ts', puzzleSpoiler);
+  assert.equal(rPuzzle.ok, false);
+  assert.ok(rPuzzle.errors.some((e) => e.includes('puzzle/contest')));
+
   const r4 = validateDomainTypeScriptSource('packages/demo/valid.ts', validTs);
   assert.equal(r4.ok, true);
 
