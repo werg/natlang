@@ -1929,11 +1929,13 @@ export function consolidateDomainWorkspace(
           .split(/\s+/)
           .filter((w) => w.length >= 3),
       );
-    const skillJaccard = (a: Set<string>, b: Set<string>): number => {
-      if (!a.size || !b.size) return 0;
+    const skillDuplicate = (a: Set<string>, b: Set<string>): boolean => {
+      if (!a.size || !b.size) return false;
       let inter = 0;
       for (const w of a) if (b.has(w)) inter++;
-      return inter / (a.size + b.size - inter);
+      const jaccard = inter / (a.size + b.size - inter);
+      const overlap = inter / Math.min(a.size, b.size);
+      return jaccard >= 0.55 || (Math.min(a.size, b.size) >= 6 && overlap >= 0.6);
     };
 
     const bySkillPath = new Map<string, { label: string; items: ProjectKbEntry[]; existingTokens: Set<string>[] }>();
@@ -1956,7 +1958,7 @@ export function consolidateDomainWorkspace(
         bySkillPath.set(destSkillPath, bucket);
       }
       const candTokens = tokenizeForSkillDedup(entry.text);
-      if (bucket.existingTokens.some((prev) => skillJaccard(prev, candTokens) >= 0.55)) continue;
+      if (bucket.existingTokens.some((prev) => skillDuplicate(prev, candTokens))) continue;
       bucket.existingTokens.push(candTokens);
       bucket.items.push(entry);
     }
