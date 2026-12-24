@@ -513,6 +513,42 @@ def _resolve_native_state_forward_path(raw_path: str) -> str | None:
     return rel + (sep + query if sep else '')
 
 
+_NATIVE_STATE_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
+_NATIVE_STATE_PROBE_LOCK = threading.Lock()
+
+
+def _probe_native_state_endpoint_alive(
+    endpoint: str | None,
+    *,
+    timeout_s: float = 1.5,
+    cache_ttl_s: float = 15.0,
+) -> bool:
+    """Fast cached liveness check for an optional remote native-state worker (e.g. Pop laptop).
+
+    Prevents ``evolve`` rollouts from setting ``neuraleseServer: true`` and failing with HTTP 502
+    on ``/v1/neuralese/info`` whenever the remote worker goes offline mid-run.
+    """
+    ep = str(endpoint or '').strip()
+    if not ep:
+        return False
+    root = _normalize_server_root_url(ep)
+    now = time.monotonic()
+    with _NATIVE_STATE_PROBE_LOCK:
+        cached = _NATIVE_STATE_PROBE_CACHE.get(root)
+        if cached is not None and (now - cached[0]) < cache_ttl_s:
+            return cached[1]
+    alive = False
+    try:
+        req = urllib.request.Request(root + '/v1/neuralese/info', method='GET')
+        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+            alive = 200 <= int(getattr(resp, 'status', 0) or 0) < 300
+    except Exception:
+        alive = False
+    with _NATIVE_STATE_PROBE_LOCK:
+        _NATIVE_STATE_PROBE_CACHE[root] = (time.monotonic(), alive)
+    return alive
+
+
 def find_free_port() -> int:
     """Bind an ephemeral localhost TCP port and return its port number."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -5410,8 +5446,10 @@ def run_evolve_swe_group(
         ):
             sub_env.pop(strip_key, None)
         ep_server_root = proxy.episode_server_root(ep_key)
-        # Keep Neuralese active in evolve rollouts whenever the proxy supports a native-state endpoint.
-        if getattr(proxy, 'native_state_endpoint', None):
+        # Keep Neuralese active in evolve rollouts whenever the proxy's native-state endpoint is reachable;
+        # if a remote worker (e.g. Pop) goes offline mid-run, gracefully fall back to Tinker Cloud instead of 502.
+        native_ep = getattr(proxy, 'native_state_endpoint', None)
+        if native_ep and _probe_native_state_endpoint_alive(native_ep):
             (attempt_cfg / 'config.json').write_text(
                 json.dumps(
                     {

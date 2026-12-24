@@ -1137,5 +1137,70 @@ def test_grpo_state_every_zero_disables_saving_even_with_default_branch_states(t
 
     # --state-every 2 with --branch-states 0 -> saves to state_dir on even steps
     assert grpo.resolve_learner_state_save_target(
-        2, state_every=2, branch_states=0, state_dir=state_dir, branch_root=branch_root,
+        2, state_every=2, state_dir=state_dir, branch_states=0, branch_root=branch_root,
     ) == (state_dir, False)
+
+
+def test_evolve_swe_degrades_gracefully_when_native_state_worker_offline(tmp_path: Path, monkeypatch):
+    """When an optional remote native-state worker goes offline mid-run, run_evolve_swe_group MUST NOT
+    emit neuraleseServer=True into natlang-config/config.json (which would crash rollouts with HTTP 502)."""
+    domain_dir = tmp_path / 'domain'
+    domain_dir.mkdir(parents=True)
+    (domain_dir / 'natlang.json').write_text('{"name":"demo"}\n', encoding='utf-8')
+    fake_cli = tmp_path / 'main.js'
+    fake_cli.write_text('// stub\n', encoding='utf-8')
+
+    class _OfflineWorkerProxy:
+        worker_endpoint = 'http://127.0.0.1:1'
+        native_state_endpoint = 'http://127.0.0.1:1'
+
+        def configure_episode(self, *args, **kwargs):
+            pass
+
+        def get_sampling_client(self):
+            return None, 'tinker://stub'
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f'http://127.0.0.1:9999/{ep_key}'
+
+        def pop_episode_captures(self, ep_key: str):
+            _ = ep_key
+            return [], []
+
+    seen_cfg_exists: list[bool] = []
+
+    def _fake_run(cmd, **kwargs):
+        _ = kwargs
+        cfg_file = Path(cmd[4]).parent / 'natlang-config' / 'config.json'
+        seen_cfg_exists.append(cfg_file.exists())
+        return SimpleNamespace(returncode=0, stdout='{"results":[{"initialPassed":true,"finalPassed":true}]}', stderr='')
+
+    monkeypatch.setattr(trl, '_probe_native_state_endpoint_alive', lambda ep, **kw: False)
+    trl.run_evolve_swe_group(
+        {'id': 'swe_offline_1', 'family': 'swe_demo', 'source_groups': ['sg1']},
+        group_id='g_offline',
+        group_size=1,
+        work_dir=tmp_path / 'work_offline',
+        proxy=_OfflineWorkerProxy(),
+        rubric_kind='evolve_swe',
+        enable_architect=False,
+        evolve_domain=domain_dir,
+        evolve_cli_path=fake_cli,
+        subprocess_run_fn=_fake_run,
+    )
+    assert seen_cfg_exists == [False]
+
+    monkeypatch.setattr(trl, '_probe_native_state_endpoint_alive', lambda ep, **kw: True)
+    trl.run_evolve_swe_group(
+        {'id': 'swe_online_1', 'family': 'swe_demo', 'source_groups': ['sg1']},
+        group_id='g_online',
+        group_size=1,
+        work_dir=tmp_path / 'work_online',
+        proxy=_OfflineWorkerProxy(),
+        rubric_kind='evolve_swe',
+        enable_architect=False,
+        evolve_domain=domain_dir,
+        evolve_cli_path=fake_cli,
+        subprocess_run_fn=_fake_run,
+    )
+    assert seen_cfg_exists == [False, True]
