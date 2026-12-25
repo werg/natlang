@@ -6,7 +6,8 @@
   "include": [
     "SKILL.md",
     "verify-answer.ts",
-    "verify-answer.nl"
+    "verify-answer.nl",
+    "verify-script.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",
