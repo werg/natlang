@@ -776,6 +776,14 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             position_memory_override = body.get('x_natlang_position_memory')
             if position_memory_override is not None and type(position_memory_override) is not bool:
                 raise RequestError('bad-request', 'x_natlang_position_memory must be a boolean')
+            position_memory_scope = body.get('x_natlang_position_memory_scope')
+            if position_memory_scope is not None:
+                if isinstance(position_memory_scope, str):
+                    position_memory_scope = position_memory_scope.strip() or None
+                elif isinstance(position_memory_scope, list) and all(isinstance(s, str) and s.strip() for s in position_memory_scope):
+                    position_memory_scope = ','.join(s.strip() for s in position_memory_scope) or None
+                else:
+                    raise RequestError('bad-request', 'x_natlang_position_memory_scope must be a non-empty string or list of strings')
             messages = body.get("messages") or []
             image_parts = self._check_image_parts(messages)
             session_id = extract_session_id(self.headers, body)
@@ -786,6 +794,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 images=image_parts or None,
                 session_id=session_id,
                 position_memory=position_memory_override,
+                position_memory_scope=position_memory_scope,
                 max_tokens=completion_limit(body),
                 temperature=float(body.get("temperature") or 0.0), top_p=top_p, seed=body.get("seed"),
                 template=body.get("neuralese_template"),

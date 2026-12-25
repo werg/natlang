@@ -72,6 +72,14 @@ _SQLITE_VERIFY_RE = re.compile(
     r'\bsqlite3\b.*\b(?:SELECT|PRAGMA|EXPLAIN)\b',
     re.IGNORECASE | re.DOTALL,
 )
+_SQLITE_OUTPUT_VERIFY_RE = re.compile(
+    r'(?:\b(?:assert|verify|check|diff|test|expected|integrity_check|foreign_key_check|output|result|answer|solution)\b|\|\s*(?:grep|wc|jq|diff|python|node)\b)',
+    re.IGNORECASE,
+)
+_EDIT_OR_WRITE_CMD_RE = re.compile(
+    r'(?:(?<![<>])>{1,2}\s*[^\s&|]+|\btee\s+|\bsed\s+-i\b|\bpatch\s+|\bgit\s+apply\b|\bwriteFile(?:Sync)?\s*\(|\bopen\s*\([^)]*,\s*[\'"][wa]|\bwrite_text\s*\(|\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE)\b)',
+    re.IGNORECASE,
+)
 _HEAVY_LONG_CONTEXT_KEYWORDS = (
     'oolong',
     'map_reduce',
@@ -697,8 +705,8 @@ def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
     return {}
 
 
-def _text_has_contract_verification(text: str) -> bool:
-    """Return True if an executed command or eval body performs an independent verifier / edge-case / contract check."""
+def _text_has_strong_contract_verification(text: str) -> bool:
+    """Return True if an executed command or eval body runs an explicit verifier, test runner, or contract assertion."""
     if not text:
         return False
     if _CONTRACT_VERIFIER_NAME_RE.search(text):
@@ -707,9 +715,26 @@ def _text_has_contract_verification(text: str) -> bool:
         return True
     if _CONTRACT_ASSERT_RE.search(text):
         return True
-    if _SQLITE_VERIFY_RE.search(text):
-        return True
     if _CONTRACT_TYPE_EDGE_RE.search(text) and _CONTRACT_EDGE_PROBE_RE.search(text):
+        return True
+    return False
+
+
+def _text_has_contract_verification(text: str) -> bool:
+    """Return True if an executed command or eval body performs an independent verifier / edge-case / contract check."""
+    if not text:
+        return False
+    if _text_has_strong_contract_verification(text):
+        return True
+    if _SQLITE_VERIFY_RE.search(text) and _SQLITE_OUTPUT_VERIFY_RE.search(text):
+        return True
+    return False
+
+
+def _tool_call_is_edit_or_write(name: str, args: Mapping[str, Any], text: str) -> bool:
+    if name in ('write_file', 'edit_file'):
+        return True
+    if text and _EDIT_OR_WRITE_CMD_RE.search(text):
         return True
     return False
 
@@ -735,6 +760,11 @@ def extract_idiomatic_signals(
     uses_finish_eval = False
     child_invocations: set[str] = set()
     root_sig: str | None = None
+    # Track chronological tool events so read-only sqlite3 exploration BEFORE the final edit/write
+    # never unconditionally triggers contract_verify_checks.
+    # Each tuple: (event_idx, is_edit_or_write, is_strong_verifier, is_sqlite_query, is_sqlite_artifact_check)
+    verify_events: list[tuple[int, bool, bool, bool, bool]] = []
+    event_seq = 0
 
     for idx, turn in enumerate(source_turns):
         inv_role = str(turn.get('invocation_role') or '')
@@ -760,13 +790,19 @@ def extract_idiomatic_signals(
             fn = tc.get('function') if isinstance(tc.get('function'), Mapping) else {}
             name = str(fn.get('name') or tc.get('name') or '').strip()
             args = _parse_tool_args(fn.get('arguments') if 'arguments' in fn else tc.get('arguments'))
-            if _CONTRACT_VERIFIER_NAME_RE.search(name):
-                contract_verify_checks += 1
+            event_seq += 1
+            body_text = ''
+            is_strong = bool(_CONTRACT_VERIFIER_NAME_RE.search(name))
+            is_sqlite = False
+            is_sqlite_art = False
             if name == 'bash':
                 bash_calls += 1
-                cmd_text = str(args.get('cmd') or args.get('command') or '')
-                if _text_has_contract_verification(cmd_text):
-                    contract_verify_checks += 1
+                body_text = str(args.get('cmd') or args.get('command') or '')
+                if _text_has_strong_contract_verification(body_text):
+                    is_strong = True
+                elif _SQLITE_VERIFY_RE.search(body_text):
+                    is_sqlite = True
+                    is_sqlite_art = bool(_SQLITE_OUTPUT_VERIFY_RE.search(body_text))
             elif name in _FILE_TOOLS:
                 file_tool_calls += 1
             elif name in _RLM_TOOLS:
@@ -778,32 +814,56 @@ def extract_idiomatic_signals(
                     spawn_inspector_calls += 1
             elif name == 'eval':
                 eval_calls += 1
-                code = str(args.get('code') or '')
+                body_text = str(args.get('code') or '')
                 if args.get('finish') is True:
                     uses_finish_eval = True
-                if code:
-                    if _text_has_contract_verification(code):
-                        contract_verify_checks += 1
-                    turn_nl = len(_NL_CALL_RE.findall(code))
+                if body_text:
+                    if _text_has_strong_contract_verification(body_text):
+                        is_strong = True
+                    elif _SQLITE_VERIFY_RE.search(body_text):
+                        is_sqlite = True
+                        is_sqlite_art = bool(_SQLITE_OUTPUT_VERIFY_RE.search(body_text))
+                    turn_nl = len(_NL_CALL_RE.findall(body_text))
                     if turn_nl == 0:
-                        turn_nl = len(_AWAIT_SUBCALL_RE.findall(code))
+                        turn_nl = len(_AWAIT_SUBCALL_RE.findall(body_text))
                     nl_subcalls += turn_nl
-                    rlm_hits = _RLM_PRIMITIVE_RE.findall(code)
+                    rlm_hits = _RLM_PRIMITIVE_RE.findall(body_text)
                     if rlm_hits:
                         rlm_primitive_calls += len(rlm_hits)
-                        ab_hits = len(_ASK_BATCH_RE.findall(code))
-                        si_hits = len(_SPAWN_INSPECTOR_RE.findall(code))
+                        ab_hits = len(_ASK_BATCH_RE.findall(body_text))
+                        si_hits = len(_SPAWN_INSPECTOR_RE.findall(body_text))
                         ask_batch_calls += ab_hits
                         spawn_inspector_calls += si_hits
                         if ab_hits > 0:
                             uses_parallel = True
-                    if _PARALLEL_RE.search(code):
+                    if _PARALLEL_RE.search(body_text):
                         uses_parallel = True
             else:
                 # Other exec/verifier tools (e.g. shell/run_command/mounted verifier procedures)
-                cmd_text = str(args.get('cmd') or args.get('command') or args.get('code') or '')
-                if cmd_text and _text_has_contract_verification(cmd_text):
+                body_text = str(args.get('cmd') or args.get('command') or args.get('code') or '')
+                if body_text:
+                    if _text_has_strong_contract_verification(body_text):
+                        is_strong = True
+                    elif _SQLITE_VERIFY_RE.search(body_text):
+                        is_sqlite = True
+                        is_sqlite_art = bool(_SQLITE_OUTPUT_VERIFY_RE.search(body_text))
+
+            is_edit = _tool_call_is_edit_or_write(name, args, body_text)
+            verify_events.append((event_seq, is_edit, is_strong, is_sqlite, is_sqlite_art))
+
+    last_edit_idx = max((ev[0] for ev in verify_events if ev[1]), default=-1)
+    for ev_idx, _is_edit, is_strong, is_sqlite, is_sqlite_art in verify_events:
+        if is_strong:
+            if last_edit_idx < 0 or ev_idx >= last_edit_idx:
+                contract_verify_checks += 1
+        elif is_sqlite:
+            # Read-only sqlite3 SELECT/PRAGMA/EXPLAIN counts ONLY after the final edit/write
+            # OR when explicitly verifying an output artifact/assertion (never bare pre-edit exploration).
+            if last_edit_idx >= 0:
+                if ev_idx > last_edit_idx:
                     contract_verify_checks += 1
+            elif is_sqlite_art:
+                contract_verify_checks += 1
 
     mounted_proc_calls = 0
     if isinstance(scored_row, Mapping):
@@ -968,7 +1028,8 @@ def compute_contract_verify_bonus(
 ) -> float:
     """Strictly pass-only bonus (default ``0.03``, opt-out ``0.0``) when a passing episode ran an
     independent contract/edge-case verification check (e.g., ``sqliteVerifier``, ``polyglotBuildTest``,
-    ``pytest``, or inline type/boundary assertions). NEVER rewards failed or timed-out attempts."""
+    ``pytest``, or inline type/boundary assertions) AFTER its final edit/write or against its final
+    output artifact. NEVER rewards failed or timed-out attempts."""
     c = float(cap or 0.0)
     if c <= 0.0 or not passed or timed_out:
         return 0.0
@@ -977,6 +1038,37 @@ def compute_contract_verify_bonus(
     if explicit_verified or signals.contract_verify_checks > 0:
         return c
     return 0.0
+
+
+MAX_EXOSKELETON_LEVERAGE_CAP = 0.04
+
+
+def compute_exoskeleton_leverage_bonus(
+    signals: IdiomaticSignals,
+    *,
+    passed: bool,
+    timed_out: bool = False,
+    cap: float = 0.03,
+) -> float:
+    """Strictly pass-only bonus (capped at ``<= 0.04``, strictly dominated by pass) when a passing episode
+    genuinely leverages NatLang's differentiable exoskeleton: mounted domain helpers (``mounted_proc_calls``),
+    RLM fan-out primitives (``askBatch`` / ``spawnInspector``), or real between-call ``neuralese_exchanges``.
+    NEVER rewards failed, timed-out, or looping episodes."""
+    c = min(MAX_EXOSKELETON_LEVERAGE_CAP, max(0.0, float(cap or 0.0)))
+    if c <= 0.0 or not passed or timed_out:
+        return 0.0
+    if signals.repeated_actions >= 2:
+        return 0.0
+    score_frac = 0.0
+    if signals.mounted_proc_calls > 0:
+        score_frac += 0.50
+    if signals.ask_batch_calls > 0 or signals.spawn_inspector_calls > 0:
+        score_frac += 0.40
+    if signals.neuralese_exchanges > 0:
+        score_frac += 0.50
+    if score_frac <= 0.0:
+        return 0.0
+    return c * _clamp01(score_frac)
 
 
 def _episode_delegation_mode(ep: Mapping[str, Any]) -> str | None:
@@ -1175,6 +1267,7 @@ def apply_tinker_reward_shaping(
     gate_redundant_delegation: bool = True,
     budget_exhaustion_penalty: float = 0.10,
     contract_verify_bonus: float = 0.03,
+    exoskeleton_leverage_bonus: float = 0.03,
     delegation_heavy_child_bonus: float = 0.03,
     heavy_long_context_chars: int = HEAVY_LONG_CONTEXT_CHARS,
     undelegated_bloat_tokens: int = UNDELEGATED_BLOAT_TOKENS,
@@ -1326,10 +1419,11 @@ def apply_tinker_reward_shaping(
     c_cap = max(0.0, float(concise_pass_bonus or 0.0))
     i_cap = max(0.0, float(idiomatic_bonus or 0.0))
     cv_cap = max(0.0, float(contract_verify_bonus or 0.0))
+    exo_cap = min(MAX_EXOSKELETON_LEVERAGE_CAP, max(0.0, float(exoskeleton_leverage_bonus or 0.0)))
     dh_cap = max(0.0, float(delegation_heavy_child_bonus or 0.0))
     bloat_cap = max(0.0, float(undelegated_bloat_cap or 0.0))
     total_cap = max(0.0, float(max_total_shaping_bonus or 0.0))
-    if (c_cap <= 0.0 and i_cap <= 0.0 and cv_cap <= 0.0 and dh_cap <= 0.0 and bloat_cap <= 0.0) or (
+    if (c_cap <= 0.0 and i_cap <= 0.0 and cv_cap <= 0.0 and exo_cap <= 0.0 and dh_cap <= 0.0 and bloat_cap <= 0.0) or (
         total_cap <= 0.0 and bloat_cap <= 0.0
     ):
         return list(episodes)
@@ -1372,6 +1466,7 @@ def apply_tinker_reward_shaping(
     # 2. Apply idiomatic, concise, pass-only contract verification, and heavy-delegation child-use shaping
     #    with strict caps and RubricScore provenance.
     can_idiomatic = i_cap > 0.0 and (bool(shape_all_pass) or not is_all_pass_group)
+    can_exo = exo_cap > 0.0 and (bool(shape_all_pass) or not is_all_pass_group)
     for ep in episodes:
         passed = bool(ep.get('passed'))
         timed_out = bool(ep.get('timed_out'))
@@ -1394,6 +1489,16 @@ def apply_tinker_reward_shaping(
             cap=cv_cap,
             explicit_verified=explicit_cv,
         )
+        exob = (
+            compute_exoskeleton_leverage_bonus(
+                sig,
+                passed=passed,
+                timed_out=timed_out,
+                cap=exo_cap,
+            )
+            if can_exo
+            else 0.0
+        )
 
         # Heavy-delegation child-use shaping on long-context / multi-item (e.g. >=12k chars or OOLONG/map-reduce) tasks.
         dhb = 0.0
@@ -1413,16 +1518,17 @@ def apply_tinker_reward_shaping(
                 ib = 0.0
                 bloat_pen = min(bloat_cap, max(0.0, float(ep['reward']) - 0.95))
 
-        raw_total = cb + ib + cvb + dhb
+        raw_total = cb + ib + cvb + exob + dhb
         if total_cap > 0.0 and raw_total > total_cap and raw_total > 0.0:
             scale = total_cap / raw_total
             cb *= scale
             ib *= scale
             cvb *= scale
+            exob *= scale
             dhb *= scale
         elif total_cap <= 0.0:
-            cb = ib = cvb = dhb = 0.0
-        added = cb + ib + cvb + dhb
+            cb = ib = cvb = exob = dhb = 0.0
+        added = cb + ib + cvb + exob + dhb
         # Preserve strict dominance of direct Task-1 pass (>= 1.0 + transfer) over fail-then-repair in evolve_architect:
         # shaping bonuses must never push a fail-then-repair episode to or above the direct-pass floor.
         sc = ep.get('rubric_score')
@@ -1442,12 +1548,14 @@ def apply_tinker_reward_shaping(
                 cb *= scale
                 ib *= scale
                 cvb *= scale
+                exob *= scale
                 dhb *= scale
-                added = cb + ib + cvb + dhb
+                added = cb + ib + cvb + exob + dhb
 
         ep['concise_pass_bonus'] = round(cb, 6)
         ep['idiomatic_bonus'] = round(ib, 6)
         ep['contract_verify_bonus'] = round(cvb, 6)
+        ep['exoskeleton_leverage_bonus'] = round(exob, 6)
         ep['delegation_heavy_child_bonus'] = round(dhb, 6)
         ep['undelegated_bloat_penalty'] = round(bloat_pen, 6)
         net_delta = added - bloat_pen
@@ -1458,6 +1566,7 @@ def apply_tinker_reward_shaping(
             new_comps['concise_pass_bonus'] = round(cb, 6)
             new_comps['idiomatic_bonus'] = round(ib, 6)
             new_comps['contract_verify_bonus'] = round(cvb, 6)
+            new_comps['exoskeleton_leverage_bonus'] = round(exob, 6)
             new_comps['delegation_heavy_child_bonus'] = round(dhb, 6)
             new_comps['undelegated_bloat_penalty'] = round(bloat_pen, 6)
             ep['rubric_score'] = RubricScore(

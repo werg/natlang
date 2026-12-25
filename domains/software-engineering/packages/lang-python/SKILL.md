@@ -22,3 +22,6 @@
 
 <!-- kb:kb_87f64f089e0c -->
 - **[pkg:lang-python | lift=0.31]** When the task asks to implement a Python function (e.g. task_func) in solution.py, immediately write the file with the required function via env.writeFile — do NOT run ls or read the missing file first. The file does not exist yet; reading it returns an error. Write the file first, then verify with python3 -c "import solution; print(solution.<exact_name>(...))".
+
+<!-- kb:kb_fb5a8c58f829 -->
+- **[pkg:lang-python | lift=0.44]** Cross-file caller tracing (cross_file_callers): find every function/method in OTHER files whose body calls the target symbol (as name(...) or obj.name(...)). Resolve imports per file: only count calls where the name resolves to the repo symbol (e.g. from trace import get_current_span, or trace.get_current_span), NOT third-party imports like opentelemetry.trace. Write each caller as "path:qualified.name" where path is RELATIVE TO THE repo/ DIRECTORY — NO "repo/" prefix (e.g. "trace/__init__.py:NoOpTracer.start_span", NOT "repo/trace/__init__.py:..."). Sort the JSON array and write it to answer.json in the workspace root. Exclude the file that defines the symbol itself.

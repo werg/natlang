@@ -38,7 +38,7 @@ import { activeSystemPrompts, scopedBank, softenMessages } from '../native/syste
 import { NeuraleseReadoutCapabilityError, readNeuraleseForCurrentTask } from '../neuralese/combinators.js';
 import type { ModelTurn, ModelTurnRequest } from '../protocol/model.js';
 import { defineNatlang, invokeAt, type NatlangCallable } from './callable.js';
-import { runInFrame, type Frame } from './context.js';
+import { currentFrame, runInFrame, type Frame } from './context.js';
 import { resolveFrame, type NatlangRuntimeOptions } from './runtime.js';
 
 /** Output representation accepted by `askBatch` and `compressOutput` (`'text'` and `'crisp'` both select plain text). */
@@ -333,6 +333,24 @@ async function invokeWithRepresentation(
   }
 }
 
+export type ContextHelperRuntimeHooks = {
+  resolveHandle?: CompressOutputOptions['resolveHandle'];
+  onAskBatchCall?: AskBatchOptions['onCall'];
+  onCompressOutputCall?: CompressOutputOptions['onCall'];
+};
+
+const runtimeContextHelperHooks = new WeakMap<object, ContextHelperRuntimeHooks>();
+
+/** Attach runtime-scoped handle resolution and telemetry callbacks for intrinsic `askBatch` / `compressOutput`. */
+export function registerContextHelperHooks(runtime: object, hooks: ContextHelperRuntimeHooks): void {
+  runtimeContextHelperHooks.set(runtime, hooks);
+}
+
+function getRuntimeContextHelperHooks(frame: ReturnType<typeof currentFrame> | undefined): ContextHelperRuntimeHooks | undefined {
+  const rt = frame?.task?.runtime;
+  return rt ? runtimeContextHelperHooks.get(rt) : undefined;
+}
+
 /**
  * Bounded-concurrency parallel fan-out over a typed `.nl` sub-query function.
  * Preserves input order, live `Neuralese<string>` values, error propagation, and optional telemetry.
@@ -347,14 +365,18 @@ export async function askBatch(
   const mode = normalizeRepresentation(options.representation);
   const concurrency = normalizeConcurrency(options.concurrency, 'askBatch');
   const list = prompts.map((item) => (isNeuraleseRef(item) ? item : String(item ?? '')));
+  const emitCall = (ev: Parameters<NonNullable<AskBatchOptions['onCall']>>[0], frame?: ReturnType<typeof currentFrame>) => {
+    options.onCall?.(ev);
+    if (!options.onCall) getRuntimeContextHelperHooks(frame)?.onAskBatchCall?.(ev);
+  };
   if (!list.length) {
-    options.onCall?.({
+    emitCall({
       count: 0,
       concurrency,
       representation: mode === 'neuralese' ? 'neuralese' : 'crisp',
       neuralese: mode === 'neuralese',
       ok: true,
-    });
+    }, currentFrame());
     return [];
   }
   const frame = resolveFrame();
@@ -372,23 +394,23 @@ export async function askBatch(
       lastReprKind = invoked.repr.kind;
       return invoked.useNeuralese ? invoked.value : String(invoked.value ?? '');
     });
-    options.onCall?.({
+    emitCall({
       count: list.length,
       concurrency,
       representation: anyNeuralese ? 'neuralese' : lastReprKind,
       neuralese: anyNeuralese,
       ok: true,
-    });
+    }, frame);
     return results;
   } catch (error) {
-    options.onCall?.({
+    emitCall({
       count: list.length,
       concurrency,
       representation: anyNeuralese ? 'neuralese' : lastReprKind,
       neuralese: anyNeuralese,
       ok: false,
       error: error instanceof Error ? error.message : String(error),
-    });
+    }, frame);
     throw error;
   }
 }
@@ -445,7 +467,7 @@ async function runSingleNativeCompactValue(
     invocation_id: invocationId,
     messages: encoded.messages,
     tools: [],
-    temperature: modelConfig?.temperature !== undefined && modelConfig.temperature > 0 ? modelConfig.temperature : 1,
+    temperature: modelConfig?.temperature ?? 0,
     seed,
     thinking: false,
     max_tokens: OPERATOR_SPAN_CAPS['compact-value'],
@@ -777,9 +799,17 @@ export async function compressOutput(
   const concurrency = normalizeConcurrency(options.concurrency, 'compressOutput');
   const queryPreview = isNeuraleseRef(query) ? `[${query.$neuralese.type}]` : String(query ?? '').slice(0, 100);
 
-  const { content, rawChars } = await resolveCompressInput(input, options.resolveHandle);
+  const ambientFrame = currentFrame();
+  const runtimeHooks = getRuntimeContextHelperHooks(ambientFrame);
+  const resolveHandle = options.resolveHandle ?? runtimeHooks?.resolveHandle;
+  const emitCompressCall = (ev: Parameters<NonNullable<CompressOutputOptions['onCall']>>[0], activeFrame = ambientFrame) => {
+    options.onCall?.(ev);
+    if (!options.onCall) getRuntimeContextHelperHooks(activeFrame)?.onCompressOutputCall?.(ev);
+  };
+
+  const { content, rawChars } = await resolveCompressInput(input, resolveHandle);
   if (typeof content === 'string' && content.length === 0) {
-    options.onCall?.({
+    emitCompressCall({
       chars: 0,
       chunks: 0,
       mode: mode === 'nl' ? 'nl' : 'native-compact-value',
@@ -825,7 +855,7 @@ export async function compressOutput(
             throw err;
           }
         }
-        options.onCall?.({
+        emitCompressCall({
           chars: rawChars,
           chunks: compacted.chunks,
           mode: 'native-compact-value',
@@ -833,10 +863,10 @@ export async function compressOutput(
           neuralese: false,
           query: queryPreview,
           ok: true,
-        });
+        }, frame);
         return unpacked;
       }
-      options.onCall?.({
+      emitCompressCall({
         chars: rawChars,
         chunks: compacted.chunks,
         mode: 'native-compact-value',
@@ -844,13 +874,13 @@ export async function compressOutput(
         neuralese: true,
         query: queryPreview,
         ok: true,
-      });
+      }, frame);
       return compacted.ref;
     } catch (error) {
       if (mode === 'auto' && error instanceof NeuraleseUnsupportedError) {
         // Fall through to `.nl` compression when auto mode hits an unsupported backend capability.
       } else {
-        options.onCall?.({
+        emitCompressCall({
           chars: rawChars,
           chunks: 1,
           mode: 'native-compact-value',
@@ -859,7 +889,7 @@ export async function compressOutput(
           query: queryPreview,
           ok: false,
           error: error instanceof Error ? error.message : String(error),
-        });
+        }, frame);
         throw error;
       }
     }
@@ -867,7 +897,7 @@ export async function compressOutput(
 
   try {
     const result = await compactWithNlMapReduce(frame, content, queryArg, reprMode, chunkChars, concurrency);
-    options.onCall?.({
+    emitCompressCall({
       chars: rawChars,
       chunks: result.chunks,
       mode: result.mode,
@@ -875,10 +905,10 @@ export async function compressOutput(
       neuralese: result.useNeuralese,
       query: queryPreview,
       ok: true,
-    });
+    }, frame);
     return result.value;
   } catch (error) {
-    options.onCall?.({
+    emitCompressCall({
       chars: rawChars,
       chunks: 1,
       mode: typeof content === 'string' && content.length > chunkChars ? 'nl-map-reduce' : 'nl',
@@ -887,7 +917,7 @@ export async function compressOutput(
       query: queryPreview,
       ok: false,
       error: error instanceof Error ? error.message : String(error),
-    });
+    }, frame);
     throw error;
   }
 }

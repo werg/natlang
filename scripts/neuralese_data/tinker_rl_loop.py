@@ -1534,12 +1534,19 @@ class TinkerSamplingProxy:
         self._turn_counters: dict[str, int] = {}
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._step_reanchor_failed_count: int = 0
         self.port: int = 0
 
     def consume_worker_fallback_count(self) -> int:
         with self._lock:
             cnt = int(self._step_worker_fallback_count)
             self._step_worker_fallback_count = 0
+            return cnt
+
+    def consume_reanchor_failed_count(self) -> int:
+        with self._lock:
+            cnt = int(self._step_reanchor_failed_count)
+            self._step_reanchor_failed_count = 0
             return cnt
 
     def set_sampling_client(self, sampling_client: Any, *, model_label: str | None = None) -> None:
@@ -2253,36 +2260,42 @@ class TinkerSamplingProxy:
         # 1.0 (preventing spurious 90%+ sequence-level clipping from steered-vs-clean prompt shift) and reverse-KL
         # compares `log pi_ref(y | clean)` against `log pi_old(y | clean)` on the exact same conditioning prompt.
         steering_stripped = bool(steering_injected and not inject_hindsight and clean_prompt_ids)
+        needs_reanchor = bool(steering_stripped and comp_tokens and clean_prompt_ids != prompt_ids)
         eff_prompt_ids = clean_prompt_ids if steering_stripped else prompt_ids
         eff_comp_logprobs = comp_logprobs
         clean_logprobs_reanchored = False
-        if (
-            steering_stripped
-            and comp_tokens
-            and eff_prompt_ids != prompt_ids
-            and len(eff_prompt_ids) + len(comp_tokens) <= DEFAULT_MAX_SEQ_LEN
-        ):
-            compute_fn = getattr(client, 'compute_logprobs', None)
-            if callable(compute_fn):
-                try:
-                    full_clean_ids = list(eff_prompt_ids) + list(comp_tokens)
-                    reanchor_fut = compute_fn(
-                        tinker.ModelInput.from_ints(full_clean_ids),
-                        prompt_logprobs_last_n=len(comp_tokens),
-                    )
-                    raw_clean_lps = self._await_tinker_future(
-                        reanchor_fut,
-                        timeout_s=timeout_s,
-                        op_name='reanchor_clean_logprobs',
-                        client_generation=client_gen,
-                    )
-                    if isinstance(raw_clean_lps, Sequence) and len(raw_clean_lps) >= len(comp_tokens):
-                        tail_lps = raw_clean_lps[-len(comp_tokens):]
-                        if all(x is not None and math.isfinite(float(x)) for x in tail_lps):
-                            eff_comp_logprobs = [float(x) for x in tail_lps]
-                            clean_logprobs_reanchored = True
-                except Exception:
-                    pass
+        reanchor_failed = False
+        if needs_reanchor:
+            if len(clean_prompt_ids) + len(comp_tokens) <= DEFAULT_MAX_SEQ_LEN:
+                compute_fn = getattr(client, 'compute_logprobs', None)
+                if callable(compute_fn):
+                    try:
+                        full_clean_ids = list(clean_prompt_ids) + list(comp_tokens)
+                        reanchor_fut = compute_fn(
+                            tinker.ModelInput.from_ints(full_clean_ids),
+                            prompt_logprobs_last_n=len(comp_tokens),
+                        )
+                        raw_clean_lps = self._await_tinker_future(
+                            reanchor_fut,
+                            timeout_s=timeout_s,
+                            op_name='reanchor_clean_logprobs',
+                            client_generation=client_gen,
+                        )
+                        if isinstance(raw_clean_lps, Sequence) and len(raw_clean_lps) >= len(comp_tokens):
+                            tail_lps = raw_clean_lps[-len(comp_tokens):]
+                            if all(x is not None and math.isfinite(float(x)) for x in tail_lps):
+                                eff_comp_logprobs = [float(x) for x in tail_lps]
+                                clean_logprobs_reanchored = True
+                    except Exception:
+                        pass
+            if not clean_logprobs_reanchored:
+                # Fail closed: NEVER silently mix `clean_prompt_ids` with steered `comp_logprobs`!
+                # Keep the exact prompt_ids under which `comp_logprobs` were sampled and mark `skip_rl=True`.
+                reanchor_failed = True
+                eff_prompt_ids = prompt_ids
+                eff_comp_logprobs = comp_logprobs
+                with self._lock:
+                    self._step_reanchor_failed_count += 1
         turn_rec = {
             'turn_index': turn_index,
             'actor_role': 'inkling',
@@ -2302,12 +2315,15 @@ class TinkerSamplingProxy:
             turn_rec['effort_level'] = cond_effort
             turn_rec['delegation_mode'] = cond_deleg
         if steering_injected and clean_prompt_ids:
-            turn_rec['collection_steering_stripped'] = True
+            turn_rec['collection_steering_stripped'] = bool(clean_logprobs_reanchored or not needs_reanchor)
             turn_rec['clean_prompt_ids'] = clean_prompt_ids
             turn_rec['collection_prompt_ids'] = prompt_ids
             if clean_logprobs_reanchored:
                 turn_rec['clean_logprobs_reanchored'] = True
                 turn_rec['collection_sampling_logprobs'] = comp_logprobs
+            if reanchor_failed:
+                turn_rec['reanchor_failed'] = True
+                turn_rec['skip_rl'] = True
         if packed_topk_sample is not None:
             turn_rec['topk_sample_logprobs'] = packed_topk_sample
         req_phase = str(body.get('x_natlang_phase') or '').strip().lower()
@@ -2317,6 +2333,8 @@ class TinkerSamplingProxy:
             turn_rec['phase'] = req_phase
         if inject_hindsight:
             turn_rec['privileged_hindsight_injected'] = True
+            turn_rec['hindsight_privileged'] = True
+            turn_rec['skip_rl'] = True
             turn_rec['student_prompt_ids'] = clean_prompt_ids if clean_prompt_ids else prompt_ids
         turn_rec.update(_executor_tags(body))
         decision_meta = extract_decision_turn_metadata(recorded_messages, tools, assistant_msg, scored=False)
@@ -2362,12 +2380,17 @@ class TinkerSamplingProxy:
                 capture_payload['effort_level'] = cond_effort
                 capture_payload['delegation_mode'] = cond_deleg
             if steering_injected and clean_prompt_ids:
-                capture_payload['collection_steering_stripped'] = True
+                capture_payload['collection_steering_stripped'] = bool(clean_logprobs_reanchored or not needs_reanchor)
                 capture_payload['clean_prompt_ids'] = clean_prompt_ids
                 if clean_logprobs_reanchored:
                     capture_payload['clean_logprobs_reanchored'] = True
+                if reanchor_failed:
+                    capture_payload['reanchor_failed'] = True
+                    capture_payload['skip_rl'] = True
             if inject_hindsight:
                 capture_payload['privileged_hindsight_injected'] = True
+                capture_payload['hindsight_privileged'] = True
+                capture_payload['skip_rl'] = True
                 capture_payload['student_prompt_ids'] = turn_rec['student_prompt_ids']
             if packed_topk_sample is not None:
                 capture_payload['topk_sample_logprobs'] = packed_topk_sample
@@ -5612,6 +5635,7 @@ def run_evolve_swe_group(
     max_model_requests: int = 30,
     inkling_token_budget: int = 12000,
     hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
+    hindsight_opsd_retry: bool = True,
     effort_delegation_conditioning: str = 'delegation',
     collection_steering_ratio: float = 0.75,
     node_bin: str = 'node',
@@ -5747,8 +5771,8 @@ def run_evolve_swe_group(
         else None
     )
 
-    def _run_attempt(sample_idx: int) -> dict[str, Any]:
-        ekey = f'evolve-s{sample_idx:02d}'
+    def _run_attempt(sample_idx: int, *, force_privileged_hindsight: bool = False) -> dict[str, Any]:
+        ekey = f'evolve-hindsight-s{sample_idx:02d}' if force_privileged_hindsight else f'evolve-s{sample_idx:02d}'
         ep_key = f'{group_id}_{ekey}'
         attempt_dir = gdir / ekey
         attempt_out = attempt_dir / 'export'
@@ -5785,7 +5809,7 @@ def run_evolve_swe_group(
             proxy.set_episode_hindsight_hints(
                 ep_key,
                 hindsight_hints,
-                inject_on_retry_only=True,
+                inject_on_retry_only=(not force_privileged_hindsight),
                 rubric_kind=eff_rubric,
             )
         _, model_label = proxy.get_sampling_client()
@@ -6231,6 +6255,8 @@ def run_evolve_swe_group(
             )
         )
         for et in exact_turns:
+            if et.get('skip_rl') or et.get('reanchor_failed') or et.get('privileged_hindsight_injected'):
+                continue
             et_phase = str(et.get('phase') or '').strip().lower()
             turn_scope: str | None = None
             turn_reward = float(rubric_score.reward)
@@ -6289,6 +6315,60 @@ def run_evolve_swe_group(
             else:
                 gt['reward'] = reward_by_ep[eid]
 
+    # Privileged-hindsight OPSD retry pass for 0-pass frontier groups (strictly excluded from GRPO `grpo_turns`,
+    # feeding ONLY verified passing retry turns with hindsight stripped into `collect_evolve_opsd_twins` -> CE).
+    if (
+        bool(hindsight_opsd_retry)
+        and hindsight_hints
+        and episodes_out
+        and not any(bool(ep.get('passed')) for ep in episodes_out)
+        and task_id not in excluded
+    ):
+        try:
+            retry_res = _run_attempt(n_samples, force_privileged_hindsight=True)
+            retry_exec_rows: list[dict[str, Any]] = list(retry_res.get('exec_rows') or ())
+            retry_exec_row = retry_res.get('exec_row')
+            retry_proxy_turns = list(retry_res.get('proxy_turns') or ())
+            retry_stdout = retry_res.get('stdout_summary')
+            retry_timed_out = bool(retry_res.get('proc_timed_out'))
+            retry_passed = False
+            retry_crit = False
+            if isinstance(retry_stdout, Mapping):
+                sr = retry_stdout.get('results')
+                if isinstance(sr, list) and sr and isinstance(sr[0], Mapping):
+                    retry_passed = bool(sr[0].get('finalPassed', sr[0].get('initialPassed', False)))
+                    retry_crit = bool(sr[0].get('criticalFailure', False))
+            elif isinstance(retry_exec_row, Mapping):
+                last_r = retry_exec_rows[-1] if retry_exec_rows else retry_exec_row
+                retry_passed = bool(last_r.get('passed', False))
+                retry_crit = bool(last_r.get('criticalFailure', False))
+            if retry_passed and not retry_timed_out and not retry_crit:
+                _, retry_rec_turns = extract_evolve_exact_id_turns(retry_exec_row, retry_proxy_turns)
+                if retry_rec_turns:
+                    episodes_out.append({
+                        'task_id': task_id,
+                        'source_groups': source_groups,
+                        'group_id': group_id,
+                        'full_episode_key': str(retry_res['ep_key']),
+                        'episode_key': str(retry_res['ekey']),
+                        'attempt_id': str(retry_res['ep_key']),
+                        'rubric_kind': eff_rubric,
+                        'evolve_domain': evolve_domain_name,
+                        'evolve_image': str(task_spec.get('dockerImage') or evolve_image),
+                        'passed': True,
+                        'timed_out': False,
+                        'critical_failure': False,
+                        'reward': 1.0,
+                        'outcome': 'hindsight_opsd_pass',
+                        'hindsight_privileged': True,
+                        'hindsight_privileged_retry': True,
+                        'skip_rl': True,
+                        'turns': retry_rec_turns,
+                        'provenance': {'hindsight_privileged': True},
+                    })
+        except Exception:
+            pass
+
     return grpo_turns, episodes_out
 
 
@@ -6299,18 +6379,19 @@ def collect_evolve_opsd_twins(
     step: int = 0,
     checkpoint_path: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Build ``natlang.opsd-evolve-twin/1`` pairs whenever an ``evolve_swe``/``evolve_architect`` group has BOTH passing & failing attempts.
+    """Build ``natlang.opsd-evolve-twin/1`` pairs whenever an ``evolve_swe``/``evolve_architect`` group
+    (or any 0-pass frontier group with a verified ``hindsight_privileged_retry`` pass) has BOTH passing & failing attempts.
 
     Fail-closed against ``excluded``. Answers are strictly withheld; failed student attempts always carry
-    ``verified=False`` and verified passing sibling attempts carry ``verified=True`` (with any privileged hindsight
-    segments stripped) so live OPSD training and ``LFM3-1.7B`` distillation stay strictly zero-leakage.
+    ``verified=False`` and verified passing sibling/hindsight-retry attempts carry ``verified=True`` (with any
+    privileged hindsight segments stripped) so live OPSD training and ``LFM3-1.7B`` distillation stay strictly
+    zero-leakage.
     """
     import convert_evolve_streams as ces
 
     by_group: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    has_hindsight_retry_groups: set[tuple[str, str]] = set()
     for ep in episodes:
-        if str(ep.get('rubric_kind') or '') not in ('evolve_swe', 'evolve_architect'):
-            continue
         tid = str(ep.get('task_id') or '')
         if not tid or tid in excluded:
             continue
@@ -6318,10 +6399,17 @@ def collect_evolve_opsd_twins(
         if any(str(g) in excluded for g in sgs if g):
             continue
         gid = str(ep.get('group_id') or '0')
+        if bool(ep.get('hindsight_privileged_retry')) or bool(ep.get('hindsight_privileged')):
+            has_hindsight_retry_groups.add((tid, gid))
         by_group.setdefault((tid, gid), []).append(ep)
 
     twins_out: list[dict[str, Any]] = []
     for (tid, gid), grp in sorted(by_group.items()):
+        is_hindsight_grp = (tid, gid) in has_hindsight_retry_groups
+        if not is_hindsight_grp:
+            grp = [ep for ep in grp if str(ep.get('rubric_kind') or '') in ('evolve_swe', 'evolve_architect')]
+        if not grp:
+            continue
         passing = [
             ep for ep in grp
             if bool(ep.get('passed'))
@@ -6335,11 +6423,13 @@ def collect_evolve_opsd_twins(
         best_pass = max(
             passing,
             key=lambda e: (
+                0 if bool(e.get('hindsight_privileged_retry')) else 1,
                 float(e.get('reward') or 0.0),
                 -int(e.get('completion_tokens') or 0),
                 -int(e.get('model_calls') or 0),
             ),
         )
+        used_hindsight = bool(best_pass.get('hindsight_privileged_retry') or best_pass.get('hindsight_privileged'))
         retry_turns = []
         for idx, t in enumerate(best_pass.get('turns') or ()):
             clean_prompt, _ = strip_privileged_hindsight_from_messages(list(t.get('prompt') or t.get('messages') or ()))
@@ -6378,6 +6468,7 @@ def collect_evolve_opsd_twins(
                     'invocation_id': str(t.get('invocation_id') or f'inv_{idx}'),
                     'verified': False,
                     'prompt': strip_privileged_hindsight_from_messages(list(t.get('prompt') or t.get('messages') or ()))[0],
+                    'tools': list(t.get('tools') or ()),
                     'target': dict(t.get('target') or {}),
                     **({'prompt_token_ids': list(t['prompt_token_ids'])} if t.get('prompt_token_ids') else {}),
                     **({'completion_token_ids': list(t['completion_token_ids'])} if t.get('completion_token_ids') else {}),
@@ -6393,6 +6484,7 @@ def collect_evolve_opsd_twins(
                 'training_step': int(step),
                 'checkpoint_path': checkpoint_path,
                 'evolve_image': fail_ep.get('evolve_image'),
+                **({'hindsight_privileged': True} if used_hindsight else {}),
             })
             twins_out.append({
                 'schema': 'natlang.opsd-evolve-twin/1',
@@ -6403,6 +6495,7 @@ def collect_evolve_opsd_twins(
                 'failed_attempt_id': str(fail_ep.get('attempt_id') or fail_ep.get('full_episode_key') or ''),
                 'verified_retry_attempt_id': str(best_pass.get('attempt_id') or best_pass.get('full_episode_key') or ''),
                 'answers_withheld': True,
+                'hindsight_privileged': used_hindsight,
                 'fact_kinds': sorted({f['kind'] for f in facts}),
                 'diagnostic_facts': facts,
                 'student_turns': fail_turns,
@@ -6705,6 +6798,7 @@ def run_task_group(
     verified_kb_out: Path | None = None,
     excluded: frozenset[str] = frozenset(),
     hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
+    hindsight_opsd_retry: bool = True,
     effort_delegation_conditioning: str = 'delegation',
     collection_steering_ratio: float = 0.75,
     evolve_cli_path: str | os.PathLike[str] | None = None,
@@ -6747,6 +6841,7 @@ def run_task_group(
             max_model_requests=max_model_requests,
             inkling_token_budget=int(inkling_token_budget),
             hindsight_hints=hindsight_hints,
+            hindsight_opsd_retry=hindsight_opsd_retry,
             effort_delegation_conditioning=effort_delegation_conditioning,
             collection_steering_ratio=collection_steering_ratio,
             evolve_cli_path=evolve_cli_path,
@@ -6859,7 +6954,7 @@ def run_task_group(
         else None
     )
 
-    def _run_one(entry: dict[str, Any]) -> tuple[str, int]:
+    def _run_one(entry: dict[str, Any], *, force_privileged_hindsight: bool = False) -> tuple[str, int]:
         ep_key = f"{group_id}_{entry['key']}"
         proxy.configure_episode(ep_key, delegate_children=delegate_children)
         if conditioning_regime is not None and proxy_supports_cond:
@@ -6874,7 +6969,7 @@ def run_task_group(
             proxy.set_episode_hindsight_hints(
                 ep_key,
                 hindsight_hints,
-                inject_on_retry_only=True,
+                inject_on_retry_only=(not force_privileged_hindsight),
                 rubric_kind=rubric_kind,
             )
         entry = dict(entry)
@@ -7128,7 +7223,13 @@ def run_task_group(
             )
         )
         for t in inkling_turns:
-            if t.get('is_decision_score') or t.get('privileged_hindsight_injected') or not t.get('completion_ids'):
+            if (
+                t.get('is_decision_score')
+                or t.get('privileged_hindsight_injected')
+                or t.get('skip_rl')
+                or t.get('reanchor_failed')
+                or not t.get('completion_ids')
+            ):
                 continue
             j_role = (
                 ('executor' if (t.get('invocation_role') == 'child' or t.get('executor_case_id') is not None) else 'supervisor')
@@ -7149,7 +7250,7 @@ def run_task_group(
             )
             train_prompt_ids = (
                 list(t['clean_prompt_ids'])
-                if isinstance(t.get('clean_prompt_ids'), list) and t.get('clean_prompt_ids')
+                if (t.get('clean_logprobs_reanchored') and isinstance(t.get('clean_prompt_ids'), list) and t.get('clean_prompt_ids'))
                 else t['prompt_ids']
             )
             grpo_turns.append({
@@ -7191,6 +7292,74 @@ def run_task_group(
         eid = gt['episode_id']
         if eid in reward_by_ep:
             gt['reward'] = reward_by_ep[eid]
+
+    # Privileged-hindsight OPSD retry pass for 0-pass frontier groups (strictly excluded from GRPO `grpo_turns`,
+    # feeding ONLY verified passing retry turns with hindsight stripped into `collect_evolve_opsd_twins` -> CE).
+    if (
+        bool(hindsight_opsd_retry)
+        and hindsight_hints
+        and entries
+        and episodes_out
+        and not any(bool(ep.get('passed')) for ep in episodes_out)
+        and task_id not in excluded
+    ):
+        try:
+            retry_entry = dict(entries[0])
+            retry_entry['key'] = f"{retry_entry['key']}_hindsight_opsd"
+            retry_entry['sample'] = len(entries)
+            retry_ep_key = f"{group_id}_{retry_entry['key']}"
+            _run_one(retry_entry, force_privileged_hindsight=True)
+            retry_inkling_turns, _ = proxy.pop_episode_captures(retry_ep_key)
+            retry_jfile = gdir / f"{retry_entry['key']}.journal.jsonl"
+            retry_rfile = gdir / f"{retry_entry['key']}.rollouts.jsonl"
+            if retry_jfile.is_file():
+                retry_dir = gdir / '_hindsight_opsd_score'
+                retry_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(gdir / 'cases.jsonl', retry_dir / 'cases.jsonl')
+                shutil.copy2(retry_jfile, retry_dir / 'journal.jsonl')
+                task_rollouts.score(retry_dir, retry_rfile, neuralese_bonus=0.0, efficiency_weight=0.0)
+                r_rows = list(read_jsonl(retry_rfile)) if retry_rfile.is_file() else []
+                r_sc = r_rows[0] if r_rows else None
+                if isinstance(r_sc, Mapping) and bool(r_sc.get('passed')) and not bool(r_sc.get('timed_out')) and retry_inkling_turns:
+                    clean_retry_turns = [
+                        {
+                            **_executor_tags(t),
+                            'messages': strip_privileged_hindsight_from_messages(
+                                strip_collection_steering_from_messages(list(t.get('messages') or ()))[0]
+                            )[0],
+                            'tools': list(t.get('tools') or ()),
+                            'target': t['assistant_message'],
+                            'prompt_tokens': int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())),
+                            'completion_tokens': int(t.get('completion_tokens') or len(t.get('completion_ids') or ())),
+                            'actor_role': str(t.get('actor_role') or 'inkling'),
+                            'invocation_role': str(t.get('invocation_role') or 'root'),
+                            'truncated': bool(t.get('truncated')),
+                            **({'student_prompt_ids': list(t['student_prompt_ids'])} if isinstance(t.get('student_prompt_ids'), list) and t.get('student_prompt_ids') else {}),
+                            **({'completion_token_ids': list(t['completion_ids'])} if isinstance(t.get('completion_ids'), list) and t.get('completion_ids') else {}),
+                        }
+                        for t in retry_inkling_turns
+                    ]
+                    episodes_out.append({
+                        'task_id': task_id,
+                        'source_groups': source_groups,
+                        'group_id': group_id,
+                        'full_episode_key': retry_ep_key,
+                        'episode_key': retry_entry['key'],
+                        'attempt_id': retry_ep_key,
+                        'rubric_kind': rubric_kind,
+                        'passed': True,
+                        'timed_out': False,
+                        'critical_failure': False,
+                        'reward': 1.0,
+                        'outcome': 'hindsight_opsd_pass',
+                        'hindsight_privileged': True,
+                        'hindsight_privileged_retry': True,
+                        'skip_rl': True,
+                        'turns': clean_retry_turns,
+                        'provenance': {'hindsight_privileged': True},
+                    })
+        except Exception:
+            pass
 
     return grpo_turns, episodes_out
 
@@ -7403,6 +7572,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Extract concise answer-withheld procedural hints from recently solved same-family tasks '
                         'and inject them as privileged guidance on teacher/architect retries, stripped on student '
                         'scoring (default: on; --no-hindsight-hints opts out)')
+    p.add_argument('--hindsight-opsd-retry', action=argparse.BooleanOptionalAction, default=True,
+                   help='On 0-pass frontier groups with available HindsightHintBank hints, run one privileged-hindsight '
+                        'OPSD retry pass whose verified clean turns feed OPSD CE datums without entering GRPO '
+                        '(default: on; --no-hindsight-opsd-retry opts out)')
     p.add_argument('--weakness-replay', action=argparse.BooleanOptionalAction, default=True,
                    help='Track failing families/failure modes from recorded rollouts and prioritize verified sibling '
                         'tasks & targeted weakness cases (default: on; --no-weakness-replay opts out)')
@@ -8359,6 +8532,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     verified_kb_out=(work / 'evolved-kb' / 'verified_admitted_kb.jsonl'),
                     excluded=excluded,
                     hindsight_hints=task_hindsight_hints,
+                    hindsight_opsd_retry=bool(getattr(args, 'hindsight_opsd_retry', True)),
                     effort_delegation_conditioning=str(getattr(args, 'effort_delegation_conditioning', 'delegation')),
                     collection_steering_ratio=float(getattr(args, 'collection_steering_ratio', 0.75)),
                 )
@@ -8530,10 +8704,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     tinker_mod=tinker,
                 )
 
-            # Update Curriculum v2 frontiers/visit decay, weakness replay tracker, and hindsight hint bank.
-            outcome_sched_summary = scheduler.record_step_outcomes(all_eps, step=step)
+            # Update Curriculum v2 frontiers/visit decay, weakness replay tracker, and hindsight hint bank
+            # using strictly unassisted student episodes (excluding privileged-hindsight OPSD retry passes).
+            student_eps = [e for e in all_eps if not bool(e.get('hindsight_privileged_retry'))]
+            outcome_sched_summary = scheduler.record_step_outcomes(student_eps, step=step)
             hindsight_added = (
-                hindsight_bank.record_episodes(all_eps, excluded=excluded, step=step)
+                hindsight_bank.record_episodes(student_eps, excluded=excluded, step=step)
                 if bool(getattr(args, 'hindsight_hints', True))
                 else 0
             )
@@ -8705,11 +8881,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     write_json_durable(work / f'scheduler-state-{step:06d}.json', last_updated_sched_state)
                     _rotate_scheduler_state_files(work, keep=3)
 
-            pass_cnt = sum(1 for e in all_eps if e['passed'])
-            to_cnt = sum(1 for e in all_eps if e['timed_out'])
-            rubric_counts = Counter(str(e.get('rubric_kind') or 'natlang_grpo') for e in all_eps)
-            rubric_passes = Counter(str(e.get('rubric_kind') or 'natlang_grpo') for e in all_eps if e['passed'])
-            n_eps = max(1, len(all_eps))
+            pass_cnt = sum(1 for e in student_eps if e['passed'])
+            to_cnt = sum(1 for e in student_eps if e['timed_out'])
+            rubric_counts = Counter(str(e.get('rubric_kind') or 'natlang_grpo') for e in student_eps)
+            rubric_passes = Counter(str(e.get('rubric_kind') or 'natlang_grpo') for e in student_eps if e['passed'])
+            n_eps = max(1, len(student_eps))
             rec = {
                 'event': 'tinker_online_grpo_step',
                 'step': step,
@@ -8736,6 +8912,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     sum(float(e.get('budget_exhaustion_penalty') or 0.0) for e in all_eps) / n_eps, 5
                 ),
                 'worker_fallback_count': proxy.consume_worker_fallback_count(),
+                'reanchor_failed_count': (
+                    proxy.consume_reanchor_failed_count() + int(stats.get('reanchor_failed_count', 0))
+                ),
+                'hindsight_opsd_retries_passed': sum(
+                    1 for e in all_eps if bool(e.get('hindsight_privileged_retry')) and bool(e.get('passed'))
+                ),
                 'mean_calls': round(sum(int(e.get('model_calls') or 0) for e in all_eps) / n_eps, 2),
                 'mean_completion_tokens': round(sum(int(e.get('completion_tokens') or 0) for e in all_eps) / n_eps, 1),
                 'worker_calls': sum(int(e.get('worker_calls') or 0) for e in all_eps),

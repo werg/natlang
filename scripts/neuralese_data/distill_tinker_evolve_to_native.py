@@ -1252,14 +1252,22 @@ def build_gx10_exp0_sft_command(
     lr: float = 2e-5,
     batch_loss_tokens: int = 24000,
     lora_rank: int = 128,
-    activation_gb: float = 56.0,
+    activation_gb: float = 24.0,
+    max_steps: int | None = None,
+    write_checkpoint: bool = True,
     ledger_unit: str = 'distill-tinker-evolve-lfm3',
     ledger_budget_gb: int = DEFAULT_GX10_LEDGER_BUDGET_GB,
+    val_chain_count: int | None = None,
 ) -> tuple[list[str], list[str]]:
     """Build the exact ``exp0_sft.py train`` command + ``memory_ledger.py`` wrapper for Dec 27 GX10 GPU execution.
 
-    Strictly preserves Neuralese compatibility (never disables trainable Neuralese role-marker rows).
+    Strictly preserves Neuralese compatibility (never disables trainable Neuralese role-marker rows),
+    caps ``--activation-gb`` strictly inside ``ledger_budget_gb * 0.50`` to prevent unified-memory OOM,
+    passes ``--open-goal-mix-check off``, guards ``--val-chains``/``--keep-best-val`` on non-empty validation
+    splits, and wires ``--max-steps`` + ``--checkpoint-at-max-steps`` cleanly.
     """
+    max_act_gb = round(max(8.0, float(ledger_budget_gb) * 0.50), 1)
+    eff_activation_gb = round(max(4.0, min(float(activation_gb), max_act_gb)), 1)
     exp0_cmd = [
         str(python_bin),
         str(REPO_ROOT / 'scripts' / 'neuralese_data' / 'exp0_sft.py'),
@@ -1272,14 +1280,32 @@ def build_gx10_exp0_sft_command(
         '--lr', str(float(lr)),
         '--batch-loss-tokens', str(int(batch_loss_tokens)),
         '--lora-rank', str(int(lora_rank)),
-        '--activation-gb', str(float(activation_gb)),
+        '--activation-gb', str(eff_activation_gb),
+        '--open-goal-mix-check', 'off',
         '--tinker-topk-kl-weight', f'{float(alpha):.4f}',
         '--tinker-topk-ce-weight', f'{max(0.0, 1.0 - float(alpha)):.4f}',
         '--tinker-topk-temp', f'{float(temperature):.4f}',
         '--tinker-topk-mode', str(kl_mode),
         '--context-masks', 'on',
     ]
+    if max_steps is not None and int(max_steps) > 0:
+        exp0_cmd.extend(['--max-steps', str(int(max_steps))])
+        if write_checkpoint:
+            exp0_cmd.append('--checkpoint-at-max-steps')
+
+    has_val = False
     if chains_val is not None and chains_val.is_file():
+        if val_chain_count is not None:
+            has_val = int(val_chain_count) > 0
+        else:
+            try:
+                with chains_val.open('rb') as _vfh:
+                    _vobj = pickle.load(_vfh)
+                _vlist = _vobj.get('chains') if isinstance(_vobj, Mapping) else _vobj
+                has_val = bool(_vlist and len(_vlist) > 0)
+            except Exception:
+                has_val = False
+    if has_val and chains_val is not None:
         exp0_cmd.extend(['--val-chains', str(chains_val), '--keep-best-val', chains_val.stem])
     if sidecar_path is not None and sidecar_path.is_file():
         exp0_cmd.extend(['--tinker-topk-sidecar', str(sidecar_path)])
@@ -1356,10 +1382,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--trainer', choices=('exp0_sft', 'torch', 'none'), default='exp0_sft',
                    help='Local training backend: exp0_sft (GX10 LFM3 default), torch (direct PyTorch), or none')
     p.add_argument('--epochs', type=int, default=2, help='Training epochs for exp0_sft (default 2)')
+    p.add_argument('--max-steps', type=int, default=None,
+                   help='Optional optimizer step cap forwarded to exp0_sft.py (also honors NATLANG_DISTILL_MAX_STEPS)')
+    p.add_argument('--write-checkpoint', action=argparse.BooleanOptionalAction, default=True,
+                   help='With --max-steps, pass --checkpoint-at-max-steps to exp0_sft.py so checkpoint.pt is written (default: on)')
     p.add_argument('--lr', type=float, default=2e-5, help='Learning rate (default 2e-5)')
     p.add_argument('--batch-loss-tokens', type=int, default=24000, help='Target loss tokens per optimizer step')
     p.add_argument('--lora-rank', type=int, default=128, help='LoRA rank for exp0_sft (default 128)')
-    p.add_argument('--activation-gb', type=float, default=56.0, help='Activation budget GiB on GX10 (default 56)')
+    p.add_argument('--activation-gb', type=float, default=24.0,
+                   help='Activation budget GiB on GX10 (automatically capped at ledger_budget_gb * 0.50; default 24)')
     p.add_argument('--ledger-unit', default='distill-tinker-evolve-lfm3',
                    help='systemd/memory_ledger unit name emitted in GX10 launch plan')
     p.add_argument('--ledger-budget-gb', type=int, default=DEFAULT_GX10_LEDGER_BUDGET_GB,
@@ -1490,12 +1521,23 @@ def run_pipeline(
 
     base_str = str(args.student_model or '<LFM3_BASE_MODEL_DIR>')
     ckpt_str = str(args.checkpoint or base_str)
+    eff_max_steps = getattr(args, 'max_steps', None)
+    if eff_max_steps is None:
+        env_steps = os.environ.get('NATLANG_DISTILL_MAX_STEPS', '').strip()
+        if env_steps:
+            try:
+                parsed_steps = int(env_steps)
+                if parsed_steps > 0:
+                    eff_max_steps = parsed_steps
+            except ValueError:
+                pass
+    eff_write_ckpt = bool(getattr(args, 'write_checkpoint', True))
     exp0_cmd, ledger_cmd = build_gx10_exp0_sft_command(
         python_bin=sys.executable,
         base_model=base_str,
         checkpoint=ckpt_str,
         chains_train=(chains_train_path or (out_dir / 'chains_train.pkl')),
-        chains_val=chains_val_path,
+        chains_val=(chains_val_path if val_chains else None),
         out_dir=out_dir,
         sidecar_path=sidecar_path,
         alpha=float(args.alpha),
@@ -1506,8 +1548,11 @@ def run_pipeline(
         batch_loss_tokens=int(args.batch_loss_tokens),
         lora_rank=int(args.lora_rank),
         activation_gb=float(args.activation_gb),
+        max_steps=eff_max_steps,
+        write_checkpoint=eff_write_ckpt,
         ledger_unit=str(args.ledger_unit),
         ledger_budget_gb=int(args.ledger_budget_gb),
+        val_chain_count=len(val_chains),
     )
 
     train_executed = False

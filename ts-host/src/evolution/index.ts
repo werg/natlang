@@ -48,6 +48,7 @@ export {
 } from './salvage.js';
 export type { SalvageRunReport, SalvageTaskResult } from './salvage.js';
 export {
+  EXECUTOR_SERVICE_DECLARATIONS,
   createNatlangDomainArchitect,
   createNatlangDomainConsolidator,
   createNatlangDomainExecutor,
@@ -58,19 +59,27 @@ export {
 export type { ModelRunnerConfig } from './agent-runner.js';
 export {
   AUDIT_SPEC_CONTRACT_NL_SOURCE,
+  COMPARE_CANDIDATES_NL_SOURCE,
   RESOLVE_BORDERLINE_CONSENSUS_NL_SOURCE,
   auditSpecContract,
+  candidatesTieOnRank,
   collectCandidateArtifacts,
+  compareCandidates,
+  evaluateCandidateActionSignals,
   formatCriticFeedbackForRepair,
+  hasWorkspaceChanges,
   reconcileBorderlineConsensus,
   resolveBorderlineLabel,
   resolveSpecCriticEnabled,
   runAdversarialSpecCritic,
+  runPairwiseCandidateJudge,
   selectBestCandidateWithCritic,
+  summarizeShellVerificationActions,
 } from './spec-critic.js';
 export type {
   BorderlineConsensusOptions,
   BorderlineConsensusResult,
+  CandidateActionSignals,
   CandidateForSelection,
   CandidateSelectionEvaluation,
   CandidateSelectionResult,
@@ -78,6 +87,7 @@ export type {
   CollectedCandidateArtifacts,
   ConsensusItemInput,
   ConsensusResolvedItem,
+  PairwiseJudgeResult,
   RunAdversarialSpecCriticInput,
   SpecCriticOptions,
   SpecCriticRunResult,

@@ -87,7 +87,7 @@ export type ChatCompletionOptions = {
   /** Loaded llama.cpp LoRA adapter index (artifact ID -> slot index) for per-request `request.adapters` mapping. */
   loraIndex?: ReadonlyMap<string, number> | (() => ReadonlyMap<string, number>);
   /** The transport accepts per-request Shared-Basis LoRA `shared_basis_cores` via `x_natlang_adapters` (llama-server / wllama `natlang-b12102+`). */
-  sharedBasis?: boolean;
+  sharedBasis?: boolean | (() => boolean);
   /** The transport accepts `x_natlang_rl_capture` (local/LAN SGLang & Tinker proxies) when `request.exact_ids` is set. */
   rlCapture?: boolean;
   /**
@@ -484,7 +484,10 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
           const sharedBasisEntries = normalizedAdapters.filter(entry => typeof entry.shared_basis_cores === 'string' && entry.shared_basis_cores.length > 0);
           const staticEntries = normalizedAdapters.filter(entry => !(typeof entry.shared_basis_cores === 'string' && entry.shared_basis_cores.length > 0)) as Array<{ id: string; scale: number }>;
           if (sharedBasisEntries.length) {
-            if (!options.sharedBasis && !resolvedLoraIndex) {
+            const sharedBasisEnabled = typeof options.sharedBasis === 'function'
+              ? options.sharedBasis()
+              : Boolean(options.sharedBasis);
+            if (!sharedBasisEnabled && !resolvedLoraIndex) {
               throw Object.assign(new Error('neuralese-native-adapters-unavailable: this call binds Shared-Basis weight ' +
                 'adapters, which require a native-state server or llama.cpp / wllama with --shared-basis'),
                 { code: 'neuralese-native-adapters-unavailable' });

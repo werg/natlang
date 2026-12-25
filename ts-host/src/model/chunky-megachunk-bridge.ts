@@ -9,6 +9,10 @@ import {
   formatSubagentTraceForMegachunk,
   type ChunkyClientOptions,
   type ChunkyCreateSessionOptions,
+  type ChunkyForkSessionOptions,
+  type ChunkyKbPromoteResponse,
+  type ChunkyKbQueryHit,
+  type ChunkyKbQueryResponse,
   type EncodedMegachunk,
   type PrefillMegachunkResponse,
 } from './chunky-client.js';
@@ -19,6 +23,20 @@ import type {
   ChunkyMegachunkHook,
   ChunkyMegachunkTelemetry,
 } from '../runtime/chunky-hook.js';
+
+export type ChunkyKbStartContext = {
+  sessionId: string;
+  hits: readonly ChunkyKbQueryHit[];
+  telemetry: ChunkyKbQueryResponse['telemetry'];
+  contextText: string;
+};
+
+export type ChunkyInvocationEndMeta = {
+  outcome?: string;
+  verified?: boolean;
+  taskId?: string;
+  definitionId?: string;
+};
 
 export type ChunkyMegachunkBridgeOptions = (
   | { client: ChunkySessionClient; endpoint?: string }
@@ -32,8 +50,28 @@ export type ChunkyMegachunkBridgeOptions = (
   autoCleanupSessions?: boolean;
   /** Maximum characters kept when serializing a child subagent trace (default 32000). */
   maxTraceChars?: number;
+  /** Named durable Chunky KB ID to attach to sessions and promote verified records into. */
+  kbId?: string;
+  /** Optional hierarchical KB family scope forwarded on session creation and fork. */
+  family?: string;
+  /** Fork the parent's Chunky session O(1) on child invocation start (default true). */
+  forkChildSessions?: boolean;
+  /** Query live differentiable Chunky KB on invocation start when sidecar KB mode is active (default true when `kbId` or `writeToKb` is active). */
+  queryKbOnStart?: boolean;
+  /** Top-K hits requested from `queryKb` on invocation start (default 6). */
+  kbQueryTopK?: number;
+  /** Promote verified session-local KB records into durable Chunky bank before `deleteSession` (default true). */
+  promoteOnVerified?: boolean;
+  /** Optional target durable KB ID for `promoteKb` (defaults to `kbId`). */
+  promoteTargetKbId?: string;
+  /** Optional persistence path forwarded to `promoteKb`. */
+  promotePersistPath?: string;
   /** Optional observer invoked after each successful megachunk handoff. */
   onMegachunk?: (telemetry: ChunkyMegachunkTelemetry, response: PrefillMegachunkResponse) => void;
+  /** Optional observer invoked after a live sidecar KB query on invocation start. */
+  onKbQuery?: (callId: string, response: ChunkyKbQueryResponse) => void;
+  /** Optional observer invoked after promoting verified session-local KB records. */
+  onKbPromote?: (callId: string, response: ChunkyKbPromoteResponse) => void;
 };
 
 function encodedMetaOf(encoded: EncodedMegachunk | undefined): ChunkyEncodedMegachunkMeta | undefined {
@@ -81,10 +119,25 @@ function parseBoolEnv(raw: string | undefined): boolean | undefined {
   return undefined;
 }
 
+function formatKbHitsForContext(hits: readonly ChunkyKbQueryHit[]): string {
+  if (!hits.length) return '';
+  const admitted = hits.filter(h => h.admitted);
+  const chosen = admitted.length > 0 ? admitted : hits.slice(0, 4);
+  const lines = chosen.map((h, i) => {
+    const src = h.source_id ? ` source=${h.source_id}` : '';
+    const task = h.task_id ? ` task=${h.task_id}` : '';
+    const grp = h.group_id ? ` group=${h.group_id}` : '';
+    const flag = h.admitted ? 'admitted' : 'candidate';
+    return `${i + 1}. [record=${h.record_id} n=${h.ngram_order} score=${h.score.toFixed(3)} ${flag}${src}${task}${grp}]`;
+  });
+  return `[Chunky Differentiable KB Hits]\n${lines.join('\n')}`;
+}
+
 /**
  * Bridges NatLang subagent/lambda completions into their parent invocation's `chunky` session as
  * parent-goal-conditioned megachunks (or direct latent tensor handoffs when the child already
- * produced an `encoded_megachunk`).
+ * produced an `encoded_megachunk`), forks child sessions O(1), queries live differentiable KB
+ * hits on invocation start, and promotes verified session-local KB records before teardown.
  */
 export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
   readonly client: ChunkySessionClient;
@@ -92,11 +145,21 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
   private readonly returnTensors: boolean;
   private readonly autoCleanupSessions: boolean;
   private readonly maxTraceChars: number;
+  private readonly kbId?: string;
+  private readonly family?: string;
+  private readonly forkChildSessions: boolean;
+  private readonly queryKbOnStart: boolean;
+  private readonly kbQueryTopK: number;
+  private readonly promoteOnVerified: boolean;
+  private readonly promoteTargetKbId?: string;
+  private readonly promotePersistPath?: string;
   private readonly onMegachunk?: (telemetry: ChunkyMegachunkTelemetry, response: PrefillMegachunkResponse) => void;
+  private readonly onKbQuery?: (callId: string, response: ChunkyKbQueryResponse) => void;
+  private readonly onKbPromote?: (callId: string, response: ChunkyKbPromoteResponse) => void;
 
   /** Active invocationId -> chunkySessionId mapping. */
   private readonly sessions = new Map<string, string>();
-  /** In-flight session creation promises, deduplicated for parallel child calls. */
+  /** In-flight session creation/fork promises, deduplicated for parallel child calls. */
   private readonly pendingSessions = new Map<string, Promise<string>>();
   /** invocationId -> formatted goal prompt for query-aware child compression. */
   private readonly invocationGoals = new Map<string, string>();
@@ -106,6 +169,10 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
   private readonly parentMegachunks = new Map<string, ChunkyMegachunkTelemetry[]>();
   /** Sessions created/owned by this bridge (vs externally registered ones). */
   private readonly ownedSessions = new Set<string>();
+  /** Invocations whose Chunky session received session-local KB writes. */
+  private readonly sessionsWithKbWrites = new Set<string>();
+  /** Live Chunky KB query results surfaced on invocation start. */
+  private readonly invocationKbContexts = new Map<string, ChunkyKbStartContext>();
 
   constructor(options: ChunkyMegachunkBridgeOptions) {
     this.client = options.client ?? new ChunkySessionClient({
@@ -119,7 +186,17 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     this.returnTensors = options.returnTensors === true;
     this.autoCleanupSessions = options.autoCleanupSessions !== false;
     this.maxTraceChars = options.maxTraceChars ?? 32_000;
+    this.kbId = options.kbId;
+    this.family = options.family;
+    this.forkChildSessions = options.forkChildSessions !== false;
+    this.queryKbOnStart = options.queryKbOnStart ?? (Boolean(options.kbId) || this.writeToKb);
+    this.kbQueryTopK = Math.max(1, options.kbQueryTopK ?? 6);
+    this.promoteOnVerified = options.promoteOnVerified !== false;
+    this.promoteTargetKbId = options.promoteTargetKbId ?? options.kbId;
+    this.promotePersistPath = options.promotePersistPath;
     this.onMegachunk = options.onMegachunk;
+    this.onKbQuery = options.onKbQuery;
+    this.onKbPromote = options.onKbPromote;
   }
 
   /** Return the tracked `chunky` session ID for an invocation, if one has been created or bound. */
@@ -153,14 +230,29 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     return new Map(this.sessions);
   }
 
+  /** Mark an invocation's session as holding session-local KB writes eligible for promotion. */
+  markSessionKbWritten(invocationId: string): void {
+    this.sessionsWithKbWrites.add(invocationId);
+  }
+
+  /** Retrieve the live Chunky KB hits surfaced at invocation start, if any. */
+  getInvocationKbContext(invocationId: string): ChunkyKbStartContext | undefined {
+    return this.invocationKbContexts.get(invocationId);
+  }
+
   /** Ensure a `chunky` session exists for `invocationId`, creating one lazily and deduplicating concurrent callers. */
   async ensureSession(invocationId: string, opts?: ChunkyCreateSessionOptions): Promise<string> {
     const existing = this.sessions.get(invocationId);
     if (existing) return existing;
     const inflight = this.pendingSessions.get(invocationId);
     if (inflight) return inflight;
+    const mergedOpts: ChunkyCreateSessionOptions = {
+      ...(this.kbId ? { kbId: this.kbId } : {}),
+      ...(this.family ? { family: this.family } : {}),
+      ...opts,
+    };
     const promise = (async () => {
-      const created = await this.client.createSession(opts);
+      const created = await this.client.createSession(mergedOpts);
       this.sessions.set(invocationId, created.session_id);
       this.ownedSessions.add(invocationId);
       return created.session_id;
@@ -173,17 +265,100 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     }
   }
 
-  /** Fork the parent invocation's `chunky` session for a child invocation and track it. */
-  async forkChildSession(parentCallId: string, childCallId: string): Promise<string> {
-    const parentSessionId = await this.ensureSession(parentCallId);
-    const forked = await this.client.forkSession(parentSessionId);
-    this.sessions.set(childCallId, forked.session_id);
-    this.ownedSessions.add(childCallId);
-    return forked.session_id;
+  /** Fork the parent invocation's `chunky` session O(1) for a child invocation, forwarding `task_id` & `family`. */
+  async forkChildSession(
+    parentCallId: string,
+    childCallId: string,
+    opts?: ChunkyForkSessionOptions,
+  ): Promise<string> {
+    const existing = this.sessions.get(childCallId);
+    if (existing) return existing;
+    const inflight = this.pendingSessions.get(childCallId);
+    if (inflight) return inflight;
+    const effFamily = opts?.family ?? this.family;
+    const effTaskId = opts?.task_id ?? opts?.taskId;
+    const promise = (async () => {
+      const parentSessionId = await this.ensureSession(parentCallId, {
+        ...(effTaskId ? { taskId: effTaskId } : {}),
+        ...(effFamily ? { family: effFamily } : {}),
+      });
+      const forked = await this.client.forkSession(parentSessionId, {
+        ...(effTaskId ? { taskId: effTaskId } : {}),
+        ...(effFamily ? { family: effFamily } : {}),
+        ...(opts?.sourceId || opts?.source_id ? { sourceId: opts.source_id ?? opts.sourceId } : {}),
+      });
+      this.sessions.set(childCallId, forked.session_id);
+      this.ownedSessions.add(childCallId);
+      return forked.session_id;
+    })();
+    this.pendingSessions.set(childCallId, promise);
+    try {
+      return await promise;
+    } finally {
+      this.pendingSessions.delete(childCallId);
+    }
   }
 
-  onInvocationStart(context: ChunkyInvocationStartContext): void {
-    this.invocationGoals.set(context.callId, formatParentGoal(context));
+  /** Query the live Chunky differentiable KB attached to an invocation's session. */
+  async queryInvocationKb(
+    invocationId: string,
+    queryText: string,
+    opts?: { topK?: number; excludeTaskIds?: readonly string[] },
+  ): Promise<ChunkyKbStartContext | undefined> {
+    const trimmed = queryText.trim();
+    if (!trimmed) return undefined;
+    const sessionId = this.sessions.get(invocationId);
+    if (!sessionId) return undefined;
+    const res = await this.client.queryKb(sessionId, {
+      queryText: trimmed,
+      topK: opts?.topK ?? this.kbQueryTopK,
+      ...(opts?.excludeTaskIds ? { excludeTaskIds: opts.excludeTaskIds } : {}),
+    });
+    this.onKbQuery?.(invocationId, res);
+    const ctx: ChunkyKbStartContext = {
+      sessionId,
+      hits: res.hits ?? [],
+      telemetry: res.telemetry,
+      contextText: formatKbHitsForContext(res.hits ?? []),
+    };
+    this.invocationKbContexts.set(invocationId, ctx);
+    return ctx;
+  }
+
+  async onInvocationStart(
+    context: ChunkyInvocationStartContext & { queryText?: string; family?: string },
+  ): Promise<void> {
+    const goal = formatParentGoal(context);
+    this.invocationGoals.set(context.callId, goal);
+    const effFamily = context.family ?? this.family;
+    if (context.parentCallId && this.forkChildSessions) {
+      await this.forkChildSession(context.parentCallId, context.callId, {
+        taskId: context.taskId,
+        family: effFamily,
+      });
+    } else if (this.kbId) {
+      await this.ensureSession(context.callId, {
+        kbId: this.kbId,
+        family: effFamily,
+        taskId: context.taskId,
+      });
+    }
+    if (this.queryKbOnStart) {
+      const queryText = (context.queryText ?? goal).trim();
+      const targetCallId = this.sessions.has(context.callId)
+        ? context.callId
+        : (context.parentCallId && this.sessions.has(context.parentCallId) ? context.parentCallId : undefined);
+      if (targetCallId && queryText) {
+        try {
+          const kbCtx = await this.queryInvocationKb(targetCallId, queryText);
+          if (kbCtx && targetCallId !== context.callId) {
+            this.invocationKbContexts.set(context.callId, kbCtx);
+          }
+        } catch {
+          /* Best-effort KB query: never block invocation startup when server lacks kb/query or KB is empty. */
+        }
+      }
+    }
   }
 
   async onChildComplete(context: ChunkyChildCompleteContext): Promise<ChunkyMegachunkTelemetry> {
@@ -248,6 +423,10 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
       ...(encodedMeta ? { encoded_megachunk: encodedMeta } : {}),
     };
 
+    if (effectiveWriteToKb) {
+      this.sessionsWithKbWrites.add(context.parentCallId);
+    }
+
     let history = this.parentMegachunks.get(context.parentCallId);
     if (!history) {
       history = [];
@@ -258,17 +437,42 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     return telemetry;
   }
 
-  async onInvocationEnd(callId: string, _parentCallId: string | null): Promise<void> {
+  async onInvocationEnd(
+    callId: string,
+    _parentCallId: string | null,
+    meta?: ChunkyInvocationEndMeta,
+  ): Promise<void> {
     this.invocationGoals.delete(callId);
     this.childEncodedTensors.delete(callId);
-    if (!this.autoCleanupSessions) return;
-    // Wait for any in-flight creation for this invocation before deleting.
+    this.invocationKbContexts.delete(callId);
+    // Wait for any in-flight creation/fork for this invocation before promoting or deleting.
     const inflight = this.pendingSessions.get(callId);
     if (inflight) {
       try { await inflight; } catch { /* ignore creation failure on cleanup */ }
     }
     const sessionId = this.sessions.get(callId);
+    const hadKbWrites = this.sessionsWithKbWrites.delete(callId);
     if (!sessionId) return;
+
+    const isVerified = meta?.verified === true || meta?.outcome === 'done';
+    if (
+      isVerified
+      && this.promoteOnVerified
+      && (hadKbWrites || this.promoteTargetKbId !== undefined)
+    ) {
+      try {
+        const promoted = await this.client.promoteKb(sessionId, {
+          ...(this.promoteTargetKbId ? { targetKbId: this.promoteTargetKbId } : {}),
+          ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+          ...(this.promotePersistPath ? { persistPath: this.promotePersistPath } : {}),
+        });
+        this.onKbPromote?.(callId, promoted);
+      } catch {
+        /* Best-effort promotion never blocks session teardown or fails a call. */
+      }
+    }
+
+    if (!this.autoCleanupSessions) return;
     this.sessions.delete(callId);
     const owned = this.ownedSessions.delete(callId);
     if (owned) {
@@ -288,6 +492,8 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     this.ownedSessions.clear();
     this.invocationGoals.clear();
     this.childEncodedTensors.clear();
+    this.sessionsWithKbWrites.clear();
+    this.invocationKbContexts.clear();
     await Promise.allSettled(
       entries
         .filter(([invocationId]) => owned.has(invocationId))
@@ -302,14 +508,25 @@ export type ChunkyMegachunkBridgeEnvOverrides = Partial<ChunkyClientOptions> & {
   returnTensors?: boolean;
   autoCleanupSessions?: boolean;
   maxTraceChars?: number;
+  kbId?: string;
+  family?: string;
+  forkChildSessions?: boolean;
+  queryKbOnStart?: boolean;
+  kbQueryTopK?: number;
+  promoteOnVerified?: boolean;
+  promoteTargetKbId?: string;
+  promotePersistPath?: string;
   onMegachunk?: (telemetry: ChunkyMegachunkTelemetry, response: PrefillMegachunkResponse) => void;
+  onKbQuery?: (callId: string, response: ChunkyKbQueryResponse) => void;
+  onKbPromote?: (callId: string, response: ChunkyKbPromoteResponse) => void;
 };
 
 /**
  * Create a `ChunkyMegachunkBridge` from environment variables (`NATLANG_CHUNKY_URL`, optional
  * `NATLANG_CHUNKY_API_KEY`, `NATLANG_CHUNKY_WRITE_TO_KB`, `NATLANG_CHUNKY_RETURN_TENSORS`,
- * `NATLANG_CHUNKY_TIMEOUT_MS`), or return `undefined` when unset or explicitly opted out
- * (`NATLANG_CHUNKY_BRIDGE=0|off|false`).
+ * `NATLANG_CHUNKY_KB_ID`, `NATLANG_CHUNKY_FAMILY`, `NATLANG_CHUNKY_PROMOTE_KB_ID`,
+ * `NATLANG_CHUNKY_PROMOTE_PATH`, `NATLANG_CHUNKY_TIMEOUT_MS`), or return `undefined` when unset
+ * or explicitly opted out (`NATLANG_CHUNKY_BRIDGE=0|off|false`).
  */
 export function createChunkyMegachunkBridgeFromEnv(
   env: Readonly<Record<string, string | undefined>> = typeof process !== 'undefined' ? process.env : {},
@@ -324,15 +541,33 @@ export function createChunkyMegachunkBridgeFromEnv(
   const returnTensors = overrides.returnTensors ?? parseBoolEnv(env.NATLANG_CHUNKY_RETURN_TENSORS) ?? false;
   const apiKey = overrides.apiKey ?? (env.NATLANG_CHUNKY_API_KEY?.trim() || undefined);
   const timeoutMs = overrides.timeoutMs ?? parsedTimeout;
+  const kbId = overrides.kbId ?? (env.NATLANG_CHUNKY_KB_ID?.trim() || undefined);
+  const family = overrides.family ?? (env.NATLANG_CHUNKY_FAMILY?.trim() || undefined);
+  const promoteTargetKbId = overrides.promoteTargetKbId ?? (env.NATLANG_CHUNKY_PROMOTE_KB_ID?.trim() || kbId);
+  const promotePersistPath = overrides.promotePersistPath ?? (env.NATLANG_CHUNKY_PROMOTE_PATH?.trim() || undefined);
+
+  const sharedOpts = {
+    writeToKb,
+    returnTensors,
+    autoCleanupSessions: overrides.autoCleanupSessions,
+    maxTraceChars: overrides.maxTraceChars,
+    ...(kbId ? { kbId } : {}),
+    ...(family ? { family } : {}),
+    ...(overrides.forkChildSessions !== undefined ? { forkChildSessions: overrides.forkChildSessions } : {}),
+    ...(overrides.queryKbOnStart !== undefined ? { queryKbOnStart: overrides.queryKbOnStart } : {}),
+    ...(overrides.kbQueryTopK !== undefined ? { kbQueryTopK: overrides.kbQueryTopK } : {}),
+    ...(overrides.promoteOnVerified !== undefined ? { promoteOnVerified: overrides.promoteOnVerified } : {}),
+    ...(promoteTargetKbId ? { promoteTargetKbId } : {}),
+    ...(promotePersistPath ? { promotePersistPath } : {}),
+    onMegachunk: overrides.onMegachunk,
+    onKbQuery: overrides.onKbQuery,
+    onKbPromote: overrides.onKbPromote,
+  };
 
   if (overrides.client) {
     return new ChunkyMegachunkBridge({
       client: overrides.client,
-      writeToKb,
-      returnTensors,
-      autoCleanupSessions: overrides.autoCleanupSessions,
-      maxTraceChars: overrides.maxTraceChars,
-      onMegachunk: overrides.onMegachunk,
+      ...sharedOpts,
     });
   }
   return new ChunkyMegachunkBridge({
@@ -341,10 +576,6 @@ export function createChunkyMegachunkBridgeFromEnv(
     ...(overrides.headers ? { headers: overrides.headers } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(overrides.fetchImpl ? { fetchImpl: overrides.fetchImpl } : {}),
-    writeToKb,
-    returnTensors,
-    autoCleanupSessions: overrides.autoCleanupSessions,
-    maxTraceChars: overrides.maxTraceChars,
-    onMegachunk: overrides.onMegachunk,
+    ...sharedOpts,
   });
 }

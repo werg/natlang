@@ -14,12 +14,12 @@ Use `chunkedMapReduce.ts` (`splitDocumentChunks`, `mapReduceDocument`, `reduceCh
    Or call the runtime primitives directly inside `eval`: `await askBatch(prompts, { concurrency: 4, instruction })` for parallel fan-out, `await compressOutput(textOrHandle, goal, { representation: 'text' })` for lossless query-conditioned compaction, and `await spawnInspector(question, { paths })` for isolated multi-file reads.
 2. **Parse and batch structured pipe records directly inside `eval` (one turn, zero bash temp files):**
    ```ts
-   const raw = await env.readFile('context.txt');
-   const records = parsePipeRecords(raw, (_l, f) => Boolean(f.Instance));
-   const batches = batchRecords(records.map(({ id, text }) => ({ id, text })), { maxBatches: 10, maxCharsPerBatch: 14000 });
+   const raw = String(await read('context.txt'));
+   const records = chunkRecords.parsePipeRecords(raw, (_l, f) => Boolean(f.Instance));
+   const batches = chunkRecords.batchRecords(records.map(({ id, text }) => ({ id, text })), { maxBatches: 10, maxCharsPerBatch: 14000 });
    const parts = await Promise.all(batches.map((b) => classifyRecordBatch(instruction, JSON.stringify(labels), JSON.stringify(b))));
-   const counts = tallyCounts(parts.flatMap((p) => p.results.map((r) => r.label)));
-   const ranked = rankCounts(counts);
+   const counts = chunkRecords.tallyCounts(parts.flatMap((p) => p.results.map((r) => r.label)));
+   const ranked = chunkRecords.rankCounts(counts);
    ```
 3. **Keep deterministic work in crisp code.** Exact string matching, date/user filtering, numeric comparisons, deduplication, and final counting/ranking belong in JS inside `eval` with zero model calls.
-4. **Aggregate and verify before finishing.** Merge batch outputs deterministically via `tallyCounts` / `rankCounts` or `reduceChunkFindings`, verify exact answer formatting (`answer.txt` or `answer.json`), and write the final answer cleanly.
+4. **Aggregate and verify before finishing.** Merge batch outputs deterministically via `chunkRecords.tallyCounts` / `chunkRecords.rankCounts` or `chunkedMapReduce.reduceChunkFindings`, verify exact answer formatting (`answer.txt` or `answer.json`), and write the final answer cleanly.

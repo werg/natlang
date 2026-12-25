@@ -50,6 +50,7 @@ CAPTURE_KEY = 'natlang_capture'
 IMPORT_KEY = 'natlang_import'
 ADAPTER_KEY = 'natlang_adapter'
 POSITION_MEMORY_KEY = 'natlang_position_memory'
+POSITION_MEMORY_SCOPE_KEY = 'natlang_position_memory_scope'
 POSITION_MEMORY_MARKER = 'NATLANG_POSITION_MEMORY = True'
 VISION_EMBEDS_KEY = 'natlang_vision_embeds'
 HAS_VISION_EMBEDS_KEY = 'natlang_has_vision_embeds'
@@ -184,20 +185,30 @@ def sglang_position_memory_launch_args(
 
 
 def position_memory_cache_key(body):
-    """``body`` with SGLang's radix-cache ``extra_key`` tagged when ``natlang_position_memory`` is explicitly disabled.
+    """``body`` with SGLang's radix-cache ``extra_key`` tagged when ``natlang_position_memory`` is explicitly disabled
+    or a per-request ``natlang_position_memory_scope`` filter is active.
 
     Explicit ``True`` and omitted share the default Position-Memory-on radix-cache namespace so paired evaluations and
-    normal requests never split cached prefixes, while explicit ``False`` gets its own ``natlang-pm:off`` namespace so
-    ``with_kb`` vs ``empty_kb`` ablations never share cached KV/conv prefixes.
-    ``NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY=0`` opts out.
+    normal requests never split cached prefixes, while explicit ``False`` gets its own ``natlang-pm:off`` namespace
+    and explicit non-wildcard scopes get ``natlang-pm-scope:<scope>`` so different scopes never share cached KV/conv
+    prefixes. ``NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY=0`` opts out.
     """
     custom = (body.get('sampling_params') or {}).get('custom_params') or {}
-    if POSITION_MEMORY_KEY not in custom or os.environ.get('NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY', '1') == '0':
+    if os.environ.get('NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY', '1') == '0':
         return body
-    flag = custom[POSITION_MEMORY_KEY]
-    if not isinstance(flag, bool) or flag is True:
+    tags: list[str] = []
+    if POSITION_MEMORY_KEY in custom:
+        flag = custom[POSITION_MEMORY_KEY]
+        if isinstance(flag, bool) and flag is False:
+            tags.append('natlang-pm:off')
+    scope_val = custom.get(POSITION_MEMORY_SCOPE_KEY)
+    if isinstance(scope_val, str):
+        s_clean = scope_val.strip()
+        if s_clean and s_clean not in ('*', 'all'):
+            tags.append(f'natlang-pm-scope:{s_clean}')
+    if not tags:
         return body
-    key = 'natlang-pm:off'
+    key = '|'.join(tags)
     extra = body.get('extra_key')
     return {**body, 'extra_key': f'{extra}|{key}' if extra else key}
 
@@ -1320,6 +1331,17 @@ class SglangEngine(Engine):
                 return value
         return None
 
+    @staticmethod
+    def _request_position_memory_scope(request):
+        """Optional per-request Position-Memory scope filter (None/'*'/'all': all loaded scopes)."""
+        for attr in ('position_memory_scope', 'natlang_position_memory_scope'):
+            value = getattr(request, attr, None)
+            if isinstance(value, str):
+                s = value.strip()
+                if s and s not in ('*', 'all'):
+                    return s
+        return None
+
     def _sglang_serves_position_memory(self) -> bool:
         return bool(
             getattr(self, 'sglang_position_memory_supported', False)
@@ -1347,6 +1369,21 @@ class SglangEngine(Engine):
             if sb_mode is not None:
                 if not getattr(self, 'sglang_shared_basis_slots', 0):
                     names.append('adapters')
+                elif sb_mode == 'file':
+                    ok, _mismatch = self._verify_shared_basis_file_entries(entries)
+                    if not ok:
+                        fallback = self._fallback_free_lora_entries(entries)
+                        if fallback is None:
+                            # Fail closed: do NOT silently run mismatched shared_basis_cores!
+                            names.append('adapters')
+                        elif not getattr(self, 'sglang_adapter_slots', 0) or not getattr(self, 'sglang_adapter_targets', None):
+                            names.append('adapters')
+                        else:
+                            try:
+                                if self._sglang_adapter_file(fallback)[1] > self.sglang_adapter_rank:
+                                    names.append('adapter rank')
+                            except Exception:
+                                names.append('adapters')
                 elif sb_mode == 'store':
                     try:
                         self._sglang_shared_basis_file(entries)
@@ -1361,6 +1398,110 @@ class SglangEngine(Engine):
                 except Exception:  # an invalid stack fails on the native engine with its exact error
                     names.append('adapters')
         return ', '.join(names) or None
+
+    def _read_core_file_basis_sha(self, core_path: str) -> str | None:
+        """Read ``basis_content_sha256`` metadata from a shared-basis core safetensors header (cached by stat)."""
+        try:
+            st = os.stat(core_path)
+        except OSError:
+            return None
+        cache = self.__dict__.setdefault('_sb_core_sha_cache', {})
+        ckey = (os.path.abspath(core_path), st.st_mtime_ns, st.st_size)
+        if ckey in cache:
+            return cache[ckey]
+        sha: str | None = None
+        try:
+            from safetensors import safe_open
+            with safe_open(str(core_path), framework='pt', device='cpu') as handle:
+                meta = dict(handle.metadata() or {})
+                sha = (
+                    meta.get('basis_content_sha256')
+                    or meta.get('adapter.shared_basis.content_sha256')
+                    or None
+                )
+        except Exception:
+            sha = None
+        cache[ckey] = sha
+        return sha
+
+    def _verify_shared_basis_file_entries(self, entries) -> tuple[bool, str | None]:
+        """Fail-closed check that every ``shared_basis_cores`` file matches the loaded shared basis's
+        ``basis_content_sha256`` BEFORE applying cores (preventing cross-domain ``U_A @ C_B @ V_A^T`` corruption)."""
+        desc = self._shared_basis_descriptor()
+        loaded_sha = desc.get('basis_content_sha256') if isinstance(desc, dict) else None
+        for entry in entries:
+            core_path = str(entry['shared_basis_cores'])
+            core_sha = self._read_core_file_basis_sha(core_path)
+            if core_sha:
+                if not loaded_sha or core_sha != loaded_sha:
+                    return False, (
+                        f"shared_basis_cores '{core_path}' basis_content_sha256={core_sha!r} "
+                        f"does not match loaded shared basis={loaded_sha!r}"
+                    )
+        return True, None
+
+    def _fallback_free_lora_entries(self, entries):
+        """Resolve clean free-LoRA ``.nnt`` fallback entries for mismatched ``shared_basis_cores`` entries.
+
+        Returns a list of valid ``{'id', 'scale', ...}`` dicts backed by ``self.store`` (auto-loading a sibling
+        ``.nnt`` free-LoRA beside ``shared_basis_cores`` when needed), or ``None`` if any entry lacks a valid
+        free-LoRA fallback.
+        """
+        store = getattr(self, 'store', None)
+        if store is None:
+            return None
+        fallback: list[dict] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return None
+            aid = entry.get('id')
+            resolved_id = None
+            if isinstance(aid, str) and aid and store.get_native_tensor_artifact(aid) is not None:
+                resolved_id = aid
+            if resolved_id is None:
+                # Look for a sibling free-LoRA `.nnt` release in the same package weights directory.
+                core_path = entry.get('shared_basis_cores')
+                if isinstance(core_path, str) and core_path:
+                    wdir = Path(core_path).resolve().parent
+                    nnt_candidates: list[Path] = []
+                    adapters_json = wdir / 'adapters.json'
+                    if adapters_json.is_file():
+                        try:
+                            meta = json.loads(adapters_json.read_text(encoding='utf-8'))
+                            for rel_key in ('artifact_path', 'nnt_file', 'nnt_path'):
+                                raw_p = meta.get(rel_key)
+                                if raw_p:
+                                    cand = Path(raw_p)
+                                    if not cand.is_absolute():
+                                        cand = wdir / cand
+                                    if cand.is_file():
+                                        nnt_candidates.append(cand)
+                        except Exception:
+                            pass
+                    if not nnt_candidates:
+                        nnt_candidates = sorted(wdir.glob('*.nnt'))
+                    for nnt_path in nnt_candidates:
+                        try:
+                            from ..model.native_artifact import decode_native_tensor_artifact
+                            artifact, _art_id = decode_native_tensor_artifact(nnt_path.read_bytes())
+                            if (
+                                artifact.kind == 'adapter-coefficients'
+                                and artifact.native_identity == self.native_identity
+                            ):
+                                rec = store.put_native_tensor_artifact(artifact, owner=None)
+                                resolved_id = rec.id
+                                break
+                        except Exception:
+                            continue
+            if resolved_id is None:
+                return None
+            clean: dict = {'id': resolved_id}
+            if 'scale' in entry:
+                clean['scale'] = float(entry['scale'])
+            if entry.get('stop_gradient') is True:
+                clean['stop_gradient'] = True
+            fallback.append(clean)
+        return fallback if fallback else None
 
     def _shared_basis_descriptor(self):
         path = getattr(self, 'sglang_shared_basis_path', None)
@@ -1525,6 +1666,9 @@ class SglangEngine(Engine):
 
         mode = self._shared_basis_entries_mode(entries)
         if mode == 'file':
+            ok, mismatch_reason = self._verify_shared_basis_file_entries(entries)
+            if not ok:
+                raise ValueError(mismatch_reason or 'shared_basis_cores basis_content_sha256 mismatch')
             key = canonical_json_sha256_hex([
                 {'id': e.get('id'), 'path': str(e['shared_basis_cores']), 'scale': float(e.get('scale', 1.0))}
                 for e in entries
@@ -1665,11 +1809,22 @@ class SglangEngine(Engine):
             return work(None)
         sb_mode = self._shared_basis_entries_mode(entries)
         if sb_mode == 'file':
-            spec = self._shared_basis_acquire(entries)
-            try:
-                return work(spec)
-            finally:
-                self._shared_basis_release(spec)
+            ok, mismatch_reason = self._verify_shared_basis_file_entries(entries)
+            if ok:
+                spec = self._shared_basis_acquire(entries)
+                try:
+                    return work(spec)
+                finally:
+                    self._shared_basis_release(spec)
+            fallback = self._fallback_free_lora_entries(entries)
+            if fallback is None:
+                raise RequestError(
+                    'shared-basis-mismatch',
+                    mismatch_reason or 'shared_basis_cores basis_content_sha256 mismatch and no .nnt fallback available',
+                    status=400,
+                )
+            entries = fallback
+            sb_mode = None
         if sb_mode == 'store':
             from ..model.native_adapters import bound_execution
             with bound_execution(self, entries):
@@ -1700,6 +1855,25 @@ class SglangEngine(Engine):
                 self._ensure_native()  # on the request thread, before the scheduler needs it
         return native
 
+    def _prepare_native_fallback_request(self, request):
+        """If ``request.adapters`` carries mismatched ``shared_basis_cores``, replace with resolved ``.nnt`` fallback
+        entries or fail closed with ``RequestError('shared-basis-mismatch')`` before native execution."""
+        entries = self._adapter_entries(request)
+        if not entries or self._shared_basis_entries_mode(entries) != 'file':
+            return request
+        ok, mismatch_reason = self._verify_shared_basis_file_entries(entries)
+        if ok:
+            return request
+        fallback = self._fallback_free_lora_entries(entries)
+        if fallback is None:
+            raise RequestError(
+                'shared-basis-mismatch',
+                mismatch_reason or 'shared_basis_cores basis_content_sha256 mismatch and no .nnt fallback available',
+                status=400,
+            )
+        from dataclasses import replace
+        return replace(request, adapters=fallback)
+
     def submit(self, request):
         future: Future = Future()
         request.request_id = request.request_id or f"chatcmpl-{next(self._ids)}"
@@ -1709,6 +1883,11 @@ class SglangEngine(Engine):
             future.set_exception(error)
             return future
         if self._routes_native(request, plan):
+            try:
+                request = self._prepare_native_fallback_request(request)
+            except Exception as error:
+                future.set_exception(error)
+                return future
             self._native_admit()
             try:
                 future = super().submit(request)
@@ -1732,6 +1911,7 @@ class SglangEngine(Engine):
         request.request_id = request.request_id or f"chatcmpl-{next(self._ids)}"
         plan = self._prompt_plan_for_request(request)
         if self._routes_native(request, plan):
+            request = self._prepare_native_fallback_request(request)
             return self._native_gated(lambda: super(SglangEngine, self).generate(request))
         return self._sglang_run(Sequence(request, Future(), prompt_plan=self._append_only(request, plan)))
 
@@ -2013,6 +2193,7 @@ class SglangEngine(Engine):
             # (fork `natlang_post_temperature_logprobs`), which the capture's sampling law declares.
             seq.nucleus_applied = float(request.top_p)
         pm_override = self._request_position_memory_override(request)
+        pm_scope = self._request_position_memory_scope(request)
         params = {'temperature': float(request.temperature) if sampling else 0.0,
                   **({'top_p': seq.nucleus_applied} if seq.nucleus_applied is not None else {}),
                   'stop_token_ids': sorted(self.stop_ids), 'skip_special_tokens': False,
@@ -2022,7 +2203,8 @@ class SglangEngine(Engine):
                                                           **({VISION_EMBEDS_KEY: seq.sglang_vision_embeds} if seq.sglang_vision_embeds else {}),
                                                           **({HAS_VISION_EMBEDS_KEY: True} if seq.has_vision_embeddings else {}),
                                                           **({ADAPTER_KEY: adapter} if adapter else {}),
-                                                          **({POSITION_MEMORY_KEY: pm_override} if pm_override is not None else {})}}
+                                                          **({POSITION_MEMORY_KEY: pm_override} if pm_override is not None else {}),
+                                                          **({POSITION_MEMORY_SCOPE_KEY: pm_scope} if pm_scope is not None else {})}}
         if self.sglang_banned:
             params['logit_bias'] = {str(token): BAN_BIAS for token in self.sglang_banned}
         state = {'index': 0, 'finish': 'length', 'done': False, 'text': '', 'run': len(seq.items), 'prompt': ids,
@@ -2320,11 +2502,13 @@ class SglangEngine(Engine):
         seq.native_served_policy = self._served_policy()
         ids = self._sglang_prompt(seq)
         pm_override = self._request_position_memory_override(request)
+        pm_scope = self._request_position_memory_scope(request)
         custom = {**({IMPORT_KEY: seq.sglang_imports} if seq.sglang_imports else {}),
                   **({VISION_EMBEDS_KEY: seq.sglang_vision_embeds} if seq.sglang_vision_embeds else {}),
                   **({HAS_VISION_EMBEDS_KEY: True} if seq.has_vision_embeddings else {}),
                   **({ADAPTER_KEY: adapter} if adapter else {}),
-                  **({POSITION_MEMORY_KEY: pm_override} if pm_override is not None else {})}
+                  **({POSITION_MEMORY_KEY: pm_override} if pm_override is not None else {}),
+                  **({POSITION_MEMORY_SCOPE_KEY: pm_scope} if pm_scope is not None else {})}
         params = {'temperature': 0.0, 'max_new_tokens': 1, **({'custom_params': custom} if custom else {})}
         if continuations and getattr(self, 'sglang_warm_openings', True) and not seq.has_vision_embeddings:
             opening = self._sglang_opening(item, ids)

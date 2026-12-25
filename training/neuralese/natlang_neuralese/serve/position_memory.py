@@ -7,6 +7,9 @@ directly into `native_step` and `native_step_batch`, with live hit counters and 
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import contextmanager
+import contextvars
 import os
 from pathlib import Path
 import sys
@@ -15,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from .fwem_memory import (
     MEMORY_TOKEN_READER_FILENAME,
@@ -94,6 +98,28 @@ def _decoder_geometry_from_shared_model(shared_model, *, key_dim: int, value_dim
     return geometry, raw_layer_types
 
 
+_ACTIVE_PM_SCOPE: contextvars.ContextVar[str | tuple[str, ...] | None] = contextvars.ContextVar(
+    "natlang_position_memory_active_scope", default=None
+)
+
+
+def _normalize_scope_filter(scope: str | Sequence[str] | None) -> tuple[str, ...] | None:
+    """Normalize a per-request or load-time scope filter.
+
+    Returns ``None`` for wildcard / all-scopes (``None``, ``""``, ``"*"``, ``"all"``),
+    or a deduplicated tuple of concrete scope strings otherwise.
+    """
+    if scope is None:
+        return None
+    if isinstance(scope, str):
+        raw = [part.strip() for part in scope.split(",") if part.strip()]
+    else:
+        raw = [str(part).strip() for part in scope if str(part).strip()]
+    if not raw or any(s in ("*", "all") for s in raw):
+        return None
+    return tuple(dict.fromkeys(raw))
+
+
 class PositionMemoryRuntime:
     """Thread-safe live Position-Memory + FFN HyperLoRA runtime attached to a native serving engine."""
 
@@ -114,6 +140,13 @@ class PositionMemoryRuntime:
         cache_identity: str,
         embedding_rms: float | None = None,
         memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
+        loaded_scopes: Sequence[str] | None = None,
+        bank_keys: torch.Tensor | None = None,
+        bank_values: torch.Tensor | None = None,
+        bank_usefulness: torch.Tensor | None = None,
+        has_usefulness: bool = False,
+        bank_scope_ids: torch.Tensor | None = None,
+        scope_to_id: dict[str, int] | None = None,
     ) -> None:
         self.reader = reader
         self.kb = kb
@@ -122,6 +155,15 @@ class PositionMemoryRuntime:
         self.checkpoint_path = checkpoint_path
         self.kb_path = kb_path
         self.scope = scope
+        self.loaded_scopes: tuple[str, ...] = tuple(loaded_scopes) if loaded_scopes else (scope,)
+        self.scope_to_id: dict[str, int] = dict(scope_to_id) if scope_to_id is not None else {
+            s: i for i, s in enumerate(self.loaded_scopes)
+        }
+        self._bank_keys = bank_keys
+        self._bank_values = bank_values
+        self._bank_usefulness = bank_usefulness
+        self._has_usefulness = bool(has_usefulness)
+        self._bank_scope_ids = bank_scope_ids
         self.top_k = int(top_k)
         self.threshold = float(threshold)
         self.kb_records = int(kb_records)
@@ -130,13 +172,26 @@ class PositionMemoryRuntime:
         self.embedding_rms = None if embedding_rms is None else float(embedding_rms)
         self.memory_token_reader = memory_token_reader
         if self.memory_token_reader is not None and self.embedding_rms is not None:
-            self.memory_token_reader.set_target_embed_rms(target_rms=self.embedding_rms)
+            # Preserve an explicit trained target_embed_rms (e.g. post-final_norm h_final RMS ~1.0);
+            # only bind backbone embedding RMS when the reader's target_embed_rms is unset (< 0).
+            if float(self.memory_token_reader.target_embed_rms.item()) < 0.0:
+                self.memory_token_reader.set_target_embed_rms(target_rms=self.embedding_rms)
         self._lock = threading.Lock()
         self._total_hits = 0
         self._total_tokens = 0
         self._total_queries = 0
         self._total_memory_token_reads = 0
         self._last_hit_mask_local = threading.local()
+
+    @contextmanager
+    def scoped(self, scope: str | Sequence[str] | None):
+        """Temporarily bind a per-request Position-Memory scope filter in the current context."""
+        norm = _normalize_scope_filter(scope)
+        token = _ACTIVE_PM_SCOPE.set(norm)
+        try:
+            yield
+        finally:
+            _ACTIVE_PM_SCOPE.reset(token)
 
     @classmethod
     def from_dir(
@@ -235,16 +290,28 @@ class PositionMemoryRuntime:
             scopes = kb.scopes()
             if not scopes:
                 raise ValueError(f"Position memory KB {kb_path} contains zero scopes")
-            chosen_scope = scope or scopes[0]
-            if chosen_scope not in scopes:
-                raise ValueError(
-                    f"Requested position-memory scope {chosen_scope!r} not in KB scopes {scopes}"
-                )
+            req_scopes = _normalize_scope_filter(scope)
+            if req_scopes is None:
+                selected_scopes = tuple(scopes)
+                chosen_scope = scopes[0] if len(scopes) == 1 else "*"
+            else:
+                missing = [s for s in req_scopes if s not in scopes]
+                if missing:
+                    raise ValueError(
+                        f"Requested position-memory scope {missing!r} not in KB scopes {scopes}"
+                    )
+                selected_scopes = tuple(req_scopes)
+                chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else ",".join(selected_scopes)
+
+            placeholders = ",".join("?" for _ in selected_scopes)
             kb_records = int(
                 kb.conn.execute(
-                    "SELECT count(*) FROM records WHERE scope=?", (chosen_scope,)
+                    f"SELECT count(*) FROM records WHERE scope IN ({placeholders})",
+                    selected_scopes,
                 ).fetchone()[0]
             )
+            if 4 * kb_records * (key_dim + value_dim) > int(resident_max_bytes):
+                raise ValueError("Resident Position-Memory KB exceeds memory budget")
 
             eff_top_k = int(saved["top_k"]) if top_k is None else int(top_k)
             if threshold is not None:
@@ -253,7 +320,10 @@ class PositionMemoryRuntime:
                 meta_threshold = None
                 try:
                     from hindsight_kb.recipe.position_memory import read_calibrated_threshold
-                    meta_threshold, _ = read_calibrated_threshold(kb, scope=chosen_scope)
+                    for cand_scope in (chosen_scope, *selected_scopes):
+                        meta_threshold, _ = read_calibrated_threshold(kb, scope=cand_scope)
+                        if meta_threshold is not None:
+                            break
                 except Exception:
                     meta_threshold = None
                 eff_threshold = (
@@ -289,6 +359,44 @@ class PositionMemoryRuntime:
                 else None
             )
 
+            # Load ALL selected scopes into ONE resident bank with per-record scope IDs so
+            # multi-scope KBs never silently drop scopes[1:] and per-request filtering is O(1).
+            scope_to_id = {s: i for i, s in enumerate(selected_scopes)}
+            keys_cpu = torch.empty(kb_records, key_dim, dtype=torch.float32)
+            vals_cpu = torch.empty(kb_records, value_dim, dtype=torch.float32)
+            use_cpu = torch.ones(kb_records, dtype=torch.float32)
+            scope_ids_cpu = torch.empty(kb_records, dtype=torch.int32)
+            has_usefulness = False
+            with kb.read_snapshot():
+                offset = 0
+                for sc_name in selected_scopes:
+                    sc_idx = scope_to_id[sc_name]
+                    for records in kb.iter_records(scope=sc_name):
+                        if not records:
+                            continue
+                        end = offset + len(records)
+                        keys_cpu[offset:end] = F.normalize(
+                            torch.stack([r.key for r in records]).float(), dim=-1
+                        )
+                        vals_cpu[offset:end] = torch.stack([r.value for r in records]).float()
+                        scope_ids_cpu[offset:end] = sc_idx
+                        u_vals = []
+                        for r in records:
+                            raw_u = r.metadata.get("slot_usefulness") if r.metadata else None
+                            if raw_u is not None:
+                                has_usefulness = True
+                                u_vals.append(float(raw_u))
+                            else:
+                                u_vals.append(1.0)
+                        use_cpu[offset:end] = torch.tensor(u_vals, dtype=torch.float32)
+                        offset = end
+                if offset < kb_records:
+                    keys_cpu = keys_cpu[:offset]
+                    vals_cpu = vals_cpu[:offset]
+                    use_cpu = use_cpu[:offset]
+                    scope_ids_cpu = scope_ids_cpu[:offset]
+                    kb_records = offset
+
             # Opt-in/auto-enabled FWEM sparse memory-token reader when weights exist in the
             # checkpoint directory (100% backward-compatible with posmem-v5 when absent).
             mtr = memory_token_reader
@@ -301,7 +409,7 @@ class PositionMemoryRuntime:
                     mtr = load_memory_token_reader(sidecar_mtr, device=target_device)
             if mtr is not None:
                 mtr = mtr.to(target_device).requires_grad_(False).eval()
-                if embed_rms is not None:
+                if embed_rms is not None and float(mtr.target_embed_rms.item()) < 0.0:
                     mtr.set_target_embed_rms(target_rms=embed_rms)
 
             cache_identity_fields: dict[str, Any] = {
@@ -309,6 +417,7 @@ class PositionMemoryRuntime:
                 "database_id": kb.database_id,
                 "generation": kb.generation,
                 "scope": chosen_scope,
+                "loaded_scopes": list(selected_scopes),
                 "top_k": eff_top_k,
                 "threshold": eff_threshold,
                 "ffn_lora_rank": int(getattr(reader, "ffn_lora_rank", 0)),
@@ -333,16 +442,15 @@ class PositionMemoryRuntime:
                 cache_identity=cache_identity,
                 embedding_rms=embed_rms,
                 memory_token_reader=mtr,
+                loaded_scopes=selected_scopes,
+                bank_keys=keys_cpu.to(target_device).contiguous(),
+                bank_values=vals_cpu.to(target_device).contiguous(),
+                bank_usefulness=use_cpu.to(target_device).contiguous(),
+                has_usefulness=has_usefulness,
+                bank_scope_ids=scope_ids_cpu.to(target_device).contiguous(),
+                scope_to_id=scope_to_id,
             )
-            runtime._lookup_fn = resident_lookup(
-                kb,
-                scope=chosen_scope,
-                top_k=eff_top_k,
-                threshold=eff_threshold,
-                device=target_device,
-                max_bytes=int(resident_max_bytes),
-                observe_hits=runtime._record_hits,
-            )
+            runtime._lookup_fn = runtime._resident_bank_lookup
             return runtime
         except BaseException:
             kb.close()
@@ -358,15 +466,122 @@ class PositionMemoryRuntime:
             self._total_tokens += n_tokens
             self._total_queries += 1
 
+    def _resident_bank_lookup(
+        self,
+        query: torch.Tensor,
+        *,
+        hidden: torch.Tensor | None = None,
+        reader=None,
+        scope: str | Sequence[str] | None = None,
+    ) -> torch.Tensor:
+        """Exact resident top-k cosine search + optional MatchVerifier gating with multi-scope filtering."""
+        _ensure_hindsight_kb_importable()
+        from hindsight_kb.models.position_reader import _mix_scores, _mix_verified_scores
+
+        flat_q = query.reshape(-1, query.shape[-1])
+        flat_h = hidden.reshape(-1, hidden.shape[-1]) if hidden is not None else None
+        n_tokens = int(flat_q.shape[0])
+        val_dim = int(self._bank_values.shape[1]) if self._bank_values is not None else int(self.kb.value_dim)
+
+        keys = self._bank_keys
+        vals = self._bank_values
+        use = self._bank_usefulness
+        norm_scopes = _normalize_scope_filter(scope)
+        if norm_scopes is not None and keys is not None and self._bank_scope_ids is not None:
+            allowed_ids = [self.scope_to_id[s] for s in norm_scopes if s in self.scope_to_id]
+            if not allowed_ids:
+                empty_hits = torch.zeros(n_tokens, dtype=torch.bool, device=query.device)
+                self._record_hits(empty_hits)
+                return query.new_zeros(*query.shape[:-1], val_dim, dtype=torch.float32)
+            if len(allowed_ids) == 1:
+                row_mask = self._bank_scope_ids == allowed_ids[0]
+            else:
+                id_t = torch.tensor(allowed_ids, dtype=self._bank_scope_ids.dtype, device=self._bank_scope_ids.device)
+                row_mask = (self._bank_scope_ids.unsqueeze(-1) == id_t).any(dim=-1)
+            keys = keys[row_mask]
+            vals = vals[row_mask]
+            use = use[row_mask] if use is not None else None
+
+        if keys is None or keys.shape[0] == 0 or n_tokens == 0:
+            empty_hits = torch.zeros(n_tokens, dtype=torch.bool, device=query.device)
+            self._record_hits(empty_hits)
+            return query.new_zeros(*query.shape[:-1], val_dim, dtype=torch.float32)
+
+        k_eff = min(self.top_k, int(keys.shape[0]))
+        eff_reader = reader if reader is not None else self.reader
+        use_verifier = bool(
+            eff_reader is not None
+            and getattr(eff_reader, "has_trained_verifier", False)
+            and flat_h is not None
+            and float(self.threshold) >= 0.0
+        )
+        chunks: list[torch.Tensor] = []
+        hit_chunks: list[torch.Tensor] = []
+        for offset_q in range(0, n_tokens, 256):
+            q = flat_q[offset_q : offset_q + 256]
+            qn = F.normalize(q.float(), dim=-1)
+            m = int(keys.shape[0])
+            if m <= 262144:
+                scores, idx = (qn @ keys.T).topk(k_eff, dim=-1)
+            else:
+                best_s = None
+                best_i = None
+                for start in range(0, m, 65536):
+                    stop = min(start + 65536, m)
+                    kp = min(k_eff, stop - start)
+                    sp, ip = (qn @ keys[start:stop].T).topk(kp, dim=-1)
+                    ip = ip + start
+                    if best_s is None:
+                        best_s, best_i = sp, ip
+                    else:
+                        cat_s = torch.cat((best_s, sp), dim=-1)
+                        cat_i = torch.cat((best_i, ip), dim=-1)
+                        best_s, sel = cat_s.topk(k_eff, dim=-1)
+                        best_i = cat_i.gather(-1, sel)
+                scores, idx = best_s, best_i
+            scores = scores.clamp(-1.0, 1.0)
+            if use_verifier:
+                h_chunk = flat_h[offset_q : offset_q + 256]
+                cand_valid = torch.ones_like(scores, dtype=torch.bool)
+                u_cand = use[idx] if (self._has_usefulness and use is not None) else None
+                chunks.append(
+                    _mix_verified_scores(
+                        scores,
+                        keys[idx],
+                        vals[idx],
+                        cand_valid,
+                        h_chunk,
+                        eff_reader,
+                        self.threshold,
+                        0.1,
+                        slot_usefulness=u_cand,
+                        observe_hits=hit_chunks.append,
+                    )
+                )
+            else:
+                hit_mask = scores > self.threshold
+                hit_chunks.append(hit_mask.any(-1))
+                chunks.append(_mix_scores(scores, vals[idx], hit_mask, self.threshold, 0.1))
+
+        all_hits = torch.cat(hit_chunks, dim=0)
+        self._record_hits(all_hits)
+        return torch.cat(chunks, dim=0).reshape(*query.shape[:-1], val_dim)
+
     def lookup(
         self,
         query: torch.Tensor,
         *,
         hidden: torch.Tensor | None = None,
+        scope: str | Sequence[str] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run live per-token KB retrieval and return ``(retrieved_values, hit_mask_bool)``."""
         self._last_hit_mask_local.mask = None
-        if getattr(self._lookup_fn, "accepts_context", False):
+        eff_scope = scope if scope is not None else _ACTIVE_PM_SCOPE.get()
+        if self._bank_keys is not None and self._lookup_fn == self._resident_bank_lookup:
+            retrieved = self._resident_bank_lookup(
+                query, hidden=hidden, reader=self.reader, scope=eff_scope
+            )
+        elif getattr(self._lookup_fn, "accepts_context", False):
             retrieved = self._lookup_fn(query, hidden=hidden, reader=self.reader)
         else:
             retrieved = self._lookup_fn(query)
@@ -415,19 +630,29 @@ class PositionMemoryRuntime:
         state: MemoryReadSessionState | None = None,
         token_id: int | None = None,
         force_read: bool = False,
+        scope: str | Sequence[str] | None = None,
     ) -> tuple[bool, torch.Tensor | None, float]:
         """Run uncertainty-gated sparse KB memory-token reading when active.
 
         Returns ``(did_read, memory_token_or_None, gate_score_float)``.
+        Passes ``hidden=None`` into KB lookup so post-``final_norm`` layer-24 ``h_final`` is
+        never fed into a layer-11 ``MatchVerifier`` (exact 4-engine parity with SGLang, llama.cpp,
+        and ``train_fwem_memory_token_reader.py``).
         """
         if self.memory_token_reader is None:
             return False, None, 0.0
+
+        def _mtr_lookup(q: torch.Tensor, *, hidden: torch.Tensor | None = None):
+            return self.lookup(q, hidden=None, scope=scope)
+
+        saved_rms = float(self.memory_token_reader.target_embed_rms.item())
+        eff_target_rms = None if saved_rms >= 0.0 else self.embedding_rms
         out = self.memory_token_reader(
             hidden,
-            self.lookup,
+            _mtr_lookup,
             state=state,
             token_id=token_id,
-            target_rms=self.embedding_rms,
+            target_rms=eff_target_rms,
             force_read=force_read,
         )
         triggered = bool(out["triggered"].any().item())
@@ -448,15 +673,17 @@ class PositionMemoryRuntime:
         token_id: int | None = None,
         max_reads: int | None = None,
         force_read: bool = False,
+        scope: str | Sequence[str] | None = None,
     ) -> tuple[torch.Tensor, Any, int]:
-        """Perform mid-generation autoregressive sparse memory-token reads via ``native_step``.
+        """Perform mid-generation post-``final_norm`` additive residual memory-token reads before ``lm_head``.
 
-        Feeds each RMS-norm-matched continuous memory token directly as ``embeddings`` into
-        ``native_step`` until the uncertainty gate closes or consecutive/total read caps are hit.
+        Aligned across all 4 engines (Python native, SGLang, llama.cpp, and ``train_fwem_memory_token_reader.py``):
+        adds each triggered RMS-matched continuous memory token directly to ``h_final`` (``h_final + mem_tok``)
+        without mutating the KV cache via a mismatched layer-0 ``native_step`` call. Resets ``consecutive_reads``
+        via ``state.record_text_token()`` on non-read decode steps.
         """
         if self.memory_token_reader is None:
             return hidden_last, cache, 0
-        from ..model.shared_state import native_step
 
         session = state if state is not None else MemoryReadSessionState()
         limit = (
@@ -466,27 +693,22 @@ class PositionMemoryRuntime:
         )
         h_curr = hidden_last
         reads = 0
-        placeholder_id = torch.zeros((1, 1), dtype=torch.long, device=h_curr.device)
         for step_idx in range(limit):
             did_read, mem_token, _ = self.maybe_read_memory_token(
                 h_curr,
                 state=session,
                 token_id=token_id if step_idx == 0 else None,
                 force_read=force_read and step_idx == 0,
+                scope=scope,
             )
             if not did_read or mem_token is None:
                 break
-            emb = mem_token.reshape(1, 1, -1).to(dtype=shared_model.port.embedding_weight.dtype)
-            step_out = native_step(
-                shared_model,
-                placeholder_id,
-                cache,
-                embeddings=emb,
-                position_memory=self,
+            h_curr = h_curr + mem_token.reshape_as(h_curr).to(
+                device=h_curr.device, dtype=h_curr.dtype
             )
-            cache = step_out["cache"]
-            h_curr = step_out["h_final"][:, -1:, :]
             reads += 1
+        if reads == 0:
+            session.record_text_token()
         return h_curr, cache, reads
 
     def health_payload(self) -> dict[str, Any]:
@@ -517,6 +739,7 @@ class PositionMemoryRuntime:
             "embed_rms_target": getattr(self.reader, "embed_rms_target", None),
             "query_layer": self.query_layer,
             "scope": self.scope,
+            "loaded_scopes": list(self.loaded_scopes),
             "top_k": self.top_k,
             "threshold": self.threshold,
             "kb_records": self.kb_records,

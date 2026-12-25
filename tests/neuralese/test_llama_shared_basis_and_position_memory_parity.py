@@ -406,7 +406,8 @@ class TinyLfm3Fixture:
                 if 0 <= idx < T:
                     out = mtr(
                         cur[idx : idx + 1],
-                        lambda q, hidden=None: pos_mem_lookup(q, hidden=hidden, reader=pos_mem_reader),
+                        # Never feed post-final_norm layer-N hidden states into query-layer MatchVerifier.
+                        lambda q, hidden=None: pos_mem_lookup(q, hidden=None, reader=pos_mem_reader),
                         state=mtr_state,
                         token_id=token_ids[idx],
                         target_rms=embed_rms,
@@ -490,15 +491,19 @@ def test_shared_basis_lora_cpu_parity(tmp_path: Path) -> None:
         ):
             core_a_st[f"{hfname}.C"] = core_a_ref[gname]
 
+    basis_sha = "a" * 64
     basis_st_path = tmp_path / "basis.safetensors"
     core_a_path = tmp_path / "core_a.safetensors"
     core_b_st_path = tmp_path / "core_b.safetensors"
-    save_file(basis_st, str(basis_st_path))
-    save_file(core_a_st, str(core_a_path))
-    save_file(core_b_st, str(core_b_st_path))
+    bad_core_st_path = tmp_path / "bad_core.safetensors"
+    save_file(basis_st, str(basis_st_path), metadata={"format": "pt", "basis_content_sha256": basis_sha})
+    save_file(core_a_st, str(core_a_path), metadata={"format": "pt", "basis_content_sha256": basis_sha})
+    save_file(core_b_st, str(core_b_st_path), metadata={"format": "pt", "basis_content_sha256": basis_sha})
+    save_file(core_b_st, str(bad_core_st_path), metadata={"format": "pt", "basis_content_sha256": "b" * 64})
 
     basis_gguf = convert_shared_basis(basis_st_path, tmp_path / "shared_basis.gguf", arch="lfm3", alpha=0.0)
     core_b_gguf = convert_shared_basis_cores(core_b_st_path, tmp_path / "core_b.gguf", arch="lfm3")
+    bad_core_gguf = convert_shared_basis_cores(bad_core_st_path, tmp_path / "bad_core.gguf", arch="lfm3")
 
     prompt_ids = [2, 5, 11, 19, 27]
     lp_base_ref = F.log_softmax(fixture.forward(prompt_ids)[-1], dim=-1).numpy()
@@ -571,6 +576,26 @@ def test_shared_basis_lora_cpu_parity(tmp_path: Path) -> None:
             ]
         })
         assert float(np.max(np.abs(lp_mix - lp_mix_ref))) < 1e-3
+
+        # 5b. Fail-closed basis_content_sha256 verification rejects mismatched .safetensors AND .gguf cores!
+        st_bad_st, _ = _http_json(
+            f"{srv.base_url}/completion",
+            {
+                "prompt": prompt_ids,
+                "n_predict": 1,
+                "x_natlang_adapters": [{"id": "bad_st", "shared_basis_cores": str(bad_core_st_path), "scale": 1.0}],
+            },
+        )
+        assert st_bad_st == 400
+        st_bad_gguf, _ = _http_json(
+            f"{srv.base_url}/completion",
+            {
+                "prompt": prompt_ids,
+                "n_predict": 1,
+                "x_natlang_adapters": [{"id": "bad_gguf", "shared_basis_cores": str(bad_core_gguf), "scale": 1.0}],
+            },
+        )
+        assert st_bad_gguf == 400
 
         # 6. Concurrent heterogeneous batch (base + core_a + core_b + mix simultaneously)
         specs = [

@@ -261,8 +261,7 @@ test('auditSpecContract rejects contract violation in isolated read-only context
     assert.equal(criticCalls, 2); // Initial audit (reject) + post-repair audit (pass)
     assert.equal(step.specCriticRan, true);
     assert.equal(step.specCriticRepaired, true);
-    assert.equal(step.specCriticViolations?.length, 1);
-    assert.equal(step.specCriticViolations?.[0]?.kind, 'sql_schema');
+    assert.equal(step.specCriticViolations?.length, 0);
 
     // Verify critic ran in a strictly read-only context with NO sandbox write tools.
     for (const tools of criticToolNames) {

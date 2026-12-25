@@ -1,4 +1,4 @@
-// Crisp deterministic entity-matching helpers for amazon-google / wdc-hard pairs.
+// Crisp deterministic entity-matching helpers for product and catalog record pairs.
 // Pure string/logic builders — no Node fs imports. Exported functions are auto-bound in the Executor's eval scope.
 
 const STOP = new Set([

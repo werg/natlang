@@ -21,7 +21,10 @@ import {
   entryMatchesSite,
   loadProjectKb,
   loadProjectKbFromFiles,
+  resolveProjectKbEmbeddingConfig,
   retrieveFromProjectKbEntries,
+  retrieveFromProjectKbEntriesAsync,
+  type ProjectKbEmbeddingConfig,
   type ProjectKbEntry,
 } from '../memory/project-kb.js';
 import type { ExperienceScope } from '../memory/experience-kb.js';
@@ -245,6 +248,7 @@ export type ExperienceKbContextFilter = {
   repoSha?: string;
   excludeTasks?: readonly string[];
   excludeSourceGroups?: readonly string[];
+  embedding?: ProjectKbEmbeddingConfig;
 };
 
 export function buildExperienceKbSource(
@@ -259,7 +263,7 @@ export function buildExperienceKbSource(
       );
       if (!eligible.length) return [];
       const scopes = query.scopes?.length ? (query.scopes as ExperienceScope[]) : undefined;
-      return retrieveFromProjectKbEntries(eligible, {
+      const retrieveOpts = {
         query: query.queryText,
         scopes,
         domain: context.domain,
@@ -268,7 +272,12 @@ export function buildExperienceKbSource(
         excludeTasks: context.excludeTasks,
         excludeSourceGroups: context.excludeSourceGroups,
         topK: query.topK ?? 4,
-      });
+        ...(context.embedding ? { embedding: context.embedding } : {}),
+      };
+      if (resolveProjectKbEmbeddingConfig(context.embedding)) {
+        return retrieveFromProjectKbEntriesAsync(eligible, retrieveOpts).then((res) => res.hits);
+      }
+      return retrieveFromProjectKbEntries(eligible, retrieveOpts);
     },
   };
 }

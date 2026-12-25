@@ -204,8 +204,8 @@ def _build_rollout_turns(
         prompt_ids, completion_ids = _extract_exact_ids_from_sampling(sampling)
         if prompt_ids and completion_ids:
             exact_id_turns += 1
-        prompt_msgs = list(t.get('context') or ())
-        tools = list(t.get('tools_offered') or ())
+        prompt_msgs = list(t.get('context') or t.get('messages') or ())
+        tools = list(t.get('tools_offered') or t.get('tools') or ())
         target = _assistant_to_target(t)
         truncated = str(model_resp.get('finish_reason') or '').strip().lower() == 'length'
         turns.append(
@@ -385,6 +385,7 @@ def convert_evolve_exports(
                                 'invocation_id': t['invocation_id'],
                                 'verified': False,
                                 'prompt': t['prompt'],
+                                'tools': list(t.get('tools') or ()),
                                 'target': t['target'],
                                 **({'prompt_token_ids': t['prompt_token_ids']} if 'prompt_token_ids' in t else {}),
                                 **({'completion_token_ids': t['completion_token_ids']} if 'completion_token_ids' in t else {}),
@@ -398,6 +399,7 @@ def convert_evolve_exports(
                                 'invocation_id': t['invocation_id'],
                                 'verified': True,
                                 'prompt': t['prompt'],
+                                'tools': list(t.get('tools') or ()),
                                 'target': t['target'],
                                 **({'prompt_token_ids': t['prompt_token_ids']} if 'prompt_token_ids' in t else {}),
                                 **({'completion_token_ids': t['completion_token_ids']} if 'completion_token_ids' in t else {}),

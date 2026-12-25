@@ -1091,20 +1091,6 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     jitInstructions = instructions;
     Object.assign(childFrame.invocationTexts!, { instructions, ...(node.skills ? { skills: { ...node.skills.documents } } : {}) });
     jitLiveArgs = definition.params.map((param, index) => ({ name: param.name, value: normalizedInputs[index] }));
-    if (chunkyBridge) {
-      chunkyParams = definition.params.map((param, index) => ({ name: param.name, type: param.type, value: normalizedInputs[index] }));
-      try {
-        await chunkyBridge.onInvocationStart?.({
-          callId, parentCallId: frame.parentCallId ?? null, taskId: task.id,
-          definitionId: definition.id, name: definition.name, instructions,
-          params: chunkyParams, returns: definition.returns,
-        });
-      } catch (error) {
-        runtime.trace.emit('chunky_megachunk_error', {
-          call_id: callId, phase: 'start', error: String((error as Error)?.message ?? error).slice(0, 300),
-        });
-      }
-    }
     if (compilerOpts?.jit) {
       jitHeaderHash = sha256Hex(instructions);
       jitModelIdentity = compilerOpts.jit.modelIdentity ?? compilerOpts.jit.policySha;
@@ -1121,6 +1107,46 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
       ? `${instructions}\n\nBound arguments: ${partialArgsJson}` : instructions;
     // Keep the exact pre-call query on the invocation, including calls collected without a compiler.
     runtime.trace.emit('call_retrieval_query', { call_id: callId, query_text: jitQueryText });
+    if (chunkyBridge) {
+      chunkyParams = definition.params.map((param, index) => ({ name: param.name, type: param.type, value: normalizedInputs[index] }));
+      try {
+        const startFn = chunkyBridge.onInvocationStart as
+          | ((ctx: {
+              callId: string;
+              parentCallId: string | null;
+              taskId: string;
+              definitionId: string;
+              name: string;
+              instructions: string;
+              params: readonly { name: string; type: string; value: unknown }[];
+              returns: string;
+              queryText?: string;
+              family?: string;
+            }) => void | Promise<void>)
+          | undefined;
+        await startFn?.call(chunkyBridge, {
+          callId, parentCallId: frame.parentCallId ?? null, taskId: task.id,
+          definitionId: definition.id, name: definition.name, instructions,
+          params: chunkyParams, returns: definition.returns,
+          queryText: jitQueryText,
+          ...(jitConfig?.sourceGroup ? { family: jitConfig.sourceGroup } : {}),
+        });
+        const getKbCtx = (chunkyBridge as { getInvocationKbContext?: (id: string) => { sessionId: string; hits: readonly unknown[]; telemetry: unknown; contextText: string } | undefined }).getInvocationKbContext;
+        const kbCtx = getKbCtx?.call(chunkyBridge, callId);
+        if (kbCtx) {
+          runtime.trace.emit('chunky_kb_query', {
+            call_id: callId, session_id: kbCtx.sessionId, hits: kbCtx.hits, telemetry: kbCtx.telemetry,
+          });
+          if (kbCtx.contextText) {
+            handoff = handoff ? `${handoff}\n\n${kbCtx.contextText}` : kbCtx.contextText;
+          }
+        }
+      } catch (error) {
+        runtime.trace.emit('chunky_megachunk_error', {
+          call_id: callId, phase: 'start', error: String((error as Error)?.message ?? error).slice(0, 300),
+        });
+      }
+    }
     let effectiveWeights = weights;
     if (compilerOpts?.jit) {
       // Tier-1/T3 JIT (plans/NATLANG_COMPILER.md §6): the compiled site serves as a tuned stack, its adapter and its
@@ -1401,7 +1427,16 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     await task.drainChildren(callId);
     await childFrame.nativeEffects?.drain();
     if (chunkyBridge?.onInvocationEnd) {
-      try { await chunkyBridge.onInvocationEnd(callId, frame.parentCallId ?? null); }
+      try {
+        const endFn = chunkyBridge.onInvocationEnd as (
+          id: string,
+          parentId: string | null,
+          meta?: { outcome?: string; verified?: boolean; taskId?: string; definitionId?: string },
+        ) => void | Promise<void>;
+        await endFn.call(chunkyBridge, callId, frame.parentCallId ?? null, {
+          outcome, verified: outcome === 'done', taskId: task.id, definitionId: definition.id,
+        });
+      }
       catch { /* chunky session cleanup never fails a call */ }
     }
     releaseTrace(callId);

@@ -149,6 +149,31 @@ export function neuraleseInfoSupportsImages(info: unknown): boolean {
   return Array.isArray(record.capabilities) && record.capabilities.includes('native.images');
 }
 
+/** Whether a `/v1/neuralese/info` payload advertises Shared-Basis LoRA / `x_natlang_adapters` support. */
+export function neuraleseInfoSupportsSharedBasis(info: unknown): boolean {
+  if (!info || typeof info !== 'object') return false;
+  const record = info as Record<string, unknown>;
+  if (
+    record.shared_basis === true ||
+    record.sharedBasis === true ||
+    record.x_natlang_adapters === true ||
+    record['native.shared_basis'] === true
+  ) {
+    return true;
+  }
+  if (Array.isArray(record.shared_basis_files) && record.shared_basis_files.length > 0) return true;
+  const native = record.native as Record<string, unknown> | undefined;
+  if (
+    native?.shared_basis === true ||
+    native?.sharedBasis === true ||
+    native?.x_natlang_adapters === true
+  ) {
+    return true;
+  }
+  const caps = Array.isArray(record.capabilities) ? record.capabilities : [];
+  return caps.includes('shared_basis') || caps.includes('native.shared_basis') || caps.includes('x_natlang_adapters');
+}
+
 export function createManagedModelSession(profile: ModelProfile,
   environment: NodeJS.ProcessEnv = process.env, error: NodeJS.WritableStream = process.stderr,
   runtimeOptions: ManagedModelRuntimeOptions = {}): ManagedModelSession {
@@ -178,6 +203,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     : environment;
   const configuredMmproj = managed ? Boolean(resolveMmprojPath({ mmprojPath: runtimeOptions.mmprojPath, local: managed.local }, environment)) : false;
   let serverReportsImages = false, imagesProbed = false;
+  let externalReportsSharedBasis = false, externalInfoProbed = false;
   const inlineImagesAllowed = () => environment.NATLANG_INLINE_IMAGES !== '0';
   const managedImagesEnabled = () => inlineImagesAllowed() && (configuredMmproj || serverReportsImages);
   const llama = managed ? createLlamaServer(nodeLlamaHost(llamaEnv, error), { release, local: managed.local, chatTemplateKwargs: templateKwargs(managed),
@@ -212,10 +238,20 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   // and SGLang servers provide it; HTTP 404/405/501 without explicit score-failure evidence fall back to prompt
   // log-probabilities. Other failures stay errors and do not permanently disable scoring for the session.
   const external_score = choice.kind === 'external' && choice.batching?.scoreEndpoint === undefined;
-  const openai = (options: OpenAICompatibleOptions) => openAICompatibleModelTurn({ ...options, concurrency: scheduler,
-    scoreEndpoint: choice.kind === 'pi-provider' ? undefined : choice.batching?.scoreEndpoint ?? (choice.kind === 'managed-local' || (external_score ? 'discover' : undefined)),
-    ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: managedImagesEnabled() } : external_score ? { scoreAll: true, images: inlineImagesAllowed() } : { images: inlineImagesAllowed() }),
-    ...(choice.kind === 'managed-local' ? { tunedRequest, loraIndex: () => llama!.loraIndex, sharedBasis: true, nativeStates: () => llama!.nativeStatesLoaded } : {}) });
+  const openai = (options: OpenAICompatibleOptions) => {
+    const built = openAICompatibleModelTurn({ ...options, concurrency: scheduler,
+      scoreEndpoint: choice.kind === 'pi-provider' ? undefined : choice.batching?.scoreEndpoint ?? (choice.kind === 'managed-local' || (external_score ? 'discover' : undefined)),
+      ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: managedImagesEnabled() } : external_score ? { scoreAll: true, images: inlineImagesAllowed() } : { images: inlineImagesAllowed() }),
+      ...(choice.kind === 'managed-local'
+        ? { tunedRequest, loraIndex: () => llama!.loraIndex, sharedBasis: true, nativeStates: () => llama!.nativeStatesLoaded }
+        : externalReportsSharedBasis ? { sharedBasis: true } : {}) });
+    Object.defineProperty(built, 'images', {
+      get: () => (choice.kind === 'managed-local' ? managedImagesEnabled() : inlineImagesAllowed()),
+      enumerable: true,
+      configurable: true,
+    });
+    return built;
+  };
   // One driver per server: its scheduler, request limit and decision coalescer are what turns and readouts that
   // arrive together share, so they are not rebuilt per request.
   const drivers = new Map<string, ReturnType<typeof openai> | ReturnType<typeof nativeDriver>>();
@@ -231,9 +267,29 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   const start = async (): Promise<OpenAICompatibleOptions> => {
     if (closed) throw new Error('model session is closed');
     if (external?.managedNative) await ensureNativeServer(external.managedNative, environment, error);
-    if (external) return { endpoint: external.endpoint, chatCompletionsUrl: external.chatCompletionsUrl,
-      model: external.model, headers: external.headers,
-      request: external.request, apiKey: storedApiKey(external.apiKeyEnv, environment) };
+    if (external) {
+      const apiKey = storedApiKey(external.apiKeyEnv, environment);
+      if (!external.neuraleseServer && !externalInfoProbed && external.endpoint) {
+        externalInfoProbed = true;
+        try {
+          const probeHeaders: Record<string, string> = {
+            ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+            ...(external.headers ?? {}),
+          };
+          const response = await fetchModel(openAIEndpointRoot(external.endpoint) + '/v1/neuralese/info', {
+            signal: AbortSignal.timeout(2000),
+            ...(Object.keys(probeHeaders).length ? { headers: probeHeaders } : {}),
+          });
+          if (response.ok) {
+            const info = await response.json();
+            externalReportsSharedBasis = neuraleseInfoSupportsSharedBasis(info);
+          }
+        } catch { /* non-NatLang external OpenAI servers do not serve /v1/neuralese/info */ }
+      }
+      return { endpoint: external.endpoint, chatCompletionsUrl: external.chatCompletionsUrl,
+        model: external.model, headers: external.headers,
+        request: external.request, apiKey };
+    }
     const endpoint = await llama!.start();
     if (!sized) {
       sized = true;

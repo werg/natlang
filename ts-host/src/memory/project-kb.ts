@@ -842,7 +842,7 @@ export function createProjectKbCurationPolicy(
 
 const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*(?:working commands|summary)\s*:/i;
 const BENCHMARK_TASK_HEADER_RE =
-  /\b(?:AllenAI\s+Dolci-Instruct-RL\s+coding\s+task|BigCodeBench\s+Python\s+Engineering|se_dolci_code_[0-9a-f]+|BigCodeBench\/\d+|SQLite\s+analytics\s+task\s+on|BIRD-SQL\s+analytics\s+task|Multi-document\s+evidence\s+synthesis\s+task|Multi-constraint\s+compliance\s+task|ContractNLI\s+(?:NDA|legal|entailment)\s+(?:task|clause\s+audit)|\bdoc_id\s*=\s*\d+|(?:da|le|ko|cf|se)_[a-z0-9]+_(?:train|dev|test|val)_[0-9a-f]+|da_(?:bird|dolci)_[a-z0-9_]+|le_(?:evid|cnli)_[a-z0-9_]+|ko_(?:invoice|triage|policy|catalog|research|ifmulti|multidoc)_[a-z0-9_]+|cf_(?:em|oolong)_[a-z0-9_]+)\b/i;
+  /\b(?:AllenAI\s+Dolci-Instruct-RL\s+coding\s+task|BigCodeBench\s+Python\s+Engineering|se_dolci_code_[0-9a-f]+|BigCodeBench\/\d+|SQLite\s+analytics\s+task\s+on|BIRD-SQL\s+analytics\s+task|Multi-document\s+evidence\s+synthesis\s+task|Multi-constraint\s+compliance\s+task|ContractNLI\s+(?:NDA|legal|entailment)\s+(?:task|clause\s+audit)|\bdoc_id\s*=\s*\d+|northstar_cloud|strict_multidoc_fanin_[a-z0-9_]+|amazon-google|(?:da|le|ko|cf|se)_[a-z0-9]+_(?:train|dev|test|val)_[0-9a-f]+|da_(?:bird|dolci)_[a-z0-9_]+|le_(?:evid|cnli)_[a-z0-9_]+|ko_(?:invoice|triage|policy|catalog|research|ifmulti|multidoc)_[a-z0-9_]+|cf_(?:em|oolong)_[a-z0-9_]+)\b/i;
 const TASK_SOLUTION_DIARY_RE =
   /\bRead\s+[`'"]?\/app\/prompt\b|\bImplemented\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s+in\s+[`'"]?\/app\/solution\.\w+|\bWrote\s+(?:verified\s+read-only\s+query\.sql\s+for|verdicts\.json\s+with|decision\.json\s+for|matches\.json\s+with|audit\.json\s+(?:for|with))\b|\bCompleted\s+the\s+NDA\s+clause\s+audit\b|\bexecutor\s+error:\s*evolveDomainExecutor:|\bquiesced:\s*model_incomplete:|\brepeated_failed_action\s*\(/i;
 
@@ -1047,7 +1047,11 @@ export function retrieveFromProjectKbEntries(
           : entry.scope.startsWith('pkg:') ? 1.08
             : entry.scope.startsWith('domain:') ? 1.04
               : 1.0;
-    const liftBoost = entry.uses > 0 ? Math.max(0.5, 1 + entry.observedLift * 0.25) : 1.0;
+    const liftBoost = entry.uses > 0
+      ? (entry.observedLift < 0
+          ? Math.max(0.2, 1 + entry.observedLift * 4)
+          : Math.max(0.5, 1 + entry.observedLift * 0.25))
+      : 1.0;
     const weight = Math.max(0.05, entry.weight * scopeBoost * liftBoost);
     scored.push({
       recordId: entry.recordId,
@@ -1062,6 +1066,122 @@ export function retrieveFromProjectKbEntries(
 
   scored.sort((a, b) => (b.similarity * b.weight) - (a.similarity * a.weight) || a.recordId.localeCompare(b.recordId));
   return scored.slice(0, topK);
+}
+
+const EPHEMERAL_EMBEDDING_CACHE = new Map<string, { vector: number[]; model: string }>();
+const MAX_EPHEMERAL_EMBEDDING_CACHE = 4096;
+
+/**
+ * Neural-first async retrieval over an in-memory array of `ProjectKbEntry` items.
+ * When an OpenAI-compatible `/v1/embeddings` endpoint is configured (via `options.embedding` or
+ * `NATLANG_EMBEDDING_URL` / `NATLANG_KB_EMBEDDING_URL` / `OPENAI_EMBEDDING_URL`), embeds the query
+ * and any entries lacking a fresh vector (with bounded in-memory caching), falling back cleanly to
+ * hybrid lexical + semantic sketch retrieval if the endpoint is unconfigured or unreachable.
+ */
+export async function retrieveFromProjectKbEntriesAsync(
+  entries: readonly ProjectKbEntry[],
+  options: ProjectKbRetrieveOptions,
+): Promise<ProjectKbRetrieveAsyncResult> {
+  if (options.queryEmbedding?.length) {
+    return {
+      hits: retrieveFromProjectKbEntries(entries, options),
+      retrievalMode: 'neural',
+      embeddedEntries: 0,
+    };
+  }
+  const cfg = resolveProjectKbEmbeddingConfig(options.embedding);
+  if (!cfg) {
+    return {
+      hits: retrieveFromProjectKbEntries(entries, options),
+      retrievalMode: 'hybrid-fallback',
+      embeddedEntries: 0,
+      fallbackReason: 'no embedding endpoint configured',
+    };
+  }
+
+  const scopeSet = options.scopes?.length ? new Set(options.scopes) : null;
+  const excludeTasks = new Set((options.excludeTasks ?? []).map(String));
+  const excludeGroups = new Set((options.excludeSourceGroups ?? []).map(String));
+  const targetModel = cfg.model?.trim() || DEFAULT_EMBEDDING_MODEL;
+  const endpointKey = resolveEmbeddingsUrl(cfg.endpoint);
+
+  const hydrated: ProjectKbEntry[] = [];
+  const missingIndices: number[] = [];
+  for (const entry of entries) {
+    if (scopeSet) {
+      if (!scopeSet.has(entry.scope)) continue;
+    } else {
+      if (!entryMatchesMountedContext(entry, { domain: options.domain, packages: options.activePackages })) continue;
+      if (options.repoSha && entry.scope.startsWith('repo:') && entry.scope !== `repo:${options.repoSha}`) continue;
+    }
+    if (excludeTasks.size && entry.taskIds.some((id) => excludeTasks.has(id))) continue;
+    if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
+
+    const digest = embeddingTextDigest(entry.text);
+    const fresh =
+      Array.isArray(entry.embedding) &&
+      entry.embedding.length > 0 &&
+      (!entry.embeddingModel || entry.embeddingModel === targetModel) &&
+      (!entry.embeddingTextSha256 || entry.embeddingTextSha256 === digest);
+    if (fresh) {
+      hydrated.push(entry);
+      continue;
+    }
+    const cacheKey = `${endpointKey}\0${targetModel}\0${digest}`;
+    const cached = EPHEMERAL_EMBEDDING_CACHE.get(cacheKey);
+    if (cached) {
+      hydrated.push({
+        ...entry,
+        embedding: cached.vector,
+        embeddingModel: cached.model,
+        embeddingTextSha256: digest,
+      });
+      continue;
+    }
+    missingIndices.push(hydrated.length);
+    hydrated.push(entry);
+  }
+
+  if (!hydrated.length) {
+    return { hits: [], retrievalMode: 'neural', embeddingModel: targetModel, embeddedEntries: 0 };
+  }
+
+  try {
+    const textsToEmbed = [options.query, ...missingIndices.map((idx) => hydrated[idx]!.text)];
+    const { vectors, model } = await embedTextsWithEndpoint(textsToEmbed, cfg);
+    const queryVec = vectors[0]!;
+    for (let j = 0; j < missingIndices.length; j++) {
+      const idx = missingIndices[j]!;
+      const entry = hydrated[idx]!;
+      const vec = vectors[j + 1]!;
+      const digest = embeddingTextDigest(entry.text);
+      hydrated[idx] = {
+        ...entry,
+        embedding: vec,
+        embeddingModel: model,
+        embeddingTextSha256: digest,
+      };
+      if (EPHEMERAL_EMBEDDING_CACHE.size >= MAX_EPHEMERAL_EMBEDDING_CACHE) {
+        const oldestKey = EPHEMERAL_EMBEDDING_CACHE.keys().next().value;
+        if (oldestKey !== undefined) EPHEMERAL_EMBEDDING_CACHE.delete(oldestKey);
+      }
+      EPHEMERAL_EMBEDDING_CACHE.set(`${endpointKey}\0${targetModel}\0${digest}`, { vector: vec, model });
+    }
+    const hits = retrieveFromProjectKbEntries(hydrated, { ...options, queryEmbedding: queryVec });
+    return {
+      hits,
+      retrievalMode: 'neural',
+      embeddingModel: model,
+      embeddedEntries: missingIndices.length,
+    };
+  } catch (err) {
+    return {
+      hits: retrieveFromProjectKbEntries(entries, options),
+      retrievalMode: 'hybrid-fallback',
+      embeddedEntries: 0,
+      fallbackReason: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /** Match whether a `domain:<d>` or `pkg:<p>` entry applies to the currently mounted domain & packages. */
@@ -1839,6 +1959,7 @@ export class ProjectKbStore {
       pruneNegativeLift?: boolean;
       minUsesToPrune?: number;
       maxLiftToPrune?: number;
+      maxUnusedPerScope?: number;
       validPackages?: readonly string[];
       domainFallbackScope?: ExperienceScope;
       similarityThreshold?: number;
@@ -1850,6 +1971,7 @@ export class ProjectKbStore {
     deduped: number;
     droppedDiaries: number;
     prunedNegative: number;
+    prunedStaleUnused: number;
     rehomedPhantomScopes: number;
     trimmedHistory: number;
     digest: string;
@@ -1858,14 +1980,19 @@ export class ProjectKbStore {
     const simThreshold = options.similarityThreshold ?? 0.82;
     const minUses = options.minUsesToPrune ?? 2;
     const maxLift = options.maxLiftToPrune ?? -0.05;
+    const maxUnusedPerScope =
+      typeof options.maxUnusedPerScope === 'number' && Number.isFinite(options.maxUnusedPerScope) && options.maxUnusedPerScope > 0
+        ? Math.floor(options.maxUnusedPerScope)
+        : undefined;
     const validPkgSet = options.validPackages ? new Set(options.validPackages) : null;
     const fallbackScope = options.domainFallbackScope;
 
     let deduped = 0;
     let droppedDiaries = 0;
     let prunedNegative = 0;
+    let prunedStaleUnused = 0;
     let rehomedPhantomScopes = 0;
-    const kept: ProjectKbEntry[] = [];
+    let kept: ProjectKbEntry[] = [];
     const byNorm = new Map<string, number>();
     const normKey = (scope: string, text: string): string =>
       `${scope}\u0000${String(text || '').replace(/\s+/g, ' ').trim().toLowerCase()}`;
@@ -1875,7 +2002,10 @@ export class ProjectKbStore {
         droppedDiaries += 1;
         continue;
       }
-      if (options.pruneNegativeLift && raw.uses >= minUses && raw.observedLift <= maxLift) {
+      if (
+        options.pruneNegativeLift &&
+        ((raw.uses >= minUses && raw.observedLift <= maxLift) || (raw.uses >= 4 && raw.observedLift < 0))
+      ) {
         prunedNegative += 1;
         continue;
       }
@@ -1945,6 +2075,33 @@ export class ProjectKbStore {
       }
     }
 
+    if (maxUnusedPerScope !== undefined) {
+      const unusedByScope = new Map<string, ProjectKbEntry[]>();
+      for (const entry of kept) {
+        if (entry.uses !== 0) continue;
+        const list = unusedByScope.get(entry.scope);
+        if (list) list.push(entry);
+        else unusedByScope.set(entry.scope, [entry]);
+      }
+      const dropIds = new Set<string>();
+      for (const list of unusedByScope.values()) {
+        if (list.length <= maxUnusedPerScope) continue;
+        const ranked = [...list].sort(
+          (a, b) =>
+            b.updatedAt.localeCompare(a.updatedAt) ||
+            b.weight - a.weight ||
+            a.recordId.localeCompare(b.recordId),
+        );
+        for (const stale of ranked.slice(maxUnusedPerScope)) {
+          dropIds.add(stale.recordId);
+        }
+      }
+      if (dropIds.size > 0) {
+        kept = kept.filter((e) => !dropIds.has(e.recordId));
+        prunedStaleUnused = dropIds.size;
+      }
+    }
+
     const histBefore = this.state.history.length;
     if (this.state.history.length > MAX_HISTORY_SNAPSHOTS) {
       this.state.history.splice(0, this.state.history.length - MAX_HISTORY_SNAPSHOTS);
@@ -1955,6 +2112,7 @@ export class ProjectKbStore {
       deduped > 0 ||
       droppedDiaries > 0 ||
       prunedNegative > 0 ||
+      prunedStaleUnused > 0 ||
       rehomedPhantomScopes > 0;
     if (entriesChanged) {
       this.pushHistory(options.reason ?? 'compact');
@@ -1969,6 +2127,7 @@ export class ProjectKbStore {
       deduped,
       droppedDiaries,
       prunedNegative,
+      prunedStaleUnused,
       rehomedPhantomScopes,
       trimmedHistory,
       digest: this.digest(),

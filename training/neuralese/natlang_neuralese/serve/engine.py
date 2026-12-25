@@ -151,6 +151,8 @@ class GenerationRequest:
     session_id: str | None = None
     # Optional per-request Position-Memory bool override (`x_natlang_position_memory`; None: use server default).
     position_memory: bool | None = None
+    # Optional per-request Position-Memory scope filter (`x_natlang_position_memory_scope`; None/'*'/'all': all scopes).
+    position_memory_scope: str | None = None
 
 
 # The chat-template switches a request may set; any other refuses the request (it would otherwise be ignored).
@@ -701,7 +703,12 @@ class Engine:
         return pm.health_payload() if pm is not None else None
 
     def _native_apply_memory_token_reads(self, seq: Sequence, output: dict, *, token_id: int | None = None) -> None:
-        """Run FWEM uncertainty-gated sparse KB memory-token reads live during autoregressive decode."""
+        """Run FWEM uncertainty-gated sparse KB memory-token reads live during autoregressive decode.
+
+        Uses single-step post-``final_norm`` additive residual semantics (``h_final + mem_tok`` before
+        ``lm_head``) matching SGLang, llama.cpp, and ``train_fwem_memory_token_reader.py``, and resets
+        ``consecutive_reads`` on every non-read decode step.
+        """
         pm = getattr(self, "position_memory", None)
         if (
             pm is None
@@ -709,6 +716,8 @@ class Engine:
             or seq.request.position_memory is False
             or seq.native_capture_open
         ):
+            if seq.memory_read_session is not None:
+                seq.memory_read_session.record_text_token()
             return
         h_final = output.get("h_final")
         if h_final is None or seq.cache is None:
@@ -717,17 +726,34 @@ class Engine:
             from .fwem_memory import MemoryReadSessionState
 
             seq.memory_read_session = MemoryReadSessionState()
-        h_updated, new_cache, n_reads = pm.step_with_memory_reads(
-            self.shared_model,
-            h_final[:, -1:, :],
-            seq.cache,
-            state=seq.memory_read_session,
-            token_id=token_id,
-        )
+        step_kwargs: dict = {
+            "state": seq.memory_read_session,
+            "token_id": token_id,
+        }
+        pm_scope = getattr(seq.request, "position_memory_scope", None)
+        try:
+            h_updated, new_cache, n_reads = pm.step_with_memory_reads(
+                self.shared_model,
+                h_final[:, -1:, :],
+                seq.cache,
+                max_reads=1,
+                scope=pm_scope,
+                **step_kwargs,
+            )
+        except TypeError:
+            # Backward compatibility with test doubles accepting the minimal signature.
+            h_updated, new_cache, n_reads = pm.step_with_memory_reads(
+                self.shared_model,
+                h_final[:, -1:, :],
+                seq.cache,
+                **step_kwargs,
+            )
         if n_reads > 0:
             seq.cache = new_cache
             seq.logits = self._native_logits(h_updated)
             seq.position_memory_token_reads += int(n_reads)
+        else:
+            seq.memory_read_session.record_text_token()
 
     def attach_session_renderer(self, session_renderer) -> None:
         """Bind (or clear) a Tier-1 ``AppendOnlySessionRenderer`` on this engine."""
@@ -743,6 +769,14 @@ class Engine:
         bridge = getattr(self, "vision_bridge", None)
         if bridge is not None and hasattr(bridge, "visual_lora_active"):
             return bridge.visual_lora_active(bool(active))
+        return nullcontext()
+
+    def _position_memory_scope_context(self, scope: str | None):
+        from contextlib import nullcontext
+
+        pm = getattr(self, "position_memory", None)
+        if pm is not None and hasattr(pm, "scoped"):
+            return pm.scoped(scope)
         return nullcontext()
 
     def _encode_image_part(self, image_part):
@@ -978,6 +1012,10 @@ class Engine:
             cache_key['visual_lora'] = True
         if getattr(self, 'position_memory', None) is not None:
             cache_key['position_memory'] = self.position_memory.cache_identity
+            from .position_memory import _ACTIVE_PM_SCOPE
+            active_scope = _ACTIVE_PM_SCOPE.get()
+            if active_scope is not None:
+                cache_key['position_memory_scope'] = list(active_scope)
         digests = prefix.digests(cache_key, ids)
         start, cache, output = 0, None, None
         pm_hits = 0
@@ -2361,14 +2399,18 @@ class Engine:
         groups = {}
         for seq in sequences:
             try:
-                key = (canonical_json_sha256_hex(seq.request.adapters), bool(seq.has_vision_embeddings))
+                key = (
+                    canonical_json_sha256_hex(seq.request.adapters),
+                    bool(seq.has_vision_embeddings),
+                    getattr(seq.request, "position_memory_scope", None),
+                )
                 groups.setdefault(key, []).append(seq)
             except Exception as error:
                 self._fail(seq, error)
-        for (_, visual_active), group in groups.items():
+        for (_, visual_active, pm_scope), group in groups.items():
             try:
-                def run_group(group=group, visual_active=visual_active):
-                    with self._visual_lora_context(visual_active):
+                def run_group(group=group, visual_active=visual_active, pm_scope=pm_scope):
+                    with self._visual_lora_context(visual_active), self._position_memory_scope_context(pm_scope):
                         return self._native_round_group(group)
 
                 self._native_run(run_group, group[0].request.adapters)
@@ -2426,7 +2468,8 @@ class Engine:
     def _native_round_impl(self, sequences):
         """Independent cached reference for the same single-token state machine."""
         for seq in sequences:
-            with self._visual_lora_context(bool(seq.has_vision_embeddings)):
+            pm_scope = getattr(seq.request, "position_memory_scope", None)
+            with self._visual_lora_context(bool(seq.has_vision_embeddings)), self._position_memory_scope_context(pm_scope):
                 step = self._native_sequence_step(seq)
                 try:
                     ids, cache, producing = next(step)

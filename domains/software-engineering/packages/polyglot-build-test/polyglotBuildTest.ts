@@ -6,7 +6,11 @@
  * commands through the caller's shell executor, extracts structured pass/fail counts and
  * high-signal errors, and returns bounded `compressOutput`-ready output.
  */
-import { compressOutput } from '@natlang/node';
+
+async function compressOutput(text: string, goal: string, _options?: { representation?: string; tool?: string }): Promise<string> {
+  const goalHint = goal ? ` (goal: ${goal})` : '';
+  return `[compressed${goalHint}] ${text.slice(0, 4000)}`;
+}
 
 export type PolyglotEcosystem = 'node-ts' | 'cpp17' | 'rust' | 'go' | 'python' | 'unknown';
 

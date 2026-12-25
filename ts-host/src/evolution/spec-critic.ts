@@ -72,6 +72,8 @@ export type CollectCandidateArtifactsInput = {
   candidateOutput?: unknown;
   editedFiles?: readonly string[];
   workspaceDiff?: string;
+  /** Optional recorded executor actions (shell test/build exit codes & tails shown to the read-only critic). */
+  actions?: readonly unknown[];
   maxSpecChars?: number;
   maxStarterChars?: number;
   maxArtifactChars?: number;
@@ -102,16 +104,36 @@ export type CandidateForSelection<T = unknown> = {
   candidateOutput?: unknown;
   editedFiles?: readonly string[];
   workspaceDiff?: string;
+  actions?: readonly unknown[];
   payload?: T;
 };
 
 export type CandidateSelectionEvaluation<T = unknown> = {
   candidate: CandidateForSelection<T>;
   verdict: SpecCriticVerdict;
+  artifacts?: CollectedCandidateArtifacts;
   objectivePassed: boolean | null;
   objectiveScore: number;
   tokens: number;
   turns: number;
+};
+
+export type PairwiseJudgeResult = {
+  winner: 'A' | 'B';
+  rationale: string;
+  tokens: number;
+  turns: number;
+  skipped?: boolean;
+  error?: string;
+};
+
+export type CandidateActionSignals = {
+  objectivePassed: boolean | undefined;
+  objectiveScore: number;
+  hasFailingTestOrBuild: boolean;
+  ranTestOrBuild: boolean;
+  evalErrorCount: number;
+  wroteFiles: boolean;
 };
 
 export type CandidateSelectionResult<T = unknown> = {
@@ -215,6 +237,26 @@ Two independent passes assigned different labels (\`pass1Label\` and \`pass2Labe
 3. Return \`{ label, rationale }\` where \`label\` is an exact member of \`allowedLabels\` and \`rationale\` is one concise sentence citing the deciding evidence.
 `;
 
+/**
+ * Typed NatLang pairwise candidate adjudicator policy.
+ * Runs in a fresh read-only context when two candidates tie on objective signals and spec-critic violations.
+ */
+export const COMPARE_CANDIDATES_NL_SOURCE = `---
+description: Independently compare two tied candidate solutions (A vs B) against the exact task specification and starter contract in a fresh read-only context and choose the stronger solution.
+args:
+  taskSpec: string
+  starterContext: string
+  candidateA: string
+  candidateB: string
+returns: { winner: "A" | "B"; rationale: string }
+---
+You are an independent read-only pairwise judge comparing two candidate solutions (\`candidateA\` and \`candidateB\`) against \`taskSpec\` and \`starterContext\`.
+
+1. Check both candidates strictly against every explicit requirement, edge case, API/type signature, SQL schema/column contract, file path, and observed shell test/build evidence.
+2. Prefer the candidate with stronger verification evidence, cleaner contract fidelity, fewer defects/omissions, and more complete edge-case handling.
+3. Return \`{ winner: "A" | "B", rationale }\` where \`rationale\` is one concise sentence naming the concrete deciding difference.
+`;
+
 export const auditSpecContract = defineNatlang(AUDIT_SPEC_CONTRACT_NL_SOURCE, {
   name: 'auditSpecContract',
 }) as (
@@ -232,6 +274,15 @@ export const resolveBorderlineLabel = defineNatlang(RESOLVE_BORDERLINE_CONSENSUS
   pass1Label: string,
   pass2Label: string,
 ) => Promise<{ label: string; rationale: string }>;
+
+export const compareCandidates = defineNatlang(COMPARE_CANDIDATES_NL_SOURCE, {
+  name: 'compareCandidates',
+}) as (
+  taskSpec: string,
+  starterContext: string,
+  candidateA: string,
+  candidateB: string,
+) => Promise<{ winner: 'A' | 'B'; rationale: string }>;
 
 const DEFAULT_MAX_SPEC_CHARS = 8_000;
 const DEFAULT_MAX_STARTER_CHARS = 6_000;
@@ -489,11 +540,117 @@ function appendSection(sections: string[], remaining: { chars: number }, header:
   return true;
 }
 
+const TEST_OR_BUILD_CMD_RE =
+  /\b(?:pytest|py\.test|unittest|nosetests|npm\s+(?:run\s+)?(?:test|build|check|typecheck)|pnpm\s+(?:run\s+)?(?:test|build|check)|yarn\s+(?:test|build|check)|vitest|jest|mocha|node\s+--test|cargo\s+(?:test|check|build)|go\s+(?:test|build|vet)|ctest|cmake|make\b|ninja\b|tsc\b|g\+\+|gcc\b|clang(?:\+\+)?\b|javac\b|mvn\s+test|gradle\s+test|sqlite3\b|python3?\s+[^\n]*(?:test|verify|check)|bash\s+[^\n]*(?:test|verify|check))\b/i;
+
+type NormalizedActionRecord = {
+  tool: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+};
+
+function normalizeActionRecords(actions?: readonly unknown[]): NormalizedActionRecord[] {
+  if (!Array.isArray(actions)) return [];
+  const out: NormalizedActionRecord[] = [];
+  for (const raw of actions) {
+    if (!raw || typeof raw !== 'object') continue;
+    const rec = raw as { tool?: unknown; args?: unknown; ok?: unknown };
+    if (typeof rec.tool !== 'string') continue;
+    const args = rec.args && typeof rec.args === 'object' && !Array.isArray(rec.args)
+      ? (rec.args as Record<string, unknown>)
+      : {};
+    out.push({ tool: rec.tool, args, ok: Boolean(rec.ok) });
+  }
+  return out;
+}
+
+/**
+ * Summarize recent shell test/build actions (exit codes and output tails) so the read-only
+ * spec-critic can verify whether the candidate's own tests actually ran and passed.
+ */
+export function summarizeShellVerificationActions(actions?: readonly unknown[], maxEntries = 8): string {
+  const normalized = normalizeActionRecords(actions);
+  const shellActions = normalized.filter((a) => a.tool === 'env.exec' || a.tool === 'bash');
+  if (!shellActions.length) return '';
+
+  const testOrFail = shellActions.filter((a) => {
+    const cmd = String(a.args.command ?? '');
+    return !a.ok || TEST_OR_BUILD_CMD_RE.test(cmd);
+  });
+  const selected = (testOrFail.length ? testOrFail : shellActions).slice(-Math.max(1, maxEntries));
+  const lines: string[] = [];
+  for (const act of selected) {
+    const cmd = String(act.args.command ?? '').replace(/\s+/g, ' ').trim().slice(0, 180);
+    const exitCode = typeof act.args.exitCode === 'number' ? act.args.exitCode : (act.ok ? 0 : 1);
+    const status = act.ok ? 'PASS' : (act.args.timedOut ? 'TIMEOUT' : 'FAIL');
+    const stdoutTail = typeof act.args.stdoutTail === 'string'
+      ? act.args.stdoutTail.replace(/\s+/g, ' ').trim().slice(-180)
+      : (typeof act.args.stdout === 'string' ? act.args.stdout.replace(/\s+/g, ' ').trim().slice(-180) : '');
+    const stderrTail = typeof act.args.stderr === 'string'
+      ? act.args.stderr.replace(/\s+/g, ' ').trim().slice(-180)
+      : '';
+    const detailParts = [
+      stdoutTail ? `stdout: ${stdoutTail}` : '',
+      stderrTail ? `stderr: ${stderrTail}` : '',
+    ].filter(Boolean);
+    lines.push(`- [${status} exit=${exitCode}] ${cmd}${detailParts.length ? ` | ${detailParts.join(' ; ')}` : ''}`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Derive non-oracle objective signals from a candidate's recorded actions:
+ * latest build/test exit status, helper/file activity, and eval error count.
+ */
+export function evaluateCandidateActionSignals(
+  actions?: readonly unknown[],
+  failureMode?: string,
+): CandidateActionSignals {
+  const normalized = normalizeActionRecords(actions);
+  const shellActions = normalized.filter((a) => a.tool === 'env.exec' || a.tool === 'bash');
+  const testOrBuildActions = shellActions.filter((a) => TEST_OR_BUILD_CMD_RE.test(String(a.args.command ?? '')));
+  const ranTestOrBuild = testOrBuildActions.length > 0;
+  // Track the most recent run of test/build commands: if the agent fixed an earlier test failure and re-ran
+  // cleanly, the latest test/build command is passing.
+  const lastTestOrBuild = ranTestOrBuild ? testOrBuildActions[testOrBuildActions.length - 1] : undefined;
+  const hasFailingTestOrBuild = Boolean(lastTestOrBuild && !lastTestOrBuild.ok);
+  const evalErrorCount = normalized.filter((a) => a.tool === 'eval' && !a.ok).length;
+  const wroteFiles = normalized.some((a) => a.tool === 'env.writeFile' && a.ok);
+
+  let score = 0;
+  if (failureMode) score -= 10;
+  if (ranTestOrBuild) {
+    score += hasFailingTestOrBuild ? -2 : 2;
+  }
+  if (wroteFiles) score += 0.5;
+  if (evalErrorCount === 0) score += 0.5;
+  else score -= 0.25 * Math.min(4, evalErrorCount);
+
+  return {
+    objectivePassed: failureMode ? false : (hasFailingTestOrBuild ? false : undefined),
+    objectiveScore: Math.round(score * 1000) / 1000,
+    hasFailingTestOrBuild,
+    ranTestOrBuild,
+    evalErrorCount,
+    wroteFiles,
+  };
+}
+
+/** Check whether a git workspace has any modified or untracked files (used to run critic/repair even after soft timeout). */
+export function hasWorkspaceChanges(env?: ResettableEnvironment, workspaceRoot?: string): boolean {
+  const root = workspaceRoot ?? env?.workspaceRoot;
+  if (!root) return false;
+  const changed = parseGitChangedFiles(root);
+  if (changed.modified.length > 0 || changed.untracked.length > 0) return true;
+  const diff = runGitSafe(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD']);
+  return Boolean(diff && diff.trim().length > 0);
+}
+
 /**
  * Collect a bounded, clean snapshot of:
  *  (a) the exact task specification (`taskPrompt` + workspace spec files),
  *  (b) starter files / schemas / test signatures (plus git `HEAD` starter content of modified files), and
- *  (c) candidate artifacts (git diff, modified/untracked/answer files, and candidate output).
+ *  (c) candidate artifacts (git diff, modified/untracked/answer files, shell test/build summary, and candidate output).
  */
 export async function collectCandidateArtifacts(
   input: CollectCandidateArtifactsInput,
@@ -643,6 +800,11 @@ export async function collectCandidateArtifacts(
     }
   }
 
+  const shellSummary = summarizeShellVerificationActions(input.actions);
+  if (shellSummary) {
+    appendSection(artifactSections, artifactBudget, '## Recent Shell Test & Build Actions', shellSummary);
+  }
+
   const outputText = formatCandidateOutputValue(input.candidateOutput);
   if (outputText) {
     appendSection(artifactSections, artifactBudget, '## Candidate Output', outputText);
@@ -755,6 +917,7 @@ export async function runAdversarialSpecCritic(
       candidateOutput: input.candidateOutput,
       editedFiles: input.editedFiles,
       workspaceDiff: input.workspaceDiff,
+      actions: input.actions,
       maxSpecChars: opts.maxSpecChars,
       maxStarterChars: opts.maxStarterChars,
       maxArtifactChars: opts.maxArtifactChars,
@@ -859,11 +1022,9 @@ export function formatCriticFeedbackForRepair(verdict: SpecCriticVerdict): strin
   return lines.join('\n');
 }
 
-function compareCandidateEvaluations<T>(
+function compareCandidateRankOnly<T>(
   a: CandidateSelectionEvaluation<T>,
   b: CandidateSelectionEvaluation<T>,
-  aIndex: number,
-  bIndex: number,
 ): number {
   // 1. Explicit objective pass strictly beats explicit objective fail.
   const objRank = (v: boolean | null): number => (v === true ? 2 : v === null ? 1 : 0);
@@ -883,13 +1044,130 @@ function compareCandidateEvaluations<T>(
   const violDiff = a.verdict.violations.length - b.verdict.violations.length;
   if (violDiff !== 0) return violDiff;
 
-  // 5. Deterministic tie-break: earlier candidate index.
-  return aIndex - bIndex;
+  return 0;
 }
 
 /**
- * Select the best candidate from `N` (typically `N=2`) parallel candidates using fresh
- * `auditSpecContract` verdicts combined with any available non-oracle objective verification signal.
+ * Determine whether two or more top candidates tie on objective rank, critic pass/fail,
+ * objectiveScore, and violation count (indicating a pairwise judge call is needed).
+ */
+export function candidatesTieOnRank<T = unknown>(candidates: readonly CandidateForSelection<T>[]): boolean {
+  if (candidates.length < 2) return false;
+  if (candidates.some((c) => !c.verdict)) return true;
+  const evals: CandidateSelectionEvaluation<T>[] = candidates.map((candidate) => {
+    const objectivePassed = typeof candidate.objectivePassed === 'boolean' ? candidate.objectivePassed : null;
+    const objectiveScore =
+      typeof candidate.objectiveScore === 'number' && Number.isFinite(candidate.objectiveScore)
+        ? candidate.objectiveScore
+        : objectivePassed === true
+          ? 1
+          : 0;
+    return {
+      candidate,
+      verdict: normalizeVerdict(candidate.verdict),
+      objectivePassed,
+      objectiveScore,
+      tokens: 0,
+      turns: 0,
+    };
+  });
+  let best = evals[0]!;
+  let tiedBest = 1;
+  for (let i = 1; i < evals.length; i++) {
+    const cmp = compareCandidateRankOnly(evals[i]!, best);
+    if (cmp < 0) {
+      best = evals[i]!;
+      tiedBest = 1;
+    } else if (cmp === 0) {
+      tiedBest += 1;
+    }
+  }
+  return tiedBest > 1;
+}
+
+/**
+ * Run a fresh read-only pairwise adjudicator (`compareCandidates`) to break a tie between
+ * two candidates using their bounded artifact snapshots and task/starter specification.
+ */
+export async function runPairwiseCandidateJudge(input: {
+  driver?: ModelDriver;
+  runtime?: NatlangRuntime;
+  taskSpec: string;
+  starterContext: string;
+  candidateA: string;
+  candidateB: string;
+  options?: SpecCriticOptions;
+}): Promise<PairwiseJudgeResult> {
+  const driver = input.driver ?? extractDriverFromRuntime(input.runtime);
+  if (!driver) {
+    return {
+      winner: 'A',
+      rationale: 'Pairwise judge skipped: no model driver available.',
+      tokens: 0,
+      turns: 0,
+      skipped: true,
+      error: 'missing model driver',
+    };
+  }
+  const opts = input.options ?? {};
+  const traces: InvocationTrace[] = [];
+  const isolatedRuntime = createNatlangRuntime({
+    model: {
+      driver,
+      id: 'spec-critic-pairwise',
+      maxTurns: Math.min(opts.maxTurns ?? 2, 3),
+      temperature: 0,
+    },
+    services: {},
+    calls: false,
+    trace: (tr) => {
+      traces.push(tr);
+      opts.onTrace?.(tr);
+    },
+  });
+  try {
+    const signal = buildTimeoutSignal(opts.signal, opts.timeoutMs);
+    const raw = await isolatedRuntime.run(
+      () =>
+        compareCandidates(
+          truncateBounded(input.taskSpec, opts.maxSpecChars ?? DEFAULT_MAX_SPEC_CHARS),
+          truncateBounded(input.starterContext, opts.maxStarterChars ?? DEFAULT_MAX_STARTER_CHARS),
+          truncateBounded(input.candidateA, opts.maxArtifactChars ?? DEFAULT_MAX_ARTIFACT_CHARS),
+          truncateBounded(input.candidateB, opts.maxArtifactChars ?? DEFAULT_MAX_ARTIFACT_CHARS),
+        ),
+      signal ? { signal } : undefined,
+    );
+    const stats = summarizeCriticTraces(traces);
+    const rawWinner = String((raw as { winner?: unknown })?.winner ?? 'A').trim().toUpperCase();
+    const winner: 'A' | 'B' = rawWinner === 'B' ? 'B' : 'A';
+    const rationale = String((raw as { rationale?: unknown })?.rationale ?? '').trim()
+      || `Selected candidate ${winner}.`;
+    return {
+      winner,
+      rationale,
+      tokens: stats.tokens,
+      turns: stats.turns,
+    };
+  } catch (err) {
+    const stats = summarizeCriticTraces(traces);
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    return {
+      winner: 'A',
+      rationale: `Pairwise judge skipped due to error: ${errorMsg.slice(0, 160)}`,
+      tokens: stats.tokens,
+      turns: stats.turns,
+      skipped: true,
+      error: errorMsg,
+    };
+  } finally {
+    isolatedRuntime.close();
+  }
+}
+
+/**
+ * Select the best candidate from `N` (typically `N=2`) candidates using fresh
+ * `auditSpecContract` verdicts combined with non-oracle objective signals and a read-only
+ * pairwise `compareCandidates` tie-breaker whenever top candidates tie.
  */
 export async function selectBestCandidateWithCritic<T = unknown>(
   candidates: readonly CandidateForSelection<T>[],
@@ -918,6 +1196,7 @@ export async function selectBestCandidateWithCritic<T = unknown>(
         return {
           candidate,
           verdict: normalizeVerdict(candidate.verdict),
+          ...(candidate.artifacts ? { artifacts: candidate.artifacts } : {}),
           objectivePassed,
           objectiveScore,
           tokens: 0,
@@ -935,12 +1214,14 @@ export async function selectBestCandidateWithCritic<T = unknown>(
         candidateOutput: candidate.candidateOutput,
         editedFiles: candidate.editedFiles,
         workspaceDiff: candidate.workspaceDiff,
+        actions: candidate.actions,
         options: options.criticOptions,
       });
 
       return {
         candidate,
         verdict: res.verdict,
+        artifacts: res.artifacts,
         objectivePassed,
         objectiveScore,
         tokens: res.tokens,
@@ -950,19 +1231,80 @@ export async function selectBestCandidateWithCritic<T = unknown>(
   );
 
   let bestIdx = 0;
+  let tiedIndices: number[] = [0];
   for (let i = 1; i < evaluations.length; i++) {
-    if (compareCandidateEvaluations(evaluations[i]!, evaluations[bestIdx]!, i, bestIdx) < 0) {
+    const cmp = compareCandidateRankOnly(evaluations[i]!, evaluations[bestIdx]!);
+    if (cmp < 0) {
       bestIdx = i;
+      tiedIndices = [i];
+    } else if (cmp === 0) {
+      tiedIndices.push(i);
     }
   }
 
+  let pairwiseTokens = 0;
+  let pairwiseTurns = 0;
+  let pairwiseNote = '';
+  const judgeDriver = options.driver ?? extractDriverFromRuntime(options.runtime);
+
+  if (tiedIndices.length > 1 && judgeDriver) {
+    const ensureArtifacts = async (ev: CandidateSelectionEvaluation<T>): Promise<CollectedCandidateArtifacts> => {
+      if (ev.artifacts) return ev.artifacts;
+      ev.artifacts = await collectCandidateArtifacts({
+        taskPrompt: ev.candidate.taskPrompt ?? options.taskPrompt,
+        env: ev.candidate.env,
+        workspaceRoot: ev.candidate.workspaceRoot,
+        candidateOutput: ev.candidate.candidateOutput,
+        editedFiles: ev.candidate.editedFiles,
+        workspaceDiff: ev.candidate.workspaceDiff,
+        actions: ev.candidate.actions,
+        maxSpecChars: options.criticOptions?.maxSpecChars,
+        maxStarterChars: options.criticOptions?.maxStarterChars,
+        maxArtifactChars: options.criticOptions?.maxArtifactChars,
+      });
+      return ev.artifacts;
+    };
+
+    let currentBestIdx = tiedIndices[0]!;
+    for (let t = 1; t < tiedIndices.length; t++) {
+      const challengerIdx = tiedIndices[t]!;
+      const evA = evaluations[currentBestIdx]!;
+      const evB = evaluations[challengerIdx]!;
+      const [artA, artB] = await Promise.all([ensureArtifacts(evA), ensureArtifacts(evB)]);
+      const renderSide = (ev: CandidateSelectionEvaluation<T>, art: CollectedCandidateArtifacts): string => {
+        const verdictNote = ev.verdict.passed
+          ? 'Spec-critic verdict: PASSED (0 violations)'
+          : `Spec-critic verdict: FAILED (${ev.verdict.violations.length} violation(s): ${ev.verdict.violations.map((v) => `[${v.kind}] ${v.detail}`).join('; ')})`;
+        return `${verdictNote}\n\n${art.candidateArtifacts || '(no candidate artifacts)'}`;
+      };
+      const judged = await runPairwiseCandidateJudge({
+        driver: judgeDriver,
+        taskSpec: artA.taskSpec || artB.taskSpec,
+        starterContext: artA.starterContext || artB.starterContext,
+        candidateA: renderSide(evA, artA),
+        candidateB: renderSide(evB, artB),
+        options: options.criticOptions,
+      });
+      pairwiseTokens += judged.tokens;
+      pairwiseTurns += judged.turns;
+      if (!judged.skipped) {
+        if (judged.winner === 'B') {
+          currentBestIdx = challengerIdx;
+        }
+        pairwiseNote = `pairwise=${judged.winner}(${judged.rationale.slice(0, 120)})`;
+      }
+    }
+    bestIdx = currentBestIdx;
+  }
+
   const winner = evaluations[bestIdx]!;
-  const totalCriticTokens = evaluations.reduce((sum, ev) => sum + ev.tokens, 0);
-  const totalCriticTurns = evaluations.reduce((sum, ev) => sum + ev.turns, 0);
+  const totalCriticTokens = evaluations.reduce((sum, ev) => sum + ev.tokens, 0) + pairwiseTokens;
+  const totalCriticTurns = evaluations.reduce((sum, ev) => sum + ev.turns, 0) + pairwiseTurns;
   const reasonParts = [
     `selected "${winner.candidate.id}"`,
     winner.objectivePassed !== null ? `objective=${winner.objectivePassed ? 'pass' : 'fail'}` : '',
     `critic=${winner.verdict.passed ? 'pass' : `fail(${winner.verdict.violations.length})`}`,
+    pairwiseNote,
   ].filter(Boolean);
 
   return {

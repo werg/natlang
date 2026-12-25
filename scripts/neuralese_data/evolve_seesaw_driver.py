@@ -195,8 +195,16 @@ def export_evolve_posmem_splits(
                         continue
                     tid = str(rec.get("taskId") or rec.get("task_id") or "")
                     sg = str(rec.get("sourceGroup") or rec.get("source_group") or tid)
-                    sgs = [sg] + [str(x) for x in (rec.get("sourceGroups") or []) if x]
-                    tids = [tid] + [str(x) for x in (rec.get("taskIds") or []) if x]
+                    sgs = [sg] + [
+                        str(x)
+                        for x in (*(rec.get("sourceGroups") or ()), *(rec.get("source_groups") or ()))
+                        if x
+                    ]
+                    tids = [tid] + [
+                        str(x)
+                        for x in (*(rec.get("taskIds") or ()), *(rec.get("task_ids") or ()))
+                        if x
+                    ]
                     if any(x in excluded for x in tids) or any(x in excluded for x in sgs):
                         dropped_excluded += 1
                         continue
@@ -205,7 +213,10 @@ def export_evolve_posmem_splits(
                         continue
                     text = str(rec.get("text") or "").strip()
                     action = str(rec.get("action") or "ADD").upper()
-                    lift = float(rec.get("observedLift") or 0.0)
+                    raw_lift = rec.get("observedLift")
+                    if raw_lift is None:
+                        raw_lift = rec.get("observed_lift")
+                    lift = float(raw_lift or 0.0)
                     if not text or action == "RETIRE" or lift < 0:
                         continue
                     scope = str(rec.get("scope") or f"domain:{rec.get('domain') or 'software-engineering'}")
@@ -213,7 +224,11 @@ def export_evolve_posmem_splits(
                     if dedup_key in seen_keys:
                         continue
                     seen_keys.add(dedup_key)
-                    raw_rid = str(rec.get("recordId") or hashlib.sha256(dedup_key.encode()).hexdigest()[:12])
+                    raw_rid = str(
+                        rec.get("recordId")
+                        or rec.get("record_id")
+                        or hashlib.sha256(dedup_key.encode()).hexdigest()[:12]
+                    )
                     src_id = f"kb:{raw_rid}"
                     row = {
                         "source_id": src_id,
@@ -253,8 +268,16 @@ def export_evolve_posmem_splits(
                         continue
                     tid = str(rec.get("taskId") or rec.get("task_id") or "")
                     sg = str(rec.get("sourceGroup") or rec.get("source_group") or tid)
-                    sgs = [sg] + [str(x) for x in (rec.get("sourceGroups") or []) if x]
-                    tids = [tid] + [str(x) for x in (rec.get("taskIds") or []) if x]
+                    sgs = [sg] + [
+                        str(x)
+                        for x in (*(rec.get("sourceGroups") or ()), *(rec.get("source_groups") or ()))
+                        if x
+                    ]
+                    tids = [tid] + [
+                        str(x)
+                        for x in (*(rec.get("taskIds") or ()), *(rec.get("task_ids") or ()))
+                        if x
+                    ]
                     if any(x in excluded for x in tids) or any(x in excluded for x in sgs):
                         dropped_excluded += 1
                         continue

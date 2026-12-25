@@ -783,6 +783,8 @@ def build_grpo_datums(
         'skipped_timed_out': 0,
         'scored_timed_out_zero': 0,
         'skipped_invalid': 0,
+        'skipped_reanchor_failed': 0,
+        'reanchor_failed_count': 0,
         'skipped_too_long': 0,
         'skipped_small_spread': 0,
         'skipped_all_pass_small_spread': 0,
@@ -803,6 +805,10 @@ def build_grpo_datums(
     }
 
     for row in rollouts:
+        if row.get('skip_rl') is True or row.get('reanchor_failed') is True:
+            stats['skipped_reanchor_failed'] = int(stats['skipped_reanchor_failed']) + 1
+            stats['reanchor_failed_count'] = int(stats['reanchor_failed_count']) + 1
+            continue
         if row_is_held(row, excluded):
             stats['skipped_held'] = int(stats['skipped_held']) + 1
             continue

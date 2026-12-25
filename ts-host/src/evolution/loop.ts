@@ -66,10 +66,11 @@ import {
   type SeparatedLearningCosts,
   type TaskEligibility,
 } from './exporter.js';
-import type {
-  CandidateForSelection,
-  CandidateSelectionResult,
-  SpecViolation,
+import {
+  evaluateCandidateActionSignals,
+  type CandidateForSelection,
+  type CandidateSelectionResult,
+  type SpecViolation,
 } from './spec-critic.js';
 
 export type { DomainTaskSpec } from './domain-types.js';
@@ -130,6 +131,8 @@ export type DomainExecutorFn = (ctx: {
   bundle: MountedDomainBundle;
   attemptIndex: number;
   domainRoot: string;
+  /** Optional remaining wall-clock budget in seconds (set for staged best-of-N candidate >= 1). */
+  remainingSeconds?: number;
 }) => Promise<ExecutorRunOutput> | ExecutorRunOutput;
 
 export type ArchitectInterventionResult = {
@@ -799,8 +802,10 @@ export async function runLivingEvolutionStep(options: {
   excludedIds?: ReadonlySet<string> | readonly string[];
   exporter?: FourChannelExporter;
   persistCapabilityGraph?: boolean;
-  /** Optional parallel candidate count for test-time scaling (default 1 = disabled). */
+  /** Optional adaptive candidate count for test-time scaling (default 1 = disabled). */
   bestOfN?: number;
+  /** Optional wall-clock budget in seconds used for staged/adaptive best-of-N early exit and Candidate 1 budgeting. */
+  maxSeconds?: number;
   /** Optional executor used for candidate indices >= 1 when `bestOfN > 1` (e.g. mild exploration temperature). */
   diverseExecutor?: DomainExecutorFn;
   /** Optional candidate selector used when `bestOfN > 1` (e.g. `selectBestCandidateWithCritic`, strictly non-oracle). */
@@ -869,7 +874,7 @@ export async function runLivingEvolutionStep(options: {
       verifierIdentity: normalizeVerifierCommand(task.verifierCommand) ?? (task.verifierFn ? 'custom-fn' : 'none'),
     };
 
-    // 1. Initial executor attempt (or parallel best-of-N with non-oracle spec-critic selection when bestOfN > 1)
+    // 1. Initial executor attempt (or staged/adaptive best-of-N with non-oracle spec-critic + pairwise selection when bestOfN > 1)
     const initialAttemptId = `${task.id}:a0:${Date.now()}`;
     const bestOfN = Math.max(1, Math.floor(options.bestOfN ?? 1));
     let first: { result: ExecutorRunOutput; milestones: MilestoneEvent[] };
@@ -880,26 +885,71 @@ export async function runLivingEvolutionStep(options: {
       costs.initialTokens = first.result.tokens ?? 0;
       costs.initialTurns = first.result.turns ?? 0;
     } else {
-      const candidateEnvs: ResettableEnvironment[] = [env];
-      for (let i = 1; i < bestOfN; i++) {
-        const extraEnv = await createTaskEnvironment(task);
-        extraEnvs.push(extraEnv);
-        candidateEnvs.push(extraEnv);
-      }
-      const runs = await Promise.all(
-        candidateEnvs.map(async (candEnv, idx) => {
-          const execFn = idx === 0 ? options.executor : (options.diverseExecutor ?? options.executor);
+      const stagedStartMs = Date.now();
+      const cand0Collected = await withMilestoneCollector(() =>
+        options.executor({ task, env, bundle, attemptIndex: 0, domainRoot }),
+      );
+      const runs: Array<{
+        id: string;
+        env: ResettableEnvironment;
+        run: ExecutorRunOutput;
+        milestones: MilestoneEvent[];
+      }> = [
+        {
+          id: 'candidate-1',
+          env,
+          run: cand0Collected.result,
+          milestones: cand0Collected.milestones,
+        },
+      ];
+
+      const c0Signals = evaluateCandidateActionSignals(cand0Collected.result.actions, cand0Collected.result.failureMode);
+      const c0CriticClean =
+        Boolean(cand0Collected.result.specCriticRan) &&
+        !cand0Collected.result.failureMode &&
+        (cand0Collected.result.specCriticViolations?.length ?? 0) === 0;
+      const elapsedAfterC0Sec = (Date.now() - stagedStartMs) / 1000;
+      const budgetHalfExhausted =
+        typeof options.maxSeconds === 'number' &&
+        Number.isFinite(options.maxSeconds) &&
+        options.maxSeconds > 0 &&
+        elapsedAfterC0Sec >= options.maxSeconds * 0.5;
+
+      // Staged/adaptive N=2: skip spawning Candidate 1 whenever Candidate 0 already passed Spec-Critic cleanly
+      // with no failing local tests/builds OR elapsed wall-clock already exceeded 50% of maxSeconds.
+      const shouldSkipExtraCandidates = (c0CriticClean && !c0Signals.hasFailingTestOrBuild) || budgetHalfExhausted;
+
+      if (!shouldSkipExtraCandidates) {
+        for (let i = 1; i < bestOfN; i++) {
+          const elapsedSec = (Date.now() - stagedStartMs) / 1000;
+          let remainingSeconds: number | undefined;
+          if (typeof options.maxSeconds === 'number' && Number.isFinite(options.maxSeconds) && options.maxSeconds > 0) {
+            const rem = Math.floor(options.maxSeconds - elapsedSec);
+            if (rem < 10) break;
+            remainingSeconds = rem;
+          }
+          const extraEnv = await createTaskEnvironment(task);
+          extraEnvs.push(extraEnv);
+          const execFn = options.diverseExecutor ?? options.executor;
           const collected = await withMilestoneCollector(() =>
-            execFn({ task, env: candEnv, bundle, attemptIndex: 0, domainRoot }),
+            execFn({
+              task,
+              env: extraEnv,
+              bundle,
+              attemptIndex: 0,
+              domainRoot,
+              ...(remainingSeconds !== undefined ? { remainingSeconds } : {}),
+            }),
           );
-          return {
-            id: `candidate-${idx + 1}`,
-            env: candEnv,
+          runs.push({
+            id: `candidate-${i + 1}`,
+            env: extraEnv,
             run: collected.result,
             milestones: collected.milestones,
-          };
-        }),
-      );
+          });
+        }
+      }
+
       let totalCandidateTokens = 0;
       let totalCandidateTurns = 0;
       for (const r of runs) {
@@ -908,21 +958,25 @@ export async function runLivingEvolutionStep(options: {
       }
 
       let winnerIdx = 0;
-      if (options.selectBestCandidate) {
+      if (runs.length > 1 && options.selectBestCandidate) {
         const selectionInput: CandidateForSelection<{
           run: ExecutorRunOutput;
           env: ResettableEnvironment;
           milestones: MilestoneEvent[];
         }>[] = runs.map((r) => {
+          const signals = evaluateCandidateActionSignals(r.run.actions, r.run.failureMode);
           const hasPrecomputedPass =
-            Boolean(r.run.specCriticRan)
-            && (Boolean(r.run.specCriticRepaired) || (r.run.specCriticViolations?.length ?? 0) === 0);
+            Boolean(r.run.specCriticRan) &&
+            !r.run.failureMode &&
+            (Boolean(r.run.specCriticRepaired) || (r.run.specCriticViolations?.length ?? 0) === 0);
           return {
             id: r.id,
             taskPrompt: task.prompt,
             env: r.env,
             candidateOutput: r.run.output,
-            objectivePassed: r.run.failureMode ? false : undefined,
+            actions: r.run.actions,
+            objectivePassed: signals.objectivePassed,
+            objectiveScore: signals.objectiveScore,
             ...(r.run.specCriticRan
               ? {
                   verdict: {
@@ -941,10 +995,11 @@ export async function runLivingEvolutionStep(options: {
         winnerIdx = sel.selectedIndex;
         totalCandidateTokens += sel.totalCriticTokens;
         totalCandidateTurns += sel.totalCriticTurns;
-      } else {
+      } else if (runs.length > 1) {
         // Fallback deterministic non-oracle ranking when no external selector was passed.
         const scoreCandidate = (r: (typeof runs)[number]): number => {
-          let s = r.run.failureMode ? -100 : 0;
+          const signals = evaluateCandidateActionSignals(r.run.actions, r.run.failureMode);
+          let s = signals.objectiveScore;
           if (r.run.specCriticRan) {
             const clean = Boolean(r.run.specCriticRepaired) || (r.run.specCriticViolations?.length ?? 0) === 0;
             s += clean ? 10 : -(r.run.specCriticViolations?.length ?? 1);
@@ -2121,6 +2176,7 @@ export function consolidateDomainWorkspace(
     minLift?: number;
     prune?: boolean;
     maxLiftToPrune?: number;
+    maxUnusedPerScope?: number;
     exporter?: FourChannelExporter;
     domain?: string;
   } = {},
@@ -2263,24 +2319,70 @@ export function consolidateDomainWorkspace(
     }
 
     if (options.prune !== false) {
-      const toPrune = targetMemory.listLessons().filter((e) => e.uses >= minUses && e.observedLift <= maxLift);
-      if (toPrune.length) {
-        for (const entry of toPrune) {
-          targetMemory.retireLesson(entry.recordId, { scope: entry.scope });
+      const currentLessons = targetMemory.listLessons();
+      const toPruneNegative = currentLessons.filter(
+        (e) => (e.uses >= minUses && e.observedLift <= maxLift) || (e.uses >= 4 && e.observedLift < 0),
+      );
+      const retiredIds = new Set<string>();
+      for (const entry of toPruneNegative) {
+        retiredIds.add(entry.recordId);
+        targetMemory.retireLesson(entry.recordId, { scope: entry.scope });
+        options.exporter?.recordKbCuration({
+          domain: options.domain ?? 'unknown',
+          action: 'RETIRE',
+          scope: entry.scope,
+          recordId: entry.recordId,
+          taskIds: entry.taskIds,
+          sourceGroups: entry.sourceGroups,
+          text: entry.text,
+          uses: entry.uses,
+          observedLift: entry.observedLift,
+          reason: 'Pruned negative-lift entry during consolidation',
+        });
+      }
+
+      const maxUnusedPerScope =
+        typeof options.maxUnusedPerScope === 'number' && Number.isFinite(options.maxUnusedPerScope) && options.maxUnusedPerScope > 0
+          ? Math.floor(options.maxUnusedPerScope)
+          : 64;
+      const unusedByScope = new Map<string, ProjectKbEntry[]>();
+      for (const entry of currentLessons) {
+        if (retiredIds.has(entry.recordId) || entry.uses !== 0) continue;
+        const list = unusedByScope.get(entry.scope);
+        if (list) list.push(entry);
+        else unusedByScope.set(entry.scope, [entry]);
+      }
+      const toPruneStale: ProjectKbEntry[] = [];
+      for (const list of unusedByScope.values()) {
+        if (list.length <= maxUnusedPerScope) continue;
+        const ranked = [...list].sort(
+          (a, b) =>
+            b.updatedAt.localeCompare(a.updatedAt) ||
+            b.weight - a.weight ||
+            a.recordId.localeCompare(b.recordId),
+        );
+        for (const stale of ranked.slice(maxUnusedPerScope)) {
+          toPruneStale.push(stale);
+          retiredIds.add(stale.recordId);
+          targetMemory.retireLesson(stale.recordId, { scope: stale.scope });
           options.exporter?.recordKbCuration({
             domain: options.domain ?? 'unknown',
             action: 'RETIRE',
-            scope: entry.scope,
-            recordId: entry.recordId,
-            taskIds: entry.taskIds,
-            sourceGroups: entry.sourceGroups,
-            text: entry.text,
-            uses: entry.uses,
-            observedLift: entry.observedLift,
-            reason: 'Pruned negative-lift entry during consolidation',
+            scope: stale.scope,
+            recordId: stale.recordId,
+            taskIds: stale.taskIds,
+            sourceGroups: stale.sourceGroups,
+            text: stale.text,
+            uses: stale.uses,
+            observedLift: stale.observedLift,
+            reason: `Pruned stale unused entry (cap=${maxUnusedPerScope}/scope) during consolidation`,
           });
         }
-        pruned.push({ target: target.name, removedCount: toPrune.length });
+      }
+
+      const totalRemoved = toPruneNegative.length + toPruneStale.length;
+      if (totalRemoved > 0) {
+        pruned.push({ target: target.name, removedCount: totalRemoved });
       }
     }
   }

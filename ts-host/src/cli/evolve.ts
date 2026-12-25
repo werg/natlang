@@ -8,6 +8,9 @@ import { output, usageError } from './args.js';
 import { checkProject, nodeProjectFiles } from '../compiler/node-project.js';
 import { checkDomainAndPackages } from '../compiler/project.js';
 import {
+  candidatesTieOnRank,
+  checkLessonGraduationHygiene,
+  collectPackageExportedHelpers,
   consolidateDomainWorkspace,
   createNatlangDomainArchitect,
   createNatlangDomainConsolidator,
@@ -451,8 +454,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         ? async (
             candidates: Parameters<typeof selectBestCandidateWithCritic>[0],
           ) => {
-            const needsCriticCall = candidates.some((c) => !c.verdict);
-            if (!needsCriticCall) {
+            const needsModelCall = candidates.some((c) => !c.verdict) || candidatesTieOnRank(candidates);
+            if (!needsModelCall) {
               return selectBestCandidateWithCritic(candidates);
             }
             const hasExplicitSelector = Boolean(profile || provider || model);
@@ -726,6 +729,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         task,
         executor,
         retryExecutor,
+        ...(maxSeconds ? { maxSeconds } : {}),
         ...(bestOfN > 1 ? { bestOfN, diverseExecutor, selectBestCandidate: selectBestCandidate as never } : {}),
         ...(referenceExecutor ? { referenceExecutor } : {}),
         architect,
@@ -920,6 +924,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       rel.startsWith('.natlang/weights/') ||
       rel.startsWith('.natlang/compiled/') ||
       rel.startsWith('.natlang/hkb/') ||
+      /^packages\/[^/]+\/\.natlang\/(?:weights|compiled)\//.test(rel) ||
       rel === '.natlang/capabilities/graph.json' ||
       rel === '.natlang/adaptation-priors.json';
 
@@ -953,18 +958,61 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
         });
         const tsHelperErrors: string[] = [];
-        for (const rel of changedCodeFiles) {
-          if (!rel.endsWith('.ts') || rel.endsWith('.d.ts')) continue;
-          const v = validateDomainTypeScriptSource(rel, readFileSync(join(stageDir, rel), 'utf8'));
-          if (!v.ok) tsHelperErrors.push(v.errors.join(' '));
+        const skillHygieneErrors: string[] = [];
+        const stagedKernelExports = collectPackageExportedHelpers(join(stageDir, 'kernel'));
+        const stagedAllExports = new Set<string>(stagedKernelExports);
+        const stagedPkgExports = new Map<string, Set<string>>();
+        for (const pkg of discoverDomainPackages(stageDir)) {
+          const exps = new Set<string>([...stagedKernelExports, ...collectPackageExportedHelpers(pkg.root)]);
+          stagedPkgExports.set(pkg.id, exps);
+          for (const h of exps) stagedAllExports.add(h);
         }
-        if (check.diagnostics.some((d) => d.severity === 'error') || tsHelperErrors.length > 0) {
+        for (const rel of changedCodeFiles) {
+          if (rel.endsWith('.ts') && !rel.endsWith('.d.ts')) {
+            const v = validateDomainTypeScriptSource(rel, readFileSync(join(stageDir, rel), 'utf8'));
+            if (!v.ok) tsHelperErrors.push(v.errors.join(' '));
+            continue;
+          }
+          if (rel === 'SKILL.md' || rel.endsWith('/SKILL.md')) {
+            const skillText = readFileSync(join(stageDir, rel), 'utf8');
+            const pkgMatch = /^packages\/([^/]+)\/SKILL\.md$/.exec(rel);
+            const allowedExports = (pkgMatch && stagedPkgExports.get(pkgMatch[1]!)) || stagedAllExports;
+            // Check every graduated bullet verbatim, and check all non-fenced prose for leaked benchmark headers,
+            // task-specific paths, or calls to nonexistent camelCase helper functions.
+            const gradIdx = skillText.indexOf('## Graduated Experience');
+            if (gradIdx >= 0) {
+              const gradSection = skillText.slice(gradIdx);
+              for (const line of gradSection.split(/\r?\n/)) {
+                const bullet = line.trim();
+                if (!bullet.startsWith('- ')) continue;
+                const checkBullet = checkLessonGraduationHygiene(bullet, allowedExports);
+                if (!checkBullet.ok) {
+                  skillHygieneErrors.push(`${rel}: ${checkBullet.reason}`);
+                  break;
+                }
+              }
+            }
+            const proseWithoutFences = skillText.replace(/```[\s\S]*?```/g, ' ').trim();
+            if (proseWithoutFences) {
+              const checkProse = checkLessonGraduationHygiene(proseWithoutFences, allowedExports);
+              if (!checkProse.ok) {
+                skillHygieneErrors.push(`${rel}: ${checkProse.reason}`);
+              }
+            }
+          }
+        }
+        if (
+          check.diagnostics.some((d) => d.severity === 'error') ||
+          tsHelperErrors.length > 0 ||
+          skillHygieneErrors.length > 0
+        ) {
           codeRejectedReason = [
             ...check.diagnostics
               .filter((d) => d.severity === 'error')
               .slice(0, 5)
               .map((d) => `${d.file ?? ''}: ${d.message}`),
             ...tsHelperErrors.slice(0, 3),
+            ...skillHygieneErrors.slice(0, 3),
           ].join('; ');
         } else {
           for (const rel of changedCodeFiles) {

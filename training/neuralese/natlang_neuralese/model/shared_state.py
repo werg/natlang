@@ -1274,7 +1274,7 @@ def provision_role_tokens(port, tokenizer):
     return RoleTokens(*ids)
 
 
-def native_step(model, ids, cache=None, *, producing=False, embeddings=None, position_memory=None):
+def native_step(model, ids, cache=None, *, producing=False, embeddings=None, position_memory=None, position_memory_scope=None):
     """Incremental inference with the exact same native layer math as the DAG.
 
     Returned layer tensors cover only this chunk, retaining autograd when used
@@ -1340,7 +1340,10 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
     for i, layer in enumerate(port.layers):
         if pm is not None and i == pm_reader.query_layer:
             pm_query = pm_reader.query(h)
-            pm_retrieved, pm_hit_mask = pm.lookup(pm_query, hidden=h)
+            if position_memory_scope is not None:
+                pm_retrieved, pm_hit_mask = pm.lookup(pm_query, hidden=h, scope=position_memory_scope)
+            else:
+                pm_retrieved, pm_hit_mask = pm.lookup(pm_query, hidden=h)
             pm_hits = int(pm_hit_mask.sum().item())
             pm_tokens = int(pm_hit_mask.numel())
             if pm_reader.has_ffn_hyperlora:

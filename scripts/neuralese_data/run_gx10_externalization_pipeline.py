@@ -197,6 +197,7 @@ def _build_ledger_wrapper(
     cmd: Sequence[str],
     extra_env: dict[str, str] | None = None,
     wait_exit: bool = True,
+    offline_hf: bool = True,
 ) -> list[str]:
     node_bin = find_dev_node_bin()
     node_dir = str(Path(node_bin).parent) if "/" in node_bin else ""
@@ -213,10 +214,11 @@ def _build_ledger_wrapper(
         "PYTHONPATH": py_path,
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
-        "HF_HUB_OFFLINE": "1",
         "NATLANG_NEURALESE_SPAN_IN_CONTEXT": "0",
         "PATH": eff_path,
     }
+    if offline_hf:
+        env_map["HF_HUB_OFFLINE"] = "1"
     if extra_env:
         env_map.update(extra_env)
 
@@ -302,14 +304,19 @@ def _resolve_inputs(args: argparse.Namespace) -> dict[str, Any]:
         data_hdd_root=data_hdd,
     )
 
+    unified_shared_basis = domains_root / ".natlang" / "meta-bank" / "shared_basis_fp32.safetensors"
+    federated_hkb_overlay = domains_root / ".natlang" / "hkb" / "all_domains_overlay.sqlite"
+
     t3_state = args.t3_compiler_state or discovered.get("t3_compiler_state")
-    t3_kb = args.t3_kb or discovered.get("t3_kb")
+    t3_kb = args.t3_kb or (federated_hkb_overlay if federated_hkb_overlay.is_file() else discovered.get("t3_kb"))
     t3_seed_kb = args.t3_seed_kb or discovered.get("t3_seed_kb")
     t3_nqp = args.t3_native_query_projector or discovered.get("t3_native_query_projector")
     existing_posmem = args.existing_posmem_dir or discovered.get("position_memory_dir")
     existing_inkling = args.inkling_steering or discovered.get("inkling_steering")
     decision_head = args.decision_head or discovered.get("decision_head")
-    shared_basis = args.sglang_shared_basis or discovered.get("sglang_shared_basis")
+    shared_basis = args.sglang_shared_basis or (
+        unified_shared_basis if unified_shared_basis.is_file() else discovered.get("sglang_shared_basis")
+    )
 
     manifests = (
         [Path(m).expanduser().resolve() for m in args.manifest]
@@ -390,6 +397,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
     distill_epochs = int(getattr(args, "distill_epochs", 2))
     distill_teacher_sampler = getattr(args, "distill_teacher_sampler", None)
     stage_0_budget_gb = float(getattr(args, "stage_0_budget_gb", 48.0))
+    stage_0_activation_gb = round(max(8.0, stage_0_budget_gb * 0.50), 1)
+    stage_0_fetches_tinker = bool(distill_teacher_sampler and not args.no_tinker_topk)
 
     stage_0_inner: list[str] = [
         py,
@@ -405,6 +414,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "exp0_sft",
         "--epochs",
         str(distill_epochs),
+        "--activation-gb",
+        str(stage_0_activation_gb),
         "--ledger-unit",
         f"gx10-ext-stage-0-{run_id}",
         "--ledger-budget-gb",
@@ -418,6 +429,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         stage_0_inner.extend(["--teacher-sampler-path", str(distill_teacher_sampler)])
         if not args.no_tinker_topk:
             stage_0_inner.append("--fetch-teacher-topk")
+    if distill_steps is not None and int(distill_steps) > 0:
+        stage_0_inner.extend(["--max-steps", str(int(distill_steps)), "--write-checkpoint"])
 
     stage_0_env: dict[str, str] = {"NATLANG_ALLOW_UNREGISTERED_DATA": "1"}
     if distill_steps is not None and int(distill_steps) > 0:
@@ -430,6 +443,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         priority=str(args.priority),
         cmd=stage_0_inner,
         extra_env=stage_0_env,
+        offline_hf=not stage_0_fetches_tinker,
     )
 
     # Stage A: Sleep Compiler across ALL 4 domains
@@ -481,6 +495,30 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         priority=str(args.priority),
         cmd=stage_a_inner,
         extra_env={"NATLANG_ALLOW_UNREGISTERED_DATA": "1"},
+        offline_hf=bool(args.no_tinker_topk),
+    )
+
+    # Prefer fresh Stage A cross-domain outputs (unified Meta-Bank + federated multi-domain HKB overlay)
+    # over stale pre-Stage-0 auto-discovered single-domain paths unless explicitly overridden via CLI.
+    stage_a_unified_shared_basis = inputs["domains_root"] / ".natlang" / "meta-bank" / "shared_basis_fp32.safetensors"
+    stage_a_federated_hkb = inputs["domains_root"] / ".natlang" / "hkb" / "all_domains_overlay.sqlite"
+    effective_t3_kb = (
+        args.t3_kb
+        if args.t3_kb is not None
+        else (
+            stage_a_federated_hkb
+            if ("A" in selected_stages or stage_a_federated_hkb.is_file())
+            else (inputs["t3_kb"] or (inputs["primary_domain"] / ".natlang" / "hkb" / "hkb_overlay.sqlite"))
+        )
+    )
+    effective_shared_basis = (
+        args.sglang_shared_basis
+        if args.sglang_shared_basis is not None
+        else (
+            stage_a_unified_shared_basis
+            if ("A" in selected_stages or stage_a_unified_shared_basis.is_file())
+            else (inputs["shared_basis"] or (inputs["primary_domain"] / ".natlang" / "meta-bank" / "shared_basis_fp32.safetensors"))
+        )
     )
 
     # Stage B: Seesaw Position-Memory + FWEM Memory-Token Reader + Variational T3 HKB + Inkling Steering
@@ -533,8 +571,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         stage_b_inner.extend(["--manifest", str(m)])
     if inputs["t3_compiler_state"] is not None:
         stage_b_inner.extend(["--t2-state", str(inputs["t3_compiler_state"])])
-    if inputs["t3_kb"] is not None:
-        stage_b_inner.extend(["--kb-overlay", str(inputs["t3_kb"])])
+    if effective_t3_kb is not None:
+        stage_b_inner.extend(["--kb-overlay", str(effective_t3_kb)])
     if args.no_inkling_steering_train:
         stage_b_inner.append("--no-inkling-steering")
 
@@ -558,14 +596,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         if ("B" in selected_stages and not args.no_inkling_steering_train and inputs["t3_compiler_state"] is not None)
         else inputs["existing_inkling_steering"]
     )
-    serve_shared_basis = (
-        inputs["shared_basis"]
-        or (inputs["primary_domain"] / ".natlang" / "meta-bank" / "shared_basis_fp32.safetensors")
-    )
-    serve_t3_kb = (
-        inputs["t3_kb"]
-        or (inputs["primary_domain"] / ".natlang" / "hkb" / "hkb_overlay.sqlite")
-    )
+    serve_shared_basis = effective_shared_basis
+    serve_t3_kb = effective_t3_kb
     t3_rollout_log = inputs["primary_domain"] / ".natlang" / "hkb" / "variational_rollouts.jsonl"
 
     pinned_manifest_path = out_dir / "pinned_externalization_manifest.json"
@@ -627,7 +659,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
     if serve_shared_basis is not None:
         ext_actor_inner.extend(["--sglang-shared-basis", str(serve_shared_basis)])
     if serve_posmem_dir is not None:
-        ext_actor_inner.extend(["--position-memory-dir", str(serve_posmem_dir)])
+        ext_actor_inner.extend(["--position-memory-dir", str(serve_posmem_dir), "--position-memory-scope", "*"])
     if inputs["t3_compiler_state"] is not None:
         ext_actor_inner.extend([
             "--t3-share-sglang-engine",
@@ -1057,7 +1089,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-tinker-topk", action="store_true", help="Disable Tinker top-K distillation pre-scoring in Stage A")
     ap.add_argument("--no-inkling-steering-train", action="store_true", help="Skip Phase C Inkling Steering retraining in Stage B (reuses existing bank)")
     ap.add_argument("--priority", default="high", choices=("low", "medium", "high"), help="Ledger priority for GX10 GPU stages (default: high)")
-    ap.add_argument("--stage-a-budget-gb", type=float, default=24.0, help="Ledger budget (GiB) for Stage A Sleep Compiler coordinator")
+    ap.add_argument("--stage-a-budget-gb", type=float, default=10.0, help="Ledger budget (GiB) for Stage A Sleep Compiler coordinator (default: 10.0 to avoid nested double-booking with GPU LoRA sub-units)")
     ap.add_argument("--sleep-train-budget-gb", type=float, default=42.0, help="Ledger budget (GiB) for each per-package LoRA sub-unit in Stage A")
     ap.add_argument("--stage-b-budget-gb", type=float, default=72.0, help="Ledger budget (GiB) for Stage B Seesaw + FWEM + HKB")
     ap.add_argument("--stage-c-actor-budget-gb", type=float, default=56.0, help="Ledger budget (GiB) for Stage C SGLang actor server")

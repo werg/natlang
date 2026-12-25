@@ -30,18 +30,38 @@ export type ChunkyHealthResponse = {
 
 export type ChunkyCreateSessionOptions = {
   systemPrompt?: string;
+  kbId?: string;
+  kb_id?: string;
+  family?: string;
+  sourceId?: string;
+  source_id?: string;
+  taskId?: string;
+  task_id?: string;
   metadata?: Record<string, unknown>;
   [key: string]: unknown;
 };
 
 export type ChunkyCreateSessionResponse = {
   session_id: string;
+  kb_attached?: boolean;
+  chunks_committed?: number;
   [key: string]: unknown;
+};
+
+export type ChunkyForkSessionOptions = {
+  taskId?: string;
+  task_id?: string;
+  family?: string;
+  sourceId?: string;
+  source_id?: string;
 };
 
 export type ChunkyForkSessionResponse = {
   session_id: string;
   parent_id: string;
+  chunks_committed?: number;
+  task_id?: string | null;
+  family?: string | null;
   [key: string]: unknown;
 };
 
@@ -74,18 +94,139 @@ export type PrefillMegachunkResponse = {
 };
 
 export type ChunkyGenerateRequest = {
-  userText: string;
+  userText?: string;
+  toolResponse?: string;
+  toolName?: string;
   maxChunks?: number;
+  maxTokens?: number;
+  temperature?: number;
+  topP?: number;
+  greedy?: boolean;
+  jacobi?: boolean;
+  jacobiLockProb?: number;
+  selfCorrect?: boolean;
   returnTensors?: boolean;
+  compressToMegachunk?: boolean;
+  taskId?: string;
+  useTaskControls?: boolean;
   [key: string]: unknown;
+};
+
+export type ChunkyKbTelemetry = {
+  kb_hits: number;
+  mean_top1_score: number;
+  chunks: number;
 };
 
 export type ChunkyGenerateResponse = {
   text: string;
   tool_calls: unknown[];
+  reasoning_content?: string;
+  token_ids?: number[];
   chunks_generated: number;
   stop_reason: string;
+  session_id?: string;
   encoded_megachunk?: EncodedMegachunk;
+  kb_telemetry?: ChunkyKbTelemetry;
+  jacobi_iters?: number;
+  jacobi_locked_frac?: number;
+  revisions?: number;
+  task_control_hit?: boolean;
+  task_control_hits?: number;
+  task_control_similarity?: number;
+};
+
+export type ChunkyKbQueryRequest = {
+  queryText?: string;
+  topK?: number;
+  excludeSourceIds?: readonly string[];
+  excludeGroupIds?: readonly string[];
+  excludeTaskIds?: readonly string[];
+};
+
+export type ChunkyKbQueryHit = {
+  record_id: number;
+  ngram_order: number;
+  score: number;
+  admitted: boolean;
+  source_id: string;
+  group_id: string;
+  task_id: string;
+  source_chunk_idx: number;
+  content_hash: string;
+};
+
+export type ChunkyKbQueryResponse = {
+  ok: boolean;
+  session_id: string;
+  hits: ChunkyKbQueryHit[];
+  telemetry: {
+    kb_hits: number;
+    admitted_hits: number;
+    mean_top1_score: number;
+    total_records: number;
+    thresholds?: Record<string, number>;
+  };
+};
+
+export type ChunkyKbPromoteRequest = {
+  targetKbId?: string;
+  sourceId?: string;
+  groupId?: string;
+  taskId?: string;
+  persistPath?: string;
+  rebuildIndices?: boolean;
+  clearLocal?: boolean;
+};
+
+export type ChunkyKbPromoteResponse = {
+  ok: boolean;
+  session_id: string;
+  promoted_records: number;
+  target_kb_id?: string | null;
+  target_total_records: number;
+  persisted_path?: string;
+};
+
+export type ChunkyKbCalibrateRequest = {
+  targetNegHitRate?: number;
+  minThreshold?: number;
+  negativeTexts?: readonly string[];
+  centerProjections?: boolean;
+  sampleTexts?: readonly string[];
+};
+
+export type ChunkyKbCalibrateResponse = {
+  ok: boolean;
+  session_id: string;
+  calibrated: boolean;
+  thresholds: Record<string, number>;
+  site_thresholds?: Record<string, Record<string, number>>;
+  report: Record<string, unknown>;
+  projection_centering?: Record<string, unknown>;
+};
+
+export type ChunkyScoreOptionsRequest = {
+  options: readonly string[];
+  messages?: readonly unknown[];
+  sessionId?: string;
+  userText?: string;
+  reasoning?: string;
+  openReply?: boolean;
+  kbId?: string;
+  family?: string;
+  sourceId?: string;
+  taskId?: string;
+  useTaskControls?: boolean;
+};
+
+export type ChunkyScoreOptionsResponse = {
+  log_probs: number[];
+  tokens?: number[];
+  prompt_tokens?: number;
+  chosen?: number;
+  probabilities?: number[];
+  model?: string;
 };
 
 export type ChunkyKbDocumentInput = {
@@ -233,6 +374,9 @@ export class ChunkySessionClient {
       for (const [key, value] of Object.entries(opts)) {
         if (value === undefined) continue;
         if (key === 'systemPrompt') payload.system_prompt = value;
+        else if (key === 'kbId') payload.kb_id = value;
+        else if (key === 'sourceId') payload.source_id = value;
+        else if (key === 'taskId') payload.task_id = value;
         else payload[key] = value;
       }
     }
@@ -244,12 +388,29 @@ export class ChunkySessionClient {
   }
 
   /** `POST /v1/chunky/sessions/{id}/fork` -> `{"session_id": "...", "parent_id": "..."}` */
-  async forkSession(sessionId: string, signal?: AbortSignal): Promise<ChunkyForkSessionResponse> {
+  async forkSession(
+    sessionId: string,
+    optsOrSignal?: ChunkyForkSessionOptions | AbortSignal,
+    maybeSignal?: AbortSignal,
+  ): Promise<ChunkyForkSessionResponse> {
     if (!sessionId) throw new ChunkyClientError('chunky-invalid-request', 'forkSession requires a non-empty sessionId');
+    const isSignal = typeof AbortSignal !== 'undefined' && optsOrSignal instanceof AbortSignal;
+    const opts: ChunkyForkSessionOptions | undefined = isSignal
+      ? undefined
+      : (optsOrSignal as ChunkyForkSessionOptions | undefined);
+    const signal: AbortSignal | undefined = isSignal ? (optsOrSignal as AbortSignal) : maybeSignal;
+    const payload: Record<string, unknown> = {};
+    if (opts) {
+      const taskId = opts.task_id ?? opts.taskId;
+      const sourceId = opts.source_id ?? opts.sourceId;
+      if (taskId !== undefined) payload.task_id = taskId;
+      if (opts.family !== undefined) payload.family = opts.family;
+      if (sourceId !== undefined) payload.source_id = sourceId;
+    }
     const result = await this.requestJson<ChunkyForkSessionResponse>(
       'POST',
       `/v1/chunky/sessions/${encodeURIComponent(sessionId)}/fork`,
-      {},
+      payload,
       signal,
     );
     if (!result || typeof result.session_id !== 'string' || !result.session_id) {
@@ -317,26 +478,166 @@ export class ChunkySessionClient {
     return result;
   }
 
-  /** `POST /v1/chunky/sessions/{id}/generate` */
+  /** `POST /v1/chunky/sessions/{id}/generate` (supports `userText` OR `toolResponse` + `toolName`). */
   async generate(
     sessionId: string,
     req: ChunkyGenerateRequest,
     signal?: AbortSignal,
   ): Promise<ChunkyGenerateResponse> {
     if (!sessionId) throw new ChunkyClientError('chunky-invalid-request', 'generate requires a non-empty sessionId');
-    const { userText, maxChunks, returnTensors, ...rest } = req;
+    const {
+      userText,
+      toolResponse,
+      toolName,
+      maxChunks,
+      maxTokens,
+      topP,
+      jacobiLockProb,
+      selfCorrect,
+      returnTensors,
+      compressToMegachunk,
+      taskId,
+      useTaskControls,
+      ...rest
+    } = req;
+    if (userText && toolResponse) {
+      throw new ChunkyClientError('chunky-invalid-request', 'generate accepts either userText or toolResponse, not both');
+    }
     const payload: Record<string, unknown> = {
       ...rest,
-      user_text: userText,
+      ...(userText !== undefined ? { user_text: userText } : {}),
+      ...(toolResponse !== undefined ? { tool_response: toolResponse } : {}),
+      ...(toolName !== undefined ? { tool_name: toolName } : {}),
       ...(maxChunks !== undefined ? { max_chunks: maxChunks } : {}),
+      ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+      ...(topP !== undefined ? { top_p: topP } : {}),
+      ...(jacobiLockProb !== undefined ? { jacobi_lock_prob: jacobiLockProb } : {}),
+      ...(selfCorrect !== undefined ? { self_correct: selfCorrect } : {}),
       ...(returnTensors !== undefined ? { return_tensors: returnTensors } : {}),
+      ...(compressToMegachunk !== undefined ? { compress_to_megachunk: compressToMegachunk } : {}),
+      ...(taskId !== undefined ? { task_id: taskId } : {}),
+      ...(useTaskControls !== undefined ? { use_task_controls: useTaskControls } : {}),
     };
-    return this.requestJson<ChunkyGenerateResponse>(
+    const raw = await this.requestJson<ChunkyGenerateResponse>(
       'POST',
       `/v1/chunky/sessions/${encodeURIComponent(sessionId)}/generate`,
       payload,
       signal,
     );
+    const kbTelemetry = raw.kb_telemetry && typeof raw.kb_telemetry === 'object'
+      ? {
+          kb_hits: Number(raw.kb_telemetry.kb_hits ?? 0),
+          mean_top1_score: Number(raw.kb_telemetry.mean_top1_score ?? 0),
+          chunks: Number(raw.kb_telemetry.chunks ?? raw.chunks_generated ?? 0),
+        }
+      : undefined;
+    return {
+      ...raw,
+      ...(kbTelemetry ? { kb_telemetry: kbTelemetry } : {}),
+      ...(typeof raw.jacobi_iters === 'number' ? { jacobi_iters: raw.jacobi_iters } : {}),
+      ...(typeof raw.jacobi_locked_frac === 'number' ? { jacobi_locked_frac: raw.jacobi_locked_frac } : {}),
+    };
+  }
+
+  /** `POST /v1/chunky/sessions/{id}/kb/query` — query live local+shared differentiable KB. */
+  async queryKb(
+    sessionId: string,
+    req: ChunkyKbQueryRequest,
+    signal?: AbortSignal,
+  ): Promise<ChunkyKbQueryResponse> {
+    if (!sessionId) throw new ChunkyClientError('chunky-invalid-request', 'queryKb requires a non-empty sessionId');
+    const payload: Record<string, unknown> = {
+      ...(req.queryText !== undefined ? { query_text: req.queryText } : {}),
+      ...(req.topK !== undefined ? { top_k: req.topK } : {}),
+      ...(req.excludeSourceIds ? { exclude_source_ids: [...req.excludeSourceIds] } : {}),
+      ...(req.excludeGroupIds ? { exclude_group_ids: [...req.excludeGroupIds] } : {}),
+      ...(req.excludeTaskIds ? { exclude_task_ids: [...req.excludeTaskIds] } : {}),
+    };
+    return this.requestJson<ChunkyKbQueryResponse>(
+      'POST',
+      `/v1/chunky/sessions/${encodeURIComponent(sessionId)}/kb/query`,
+      payload,
+      signal,
+    );
+  }
+
+  /** `POST /v1/chunky/sessions/{id}/kb/promote` — promote verified local KB into durable named/global bank. */
+  async promoteKb(
+    sessionId: string,
+    req: ChunkyKbPromoteRequest = {},
+    signal?: AbortSignal,
+  ): Promise<ChunkyKbPromoteResponse> {
+    if (!sessionId) throw new ChunkyClientError('chunky-invalid-request', 'promoteKb requires a non-empty sessionId');
+    const payload: Record<string, unknown> = {
+      ...(req.targetKbId !== undefined ? { target_kb_id: req.targetKbId } : {}),
+      ...(req.sourceId !== undefined ? { source_id: req.sourceId } : {}),
+      ...(req.groupId !== undefined ? { group_id: req.groupId } : {}),
+      ...(req.taskId !== undefined ? { task_id: req.taskId } : {}),
+      ...(req.persistPath !== undefined ? { persist_path: req.persistPath } : {}),
+      ...(req.rebuildIndices !== undefined ? { rebuild_indices: req.rebuildIndices } : {}),
+      ...(req.clearLocal !== undefined ? { clear_local: req.clearLocal } : {}),
+    };
+    return this.requestJson<ChunkyKbPromoteResponse>(
+      'POST',
+      `/v1/chunky/sessions/${encodeURIComponent(sessionId)}/kb/promote`,
+      payload,
+      signal,
+    );
+  }
+
+  /** `POST /v1/chunky/sessions/{id}/kb/calibrate` — run split-conformal KB threshold calibration. */
+  async calibrateKb(
+    sessionId: string,
+    req: ChunkyKbCalibrateRequest = {},
+    signal?: AbortSignal,
+  ): Promise<ChunkyKbCalibrateResponse> {
+    if (!sessionId) throw new ChunkyClientError('chunky-invalid-request', 'calibrateKb requires a non-empty sessionId');
+    const payload: Record<string, unknown> = {
+      ...(req.targetNegHitRate !== undefined ? { target_neg_hit_rate: req.targetNegHitRate } : {}),
+      ...(req.minThreshold !== undefined ? { min_threshold: req.minThreshold } : {}),
+      ...(req.negativeTexts !== undefined ? { negative_texts: [...req.negativeTexts] } : {}),
+      ...(req.centerProjections !== undefined ? { center_projections: req.centerProjections } : {}),
+      ...(req.sampleTexts !== undefined ? { sample_texts: [...req.sampleTexts] } : {}),
+    };
+    return this.requestJson<ChunkyKbCalibrateResponse>(
+      'POST',
+      `/v1/chunky/sessions/${encodeURIComponent(sessionId)}/kb/calibrate`,
+      payload,
+      signal,
+    );
+  }
+
+  /** `POST /v1/natlang/score` — teacher-forced option log-probability scoring for NatLang `decide`. */
+  async scoreOptions(
+    req: ChunkyScoreOptionsRequest,
+    signal?: AbortSignal,
+  ): Promise<ChunkyScoreOptionsResponse> {
+    if (!Array.isArray(req.options) || req.options.length === 0) {
+      throw new ChunkyClientError('chunky-invalid-request', 'scoreOptions requires a non-empty options array');
+    }
+    const payload: Record<string, unknown> = {
+      options: [...req.options],
+      ...(req.messages !== undefined ? { messages: [...req.messages] } : {}),
+      ...(req.sessionId !== undefined ? { session_id: req.sessionId } : {}),
+      ...(req.userText !== undefined ? { user_text: req.userText } : {}),
+      ...(req.reasoning !== undefined ? { reasoning: req.reasoning } : {}),
+      ...(req.openReply !== undefined ? { open_reply: req.openReply } : {}),
+      ...(req.kbId !== undefined ? { kb_id: req.kbId } : {}),
+      ...(req.family !== undefined ? { family: req.family } : {}),
+      ...(req.sourceId !== undefined ? { source_id: req.sourceId } : {}),
+      ...(req.taskId !== undefined ? { task_id: req.taskId } : {}),
+      ...(req.useTaskControls !== undefined ? { use_task_controls: req.useTaskControls } : {}),
+    };
+    const result = await this.requestJson<ChunkyScoreOptionsResponse>('POST', '/v1/natlang/score', payload, signal);
+    if (
+      !result
+      || !Array.isArray(result.log_probs)
+      || result.log_probs.length !== req.options.length
+      || !result.log_probs.every(v => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      throw new ChunkyClientError('chunky-invalid-response', 'POST /v1/natlang/score returned invalid log_probs');
+    }
+    return result;
   }
 
   /** `POST /v1/chunky/sessions/{id}/kb/attach` -> `{"documents": [{"text": ..., "source_id": ...}]}` */

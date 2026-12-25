@@ -18,6 +18,21 @@ export interface ShellExecOutput {
 
 export type ShellExecLike = (command: string) => Promise<ShellExecOutput | string>;
 
+export type ShellEnvLike = {
+  exec: ShellExecLike;
+  writeFile?: (path: string, content: string) => Promise<unknown>;
+};
+
+export type ShellExecOrEnv = ShellExecLike | ShellEnvLike;
+
+function resolveShellExec(execOrEnv: ShellExecOrEnv): ShellExecLike {
+  if (typeof execOrEnv === 'function') return execOrEnv;
+  if (execOrEnv && typeof execOrEnv === 'object' && typeof execOrEnv.exec === 'function') {
+    return (command: string) => execOrEnv.exec(command);
+  }
+  throw new TypeError('Expected a shell executor function (sh) or an env object providing exec(command).');
+}
+
 export interface SqliteColumnSchema {
   cid: number;
   name: string;
@@ -257,16 +272,17 @@ export function analyzeQueryRows(
  * foreign keys (`PRAGMA foreign_key_list`), exact row counts, and sample rows (`LIMIT N`).
  */
 export async function inspectSqliteDatabase(
-  exec: ShellExecLike,
+  exec: ShellExecOrEnv,
   dbFile: string,
   options: { sampleLimit?: number; maxTables?: number } = {},
 ): Promise<SqliteDatabaseInspection> {
+  const runExec = resolveShellExec(exec);
   assertSafeRelativePath(dbFile, 'dbFile');
   const sampleLimit = Math.max(1, Math.min(20, Math.floor(options.sampleLimit ?? 3)));
   const maxTables = Math.max(1, Math.floor(options.maxTables ?? 50));
 
   const masterSql = "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;";
-  const masterRes = normalizeExec(await exec(buildSqliteJsonCommand(dbFile, masterSql)));
+  const masterRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, masterSql)));
   if (masterRes.exitCode !== 0) {
     throw new Error(`Failed to inspect SQLite schema for ${dbFile}: ${masterRes.stderr || masterRes.stdout}`);
   }
@@ -281,7 +297,7 @@ export async function inspectSqliteDatabase(
     const ddl = String(raw.sql ?? '');
     const qName = quoteIdentifier(name);
 
-    const colRes = normalizeExec(await exec(buildSqliteJsonCommand(dbFile, `PRAGMA table_info(${qName});`)));
+    const colRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, `PRAGMA table_info(${qName});`)));
     const colRows = colRes.exitCode === 0 ? parseSqliteJsonRows(colRes.stdout) : [];
     const columns: SqliteColumnSchema[] = colRows.map((r) => ({
       cid: Number(r.cid ?? 0),
@@ -292,7 +308,7 @@ export async function inspectSqliteDatabase(
       primaryKey: Number(r.pk ?? 0) !== 0,
     }));
 
-    const fkRes = normalizeExec(await exec(buildSqliteJsonCommand(dbFile, `PRAGMA foreign_key_list(${qName});`)));
+    const fkRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, `PRAGMA foreign_key_list(${qName});`)));
     const fkRows = fkRes.exitCode === 0 ? parseSqliteJsonRows(fkRes.stdout) : [];
     const foreignKeys: SqliteForeignKey[] = fkRows.map((r) => ({
       id: Number(r.id ?? 0),
@@ -301,11 +317,11 @@ export async function inspectSqliteDatabase(
       to: String(r.to ?? ''),
     }));
 
-    const countRes = normalizeExec(await exec(buildSqliteJsonCommand(dbFile, `SELECT COUNT(*) AS n FROM ${qName};`)));
+    const countRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, `SELECT COUNT(*) AS n FROM ${qName};`)));
     const countRows = countRes.exitCode === 0 ? parseSqliteJsonRows(countRes.stdout) : [];
     const rowCount = Number(countRows[0]?.n ?? 0);
 
-    const sampleRes = normalizeExec(await exec(buildSqliteJsonCommand(dbFile, `SELECT * FROM ${qName} LIMIT ${sampleLimit};`)));
+    const sampleRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, `SELECT * FROM ${qName} LIMIT ${sampleLimit};`)));
     const sampleRows = sampleRes.exitCode === 0 ? parseSqliteJsonRows(sampleRes.stdout) : [];
 
     tables.push({ name, ddl, rowCount, columns, foreignKeys, sampleRows });
@@ -331,11 +347,12 @@ export async function inspectSqliteDatabase(
  * execution status, column null/type diagnostics, and sample rows.
  */
 export async function verifySqliteQuery(
-  exec: ShellExecLike,
+  exec: ShellExecOrEnv,
   dbFile: string,
   candidateSql: string,
   options: { sampleLimit?: number } = {},
 ): Promise<SqliteQueryVerificationResult> {
+  const runExec = resolveShellExec(exec);
   assertSafeRelativePath(dbFile, 'dbFile');
   const cleanSql = formatCleanSql(candidateSql);
   const trapWarnings = detectSqlTraps(cleanSql);
@@ -358,7 +375,7 @@ export async function verifySqliteQuery(
     };
   }
 
-  const execRes = normalizeExec(await exec(buildSqliteJsonCommand(dbFile, cleanSql)));
+  const execRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, cleanSql)));
   if (execRes.exitCode !== 0) {
     return {
       ok: false,
@@ -418,15 +435,16 @@ export async function verifySqliteQuery(
  * when verification passes, and execute the written file back to confirm clean end-to-end execution.
  */
 export async function writeAndVerifySqlFile(
-  envLike: { exec: ShellExecLike; writeFile: (path: string, content: string) => Promise<unknown> },
+  envLike: ShellExecOrEnv,
   dbFile: string,
   outputPath: string,
   candidateSql: string,
-  options: { sampleLimit?: number; allowEmpty?: boolean } = {},
+  options: { sampleLimit?: number; allowEmpty?: boolean; writeFile?: (path: string, content: string) => Promise<unknown> } = {},
 ): Promise<SqliteWriteVerifyResult> {
+  const runExec = resolveShellExec(envLike);
   assertSafeRelativePath(dbFile, 'dbFile');
   assertSafeRelativePath(outputPath, 'outputPath');
-  const verified = await verifySqliteQuery(envLike.exec, dbFile, candidateSql, {
+  const verified = await verifySqliteQuery(runExec, dbFile, candidateSql, {
     sampleLimit: options.sampleLimit,
   });
   if (!verified.ok) {
@@ -441,9 +459,27 @@ export async function writeAndVerifySqlFile(
     };
   }
 
-  await envLike.writeFile(outputPath, verified.sql);
+  const writeFn =
+    options.writeFile ??
+    (typeof envLike === 'object' && envLike && typeof envLike.writeFile === 'function'
+      ? (p: string, c: string) => envLike.writeFile!(p, c)
+      : undefined);
+  if (writeFn) {
+    await writeFn(outputPath, verified.sql);
+  } else {
+    const writeRes = normalizeExec(await runExec(`printf '%s' ${shellQuote(verified.sql)} > ${shellQuote(outputPath)}`));
+    if (writeRes.exitCode !== 0) {
+      return {
+        ...verified,
+        ok: false,
+        exitCode: writeRes.exitCode,
+        error: `Failed to write ${outputPath}: ${(writeRes.stderr || writeRes.stdout).trim()}`,
+        writtenPath: null,
+      };
+    }
+  }
   const runBackCmd = `sqlite3 -readonly -json ${shellQuote(dbFile)} < ${shellQuote(outputPath)}`;
-  const runBack = normalizeExec(await envLike.exec(runBackCmd));
+  const runBack = normalizeExec(await runExec(runBackCmd));
   if (runBack.exitCode !== 0) {
     return {
       ...verified,

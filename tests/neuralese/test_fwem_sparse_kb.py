@@ -779,7 +779,7 @@ def test_position_memory_runtime_posmem_v5_compat_and_memory_token_reader_activa
             mem_rms = mem_tok.pow(2).mean(dim=-1).sqrt().item()
             assert mem_rms == pytest.approx(expected_emb_rms, rel=1e-4)
 
-            # Live mid-generation autoregressive memory-token burst via native_step(embeddings=...)!
+            # Live mid-generation post-final_norm additive residual memory-token reads (exact 4-engine parity)!
             state.reset()
             h_after, cache_after, n_reads = rt_fwem.step_with_memory_reads(
                 engine.shared_model,
@@ -788,7 +788,7 @@ def test_position_memory_runtime_posmem_v5_compat_and_memory_token_reader_activa
                 state=state,
             )
             assert n_reads == 2  # bounded by max_consecutive_reads=2
-            assert cache_after.lengths[0] == ids.shape[1] + 2
+            assert cache_after.lengths[0] == ids.shape[1]  # post-final_norm additive residual does not pollute KV cache
             assert torch.isfinite(h_after).all()
             assert not torch.equal(h_after, prefill["h_final"][:, -1:, :])
 

@@ -1670,6 +1670,448 @@ def _export_sglang_meta_bank_artifacts(
     return out
 
 
+UNIFIED_META_BANK_SCHEMA = 'natlang.unified-meta-bank/1'
+FEDERATED_HKB_FILENAME = 'all_domains_overlay.sqlite'
+
+
+def build_unified_cross_domain_meta_bank(
+    domains_root: Path | str,
+    target_domains: Sequence[Path | str] | None = None,
+    out_dir: Path | str | None = None,
+    *,
+    basis_rank: int = 32,
+    max_components: int = 32,
+) -> dict[str, Any]:
+    """Extract ONE unified cross-domain SVD Meta-Bank across ALL trained packages in ALL domains and
+    re-project every package's `shared_basis_core_fp32.safetensors` onto that unified basis (stamping
+    its exact `basis_content_sha256`).
+
+    Eliminates cross-domain basis/core mismatch (`U_swe @ C_data @ V_swe^T`) when a single multi-domain
+    serving engine mounts packages from multiple domains under one resident `--sglang-shared-basis`.
+    """
+    droot = Path(domains_root).resolve()
+    dom_paths = (
+        [Path(d).resolve() for d in target_domains]
+        if target_domains is not None
+        else discover_all_domains(droot)
+    )
+    target_dir = Path(out_dir).resolve() if out_dir is not None else (droot / '.natlang' / 'meta-bank')
+
+    normalized: dict[str, dict[str, tuple[Any, Any]]] = {}
+    pkg_meta: dict[str, dict[str, Any]] = {}
+    pkg_weights_dirs: dict[str, tuple[str, str, Path]] = {}  # composite_key -> (domain_name, pkg_id, weights_dir)
+    for dom in dom_paths:
+        dom_factors, dom_meta = load_domain_package_nnt_factors(dom)
+        for pkg, fmap in dom_factors.items():
+            ckey = f'{dom.name}/{pkg}'
+            normalized[ckey] = fmap
+            if pkg in dom_meta:
+                pkg_meta[ckey] = {**dom_meta[pkg], 'domain': dom.name, 'package_id': pkg}
+            pkg_weights_dirs[ckey] = (dom.name, pkg, dom / 'packages' / pkg / '.natlang' / 'weights')
+
+    sorted_keys = sorted(normalized.keys())
+    if len(sorted_keys) < 2:
+        return {
+            'built': False,
+            'reason': 'fewer_than_two_packages',
+            'domains': [d.name for d in dom_paths],
+            'package_count': len(sorted_keys),
+            'packages': sorted_keys,
+        }
+
+    common_names = sorted(set.intersection(*(set(normalized[k].keys()) for k in sorted_keys)))
+    if not common_names:
+        return {
+            'built': False,
+            'reason': 'no_common_parameters',
+            'domains': [d.name for d in dom_paths],
+            'package_count': len(sorted_keys),
+            'packages': sorted_keys,
+        }
+
+    import torch
+    from natlang_neuralese.serve.shared_basis_bca import export_sglang_shared_basis
+    from natlang_neuralese.tune.gates import factor_sq_norm
+    from natlang_neuralese.tune.learned.bank import orthonormalize
+    from natlang_neuralese.tune.learned.meta_bank import _root
+
+    u_shared: dict[str, torch.Tensor] = {}
+    v_shared: dict[str, torch.Tensor] = {}
+    basis_ranks: dict[str, int] = {}
+    explained_by_layer: dict[str, float] = {}
+    cores_by_key: dict[str, dict[str, torch.Tensor]] = {k: {} for k in sorted_keys}
+    total_energy_all = 0.0
+    captured_energy_all = 0.0
+
+    for name in common_names:
+        lefts: list[torch.Tensor] = []
+        rights: list[torch.Tensor] = []
+        layer_total = 0.0
+        for ckey in sorted_keys:
+            b_t, a_t = normalized[ckey][name]
+            lefts.append(b_t @ _root(a_t @ a_t.transpose(-2, -1)))
+            rights.append(a_t.transpose(-2, -1) @ _root(b_t.transpose(-2, -1) @ b_t))
+            layer_total += float(factor_sq_norm(b_t, a_t))
+
+        stacked_l = torch.cat(lefts, dim=-1)
+        stacked_r = torch.cat(rights, dim=-1)
+        eff_r = min(
+            int(basis_rank),
+            int(stacked_l.shape[-1]),
+            int(stacked_l.shape[-2]),
+            int(stacked_r.shape[-2]),
+        )
+        if eff_r < 1:
+            raise ValueError(f'{name}: unable to extract positive unified shared basis rank')
+        u_raw = torch.linalg.svd(stacked_l.double(), full_matrices=False)[0][..., :eff_r].float()
+        v_raw = torch.linalg.svd(stacked_r.double(), full_matrices=False)[0][..., :eff_r].float()
+        u_m = orthonormalize(u_raw)[0].contiguous()
+        v_m = orthonormalize(v_raw)[0].contiguous()
+        u_shared[name] = u_m
+        v_shared[name] = v_m
+        basis_ranks[name] = int(eff_r)
+
+        layer_captured = 0.0
+        for ckey in sorted_keys:
+            b_t, a_t = normalized[ckey][name]
+            core = (u_m.transpose(-2, -1) @ b_t) @ (a_t @ v_m)
+            cores_by_key[ckey][name] = core.contiguous()
+            layer_captured += float(core.pow(2).sum().item())
+
+        total_energy_all += layer_total
+        captured_energy_all += layer_captured
+        ratio = layer_captured / max(layer_total, 1e-30)
+        explained_by_layer[name] = round(min(1.0, max(0.0, float(ratio))), 6)
+
+    total_explained = round(min(1.0, max(0.0, float(captured_energy_all / max(total_energy_all, 1e-30)))), 6)
+
+    core_shapes = {name: tuple(cores_by_key[sorted_keys[0]][name].shape) for name in common_names}
+    rows = [
+        torch.cat([cores_by_key[ckey][name].reshape(-1) for name in common_names])
+        for ckey in sorted_keys
+    ]
+    x_mat = torch.stack(rows, dim=0)
+    _, s_vals, vh = torch.linalg.svd(x_mat.double(), full_matrices=False)
+    s2 = s_vals.pow(2)
+    s2_sum = float(s2.sum().item())
+    comp_shares = [round(float(v), 6) for v in (s2 / max(s2_sum, 1e-30)).tolist()]
+    num_components = max(1, min(int(max_components), int(len(s_vals))))
+
+    component_cores: list[dict[str, torch.Tensor]] = []
+    for k in range(num_components):
+        vec = vh[k].float()
+        offset = 0
+        comp: dict[str, torch.Tensor] = {}
+        for name in common_names:
+            shape = core_shapes[name]
+            numel = int(torch.Size(shape).numel())
+            comp[name] = vec[offset:offset + numel].reshape(shape).contiguous()
+            offset += numel
+        component_cores.append(comp)
+
+    vh_k = vh[:num_components]
+    pkg_coeffs: dict[str, torch.Tensor] = {}
+    for idx, ckey in enumerate(sorted_keys):
+        pkg_coeffs[ckey] = (x_mat[idx].double() @ vh_k.transpose(-2, -1)).float().contiguous()
+    mean_coeffs = torch.stack([pkg_coeffs[k] for k in sorted_keys], dim=0).mean(dim=0).contiguous()
+
+    identities = [m['native_identity'] for m in pkg_meta.values() if isinstance(m.get('native_identity'), Mapping)]
+    shared_identity = identities[0] if (identities and all(id_ == identities[0] for id_ in identities)) else None
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    pt_path = target_dir / META_BANK_PT_FILENAME
+    pt_tmp = pt_path.with_name(f'.{pt_path.name}.{os.getpid()}.tmp')
+    bank_payload: dict[str, Any] = {
+        'schema': UNIFIED_META_BANK_SCHEMA,
+        'domains': sorted({pkg_weights_dirs[k][0] for k in sorted_keys}),
+        'packages': sorted_keys,
+        'parameter_names': common_names,
+        'basis_rank': int(basis_rank),
+        'basis_ranks': basis_ranks,
+        'num_components': int(num_components),
+        'U_shared': u_shared,
+        'V_shared': v_shared,
+        'component_cores': component_cores,
+        'component_singular_values': s_vals[:num_components].float().contiguous(),
+        'package_coefficients': pkg_coeffs,
+        'mean_coefficients': mean_coeffs,
+        'explained_variance_ratio': explained_by_layer,
+        'total_explained_variance_ratio': total_explained,
+        'native_identity': shared_identity,
+    }
+    torch.save(bank_payload, pt_tmp)
+    os.replace(pt_tmp, pt_path)
+    pt_sha = sha256_file_hex(pt_path)
+
+    sglang_u, sglang_v, skipped_targets = _select_sglang_compatible_targets(u_shared, v_shared)
+    sb_info: dict[str, Any] | None = None
+    sb_path: Path | None = None
+    sb_sha: str | None = None
+    if sglang_u:
+        sb_path = target_dir / META_BANK_SHARED_BASIS_FILENAME
+        sb_info = export_sglang_shared_basis(
+            sglang_u,
+            sglang_v,
+            sb_path,
+            basis_id=f'unified-meta-bank:all-domains:{pt_sha[:12]}',
+        )
+        sb_sha = sha256_file_hex(sb_path)
+
+    layout = sb_info['layout'] if sb_info is not None else None
+    basis_content_sha = sb_info['basis_content_sha256'] if sb_info is not None else None
+    exported_cores: dict[str, dict[str, Any]] = {}
+    for ckey in sorted_keys:
+        dom_name, pkg_id, wdir = pkg_weights_dirs[ckey]
+        exported_cores[ckey] = _write_package_shared_basis_core(
+            weights_dir=wdir,
+            package_id=pkg_id,
+            domain=dom_name,
+            cores=cores_by_key[ckey],
+            basis_ranks=basis_ranks,
+            coefficients=pkg_coeffs.get(ckey),
+            meta_bank_sha256=pt_sha,
+            basis_content_sha256=basis_content_sha,
+            shared_basis_layout=layout,
+        )
+
+    sb_export: dict[str, Any] = {'shared_basis_cores': exported_cores}
+    if sb_info is not None and sb_path is not None and sb_sha is not None:
+        verified_err = _verify_sglang_shared_basis_roundtrip(
+            sb_path=sb_path,
+            layout=sb_info['layout'],
+            u_shared=sglang_u,
+            v_shared=sglang_v,
+            exported_cores=exported_cores,
+            cores_by_pkg=cores_by_key,
+        )
+        sb_export.update({
+            'shared_basis_safetensors': META_BANK_SHARED_BASIS_FILENAME,
+            'shared_basis_path': str(sb_path),
+            'shared_basis_sha256': sb_sha,
+            'shared_basis_content_sha256': basis_content_sha,
+            'shared_basis_modules': list(sb_info['modules']),
+            'shared_basis_verified_max_error': round(float(verified_err), 8),
+        })
+    if skipped_targets:
+        sb_export['shared_basis_skipped_targets'] = skipped_targets
+
+    manifest_payload: dict[str, Any] = {
+        'schema': UNIFIED_META_BANK_SCHEMA,
+        'updated_at': _utc_now_iso(),
+        'domains': sorted({pkg_weights_dirs[k][0] for k in sorted_keys}),
+        'package_count': len(sorted_keys),
+        'packages': sorted_keys,
+        'parameter_names': common_names,
+        'basis_rank': int(basis_rank),
+        'basis_ranks': basis_ranks,
+        'num_components': int(num_components),
+        'explained_variance_ratio': explained_by_layer,
+        'total_explained_variance_ratio': total_explained,
+        'component_variance_share': comp_shares[:num_components],
+        'meta_bank_pt': META_BANK_PT_FILENAME,
+        'meta_bank_sha256': pt_sha,
+        **({'native_identity': shared_identity} if shared_identity is not None else {}),
+        **({'source_artifacts': {k: pkg_meta[k]['artifact_id'] for k in sorted_keys if k in pkg_meta}} if pkg_meta else {}),
+        **sb_export,
+    }
+    manifest_path = target_dir / META_BANK_MANIFEST_FILENAME
+    _atomic_write_json(manifest_path, manifest_payload)
+    return {
+        'built': True,
+        'meta_bank_path': str(pt_path),
+        'manifest_path': str(manifest_path),
+        **manifest_payload,
+    }
+
+
+def build_federated_multi_domain_hkb(
+    domains_root: Path | str,
+    target_domains: Sequence[Path | str] | None = None,
+    out_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Merge/federate all per-domain `hkb_overlay.sqlite` databases into one unified
+    `domains/.natlang/hkb/all_domains_overlay.sqlite`, preserving every `domain:<d>` and `pkg:<p>` scope.
+    """
+    import hashlib
+    import sqlite3
+
+    droot = Path(domains_root).resolve()
+    dom_paths = (
+        [Path(d).resolve() for d in target_domains]
+        if target_domains is not None
+        else discover_all_domains(droot)
+    )
+    dest = Path(out_path).resolve() if out_path is not None else (droot / '.natlang' / 'hkb' / FEDERATED_HKB_FILENAME)
+    source_dbs: list[tuple[str, Path]] = []
+    for dom in dom_paths:
+        cand = dom / '.natlang' / 'hkb' / 'hkb_overlay.sqlite'
+        if cand.is_file():
+            source_dbs.append((dom.name, cand))
+    if not source_dbs:
+        return {
+            'built': False,
+            'reason': 'no_domain_hkb_overlays',
+            'domains': [d.name for d in dom_paths],
+            'out_path': str(dest),
+            'total_records': 0,
+            'scopes': [],
+        }
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_db = dest.with_name(f'.{dest.name}.{os.getpid()}.tmp')
+    if tmp_db.exists():
+        tmp_db.unlink()
+
+    merged_meta: dict[str, str] = {}
+    key_dim_ref: int | None = None
+    value_dim_ref: int | None = None
+    seen_dedup: set[tuple[str, str]] = set()
+    scope_counts: Counter[str] = Counter()
+    domains_merged: list[str] = []
+    skipped_incompatible: list[dict[str, Any]] = []
+    total_records = 0
+
+    schema_sql = """
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS records(
+ id INTEGER PRIMARY KEY, scope TEXT NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL,
+ density REAL NOT NULL, support INTEGER NOT NULL, version INTEGER NOT NULL,
+ metadata TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS records_scope ON records(scope, id);
+CREATE TABLE IF NOT EXISTS relations(
+ id INTEGER PRIMARY KEY, scope TEXT NOT NULL, strength REAL NOT NULL,
+ support INTEGER NOT NULL, metadata TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS members(
+ relation_id INTEGER REFERENCES relations(id) ON DELETE CASCADE,
+ ordinal INTEGER NOT NULL, record_id INTEGER REFERENCES records(id), adjustment BLOB NOT NULL,
+ PRIMARY KEY(relation_id, ordinal), UNIQUE(relation_id, record_id));
+CREATE INDEX IF NOT EXISTS members_record ON members(record_id, relation_id);
+CREATE TABLE IF NOT EXISTS contributions(
+ scope TEXT NOT NULL, source_id TEXT NOT NULL, position INTEGER NOT NULL,
+ record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+ key BLOB NOT NULL, value BLOB NOT NULL, distance REAL NOT NULL,
+ PRIMARY KEY(scope, source_id, position));
+CREATE INDEX IF NOT EXISTS contributions_record ON contributions(scope,record_id);
+"""
+
+    dst_conn = sqlite3.connect(str(tmp_db))
+    try:
+        dst_conn.executescript(schema_sql)
+        next_rec_id = 1
+        next_rel_id = 1
+
+        for dom_name, db_path in source_dbs:
+            src_conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+            try:
+                src_meta = dict(src_conn.execute('SELECT k, v FROM meta').fetchall())
+                kd = int(src_meta['key_dim']) if 'key_dim' in src_meta else None
+                vd = int(src_meta['value_dim']) if 'value_dim' in src_meta else None
+                if key_dim_ref is None and kd is not None and vd is not None:
+                    key_dim_ref, value_dim_ref = kd, vd
+                elif kd is not None and vd is not None and (kd != key_dim_ref or vd != value_dim_ref):
+                    skipped_incompatible.append({
+                        'domain': dom_name,
+                        'path': str(db_path),
+                        'reason': f'dim_mismatch:{kd}x{vd}!=ref:{key_dim_ref}x{value_dim_ref}',
+                    })
+                    continue
+
+                for mk, mv in src_meta.items():
+                    if mk not in merged_meta and mk not in ('database_id', 'generation'):
+                        merged_meta[mk] = mv
+
+                rec_id_map: dict[int, int] = {}
+                cur = src_conn.execute(
+                    'SELECT id, scope, key, value, density, support, version, metadata FROM records ORDER BY id'
+                )
+                for old_id, scope, kblob, vblob, density, support, version, meta_json in cur.fetchall():
+                    try:
+                        parsed_meta = json.loads(meta_json) if meta_json else {}
+                    except Exception:
+                        parsed_meta = {}
+                    rid_key = (
+                        str(parsed_meta.get('record_id') or parsed_meta.get('recordId') or '')
+                        or hashlib.sha256(bytes(kblob) + b'\0' + bytes(vblob)).hexdigest()
+                    )
+                    dkey = (str(scope), rid_key)
+                    if dkey in seen_dedup:
+                        continue
+                    seen_dedup.add(dkey)
+                    new_id = next_rec_id
+                    next_rec_id += 1
+                    rec_id_map[int(old_id)] = new_id
+                    dst_conn.execute(
+                        'INSERT INTO records(id, scope, key, value, density, support, version, metadata) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                        (new_id, str(scope), kblob, vblob, float(density), int(support), int(version), meta_json),
+                    )
+                    scope_counts[str(scope)] += 1
+                    total_records += 1
+
+                # Copy relations/members/contributions whose referenced records were admitted
+                rel_id_map: dict[int, int] = {}
+                for old_rel_id, scope, strength, support, meta_json in src_conn.execute(
+                    'SELECT id, scope, strength, support, metadata FROM relations ORDER BY id'
+                ).fetchall():
+                    new_rel_id = next_rel_id
+                    next_rel_id += 1
+                    rel_id_map[int(old_rel_id)] = new_rel_id
+                    dst_conn.execute(
+                        'INSERT INTO relations(id, scope, strength, support, metadata) VALUES (?, ?, ?, ?, ?)',
+                        (new_rel_id, str(scope), float(strength), int(support), meta_json),
+                    )
+                for old_rel_id, ordinal, old_rec_id, adj in src_conn.execute(
+                    'SELECT relation_id, ordinal, record_id, adjustment FROM members ORDER BY relation_id, ordinal'
+                ).fetchall():
+                    if int(old_rel_id) in rel_id_map and int(old_rec_id) in rec_id_map:
+                        dst_conn.execute(
+                            'INSERT OR IGNORE INTO members(relation_id, ordinal, record_id, adjustment) '
+                            'VALUES (?, ?, ?, ?)',
+                            (rel_id_map[int(old_rel_id)], int(ordinal), rec_id_map[int(old_rec_id)], adj),
+                        )
+                for scope, source_id, pos, old_rec_id, kblob, vblob, dist in src_conn.execute(
+                    'SELECT scope, source_id, position, record_id, key, value, distance FROM contributions'
+                ).fetchall():
+                    if int(old_rec_id) in rec_id_map:
+                        dst_conn.execute(
+                            'INSERT OR IGNORE INTO contributions(scope, source_id, position, record_id, key, value, distance) '
+                            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                            (str(scope), str(source_id), int(pos), rec_id_map[int(old_rec_id)], kblob, vblob, float(dist)),
+                        )
+                domains_merged.append(dom_name)
+            finally:
+                src_conn.close()
+
+        merged_meta['database_id'] = hashlib.sha256(
+            f'federated-hkb:{",".join(sorted(domains_merged))}:{total_records}'.encode('utf-8')
+        ).hexdigest()[:16]
+        merged_meta['generation'] = '1'
+        merged_meta['federated_domains'] = json.dumps(sorted(domains_merged))
+        if key_dim_ref is not None:
+            merged_meta['key_dim'] = str(key_dim_ref)
+        if value_dim_ref is not None:
+            merged_meta['value_dim'] = str(value_dim_ref)
+        for mk, mv in sorted(merged_meta.items()):
+            dst_conn.execute('INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)', (str(mk), str(mv)))
+        dst_conn.commit()
+    finally:
+        dst_conn.close()
+
+    os.replace(tmp_db, dest)
+    return {
+        'built': True,
+        'out_path': str(dest),
+        'sha256': sha256_file_hex(dest),
+        'domains_merged': sorted(domains_merged),
+        'skipped_incompatible': skipped_incompatible,
+        'total_records': total_records,
+        'scope_counts': dict(sorted(scope_counts.items())),
+        'scopes': sorted(scope_counts.keys()),
+        'key_dim': key_dim_ref,
+        'value_dim': value_dim_ref,
+    }
+
+
 def fit_low_dof_package_from_meta_bank(
     meta_bank_path: Path | str,
     *,
@@ -2214,6 +2656,12 @@ def _build_ledgered_lora_train_command(
     # Scope the ledger family by the bounded activation recipe so historical unbounded-memory peaks
     # do not poison admission after tightening --activation-gb / --no-compiler-joint.
     unit_name = f'sleep-lora-a{int(round(activation_gb))}g-{safe_pkg}-{unit_suffix}-{uuid.uuid4().hex[:6]}'
+    py_path = ':'.join([
+        str(REPO_ROOT / 'training' / 'neuralese'),
+        str(REPO_ROOT),
+        str(REPO_ROOT / 'scripts'),
+        str(REPO_ROOT / 'scripts' / 'neuralese_data'),
+    ])
     cmd: list[str] = [
         python_bin,
         str(REPO_ROOT / 'scripts' / 'memory_ledger.py'),
@@ -2226,6 +2674,16 @@ def _build_ledgered_lora_train_command(
         '--budget-gb',
         str(budget_gb),
         '--wait-exit',
+        '--env',
+        f'NATLANG_REPO={REPO_ROOT}',
+        '--env',
+        f'PYTHONPATH={py_path}',
+        '--env',
+        'OMP_NUM_THREADS=1',
+        '--env',
+        'MKL_NUM_THREADS=1',
+        '--env',
+        'HF_HUB_OFFLINE=1',
         '--env',
         'NATLANG_ALLOW_UNREGISTERED_DATA=1',
         '--',
@@ -2743,6 +3201,16 @@ def run_sleep_compile(
                         else:
                             topk_pkg_report.update({'used': False, 'reason': 'base_model_missing'})
                     base_sleep_fields['tinker_topk_distill'] = topk_pkg_report
+                    # Release any transient CPU/GPU caches in the coordinator before spawning the GPU LoRA sub-unit
+                    # so nested ledger units never double-book RAM on unified-memory GX10 hosts.
+                    import gc
+                    gc.collect()
+                    try:
+                        import torch as _torch
+                        if _torch.cuda.is_available():
+                            _torch.cuda.empty_cache()
+                    except Exception:
+                        pass
                     proc = subprocess.run(train_cmd, capture_output=True, text=True, check=False)
                     train_exit_code = proc.returncode
                     if proc.returncode != 0:
@@ -3276,12 +3744,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             python_bin=args.python_bin,
             report_out=dom_report_out,
         )
+    domains_root_eff = (
+        Path(args.domains_root).resolve()
+        if getattr(args, 'domains_root', None) is not None
+        else (target_domains[0].parent if target_domains else (REPO_ROOT / 'domains'))
+    )
+    unified_meta_bank: dict[str, Any] = {'built': False, 'reason': 'disabled'}
+    if not args.no_meta_bank:
+        unified_meta_bank = build_unified_cross_domain_meta_bank(
+            domains_root=domains_root_eff,
+            target_domains=target_domains,
+            basis_rank=int(args.meta_bank_rank),
+        )
+    federated_hkb: dict[str, Any] = {'built': False, 'reason': 'disabled'}
+    if args.refresh_hkb:
+        federated_hkb = build_federated_multi_domain_hkb(
+            domains_root=domains_root_eff,
+            target_domains=target_domains,
+        )
     multi_report = {
         'schema': 'natlang.sleep-compiler-multi-report/1',
         'timestamp': _utc_now_iso(),
         'domains': [d.name for d in target_domains],
         'run_dirs_scanned': [str(d) for d in run_dirs],
         'total_packages_ready': sum(len(r['packages_ready_for_lora']) for r in domain_reports.values()),
+        'unified_meta_bank': unified_meta_bank,
+        'federated_hkb': federated_hkb,
         'domain_reports': domain_reports,
     }
     if args.report_out is not None and Path(args.report_out).suffix == '.json':
