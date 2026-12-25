@@ -11,3 +11,6 @@ Use `evidenceIndex.ts` exports in `eval` (`rankCandidateDocuments`, `formatNumbe
 
 <!-- kb:kb_429d09359963 -->
 - **[pkg:research-evidence-synthesis | lift=0.50]** Evidence citation discipline: before writing `verdicts.json`, re-read every cited `(doc_id, sentence)` in `corpus_subset.json` and confirm that exact sentence directly supports or contradicts the claim (never a sentence that merely mentions the topic). For `CONTRADICT`, cite the specific sentence stating the opposite direction or negating the claim's effect; for `NOT_ENOUGH_INFO`, always set `evidence: []`.
+
+<!-- kb:kb_9a710844d7d4 -->
+- **[pkg:research-evidence-synthesis | lift=0.25]** Single-pass verdict emission: after reading `claims.json` and `corpus_subset.json` once, immediately write `verdicts.json` in a single `env.exec` call as a valid JSON array of `{claim_id, label, evidence}` objects, verify it with `evidenceIndex.validateClaimVerdicts` (or `citationVerification`), and finish.
