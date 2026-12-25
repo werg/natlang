@@ -7,6 +7,13 @@ export interface ChatCompletionMessageImage {
     type: 'image';
     data: ArrayBuffer;
 }
+export interface ChatCompletionMessageImageUrl {
+    type: 'image_url';
+    image_url: {
+        url: string;
+        detail?: 'auto' | 'low' | 'high' | string;
+    };
+}
 export interface ChatCompletionMessageAudio {
     type: 'audio';
     data: ArrayBuffer;
@@ -15,7 +22,7 @@ export interface ChatCompletionMessageNativeState {
     type: 'native_state';
     id: string;
 }
-export type ChatCompletionMessageContent = ChatCompletionMessageText | ChatCompletionMessageImage | ChatCompletionMessageAudio | ChatCompletionMessageNativeState;
+export type ChatCompletionMessageContent = ChatCompletionMessageText | ChatCompletionMessageImage | ChatCompletionMessageImageUrl | ChatCompletionMessageAudio | ChatCompletionMessageNativeState;
 export interface ChatCompletionToolFunctionParameters {
     type: 'object';
     properties: Record<string, {

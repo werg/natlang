@@ -146,8 +146,16 @@ export interface NeuraleseInfo {
     stream: boolean;
     grad: boolean;
     server: string;
+    'native.images'?: boolean;
+    vision_bridge?: {
+        mmproj_loaded?: boolean;
+        visual_lora_loaded?: boolean;
+        [key: string]: unknown;
+    };
     native?: {
         shared_basis_lora?: boolean;
+        images?: boolean;
+        visual_lora?: boolean;
         [key: string]: unknown;
     };
     position_memory?: Record<string, unknown>;
@@ -209,6 +217,9 @@ export declare class Wllama {
         readonly neuraleseInfo: true;
         readonly sharedBasisLora: true;
         readonly positionMemory: true;
+        readonly images: true;
+        readonly mmproj: true;
+        readonly visualLora: true;
     };
     private slotFileId;
     private compat;
@@ -561,6 +572,7 @@ export declare class Wllama {
      */
     _getDebugInfo(): Promise<any>;
     private jsonDecode;
+    private decodeDataUrlBase64;
     private prepareMultimodalInput;
     private cancelRequest;
     private getSingleResult;

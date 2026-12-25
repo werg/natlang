@@ -60,6 +60,7 @@ export interface GlueMsgLoadReq {
     lora_init_without_apply?: boolean | undefined;
     lora_per_sequence?: boolean | undefined;
     shared_basis_paths?: string[] | undefined;
+    visual_lora_path?: string | undefined;
     position_memory_path?: string | undefined;
     position_memory_scope?: string | undefined;
     position_memory_top_k?: number | undefined;
