@@ -96,3 +96,17 @@ export function verifyResponse(draft: string, constraints: {
   }
   return { ok: errors.length === 0, errors };
 }
+
+/**
+ * Count case-insensitive occurrences of a single letter across the whole text
+ * (body + postscript + markers). Use for letter-frequency constraints
+ * ("letter e should appear less than N times").
+ */
+export function countLetterOccurrences(text: string, letter: string): number {
+  const target = letter.toLowerCase();
+  let count = 0;
+  for (const ch of text) {
+    if (ch.toLowerCase() === target) count++;
+  }
+  return count;
+}
