@@ -77,6 +77,10 @@ def _grad_request(run):
         raise RequestError('neuralese-native-grad-invalid', str(error)) from error
 
 
+def _inline_images_enabled() -> bool:
+    return os.environ.get("NATLANG_INLINE_IMAGES", "1") != "0"
+
+
 def make_handler(engine: Engine, *, compile_site_service=None, decision_head: dict | None = None,
                  request_gate=None):
     import threading
@@ -232,7 +236,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     routes["native_fallback"] = {**route_entry, "resident": True, "synchronized": True}
                     routes["lineage"] = dict(engine.native_identity)
                 vision_bridge = getattr(engine, "vision_bridge", None)
-                vision_bridge_loaded = vision_bridge is not None
+                vision_bridge_loaded = vision_bridge is not None and _inline_images_enabled()
                 vision_bridge_info = (
                     {"visual_lora_rank": int(getattr(vision_bridge, "visual_lora_rank", 0))}
                     if vision_bridge_loaded and hasattr(vision_bridge, "visual_lora_config")
@@ -691,7 +695,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
 
         def _check_image_parts(self, messages):
             image_parts = extract_image_parts(messages)
-            if image_parts and getattr(engine, "vision_bridge", None) is None:
+            if image_parts and (not _inline_images_enabled() or getattr(engine, "vision_bridge", None) is None):
                 raise RequestError(
                     "native-images-unavailable",
                     "inline image_url parts require a loaded vision_bridge on this native server; "

@@ -51,6 +51,75 @@ IMPORT_KEY = 'natlang_import'
 ADAPTER_KEY = 'natlang_adapter'
 POSITION_MEMORY_KEY = 'natlang_position_memory'
 POSITION_MEMORY_MARKER = 'NATLANG_POSITION_MEMORY = True'
+VISION_EMBEDS_KEY = 'natlang_vision_embeds'
+HAS_VISION_EMBEDS_KEY = 'natlang_has_vision_embeds'
+MULTIMODAL_IMAGES_MARKER = 'NATLANG_MULTIMODAL_IMAGES = True'
+
+
+def sglang_fork_supports_multimodal_images(source) -> bool:
+    """Whether an attested SGLang fork source record (or package path) advertises ``NATLANG_MULTIMODAL_IMAGES``."""
+    if source is None:
+        return False
+    if isinstance(source, dict):
+        if 'multimodal_images' in source:
+            return bool(source['multimodal_images'])
+        package = source.get('package')
+        if not package:
+            return False
+        pkg_path = Path(package)
+    else:
+        pkg_path = Path(source)
+    pkg_dir = pkg_path.parent if pkg_path.name == '__init__.py' else pkg_path
+    params = pkg_dir / 'srt/sampling/natlang_params.py'
+    lfm3 = pkg_dir / 'srt/models/lfm3.py'
+    return (
+        (params.is_file() and MULTIMODAL_IMAGES_MARKER in params.read_text())
+        or (lfm3.is_file() and MULTIMODAL_IMAGES_MARKER in lfm3.read_text())
+    )
+
+
+def sglang_visual_lora_launch_args(vision_bridge_path, source) -> list[str]:
+    """CLI flags to pass to ``sglang.launch_server`` when a Vision Bridge is configured and the fork supports it."""
+    if not vision_bridge_path or not sglang_fork_supports_multimodal_images(source):
+        return []
+    return ['--natlang-visual-lora-path', str(Path(vision_bridge_path).resolve())]
+
+
+def vision_cache_key(body):
+    """``body`` with SGLang's radix-cache ``extra_key`` tagged by image content SHA-256 and ``has_vision``.
+
+    Text-only requests (no vision embeds and ``natlang_has_vision_embeds`` not True) keep the default empty namespace.
+    Multimodal requests get a distinct ``natlang-vision:<0|1>[:<digest>]`` namespace so:
+    - text-only and multimodal prefixes never collide even before the first image token (visual LoRA applies to the
+      whole multimodal sequence), and
+    - different images never share cached prefix KV/conv states while repeated queries on the same image hit the cache.
+    ``NATLANG_SGLANG_VISION_CACHE_KEY=0`` opts out.
+    """
+    custom = (body.get('sampling_params') or {}).get('custom_params') or {}
+    if os.environ.get('NATLANG_SGLANG_VISION_CACHE_KEY', '1') == '0':
+        return body
+    spans = custom.get(VISION_EMBEDS_KEY)
+    has_vision = custom.get(HAS_VISION_EMBEDS_KEY)
+    if not spans and has_vision is not True:
+        return body
+    flag = '1' if (has_vision is True or (has_vision is None and bool(spans))) else '0'
+    if spans:
+        digest_input = [
+            {
+                'sha256': span.get('sha256') or hashlib.sha256(str(span.get('path', '')).encode('utf-8')).hexdigest(),
+                'start': int(span['start']),
+                'count': int(span['count']),
+            }
+            for span in spans
+        ]
+        digest = hashlib.sha256(
+            json.dumps(digest_input, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        ).hexdigest()[:24]
+        key = f'natlang-vision:{flag}:{digest}'
+    else:
+        key = f'natlang-vision:{flag}'
+    extra = body.get('extra_key')
+    return {**body, 'extra_key': f'{extra}|{key}' if extra else key}
 
 
 def sglang_fork_supports_position_memory(source) -> bool:
@@ -371,6 +440,20 @@ class SglangEngine(Engine):
                 )
             if getattr(self, 'position_memory', None) is not None:
                 model._position_memory = self.position_memory
+            vision_bridge = getattr(self, 'vision_bridge', None)
+            if (
+                vision_bridge is not None
+                and (
+                    getattr(vision_bridge, 'visual_lora_rank', 0) > 0
+                    or bool(getattr(vision_bridge, '_pending_visual_lora_state', None))
+                )
+                and hasattr(vision_bridge, 'attach_visual_lora')
+            ):
+                vision_bridge.attach_visual_lora(
+                    model.port.hf,
+                    trainable=False,
+                    use_native_linear=True,
+                )
             self.__dict__['_native_training_state'] = _state.get('training') or _state.get('shared_training') or {}
             self.native_reloads = getattr(self, 'native_reloads', 0) + 1
 
@@ -461,12 +544,17 @@ class SglangEngine(Engine):
                     position_memory_dir=None, position_memory_scope=None,
                     position_memory_top_k=None, position_memory_threshold=None,
                     position_memory_active=None,
+                    vision_bridge_path=None,
                     projection='native', overlap_schedule=False, kv_cache_dtype='auto', kv_layout='full',
                     weight_dtype='bfloat16', max_running=None, warm_openings=None, track_input_end=False,
                     speculative=None, head_logits='bf16', tool_grammar=False, export_dir=None):
         self.sglang_url = url.rstrip('/')
         fork_supports_pm = sglang_fork_supports_position_memory(fork)
         self.sglang_position_memory_supported = fork_supports_pm
+        fork_supports_mm = sglang_fork_supports_multimodal_images(fork)
+        self.sglang_multimodal_images_supported = fork_supports_mm
+        self.sglang_vision_bridge_path = str(vision_bridge_path) if vision_bridge_path else None
+        self._vision_embed_files = {}
         self.sglang_position_memory_dir = str(position_memory_dir) if position_memory_dir else None
         self.sglang_position_memory_scope = str(position_memory_scope) if position_memory_scope else None
         self.sglang_position_memory_top_k = None if position_memory_top_k is None else int(position_memory_top_k)
@@ -572,7 +660,9 @@ class SglangEngine(Engine):
                 'shared_basis_slots': self.sglang_shared_basis_slots,
                 'position_memory_supported': self.sglang_position_memory_supported,
                 'position_memory_active': self.sglang_position_memory_active,
-                'position_memory_dir': self.sglang_position_memory_dir}
+                'position_memory_dir': self.sglang_position_memory_dir,
+                'multimodal_images_supported': self.sglang_multimodal_images_supported,
+                'vision_bridge_loaded': getattr(self, 'vision_bridge', None) is not None}
             binding['actor_export'] = dict(self.sglang_actor_export)
         return self
 
@@ -729,6 +819,11 @@ class SglangEngine(Engine):
                     'supported': bool(getattr(self, 'sglang_position_memory_supported', False)),
                     'active': bool(getattr(self, 'sglang_position_memory_active', False)),
                     'dir': getattr(self, 'sglang_position_memory_dir', None),
+                },
+                'multimodal_images': {
+                    'supported': bool(getattr(self, 'sglang_multimodal_images_supported', False)),
+                    'vision_bridge_loaded': getattr(self, 'vision_bridge', None) is not None,
+                    'visual_lora_rank': int(getattr(getattr(self, 'vision_bridge', None), 'visual_lora_rank', 0)),
                 }}
 
     def load_sglang_position_memory(
@@ -1207,7 +1302,7 @@ class SglangEngine(Engine):
         # native_recording (the collector's graph recorder) only asks for the capture, which this path records.
         names = ['adapters'] if request.adapters else []
         names += sorted({f'prompt segment {kind}' for kind, _ in plan
-                         if kind not in ('tokens', 'privileged', 'native_state', 'native_state_constant')})
+                         if kind not in ('tokens', 'privileged', 'native_state', 'native_state_constant', 'image')})
         return ', '.join(names) or None
 
     def _adapter_entries(self, request):
@@ -1241,6 +1336,9 @@ class SglangEngine(Engine):
         )
         if has_native_pm and not self._sglang_serves_position_memory():
             names.append('position_memory')
+        has_images = any(kind == 'image' for kind, _ in plan)
+        if has_images and getattr(self, 'vision_bridge', None) is not None and not getattr(self, 'sglang_multimodal_images_supported', False):
+            names.append('multimodal_images')
         entries = self._adapter_entries(request)
         if 'adapters' in names:
             names.remove('adapters')
@@ -1684,7 +1782,7 @@ class SglangEngine(Engine):
         return result
 
     def _sglang_post(self, body):
-        body = position_memory_cache_key(adapter_cache_key(body))
+        body = vision_cache_key(position_memory_cache_key(adapter_cache_key(body)))
         try:
             with urllib.request.urlopen(urllib.request.Request(self.sglang_url + '/generate',
                     data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}),
@@ -1700,6 +1798,132 @@ class SglangEngine(Engine):
         with self._sglang_lock:
             self.sglang_prompt_tokens = getattr(self, 'sglang_prompt_tokens', 0) + meta['prompt_tokens']
             self.sglang_cached_tokens = getattr(self, 'sglang_cached_tokens', 0) + int(meta.get('cached_tokens') or 0)
+
+    def _sglang_vision_placeholders(self, image_sha256: str, count: int) -> list[int]:
+        """Content-hashed placeholder token ids for an image's embedding positions (disjoint from vocab/producer ids)."""
+        export = getattr(self, 'sglang_export', None) or {}
+        offset = (export.get('producer_embedding') or {}).get('input_id_offset')
+        if offset is None:
+            offset = int(self.backbone.embedding_weight.shape[0])
+        base = 2 * int(offset)
+        span = 2 ** 31 - 1 - base
+        return [
+            base + int.from_bytes(hashlib.sha256(f'vision:{image_sha256}:{index}'.encode()).digest()[:4], 'little') % span
+            for index in range(count)
+        ]
+
+    def _sglang_vision_embed_file(self, embeddings, image_sha256: str) -> tuple[str, int, str]:
+        """Persist encoded vision embeddings ``[N, D]`` to a content-addressed safetensors file in scratch."""
+        import torch
+        from safetensors.torch import save_file
+
+        if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2 or embeddings.shape[0] <= 0:
+            raise RequestError(
+                'native-bad-image-part',
+                'vision_bridge vision_embeddings payload must contain a non-empty 2D [N, D] tensor',
+                status=400,
+            )
+        width = int(getattr(self, 'width', 0) or self.backbone.embedding_weight.shape[1])
+        if int(embeddings.shape[1]) != width:
+            raise RequestError(
+                'native-bad-image-part',
+                f'vision_bridge embedding width {int(embeddings.shape[1])} != model hidden size {width}',
+                status=400,
+            )
+        if not bool(torch.isfinite(embeddings).all()):
+            raise RequestError(
+                'native-bad-image-part',
+                'vision_bridge vision_embeddings contains non-finite values',
+                status=400,
+            )
+        emb_cpu = embeddings.detach().contiguous().cpu()
+        tensor_bytes = emb_cpu.view(torch.uint8).numpy().tobytes()
+        embed_sha = hashlib.sha256(
+            f'{image_sha256}:{emb_cpu.dtype}:{tuple(emb_cpu.shape)}:'.encode('ascii') + tensor_bytes
+        ).hexdigest()
+        cache = self.__dict__.setdefault('_vision_embed_files', {})
+        known = cache.get(embed_sha)
+        if known is not None and os.path.isfile(known[0]):
+            return known[0], known[1], embed_sha
+        path = os.path.join(self._sglang_scratch(), f'vision-{embed_sha}.safetensors')
+        if not os.path.exists(path):
+            tmp = f'{path}.{uuid.uuid4().hex}.partial'
+            save_file({'embeddings': emb_cpu}, tmp)
+            os.replace(tmp, path)
+        entry = (path, int(emb_cpu.shape[0]))
+        cache[embed_sha] = entry
+        return path, int(emb_cpu.shape[0]), embed_sha
+
+    def _sglang_consume_image(self, seq, ids, image_part, *, privileged: bool = False):
+        """Encode one inline ``ParsedImagePart`` and splice its placeholder ids + vision span into ``seq``."""
+        if os.environ.get('NATLANG_INLINE_IMAGES', '1') == '0':
+            raise RequestError(
+                'native-images-unavailable',
+                'inline image_url parts require a loaded vision_bridge on this native server; '
+                'start the server with a vision bridge or opt out with NATLANG_INLINE_IMAGES=0',
+                status=501,
+            )
+        encoded = self._encode_image_part(image_part)
+        if isinstance(encoded, str):
+            self._sglang_import(seq, ids, encoded, stop_gradient=True)
+            return
+        if isinstance(encoded, dict) and isinstance(encoded.get('id'), str):
+            self._sglang_import(seq, ids, encoded['id'], stop_gradient=True)
+            return
+        if not (isinstance(encoded, dict) and encoded.get('kind') == 'vision_embeddings'):
+            raise RequestError(
+                'native-images-unavailable',
+                'vision_bridge.encode_image returned an unsupported payload; expected vision_embeddings or native state id',
+                status=501,
+            )
+        raw_sha = hashlib.sha256(image_part.data).hexdigest()
+        path, n_img, embed_sha = self._sglang_vision_embed_file(encoded.get('embeddings'), raw_sha)
+        export = getattr(self, 'sglang_export', None) or {}
+        vocab_size = (export.get('producer_embedding') or {}).get('input_id_offset')
+        if vocab_size is None:
+            vocab_size = int(self.backbone.embedding_weight.shape[0])
+        vocab_size = int(vocab_size)
+        start_id = encoded.get('vision_start_token_id')
+        end_id = encoded.get('vision_end_token_id')
+        image_tok_id = encoded.get('image_token_id')
+        for label, tid in (('vision_start_token_id', start_id), ('vision_end_token_id', end_id)):
+            if tid is not None and (type(tid) is not int or not 0 <= tid < vocab_size):
+                raise RequestError(
+                    'native-bad-image-part',
+                    f'vision_bridge {label}={tid!r} is outside model vocabulary [0, {vocab_size})',
+                    status=400,
+                )
+        token_count = 0
+        if start_id is not None:
+            ids.append(start_id)
+            token_count += 1
+        span_start = len(ids)
+        ids.extend(self._sglang_vision_placeholders(embed_sha, n_img))
+        seq.sglang_vision_embeds.append({
+            'path': path,
+            'start': span_start,
+            'count': n_img,
+            'sha256': embed_sha,
+        })
+        token_count += n_img
+        if end_id is not None:
+            ids.append(end_id)
+            token_count += 1
+        seq.has_vision_embeddings = True
+        seq.native_own_position += token_count
+        if capture_enabled(seq):
+            placeholder_id = int(image_tok_id) if (type(image_tok_id) is int and 0 <= image_tok_id < vocab_size) else 0
+            seq.native_rl_prompt.append({
+                'kind': 'vision_embeddings',
+                'token_count': token_count,
+                'image_token_count': n_img,
+                'vision_start_token_id': start_id,
+                'vision_end_token_id': end_id,
+                **({'image_token_id': placeholder_id} if image_tok_id is not None else {}),
+                **({'grid_thw': [int(v) for v in encoded['grid_thw']]} if encoded.get('grid_thw') is not None else {}),
+                **({'mime_type': str(encoded['mime_type'])} if encoded.get('mime_type') is not None else {}),
+                **({'privileged': True} if privileged else {}),
+            })
 
     def _sglang_prompt(self, seq):
         """The prompt ids and capture segments, as `_native_prefill_impl` records them for ordinary tokens."""
@@ -1727,7 +1951,8 @@ class SglangEngine(Engine):
         if request.privileged_context is not None:
             insert_at, pieces, seq.native_guidance_receipt = self._guidance(request, plan)
             plan = _insert_privileged(plan, insert_at, pieces)
-        ids, seq.sglang_imports = [], []
+        ids, seq.sglang_imports, seq.sglang_vision_embeds = [], [], []
+        seq.has_vision_embeddings = False
         for kind, value in plan:
             if kind == 'insertion_point':
                 seq.native_guidance_receipt['insert_at'] = seq.native_own_position
@@ -1740,6 +1965,9 @@ class SglangEngine(Engine):
                 if kind == 'privileged_state' and capture_enabled(seq):
                     for segment in seq.native_rl_prompt[begin:]:  # JOLT+ state guidance, as the native engine marks it
                         segment['privileged'] = True
+                continue
+            if kind == 'image':
+                self._sglang_consume_image(seq, ids, value)
                 continue
             if kind not in ('tokens', 'privileged'):
                 raise RequestError('sglang-actor-unsupported',
@@ -1791,12 +2019,16 @@ class SglangEngine(Engine):
                   'no_stop_trim': True, 'custom_params': {TOP_K_KEY: max(k, 1),
                                                           **({TOP_K_MASS_KEY: True} if k else {}),
                                                           **({IMPORT_KEY: seq.sglang_imports} if seq.sglang_imports else {}),
+                                                          **({VISION_EMBEDS_KEY: seq.sglang_vision_embeds} if seq.sglang_vision_embeds else {}),
+                                                          **({HAS_VISION_EMBEDS_KEY: True} if seq.has_vision_embeddings else {}),
                                                           **({ADAPTER_KEY: adapter} if adapter else {}),
                                                           **({POSITION_MEMORY_KEY: pm_override} if pm_override is not None else {})}}
         if self.sglang_banned:
             params['logit_bias'] = {str(token): BAN_BIAS for token in self.sglang_banned}
         state = {'index': 0, 'finish': 'length', 'done': False, 'text': '', 'run': len(seq.items), 'prompt': ids,
                  'fed': [], 'adapter': adapter,
+                 **({'vision_embeds': seq.sglang_vision_embeds} if seq.sglang_vision_embeds else {}),
+                 **({'has_vision_embeds': True} if seq.has_vision_embeddings else {}),
                  **({'position_memory': pm_override} if pm_override is not None else {}),
                  **({'open_position': open_position} if open_position is not None else {})}
         try:
@@ -1872,8 +2104,8 @@ class SglangEngine(Engine):
         seq.finish_reason = state['finish']
         seq.phase = 'done'
         history = getattr(self, 'sglang_history', None)
-        if (history is not None and self._plain(request) and not seq.sglang_imports and state['finish'] != 'error'
-                and seq.guide is None):
+        if (history is not None and self._plain(request) and not seq.sglang_imports and not seq.has_vision_embeddings
+                and state['finish'] != 'error' and seq.guide is None):
             history.store(state['prompt'], state['fed'] + ([state['terminal']] if 'terminal' in state else []))
         return self._native_response(seq)
 
@@ -2089,10 +2321,12 @@ class SglangEngine(Engine):
         ids = self._sglang_prompt(seq)
         pm_override = self._request_position_memory_override(request)
         custom = {**({IMPORT_KEY: seq.sglang_imports} if seq.sglang_imports else {}),
+                  **({VISION_EMBEDS_KEY: seq.sglang_vision_embeds} if seq.sglang_vision_embeds else {}),
+                  **({HAS_VISION_EMBEDS_KEY: True} if seq.has_vision_embeddings else {}),
                   **({ADAPTER_KEY: adapter} if adapter else {}),
                   **({POSITION_MEMORY_KEY: pm_override} if pm_override is not None else {})}
         params = {'temperature': 0.0, 'max_new_tokens': 1, **({'custom_params': custom} if custom else {})}
-        if continuations and getattr(self, 'sglang_warm_openings', True):
+        if continuations and getattr(self, 'sglang_warm_openings', True) and not seq.has_vision_embeddings:
             opening = self._sglang_opening(item, ids)
             if opening is not None:
                 if pm_override is not None:
@@ -2383,6 +2617,8 @@ class SglangEngine(Engine):
         # `_native_store_capture` runs the capture once the block's text is known (`_native_finish_block`).
         seq.native_capture_chunks = [{'ids': ids, 'start': start, 'end': end, 'adapter': state['adapter'],
                                       'imports': seq.sglang_imports,
+                                      **({'vision_embeds': state['vision_embeds']} if 'vision_embeds' in state else {}),
+                                      **({'has_vision_embeds': True} if state.get('has_vision_embeds') else {}),
                                       **({'position_memory': state['position_memory']} if 'position_memory' in state else {})}]
         self._native_finish_block(seq)
         with self._sglang_lock:
@@ -2416,13 +2652,18 @@ class SglangEngine(Engine):
             adapter_binding=({'schema': ADAPTER_SCHEMA, 'base_native_identity': self.native_identity,
                               'adapters': bindings} if bindings else None), producer_kind=producer_kind)
         pm_cap = capture.get('position_memory')
+        vision_cap = capture.get('vision_embeds')
+        has_vision_cap = bool(capture.get('has_vision_embeds', False))
+        cap_kwargs = {}
         if pm_cap is not None:
-            path = self._sglang_capture(capture['ids'], capture['start'], capture['end'], metadata,
-                                        capture.get('adapter'), capture.get('imports'),
-                                        position_memory=pm_cap)
-        else:
-            path = self._sglang_capture(capture['ids'], capture['start'], capture['end'], metadata,
-                                        capture.get('adapter'), capture.get('imports'))
+            cap_kwargs['position_memory'] = pm_cap
+        if vision_cap:
+            cap_kwargs['vision_embeds'] = vision_cap
+        if has_vision_cap:
+            cap_kwargs['has_vision_embeds'] = True
+        path = self._sglang_capture(capture['ids'], capture['start'], capture['end'], metadata,
+                                    capture.get('adapter'), capture.get('imports'),
+                                    **cap_kwargs)
         try:
             stored = store.adopt_native_state_file(path, owner, metadata=metadata, token_ids=token_ids)
         except FileNotFoundError:
@@ -2466,7 +2707,8 @@ class SglangEngine(Engine):
             while len(records) > self.PRODUCER_RECORDS:
                 records.popitem(last=False)
 
-    def _sglang_capture(self, ids, start, end, metadata, adapter=None, imports=None, *, position_memory=None):
+    def _sglang_capture(self, ids, start, end, metadata, adapter=None, imports=None, *,
+                        position_memory=None, vision_embeds=None, has_vision_embeds=False):
         """The path of the native-state file the fork writes for ids[start:end] (`custom_params.natlang_capture`).
 
         One SGLang request recomputes the sequence with the radix match capped below the span (logprob_start_len), so
@@ -2478,6 +2720,8 @@ class SglangEngine(Engine):
                                     'custom_params': {CAPTURE_KEY: {'path': path, 'start': start, 'end': end,
                                                                     'native_state': metadata},
                                                       **({IMPORT_KEY: imports} if imports else {}),
+                                                      **({VISION_EMBEDS_KEY: vision_embeds} if vision_embeds else {}),
+                                                      **({HAS_VISION_EMBEDS_KEY: True} if has_vision_embeds else {}),
                                                       **({ADAPTER_KEY: adapter} if adapter else {}),
                                                       **({POSITION_MEMORY_KEY: position_memory} if position_memory is not None else {})}}}
         self._sglang_generate(body)
@@ -2527,7 +2771,7 @@ class SglangEngine(Engine):
     def _sglang_stream(self, body):
         """SGLang /generate as a stream of incremental chunks."""
         request = urllib.request.Request(self.sglang_url + '/generate',
-                                         data=json.dumps({**position_memory_cache_key(adapter_cache_key(body)), 'stream': True}).encode(),
+                                         data=json.dumps({**vision_cache_key(position_memory_cache_key(adapter_cache_key(body))), 'stream': True}).encode(),
                                          headers={'Content-Type': 'application/json'})
         meta = None
         try:

@@ -177,7 +177,8 @@ def build_parser():
                              'Decision LoRA into engine.store and advertises GET /v1/natlang/decision-head')
     parser.add_argument('--vision-bridge', type=Path, default=None,
                         help='optional trained vision-bridge.pt checkpoint enabling inline image_url parts on '
-                             '--engine native (fails closed with --engine sglang)')
+                             '--engine native and --engine sglang (native SGLang vision splicing + visual-presence-gated '
+                             'LoRA on forks advertising NATLANG_MULTIMODAL_IMAGES; co-hosted native fallback on older forks)')
     parser.add_argument('--vl-base', type=Path, default=None,
                         help='optional local LFM3-VL-2B snapshot directory for --vision-bridge '
                              '(default: resolve_vl_base())')
@@ -585,19 +586,15 @@ def load_position_memory_for_engine(engine, args, *, expected_checkpoint_sha256:
 
 def load_vision_bridge_for_args(args, *, expected_policy_sha256: str | None = None,
                                 vision_dtype=None, projector_dtype=None):
-    """Load an optional ``Lfm3VisionBridge`` from ``--vision-bridge`` for ``--engine native``.
+    """Load an optional ``Lfm3VisionBridge`` from ``--vision-bridge`` for ``--engine native`` or ``--engine sglang``.
 
-    Fails closed when ``--vision-bridge`` is combined with ``--engine sglang`` because SGLang multimodal
-    vision-bridge forwarding is not yet wired.
+    Under ``--engine sglang``, the bridge runs in the serving front to decode inline ``image_url`` data URLs into
+    language-space vision embeddings spliced into SGLang's ``Lfm3Model`` (forks advertising
+    ``NATLANG_MULTIMODAL_IMAGES``) or routed to the co-hosted native engine on older forks.
     """
     bridge_path = getattr(args, 'vision_bridge', None)
     if bridge_path is None:
         return None
-    if getattr(args, 'engine', 'native') == 'sglang':
-        raise ValueError(
-            '--vision-bridge is not supported with --engine sglang: SGLang multimodal vision bridge '
-            'forwarding is not yet wired; use --engine native'
-        )
     import torch
     from natlang_neuralese.vision.bridge import Lfm3VisionBridge
 
@@ -641,11 +638,6 @@ def main(*, store_factory=None) -> None:
     bound_host_heap()
     parser = build_parser()
     args = parser.parse_args()
-    if args.vision_bridge is not None and args.engine == 'sglang':
-        parser.error(
-            '--vision-bridge is not supported with --engine sglang: SGLang multimodal vision bridge '
-            'forwarding is not yet wired; use --engine native'
-        )
     from natlang_neuralese.common.cuda_context import ensure_context
     ensure_context(args.device)   # GB10: a context can fail to create under host-memory fragmentation; retried
     if bool(args.native_actor_view) != bool(args.native_actor_view_sha256):
@@ -1121,7 +1113,10 @@ def attest_sglang_source(python, fork, pythonpath='', *, warn=True):
     actual = git('rev-parse', 'HEAD') if git('rev-parse', '--show-toplevel') is not None else None
     dirty = bool(git('status', '--porcelain', '--untracked-files=all', '--', 'python/sglang')) if actual else None
     declared = fork.get('commit')
-    from natlang_neuralese.serve.sglang_actor import sglang_fork_supports_position_memory
+    from natlang_neuralese.serve.sglang_actor import (
+        sglang_fork_supports_multimodal_images,
+        sglang_fork_supports_position_memory,
+    )
     lfm3 = package.parent / 'srt/models/lfm3.py'
     params = package.parent / 'srt/sampling/natlang_params.py'
     lfm3_text = lfm3.read_text() if lfm3.is_file() else ''
@@ -1144,7 +1139,9 @@ def attest_sglang_source(python, fork, pythonpath='', *, warn=True):
               # shared-basis B C A per-request adapter slots ({module}.U/.V resident once + per-slot [R, R] C)
               'shared_basis_bca': 'NATLANG_SHARED_BASIS_BCA = True' in params_text,
               # native per-token PositionReader + FFN HyperLoRA hooks inside SGLang
-              'position_memory': sglang_fork_supports_position_memory(package)}
+              'position_memory': sglang_fork_supports_position_memory(package),
+              # native inline multimodal vision embedding splicing + visual-presence-gated LoRA inside SGLang
+              'multimodal_images': sglang_fork_supports_multimodal_images(package)}
     if warn and (actual != declared or dirty):
         print(json.dumps({'event': 'sglang_fork_differs_from_declared', **record}), file=sys.stderr, flush=True)
     return record
@@ -1341,7 +1338,10 @@ def launch_sglang(engine, args, checkpoint, release=None):
     if why:
         print(json.dumps({'event': 'sglang_weight_dtype_fallback', 'requested': args.sglang_weight_dtype,
                           'serving': weight_dtype, 'reason': why}), flush=True)
-    from natlang_neuralese.serve.sglang_actor import sglang_position_memory_launch_args
+    from natlang_neuralese.serve.sglang_actor import (
+        sglang_position_memory_launch_args,
+        sglang_visual_lora_launch_args,
+    )
     overlap_schedule = resolve_sglang_overlap_schedule(args)
     memory_saver = resolve_sglang_memory_saver(args, python=python)
     posmem_args = sglang_position_memory_launch_args(
@@ -1351,6 +1351,14 @@ def launch_sglang(engine, args, checkpoint, release=None):
         top_k=getattr(args, 'position_memory_top_k', None),
         threshold=getattr(args, 'position_memory_threshold', None),
     )
+    vision_bridge_path = getattr(args, 'vision_bridge', None)
+    vision_args = sglang_visual_lora_launch_args(vision_bridge_path, source)
+    if vision_bridge_path is not None and not source.get('multimodal_images'):
+        print(json.dumps({
+            'event': 'vision_bridge_sglang_hybrid_route',
+            'vision_bridge': str(Path(vision_bridge_path).resolve()),
+            'reason': 'SGLang fork lacks NATLANG_MULTIMODAL_IMAGES; multimodal turns route to co-hosted native engine',
+        }), flush=True)
     command = [python, '-m', 'sglang.launch_server', '--model-path', str(export_dir), '--host', '127.0.0.1',
                '--port', str(port), '--dtype', 'bfloat16', '--mem-fraction-static', f'{fraction:.4f}',
                *(['--quantization', 'fp8'] if weight_dtype == 'fp8' else []),
@@ -1368,7 +1376,7 @@ def launch_sglang(engine, args, checkpoint, release=None):
                *(['--speculative-algorithm', 'NGRAM', '--speculative-num-draft-tokens', str(speculative['draft_tokens']),
                   '--speculative-ngram-max-bfs-breadth', '1', '--speculative-ngram-min-bfs-breadth', '1']
                  if speculative else []),
-               *posmem_args, *args.sglang_arg]
+               *posmem_args, *vision_args, *args.sglang_arg]
     print(json.dumps({'event': 'sglang_launch', 'command': command, 'export': manifest, 'source': source}), flush=True)
     # FlashInfer and SGLang JIT-compile kernels: the fork venv's ninja and a CUDA toolkit's nvcc on PATH. Without a system
     # toolkit (Pop: /usr/bin/nvcc is CUDA 11.5, which rejects -std=c++20) the venv's own nvidia/cu13 wheel toolkit serves.
@@ -1406,7 +1414,8 @@ def launch_sglang(engine, args, checkpoint, release=None):
     engine.bind_sglang(url, export_manifest=manifest,
                        fork={**{key: fork[key] for key in ('repository', 'branch')}, 'commit': source['commit'],
                              'declared_commit': source['declared_commit'], 'dirty': source['dirty'],
-                             'position_memory': bool(source.get('position_memory'))},
+                             'position_memory': bool(source.get('position_memory')),
+                             'multimodal_images': bool(source.get('multimodal_images'))},
                        adapter_slots=args.sglang_adapter_slots, adapter_rank=args.sglang_adapter_rank,
                        shared_basis_path=sb_path, shared_basis_slots=sb_slots,
                        position_memory_dir=getattr(args, 'position_memory_dir', None),
@@ -1416,6 +1425,7 @@ def launch_sglang(engine, args, checkpoint, release=None):
                        position_memory_active=bool(
                            getattr(args, 'position_memory_dir', None) and source.get('position_memory')
                        ),
+                       vision_bridge_path=vision_bridge_path,
                        projection=args.sglang_projection, overlap_schedule=overlap_schedule,
                        kv_cache_dtype=args.sglang_kv_cache_dtype, kv_layout=layout, head_logits=args.sglang_head_logits,
                        weight_dtype=weight_dtype,

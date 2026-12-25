@@ -516,9 +516,7 @@ def test_engine_preserves_legacy_native_state_id_image_bridge_payload():
         assert any(imp["id"] == state_id for imp in seq.native_imports)
 
 
-def test_serve_native_checkpoint_vision_bridge_flags_and_sglang_fail_closed(tmp_path):
-    import os
-    import subprocess
+def test_serve_native_checkpoint_vision_bridge_flags_and_sglang_wiring(tmp_path, monkeypatch):
     import sys
     from pathlib import Path
 
@@ -527,6 +525,7 @@ def test_serve_native_checkpoint_vision_bridge_flags_and_sglang_fail_closed(tmp_
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
     import serve_native_checkpoint as snc
+    from natlang_neuralese.vision.bridge import Lfm3VisionBridge
 
     fake_ckpt = tmp_path / "ckpt.pt"
     fake_ckpt.write_bytes(b"ckpt")
@@ -563,32 +562,24 @@ def test_serve_native_checkpoint_vision_bridge_flags_and_sglang_fail_closed(tmp_
             "sglang",
             "--vision-bridge",
             str(fake_bridge),
+            "--vl-base",
+            str(tmp_path),
+            "--device",
+            "cpu",
         ]
     )
-    with pytest.raises(ValueError, match="SGLang multimodal vision bridge forwarding is not yet wired"):
-        snc.load_vision_bridge_for_args(sglang_args)
+    recorded = {}
 
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(repo / "scripts" / "neuralese_data" / "serve_native_checkpoint.py"),
-            "--checkpoint",
-            str(fake_ckpt),
-            "--checkpoint-sha256",
-            "0" * 64,
-            "--engine",
-            "sglang",
-            "--vision-bridge",
-            str(fake_bridge),
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=30,
-    )
-    assert proc.returncode == 2
-    assert "SGLang multimodal vision bridge forwarding is not yet wired" in proc.stderr
+    def _fake_from_vl_pretrained(**kwargs):
+        recorded.update(kwargs)
+        return SimpleNamespace(visual_lora_rank=4)
+
+    monkeypatch.setattr(Lfm3VisionBridge, "from_vl_pretrained", staticmethod(_fake_from_vl_pretrained))
+    loaded = snc.load_vision_bridge_for_args(sglang_args, expected_policy_sha256="0" * 64)
+    assert loaded.visual_lora_rank == 4
+    assert recorded["bridge_checkpoint"] == fake_bridge.resolve()
+    assert recorded["vl_model_path"] == str(tmp_path)
+    assert recorded["device"] == "cpu"
 
 
 def test_engine_visual_gated_lora_strict_multimodal_activation_batched_isolation_and_bit_exact_text(tmp_path):
