@@ -63,14 +63,24 @@ from natlang_neuralese.distill.tinker_topk import (  # noqa: E402
 from natlang_neuralese.rl import curriculum as rl_curriculum  # noqa: E402
 from natlang_neuralese.rl import hindsight as rl_hindsight  # noqa: E402
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
+    COLLECTION_STEERING_OPEN,
     DEFAULT_RUBRIC_MIX,
     RubricScore,
     TrajectoryRecorder,
     apply_tinker_reward_shaping,
     classify_task_rubric,
+    extract_control_metadata_from_messages,
     extract_idiomatic_signals,
+    format_control_metadata_tag,
+    inject_conditioning_into_messages,
+    is_multifile_or_long_context_task,
+    normalize_delegation_mode,
+    normalize_effort_level,
     parse_rubric_mix,
     score_episode_by_rubric,
+    select_conditioning_regime,
+    strip_collection_steering_from_messages,
+    strip_collection_steering_from_rollout,
 )
 from score_decision_teacher import (  # noqa: E402
     TINKER_FREE_MODEL,
@@ -1676,6 +1686,33 @@ class TinkerSamplingProxy:
             if rubric_kind is not None:
                 cfg['rubric_kind'] = str(rubric_kind)
 
+    def set_episode_conditioning(
+        self,
+        episode_key: str,
+        *,
+        effort: str = 'medium',
+        delegation: str = 'balanced',
+        include_collection_steering: bool = True,
+        is_multifile_or_long_context: bool = False,
+    ) -> str:
+        """Configure clean ``[effort=..., delegation=...]`` conditioning + optional collection-only steering prompt.
+
+        Per INTELLECT-4, when ``include_collection_steering=True`` the steering guidance is injected ONLY during
+        rollout collection and stripped before RL training / archiving, keeping ONLY the clean system metadata
+        control tag ``[effort=..., delegation=...]`` in ``prompt_ids`` and recorded ``messages``.
+        """
+        tag = format_control_metadata_tag(effort=effort, delegation=delegation)
+        eff_norm = normalize_effort_level(effort) or 'medium'
+        del_norm = normalize_delegation_mode(delegation) or 'balanced'
+        with self._lock:
+            cfg = self._episode_configs.setdefault(episode_key, {})
+            cfg['conditioning_effort'] = eff_norm
+            cfg['conditioning_delegation'] = del_norm
+            cfg['conditioning_control_tag'] = tag
+            cfg['include_collection_steering'] = bool(include_collection_steering)
+            cfg['conditioning_multifile'] = bool(is_multifile_or_long_context)
+        return tag
+
     def pop_captures(self, episode_key: str) -> list[dict[str, Any]]:
         inkling_turns, _worker_turns = self.pop_episode_captures(episode_key)
         return inkling_turns
@@ -2084,16 +2121,47 @@ class TinkerSamplingProxy:
             episode_salt=str(ep_cfg.get('seed_salt') or '') or None,
         )
 
-        student_messages, stripped_inbound = strip_privileged_hindsight_from_messages(messages)
+        student_messages, stripped_inbound_hindsight = strip_privileged_hindsight_from_messages(messages)
+        student_messages, stripped_inbound_steering = strip_collection_steering_from_messages(student_messages)
+        stripped_inbound = stripped_inbound_hindsight + stripped_inbound_steering
+
+        cond_effort = normalize_effort_level(ep_cfg.get('conditioning_effort'))
+        cond_deleg = normalize_delegation_mode(ep_cfg.get('conditioning_delegation'))
+        cond_tag: str | None = None
+        steering_injected = False
+        if cond_effort is not None and cond_deleg is not None and inv_role == 'root':
+            cond_tag = format_control_metadata_tag(effort=cond_effort, delegation=cond_deleg)
+            clean_messages = inject_conditioning_into_messages(
+                student_messages,
+                effort=cond_effort,
+                delegation=cond_deleg,
+                include_collection_steering=False,
+                is_multifile_or_long_context=bool(ep_cfg.get('conditioning_multifile', False)),
+            )
+            if bool(ep_cfg.get('include_collection_steering', False)):
+                steering_injected = True
+                collection_base_messages = inject_conditioning_into_messages(
+                    student_messages,
+                    effort=cond_effort,
+                    delegation=cond_deleg,
+                    include_collection_steering=True,
+                    is_multifile_or_long_context=bool(ep_cfg.get('conditioning_multifile', False)),
+                )
+            else:
+                collection_base_messages = clean_messages
+        else:
+            clean_messages = student_messages if stripped_inbound else messages
+            collection_base_messages = clean_messages
+
         hindsight_block = str(ep_cfg.get('hindsight_block') or '').strip()
         inject_hindsight = bool(
             hindsight_block
-            and _should_inject_privileged_hindsight(body, student_messages, ep_cfg)
+            and _should_inject_privileged_hindsight(body, clean_messages, ep_cfg)
         )
         if inject_hindsight:
-            model_messages = inject_privileged_hindsight_into_messages(student_messages, hindsight_block)
+            model_messages = inject_privileged_hindsight_into_messages(collection_base_messages, hindsight_block)
         else:
-            model_messages = student_messages if stripped_inbound else messages
+            model_messages = collection_base_messages
 
         mi, prompt_ids, parser = render_oai_request_to_inkling(model_messages, tools, self.renderer)
         if len(prompt_ids) > self.max_prompt_tokens:
@@ -2174,21 +2242,39 @@ class TinkerSamplingProxy:
             finish_reason = 'tool_calls' if assistant_msg.get('tool_calls') else (
                 native_stop if native_stop in ('length', 'stop') else 'stop'
             )
-        recorded_messages = student_messages if (inject_hindsight or stripped_inbound) else messages
+        recorded_messages = clean_messages
+        clean_prompt_ids: list[int] | None = None
+        if steering_injected or inject_hindsight:
+            _, clean_prompt_ids, _ = render_oai_request_to_inkling(clean_messages, tools, self.renderer)
+        # Per INTELLECT-4, collection-only steering is stripped from RL training prompt_ids while keeping ONLY
+        # the clean [effort=..., delegation=...] metadata control tag (privileged hindsight remains excluded from RL).
+        eff_prompt_ids = (
+            clean_prompt_ids
+            if (steering_injected and not inject_hindsight and clean_prompt_ids)
+            else prompt_ids
+        )
         turn_rec = {
             'turn_index': turn_index,
             'actor_role': 'inkling',
             'invocation_role': inv_role,
-            'prompt_ids': prompt_ids,
+            'prompt_ids': eff_prompt_ids,
             'completion_ids': comp_tokens,
             'sampling_logprobs': comp_logprobs,
-            'prompt_tokens': len(prompt_ids),
+            'prompt_tokens': len(eff_prompt_ids),
             'completion_tokens': len(comp_tokens),
             'messages': recorded_messages,
             'tools': tools,
             'assistant_message': assistant_msg,
             'truncated': finish_reason == 'length',
         }
+        if cond_tag is not None:
+            turn_rec['control_tag'] = cond_tag
+            turn_rec['effort_level'] = cond_effort
+            turn_rec['delegation_mode'] = cond_deleg
+        if steering_injected and clean_prompt_ids:
+            turn_rec['collection_steering_stripped'] = True
+            turn_rec['clean_prompt_ids'] = clean_prompt_ids
+            turn_rec['collection_prompt_ids'] = prompt_ids
         if packed_topk_sample is not None:
             turn_rec['topk_sample_logprobs'] = packed_topk_sample
         req_phase = str(body.get('x_natlang_phase') or '').strip().lower()
@@ -2198,8 +2284,7 @@ class TinkerSamplingProxy:
             turn_rec['phase'] = req_phase
         if inject_hindsight:
             turn_rec['privileged_hindsight_injected'] = True
-            _, student_prompt_ids, _ = render_oai_request_to_inkling(student_messages, tools, self.renderer)
-            turn_rec['student_prompt_ids'] = student_prompt_ids
+            turn_rec['student_prompt_ids'] = clean_prompt_ids if clean_prompt_ids else prompt_ids
         turn_rec.update(_executor_tags(body))
         decision_meta = extract_decision_turn_metadata(recorded_messages, tools, assistant_msg, scored=False)
         if decision_meta is not None:
@@ -2230,8 +2315,8 @@ class TinkerSamplingProxy:
             capture_payload: dict[str, Any] = {
                 'schema': 'natlang.tinker-rl-capture/v1',
                 'model': model_label,
-                'prompt': [{'kind': 'tokens', 'token_ids': prompt_ids}],
-                'prompt_ids': prompt_ids,
+                'prompt': [{'kind': 'tokens', 'token_ids': eff_prompt_ids}],
+                'prompt_ids': eff_prompt_ids,
                 'completion_ids': comp_tokens,
                 'sampling_logprobs': comp_logprobs,
                 'samples': [
@@ -2239,6 +2324,13 @@ class TinkerSamplingProxy:
                     for tok, lp in zip(comp_tokens, comp_logprobs)
                 ],
             }
+            if cond_tag is not None:
+                capture_payload['control_tag'] = cond_tag
+                capture_payload['effort_level'] = cond_effort
+                capture_payload['delegation_mode'] = cond_deleg
+            if steering_injected and clean_prompt_ids:
+                capture_payload['collection_steering_stripped'] = True
+                capture_payload['clean_prompt_ids'] = clean_prompt_ids
             if inject_hindsight:
                 capture_payload['privileged_hindsight_injected'] = True
                 capture_payload['student_prompt_ids'] = turn_rec['student_prompt_ids']
@@ -2724,6 +2816,30 @@ def load_evolve_tasks(
 
     random.Random(int(seed)).shuffle(rows)
     return rows
+
+
+def validate_rubric_mix_buckets(
+    rubric_mix: Mapping[str, float],
+    buckets: Mapping[str, Sequence[Any]],
+    *,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Validate that every positive-weight rubric in ``rubric_mix`` has a non-empty task bucket."""
+    req = {str(k): float(w) for k, w in rubric_mix.items() if float(w) > 0.0}
+    missing = sorted(k for k in req if not buckets.get(k))
+    sizes = {k: len(buckets.get(k) or ()) for k in sorted(req)}
+    report = {
+        'requested_mix': req,
+        'missing_buckets': missing,
+        'bucket_sizes': sizes,
+        'ready': len(missing) == 0,
+    }
+    if strict and missing:
+        raise ValueError(
+            f'Requested rubric_mix has empty/missing task bucket(s): {missing}; '
+            f'bucket_sizes={sizes}'
+        )
+    return report
 
 
 def partition_tasks_by_rubric(
@@ -5135,6 +5251,10 @@ def extract_evolve_exact_id_turns(
                 or _messages_have_privileged_hindsight(raw_prompt_msgs)
             )
             prompt_msgs, _ = strip_privileged_hindsight_from_messages(raw_prompt_msgs)
+            prompt_msgs, _ = strip_collection_steering_from_messages(prompt_msgs)
+            raw_clean_p = sampling.get('clean_prompt_ids') if isinstance(sampling, Mapping) else None
+            if isinstance(raw_clean_p, list) and raw_clean_p:
+                p_ids = [int(x) for x in raw_clean_p]
             raw_student_p = sampling.get('student_prompt_ids') if isinstance(sampling, Mapping) else None
             student_p_ids = (
                 [int(x) for x in raw_student_p]
@@ -5225,7 +5345,8 @@ def extract_evolve_exact_id_turns(
                 or _messages_have_privileged_hindsight(raw_msgs)
             )
             clean_msgs, _ = strip_privileged_hindsight_from_messages(raw_msgs)
-            p_ids = pt.get('prompt_ids') or []
+            clean_msgs, _ = strip_collection_steering_from_messages(clean_msgs)
+            p_ids = pt.get('clean_prompt_ids') or pt.get('prompt_ids') or []
             raw_student_p = pt.get('student_prompt_ids')
             student_p_ids = (
                 [int(x) for x in raw_student_p]
@@ -5456,6 +5577,8 @@ def run_evolve_swe_group(
     max_model_requests: int = 30,
     inkling_token_budget: int = 12000,
     hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
+    effort_delegation_conditioning: str = 'delegation',
+    collection_steering_ratio: float = 0.75,
     node_bin: str = 'node',
     evolve_cli_path: str | os.PathLike[str] | None = None,
     subprocess_run_fn: Callable[..., Any] = subprocess.run,
@@ -5571,6 +5694,24 @@ def run_evolve_swe_group(
 
     eff_temp = max(0.05, float(temperature))
 
+    ev_cond_scope = str(effort_delegation_conditioning or 'delegation').strip().lower()
+    ev_explicit_cond = (
+        normalize_effort_level(task_row.get('effort') or task_row.get('effort_level')) is not None
+        or normalize_delegation_mode(task_row.get('delegation') or task_row.get('delegation_mode')) is not None
+    )
+    ev_proxy_supports_cond = hasattr(proxy, 'set_episode_conditioning')
+    ev_conditioning_regime: dict[str, Any] | None = (
+        select_conditioning_regime(
+            task_row,
+            rubric_kind=eff_rubric,
+            group_id=group_id,
+            seed=int(step),
+            collection_steering_ratio=float(collection_steering_ratio),
+        )
+        if (ev_cond_scope != 'off' and (ev_proxy_supports_cond or ev_explicit_cond) and (ev_cond_scope == 'all' or ev_explicit_cond))
+        else None
+    )
+
     def _run_attempt(sample_idx: int) -> dict[str, Any]:
         ekey = f'evolve-s{sample_idx:02d}'
         ep_key = f'{group_id}_{ekey}'
@@ -5597,6 +5738,14 @@ def run_evolve_swe_group(
             delegate_children=bool(getattr(proxy, 'worker_endpoint', None)),
             explicit_child_only=True,
         )
+        if ev_conditioning_regime is not None and ev_proxy_supports_cond:
+            proxy.set_episode_conditioning(
+                ep_key,
+                effort=ev_conditioning_regime['effort'],
+                delegation=ev_conditioning_regime['delegation'],
+                include_collection_steering=bool(ev_conditioning_regime['include_collection_steering']),
+                is_multifile_or_long_context=bool(ev_conditioning_regime['is_multifile_or_long_context']),
+            )
         if hindsight_hints and hasattr(proxy, 'set_episode_hindsight_hints'):
             proxy.set_episode_hindsight_hints(
                 ep_key,
@@ -6028,6 +6177,13 @@ def run_evolve_swe_group(
             'provenance': provenance,
             'turns': rec_turns,
         }
+        if ev_conditioning_regime is not None:
+            ep_record['effort_level'] = ev_conditioning_regime['effort']
+            ep_record['delegation_mode'] = ev_conditioning_regime['delegation']
+            ep_record['control_tag'] = ev_conditioning_regime['control_tag']
+            ep_record['collection_steering_stripped'] = any(
+                bool(t.get('collection_steering_stripped')) for t in proxy_turns
+            )
         episodes_out.append(ep_record)
 
         # Split evolve_architect turn credit cleanly by phase so failed initial attempts NEVER earn
@@ -6514,6 +6670,8 @@ def run_task_group(
     verified_kb_out: Path | None = None,
     excluded: frozenset[str] = frozenset(),
     hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
+    effort_delegation_conditioning: str = 'delegation',
+    collection_steering_ratio: float = 0.75,
     evolve_cli_path: str | os.PathLike[str] | None = None,
     evolve_subprocess_fn: Callable[..., Any] = subprocess.run,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -6554,6 +6712,8 @@ def run_task_group(
             max_model_requests=max_model_requests,
             inkling_token_budget=int(inkling_token_budget),
             hindsight_hints=hindsight_hints,
+            effort_delegation_conditioning=effort_delegation_conditioning,
+            collection_steering_ratio=collection_steering_ratio,
             evolve_cli_path=evolve_cli_path,
             subprocess_run_fn=evolve_subprocess_fn,
         )
@@ -6637,9 +6797,44 @@ def run_task_group(
         prepare_memetic_group(memetic_spec_path, case_seconds=int(case_seconds), env=sub_env)
     req_retries = 0 if float(getattr(proxy, 'sample_timeout_s', 0.0) or 0.0) > 0.0 else 2
 
+    cond_scope = str(effort_delegation_conditioning or 'delegation').strip().lower()
+    explicit_task_cond = (
+        normalize_effort_level(task_row.get('effort') or task_row.get('effort_level')) is not None
+        or normalize_delegation_mode(task_row.get('delegation') or task_row.get('delegation_mode')) is not None
+    )
+    proxy_supports_cond = hasattr(proxy, 'set_episode_conditioning')
+    should_condition = (
+        cond_scope != 'off'
+        and (proxy_supports_cond or explicit_task_cond)
+        and (
+            cond_scope == 'all'
+            or rubric_kind == 'delegation_steering'
+            or explicit_task_cond
+        )
+    )
+    conditioning_regime: dict[str, Any] | None = (
+        select_conditioning_regime(
+            task_row,
+            rubric_kind=rubric_kind,
+            group_id=group_id,
+            seed=int(seed_base),
+            collection_steering_ratio=float(collection_steering_ratio),
+        )
+        if should_condition
+        else None
+    )
+
     def _run_one(entry: dict[str, Any]) -> tuple[str, int]:
         ep_key = f"{group_id}_{entry['key']}"
         proxy.configure_episode(ep_key, delegate_children=delegate_children)
+        if conditioning_regime is not None and proxy_supports_cond:
+            proxy.set_episode_conditioning(
+                ep_key,
+                effort=conditioning_regime['effort'],
+                delegation=conditioning_regime['delegation'],
+                include_collection_steering=bool(conditioning_regime['include_collection_steering']),
+                is_multifile_or_long_context=bool(conditioning_regime['is_multifile_or_long_context']),
+            )
         if hindsight_hints and hasattr(proxy, 'set_episode_hindsight_hints'):
             proxy.set_episode_hindsight_hints(
                 ep_key,
@@ -6714,7 +6909,7 @@ def run_task_group(
         rec_turns = [
             {
                 **_executor_tags(t),
-                'messages': t['messages'],
+                'messages': strip_collection_steering_from_messages(list(t.get('messages') or ()))[0],
                 'tools': t.get('tools'),
                 'target': t['assistant_message'],
                 'prompt_tokens': int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())),
@@ -6722,6 +6917,8 @@ def run_task_group(
                 'actor_role': str(t.get('actor_role') or 'inkling'),
                 'invocation_role': str(t.get('invocation_role') or 'root'),
                 'truncated': bool(t.get('truncated')),
+                **({'control_tag': str(t['control_tag'])} if t.get('control_tag') else {}),
+                **({'collection_steering_stripped': True} if t.get('collection_steering_stripped') else {}),
                 **({'student_prompt_ids': list(t['student_prompt_ids'])} if isinstance(t.get('student_prompt_ids'), list) and t.get('student_prompt_ids') else {}),
                 **({'decision': dict(t['decision'])} if isinstance(t.get('decision'), Mapping) else {}),
                 **({'is_decision_score': True} if t.get('is_decision_score') else {}),
@@ -6797,6 +6994,17 @@ def run_task_group(
             worker_tokens=eff_worker_tokens,
             worker_calls_succeeded=w_succ,
             worker_calls_total=w_total,
+            effort_level=(conditioning_regime['effort'] if conditioning_regime is not None else None),
+            delegation_mode=(conditioning_regime['delegation'] if conditioning_regime is not None else None),
+            ask_batch_calls=int(idiomatic_sig.ask_batch_calls),
+            spawn_inspector_calls=int(idiomatic_sig.spawn_inspector_calls),
+            child_invocations=int(idiomatic_sig.child_invocations),
+            repeated_actions=int(idiomatic_sig.repeated_actions),
+            is_multifile_or_long_context=(
+                bool(conditioning_regime['is_multifile_or_long_context'])
+                if conditioning_regime is not None
+                else is_multifile_or_long_context_task(task_row)
+            ),
             confirmation_result=confirm_res,
             program_chars=prog_chars,
             char_budget=int(authoring_char_budget),
@@ -6832,9 +7040,19 @@ def run_task_group(
             'worker_completion_tokens': eff_worker_tokens,
             'total_tokens': total_prompt_toks + total_comp_toks,
             'repeated_actions': int(idiomatic_sig.repeated_actions),
+            'ask_batch_calls': int(idiomatic_sig.ask_batch_calls),
+            'spawn_inspector_calls': int(idiomatic_sig.spawn_inspector_calls),
             'idiomatic_signals': idiomatic_sig.to_dict(),
             'turns': rec_turns,
         }
+        if conditioning_regime is not None:
+            ep_record['effort_level'] = conditioning_regime['effort']
+            ep_record['delegation_mode'] = conditioning_regime['delegation']
+            ep_record['control_tag'] = conditioning_regime['control_tag']
+            ep_record['collection_steering_stripped'] = any(
+                bool(t.get('collection_steering_stripped')) for t in inkling_turns
+            )
+            ep_record['is_multifile_or_long_context'] = bool(conditioning_regime['is_multifile_or_long_context'])
         if confirm_res is not None:
             ep_record['confirmation_result'] = confirm_res
         episodes_out.append(ep_record)
@@ -6863,13 +7081,23 @@ def run_task_group(
         }
         # Only Inkling sampled turns enter Tinker's GRPO batch (worker LFM3, scored-only decision turns,
         # and privileged-hindsight turns have no on-policy student Tinker logprobs).
+        # Note: joint executor case-splitting applies ONLY when separate student_train case_outcomes exist
+        # (program_authoring confirmation split); single-model delegation_steering keeps root + child Inkling
+        # turns together under the episode oracle so askBatch/spawnInspector subcalls are never silently dropped!
+        has_joint_executor_split = bool(
+            joint_selfplay_ratio > 0
+            and is_joint_selfplay
+            and (
+                rubric_kind == 'program_authoring'
+                or bool(case_outcomes_map)
+            )
+        )
         for t in inkling_turns:
             if t.get('is_decision_score') or t.get('privileged_hindsight_injected') or not t.get('completion_ids'):
                 continue
             j_role = (
                 ('executor' if (t.get('invocation_role') == 'child' or t.get('executor_case_id') is not None) else 'supervisor')
-                if joint_selfplay_ratio > 0 and is_joint_selfplay
-                and rubric_kind in ('program_authoring', 'delegation_steering')
+                if has_joint_executor_split
                 else None
             )
             if j_role == 'executor':
@@ -6884,6 +7112,11 @@ def run_task_group(
                 case_outcomes=case_outcomes_map,
                 app_compiled=app_compiled_ok,
             )
+            train_prompt_ids = (
+                list(t['clean_prompt_ids'])
+                if isinstance(t.get('clean_prompt_ids'), list) and t.get('clean_prompt_ids')
+                else t['prompt_ids']
+            )
             grpo_turns.append({
                 'task_id': task_id,
                 'source_groups': source_groups,
@@ -6893,7 +7126,7 @@ def run_task_group(
                 'reward_scope': reward_scope,
                 'executor_case_id': exec_cid,
                 'rubric_kind': rubric_score.family,
-                'prompt_ids': t['prompt_ids'],
+                'prompt_ids': train_prompt_ids,
                 'completion_ids': t['completion_ids'],
                 'sampling_logprobs': t['sampling_logprobs'],
                 'reward': float(turn_reward),
@@ -6901,6 +7134,10 @@ def run_task_group(
                 'timed_out': (bool(case_outcomes_map[exec_cid].get('timed_out'))
                               if reward_scope == 'executor_case' else bool(rubric_score.timed_out)),
                 'truncated': exec_cid in truncated_cases if reward_scope == 'executor_case' else any_trunc,
+                **({'control_tag': str(t['control_tag'])} if t.get('control_tag') else {}),
+                **({'effort_level': str(t['effort_level'])} if t.get('effort_level') else {}),
+                **({'delegation_mode': str(t['delegation_mode'])} if t.get('delegation_mode') else {}),
+                **({'collection_steering_stripped': True} if t.get('collection_steering_stripped') else {}),
             })
 
     # Apply pass-only concise & idiomatic Natlang shaping and budget-exhaustion penalty at group level, then sync back into grpo_turns.
@@ -7157,6 +7394,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--max-backfill-tasks', type=int, default=None,
                    help='Hard cap on total tasks rolled out in a single step including DAPO spread backfill '
                         '(default: tasks_per_step + 4)')
+    p.add_argument('--effort-delegation-conditioning', choices=('delegation', 'all', 'off'), default='delegation',
+                   help='INTELLECT-4 style [effort=..., delegation=...] conditioning scope: "delegation" '
+                        '(default, conditions delegation_steering groups), "all" (every rubric), or "off"')
+    p.add_argument('--collection-steering-ratio', type=float, default=0.75,
+                   help='Fraction [0..1] of conditioned groups that inject a collection-only steering prompt '
+                        'stripped before RL training while keeping only [effort=..., delegation=...] (default 0.75; 0 opts out)')
 
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = p.parse_args(argv)
@@ -7196,6 +7439,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--min-spread-groups must be >= 0')
     if getattr(args, 'max_backfill_tasks', None) is not None and int(args.max_backfill_tasks) < 1:
         p.error('--max-backfill-tasks must be >= 1')
+    if not math.isfinite(float(args.collection_steering_ratio)) or not (0.0 <= float(args.collection_steering_ratio) <= 1.0):
+        p.error('--collection-steering-ratio must be finite and in [0, 1]')
     try:
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
     except ValueError as exc:
@@ -7700,7 +7945,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 for tid, cnt in scheduler.consecutive_all_pass.items():
                     if cnt >= scheduler.retire_saturated_after:
                         scheduler.retired_saturated_tasks.add(tid)
-    missing_buckets = sorted(k for k, w in rubric_mix.items() if float(w) > 0.0 and not buckets.get(k))
+    mix_readiness = validate_rubric_mix_buckets(rubric_mix, buckets, strict=False)
+    missing_buckets = list(mix_readiness['missing_buckets'])
     local_native_server: LocalNativeStateServer | None = None
     proxy: TinkerSamplingProxy | None = None
     sc: Any = None
@@ -8078,6 +8324,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     verified_kb_out=(work / 'evolved-kb' / 'verified_admitted_kb.jsonl'),
                     excluded=excluded,
                     hindsight_hints=task_hindsight_hints,
+                    effort_delegation_conditioning=str(getattr(args, 'effort_delegation_conditioning', 'delegation')),
+                    collection_steering_ratio=float(getattr(args, 'collection_steering_ratio', 0.75)),
                 )
 
             task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
@@ -8170,6 +8418,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     meta['counterfactual_details'] = ep['counterfactual_details']
                 if ep.get('librarian_action') is not None:
                     meta['librarian_action'] = ep['librarian_action']
+                if ep.get('control_tag') is not None:
+                    meta['control_tag'] = ep['control_tag']
+                    meta['effort_level'] = ep.get('effort_level')
+                    meta['delegation_mode'] = ep.get('delegation_mode')
+                    meta['collection_steering_stripped'] = bool(ep.get('collection_steering_stripped', False))
+                    meta['ask_batch_calls'] = int(ep.get('ask_batch_calls') or 0)
+                    meta['spawn_inspector_calls'] = int(ep.get('spawn_inspector_calls') or 0)
                 if ep.get('rubric_kind') in ('evolve_swe', 'evolve_architect'):
                     meta['evolve_domain'] = ep.get('evolve_domain')
                     meta['evolve_image'] = ep.get('evolve_image')

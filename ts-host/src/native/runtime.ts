@@ -486,6 +486,14 @@ reading it through, and rather than repeating work.`,
 Matches case-insensitively across callable names, parameter and return types, types.ts aliases, descriptions/doc comments,
 and service declarations, ranked by relevance. Call read_code(match.name) to inspect any result in full.
 Available in eval whenever the call's scope has a codebase.`,
+  askBatch: `askBatch(prompts, options?): run bounded-concurrency parallel sub-queries in isolated child contexts, preserving order.
+  const answers = await askBatch(items, { concurrency: 4, instruction: "Summarize in one line." });
+Options: { concurrency?: number, instruction?: string | Neuralese<string>, representation?: "auto" | "text" | "crisp" | "neuralese" }.
+On a Neuralese-capable runtime, representation defaults to "auto" (returning live Neuralese<string> handles that pass untouched into downstream calls, or unpack with await read(v)); pass { representation: "text" } for plain strings.`,
+  compressOutput: `compressOutput(input, query?, options?): compress a large text output, handle, or Neuralese value for query.
+  const compact = await compressOutput(bigLog, "extract failing test names and stack traces");
+On a Neuralese-capable runtime with native compaction, runs the native learned compact-value operator and returns a live Neuralese<string> state (or unpacked plain text when { representation: "text" }). On text-only runtimes or with { mode: "nl" }, runs lossless chunked map-reduce compression (>24 KB) so nothing is dropped from the middle.
+Options: { mode?: "auto" | "native" | "nl", representation?: "auto" | "text" | "crisp" | "neuralese", tool?: string, resolveHandle?: (id: string) => string | undefined, chunkChars?: number, concurrency?: number }.`,
 };
 
 function rejected(error: Reject): NativeResult {
@@ -2620,7 +2628,7 @@ export class NativeSession {
   private notATool(name: string, args: Record<string, unknown>): { path: string; code: string; text?: string; expected?: string } {
     const root = name.split('.')[0]!;
     const hasCodebase = Object.keys(this.lam.codebase).length > 0;
-    const builtins = ['transcript', 'nl', 'iterateOn', 'decide', 'read', 'refine', 'assume', 'NatlangContext', 'imageFromBytes', 'NatlangImage', ...(hasCodebase ? ['search_code'] : []),
+    const builtins = ['transcript', 'nl', 'iterateOn', 'askBatch', 'compressOutput', 'decide', 'read', 'refine', 'assume', 'NatlangContext', 'imageFromBytes', 'NatlangImage', ...(hasCodebase ? ['search_code'] : []),
       ...this.stdCombinators()];
     const inputs = this.lam.type.kind === 'lambda' ? this.lam.type.params.fields.map(field => field.name) : [];
     const scope = new Set([...builtins, ...inputs, ...Object.keys(this.lam.captures ?? {}), ...Object.keys(this.lam.let),
@@ -2667,7 +2675,7 @@ export class NativeSession {
       ...Object.keys(this.availableServices())])];
     const builtIns = [
       ...(canGenerateNl(this.runtime.frame) ? ['nl'] : []),
-      'read', 'iterateOn', 'decide', 'refine', 'assume', 'transcript', 'NatlangContext',
+      'read', 'iterateOn', 'askBatch', 'compressOutput', 'decide', 'refine', 'assume', 'transcript', 'NatlangContext',
       ...(Object.keys(this.lam.codebase).length > 0 ? ['search_code'] : []),
     ];
     const builtInList = `${builtIns.slice(0, -1).join(', ')} and ${builtIns.at(-1)}`;
@@ -3238,6 +3246,11 @@ export class NativeSession {
     if (imageFromBytesBinding) opaqueNames.push('imageFromBytes');
     const natlangImageBinding = refinementBinding('NatlangImage');
     if (natlangImageBinding) opaqueNames.push('NatlangImage');
+    // askBatch / compressOutput: first-class context helpers (bounded parallel fan-out & native/map-reduce output compaction).
+    const askBatchBinding = refinementBinding('askBatch');
+    if (askBatchBinding) opaqueNames.push('askBatch');
+    const compressOutputBinding = refinementBinding('compressOutput');
+    if (compressOutputBinding) opaqueNames.push('compressOutput');
     // transcript: this call's earlier tool calls and their outputs, read-only, unless the name is taken (an input, a
     // local, a function of the call's folder, a service or a capture: theirs wins, as for read_code and decide).
     const transcriptBinding = !taken('transcript');
@@ -3384,6 +3397,16 @@ export class NativeSession {
       NatlangContext: evalContextValue(),
       imageFromBytes: (bytes: Uint8Array | ArrayBuffer, mimeType?: string) => imageFromBytes(bytes, mimeType),
       NatlangImage,
+      askBatch: (prompts: readonly unknown[], options?: unknown) => {
+        const frame = currentFrame() ?? this.runtime.frame!;
+        return import('../runtime/context-helpers.js').then(module =>
+          runInFrame(frame, () => module.askBatch(prompts, options as never)));
+      },
+      compressOutput: (input: unknown, query?: unknown, options?: unknown) => {
+        const frame = currentFrame() ?? this.runtime.frame!;
+        return import('../runtime/context-helpers.js').then(module =>
+          runInFrame(frame, () => module.compressOutput(input, query, options as never)));
+      },
       assume: (value: unknown, predicate: string | readonly string[]) => {
         const raw = Array.isArray(predicate) ? predicate : [predicate];
         const texts = raw.map(item => typeof item === 'string' ? item.replace(/\s+/g, ' ').trim() : '');
@@ -3441,6 +3464,8 @@ export class NativeSession {
       ...(contextBinding ? ['const NatlangContext = __live.NatlangContext;'] : []),
       ...(imageFromBytesBinding ? ['const imageFromBytes = __live.imageFromBytes;'] : []),
       ...(natlangImageBinding ? ['const NatlangImage = __live.NatlangImage;'] : []),
+      ...(askBatchBinding ? ['const askBatch = (prompts: readonly any[], options?: any) => __live.askBatch(prompts, options);'] : []),
+      ...(compressOutputBinding ? ['const compressOutput = (input: any, query?: any, options?: any) => __live.compressOutput(input, query, options);'] : []),
       ...(assumeBinding ? ['const assume = (value: any, predicate: string | string[]) => __live.assume(value, predicate);'] : []),
       ...(decideBinding ? ['const decide = (fn: any, ...args: any[]) => __live.decide(fn, args);'] : []),
       ...stdNames.map(name => `const ${name} = __live.std.${name};`),

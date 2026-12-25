@@ -34,6 +34,13 @@ import { prepareFusion } from '../fusion/prepare.js';
 import { parseFusionSettings, type FusionSettings } from '../fusion/settings.js';
 import { iterateOn } from '../runtime/iterate.js';
 import {
+  askBatch as runtimeAskBatch,
+  compressOutput as runtimeCompressOutput,
+  ensureNativeCompactionCapture,
+  type AskBatchOptions,
+  type CompressOutputOptions,
+} from '../runtime/context-helpers.js';
+import {
   parseDurableSupportStoreEnv,
   recordDelayedOutcome,
   recordVerifiedJitSupport,
@@ -428,36 +435,6 @@ export function resolveAutoWeightsPath(
   return undefined;
 }
 
-function ensureNativeCompactionCapture(
-  neuralese: NatlangRuntimeOptions['neuralese'],
-  driver: unknown,
-): NatlangRuntimeOptions['neuralese'] {
-  if (!neuralese || neuralese.capture || !neuralese.port || !supportsNeuralese(driver)) {
-    return neuralese;
-  }
-  const port = neuralese.port;
-  return {
-    ...neuralese,
-    capture: async (call, options) => {
-      const spanText = call.select ?? call.write ?? call.text ?? '';
-      return port.write(spanText, {
-        type: options?.type ?? 'Neuralese<string>',
-        context: {
-          messages: call.messages,
-          tools: call.tools,
-          ...(call.prompt ? { prompt: call.prompt } : {}),
-          ...(call.promptSegments ? { promptSegments: call.promptSegments } : {}),
-          ...(call.reply ? { reply: call.reply } : {}),
-          ...(call.text !== undefined ? { text: call.text } : {}),
-          ...(call.reasoning !== undefined ? { reasoning: call.reasoning } : {}),
-          ...(call.chat_template_kwargs ? { chat_template_kwargs: call.chat_template_kwargs } : {}),
-        },
-        producer: { kind: 'capture' },
-      });
-    },
-  };
-}
-
 const DEFAULT_EVOLVE_MAX_TURN_TOKENS = 8192;
 
 async function acquireRuntime(
@@ -807,33 +784,9 @@ returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: 
 ---
 Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) or \`eval\` (which binds \`sh\`, \`read\`, \`write\`, \`ls\`, \`env\`, \`milestones\`, \`askBatch\`, \`spawnInspector\`, \`compressOutput\`, \`readSkill\`, \`iterateOn\`, inline \`nl\` calls, and every mounted helper in \`mountedProcedures\`).
 
-1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are windowed and saved to handles you can inspect in \`eval\` via \`env.sliceOutput(handle, start, len)\`, \`env.searchOutput(handle, pattern)\`, or \`await compressOutput(handle, query)\`.
-2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel sub-queries with \`await askBatch(prompts, { concurrency, instruction })\` or \`await Promise.all(...)\`, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, iteratively refine complex drafts via \`await iterateOn(...)\`, and record checkpoints with \`milestones.record('name')\`. Native Neuralese handles can be passed directly between sub-calls or unpacked with \`await read(handle)\` when plain string manipulation is needed.
+1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are windowed and saved to handles you can inspect in \`eval\` via \`env.sliceOutput(handle, start, len)\` or \`env.searchOutput(handle, pattern)\`.
+2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel sub-queries with \`await Promise.all(...)\`, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, iteratively refine complex drafts via \`await iterateOn(...)\`, and record checkpoints with \`milestones.record('name')\`. Native Neuralese handles can be passed directly between sub-calls or unpacked with \`await read(handle)\` when plain string manipulation is needed.
 3. Follow \`mountedPlaybooks\` (when additional mounted skills are progressively disclosed, load any relevant playbook on demand inside \`eval\` with \`await readSkill("<name>")\`) and any injected Experience KB lessons, verify every created or edited artifact directly before finishing, and return a concise summary string (or \`{ summary }\`).
-`;
-
-const BATCH_QUERY_NL_SOURCE = `---
-description: Answer one focused sub-query concisely inside an isolated child context window or native Neuralese state.
-generic:
-  R: string | Neuralese<string>
-args:
-  prompt: string | Neuralese<string>
-  instruction: string | Neuralese<string>
-returns: R
----
-Follow \`instruction\` (when non-empty) and answer \`prompt\` concisely, accurately, and directly using only the provided facts. Do not pad or repeat the input.
-`;
-
-const COMPRESS_OUTPUT_NL_SOURCE = `---
-description: Compress a large tool output or file into a compact query-conditioned summary or native Neuralese state.
-generic:
-  R: string | Neuralese<string>
-args:
-  content: string | Neuralese<string>
-  query: string | Neuralese<string>
-returns: R
----
-Read \`content\` and compress everything relevant to \`query\` into a dense, faithful representation—preserving exact symbols, paths, error lines, numbers, and edge cases while omitting noise.
 `;
 
 const INSPECTOR_NL_SOURCE = `---
@@ -1413,14 +1366,6 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
     ];
 
-    const batchQueryFn = defineNatlang(BATCH_QUERY_NL_SOURCE, {
-      name: 'evolveBatchQuery',
-    });
-
-    const compressOutputFn = defineNatlang(COMPRESS_OUTPUT_NL_SOURCE, {
-      name: 'evolveCompressOutput',
-    });
-
     const inspectorFn = defineNatlang(INSPECTOR_NL_SOURCE, {
       name: 'evolveReadOnlyInspector',
     });
@@ -1464,33 +1409,25 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const askBatchHelper = async (
       prompts: readonly unknown[],
-      options?: { concurrency?: number; instruction?: unknown; representation?: 'auto' | 'crisp' | 'neuralese' },
-    ): Promise<unknown[]> => {
-      const list = Array.isArray(prompts) ? prompts.map((p) => (isNeuraleseRef(p) ? p : String(p ?? ''))) : [];
-      if (!list.length) return [];
-      const concurrency = Math.max(1, Math.min(8, Math.floor(Number(options?.concurrency) || 4)));
-      const instruction = isNeuraleseRef(options?.instruction) ? options!.instruction : String(options?.instruction ?? '');
-      const results = new Array<unknown>(list.length);
-      let cursor = 0;
-      let anyNeuralese = false;
-      let lastReprKind: 'crisp' | 'neuralese' = resolveSubagentRepresentation(options?.representation).repr.kind;
-      const worker = async (): Promise<void> => {
-        while (cursor < list.length) {
-          const i = cursor++;
-          const invoked = await invokeGenericSubagent(batchQueryFn, [list[i]!, instruction], options?.representation);
-          if (invoked.useNeuralese) anyNeuralese = true;
-          lastReprKind = invoked.repr.kind;
-          results[i] = invoked.useNeuralese ? invoked.value : String(invoked.value ?? '');
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, () => worker()));
-      actions.push({
-        tool: 'askBatch',
-        args: { count: list.length, concurrency, representation: anyNeuralese ? 'neuralese' : lastReprKind, neuralese: anyNeuralese },
-        ok: true,
+      options?: Omit<AskBatchOptions, 'onCall'> & { onCall?: AskBatchOptions['onCall'] },
+    ): Promise<unknown[]> =>
+      runtimeAskBatch(prompts, {
+        ...options,
+        onCall: (ev) => {
+          actions.push({
+            tool: 'askBatch',
+            args: {
+              count: ev.count,
+              concurrency: ev.concurrency,
+              representation: ev.representation,
+              neuralese: ev.neuralese,
+              ...(ev.error ? { error: ev.error } : {}),
+            },
+            ok: ev.ok,
+          });
+          options?.onCall?.(ev);
+        },
       });
-      return results;
-    };
 
     const spawnInspectorHelper = async (
       question: unknown,
@@ -1516,34 +1453,32 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const compressOutputHelper = async (
       handleOrText: unknown,
-      query: unknown,
-      options?: { representation?: 'auto' | 'crisp' | 'neuralese' },
-    ): Promise<unknown> => {
-      const queryArg = isNeuraleseRef(query) ? query : String(query ?? '');
-      let contentArg: unknown;
-      let rawChars = 0;
-      if (isNeuraleseRef(handleOrText)) {
-        contentArg = handleOrText;
-      } else {
-        const raw = offloadedOutputs.get(String(handleOrText)) ?? String(handleOrText ?? '');
-        if (!raw) return '';
-        rawChars = raw.length;
-        // Bound input per chunk so even multi-MB outputs compress cleanly without blowing sub-agent context.
-        contentArg = raw.length > 48_000 ? `${raw.slice(0, 28_000)}\n...\n${raw.slice(-18_000)}` : raw;
-      }
-      const invoked = await invokeGenericSubagent(compressOutputFn, [contentArg, queryArg], options?.representation);
-      actions.push({
-        tool: 'compressOutput',
-        args: {
-          chars: rawChars,
-          representation: invoked.repr.kind,
-          neuralese: invoked.useNeuralese,
-          query: isNeuraleseRef(query) ? `[${query.$neuralese.type}]` : String(query ?? '').slice(0, 100),
+      query?: unknown,
+      options?: Omit<CompressOutputOptions, 'resolveHandle' | 'onCall'> & {
+        resolveHandle?: CompressOutputOptions['resolveHandle'];
+        onCall?: CompressOutputOptions['onCall'];
+      },
+    ): Promise<unknown> =>
+      runtimeCompressOutput(handleOrText, query, {
+        ...options,
+        resolveHandle: options?.resolveHandle ?? ((key) => offloadedOutputs.get(key)),
+        onCall: (ev) => {
+          actions.push({
+            tool: 'compressOutput',
+            args: {
+              chars: ev.chars,
+              chunks: ev.chunks,
+              mode: ev.mode,
+              representation: ev.representation,
+              neuralese: ev.neuralese,
+              query: ev.query,
+              ...(ev.error ? { error: ev.error } : {}),
+            },
+            ok: ev.ok,
+          });
+          options?.onCall?.(ev);
         },
-        ok: true,
       });
-      return invoked.value;
-    };
 
     const skillDocuments: Record<string, string> = { ...(bundle.skillDisclosure?.documents ?? {}) };
     for (const pkg of bundle.mounted) {

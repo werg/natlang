@@ -17,6 +17,8 @@ Closes the train/test loop between `natlang evolve` trajectories and our differe
 from __future__ import annotations
 
 import argparse
+import glob
+import gzip
 import hashlib
 import json
 import os
@@ -43,6 +45,39 @@ for _p in (
 from ingest_evolve_tasks import load_held_exclusions  # noqa: E402
 from launch_evolve_local_adapted import auto_discover_adaptation_artifacts  # noqa: E402
 from natlang_neuralese.common.paths import root as logical_root  # noqa: E402
+
+
+def _open_jsonl_text(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8", errors="ignore", newline="\n")
+    return path.open("r", encoding="utf-8", errors="ignore", newline="\n")
+
+
+def _first_existing_jsonl(candidates: Sequence[Path]) -> Path | None:
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+        gz = cand.with_name(cand.name + ".gz")
+        if gz.is_file():
+            return gz
+    return None
+
+
+def _discover_run_dirs(run_dirs: Sequence[str | Path], runs_globs: Sequence[str] = ()) -> list[Path]:
+    discovered: list[Path] = []
+    seen: set[Path] = set()
+    for d in run_dirs:
+        p = Path(d).expanduser().resolve()
+        if p.is_dir() and p not in seen:
+            seen.add(p)
+            discovered.append(p)
+    for pattern in runs_globs:
+        for match in sorted(glob.glob(str(pattern), recursive=True)):
+            p = Path(match).resolve()
+            if p.is_dir() and p not in seen:
+                seen.add(p)
+                discovered.append(p)
+    return discovered
 
 
 def _load_extra_exclusions(paths: list[Path]) -> set[str]:
@@ -143,9 +178,13 @@ def export_evolve_posmem_splits(
     for rdir in run_dirs:
         exp_dir = rdir / "exports" if (rdir / "exports").is_dir() else rdir
         # 1. KB curation episodes first so we can link consumer `knowledge_sources` to them.
-        kb_path = exp_dir / "kb_curation_episodes.jsonl"
-        if kb_path.is_file():
-            with kb_path.open(encoding="utf-8") as fh:
+        kb_path = _first_existing_jsonl([
+            exp_dir / "kb_curation_episodes.jsonl",
+            rdir / "converted" / "kb_curation_rows.jsonl",
+            rdir / "kb_curation_episodes.jsonl",
+        ])
+        if kb_path is not None:
+            with _open_jsonl_text(kb_path) as fh:
                 for line in fh:
                     s = line.strip()
                     if not s:
@@ -194,14 +233,16 @@ def export_evolve_posmem_splits(
                         sources.append(row)
                         kb_ids_by_scope.setdefault(scope, []).append(src_id)
 
-        # 2. Executor trajectories (prefer slimmed/converted rollouts when present for multi-turn messages).
+        # 2. Executor trajectories (prefer slimmed/converted rollouts, including .jsonl.gz, for multi-turn messages).
         exec_candidates = [
             rdir / "converted" / "executor_rollouts.jsonl",
             exp_dir / "executor_trajectories.jsonl",
+            rdir / "executor_rollouts.jsonl",
+            rdir / "executor_trajectories.jsonl",
         ]
-        exec_path = next((p for p in exec_candidates if p.is_file()), None)
+        exec_path = _first_existing_jsonl(exec_candidates)
         if exec_path is not None:
-            with exec_path.open(encoding="utf-8") as fh:
+            with _open_jsonl_text(exec_path) as fh:
                 for line in fh:
                     s = line.strip()
                     if not s:
@@ -242,6 +283,7 @@ def export_evolve_posmem_splits(
                     row = {
                         "source_id": src_id,
                         "scope": scope,
+                        "domain": str(rec.get("domain") or "software-engineering"),
                         "group_id": sg or tid or src_id,
                         "knowledge_sources": linked if linked else None,
                         "task_ids": [t for t in tids if t],
@@ -284,12 +326,47 @@ def export_evolve_posmem_splits(
     src_lineages: set[str] = set()
     src_blocks: set[tuple[str, ...]] = set()
     available_by_scope: dict[str, list[str]] = {}
+
+    def _row_domain_scope(r: dict[str, Any]) -> str:
+        dom = str(r.get("domain") or "").strip()
+        if dom:
+            return f"domain:{dom}"
+        sc = str(r.get("scope") or "")
+        if sc.startswith("domain:"):
+            return sc
+        return fallback_scope
+
+    # First pass: roll sparse pkg:* scopes up into their own domain:<domain> scope (preserving multi-domain separation).
+    grouped_by_scope: dict[str, list[dict[str, Any]]] = {}
     for sc, sc_rows in raw_by_scope.items():
+        distinct_groups = {r.get("group_id") or r["source_id"] for r in sc_rows}
+        distinct_blks = {_row_blocks_key(r) for r in sc_rows}
+        if len(distinct_groups) >= 2 and len(distinct_blks) >= 2:
+            grouped_by_scope.setdefault(sc, []).extend(sc_rows)
+        else:
+            for r in sc_rows:
+                grouped_by_scope.setdefault(_row_domain_scope(r), []).append(r)
+
+    # Pick the largest valid domain scope as ultimate fallback only if a domain itself still has < 2 distinct sources.
+    valid_domain_scopes = sorted(
+        (
+            sc for sc, rows_in_sc in grouped_by_scope.items()
+            if len({r.get("group_id") or r["source_id"] for r in rows_in_sc}) >= 2
+            and len({_row_blocks_key(r) for r in rows_in_sc}) >= 2
+        ),
+        key=lambda sc: (-len(grouped_by_scope[sc]), sc),
+    )
+    if valid_domain_scopes:
+        fallback_scope = valid_domain_scopes[0]
+
+    for sc, sc_rows in grouped_by_scope.items():
         distinct_groups = {r.get("group_id") or r["source_id"] for r in sc_rows}
         distinct_blks = {_row_blocks_key(r) for r in sc_rows}
         target_sc = sc if (len(distinct_groups) >= 2 and len(distinct_blks) >= 2) else fallback_scope
         for r in sc_rows:
-            r2 = {**r, "scope": target_sc, "knowledge_sources": None}
+            r2 = {k: v for k, v in r.items() if k != "domain"}
+            r2["scope"] = target_sc
+            r2["knowledge_sources"] = None
             clean_sources.append(r2)
             src_lineages.update(_row_lineage(r2))
             src_blocks.add(_row_blocks_key(r2))
@@ -316,7 +393,12 @@ def export_evolve_posmem_splits(
             sid = r["source_id"]
             if sid in seen_ids:
                 continue
-            scope = r["scope"] if r["scope"] in available_set_by_scope else fallback_scope
+            dom_sc = _row_domain_scope(r)
+            scope = (
+                r["scope"]
+                if r["scope"] in available_set_by_scope
+                else (dom_sc if dom_sc in available_set_by_scope else fallback_scope)
+            )
             if scope not in available_set_by_scope:
                 continue
             lin = _row_lineage(r)
@@ -328,7 +410,11 @@ def export_evolve_posmem_splits(
             existing = [ks for ks in (r.get("knowledge_sources") or []) if ks in valid_scope_ids]
             if not existing:
                 existing = available_by_scope[scope][:4]
-            out.append({**r, "scope": scope, "knowledge_sources": existing if existing else None})
+            out.append({
+                **{k: v for k, v in r.items() if k != "domain"},
+                "scope": scope,
+                "knowledge_sources": existing if existing else None,
+            })
         return out
 
     clean_consumers = _filter_target_split(consumers, src_lineages, src_blocks)
@@ -641,10 +727,10 @@ def export_variational_kb_rollouts(
             rp / "converted" / "executor_rollouts.jsonl",
             rp / "executor_rollouts.jsonl",
         ]
-        exec_path = next((p for p in exec_candidates if p.is_file()), None)
+        exec_path = _first_existing_jsonl(exec_candidates)
         if exec_path is None:
             continue
-        with exec_path.open("r", encoding="utf-8", newline="\n") as fh:
+        with _open_jsonl_text(exec_path) as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -885,14 +971,15 @@ def export_inkling_steering_traces(
 
     for rdir in run_dirs:
         rp = Path(rdir).resolve()
-        for kb_cand in (
+        for kb_base in (
             rp / "exports" / "kb_curation_episodes.jsonl",
             rp / "kb_curation_episodes.jsonl",
             rp / "converted" / "kb_curation_rows.jsonl",
         ):
-            if not kb_cand.is_file():
+            kb_cand = _first_existing_jsonl([kb_base])
+            if kb_cand is None:
                 continue
-            with kb_cand.open("r", encoding="utf-8", newline="\n") as fh:
+            with _open_jsonl_text(kb_cand) as fh:
                 for line in fh:
                     s = line.strip()
                     if not s:
@@ -953,10 +1040,10 @@ def export_inkling_steering_traces(
             rp / "executor_trajectories.jsonl",
             rp / "executor_rollouts.jsonl",
         ]
-        exec_path = next((p for p in exec_candidates if p.is_file()), None)
+        exec_path = _first_existing_jsonl(exec_candidates)
         if exec_path is None:
             continue
-        with exec_path.open("r", encoding="utf-8", newline="\n") as fh:
+        with _open_jsonl_text(exec_path) as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
@@ -1129,6 +1216,9 @@ def build_posmem_seesaw_command(
     stage2_steps: int = 160,
     superposition_compression_ratio: float | None = 4.0,
     ffn_lora_rank: int = 16,
+    freeze_backbone_mlp: bool = True,
+    warmup_fixed_reads: int = 16,
+    match_embed_rms: bool = True,
 ) -> list[str]:
     cmd = [
         sys.executable,
@@ -1199,9 +1289,51 @@ def build_posmem_seesaw_command(
         "17",
         "--ffn-lora-rank",
         str(int(ffn_lora_rank)),
+        "--freeze-backbone-mlp" if freeze_backbone_mlp else "--no-freeze-backbone-mlp",
+        "--warmup-fixed-reads",
+        str(max(0, int(warmup_fixed_reads))),
+        "--match-embed-rms" if match_embed_rms else "--no-match-embed-rms",
     ]
     if superposition_compression_ratio is not None and superposition_compression_ratio > 1.0:
         cmd.extend(["--superposition-compression-ratio", f"{superposition_compression_ratio:.2f}"])
+    return cmd
+
+
+def build_fwem_memory_token_reader_command(
+    *,
+    posmem_dir: Path,
+    checkpoint: Path,
+    data_dir: Path,
+    lfm_base: Path | None = None,
+    steps: int = 64,
+    warmup_fixed_reads: int = 16,
+    lr: float = 2e-4,
+    read_cost_nats: float = 0.05,
+) -> list[str]:
+    """Build command for Phase A2: train FWEM `UncertaintyGatedMemoryTokenReader` (`memory-token-reader.pt`)."""
+    cmd = [
+        sys.executable,
+        "-u",
+        str(REPO_ROOT / "scripts" / "neuralese_data" / "train_fwem_memory_token_reader.py"),
+        "--posmem-dir",
+        str(posmem_dir),
+        "--checkpoint",
+        str(checkpoint),
+        "--consumers",
+        str(data_dir / "consumers.jsonl"),
+        "--held",
+        str(data_dir / "held.jsonl"),
+        "--steps",
+        str(int(steps)),
+        "--warmup-fixed-reads",
+        str(max(0, int(warmup_fixed_reads))),
+        "--lr",
+        str(float(lr)),
+        "--read-cost-nats",
+        str(float(read_cost_nats)),
+    ]
+    if lfm_base is not None:
+        cmd.extend(["--base", str(lfm_base)])
     return cmd
 
 
@@ -1400,7 +1532,10 @@ def build_seesaw_plan(
         data_nvme_root=data_nvme_root,
     )
 
-    run_dirs = [Path(d) for d in (getattr(args, "run_dir", None) or ())]
+    run_dirs = _discover_run_dirs(
+        getattr(args, "run_dir", None) or (),
+        getattr(args, "runs_glob", None) or (),
+    )
     manifests = list(getattr(args, "manifest", None) or ())
     extra_excls = [Path(e) for e in (getattr(args, "exclusions", None) or ())]
     synthesized: dict[str, Any] = {}
@@ -1466,8 +1601,24 @@ def build_seesaw_plan(
         cycles=args.cycles,
         superposition_compression_ratio=args.superposition_compression_ratio,
         ffn_lora_rank=args.ffn_lora_rank,
+        freeze_backbone_mlp=bool(getattr(args, "freeze_backbone_mlp", True)),
+        warmup_fixed_reads=int(getattr(args, "warmup_fixed_reads", 16)),
+        match_embed_rms=bool(getattr(args, "match_embed_rms", True)),
     )
     plan["commands"].append({"phase": "A_posmem_seesaw", "cmd": posmem_cmd})
+
+    if bool(getattr(args, "memory_token_reader", True)):
+        mtr_cmd = build_fwem_memory_token_reader_command(
+            posmem_dir=posmem_out,
+            checkpoint=args.checkpoint.resolve(),
+            data_dir=data_dir,
+            lfm_base=discovered["lfm_base"],
+            steps=int(getattr(args, "mtr_steps", 64)),
+            warmup_fixed_reads=int(getattr(args, "mtr_warmup_fixed_reads", 16)),
+        )
+        plan["commands"].append({"phase": "A2_fwem_memory_token_reader", "cmd": mtr_cmd})
+    else:
+        plan["skipped_phases"].append({"phase": "A2_fwem_memory_token_reader", "reason": "opted_out"})
 
     held_manifest = Path(args.manifest[0]).resolve() if getattr(args, "manifest", None) else None
 
@@ -1539,6 +1690,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Evolve Seesaw trainer (Phase A: Position-Memory + FFN HyperLoRA, Phase B: Variational KB-Only RL, Phase C: Tinker->LFM3 KB Steering Encoder)."
     )
     ap.add_argument("--run-dir", action="append", default=[], help="Completed evolve run directory (repeatable)")
+    ap.add_argument("--runs-glob", action="append", default=[], help="Glob pattern matching completed evolve run directories (repeatable)")
     ap.add_argument("--domain-dir", type=Path, default=None, help="Optional living domain directory for auto-discovering HKB overlay, rollouts, and T2 compiler state")
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--checkpoint", type=Path, required=True)
@@ -1567,6 +1719,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cycles", type=int, default=2)
     ap.add_argument("--superposition-compression-ratio", type=float, default=4.0, help="Differentiable neighborhood superposition ratio (<=1 opts out)")
     ap.add_argument("--ffn-lora-rank", type=int, default=16, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 16, 0 opts out)")
+    ap.add_argument("--freeze-backbone-mlp", action=argparse.BooleanOptionalAction, default=True, help="FWEM: freeze backbone MLP/FFN weights during Position-Memory Seesaw (default: on; --no-freeze-backbone-mlp opts out)")
+    ap.add_argument("--warmup-fixed-reads", type=int, default=16, help="FWEM: fixed-read warmup steps in train_position_memory.py (default: 16)")
+    ap.add_argument("--match-embed-rms", action=argparse.BooleanOptionalAction, default=True, help="FWEM: match injected memory vectors to backbone embedding RMS norm (default: on; --no-match-embed-rms opts out)")
+    ap.add_argument("--memory-token-reader", action=argparse.BooleanOptionalAction, default=True, help="Phase A2: train & export FWEM UncertaintyGatedMemoryTokenReader (`memory-token-reader.pt`) into `<work-dir>/posmem` (default: on; --no-memory-token-reader opts out)")
+    ap.add_argument("--mtr-steps", type=int, default=64, help="Phase A2 FWEM MemoryTokenReader training steps (default: 64)")
+    ap.add_argument("--mtr-warmup-fixed-reads", type=int, default=16, help="Phase A2 FWEM MemoryTokenReader fixed-read warmup steps (default: 16)")
     ap.add_argument("--dry-run", action="store_true")
     return ap
 
@@ -1578,8 +1736,9 @@ def main() -> None:
     work_dir = args.work_dir.resolve()
     data_dir = work_dir / "data"
 
+    resolved_run_dirs = _discover_run_dirs(args.run_dir, args.runs_glob)
     data_summary = export_evolve_posmem_splits(
-        run_dirs=[Path(d) for d in args.run_dir],
+        run_dirs=resolved_run_dirs,
         out_dir=data_dir,
         manifests=args.manifest or None,
         extra_exclusions=[Path(e) for e in args.exclusions],

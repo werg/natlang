@@ -276,7 +276,8 @@ or a step limit with a deliberate answer when it is reached:
 ```
 
 Use `iterateOn` (or `semanticRepair` / `fixedPoint`) when each step depends on the previous state. Independent items are
-a `semanticMap` or `Promise.all` map.
+a `semanticMap`, `askBatch` (for bounded-concurrency parallel sub-queries with optional Neuralese handoff), or `Promise.all` map.
+To compact large tool outputs or offloaded handles for a query without dropping the middle, call `await compressOutput(input, query, options)` (exported from `@natlang/node` / `@natlang/browser` and bound directly in `eval`; see [neuralese](neuralese.md)).
 
 ## Collections, policy, convergence & workspaces: `@natlang/node/std`
 

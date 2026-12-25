@@ -45,7 +45,7 @@ import { listingViewInstructions, viewNote } from './prompt.js';
 import { pluggable, pluggableMode, type PluggableSetting } from '../runtime/pluggable.js';
 import { COMPACT_ARGUMENTS_HEADER } from '../runtime/conversation.js';
 import { modelFacing, promptRevision } from '../runtime/model-facing.js';
-import { argumentInstructions, boundOperatorValue, callContext, compactionPageChars, extractSiteMessages, framedState, noteProducingCall, producingCall, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
+import { argumentInstructions, boundOperatorValue, callContext, compactionPageChars, extractSiteMessages, framedState, nextOperatorIndex, noteProducingCall, producingCall, OPERATOR_MIN_CHARS, operatorPurpose, valueInstructions, OPERATOR_SPAN_CAPS, viewSiteMessages, type CompactSite } from './operator-frames.js';
 import { neuraleseRef, type NeuraleseRef } from './neuralese.js';
 import { untrustedBlock, type UntrustedRegistry } from './untrusted.js';
 import { literalText, writtenReturnResult } from './pseudo-call.js';
@@ -1048,9 +1048,6 @@ export class NativeToolAgent {
     return neuraleseRef('Neuralese<string>', meta.id, false, node);
   }
 
-  /** Operator calls per invocation, numbering their own invocation IDs. */
-  private readonly operatorCalls = new Map<string, number>();
-
   /**
    * One learned operator write (OPERATORS_RESTORE_20261117.md §3.1): an ordinary model call at view's site (sampled
    * and captured like every call, under its own invocation ID), then the in-context capture of its reply's content.
@@ -1060,8 +1057,7 @@ export class NativeToolAgent {
   private async operatorWrite(session: NativeSession, site: CompactSite, contextTokens?: number | null): Promise<NeuraleseRef> {
     const capture = this.options.neuralese!.capture!;
     const callId = session.runtime.currentCallId ?? session.runtime.options.runId;
-    const index = (this.operatorCalls.get(callId) ?? 0) + 1;
-    this.operatorCalls.set(callId, index);
+    const index = nextOperatorIndex(callId);
     // Bound oversized compaction payloads to the active context budget so compaction itself never blows past `contextTokens`.
     const activeContext = contextTokens !== undefined ? contextTokens : (session.lam.budget?.contextTokens ?? this.options.contextTokens);
     const boundedValue = boundOperatorValue(site.value, site.operator, activeContext, site.instructions);

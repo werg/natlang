@@ -57,30 +57,71 @@ def _newest_posmem_dir(candidates: list[Path]) -> Path | None:
     return existing[0]
 
 
+def _is_inkling_steering_path(path: Path) -> bool:
+    if path.is_file():
+        return path.suffix in (".jsonl", ".pt")
+    if not path.is_dir():
+        return False
+    for name in ("kb-steering-bank.jsonl", "steering_bank.jsonl", "inkling_steering_bank.jsonl"):
+        if (path / name).is_file():
+            return True
+    return any(path.glob("codebook-step-*.pt"))
+
+
+def _newest_inkling_steering(candidates: list[Path]) -> Path | None:
+    existing = [p for p in candidates if _is_inkling_steering_path(p)]
+    if not existing:
+        return None
+    existing.sort(key=lambda p: p.as_posix(), reverse=True)
+    return existing[0]
+
+
 def auto_discover_adaptation_artifacts(
     domain_dir: Path | str | None,
     checkpoint: Path | str | None = None,
     *,
     data_nvme_root: Path | str | None = None,
+    data_hdd_root: Path | str | None = None,
     no_t3: bool = False,
     no_position_memory: bool = False,
     no_decision_head: bool = False,
     no_adapter_slots: bool = False,
     no_shared_basis: bool = False,
+    no_inkling_steering: bool = False,
 ) -> dict[str, Any]:
     """Auto-discover all on-disk adaptation artifacts using logical roots (`natlang_neuralese.common.paths`).
 
     Discovers by default (unless explicitly opted out via `no_*`):
       - T3 Compile-Site JIT (`t3_compiler_state`, `t3_kb`, `t3_seed_kb`, `t3_native_query_projector`, `t3_kb_rollout_log`)
+      - Inkling KB Steering bank / codebook (`inkling_steering`)
       - Domain Meta-Bank SGLang Shared Basis (`sglang_shared_basis`)
       - Position-Memory + FFN HyperLoRA export (`position_memory_dir`)
       - Calibrated Decision Head (`decision_head`)
       - Resident SGLang adapter slots (`adapter_slots=4`, `adapter_rank=48`)
     """
     dom = Path(domain_dir).resolve() if domain_dir is not None else None
-    ckpt_path = Path(checkpoint).resolve() if checkpoint is not None else None
-    ckpt_dir = (ckpt_path.parent if ckpt_path.suffix else ckpt_path) if ckpt_path is not None else None
+    ckpt_dirs: list[Path] = []
+    if checkpoint is not None:
+        raw_ckpt = Path(checkpoint).expanduser()
+        raw_dir = raw_ckpt.parent if raw_ckpt.suffix else raw_ckpt
+        res_ckpt = raw_ckpt.resolve()
+        res_dir = res_ckpt.parent if res_ckpt.suffix else res_ckpt
+        for d in (raw_dir, res_dir):
+            if d not in ckpt_dirs:
+                ckpt_dirs.append(d)
+    ckpt_dir = ckpt_dirs[0] if ckpt_dirs else None
     nvme = Path(data_nvme_root).expanduser() if data_nvme_root is not None else logical_root("data_nvme")
+    if data_hdd_root is not None:
+        hdd: Path | None = Path(data_hdd_root).expanduser()
+    elif data_nvme_root is None and not os.environ.get("NATLANG_DATA_NVME"):
+        try:
+            hdd = logical_root("data_hdd")
+        except Exception:
+            hdd = None
+    elif os.environ.get("NATLANG_DATA_HDD"):
+        hdd = Path(os.environ["NATLANG_DATA_HDD"]).expanduser()
+    else:
+        hdd = None
 
     t3_compiler_state: Path | None = None
     t3_kb: Path | None = None
@@ -94,21 +135,25 @@ def auto_discover_adaptation_artifacts(
                 dom / ".natlang" / "t3" / "best-compiler-state.pt",
                 dom / ".natlang" / "t3" / "learner-state.pt",
             ])
-        if ckpt_dir is not None:
+        for cdir in ckpt_dirs:
             state_direct.extend([
-                ckpt_dir / "best-compiler-state.pt",
-                ckpt_dir / "learner-state.pt",
+                cdir / "best-compiler-state.pt",
+                cdir / "learner-state.pt",
             ])
         t3_compiler_state = next((p for p in state_direct if p.is_file()), None)
-        if t3_compiler_state is None and nvme.is_dir():
-            for fname in ("best-compiler-state.pt", "learner-state.pt"):
-                bounded = [
-                    *nvme.glob(f"compiler-t2-*/{fname}"),
-                    *nvme.glob(f"compiler-t2-*/*/{fname}"),
-                ]
-                found = _newest_file(bounded)
-                if found is not None:
-                    t3_compiler_state = found
+        if t3_compiler_state is None:
+            search_roots = [r for r in (nvme, hdd) if r is not None and r.is_dir()]
+            for root_dir in search_roots:
+                for fname in ("best-compiler-state.pt", "learner-state.pt"):
+                    bounded = [
+                        *root_dir.glob(f"compiler-t2-*/{fname}"),
+                        *root_dir.glob(f"compiler-t2-*/*/{fname}"),
+                    ]
+                    found = _newest_file(bounded)
+                    if found is not None:
+                        t3_compiler_state = found
+                        break
+                if t3_compiler_state is not None:
                     break
 
         # 2. Domain HKB overlay
@@ -139,11 +184,14 @@ def auto_discover_adaptation_artifacts(
                 dom / ".natlang" / "posmem",
                 dom / ".natlang" / "position-memory",
             ])
-        if ckpt_dir is not None:
-            pm_direct.append(ckpt_dir / "posmem")
+        for cdir in ckpt_dirs:
+            pm_direct.append(cdir / "posmem")
         position_memory_dir = next((p for p in pm_direct if _is_position_memory_dir(p)), None)
         if position_memory_dir is None and nvme.is_dir():
             bounded_pm = [
+                *nvme.glob("evolve-*/ambitious-wave*/posmem-*"),
+                *nvme.glob("evolve-*/ambitious-wave*/seesaw*/posmem"),
+                *nvme.glob("evolve-*/posmem-*"),
                 *nvme.glob("evolve-seesaw*/posmem"),
                 *nvme.glob("seesaw*/posmem"),
                 *nvme.glob("ambitious-wave*/seesaw-posmem/posmem"),
@@ -154,13 +202,13 @@ def auto_discover_adaptation_artifacts(
     decision_head: Path | None = None
     if not no_decision_head:
         dh_candidates: list[Path] = []
-        if ckpt_dir is not None:
+        for cdir in ckpt_dirs:
             dh_candidates.extend([
-                ckpt_dir / "decision_head.json",
-                ckpt_dir / "decision_head" / "decision_head.json",
-                ckpt_dir / "decision-head" / "decision_head.json",
-                ckpt_dir / "decision_head.pt",
-                ckpt_dir / "decision-head" / "decision_head.pt",
+                cdir / "decision_head.json",
+                cdir / "decision_head" / "decision_head.json",
+                cdir / "decision-head" / "decision_head.json",
+                cdir / "decision_head.pt",
+                cdir / "decision-head" / "decision_head.pt",
             ])
         if dom is not None:
             dh_candidates.extend([
@@ -182,6 +230,31 @@ def auto_discover_adaptation_artifacts(
         if sb_cand.is_file():
             sglang_shared_basis = sb_cand
 
+    inkling_steering: Path | None = None
+    if not no_inkling_steering:
+        ink_direct: list[Path] = []
+        if dom is not None:
+            ink_direct.extend([
+                dom / ".natlang" / "inkling-steering",
+                dom / ".natlang" / "hkb" / "inkling-steering",
+                dom / ".natlang" / "hkb" / "kb-steering-bank.jsonl",
+                dom / ".natlang" / "hkb" / "steering_bank.jsonl",
+            ])
+        for cdir in ckpt_dirs:
+            ink_direct.append(cdir / "inkling-steering")
+        inkling_steering = next((p for p in ink_direct if _is_inkling_steering_path(p)), None)
+        if inkling_steering is None:
+            bounded_ink: list[Path] = []
+            for root_dir in (r for r in (nvme, hdd) if r is not None and r.is_dir()):
+                bounded_ink.extend([
+                    *root_dir.glob("evolve-*/ambitious-wave*/*/inkling-steering"),
+                    *root_dir.glob("evolve-seesaw*/inkling-steering"),
+                    *root_dir.glob("seesaw*/inkling-steering"),
+                    *root_dir.glob("inkling-steering*"),
+                    *root_dir.glob("inkling-kb-encoder*"),
+                ])
+            inkling_steering = _newest_inkling_steering(bounded_ink)
+
     return {
         "t3_compiler_state": t3_compiler_state,
         "t3_kb": t3_kb,
@@ -191,6 +264,7 @@ def auto_discover_adaptation_artifacts(
         "sglang_shared_basis": sglang_shared_basis,
         "position_memory_dir": position_memory_dir,
         "decision_head": decision_head,
+        "inkling_steering": inkling_steering,
         "adapter_slots": 0 if no_adapter_slots else 4,
         "adapter_rank": 48,
     }
@@ -207,6 +281,7 @@ def apply_auto_discovery(
     no_dh = bool(getattr(args, "no_decision_head", False))
     no_slots = bool(getattr(args, "no_adapter_slots", False))
     no_sb = bool(getattr(args, "no_shared_basis", False))
+    no_ink = bool(getattr(args, "no_inkling_steering", False))
 
     discovered = auto_discover_adaptation_artifacts(
         getattr(args, "domain_dir", None),
@@ -217,6 +292,7 @@ def apply_auto_discovery(
         no_decision_head=no_dh,
         no_adapter_slots=no_slots,
         no_shared_basis=no_sb,
+        no_inkling_steering=no_ink,
     )
 
     if no_t3:
@@ -255,6 +331,11 @@ def apply_auto_discovery(
     elif getattr(args, "decision_head", None) is None:
         args.decision_head = discovered["decision_head"]
 
+    if no_ink:
+        args.inkling_steering = None
+    elif getattr(args, "inkling_steering", None) is None:
+        args.inkling_steering = discovered["inkling_steering"]
+
     if no_slots:
         args.adapter_slots = 0
 
@@ -291,11 +372,13 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
     no_dh = bool(getattr(args, "no_decision_head", False))
     no_slots = bool(getattr(args, "no_adapter_slots", False))
     no_sb = bool(getattr(args, "no_shared_basis", False))
+    no_ink = bool(getattr(args, "no_inkling_steering", False))
 
     posmem_dir = None if no_pm else getattr(args, "position_memory_dir", None)
     decision_head = None if no_dh else getattr(args, "decision_head", None)
     t3_state = None if no_t3 else getattr(args, "t3_compiler_state", None)
     sglang_shared_basis = None if no_sb else getattr(args, "sglang_shared_basis", None)
+    inkling_steering = None if no_ink else getattr(args, "inkling_steering", None)
     adapter_slots = 0 if no_slots else int(getattr(args, "adapter_slots", 4))
     adapter_rank = int(getattr(args, "adapter_rank", 48))
 
@@ -369,6 +452,10 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
         cmd.extend(["--decision-head", str(decision_head)])
     elif no_dh:
         cmd.append("--no-decision-head")
+    if inkling_steering:
+        cmd.extend(["--inkling-steering", str(inkling_steering)])
+    elif no_ink:
+        cmd.append("--no-inkling-steering")
     return cmd
 
 
@@ -490,6 +577,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Optional calibrated Decision Head (decision_head.json / decision_head.pt or run dir)")
     ap.add_argument("--no-decision-head", action="store_true",
                     help="Opt out of default-on auto-discovered calibrated Decision Head")
+    ap.add_argument("--inkling-steering", type=Path, default=None,
+                    help="Optional Inkling KB steering bank (kb-steering-bank.jsonl / steering_bank.jsonl), codebook-step-*.pt, or directory containing them")
+    ap.add_argument("--no-inkling-steering", action="store_true",
+                    help="Opt out of default-on auto-discovered Inkling KB Steering")
     ap.add_argument("--engine", default="auto", choices=("auto", "native", "sglang"),
                     help="Actor engine (default: auto -> native when --position-memory-dir is set, sglang otherwise)")
     ap.add_argument("--architect-profile", default="tinker-inkling-architect")
@@ -602,7 +693,13 @@ def main() -> None:
         copy_domain_for_run(primary_domain, work_domain)
 
         actor_log = (out_dir / "actor.log").open("w", encoding="utf-8")
-        actor_env = {**os.environ, "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+        actor_env = {
+            **os.environ,
+            "HF_HUB_OFFLINE": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NATLANG_NEURALESE_SPAN_IN_CONTEXT": os.environ.get("NATLANG_NEURALESE_SPAN_IN_CONTEXT", "0"),
+        }
         proc = subprocess.Popen(actor_cmd, stdout=actor_log, stderr=subprocess.STDOUT, env=actor_env)
         try:
             wait_for_health(actor_url, timeout_s=300)
@@ -704,7 +801,13 @@ def main() -> None:
         copy_domain_for_run(Path(ap_item["domain"]), ap_item["work_domain"])
 
     actor_log = (out_dir / "actor.log").open("w", encoding="utf-8")
-    actor_env = {**os.environ, "HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+    actor_env = {
+        **os.environ,
+        "HF_HUB_OFFLINE": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NATLANG_NEURALESE_SPAN_IN_CONTEXT": os.environ.get("NATLANG_NEURALESE_SPAN_IN_CONTEXT", "0"),
+    }
     proc = subprocess.Popen(actor_cmd, stdout=actor_log, stderr=subprocess.STDOUT, env=actor_env)
     arena_summary: list[dict[str, Any]] = []
     try:

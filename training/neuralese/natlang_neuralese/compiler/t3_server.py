@@ -108,7 +108,7 @@ class InklingSteeringBank:
     """Thread-safe serving loader & retriever for Inkling KB steering vectors and codebooks.
 
     Loads trained artifacts from:
-      - ``steering_bank.jsonl`` / ``inkling_steering_bank.jsonl`` (written by ``bank_steering_vectors``)
+      - ``kb-steering-bank.jsonl`` / ``steering_bank.jsonl`` / ``inkling_steering_bank.jsonl`` (written by ``bank_steering_vectors``)
       - ``codebook-step-*.pt`` checkpoints (written by ``train_inkling_kb_encoder.py``)
       - or a directory containing either/both (auto-selecting latest ``codebook-step-*.pt``).
 
@@ -151,7 +151,7 @@ class InklingSteeringBank:
         jsonl_files: list[Path] = []
         codebook_file: Path | None = None
         if resolved.is_dir():
-            for name in ('steering_bank.jsonl', 'inkling_steering_bank.jsonl'):
+            for name in ('kb-steering-bank.jsonl', 'steering_bank.jsonl', 'inkling_steering_bank.jsonl'):
                 cand = resolved / name
                 if cand.is_file():
                     jsonl_files.append(cand)

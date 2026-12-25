@@ -13,6 +13,7 @@ contrastive reflections can train on them directly.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import math
 import re
@@ -50,8 +51,40 @@ _NL_CALL_RE = re.compile(r'\bnl(?:\.with)?\s*(?:<|`|\()')
 _PARALLEL_RE = re.compile(r'\bPromise\.(?:all|allSettled)\s*\(')
 _AWAIT_SUBCALL_RE = re.compile(r'\bawait\s+[A-Za-z_][A-Za-z0-9_]*\s*\(')
 _RLM_PRIMITIVE_RE = re.compile(r'\b(?:spawnInspector|askBatch|compressOutput|iterateOn)\s*\(')
+_ASK_BATCH_RE = re.compile(r'\baskBatch\s*\(')
+_SPAWN_INSPECTOR_RE = re.compile(r'\bspawnInspector\s*\(')
 _FILE_TOOLS = frozenset(('read_file', 'write_file', 'edit_file'))
 _RLM_TOOLS = frozenset(('spawnInspector', 'askBatch', 'compressOutput', 'iterateOn'))
+
+EFFORT_LEVELS: tuple[str, ...] = ('low', 'medium', 'high')
+DELEGATION_MODES: tuple[str, ...] = ('solo', 'balanced', 'heavy')
+COLLECTION_STEERING_OPEN = '<|natlang_collection_steering|>'
+COLLECTION_STEERING_CLOSE = '</|natlang_collection_steering|>'
+_COLLECTION_STEERING_RE = re.compile(
+    r'<\|natlang_collection_steering\|>.*?</\|natlang_collection_steering\|>\s*',
+    re.DOTALL,
+)
+CONTROL_METADATA_TAG_RE = re.compile(
+    r'\[effort=(low|medium|high)\s*,\s*delegation=(solo|balanced|heavy)\]',
+    re.IGNORECASE,
+)
+_MULTIFILE_OR_LONG_CONTEXT_KEYWORDS = (
+    'multihop',
+    'multidoc',
+    'fanin',
+    'composed',
+    'relay',
+    'nestful',
+    'codebase',
+    'multi-file',
+    'multifile',
+    'long-context',
+    'long_context',
+    'oolong',
+    'repository',
+    'across files',
+    'multiple files',
+)
 _RUBRIC_ALIASES = {
     'default': 'natlang_grpo',
     'grpo': 'natlang_grpo',
@@ -103,9 +136,355 @@ class IdiomaticSignals:
     file_tool_calls: int = 0
     rlm_primitive_calls: int = 0
     mounted_proc_calls: int = 0
+    ask_batch_calls: int = 0
+    spawn_inspector_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def normalize_effort_level(value: Any, *, default: str | None = None) -> str | None:
+    if value is None:
+        return default
+    norm = str(value).strip().lower()
+    if norm in EFFORT_LEVELS:
+        return norm
+    return default
+
+
+def normalize_delegation_mode(value: Any, *, default: str | None = None) -> str | None:
+    if value is None:
+        return default
+    norm = str(value).strip().lower()
+    if norm in DELEGATION_MODES:
+        return norm
+    return default
+
+
+def format_control_metadata_tag(*, effort: str = 'medium', delegation: str = 'balanced') -> str:
+    """Format the clean, persistent INTELLECT-4 style system metadata control tag."""
+    eff = normalize_effort_level(effort)
+    deleg = normalize_delegation_mode(delegation)
+    if eff is None:
+        raise ValueError(f'Invalid effort level {effort!r}; expected one of {EFFORT_LEVELS}')
+    if deleg is None:
+        raise ValueError(f'Invalid delegation mode {delegation!r}; expected one of {DELEGATION_MODES}')
+    return f'[effort={eff}, delegation={deleg}]'
+
+
+def parse_control_metadata_tag(text: str | None) -> dict[str, str] | None:
+    """Extract ``{'effort': ..., 'delegation': ..., 'tag': ...}`` from a message string if present."""
+    if not text:
+        return None
+    m = CONTROL_METADATA_TAG_RE.search(str(text))
+    if not m:
+        return None
+    eff = m.group(1).lower()
+    deleg = m.group(2).lower()
+    return {
+        'effort': eff,
+        'delegation': deleg,
+        'tag': format_control_metadata_tag(effort=eff, delegation=deleg),
+    }
+
+
+def extract_control_metadata_from_messages(
+    messages: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, str] | None:
+    """Scan messages (preferring leading system messages) for ``[effort=..., delegation=...]``."""
+    for msg in messages or ():
+        if not isinstance(msg, Mapping):
+            continue
+        content = msg.get('content')
+        if isinstance(content, str):
+            parsed = parse_control_metadata_tag(content)
+            if parsed is not None:
+                return parsed
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, Mapping) and isinstance(part.get('text'), str):
+                    parsed = parse_control_metadata_tag(part['text'])
+                    if parsed is not None:
+                        return parsed
+    return None
+
+
+def is_multifile_or_long_context_task(task_row: Mapping[str, Any] | None) -> bool:
+    """Heuristically identify multi-file, multi-doc, composed, or long-context tasks suited to heavy fan-out."""
+    if not isinstance(task_row, Mapping):
+        return False
+    if task_row.get('is_multifile_or_long_context') is not None:
+        return bool(task_row['is_multifile_or_long_context'])
+    sem = task_row.get('semantics') if isinstance(task_row.get('semantics'), Mapping) else {}
+    files = sem.get('files') if isinstance(sem.get('files'), Mapping) else task_row.get('files')
+    if isinstance(files, Mapping):
+        if len(files) >= 3:
+            return True
+        total_file_chars = sum(len(str(v or '')) for v in files.values())
+        if total_file_chars >= 4000:
+            return True
+    inputs = sem.get('inputs') if isinstance(sem.get('inputs'), Mapping) else {}
+    if isinstance(inputs, Mapping):
+        if sum(len(str(v or '')) for v in inputs.values()) >= 3500:
+            return True
+    prompt_text = str(
+        task_row.get('prompt')
+        or (task_row.get('evolve_spec') or {}).get('prompt')
+        or sem.get('root')
+        or ''
+    )
+    if len(prompt_text) >= 3500:
+        return True
+    fam = str(task_row.get('family') or task_row.get('task_family') or task_row.get('taskFamily') or '').lower()
+    tid = str(task_row.get('id') or task_row.get('task_id') or '').lower()
+    tags = ' '.join(str(t).lower() for t in (task_row.get('tags') or ()))
+    hay = f'{fam} {tid} {tags} {prompt_text[:600].lower()}'
+    return any(kw in hay for kw in _MULTIFILE_OR_LONG_CONTEXT_KEYWORDS)
+
+
+def select_conditioning_regime(
+    task_row: Mapping[str, Any],
+    *,
+    rubric_kind: str,
+    group_id: str,
+    seed: int = 0,
+    collection_steering_ratio: float = 0.75,
+) -> dict[str, Any]:
+    """Deterministically pick a group-consistent ``(effort, delegation)`` conditioning regime.
+
+    Every attempt in one GRPO group shares the same ``[effort=..., delegation=...]`` tag so within-group
+    comparisons are strictly apples-to-apples, while across groups the single unified model learns controllable
+    effort and delegation regimes.
+    """
+    is_mf = is_multifile_or_long_context_task(task_row)
+    tid = str(task_row.get('id') or task_row.get('task_id') or '')
+    explicit_eff = normalize_effort_level(task_row.get('effort') or task_row.get('effort_level'))
+    explicit_del = normalize_delegation_mode(task_row.get('delegation') or task_row.get('delegation_mode'))
+
+    digest = hashlib.sha256(f'natlang-cond:{seed}:{rubric_kind}:{group_id}:{tid}'.encode('utf-8')).digest()
+    u_regime = int.from_bytes(digest[:4], 'big') / float(2**32)
+    u_steer = int.from_bytes(digest[4:8], 'big') / float(2**32)
+
+    if rubric_kind == 'delegation_steering':
+        if is_mf:
+            # Multi-file / long-context / composed tasks: emphasize heavy fan-out + balanced + solo contrast.
+            schedule = (
+                (0.45, 'high', 'heavy'),
+                (0.65, 'medium', 'heavy'),
+                (0.85, 'medium', 'balanced'),
+                (1.00, 'low', 'solo'),
+            )
+        else:
+            # Compact tasks: emphasize concise solo + balanced, with occasional heavy contrast.
+            schedule = (
+                (0.45, 'low', 'solo'),
+                (0.65, 'medium', 'solo'),
+                (0.85, 'medium', 'balanced'),
+                (1.00, 'high', 'heavy'),
+            )
+    else:
+        schedule = (
+            (0.25, 'low', 'solo'),
+            (0.65, 'medium', 'balanced'),
+            (1.00, 'high', 'heavy'),
+        )
+
+    picked_eff, picked_del = 'medium', 'balanced'
+    for thresh, eff_cand, del_cand in schedule:
+        if u_regime <= thresh:
+            picked_eff, picked_del = eff_cand, del_cand
+            break
+
+    eff = explicit_eff or picked_eff
+    deleg = explicit_del or picked_del
+    steer_ratio = _clamp01(collection_steering_ratio)
+    include_steering = bool(steer_ratio > 0.0 and u_steer < steer_ratio)
+    return {
+        'effort': eff,
+        'delegation': deleg,
+        'control_tag': format_control_metadata_tag(effort=eff, delegation=deleg),
+        'include_collection_steering': include_steering,
+        'is_multifile_or_long_context': is_mf,
+    }
+
+
+def format_collection_steering_prompt(
+    *,
+    effort: str = 'medium',
+    delegation: str = 'balanced',
+    is_multifile_or_long_context: bool = False,
+) -> str:
+    """Format the collection-only steering prompt (stripped before RL training, keeping only the clean tag)."""
+    eff = normalize_effort_level(effort) or 'medium'
+    deleg = normalize_delegation_mode(delegation) or 'balanced'
+
+    if deleg == 'heavy':
+        if is_multifile_or_long_context:
+            deleg_line = (
+                'Delegation regime (heavy): decompose multi-file or long-context inspection into parallel '
+                'subtasks using askBatch(...) or spawnInspector(...) (or dedicated child subcalls) so each '
+                'inspector handles a focused slice and the root synthesizes the verified result.'
+            )
+        else:
+            deleg_line = (
+                'Delegation regime (heavy): offload independent sub-questions or file checks via '
+                'askBatch(...) or spawnInspector(...) (or child subcalls) and synthesize the final answer cleanly.'
+            )
+    elif deleg == 'solo':
+        deleg_line = (
+            'Delegation regime (solo): solve this directly and concisely in minimal turns at the root '
+            'without spawning subcalls, askBatch, spawnInspector, or worker fan-out overhead.'
+        )
+    else:
+        deleg_line = (
+            'Delegation regime (balanced): delegate via askBatch(...), spawnInspector(...), or child subcalls '
+            'when parallel offload reduces root context and token work; otherwise finish directly.'
+        )
+
+    if eff == 'low':
+        effort_line = 'Effort regime (low): keep reasoning brief and move directly to verification and completion.'
+    elif eff == 'high':
+        effort_line = (
+            'Effort regime (high): invest thorough multi-step analysis, check edge cases, and verify all '
+            'requirements before completing.'
+        )
+    else:
+        effort_line = 'Effort regime (medium): use structured, concise reasoning and verify before completing.'
+
+    return (
+        f'{COLLECTION_STEERING_OPEN}\n'
+        f'{deleg_line}\n'
+        f'{effort_line}\n'
+        f'{COLLECTION_STEERING_CLOSE}'
+    )
+
+
+def strip_collection_steering_from_messages(
+    messages: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Strip collection-only steering prompts while preserving the clean ``[effort=..., delegation=...]`` tag."""
+    cleaned: list[dict[str, Any]] = []
+    removed = 0
+    for raw in messages:
+        if not isinstance(raw, Mapping):
+            continue
+        if raw.get('collection_steering') is True:
+            removed += 1
+            continue
+        msg = dict(raw)
+        content = msg.get('content')
+        if isinstance(content, str) and COLLECTION_STEERING_OPEN in content:
+            stripped = _COLLECTION_STEERING_RE.sub('', content).strip()
+            removed += 1
+            if not stripped and not msg.get('tool_calls') and msg.get('role') == 'system':
+                continue
+            msg['content'] = stripped
+        elif isinstance(content, list):
+            new_parts = []
+            for part in content:
+                if isinstance(part, Mapping) and part.get('collection_steering') is True:
+                    removed += 1
+                    continue
+                if (
+                    isinstance(part, Mapping)
+                    and isinstance(part.get('text'), str)
+                    and COLLECTION_STEERING_OPEN in part['text']
+                ):
+                    part_clean = _COLLECTION_STEERING_RE.sub('', part['text']).strip()
+                    removed += 1
+                    if part_clean:
+                        new_parts.append({**dict(part), 'text': part_clean})
+                else:
+                    new_parts.append(part)
+            msg['content'] = new_parts
+        cleaned.append(msg)
+    return cleaned, removed
+
+
+def inject_conditioning_into_messages(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    effort: str = 'medium',
+    delegation: str = 'balanced',
+    include_collection_steering: bool = True,
+    is_multifile_or_long_context: bool = False,
+) -> list[dict[str, Any]]:
+    """Attach the clean ``[effort=..., delegation=...]`` metadata tag (and optional collection steering block).
+
+    Idempotent: strips any prior collection steering block and updates/attaches the clean control tag on the
+    leading system message (never mutates input messages).
+    """
+    tag = format_control_metadata_tag(effort=effort, delegation=delegation)
+    cleaned, _ = strip_collection_steering_from_messages(messages)
+    out = [dict(m) for m in cleaned]
+
+    # Attach or replace clean metadata tag on the first system message (or prepend one).
+    if out and str(out[0].get('role') or '') == 'system':
+        sys_msg = dict(out[0])
+        content = sys_msg.get('content')
+        if isinstance(content, str):
+            if CONTROL_METADATA_TAG_RE.search(content):
+                sys_msg['content'] = CONTROL_METADATA_TAG_RE.sub(tag, content, count=1)
+            elif content.strip():
+                sys_msg['content'] = f'{tag}\n{content}'
+            else:
+                sys_msg['content'] = tag
+        elif isinstance(content, list):
+            updated_parts = [dict(p) if isinstance(p, Mapping) else p for p in content]
+            replaced = False
+            for p in updated_parts:
+                if isinstance(p, dict) and isinstance(p.get('text'), str) and CONTROL_METADATA_TAG_RE.search(p['text']):
+                    p['text'] = CONTROL_METADATA_TAG_RE.sub(tag, p['text'], count=1)
+                    replaced = True
+                    break
+            if not replaced:
+                updated_parts.insert(0, {'type': 'text', 'text': tag})
+            sys_msg['content'] = updated_parts
+        else:
+            sys_msg['content'] = tag
+        out[0] = sys_msg
+    else:
+        out.insert(0, {'role': 'system', 'content': tag})
+
+    if include_collection_steering:
+        steer_block = format_collection_steering_prompt(
+            effort=effort,
+            delegation=delegation,
+            is_multifile_or_long_context=is_multifile_or_long_context,
+        )
+        insert_at = 0
+        while insert_at < len(out) and str(out[insert_at].get('role') or '') == 'system':
+            insert_at += 1
+        out.insert(
+            insert_at,
+            {'role': 'system', 'content': steer_block, 'collection_steering': True},
+        )
+    return out
+
+
+def strip_collection_steering_from_rollout(rollout: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a clean RL/distillation copy of ``rollout`` with collection steering stripped and control tag kept."""
+    row = dict(rollout)
+    if isinstance(row.get('messages'), list):
+        row['messages'], _ = strip_collection_steering_from_messages(row['messages'])
+    if isinstance(row.get('prompt'), list):
+        row['prompt'], _ = strip_collection_steering_from_messages(row['prompt'])
+    if isinstance(row.get('turns'), list):
+        clean_turns: list[dict[str, Any]] = []
+        for raw_turn in row['turns']:
+            if not isinstance(raw_turn, Mapping):
+                continue
+            t = dict(raw_turn)
+            if isinstance(t.get('messages'), list):
+                t['messages'], _ = strip_collection_steering_from_messages(t['messages'])
+            if isinstance(t.get('prompt'), list):
+                t['prompt'], _ = strip_collection_steering_from_messages(t['prompt'])
+            if isinstance(t.get('clean_prompt_ids'), list) and t['clean_prompt_ids']:
+                t['prompt_ids'] = list(t['clean_prompt_ids'])
+                t['prompt_token_ids'] = list(t['clean_prompt_ids'])
+            clean_turns.append(t)
+        row['turns'] = clean_turns
+    return row
 
 
 def _clamp01(x: float) -> float:
@@ -295,6 +674,8 @@ def extract_idiomatic_signals(
     bash_calls = 0
     file_tool_calls = 0
     rlm_primitive_calls = 0
+    ask_batch_calls = 0
+    spawn_inspector_calls = 0
     uses_parallel = False
     uses_finish_eval = False
     child_invocations: set[str] = set()
@@ -331,7 +712,10 @@ def extract_idiomatic_signals(
             elif name in _RLM_TOOLS:
                 rlm_primitive_calls += 1
                 if name == 'askBatch':
+                    ask_batch_calls += 1
                     uses_parallel = True
+                elif name == 'spawnInspector':
+                    spawn_inspector_calls += 1
             elif name == 'eval':
                 eval_calls += 1
                 code = str(args.get('code') or '')
@@ -345,7 +729,11 @@ def extract_idiomatic_signals(
                     rlm_hits = _RLM_PRIMITIVE_RE.findall(code)
                     if rlm_hits:
                         rlm_primitive_calls += len(rlm_hits)
-                        if any('askBatch' in h for h in rlm_hits):
+                        ab_hits = len(_ASK_BATCH_RE.findall(code))
+                        si_hits = len(_SPAWN_INSPECTOR_RE.findall(code))
+                        ask_batch_calls += ab_hits
+                        spawn_inspector_calls += si_hits
+                        if ab_hits > 0:
                             uses_parallel = True
                     if _PARALLEL_RE.search(code):
                         uses_parallel = True
@@ -430,6 +818,8 @@ def extract_idiomatic_signals(
         file_tool_calls=file_tool_calls,
         rlm_primitive_calls=rlm_primitive_calls,
         mounted_proc_calls=mounted_proc_calls,
+        ask_batch_calls=ask_batch_calls,
+        spawn_inspector_calls=spawn_inspector_calls,
     )
 
 
@@ -652,7 +1042,11 @@ def apply_tinker_reward_shaping(
                     ep['all_pass_micro_bonuses_zeroed'] = True
 
     # 0. Mixed-delegation redundant-worker gate: zero out worker_delegation when Inkling tokens >= best non-delegated pass.
-    if gate_redundant_delegation and len(passing) >= 2 and (not is_all_pass_group or shape_all_pass):
+    # Exempt explicit delegation_mode='heavy' groups where parallel fan-out is intentionally conditioned.
+    is_heavy_deleg_group = any(
+        normalize_delegation_mode(ep.get('delegation_mode')) == 'heavy' for ep in episodes
+    )
+    if gate_redundant_delegation and not is_heavy_deleg_group and len(passing) >= 2 and (not is_all_pass_group or shape_all_pass):
         non_deleg_passes = [ep for ep in passing if not _episode_has_delegation(ep)]
         deleg_passes = [ep for ep in passing if _episode_has_delegation(ep)]
         if non_deleg_passes and deleg_passes:
@@ -942,23 +1336,44 @@ def score_delegation_steering_rubric(
     require_token_offload: bool = True,
     worker_token_cost_ratio: float = 0.1,
     legacy_offload_share: bool = False,
+    effort_level: str | None = None,
+    delegation_mode: str | None = None,
+    ask_batch_calls: int = 0,
+    spawn_inspector_calls: int = 0,
+    rlm_fanout_calls: int = 0,
+    child_invocations: int = 0,
+    model_calls: int | None = None,
+    call_budget: int | None = None,
+    repeated_actions: int = 0,
+    is_multifile_or_long_context: bool = False,
+    fanout_bonus_cap: float = 0.08,
+    solo_adherence_bonus_cap: float = 0.06,
 ) -> RubricScore:
-    """Rubric 3: Heterogeneous orchestration where Inkling steers ``LFM3-1.7B`` child subfunction workers.
+    """Rubric 3: Heterogeneous orchestration & controllable effort/delegation steering.
 
-    Rewards exact final task oracle pass, plus pass-only bonuses for conserving Inkling tokens and genuinely
-    offloading work to ``LFM3-1.7B`` workers without rewarding worker verbosity:
-      - ``worker_delegation`` requires ``worker_calls_succeeded > 0`` and ``worker_tokens > 0`` (real token offload,
-        never mere call presence) and scores weighted total cost savings against ``inkling_token_budget``:
-        ``effective_cost = inkling_tokens + worker_token_cost_ratio * worker_tokens`` (default ``0.1``),
-        ``effective_cost_savings = clamp01(1 - effective_cost / inkling_token_budget)``, scaled by
-        ``worker_calls_succeeded / worker_calls_total``. Holding ``inkling_tokens`` and task outcome fixed, a more
-        verbose worker NEVER earns strictly higher reward (monotonically non-increasing in ``worker_tokens``).
-      - Opt-out ``legacy_offload_share=True`` restores the legacy ``offload_share * inkling_efficiency_ratio``
-        formula; ``require_token_offload=False`` restores legacy call-presence scoring.
+    Rewards exact final task oracle pass, plus pass-only bonuses for conserving Inkling tokens, genuinely
+    offloading work to ``LFM3-1.7B`` workers / RLM fan-out primitives (``askBatch`` / ``spawnInspector``),
+    and honoring controllable ``[effort=..., delegation=...]`` regimes:
+      - ``delegation_mode=None`` (legacy default): bit-exact cost-aware worker offload scoring
+        (``effective_cost = inkling_tokens + worker_token_cost_ratio * worker_tokens``, monotonically
+        non-increasing in ``worker_tokens``).
+      - ``delegation_mode="heavy"``: rewards real ``askBatch`` / ``spawnInspector`` fan-out (or multi-worker
+        token offload) when solving multi-file/long-context work, with anti-spam guard (zeroed if
+        ``repeated_actions >= 2``). Solo solves still earn full base ``1.0`` pass reward so passing strictly
+        dominates failing, while passing fan-out solves earn strictly more.
+      - ``delegation_mode="solo"``: rewards concise direct execution without wasted delegation overhead
+        (discrete ``solo_adherence`` bonus iff zero worker/child/fan-out calls, plus concise Inkling efficiency;
+        wasted delegation earns ``0.0`` delegation & adherence bonus).
+      - ``effort_level``: ``"low"`` tightens effective token/call budget (``0.5x``) and raises efficiency weight
+        (``1.25x``); ``"medium"`` keeps default scaling; ``"high"`` relaxes efficiency cap (``0.25x``) so deep
+        multi-step verification is not penalized.
     """
     cost_ratio = float(worker_token_cost_ratio)
     if not math.isfinite(cost_ratio) or cost_ratio < 0.0:
         raise ValueError(f'worker_token_cost_ratio must be >= 0 and finite, got {worker_token_cost_ratio}')
+
+    eff_level = normalize_effort_level(effort_level)
+    del_mode = normalize_delegation_mode(delegation_mode)
 
     is_to = bool(timed_out or truncated)
     if is_to or not task_passed:
@@ -971,12 +1386,34 @@ def score_delegation_steering_rubric(
                 'base': 0.0,
                 'inkling_efficiency': 0.0,
                 'worker_delegation': 0.0,
+                'fanout_bonus': 0.0,
+                'solo_adherence': 0.0,
                 'offload_share': 0.0,
                 'effective_cost_savings': 0.0,
                 'inkling_efficiency_ratio': 0.0,
             },
         )
-    eff = _efficiency_bonus(inkling_tokens, inkling_token_budget, efficiency_bonus_cap)
+
+    # Effort-conditioned efficiency budget & cap (default/None preserves exact legacy efficiency_bonus_cap).
+    eff_cap = float(efficiency_bonus_cap)
+    eff_tok_budget = float(inkling_token_budget) if inkling_token_budget is not None else None
+    eff_call_budget = float(call_budget) if call_budget is not None else None
+    if eff_level == 'low':
+        eff_cap = eff_cap * 1.25
+        if eff_tok_budget is not None and eff_tok_budget > 0.0:
+            eff_tok_budget = max(1.0, eff_tok_budget * 0.5)
+        if eff_call_budget is not None and eff_call_budget > 0.0:
+            eff_call_budget = max(1.0, eff_call_budget * 0.5)
+    elif eff_level == 'high':
+        eff_cap = eff_cap * 0.25
+
+    eff = _efficiency_bonus(
+        inkling_tokens,
+        eff_tok_budget,
+        eff_cap,
+        secondary_used=(model_calls if del_mode == 'solo' else None),
+        secondary_budget=(eff_call_budget if del_mode == 'solo' else None),
+    )
     if inkling_tokens is not None and inkling_token_budget is not None and float(inkling_token_budget) > 0.0:
         inkling_eff_ratio = _clamp01(1.0 - (float(inkling_tokens) / float(inkling_token_budget)))
     elif inkling_tokens is not None and inkling_token_budget is None:
@@ -987,7 +1424,7 @@ def score_delegation_steering_rubric(
     deleg = 0.0
     offload_share = 0.0
     effective_cost_savings = 0.0
-    if int(worker_calls_total) > 0 and int(worker_calls_succeeded) > 0:
+    if del_mode != 'solo' and int(worker_calls_total) > 0 and int(worker_calls_succeeded) > 0:
         call_rate = _clamp01(float(worker_calls_succeeded) / float(worker_calls_total))
         if not require_token_offload:
             deleg = float(delegation_bonus_cap) * call_rate
@@ -1005,15 +1442,47 @@ def score_delegation_steering_rubric(
             else:
                 deleg = float(delegation_bonus_cap) * call_rate * effective_cost_savings
 
+    real_rlm_fanout = max(0, int(ask_batch_calls)) + max(0, int(spawn_inspector_calls)) + max(0, int(rlm_fanout_calls))
+    total_deleg_overhead = (
+        real_rlm_fanout
+        + max(0, int(worker_calls_total))
+        + max(0, int(child_invocations))
+    )
+    not_looping = int(repeated_actions) < 2
+
+    fanout_bonus = 0.0
+    solo_adherence = 0.0
+    if del_mode == 'heavy':
+        cap_heavy = float(fanout_bonus_cap) if is_multifile_or_long_context else min(float(fanout_bonus_cap), 0.06)
+        has_real_worker_fanout = (
+            int(worker_calls_succeeded) >= 2
+            and worker_tokens is not None
+            and int(worker_tokens) > 0
+        )
+        if not_looping and real_rlm_fanout > 0:
+            # Reward real askBatch / spawnInspector fan-out (full cap at >= 2 fanout calls or parallel askBatch).
+            depth = 1.0 if (int(ask_batch_calls) >= 1 or real_rlm_fanout >= 2) else 0.75
+            fanout_bonus = cap_heavy * depth
+        elif not_looping and has_real_worker_fanout:
+            fanout_bonus = cap_heavy * 0.85
+    elif del_mode == 'solo':
+        if total_deleg_overhead == 0 and not_looping:
+            solo_adherence = float(solo_adherence_bonus_cap)
+    elif del_mode == 'balanced':
+        if not_looping and real_rlm_fanout > 0 and inkling_eff_ratio > 0.0:
+            fanout_bonus = min(0.02, float(fanout_bonus_cap) * 0.25)
+
     return RubricScore(
         family='delegation_steering',
-        reward=1.0 + eff + deleg,
+        reward=1.0 + eff + deleg + fanout_bonus + solo_adherence,
         passed=True,
         timed_out=False,
         components={
             'base': 1.0,
             'inkling_efficiency': eff,
             'worker_delegation': deleg,
+            'fanout_bonus': fanout_bonus,
+            'solo_adherence': solo_adherence,
             'offload_share': offload_share,
             'effective_cost_savings': effective_cost_savings,
             'inkling_efficiency_ratio': inkling_eff_ratio,
@@ -1359,6 +1828,14 @@ def score_episode_by_rubric(
     require_delegation_token_offload: bool = True,
     worker_token_cost_ratio: float = 0.1,
     legacy_offload_share: bool = False,
+    effort_level: str | None = None,
+    delegation_mode: str | None = None,
+    ask_batch_calls: int = 0,
+    spawn_inspector_calls: int = 0,
+    rlm_fanout_calls: int = 0,
+    child_invocations: int = 0,
+    repeated_actions: int = 0,
+    is_multifile_or_long_context: bool = False,
     confirmation_result: Mapping[str, Any] | None = None,
     program_chars: int | None = None,
     char_budget: int | None = None,
@@ -1507,6 +1984,16 @@ def score_episode_by_rubric(
             require_token_offload=bool(require_delegation_token_offload),
             worker_token_cost_ratio=float(worker_token_cost_ratio),
             legacy_offload_share=bool(legacy_offload_share),
+            effort_level=effort_level,
+            delegation_mode=delegation_mode,
+            ask_batch_calls=int(ask_batch_calls),
+            spawn_inspector_calls=int(spawn_inspector_calls),
+            rlm_fanout_calls=int(rlm_fanout_calls),
+            child_invocations=int(child_invocations),
+            model_calls=model_calls,
+            call_budget=call_budget,
+            repeated_actions=int(repeated_actions),
+            is_multifile_or_long_context=bool(is_multifile_or_long_context),
         )
         return outcome, score
 

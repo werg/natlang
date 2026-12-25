@@ -27,6 +27,25 @@ text payloads on every hop:
   intermediate states travel as compressed soft views and are read once at the boundary.
 - **Opacity:** never interpolate or inspect a `Neuralese<T>` value directly in code—pass it as a typed argument to the
   consuming `.nl` or `nl` function, or read it explicitly at the end.
+- **Built-in context helpers (`askBatch` and `compressOutput`):** both are exported from `@natlang/node` / `@natlang/browser`
+  and bound directly in every `.nl` function's `eval` scope (alongside `iterateOn`, `decide`, and `read`):
+  - `await askBatch(prompts, { concurrency?, instruction?, representation?, onCall? })` runs bounded-concurrency
+    parallel sub-queries (default concurrency `4`) in isolated child contexts, preserving exact input order and
+    forwarding live `Neuralese<string>` prompts/instructions untouched. `representation` defaults to `'auto'` (returning
+    `Neuralese<string>` states on native runtimes and plain strings on text-only runtimes); pass `{ representation: 'text' }`
+    for plain strings or `{ representation: 'neuralese' }` to require soft states.
+  - `await compressOutput(input, query?, { mode?, representation?, tool?, resolveHandle?, chunkChars?, concurrency?, onCall? })`
+    accepts raw text, a live `Neuralese<string>`, or an offloaded handle/record (`{ handleId, text }`) paired with
+    `resolveHandle`. Whenever the active runtime supports native compaction (`supportsNeuralese(driver)` with
+    `neuralese.capture`, `port`, or `view`), it runs the native learned `compact-value` operator directly (hierarchically
+    chunking and reducing native states if the input exceeds a finite `contextTokens` window—never middle-slicing),
+    returning a live `Neuralese<string>` state (or unpacked text when `{ representation: 'text' }`). When native
+    compaction is unavailable or `{ mode: 'nl' }` is selected, it falls back to a lossless chunked `.nl` map-reduce pass
+    (default `24_000` chars/chunk) so nothing is dropped from the middle.
+  - **Errors & recovery:** passing `{ mode: 'native' }` or `{ representation: 'neuralese' }` on a text-only runtime
+    throws `NeuraleseUnsupportedError`—omit the option or use `'auto'` / `'text'` unless a Neuralese backend is
+    configured. Invalid `concurrency` (< 1) or `chunkChars` (< 256) throws `RangeError`; calling `askBatch` / `compressOutput`
+    as a tool instead of inside `eval` is rejected with a one-sentence reminder to call `await askBatch(...)` / `await compressOutput(...)` in `eval`.
 
 ## Neuralese in Bash pipelines (`natlang ask`, `natlang call`, `natlang read`)
 

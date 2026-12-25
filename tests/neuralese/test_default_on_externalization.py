@@ -161,20 +161,23 @@ def test_launch_auto_discovery_defaults_and_opt_outs(tmp_path: Path, monkeypatch
     assert actor_opt_out[actor_opt_out.index("--engine") + 1] == "sglang"
     assert actor_opt_out[actor_opt_out.index("--sglang-adapter-slots") + 1] == "0"
 
-    # copy_domain_for_run ignores scratch training files while keeping real domain/weight files.
-    wdir = paths["domain"] / "packages" / "lang-python" / ".natlang" / "weights"
-    (wdir / "package_train_episodes.jsonl").write_text("{}\n", encoding="utf-8")
-    (wdir / "chains_train.pkl").write_bytes(b"scratch-chains")
-    (wdir / "partial.jsonl.tmp").write_text("{}\n", encoding="utf-8")
+    # copy_domain_for_run symlinks heavy read-only weights dirs while ignoring scratch files in copied dirs.
+    pkg_dir = paths["domain"] / "packages" / "lang-python"
+    wdir = pkg_dir / ".natlang" / "weights"
+    (pkg_dir / "package_train_episodes.jsonl").write_text("{}\n", encoding="utf-8")
+    (pkg_dir / "chains_train.pkl").write_bytes(b"scratch-chains")
+    (pkg_dir / "partial.jsonl.tmp").write_text("{}\n", encoding="utf-8")
     (wdir / "manifest.json").write_text('{"schema":"natlang.adapters/v1"}\n', encoding="utf-8")
 
     copied = tmp_path / "copied_domain"
     launch_evolve_local_adapted.copy_domain_for_run(paths["domain"], copied)
-    copied_wdir = copied / "packages" / "lang-python" / ".natlang" / "weights"
+    copied_pkg = copied / "packages" / "lang-python"
+    copied_wdir = copied_pkg / ".natlang" / "weights"
+    assert copied_wdir.is_symlink()
     assert (copied_wdir / "manifest.json").is_file()
-    assert not (copied_wdir / "package_train_episodes.jsonl").exists()
-    assert not (copied_wdir / "chains_train.pkl").exists()
-    assert not (copied_wdir / "partial.jsonl.tmp").exists()
+    assert not (copied_pkg / "package_train_episodes.jsonl").exists()
+    assert not (copied_pkg / "chains_train.pkl").exists()
+    assert not (copied_pkg / "partial.jsonl.tmp").exists()
 
 
 def test_serve_native_checkpoint_auto_discovery_and_stack_summary(
@@ -251,8 +254,8 @@ def test_domain_meta_bank_svd_and_low_dof_projection(tmp_path: Path) -> None:
     torch.manual_seed(7)
     identity = _fake_native_identity()
     layers = {
-        "port.hf.model.layers.0.self_attn.q_proj": (48, 32),
-        "port.hf.model.layers.1.mlp.down_proj": (32, 64),
+        "port.hf.model.layers.0.self_attn.q_proj.weight": (48, 32),
+        "port.hf.model.layers.1.mlp.down_proj.weight": (32, 64),
     }
     true_rank = 4
     shared_u: dict[str, torch.Tensor] = {}
@@ -416,23 +419,36 @@ def test_evolve_seesaw_driver_phase_a_b_c_plan_and_auto_discovery(
     )
 
     phases = [step["phase"] for step in plan["commands"]]
-    assert phases == ["A_posmem_seesaw", "B_variational_kb_rl", "C_inkling_kb_steering"]
+    assert phases == [
+        "A_posmem_seesaw",
+        "A2_fwem_memory_token_reader",
+        "B_variational_kb_rl",
+        "C_inkling_kb_steering",
+    ]
 
-    # Phase A checks
+    # Phase A checks (including FWEM flags)
     cmd_a = plan["commands"][0]["cmd"]
     assert "train_position_memory.py" in cmd_a[2]
     assert "--ffn-lora-rank" in cmd_a and cmd_a[cmd_a.index("--ffn-lora-rank") + 1] == "16"
     assert "--superposition-compression-ratio" in cmd_a
+    assert "--freeze-backbone-mlp" in cmd_a
+    assert "--warmup-fixed-reads" in cmd_a
+    assert "--match-embed-rms" in cmd_a
+
+    # Phase A2 checks (FWEM UncertaintyGatedMemoryTokenReader sidecar trainer)
+    cmd_a2 = plan["commands"][1]["cmd"]
+    assert "train_fwem_memory_token_reader.py" in cmd_a2[2]
+    assert "--posmem-dir" in cmd_a2 and str(work_dir / "posmem") in cmd_a2
 
     # Phase B checks (auto-discovered hkb_overlay.sqlite, variational_rollouts.jsonl, and NQP!)
-    cmd_b = plan["commands"][1]["cmd"]
+    cmd_b = plan["commands"][2]["cmd"]
     assert "train_kb_only_rl.py" in cmd_b[2]
     assert str(paths["hkb_overlay"]) in cmd_b
     assert str(var_rollouts) in cmd_b
     assert "--query-projector" in cmd_b and str(paths["nqp"]) in cmd_b
 
     # Phase C checks (auto-discovered t2-state + explicit traces & steering_out)
-    cmd_c = plan["commands"][2]["cmd"]
+    cmd_c = plan["commands"][3]["cmd"]
     assert "train_inkling_kb_encoder.py" in cmd_c[2]
     assert "--data" in cmd_c and str(traces) in cmd_c
     assert "--work" in cmd_c and str(steering_out) in cmd_c
@@ -440,13 +456,14 @@ def test_evolve_seesaw_driver_phase_a_b_c_plan_and_auto_discovery(
     assert "--lfm-checkpoint" in cmd_c and str(paths["ckpt"]) in cmd_c
     assert "--lfm-base" in cmd_c and str(paths["base"]) in cmd_c
 
-    # Opt-outs cleanly skip Phases B and C.
+    # Opt-outs cleanly skip Phases A2, B, and C.
     args_opt_out = parser.parse_args([
         "--domain-dir", str(paths["domain"]),
         "--work-dir", str(work_dir),
         "--checkpoint", str(paths["ckpt"]),
         "--lfm-base", str(paths["base"]),
         "--inkling-steering-traces", str(traces),
+        "--no-memory-token-reader",
         "--no-kb-rl",
         "--no-inkling-steering",
     ])
@@ -459,6 +476,7 @@ def test_evolve_seesaw_driver_phase_a_b_c_plan_and_auto_discovery(
     )
     assert [step["phase"] for step in plan_opt_out["commands"]] == ["A_posmem_seesaw"]
     skipped = {s["phase"]: s["reason"] for s in plan_opt_out["skipped_phases"]}
+    assert skipped["A2_fwem_memory_token_reader"] == "opted_out"
     assert skipped["B_variational_kb_rl"] == "opted_out"
     assert skipped["C_inkling_kb_steering"] == "opted_out"
 

@@ -205,3 +205,13 @@ export { pluggable } from "./pluggable.js";
 export type { PluggableMode, PluggableImplementations, PluggableOptions } from "./pluggable.js";
 
 export {selectReference,bindRoles,bindQuotation,evidenceAt,type ReferenceResult} from './references.js';
+export { askBatch, compressOutput } from './context-helpers.js';
+export type {
+  AskBatchCallTelemetry,
+  AskBatchOptions,
+  CompressOutputCallTelemetry,
+  CompressOutputHandleObject,
+  CompressOutputMode,
+  CompressOutputOptions,
+  ContextHelperRepresentation,
+} from './context-helpers.js';

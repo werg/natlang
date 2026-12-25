@@ -103,6 +103,8 @@ export function scopeDeclarations(scope: EvalScopeDeclarations, iterationHelper?
   const named = new Set([...explicit]);
   if (!named.has('decide')) lines.push('declare function decide<A extends unknown[], T>(fn: (...args: A) => Promise<T>, ...args: A): ' +
     'Promise<{ value: T; probabilities: { value: T; probability: number }[]; confidence: number; scored: boolean }>;');
+  if (!named.has('askBatch')) lines.push('declare function askBatch(prompts: readonly unknown[], options?: { concurrency?: number; instruction?: unknown; representation?: "auto" | "text" | "crisp" | "neuralese"; onCall?: (event: any) => void }): Promise<any[]>;');
+  if (!named.has('compressOutput')) lines.push('declare function compressOutput(input: unknown, query?: unknown, options?: { mode?: "auto" | "native" | "nl"; representation?: "auto" | "text" | "crisp" | "neuralese"; tool?: string; resolveHandle?: (handle: string) => unknown; chunkChars?: number; concurrency?: number; onCall?: (event: any) => void }): Promise<any>;');
   // The runtime writes a model-written Neuralese literal as this call; its contextual type types it.
   lines.push(`declare function ${NEURALESE_LITERAL_INTRINSIC}<T>(id: string, constant?: true, sourceOccurrence?: string): T;`);
   // ...and a model-written soft function body, the whole template of `nl.with({ … })`...``, as this one.

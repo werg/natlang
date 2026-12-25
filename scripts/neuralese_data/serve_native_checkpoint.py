@@ -360,6 +360,7 @@ def apply_adaptation_auto_discovery(args, checkpoint=None, *, data_nvme_root=Non
             no_t3=no_t3,
             no_position_memory=no_pm,
             no_decision_head=no_dh,
+            no_inkling_steering=bool(getattr(args, 'no_inkling_steering', False)),
         )
 
     if discovered is not None:
@@ -462,7 +463,7 @@ def build_adaptation_stack_summary(args, *, compile_site_service=None, position_
     pm_health = (
         engine.position_memory_health()
         if engine is not None and callable(getattr(engine, 'position_memory_health', None))
-        else (position_memory.health_payload() if position_memory is not None else None)
+        else (position_memory.health_payload() if callable(getattr(position_memory, 'health_payload', None)) else None)
     )
     pm_active = bool(position_memory is not None or (isinstance(pm_health, dict) and pm_health.get('position_memory_active')))
     pm_dir = (

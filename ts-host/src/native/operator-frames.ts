@@ -92,6 +92,18 @@ export function framedState(operator: CompactSite['operator'] | 'compact-history
 export const OPERATOR_SPAN_CAPS: Record<CompactSite['operator'] | 'compact-history', number> = {
   'compact-value': 512, 'compact-params': 384, 'compact-history': 1024, 'extract': 256 };
 
+/** Per-invocation monotonic counter for `#operator-<n>` invocation IDs, shared across automatic and explicit operator writes. */
+const OPERATOR_CALL_COUNTERS = new Map<string, number>();
+export function nextOperatorIndex(callId: string): number {
+  const index = (OPERATOR_CALL_COUNTERS.get(callId) ?? 0) + 1;
+  OPERATOR_CALL_COUNTERS.delete(callId);
+  OPERATOR_CALL_COUNTERS.set(callId, index);
+  while (OPERATOR_CALL_COUNTERS.size > 4096) {
+    OPERATOR_CALL_COUNTERS.delete(OPERATOR_CALL_COUNTERS.keys().next().value!);
+  }
+  return index;
+}
+
 /** Conservative characters-per-token density for bounding operator prompts so dense JSON/code values stay within `contextTokens`. */
 export const OPERATOR_INPUT_CHARS_PER_TOKEN = 2.5;
 /** Token reserve for chat template framing, role markers, and empty think tags around an operator prompt. */

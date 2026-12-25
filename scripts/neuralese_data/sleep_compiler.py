@@ -234,6 +234,18 @@ def _discover_domain_packages(domain_root: Path) -> list[str]:
     )
 
 
+def discover_all_domains(domains_root: Path | None = None) -> list[Path]:
+    """Discover all living NatLang domain directories containing a `packages/` subdirectory."""
+    root_dir = Path(domains_root).resolve() if domains_root is not None else (REPO_ROOT / 'domains')
+    if not root_dir.is_dir():
+        return []
+    return sorted(
+        p.resolve()
+        for p in root_dir.iterdir()
+        if p.is_dir() and not p.name.startswith('.') and (p / 'packages').is_dir()
+    )
+
+
 def _normalize_mounted_packages(raw: Any) -> list[str]:
     if not isinstance(raw, (list, tuple)):
         return []
@@ -294,12 +306,25 @@ def _normalize_raw_executor_row(row: Mapping[str, Any], run_dir: Path) -> dict[s
     slimmed = _slim_turns(turns)
     if not slimmed:
         return None
-    ep_id = str(row.get('episode_id') or row.get('attemptId') or '')
+    meta = row.get('metadata') if isinstance(row.get('metadata'), Mapping) else {}
+    ep_id = str(row.get('episode_id') or row.get('attemptId') or meta.get('attempt_id') or meta.get('episode_key') or '')
     task_id = str(row.get('task_id') or row.get('taskId') or '')
     if not (ep_id and task_id):
         return None
-    source_group = str(row.get('source_group') or row.get('sourceGroup') or task_id)
-    mounted = _normalize_mounted_packages(row.get('mounted_packages') or row.get('mountedPackages'))
+    src_groups = row.get('source_groups') or row.get('sourceGroups') or ()
+    source_group = str(
+        row.get('source_group')
+        or row.get('sourceGroup')
+        or (src_groups[0] if isinstance(src_groups, (list, tuple)) and src_groups else '')
+        or meta.get('group_id')
+        or task_id
+    )
+    mounted = _normalize_mounted_packages(
+        row.get('mounted_packages')
+        or row.get('mountedPackages')
+        or meta.get('mounted_packages')
+        or meta.get('mountedPackages')
+    )
     caps = [str(c) for c in (row.get('exercised_capabilities') or row.get('exercisedCapabilities') or ()) if c]
     return {
         'schema': 'natlang.rollout/1',
@@ -308,7 +333,7 @@ def _normalize_raw_executor_row(row: Mapping[str, Any], run_dir: Path) -> dict[s
         'episode_id': ep_id,
         'task_id': task_id,
         'source_group': source_group,
-        'domain': row.get('domain'),
+        'domain': row.get('domain') or meta.get('evolve_domain') or meta.get('domain'),
         'split': 'train',
         'passed': True,
         'episode_val_score': float(row.get('episode_val_score', row.get('reward', 1.0)) or 1.0),
@@ -1954,6 +1979,7 @@ def _collect_verified_episodes_by_package(
 
             exec_candidates = [
                 rdir / 'converted' / 'executor_rollouts.jsonl',
+                rdir / 'exports' / 'executor_trajectories.jsonl',
                 rdir / 'executor_rollouts.jsonl',
                 rdir / 'executor_trajectories.jsonl',
             ]
@@ -3052,7 +3078,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         description='Autonomous background Sleep Compiler for Disk-Backed MoE package LoRAs, HKB overlay, and Layer-1 KB consolidation.'
     )
     parser.add_argument('domain_pos', nargs='?', default=None, help='Living domain directory or name under domains/<domain>')
-    parser.add_argument('--domain', dest='domain_flag', default=None, help='Living domain directory or name under domains/<domain>')
+    parser.add_argument('--domain', dest='domain_flags', action='append', default=[], help='Living domain directory or name under domains/<domain> (repeatable)')
+    parser.add_argument('--all-domains', action='store_true', help='Discover and run Sleep Compiler across all living domains under domains/* (e.g. data-analytics, knowledge-operations, legal-evidence, software-engineering)')
+    parser.add_argument('--domains-root', type=Path, default=None, help='Optional domains root directory for --all-domains (default: <repo>/domains)')
     parser.add_argument('--run-dir', action='append', type=Path, default=[], help='Completed evolve run directory (repeatable)')
     parser.add_argument('--runs-glob', action='append', default=[], help='Glob pattern matching completed evolve run directories (repeatable)')
     parser.add_argument('--manifest', action='append', default=[], help='Explicit held-out manifest.json path(s)')
@@ -3103,12 +3131,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--python-bin', default=None, help='Explicit python binary for emitted/invoked training commands')
     parser.add_argument('--report-out', type=Path, default=None, help='Output path for the JSON sleep-pass report')
     args = parser.parse_args(argv)
+    # Keep legacy `.domain_flag` attribute populated when a single --domain is passed.
+    args.domain_flag = args.domain_flags[0] if args.domain_flags else None
     if args.package_factors_dir is not None:
         if args.weights_out is None and not ((args.domain_flag or args.domain_pos) and args.package_id):
             parser.error('--package-factors-dir requires --weights-out or both --domain and --package-id')
-    elif not (args.domain_flag or args.domain_pos):
-        parser.error('domain directory is required (pass positional DOMAIN or --domain PATH)')
+    elif not (args.all_domains or args.domain_flags or args.domain_pos):
+        parser.error('domain directory is required (pass positional DOMAIN, --domain PATH, or --all-domains)')
     return args
+
+
+def _resolve_target_domains(args: argparse.Namespace) -> list[Path]:
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    if getattr(args, 'all_domains', False):
+        for dom in discover_all_domains(getattr(args, 'domains_root', None)):
+            if dom not in seen:
+                seen.add(dom)
+                targets.append(dom)
+    for raw in (*(getattr(args, 'domain_flags', None) or ()), *( [args.domain_pos] if args.domain_pos else [] )):
+        dom = _resolve_domain_root(raw)
+        if dom not in seen:
+            seen.add(dom)
+            targets.append(dom)
+    if not targets:
+        raise FileNotFoundError('No living domain directories found to compile.')
+    return targets
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3144,43 +3192,101 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
         return 0
 
-    domain_root = _resolve_domain_root(args.domain_flag or args.domain_pos)
+    target_domains = _resolve_target_domains(args)
     run_dirs = _discover_run_dirs(args.run_dir, args.runs_glob)
-    report = run_sleep_compile(
-        domain_root=domain_root,
-        run_dirs=run_dirs,
-        manifest_paths=args.manifest,
-        exclusion_paths=args.exclusions,
-        min_package_episodes=args.min_package_episodes,
-        growth_threshold=args.growth_threshold,
-        lora_rank=args.lora_rank,
-        train_adapters=args.train_adapters,
-        dry_run_train=args.dry_run_train,
-        refresh_hkb=args.refresh_hkb,
-        hkb_test_trigram_encoder=args.test_trigram_encoder,
-        hkb_pplx_revision=args.hkb_pplx_revision,
-        hkb_warmstart_dir=args.hkb_warmstart_dir,
-        hkb_writer_checkpoint=args.hkb_writer_checkpoint,
-        hkb_encoder_device=args.hkb_encoder_device,
-        run_consolidate=not args.skip_consolidate,
-        build_meta_bank=not args.no_meta_bank,
-        meta_bank_rank=args.meta_bank_rank,
-        base_model=args.base_model,
-        checkpoint=args.checkpoint,
-        base_identity_json=args.base_identity_json,
-        work_dir=args.work_dir,
-        train_budget_gb=args.train_budget_gb,
-        train_priority=args.train_priority,
-        tinker_topk_distill=args.tinker_topk_distill,
-        tinker_topk_sampler=args.tinker_topk_sampler,
-        tinker_topk_k=args.tinker_topk_k,
-        tinker_topk_kl_weight=args.tinker_topk_kl_weight,
-        tinker_topk_key_file=args.tinker_topk_key_file,
-        node_bin=args.node_bin,
-        python_bin=args.python_bin,
-        report_out=args.report_out,
-    )
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    if len(target_domains) == 1 and not getattr(args, 'all_domains', False):
+        domain_root = target_domains[0]
+        report = run_sleep_compile(
+            domain_root=domain_root,
+            run_dirs=run_dirs,
+            manifest_paths=args.manifest,
+            exclusion_paths=args.exclusions,
+            min_package_episodes=args.min_package_episodes,
+            growth_threshold=args.growth_threshold,
+            lora_rank=args.lora_rank,
+            train_adapters=args.train_adapters,
+            dry_run_train=args.dry_run_train,
+            refresh_hkb=args.refresh_hkb,
+            hkb_test_trigram_encoder=args.test_trigram_encoder,
+            hkb_pplx_revision=args.hkb_pplx_revision,
+            hkb_warmstart_dir=args.hkb_warmstart_dir,
+            hkb_writer_checkpoint=args.hkb_writer_checkpoint,
+            hkb_encoder_device=args.hkb_encoder_device,
+            run_consolidate=not args.skip_consolidate,
+            build_meta_bank=not args.no_meta_bank,
+            meta_bank_rank=args.meta_bank_rank,
+            base_model=args.base_model,
+            checkpoint=args.checkpoint,
+            base_identity_json=args.base_identity_json,
+            work_dir=args.work_dir,
+            train_budget_gb=args.train_budget_gb,
+            train_priority=args.train_priority,
+            tinker_topk_distill=args.tinker_topk_distill,
+            tinker_topk_sampler=args.tinker_topk_sampler,
+            tinker_topk_k=args.tinker_topk_k,
+            tinker_topk_kl_weight=args.tinker_topk_kl_weight,
+            tinker_topk_key_file=args.tinker_topk_key_file,
+            node_bin=args.node_bin,
+            python_bin=args.python_bin,
+            report_out=args.report_out,
+        )
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+
+    domain_reports: dict[str, Any] = {}
+    for domain_root in target_domains:
+        dom_report_out = None
+        if args.report_out is not None:
+            ro = Path(args.report_out)
+            if ro.suffix == '.json':
+                dom_report_out = ro.with_name(f'{ro.stem}-{domain_root.name}{ro.suffix}')
+            else:
+                dom_report_out = ro / f'sleep-compiler-{domain_root.name}-report.json'
+        domain_reports[domain_root.name] = run_sleep_compile(
+            domain_root=domain_root,
+            run_dirs=run_dirs,
+            manifest_paths=args.manifest,
+            exclusion_paths=args.exclusions,
+            min_package_episodes=args.min_package_episodes,
+            growth_threshold=args.growth_threshold,
+            lora_rank=args.lora_rank,
+            train_adapters=args.train_adapters,
+            dry_run_train=args.dry_run_train,
+            refresh_hkb=args.refresh_hkb,
+            hkb_test_trigram_encoder=args.test_trigram_encoder,
+            hkb_pplx_revision=args.hkb_pplx_revision,
+            hkb_warmstart_dir=args.hkb_warmstart_dir,
+            hkb_writer_checkpoint=args.hkb_writer_checkpoint,
+            hkb_encoder_device=args.hkb_encoder_device,
+            run_consolidate=not args.skip_consolidate,
+            build_meta_bank=not args.no_meta_bank,
+            meta_bank_rank=args.meta_bank_rank,
+            base_model=args.base_model,
+            checkpoint=args.checkpoint,
+            base_identity_json=args.base_identity_json,
+            work_dir=args.work_dir,
+            train_budget_gb=args.train_budget_gb,
+            train_priority=args.train_priority,
+            tinker_topk_distill=args.tinker_topk_distill,
+            tinker_topk_sampler=args.tinker_topk_sampler,
+            tinker_topk_k=args.tinker_topk_k,
+            tinker_topk_kl_weight=args.tinker_topk_kl_weight,
+            tinker_topk_key_file=args.tinker_topk_key_file,
+            node_bin=args.node_bin,
+            python_bin=args.python_bin,
+            report_out=dom_report_out,
+        )
+    multi_report = {
+        'schema': 'natlang.sleep-compiler-multi-report/1',
+        'timestamp': _utc_now_iso(),
+        'domains': [d.name for d in target_domains],
+        'run_dirs_scanned': [str(d) for d in run_dirs],
+        'total_packages_ready': sum(len(r['packages_ready_for_lora']) for r in domain_reports.values()),
+        'domain_reports': domain_reports,
+    }
+    if args.report_out is not None and Path(args.report_out).suffix == '.json':
+        _atomic_write_json(Path(args.report_out).resolve(), multi_report)
+    print(json.dumps(multi_report, indent=2, ensure_ascii=False))
     return 0
 
 

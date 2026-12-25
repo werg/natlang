@@ -878,7 +878,7 @@ function compileScopeSnippetUnhinted(source: string, options: ScopeCompileOption
   const knownHelperNames = new Set([...inputNames, ...localNames, ...helperNames, ...opaqueNames, ...captureNames,
     ...serviceNames, ...bindings.map(binding => binding.name), ...(options.persistentHelperNames ?? []),
     // Eval built-ins present in every call, and the binding model-written Neuralese literals lower to.
-    'nl', 'iterateOn', 'transcript', 'decide', 'refine', 'assume', 'search_code', 'NatlangContext', 'read', '__neuralese']);
+    'nl', 'iterateOn', 'askBatch', 'compressOutput', 'transcript', 'decide', 'refine', 'assume', 'search_code', 'NatlangContext', 'read', '__neuralese']);
   const transientNames = new Set(bindings.filter(binding => binding.transient).map(binding => binding.name));
   const persistentTypeNames = new Set(options.persistentTypeNames ?? []);
   const helperChecker = helperCandidates.length ? checkerFor(file) : undefined;

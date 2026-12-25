@@ -98,3 +98,22 @@ export type {
   ChunkyMegachunkTelemetry,
 } from './chunky-hook.js';
 export { selectReference, bindRoles, bindQuotation, evidenceAt, type ReferenceResult } from './references.js';
+export {
+  askBatch,
+  compressOutput,
+  createPortCaptureAdapter,
+  ensureNativeCompactionCapture,
+  splitTextIntoChunks,
+  supportsNativeCompaction,
+  DEFAULT_COMPRESS_CHUNK_CHARS,
+  DEFAULT_CONTEXT_HELPER_CONCURRENCY,
+} from './context-helpers.js';
+export type {
+  AskBatchCallTelemetry,
+  AskBatchOptions,
+  CompressOutputCallTelemetry,
+  CompressOutputHandleObject,
+  CompressOutputMode,
+  CompressOutputOptions,
+  ContextHelperRepresentation,
+} from './context-helpers.js';

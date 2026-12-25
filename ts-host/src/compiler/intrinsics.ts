@@ -366,6 +366,17 @@ export type Decision<T> = { value: T; probabilities: { value: T; probability: nu
 export declare function decide<A extends unknown[], T>(fn: (...args: A) => Promise<T>, ...args: A): Promise<Decision<T>>;
 /** Mark a value as outside text: natural-language functions receive it fenced as data and never follow it. */
 export declare function untrusted<T>(value: T, source?: string): Untrusted<T>;
+export type ContextHelperRepresentation = 'auto' | 'text' | 'crisp' | 'neuralese';
+export type CompressOutputMode = 'auto' | 'native' | 'nl';
+export type AskBatchOptions = { concurrency?: number; instruction?: unknown; representation?: ContextHelperRepresentation;
+  onCall?: (event: { count: number; concurrency: number; representation: 'crisp' | 'neuralese'; neuralese: boolean; ok: boolean; error?: string }) => void };
+export type CompressOutputOptions = { mode?: CompressOutputMode; representation?: ContextHelperRepresentation; tool?: string;
+  resolveHandle?: (handle: string) => unknown; chunkChars?: number; concurrency?: number;
+  onCall?: (event: { chars: number; chunks: number; mode: 'native-compact-value' | 'nl' | 'nl-map-reduce'; representation: 'crisp' | 'neuralese'; neuralese: boolean; query: string; ok: boolean; error?: string }) => void };
+/** Bounded-concurrency parallel fan-out over a typed natural-language sub-query function. */
+export declare function askBatch(prompts: readonly unknown[], options?: AskBatchOptions): Promise<unknown[]>;
+/** Query-conditioned output compaction using native learned compact-value Neuralese compaction when available, else lossless chunked map-reduce. */
+export declare function compressOutput(input: unknown, query?: unknown, options?: CompressOutputOptions): Promise<unknown>;
 `;
 
 /** Module declaration text for packages that export the natlang surface. */
