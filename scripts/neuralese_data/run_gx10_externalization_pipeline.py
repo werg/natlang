@@ -3,6 +3,11 @@
 
 Chains ALL FOUR externalization pillars cleanly through `scripts/memory_ledger.py` on a freed GX10 GPU:
 
+  Stage 0 (Optional Tinker-to-Local Native LFM3 Distillation, enabled via `--stages 0,A,B,C`):
+    Runs `scripts/neuralese_data/distill_tinker_evolve_to_native.py` under `memory_ledger.py` into
+    `<out_dir>/stage-0-distill`, emitting a refreshed native LFM3 checkpoint
+    (`<out_dir>/stage-0-distill/checkpoint.pt`) and automatically wiring it forward into Stages A, B, and C.
+
   Stage A (Disk-Backed MoE Sleep Compiler across ALL 4 domains):
     Refreshes per-package LoRAs (`domains/*/packages/*/.natlang/weights/`), domain SVD Meta-Banks &
     SGLang shared bases (`shared_basis_fp32.safetensors` + per-package `shared_basis_core_fp32.safetensors`),
@@ -36,6 +41,7 @@ import datetime as dt
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -136,6 +142,50 @@ def _default_runs_globs(data_nvme: Path) -> list[str]:
     if lego_root.is_dir() and any(lego_root.glob("run-*batch*")):
         globs.append(str(lego_root / "run-*batch*"))
     return globs
+
+
+def _resolve_distill_tinker_runs(
+    raw_specs: Sequence[str],
+    *,
+    data_nvme: Path,
+    fallback_runs: Sequence[str] = (),
+) -> list[Path]:
+    """Resolve explicit `--distill-tinker-runs` (paths/globs/comma-lists) or auto-discover Tinker RL runs."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        rp = p.expanduser().resolve()
+        if rp not in seen:
+            seen.add(rp)
+            found.append(rp)
+
+    if raw_specs:
+        for spec in raw_specs:
+            for item in str(spec).split(","):
+                tok = item.strip()
+                if not tok:
+                    continue
+                if any(ch in tok for ch in "*?["):
+                    for m in sorted(glob.glob(tok, recursive=True)):
+                        mp = Path(m)
+                        if mp.is_dir():
+                            _add(mp)
+                else:
+                    _add(Path(tok))
+        return found
+
+    for pat in ("tinker-online-evolve-rl*", "tinker-rl-*"):
+        for cand in sorted(data_nvme.glob(pat)):
+            if cand.is_dir():
+                _add(cand)
+    if found:
+        return found
+    for fb in fallback_runs:
+        fb_p = Path(fb)
+        if fb_p.is_dir():
+            _add(fb_p)
+    return found
 
 
 def _build_ledger_wrapper(
@@ -273,6 +323,11 @@ def _resolve_inputs(args: argparse.Namespace) -> dict[str, Any]:
         for m in glob.glob(pat, recursive=True)
         if Path(m).is_dir()
     })
+    distill_tinker_runs = _resolve_distill_tinker_runs(
+        getattr(args, "distill_tinker_runs", ()) or (),
+        data_nvme=data_nvme,
+        fallback_runs=matched_runs,
+    )
 
     suite_dir = (
         Path(args.suite_dir).expanduser().resolve()
@@ -307,19 +362,75 @@ def _resolve_inputs(args: argparse.Namespace) -> dict[str, Any]:
         "manifests": manifests,
         "runs_globs": runs_globs,
         "matched_run_count": len(matched_runs),
+        "distill_tinker_runs": distill_tinker_runs,
         "suite_dir": suite_dir,
         "out_dir": out_dir,
     }
 
 
 def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
-    """Build the complete, memory-ledgered Stage A + Stage B + Stage C execution plan."""
+    """Build the complete, memory-ledgered Stage 0 (optional) + Stage A + Stage B + Stage C execution plan."""
     inputs = _resolve_inputs(args)
     py = args.python_bin or sys.executable
     node_bin = find_dev_node_bin()
     out_dir: Path = inputs["out_dir"]
     run_id = str(args.run_id)
     selected_stages = {s.strip().upper() for s in str(args.stages).split(",") if s.strip()}
+    run_stage_0 = "0" in selected_stages
+
+    # Stage 0 (optional): Tinker-to-Local Native LFM3 Distillation -> refreshed checkpoint.pt
+    stage_0_dir = out_dir / "stage-0-distill"
+    stage_0_checkpoint = stage_0_dir / "checkpoint.pt"
+    effective_checkpoint = stage_0_checkpoint if run_stage_0 else inputs["checkpoint"]
+    effective_checkpoint_sha = (
+        "<STAGE_0_DISTILLED_SHA256>" if run_stage_0 else inputs["checkpoint_sha256"]
+    )
+    stage_0_runs = list(inputs["distill_tinker_runs"])
+    distill_steps = getattr(args, "distill_steps", None)
+    distill_epochs = int(getattr(args, "distill_epochs", 2))
+    distill_teacher_sampler = getattr(args, "distill_teacher_sampler", None)
+    stage_0_budget_gb = float(getattr(args, "stage_0_budget_gb", 48.0))
+
+    stage_0_inner: list[str] = [
+        py,
+        "-u",
+        str(REPO_ROOT / "scripts" / "neuralese_data" / "distill_tinker_evolve_to_native.py"),
+        "--out-dir",
+        str(stage_0_dir),
+        "--student-model",
+        str(inputs["base_model"]),
+        "--checkpoint",
+        str(inputs["checkpoint"]),
+        "--trainer",
+        "exp0_sft",
+        "--epochs",
+        str(distill_epochs),
+        "--ledger-unit",
+        f"gx10-ext-stage-0-{run_id}",
+        "--ledger-budget-gb",
+        str(int(round(stage_0_budget_gb))),
+    ]
+    for rdir in stage_0_runs:
+        stage_0_inner.extend(["--run-dir", str(rdir)])
+    for m in inputs["manifests"]:
+        stage_0_inner.extend(["--held-manifest", str(m)])
+    if distill_teacher_sampler:
+        stage_0_inner.extend(["--teacher-sampler-path", str(distill_teacher_sampler)])
+        if not args.no_tinker_topk:
+            stage_0_inner.append("--fetch-teacher-topk")
+
+    stage_0_env: dict[str, str] = {"NATLANG_ALLOW_UNREGISTERED_DATA": "1"}
+    if distill_steps is not None and int(distill_steps) > 0:
+        stage_0_env["NATLANG_DISTILL_MAX_STEPS"] = str(int(distill_steps))
+
+    stage_0_cmd = _build_ledger_wrapper(
+        python_bin=py,
+        unit=f"gx10-ext-stage-0-{run_id}",
+        budget_gb=stage_0_budget_gb,
+        priority=str(args.priority),
+        cmd=stage_0_inner,
+        extra_env=stage_0_env,
+    )
 
     # Stage A: Sleep Compiler across ALL 4 domains
     sleep_work_dir = out_dir / "stage-a-sleep-work"
@@ -335,7 +446,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--base-model",
         str(inputs["base_model"]),
         "--checkpoint",
-        str(inputs["checkpoint"]),
+        str(effective_checkpoint),
         "--lora-rank",
         str(int(args.lora_rank)),
         "--min-package-episodes",
@@ -385,7 +496,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--work-dir",
         str(seesaw_work),
         "--checkpoint",
-        str(inputs["checkpoint"]),
+        str(effective_checkpoint),
         "--hindsight-kb-root",
         str(inputs["hindsight_kb_root"]),
         "--lfm-base",
@@ -461,8 +572,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
     pinned_manifest = {
         "schema": "natlang.pinned-adaptation-manifest/1",
         "generated_at": _utc_stamp(),
-        "checkpoint": str(inputs["checkpoint"]),
-        "checkpoint_sha256": inputs["checkpoint_sha256"],
+        "checkpoint": str(effective_checkpoint),
+        "checkpoint_sha256": effective_checkpoint_sha,
         "true_neuralese_span_in_context": 0,
         "artifacts": {
             "t3_compiler_state": str(inputs["t3_compiler_state"]) if inputs["t3_compiler_state"] else None,
@@ -485,9 +596,9 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--store-dir",
         str(ext_store),
         "--checkpoint",
-        str(inputs["checkpoint"]),
+        str(effective_checkpoint),
         "--checkpoint-sha256",
-        str(inputs["checkpoint_sha256"]),
+        str(effective_checkpoint_sha),
         "--base",
         str(inputs["base_model"]),
         "--port",
@@ -595,9 +706,9 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "--store-dir",
         str(plain_store),
         "--checkpoint",
-        str(inputs["checkpoint"]),
+        str(effective_checkpoint),
         "--checkpoint-sha256",
-        str(inputs["checkpoint_sha256"]),
+        str(effective_checkpoint_sha),
         "--base",
         str(inputs["base_model"]),
         "--port",
@@ -710,6 +821,17 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     stages: list[dict[str, Any]] = []
+    if run_stage_0:
+        stages.append({
+            "stage": "0_distill_tinker_to_native_lfm3",
+            "work_dir": str(stage_0_dir),
+            "output_checkpoint": str(stage_0_checkpoint),
+            "source_checkpoint": str(inputs["checkpoint"]),
+            "distill_tinker_runs": [str(r) for r in stage_0_runs],
+            "distill_teacher_sampler": str(distill_teacher_sampler) if distill_teacher_sampler else None,
+            "distill_steps": int(distill_steps) if distill_steps is not None else None,
+            "cmd": stage_0_cmd,
+        })
     if "A" in selected_stages:
         stages.append({
             "stage": "A_sleep_compiler_all_4_domains",
@@ -752,6 +874,10 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
             "primary_domain": str(inputs["primary_domain"]),
             "checkpoint": str(inputs["checkpoint"]),
             "checkpoint_sha256": inputs["checkpoint_sha256"],
+            "effective_checkpoint": str(effective_checkpoint),
+            "effective_checkpoint_sha256": effective_checkpoint_sha,
+            "stage_0_distill_runs": [str(r) for r in stage_0_runs],
+            "stage_0_output_checkpoint": str(stage_0_checkpoint) if run_stage_0 else None,
             "base_model": str(inputs["base_model"]),
             "hindsight_kb_root": str(inputs["hindsight_kb_root"]),
             "existing_posmem_dir": str(inputs["existing_posmem_dir"]) if inputs["existing_posmem_dir"] else None,
@@ -793,6 +919,21 @@ def _stop_user_unit(unit: str) -> None:
     subprocess.run(["systemctl", "--user", "stop", svc], check=False, capture_output=True)
 
 
+def _patch_stage_c_checkpoint_sha(plan: dict[str, Any], placeholder: str, actual_sha: str) -> None:
+    """Replace Stage 0 SHA placeholder in pinned manifest & Stage C actor commands once Stage 0 writes checkpoint.pt."""
+    if plan.get("pinned_manifest_preview", {}).get("checkpoint_sha256") == placeholder:
+        plan["pinned_manifest_preview"]["checkpoint_sha256"] = actual_sha
+    if plan.get("resolved_inventory", {}).get("effective_checkpoint_sha256") == placeholder:
+        plan["resolved_inventory"]["effective_checkpoint_sha256"] = actual_sha
+    for st in plan.get("stages", []):
+        if not str(st.get("stage", "")).startswith("C_"):
+            continue
+        for arm_key in ("with_externalization", "plain_small"):
+            arm = st.get(arm_key)
+            if isinstance(arm, dict) and isinstance(arm.get("actor_cmd"), list):
+                arm["actor_cmd"] = [actual_sha if tok == placeholder else tok for tok in arm["actor_cmd"]]
+
+
 def execute_pipeline(plan: dict[str, Any]) -> dict[str, Any]:
     out_dir = Path(plan["resolved_inventory"]["out_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -801,7 +942,21 @@ def execute_pipeline(plan: dict[str, Any]) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     for st in plan["stages"]:
         name = st["stage"]
-        if name.startswith(("A_", "B_")):
+        if name.startswith("0_"):
+            subprocess.run(st["cmd"], check=True)
+            out_ckpt = Path(st["output_checkpoint"])
+            model_ckpt = Path(st["work_dir"]) / "model" / "checkpoint.pt"
+            if not out_ckpt.is_file() and model_ckpt.is_file():
+                try:
+                    out_ckpt.symlink_to(model_ckpt)
+                except OSError:
+                    shutil.copy2(model_ckpt, out_ckpt)
+            if out_ckpt.is_file():
+                new_sha = sha256_file_hex_cached(out_ckpt)
+                (out_ckpt.parent / "checkpoint.sha256").write_text(f"{new_sha}\n", encoding="utf-8")
+                _patch_stage_c_checkpoint_sha(plan, "<STAGE_0_DISTILLED_SHA256>", new_sha)
+            results.append({"stage": name, "status": "ok", "output_checkpoint": str(out_ckpt)})
+        elif name.startswith(("A_", "B_")):
             subprocess.run(st["cmd"], check=True)
             results.append({"stage": name, "status": "ok"})
         elif name.startswith("C_"):
@@ -851,7 +1006,12 @@ def build_parser() -> argparse.ArgumentParser:
         description="Turnkey Dec 27 GX10 GPU Externalization & True-Neuralese Launch Pipeline (Stages A -> B -> C via memory_ledger.py)."
     )
     ap.add_argument("--run-id", default=f"dec27-{_utc_stamp()}", help="Unique run identifier for ledger units and output directory")
-    ap.add_argument("--stages", default="A,B,C", help="Comma-separated stages to run: A, B, C (default: A,B,C)")
+    ap.add_argument("--stages", default="A,B,C", help="Comma-separated stages to run: 0, A, B, C (default: A,B,C)")
+    ap.add_argument("--distill-tinker-runs", action="append", default=[], help="Tinker RL run dir(s)/glob(s) for Stage 0 distillation (repeatable or comma-separated)")
+    ap.add_argument("--distill-teacher-sampler", default=None, help="Optional pinned Tinker teacher sampler path for Stage 0 top-K distillation")
+    ap.add_argument("--distill-steps", type=int, default=None, help="Optional step cap hint for Stage 0 distillation (forwarded via NATLANG_DISTILL_MAX_STEPS)")
+    ap.add_argument("--distill-epochs", type=int, default=2, help="Epochs for Stage 0 exp0_sft distillation (default: 2)")
+    ap.add_argument("--stage-0-budget-gb", type=float, default=48.0, help="Ledger budget (GiB) for Stage 0 Tinker-to-local distillation (default: 48.0)")
     ap.add_argument("--out-dir", type=Path, default=None, help="Output directory (default: <data_nvme>/gx10-externalization-<run-id>)")
     ap.add_argument("--data-nvme", type=Path, default=None, help="Override logical data_nvme root")
     ap.add_argument("--data-hdd", type=Path, default=None, help="Override logical data_hdd root")

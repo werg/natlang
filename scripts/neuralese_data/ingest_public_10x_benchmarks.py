@@ -657,6 +657,64 @@ def score_oolong_prediction(pred_raw: str, gold_raw: str, answer_type: str) -> t
         s = re.sub(r"^(?:label|comparison|answer)\s*:\s*", "", s).strip()
         return s
 
+    if atype == "ANSWER_TYPE.COMPARISON":
+        _canonical = {
+            "more common than": "more_common",
+            "more common": "more_common",
+            "less common than": "less_common",
+            "less common": "less_common",
+            "same frequency as": "same_frequency",
+            "the same frequency as": "same_frequency",
+            "the same frequency": "same_frequency",
+            "same frequency": "same_frequency",
+        }
+        _phrases = (
+            "more common than",
+            "less common than",
+            "the same frequency as",
+            "same frequency as",
+            "the same frequency",
+            "same frequency",
+            "more common",
+            "less common",
+        )
+        _neg_prefix_re = re.compile(
+            r"(?:(?:^|\b)(?:not|no|never|neither|nor)|n't)\s+(?:(?:have|has|had|be|is|are|was|were|appear|occur|show)\s+)?(?:the\s+)?$"
+        )
+
+        def _extract_comparison(v: str) -> tuple[str, str | None, bool]:
+            s = _norm_label(v).rstrip(".")
+            matched_polarities: dict[str, str] = {}
+            for phrase in _phrases:
+                for m in re.finditer(rf"\b{re.escape(phrase)}\b", s):
+                    if _neg_prefix_re.search(s[:m.start()]):
+                        continue
+                    pol = _canonical[phrase]
+                    if pol not in matched_polarities:
+                        norm_phrase = "same frequency as" if phrase == "the same frequency as" else phrase
+                        matched_polarities[pol] = norm_phrase
+            if len(matched_polarities) == 1:
+                pol, norm_phrase = next(iter(matched_polarities.items()))
+                return norm_phrase, pol, False
+            if len(matched_polarities) > 1:
+                return s, None, True
+            return s, None, False
+
+        g_list = gold_val if isinstance(gold_val, list) else [gold_val]
+        g_norm, g_pol, _ = _extract_comparison(str(g_list[0])) if g_list else ("", None, False)
+        p_norm, p_pol, p_ambig = _extract_comparison(pred_clean)
+        ok = (not p_ambig) and (
+            (p_pol is not None and g_pol is not None and p_pol == g_pol)
+            or (p_pol is None and g_pol is None and p_norm == g_norm)
+        )
+        return ok, {
+            "answer_type": atype,
+            "pred": p_norm,
+            "gold": g_norm,
+            "raw_pred": _norm_label(pred_clean),
+            "ambiguous": p_ambig,
+        }
+
     g_list = gold_val if isinstance(gold_val, list) else [gold_val]
     if len(g_list) == 1:
         ok = _norm_label(pred_clean) == _norm_label(str(g_list[0]))

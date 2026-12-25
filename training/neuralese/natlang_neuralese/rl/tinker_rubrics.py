@@ -53,6 +53,39 @@ _AWAIT_SUBCALL_RE = re.compile(r'\bawait\s+[A-Za-z_][A-Za-z0-9_]*\s*\(')
 _RLM_PRIMITIVE_RE = re.compile(r'\b(?:spawnInspector|askBatch|compressOutput|iterateOn)\s*\(')
 _ASK_BATCH_RE = re.compile(r'\baskBatch\s*\(')
 _SPAWN_INSPECTOR_RE = re.compile(r'\bspawnInspector\s*\(')
+_CONTRACT_VERIFIER_NAME_RE = re.compile(
+    r'\b(?:sqliteVerifier|polyglotBuildTest|verifyResponse|verifyContract|verifySolution|runVerifier|checkContract|verify_contract|check_contract)\b'
+)
+_TEST_RUNNER_CMD_RE = re.compile(
+    r'\b(?:pytest|unittest|cargo\s+test|go\s+test|node\s+--test|npm\s+test|pnpm\s+test|jest|vitest|ctest|mvn\s+test|gradle\s+test|mypy|tsc\s+--noEmit|bash\s+-n|sh\s+-n)\b'
+)
+_CONTRACT_ASSERT_RE = re.compile(
+    r'(?:\bassert(?:\s+[A-Za-z0-9_(\[\{\'"]|\.(?:strictEqual|deepStrictEqual|deepEqual|equal|throws|rejects|ok|match|doesNotThrow))|\bconsole\.assert\s*\(|\bObject\.is\s*\(|\bPRAGMA\s+table_info\b)'
+)
+_CONTRACT_TYPE_EDGE_RE = re.compile(
+    r'\b(?:typeof|isinstance|Array\.isArray|Number\.isNaN|Number\.isFinite)\b'
+)
+_CONTRACT_EDGE_PROBE_RE = re.compile(
+    r'(?:\b(?:empty|boundary|edge|schema|columns|contract|signature|throws|raises|None|null|undefined|NaN|Infinity)\b|\[\s*\]|-0\b|\bthrow\b|\braise\b|\bexpect\s*\(|\bsys\.exit\b|\bprocess\.exit\b)'
+)
+_SQLITE_VERIFY_RE = re.compile(
+    r'\bsqlite3\b.*\b(?:SELECT|PRAGMA|EXPLAIN)\b',
+    re.IGNORECASE | re.DOTALL,
+)
+_HEAVY_LONG_CONTEXT_KEYWORDS = (
+    'oolong',
+    'map_reduce',
+    'map-reduce',
+    'mapreduce',
+    'multi_item',
+    'multi-item',
+    'multi_doc',
+    'multidoc',
+    'long_context',
+    'long-context',
+)
+HEAVY_LONG_CONTEXT_CHARS = 12_000
+UNDELEGATED_BLOAT_TOKENS = 200_000
 _FILE_TOOLS = frozenset(('read_file', 'write_file', 'edit_file'))
 _RLM_TOOLS = frozenset(('spawnInspector', 'askBatch', 'compressOutput', 'iterateOn'))
 
@@ -138,6 +171,7 @@ class IdiomaticSignals:
     mounted_proc_calls: int = 0
     ask_batch_calls: int = 0
     spawn_inspector_calls: int = 0
+    contract_verify_checks: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -663,6 +697,23 @@ def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
     return {}
 
 
+def _text_has_contract_verification(text: str) -> bool:
+    """Return True if an executed command or eval body performs an independent verifier / edge-case / contract check."""
+    if not text:
+        return False
+    if _CONTRACT_VERIFIER_NAME_RE.search(text):
+        return True
+    if _TEST_RUNNER_CMD_RE.search(text):
+        return True
+    if _CONTRACT_ASSERT_RE.search(text):
+        return True
+    if _SQLITE_VERIFY_RE.search(text):
+        return True
+    if _CONTRACT_TYPE_EDGE_RE.search(text) and _CONTRACT_EDGE_PROBE_RE.search(text):
+        return True
+    return False
+
+
 def extract_idiomatic_signals(
     turns: Sequence[Mapping[str, Any]],
     scored_row: Mapping[str, Any] | None = None,
@@ -679,6 +730,7 @@ def extract_idiomatic_signals(
     rlm_primitive_calls = 0
     ask_batch_calls = 0
     spawn_inspector_calls = 0
+    contract_verify_checks = 0
     uses_parallel = False
     uses_finish_eval = False
     child_invocations: set[str] = set()
@@ -708,8 +760,13 @@ def extract_idiomatic_signals(
             fn = tc.get('function') if isinstance(tc.get('function'), Mapping) else {}
             name = str(fn.get('name') or tc.get('name') or '').strip()
             args = _parse_tool_args(fn.get('arguments') if 'arguments' in fn else tc.get('arguments'))
+            if _CONTRACT_VERIFIER_NAME_RE.search(name):
+                contract_verify_checks += 1
             if name == 'bash':
                 bash_calls += 1
+                cmd_text = str(args.get('cmd') or args.get('command') or '')
+                if _text_has_contract_verification(cmd_text):
+                    contract_verify_checks += 1
             elif name in _FILE_TOOLS:
                 file_tool_calls += 1
             elif name in _RLM_TOOLS:
@@ -725,6 +782,8 @@ def extract_idiomatic_signals(
                 if args.get('finish') is True:
                     uses_finish_eval = True
                 if code:
+                    if _text_has_contract_verification(code):
+                        contract_verify_checks += 1
                     turn_nl = len(_NL_CALL_RE.findall(code))
                     if turn_nl == 0:
                         turn_nl = len(_AWAIT_SUBCALL_RE.findall(code))
@@ -740,11 +799,20 @@ def extract_idiomatic_signals(
                             uses_parallel = True
                     if _PARALLEL_RE.search(code):
                         uses_parallel = True
+            else:
+                # Other exec/verifier tools (e.g. shell/run_command/mounted verifier procedures)
+                cmd_text = str(args.get('cmd') or args.get('command') or args.get('code') or '')
+                if cmd_text and _text_has_contract_verification(cmd_text):
+                    contract_verify_checks += 1
 
     mounted_proc_calls = 0
     if isinstance(scored_row, Mapping):
+        called_procs = scored_row.get('calledProcedures') or ()
+        for proc in called_procs:
+            if _CONTRACT_VERIFIER_NAME_RE.search(str(proc or '')):
+                contract_verify_checks += 1
         mounted_proc_calls = (
-            int(scored_row.get('called_procedures_count') or len(scored_row.get('calledProcedures') or ()))
+            int(scored_row.get('called_procedures_count') or len(called_procs))
             + int(scored_row.get('nested_child_calls') or scored_row.get('nestedChildCalls') or 0)
         )
 
@@ -823,6 +891,7 @@ def extract_idiomatic_signals(
         mounted_proc_calls=mounted_proc_calls,
         ask_batch_calls=ask_batch_calls,
         spawn_inspector_calls=spawn_inspector_calls,
+        contract_verify_checks=contract_verify_checks,
     )
 
 
@@ -887,6 +956,142 @@ def compute_idiomatic_bonus(
         score_frac *= 0.5
 
     return c * _clamp01(score_frac)
+
+
+def compute_contract_verify_bonus(
+    signals: IdiomaticSignals,
+    *,
+    passed: bool,
+    timed_out: bool = False,
+    cap: float = 0.03,
+    explicit_verified: bool = False,
+) -> float:
+    """Strictly pass-only bonus (default ``0.03``, opt-out ``0.0``) when a passing episode ran an
+    independent contract/edge-case verification check (e.g., ``sqliteVerifier``, ``polyglotBuildTest``,
+    ``pytest``, or inline type/boundary assertions). NEVER rewards failed or timed-out attempts."""
+    c = float(cap or 0.0)
+    if c <= 0.0 or not passed or timed_out:
+        return 0.0
+    if signals.repeated_actions >= 2:
+        return 0.0
+    if explicit_verified or signals.contract_verify_checks > 0:
+        return c
+    return 0.0
+
+
+def _episode_delegation_mode(ep: Mapping[str, Any]) -> str | None:
+    """Resolve effective delegation mode (`solo` / `balanced` / `heavy`) from episode fields or control tags."""
+    direct = normalize_delegation_mode(ep.get('delegation_mode') or ep.get('delegation'))
+    if direct is not None:
+        return direct
+    tag_parsed = parse_control_metadata_tag(str(ep.get('control_tag') or ''))
+    if tag_parsed is not None:
+        return tag_parsed['delegation']
+    turns = ep.get('turns')
+    if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)) and turns:
+        t0 = turns[0]
+        if isinstance(t0, Mapping):
+            t_direct = normalize_delegation_mode(t0.get('delegation_mode') or t0.get('delegation'))
+            if t_direct is not None:
+                return t_direct
+            t_tag = parse_control_metadata_tag(str(t0.get('control_tag') or ''))
+            if t_tag is not None:
+                return t_tag['delegation']
+            ctrl = extract_control_metadata_from_messages(t0.get('messages'))
+            if ctrl is not None:
+                return ctrl['delegation']
+    return None
+
+
+def _episode_prompt_context_chars(ep: Mapping[str, Any]) -> int:
+    """Estimate prompt/context size in characters for long-context heavy-delegation shaping."""
+    best = max(
+        int(ep.get('prompt_chars') or 0),
+        int(ep.get('context_chars') or 0),
+        int(ep.get('input_chars') or 0),
+    )
+    prompt_val = ep.get('prompt')
+    if isinstance(prompt_val, str):
+        best = max(best, len(prompt_val))
+    turns = ep.get('turns')
+    if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)) and turns:
+        t0 = turns[0]
+        if isinstance(t0, Mapping) and isinstance(t0.get('messages'), list):
+            msg_chars = 0
+            for m in t0['messages']:
+                if not isinstance(m, Mapping):
+                    continue
+                content = m.get('content')
+                if isinstance(content, str):
+                    msg_chars += len(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, Mapping) and isinstance(part.get('text'), str):
+                            msg_chars += len(part['text'])
+            best = max(best, msg_chars)
+    return best
+
+
+def is_heavy_long_context_or_multi_item(
+    ep: Mapping[str, Any] | None,
+    *,
+    min_chars: int = HEAVY_LONG_CONTEXT_CHARS,
+) -> bool:
+    """Identify long-context (prompt/context >= 12k chars) or OOLONG / map-reduce / multi-item tasks."""
+    if not isinstance(ep, Mapping):
+        return False
+    if ep.get('is_heavy_long_context') is not None:
+        return bool(ep['is_heavy_long_context'])
+    if ep.get('is_long_context') is True or ep.get('is_multi_item') is True:
+        return True
+    if int(ep.get('item_count') or 0) >= 8:
+        return True
+    if _episode_prompt_context_chars(ep) >= int(min_chars):
+        return True
+    hay = ' '.join(
+        str(ep.get(k) or '')
+        for k in ('task_id', 'id', 'family', 'task_family', 'suite', 'benchmark')
+    ).lower()
+    tags = ' '.join(str(t).lower() for t in (ep.get('tags') or ()))
+    combined = f'{hay} {tags}'
+    return any(kw in combined for kw in _HEAVY_LONG_CONTEXT_KEYWORDS)
+
+
+def _episode_child_delegation_calls(ep: Mapping[str, Any], sig: IdiomaticSignals) -> int:
+    """Count real child / RLM delegation calls (`child_invocations`, `askBatch`, `spawnInspector`, `compressOutput`, worker calls)."""
+    from_sig = (
+        int(sig.child_invocations)
+        + int(sig.ask_batch_calls)
+        + int(sig.spawn_inspector_calls)
+        + int(sig.rlm_primitive_calls)
+    )
+    from_ep = max(
+        int(ep.get('child_calls') or 0),
+        int(ep.get('nested_child_calls') or 0),
+        int(ep.get('ask_batch_calls') or 0),
+        int(ep.get('spawn_inspector_calls') or 0),
+        int(ep.get('worker_calls_total') or ep.get('worker_calls') or 0),
+    )
+    return max(from_sig, from_ep)
+
+
+def _episode_total_tokens(ep: Mapping[str, Any]) -> int:
+    """Extract total token footprint (prompt + completion) for un-delegated bloat gating."""
+    if ep.get('total_tokens') is not None:
+        return int(ep['total_tokens'] or 0)
+    p_toks = int(ep.get('prompt_tokens') or 0)
+    c_toks = int(ep.get('completion_tokens') or ep.get('inkling_completion_tokens') or ep.get('inkling_tokens') or 0)
+    if p_toks + c_toks > 0:
+        return p_toks + c_toks
+    turns = ep.get('turns')
+    if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)) and turns:
+        return sum(
+            int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ()))
+            + int(t.get('completion_tokens') or len(t.get('completion_ids') or ()))
+            for t in turns
+            if isinstance(t, Mapping)
+        )
+    return 0
 
 
 def _episode_inkling_tokens(ep: Mapping[str, Any]) -> int:
@@ -969,6 +1174,11 @@ def apply_tinker_reward_shaping(
     max_total_shaping_bonus: float = 0.15,
     gate_redundant_delegation: bool = True,
     budget_exhaustion_penalty: float = 0.10,
+    contract_verify_bonus: float = 0.03,
+    delegation_heavy_child_bonus: float = 0.03,
+    heavy_long_context_chars: int = HEAVY_LONG_CONTEXT_CHARS,
+    undelegated_bloat_tokens: int = UNDELEGATED_BLOAT_TOKENS,
+    undelegated_bloat_cap: float = 0.03,
 ) -> list[dict[str, Any]]:
     """Apply pass-only token/call conciseness, idiomatic Natlang shaping, mixed-delegation gating, and budget-exhaustion penalty to one group.
 
@@ -1115,8 +1325,13 @@ def apply_tinker_reward_shaping(
 
     c_cap = max(0.0, float(concise_pass_bonus or 0.0))
     i_cap = max(0.0, float(idiomatic_bonus or 0.0))
+    cv_cap = max(0.0, float(contract_verify_bonus or 0.0))
+    dh_cap = max(0.0, float(delegation_heavy_child_bonus or 0.0))
+    bloat_cap = max(0.0, float(undelegated_bloat_cap or 0.0))
     total_cap = max(0.0, float(max_total_shaping_bonus or 0.0))
-    if (c_cap <= 0.0 and i_cap <= 0.0) or total_cap <= 0.0:
+    if (c_cap <= 0.0 and i_cap <= 0.0 and cv_cap <= 0.0 and dh_cap <= 0.0 and bloat_cap <= 0.0) or (
+        total_cap <= 0.0 and bloat_cap <= 0.0
+    ):
         return list(episodes)
 
     # 1. Concise pass bonus (INTELLECT-4 Sec. 3.4.2 serving-cost tokens `n_out + 0.5 * n_new_in` + fewer model calls).
@@ -1154,7 +1369,8 @@ def apply_tinker_reward_shaping(
                     frac = c_score
                 concise_map[id(ep)] = c_cap * _clamp01(frac)
 
-    # 2. Apply idiomatic + concise shaping with strict cap and update RubricScore provenance.
+    # 2. Apply idiomatic, concise, pass-only contract verification, and heavy-delegation child-use shaping
+    #    with strict caps and RubricScore provenance.
     can_idiomatic = i_cap > 0.0 and (bool(shape_all_pass) or not is_all_pass_group)
     for ep in episodes:
         passed = bool(ep.get('passed'))
@@ -1170,12 +1386,43 @@ def apply_tinker_reward_shaping(
             ep['idiomatic_signals'] = sig.to_dict()
 
         ib = compute_idiomatic_bonus(sig, passed=passed, timed_out=timed_out, cap=i_cap) if can_idiomatic else 0.0
-        raw_total = cb + ib
-        if raw_total > total_cap and raw_total > 0.0:
+        explicit_cv = bool(ep.get('contract_verified')) or int(ep.get('contract_verify_checks') or 0) > 0
+        cvb = compute_contract_verify_bonus(
+            sig,
+            passed=passed,
+            timed_out=timed_out,
+            cap=cv_cap,
+            explicit_verified=explicit_cv,
+        )
+
+        # Heavy-delegation child-use shaping on long-context / multi-item (e.g. >=12k chars or OOLONG/map-reduce) tasks.
+        dhb = 0.0
+        bloat_pen = 0.0
+        is_heavy_lc = (
+            _episode_delegation_mode(ep) == 'heavy'
+            and is_heavy_long_context_or_multi_item(ep, min_chars=heavy_long_context_chars)
+        )
+        if is_heavy_lc and passed and not timed_out:
+            child_calls = _episode_child_delegation_calls(ep, sig)
+            tot_tokens = _episode_total_tokens(ep)
+            if child_calls > 0 and sig.repeated_actions < 2 and dh_cap > 0.0:
+                dhb = dh_cap
+            elif child_calls == 0 and tot_tokens > int(undelegated_bloat_tokens) and bloat_cap > 0.0:
+                # Cap un-delegated bloat on >200k-token heavy long-context solves while keeping pass >> fail.
+                cb = 0.0
+                ib = 0.0
+                bloat_pen = min(bloat_cap, max(0.0, float(ep['reward']) - 0.95))
+
+        raw_total = cb + ib + cvb + dhb
+        if total_cap > 0.0 and raw_total > total_cap and raw_total > 0.0:
             scale = total_cap / raw_total
             cb *= scale
             ib *= scale
-        added = cb + ib
+            cvb *= scale
+            dhb *= scale
+        elif total_cap <= 0.0:
+            cb = ib = cvb = dhb = 0.0
+        added = cb + ib + cvb + dhb
         # Preserve strict dominance of direct Task-1 pass (>= 1.0 + transfer) over fail-then-repair in evolve_architect:
         # shaping bonuses must never push a fail-then-repair episode to or above the direct-pass floor.
         sc = ep.get('rubric_score')
@@ -1194,16 +1441,25 @@ def apply_tinker_reward_shaping(
                 scale = headroom / added if added > 0.0 else 0.0
                 cb *= scale
                 ib *= scale
-                added = cb + ib
+                cvb *= scale
+                dhb *= scale
+                added = cb + ib + cvb + dhb
 
         ep['concise_pass_bonus'] = round(cb, 6)
         ep['idiomatic_bonus'] = round(ib, 6)
-        if added > 0.0:
-            ep['reward'] = float(ep['reward']) + added
+        ep['contract_verify_bonus'] = round(cvb, 6)
+        ep['delegation_heavy_child_bonus'] = round(dhb, 6)
+        ep['undelegated_bloat_penalty'] = round(bloat_pen, 6)
+        net_delta = added - bloat_pen
+        if net_delta != 0.0:
+            ep['reward'] = float(ep['reward']) + net_delta
         if isinstance(sc, RubricScore):
             new_comps = dict(sc.components)
             new_comps['concise_pass_bonus'] = round(cb, 6)
             new_comps['idiomatic_bonus'] = round(ib, 6)
+            new_comps['contract_verify_bonus'] = round(cvb, 6)
+            new_comps['delegation_heavy_child_bonus'] = round(dhb, 6)
+            new_comps['undelegated_bloat_penalty'] = round(bloat_pen, 6)
             ep['rubric_score'] = RubricScore(
                 family=sc.family,
                 reward=float(ep['reward']),

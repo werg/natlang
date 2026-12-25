@@ -11,6 +11,8 @@
 9. Diagnose the earliest causal failure (missing files/dirs explain cascading test errors; pytest cache warnings do not). Separate parse errors, command exit errors, and validation failures; repair before re-verifying.
 10. Before finishing, verify every required path, non-empty content, executable bits, syntax, and behavior. Trust tool results over summaries; report only observed effects.
 11. If writes succeed but content checks fail, inspect literal file bytes and map each assertion to its required construct and flags (functional alternatives are not substitutes). Repair only implicated artifacts and re-check syntax/content; if the same failure persists, stop looping and report the unresolved check with evidence.
+12. Before parsing video/audio/PDF/binary files in raw Python, probe installed tools first (`which ffmpeg ffprobe tesseract pdftotext exiftool`, `python3 -c 'import cv2, PIL'`).
+13. Before `return_result`, re-read the spec and starter files to check exact class/function names, `const`/types, return shapes (array vs string, `[]`/`None` vs bool, JS `-0` vs `0`), mocked APIs, and SQL columns.
 
 ## Graduated Experience
 
