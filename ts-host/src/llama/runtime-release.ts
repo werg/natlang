@@ -3,12 +3,12 @@ import type { LlamaRuntimeRelease } from './runtime.js';
 
 export const LLAMA_RUNTIME_RELEASE = Object.freeze({
   "version": "0.8.0",
-  "build": 12101,
-  "commit": "20ea0aacb",
+  "build": 12104,
+  "commit": "65384990f",
   "compatible": {
     "minimumVersion": "0.8.0",
     "maximumVersionExclusive": "0.9.0",
-    "minimumBuild": 12101
+    "minimumBuild": 12104
   },
   "artifacts": [
     {
@@ -17,9 +17,9 @@ export const LLAMA_RUNTIME_RELEASE = Object.freeze({
       "arch": "arm64",
       "backend": "metal",
       "archive": "tar.gz",
-      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12101/llama-natlang-bin-macos-arm64.tar.gz",
-      "bytes": 11297709,
-      "sha256": "001b5fe42896a751f59012add2d0516c3e21aa780f71954bfa16bbf10015f9f5"
+      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12102/llama-natlang-bin-macos-arm64.tar.gz",
+      "bytes": 11380980,
+      "sha256": "d6d5cc0102b082a4cfdda0b18e13a0e6a02481d400332b56026cde5b2f04f230"
     },
     {
       "key": "darwin-x64-cpu",
@@ -27,9 +27,9 @@ export const LLAMA_RUNTIME_RELEASE = Object.freeze({
       "arch": "x64",
       "backend": "cpu",
       "archive": "tar.gz",
-      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12101/llama-natlang-bin-macos-x64.tar.gz",
-      "bytes": 10714635,
-      "sha256": "2cb3c104eb0b6f71cda6e024dccdbd3b85eca62f8e2e1e29fb395db233eb2b82"
+      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12102/llama-natlang-bin-macos-x64.tar.gz",
+      "bytes": 10801086,
+      "sha256": "9b4c6840d6d2ee9df0f86272e98d0258a8f15d4f8b0cb08e7c21bffb2740bbcc"
     },
     {
       "key": "linux-arm64-cpu",
@@ -37,9 +37,9 @@ export const LLAMA_RUNTIME_RELEASE = Object.freeze({
       "arch": "arm64",
       "backend": "cpu",
       "archive": "tar.gz",
-      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12101/llama-natlang-bin-ubuntu-arm64.tar.gz",
-      "bytes": 15053406,
-      "sha256": "f85f9d4d62dcc7c59b3a90d85cc7fa8ff7157e7e22ddc40003b08971e5a4fbd5"
+      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12102/llama-natlang-bin-ubuntu-arm64.tar.gz",
+      "bytes": 15156657,
+      "sha256": "6e035487580cf16044c41cd8a31200e84d543ca21f97867319a3fe28f078c4a9"
     },
     {
       "key": "linux-x64-cpu",
@@ -47,9 +47,9 @@ export const LLAMA_RUNTIME_RELEASE = Object.freeze({
       "arch": "x64",
       "backend": "cpu",
       "archive": "tar.gz",
-      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12101/llama-natlang-bin-ubuntu-x64.tar.gz",
-      "bytes": 19073180,
-      "sha256": "d48535ccb75aa3bbe7d7accd1462a2cb49c9c10c76fb2cc5923f42bb988137ef"
+      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12102/llama-natlang-bin-ubuntu-x64.tar.gz",
+      "bytes": 19174448,
+      "sha256": "0d7937b447f65448a01bce349ca27404ddb6d5b58d45967df0f3d8b19d026d7f"
     },
     {
       "key": "win32-arm64-cpu",
@@ -57,9 +57,9 @@ export const LLAMA_RUNTIME_RELEASE = Object.freeze({
       "arch": "arm64",
       "backend": "cpu",
       "archive": "zip",
-      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12101/llama-natlang-bin-win-cpu-arm64.zip",
-      "bytes": 10951310,
-      "sha256": "b7b744cbe43623323b8933f2a44f27edbd01504237538e4bbee5b86276c34603"
+      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12102/llama-natlang-bin-win-cpu-arm64.zip",
+      "bytes": 11044609,
+      "sha256": "82a9a64acbd6c0a391ba81e63d5246c794266d9742014b1b03f3eed2f1e94300"
     },
     {
       "key": "win32-x64-cpu",
@@ -67,9 +67,9 @@ export const LLAMA_RUNTIME_RELEASE = Object.freeze({
       "arch": "x64",
       "backend": "cpu",
       "archive": "zip",
-      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12101/llama-natlang-bin-win-cpu-x64.zip",
-      "bytes": 18027197,
-      "sha256": "9435b5aa87741ec6df34e4a8b960234bac1f239564c39c9099c2f3d67e31ac4e"
+      "url": "https://github.com/werg/llama.cpp-neuralese/releases/download/natlang-b12102/llama-natlang-bin-win-cpu-x64.zip",
+      "bytes": 18126695,
+      "sha256": "5e7f0bd93f4c2f4e61667add766469acb803707d5359bf65f8e113e32b6dcc5c"
     }
   ]
 } satisfies LlamaRuntimeRelease);

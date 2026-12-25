@@ -1,9 +1,9 @@
 {
-  "description": "llama.cpp fork serving natlang's native models: native state spans (consume), native state production (producer adapter, text-write, and capture) and the native-state protocol (/v1/neuralese/info, /v1/neuralese/native-states), decision readout (/v1/natlang/score with 1-token single-pass fast path, reasoned scoring, shared prefix promotion, and template kwargs), guided generation (guidance) and per-sequence LoRA in llama-server; parity dumps in tools/neuralese. The pinned commit is the default branch neuralese at natlang's managed runtime release natlang-b12101 (20ea0aacb), which ships single-pass Decision Head scoring (fa520b783), reasoned decision scoring (0bee37915), shared-prefix decision scoring (af0f93100), native.text-write/native.capture, and default_template_kwargs. A separate git checkout, not vendored; vendor/llama.cpp is a converter snapshot. The browser's wllama is built from this branch.",
+  "description": "llama.cpp fork serving natlang's native models: native state spans (consume), native state production (producer adapter, text-write, and capture) and the native-state protocol (/v1/neuralese/info, /v1/neuralese/native-states), decision readout (/v1/natlang/score with 1-token single-pass fast path, reasoned scoring, shared prefix promotion, and template kwargs), guided generation (guidance), per-sequence LoRA, Shared-Basis LoRA (--shared-basis-file + per-request shared_basis_cores), and live Position-Memory + FFN-HyperLoRA + FWEM (--position-memory-gguf + --position-memory-kb + per-request x_natlang_position_memory) in llama-server; parity dumps in tools/neuralese. The pinned commit is the default branch neuralese at natlang's managed runtime release natlang-b12102 (65384990f), which adds Shared-Basis LoRA and Position-Memory / FFN-HyperLoRA / FWEM support (7fa97fae4, 65384990f) on top of natlang-b12101 (20ea0aacb) and pins werg/wllama d3acad594. A separate git checkout, not vendored; vendor/llama.cpp is a converter snapshot. The browser's wllama is built from this branch.",
   "path": "../llama.cpp-neuralese",
   "branch": "neuralese",
-  "commit": "20ea0aacb255e73cd21869561e1dc77eb82265d5",
-  "release": "natlang-b12101",
+  "commit": "65384990ffef7731aa28495ef73b30758473d333",
+  "release": "natlang-b12102",
   "upstream": "https://github.com/ggml-org/llama.cpp",
   "repository": "https://github.com/werg/llama.cpp-neuralese",
   "converter_snapshot": {

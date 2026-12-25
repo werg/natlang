@@ -58,6 +58,12 @@ export interface GlueMsgLoadReq {
     lora_paths?: string[] | undefined;
     lora_scales?: number[] | undefined;
     lora_init_without_apply?: boolean | undefined;
+    lora_per_sequence?: boolean | undefined;
+    shared_basis_paths?: string[] | undefined;
+    position_memory_path?: string | undefined;
+    position_memory_scope?: string | undefined;
+    position_memory_top_k?: number | undefined;
+    position_memory_threshold?: number | undefined;
     native_state_paths?: string[] | undefined;
     spec_draft_model?: string | undefined;
     spec_draft_ngl?: number | undefined;
@@ -195,6 +201,20 @@ export interface GlueMsgNativeStateCaptureRes {
     success: boolean;
     req_id: number;
 }
+export interface GlueMsgPositionMemoryReq {
+    _name: "pmem_req";
+    action: string;
+    path?: string | undefined;
+    scope?: string | undefined;
+    top_k?: number | undefined;
+    threshold?: number | undefined;
+    enabled?: boolean | undefined;
+}
+export interface GlueMsgPositionMemoryRes {
+    _name: "pmem_res";
+    success: boolean;
+    data_json: string;
+}
 export interface GlueMsgApplyTemplateReq {
     _name: "tmpl_req";
     data_json: string;
@@ -232,4 +252,4 @@ export interface GlueMsgTestBackendOpsRes {
     retcode: number;
     success: boolean;
 }
-export type GlueMsg = GlueMsgError | GlueMsgLoadReq | GlueMsgLoadRes | GlueMsgCompletionReq | GlueMsgCompletionRes | GlueMsgEmbeddingReq | GlueMsgEmbeddingRes | GlueMsgRerankReq | GlueMsgRerankRes | GlueMsgSystemoneReq | GlueMsgSystemoneRes | GlueMsgScoreReq | GlueMsgScoreRes | GlueMsgSlotsReq | GlueMsgSlotsRes | GlueMsgNativeStateReq | GlueMsgNativeStateRes | GlueMsgNeuraleseInfoReq | GlueMsgNeuraleseInfoRes | GlueMsgNativeStateWriteTextReq | GlueMsgNativeStateWriteTextRes | GlueMsgNativeStateCaptureReq | GlueMsgNativeStateCaptureRes | GlueMsgApplyTemplateReq | GlueMsgApplyTemplateRes | GlueMsgGetResultReq | GlueMsgGetResultRes | GlueMsgCancelReq | GlueMsgCancelRes | GlueMsgTestBackendOpsReq | GlueMsgTestBackendOpsRes;
+export type GlueMsg = GlueMsgError | GlueMsgLoadReq | GlueMsgLoadRes | GlueMsgCompletionReq | GlueMsgCompletionRes | GlueMsgEmbeddingReq | GlueMsgEmbeddingRes | GlueMsgRerankReq | GlueMsgRerankRes | GlueMsgSystemoneReq | GlueMsgSystemoneRes | GlueMsgScoreReq | GlueMsgScoreRes | GlueMsgSlotsReq | GlueMsgSlotsRes | GlueMsgNativeStateReq | GlueMsgNativeStateRes | GlueMsgNeuraleseInfoReq | GlueMsgNeuraleseInfoRes | GlueMsgNativeStateWriteTextReq | GlueMsgNativeStateWriteTextRes | GlueMsgNativeStateCaptureReq | GlueMsgNativeStateCaptureRes | GlueMsgPositionMemoryReq | GlueMsgPositionMemoryRes | GlueMsgApplyTemplateReq | GlueMsgApplyTemplateRes | GlueMsgGetResultReq | GlueMsgGetResultRes | GlueMsgCancelReq | GlueMsgCancelRes | GlueMsgTestBackendOpsReq | GlueMsgTestBackendOpsRes;

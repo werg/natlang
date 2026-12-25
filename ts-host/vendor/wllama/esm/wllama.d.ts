@@ -146,6 +146,11 @@ export interface NeuraleseInfo {
     stream: boolean;
     grad: boolean;
     server: string;
+    native?: {
+        shared_basis_lora?: boolean;
+        [key: string]: unknown;
+    };
+    position_memory?: Record<string, unknown>;
     native_state: {
         enabled: boolean;
         format?: string;
@@ -193,7 +198,7 @@ export interface NativeStateWriteResult {
 export declare class Wllama {
     cacheManager: CacheManager;
     modelManager: ModelManager;
-    /** Feature detection: `loraBlobs` means `lora_adapters` accepts GGUF blobs, `nativeStates` means `native_states` loads natlang native state spans, `natlangScore` means `createNatlangScore` is available, `slotState` means `saveSlot` / `restoreSlot` / `eraseSlot` / `applyTemplate` are available and completions accept `id_slot`, `nativeStateStore` means `putNativeState` / `getNativeState` are available, `nativeStateWrite` means `writeTextNativeState` / `captureNativeState` are available, `neuraleseInfo` means `getNeuraleseInfo` is available. */
+    /** Feature detection: `loraBlobs` means `lora_adapters` accepts GGUF blobs, `nativeStates` means `native_states` loads natlang native state spans, `natlangScore` means `createNatlangScore` is available, `slotState` means `saveSlot` / `restoreSlot` / `eraseSlot` / `applyTemplate` are available and completions accept `id_slot`, `nativeStateStore` means `putNativeState` / `getNativeState` are available, `nativeStateWrite` means `writeTextNativeState` / `captureNativeState` are available, `neuraleseInfo` means `getNeuraleseInfo` is available, `sharedBasisLora` means `shared_basis_adapters` and per-request `shared_basis_cores` are available, `positionMemory` means `position_memory`, `loadPositionMemory`, `setPositionMemoryEnabled` and `x_natlang_position_memory` are available. */
     readonly capabilities: {
         readonly loraBlobs: true;
         readonly nativeStates: true;
@@ -202,6 +207,8 @@ export declare class Wllama {
         readonly nativeStateStore: true;
         readonly nativeStateWrite: true;
         readonly neuraleseInfo: true;
+        readonly sharedBasisLora: true;
+        readonly positionMemory: true;
     };
     private slotFileId;
     private compat;
@@ -471,6 +478,25 @@ export declare class Wllama {
      * and return the stored state's ID, safetensors bytes, metadata and source capture receipt.
      */
     captureNativeState(req: NativeStateCaptureRequest): Promise<NativeStateWriteResult>;
+    /**
+     * Stage a Shared-Basis LoRA core file (`.safetensors` or `.gguf`) into the in-memory WASM filesystem
+     * and return its virtual path for passing in `x_natlang_adapters` / `lora` `shared_basis_cores`.
+     */
+    putSharedBasisCore(coreBytes: Uint8Array | Blob, filename?: string): Promise<string>;
+    /**
+     * Load (or replace) a Position-Memory GGUF artifact bundle dynamically after model load.
+     * Pass `null` to detach Position-Memory. Returns the live `position_memory` health payload or `null`.
+     */
+    loadPositionMemory(source: Uint8Array | Blob | string | null, opts?: {
+        scope?: string;
+        top_k?: number;
+        threshold?: number;
+    }): Promise<Record<string, unknown> | null>;
+    /**
+     * Toggle Position-Memory globally on/off for this loaded wllama instance.
+     * Per-request overrides are also supported via `x_natlang_position_memory` on completions.
+     */
+    setPositionMemoryEnabled(enabled: boolean): Promise<Record<string, unknown> | null>;
     /**
      * Make chat completion for a given chat messages.
      * @param options OAI-compatible chat completion options

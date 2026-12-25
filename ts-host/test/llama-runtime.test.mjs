@@ -89,8 +89,14 @@ test('the in-page engine is the managed runtime fork commit compiled to WebAssem
   const provenance = JSON.parse(readFileSync(new URL('../vendor/wllama/provenance.json', import.meta.url), 'utf8'));
   assert.equal(provenance.schema, 'natlang.wllama-vendor/2');
   assert.ok(LLAMA_FORK_SOURCE.commit.startsWith(LLAMA_RUNTIME_RELEASE.commit), 'source build and release pin one commit');
-  assert.equal(provenance.llama_cpp.release, `natlang-b${LLAMA_RUNTIME_RELEASE.build}`,
-    `vendored wllama is from ${provenance.llama_cpp.release}, the runtime pins natlang-b${LLAMA_RUNTIME_RELEASE.build}: rerun scripts/update_llama_runtime.mjs`);
+  const releaseTag = LLAMA_RUNTIME_RELEASE.artifacts[0]?.url.match(/\/releases\/download\/([^/]+)\//)?.[1]
+    ?? `natlang-b${LLAMA_RUNTIME_RELEASE.build}`;
+  assert.equal(provenance.llama_cpp.release, releaseTag,
+    `vendored wllama is from ${provenance.llama_cpp.release}, the runtime pins ${releaseTag}: rerun scripts/update_llama_runtime.mjs`);
+  for (const artifact of LLAMA_RUNTIME_RELEASE.artifacts) {
+    assert.ok(artifact.url.includes(`/releases/download/${provenance.llama_cpp.release}/`),
+      `artifact ${artifact.key} must come from release ${provenance.llama_cpp.release}`);
+  }
   assert.ok(LLAMA_FORK_SOURCE.commit.startsWith(provenance.llama_cpp.commit));
   for (const [path, sha256] of Object.entries(provenance.sha256))
     assert.equal(createHash('sha256').update(readFileSync(new URL(`../vendor/${path}`, import.meta.url))).digest('hex'), sha256, path);
