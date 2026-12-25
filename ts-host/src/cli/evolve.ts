@@ -15,15 +15,19 @@ import {
   FourChannelExporter,
   loadExclusionIds,
   preflightDomainTask,
+  resolveSpecCriticEnabled,
   resolveTaskEligibility,
   runArchitecturalConsolidation,
   runLivingEvolutionStep,
   salvageRejectedArchitectRuns,
+  selectBestCandidateWithCritic,
   validateDomainTypeScriptSource,
   type DomainTaskSpec,
   type EvolutionSelectionStrategy,
   type QuickSanityCheckContext,
 } from '../evolution/index.js';
+import { natlangRuntime } from '../configured-runtime.js';
+import { namedModelEnvironment } from '../model/config.js';
 import { retrieveFromProjectKbEntries } from '../memory/project-kb.js';
 import { openUnifiedMemory } from '../memory/unified-store.js';
 import {
@@ -38,7 +42,7 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
   natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
   natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--exclusions FILE] [--json]
-  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
   const root = resolve(rootDir);
@@ -378,10 +382,17 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const weightsPath = takeFlag(args, '--weights');
     const compileSiteUrl = takeFlag(args, '--compile-site-url');
     const decisionHead = takeFlag(args, '--decision-head');
+    const specCriticFlag = takeBool(args, '--spec-critic');
+    const bestOfNStr = takeFlag(args, '--best-of-n');
     const outDir = takeFlag(args, '--out');
     assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
+    const specCritic = resolveSpecCriticEnabled(specCriticFlag ? true : undefined);
+    const bestOfN = bestOfNStr !== undefined ? Number(bestOfNStr) : 1;
+    if (!Number.isInteger(bestOfN) || bestOfN < 1) {
+      throw usageError(`--best-of-n must be a positive integer (received "${bestOfNStr}")`);
+    }
 
     const rawTasks = JSON.parse(readFileSync(resolve(tasksPath), 'utf8')) as DomainTaskSpec[];
     if (!Array.isArray(rawTasks)) throw usageError('--tasks JSON must be an array of task specs');
@@ -414,8 +425,59 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(rlCapture ? { rlCapture: true } : {}),
       ...(typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? { temperature: executorTemp } : {}),
       ...(typeof executorTopP === 'number' && Number.isFinite(executorTopP) ? { topP: executorTopP } : {}),
+      ...(specCritic ? { specCritic: true } : {}),
       ...localAdaptOpts,
     });
+    const diverseExecutor =
+      bestOfN > 1
+        ? createNatlangDomainExecutor({
+            ...(profile ? { profile } : {}),
+            ...(provider ? { provider } : {}),
+            ...(model ? { model } : {}),
+            ...(callStoreDir ? { callStoreDir } : {}),
+            ...(maxSeconds ? { maxSeconds } : {}),
+            ...(rlCapture ? { rlCapture: true } : {}),
+            temperature:
+              typeof executorTemp === 'number' && Number.isFinite(executorTemp)
+                ? Math.max(executorTemp, 0.3)
+                : 0.3,
+            ...(typeof executorTopP === 'number' && Number.isFinite(executorTopP) ? { topP: executorTopP } : {}),
+            ...(specCritic ? { specCritic: true } : {}),
+            ...localAdaptOpts,
+          })
+        : undefined;
+    const selectBestCandidate =
+      bestOfN > 1
+        ? async (
+            candidates: Parameters<typeof selectBestCandidateWithCritic>[0],
+          ) => {
+            const needsCriticCall = candidates.some((c) => !c.verdict);
+            if (!needsCriticCall) {
+              return selectBestCandidateWithCritic(candidates);
+            }
+            const hasExplicitSelector = Boolean(profile || provider || model);
+            const envOverride: Record<string, string | undefined> = hasExplicitSelector
+              ? { ...namedModelEnvironment(process.env) }
+              : { ...process.env };
+            const criticRt = await natlangRuntime({
+              profile,
+              provider,
+              model,
+              environment: envOverride,
+              programRoot: domainRoot,
+              compiled: false,
+              runtime: { calls: false },
+            });
+            try {
+              await criticRt.prepare();
+              return await selectBestCandidateWithCritic(candidates, {
+                driver: criticRt.driver,
+              });
+            } finally {
+              await criticRt.close();
+            }
+          }
+        : undefined;
 
     const useArchitect = shouldEnableEvolveArchitect({
       tasks: rawTasks,
@@ -458,6 +520,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(rlCapture ? { rlCapture: true } : {}),
       // Mild non-zero temperature on retry prevents deterministic 4x identical syntax-error loops.
       temperature: typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? Math.max(executorTemp, 0.35) : 0.35,
+      ...(specCritic ? { specCritic: true } : {}),
       ...localAdaptOpts,
     });
 
@@ -663,6 +726,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         task,
         executor,
         retryExecutor,
+        ...(bestOfN > 1 ? { bestOfN, diverseExecutor, selectBestCandidate: selectBestCandidate as never } : {}),
         ...(referenceExecutor ? { referenceExecutor } : {}),
         architect,
         maxArchitectRounds: architectRounds,

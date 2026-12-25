@@ -66,6 +66,11 @@ import {
   type SeparatedLearningCosts,
   type TaskEligibility,
 } from './exporter.js';
+import type {
+  CandidateForSelection,
+  CandidateSelectionResult,
+  SpecViolation,
+} from './spec-critic.js';
 
 export type { DomainTaskSpec } from './domain-types.js';
 
@@ -100,6 +105,10 @@ export type ExecutorRunOutput = {
   simulatedToolState?: Record<string, Record<string, unknown>>;
   /** Immutable audit log recorded by `SimulatedEnterpriseToolHost` during the run. */
   simulatedToolAuditLog?: readonly AuditLogEntry[];
+  /** Opt-in adversarial spec-critic telemetry (omitted when spec-critic is disabled). */
+  specCriticRan?: boolean;
+  specCriticViolations?: readonly SpecViolation[];
+  specCriticRepaired?: boolean;
   /**
    * Optional post-verification oracle feedback hook attached when JIT site compilation is active.
    * Invoked by `runLivingEvolutionStep` after `env.verify()` completes so T1/T2/T3 JIT receives
@@ -197,6 +206,12 @@ export type EvolutionStepResult = {
   milestones: MilestoneEvent[];
   verifierSummary: string;
   warnings: string[];
+  /** Opt-in adversarial spec-critic telemetry (omitted when spec-critic is disabled). */
+  specCriticRan?: boolean;
+  specCriticViolations?: readonly SpecViolation[];
+  specCriticRepaired?: boolean;
+  /** Number of parallel candidates generated when `bestOfN > 1` (omitted when 1). */
+  bestOfN?: number;
 };
 
 export type PreflightTaskResult = {
@@ -784,6 +799,24 @@ export async function runLivingEvolutionStep(options: {
   excludedIds?: ReadonlySet<string> | readonly string[];
   exporter?: FourChannelExporter;
   persistCapabilityGraph?: boolean;
+  /** Optional parallel candidate count for test-time scaling (default 1 = disabled). */
+  bestOfN?: number;
+  /** Optional executor used for candidate indices >= 1 when `bestOfN > 1` (e.g. mild exploration temperature). */
+  diverseExecutor?: DomainExecutorFn;
+  /** Optional candidate selector used when `bestOfN > 1` (e.g. `selectBestCandidateWithCritic`, strictly non-oracle). */
+  selectBestCandidate?: (
+    candidates: readonly CandidateForSelection<{
+      run: ExecutorRunOutput;
+      env: ResettableEnvironment;
+      milestones: MilestoneEvent[];
+    }>[],
+  ) => Promise<
+    CandidateSelectionResult<{
+      run: ExecutorRunOutput;
+      env: ResettableEnvironment;
+      milestones: MilestoneEvent[];
+    }>
+  >;
 }): Promise<EvolutionStepResult> {
   const domainRoot = resolve(options.domainRoot);
   const { task } = options;
@@ -794,7 +827,8 @@ export async function runLivingEvolutionStep(options: {
   const elig = resolveTaskEligibility(task, mergedExclusions);
   const domainMemory = openUnifiedMemory(domainRoot);
   const graph = domainMemory.loadCapabilityGraph();
-  const env = await createTaskEnvironment(task);
+  let env = await createTaskEnvironment(task);
+  const extraEnvs: ResettableEnvironment[] = [];
   const gitProv = readGitProvenance(domainRoot);
 
   const costs: SeparatedLearningCosts = {
@@ -835,14 +869,107 @@ export async function runLivingEvolutionStep(options: {
       verifierIdentity: normalizeVerifierCommand(task.verifierCommand) ?? (task.verifierFn ? 'custom-fn' : 'none'),
     };
 
-    // 1. Initial executor attempt
+    // 1. Initial executor attempt (or parallel best-of-N with non-oracle spec-critic selection when bestOfN > 1)
     const initialAttemptId = `${task.id}:a0:${Date.now()}`;
-    const first = await withMilestoneCollector(() =>
-      options.executor({ task, env, bundle, attemptIndex: 0, domainRoot }),
-    );
+    const bestOfN = Math.max(1, Math.floor(options.bestOfN ?? 1));
+    let first: { result: ExecutorRunOutput; milestones: MilestoneEvent[] };
+    if (bestOfN <= 1) {
+      first = await withMilestoneCollector(() =>
+        options.executor({ task, env, bundle, attemptIndex: 0, domainRoot }),
+      );
+      costs.initialTokens = first.result.tokens ?? 0;
+      costs.initialTurns = first.result.turns ?? 0;
+    } else {
+      const candidateEnvs: ResettableEnvironment[] = [env];
+      for (let i = 1; i < bestOfN; i++) {
+        const extraEnv = await createTaskEnvironment(task);
+        extraEnvs.push(extraEnv);
+        candidateEnvs.push(extraEnv);
+      }
+      const runs = await Promise.all(
+        candidateEnvs.map(async (candEnv, idx) => {
+          const execFn = idx === 0 ? options.executor : (options.diverseExecutor ?? options.executor);
+          const collected = await withMilestoneCollector(() =>
+            execFn({ task, env: candEnv, bundle, attemptIndex: 0, domainRoot }),
+          );
+          return {
+            id: `candidate-${idx + 1}`,
+            env: candEnv,
+            run: collected.result,
+            milestones: collected.milestones,
+          };
+        }),
+      );
+      let totalCandidateTokens = 0;
+      let totalCandidateTurns = 0;
+      for (const r of runs) {
+        totalCandidateTokens += r.run.tokens ?? 0;
+        totalCandidateTurns += r.run.turns ?? 0;
+      }
+
+      let winnerIdx = 0;
+      if (options.selectBestCandidate) {
+        const selectionInput: CandidateForSelection<{
+          run: ExecutorRunOutput;
+          env: ResettableEnvironment;
+          milestones: MilestoneEvent[];
+        }>[] = runs.map((r) => {
+          const hasPrecomputedPass =
+            Boolean(r.run.specCriticRan)
+            && (Boolean(r.run.specCriticRepaired) || (r.run.specCriticViolations?.length ?? 0) === 0);
+          return {
+            id: r.id,
+            taskPrompt: task.prompt,
+            env: r.env,
+            candidateOutput: r.run.output,
+            objectivePassed: r.run.failureMode ? false : undefined,
+            ...(r.run.specCriticRan
+              ? {
+                  verdict: {
+                    passed: hasPrecomputedPass,
+                    violations: hasPrecomputedPass ? [] : [...(r.run.specCriticViolations ?? [])],
+                    summary: hasPrecomputedPass
+                      ? 'Spec-critic passed.'
+                      : `${r.run.specCriticViolations?.length ?? 0} spec-critic violation(s).`,
+                  },
+                }
+              : {}),
+            payload: { run: r.run, env: r.env, milestones: r.milestones },
+          };
+        });
+        const sel = await options.selectBestCandidate(selectionInput);
+        winnerIdx = sel.selectedIndex;
+        totalCandidateTokens += sel.totalCriticTokens;
+        totalCandidateTurns += sel.totalCriticTurns;
+      } else {
+        // Fallback deterministic non-oracle ranking when no external selector was passed.
+        const scoreCandidate = (r: (typeof runs)[number]): number => {
+          let s = r.run.failureMode ? -100 : 0;
+          if (r.run.specCriticRan) {
+            const clean = Boolean(r.run.specCriticRepaired) || (r.run.specCriticViolations?.length ?? 0) === 0;
+            s += clean ? 10 : -(r.run.specCriticViolations?.length ?? 1);
+          }
+          return s;
+        };
+        for (let i = 1; i < runs.length; i++) {
+          if (scoreCandidate(runs[i]!) > scoreCandidate(runs[winnerIdx]!)) {
+            winnerIdx = i;
+          }
+        }
+      }
+
+      const winner = runs[winnerIdx]!;
+      if (winner.env !== env) {
+        extraEnvs.push(env);
+        env = winner.env;
+        const winnerExtraPos = extraEnvs.indexOf(winner.env);
+        if (winnerExtraPos >= 0) extraEnvs.splice(winnerExtraPos, 1);
+      }
+      first = { result: winner.run, milestones: winner.milestones };
+      costs.initialTokens = totalCandidateTokens;
+      costs.initialTurns = totalCandidateTurns;
+    }
     const initialRun = first.result;
-    costs.initialTokens = initialRun.tokens ?? 0;
-    costs.initialTurns = initialRun.turns ?? 0;
 
     const verifyStart0 = Date.now();
     const initialVerification = await env.verify();
@@ -1897,6 +2024,8 @@ export async function runLivingEvolutionStep(options: {
       });
     }
 
+    const finalSpecCriticRan = Boolean(finalRun.specCriticRan || initialRun.specCriticRan);
+    const effectiveSpecCriticRun = finalRun.specCriticRan ? finalRun : initialRun;
     return {
       taskId: task.id,
       domain: task.domain,
@@ -1920,9 +2049,20 @@ export async function runLivingEvolutionStep(options: {
       milestones: finalMilestones,
       verifierSummary: finalSummary,
       warnings: stepWarnings,
+      ...(finalSpecCriticRan
+        ? {
+            specCriticRan: true,
+            specCriticViolations: effectiveSpecCriticRun.specCriticViolations ?? [],
+            specCriticRepaired: Boolean(effectiveSpecCriticRun.specCriticRepaired),
+          }
+        : {}),
+      ...(bestOfN > 1 ? { bestOfN } : {}),
     };
   } finally {
     await env.dispose();
+    for (const extraEnv of extraEnvs) {
+      await extraEnv.dispose().catch(() => undefined);
+    }
   }
 }
 

@@ -59,6 +59,12 @@ import {
   createSimulatedEnterpriseToolHost,
   type SimulatedEnterpriseToolHost,
 } from './simulated-tools.js';
+import {
+  formatCriticFeedbackForRepair,
+  resolveSpecCriticEnabled,
+  runAdversarialSpecCritic,
+  type SpecViolation,
+} from './spec-critic.js';
 
 export type ModelRunnerConfig = {
   profile?: string;
@@ -94,6 +100,10 @@ export type ModelRunnerConfig = {
   neuralese?: NatlangRuntimeOptions['neuralese'];
   /** Optional call-graph fusion toggle/settings (default on; `false` or `NATLANG_NO_FUSION=1` opts out). */
   fusion?: boolean | FusionSettings;
+  /** Opt-in adversarial spec-critic pre-return contract audit + bounded repair round (default false; env `NATLANG_SPEC_CRITIC=1`). */
+  specCritic?: boolean;
+  /** Maximum bounded repair rounds after a spec-critic violation (default 1; set 0 to audit without repair). */
+  specCriticMaxRepairs?: number;
 };
 
 const GRAPH_EVENT_KINDS = new Set(['model_turn', 'block_write', 'block_read']);
@@ -112,6 +122,7 @@ function extractExecutionGraph(traces: readonly InvocationTrace[]): Record<strin
 
 type AcquiredRuntime = {
   runtime: NatlangRuntime;
+  criticDriver: ModelDriver;
   modelId: string;
   close: () => Promise<void>;
 };
@@ -584,6 +595,7 @@ async function acquireRuntime(
     }
     return {
       runtime,
+      criticDriver: config.driver,
       modelId: config.modelId ?? 'custom-driver',
       close: async () => {
         runtime.close();
@@ -690,6 +702,7 @@ async function acquireRuntime(
   }
   return {
     runtime: configured.runtime,
+    criticDriver: configured.driver,
     modelId: configured.executorIdentity.id,
     close: () => configured.close(),
   };
@@ -1631,6 +1644,9 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ? `## Mounted Simulated Enterprise Services (ready to call directly inside \`eval\` or via \`enterprise.<name>\`)\n${simHost.formatPlaybookSummary()}\n\n`
         : '';
       const enrichedPlaybooks = `${simBanner}${bundle.combinedSkillText}`.trim();
+      const specCriticEnabled = resolveSpecCriticEnabled(config.specCritic);
+      const specCriticMaxRepairs = Math.max(0, Math.min(2, Math.floor(config.specCriticMaxRepairs ?? 1)));
+      const runStartedMs = Date.now();
       let rawOutput: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] } | undefined;
       let failureMode: string | undefined;
       const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
@@ -1651,13 +1667,118 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       } catch (err) {
         failureMode = err instanceof Error ? err.message : String(err);
       }
-      const writtenFiles = [
+      const collectWrittenFiles = (): string[] => [
         ...new Set(
           actions
             .filter((a) => a.tool === 'env.writeFile' && a.ok && typeof (a.args as { relPath?: unknown })?.relPath === 'string')
             .map((a) => String((a.args as { relPath: string }).relPath)),
         ),
       ];
+      let writtenFiles = collectWrittenFiles();
+      let specCriticRan = false;
+      let specCriticViolations: SpecViolation[] = [];
+      let specCriticRepaired = false;
+      let specCriticTokens = 0;
+      let specCriticTurns = 0;
+
+      if (specCriticEnabled && !failureMode) {
+        const remainingMs = maxSeconds
+          ? Math.max(5_000, maxSeconds * 1000 - (Date.now() - runStartedMs))
+          : undefined;
+        const initialCritic = await runAdversarialSpecCritic({
+          driver: acquired.criticDriver,
+          taskPrompt: task.prompt,
+          env,
+          candidateOutput: rawOutput,
+          editedFiles: writtenFiles,
+          options: remainingMs !== undefined ? { timeoutMs: Math.min(remainingMs, 45_000) } : undefined,
+        });
+        specCriticRan = true;
+        specCriticTokens += initialCritic.tokens;
+        specCriticTurns += initialCritic.turns;
+        specCriticViolations = initialCritic.verdict.violations;
+        actions.push({
+          tool: 'specCritic.audit',
+          args: {
+            passed: initialCritic.verdict.passed,
+            violationCount: initialCritic.verdict.violations.length,
+            ...(initialCritic.skipped ? { skipped: true } : {}),
+            ...(initialCritic.error ? { error: initialCritic.error.slice(0, 180) } : {}),
+          },
+          ok: initialCritic.verdict.passed,
+        });
+
+        let currentVerdict = initialCritic.verdict;
+        let currentSkipped = Boolean(initialCritic.skipped);
+        for (
+          let repairRound = 1;
+          repairRound <= specCriticMaxRepairs && !currentSkipped && !currentVerdict.passed && currentVerdict.violations.length > 0;
+          repairRound++
+        ) {
+          const feedback = formatCriticFeedbackForRepair(currentVerdict);
+          if (!feedback) break;
+          resetLoopTracker();
+          const repairPrompt = `${task.prompt}\n\n${feedback}`;
+          const latestFiles = await env.listFiles().catch(() => workspaceFiles);
+          const repairRemainingMs = maxSeconds
+            ? Math.max(5_000, maxSeconds * 1000 - (Date.now() - runStartedMs))
+            : undefined;
+          const repairSignal = repairRemainingMs !== undefined ? AbortSignal.timeout(repairRemainingMs) : undefined;
+          try {
+            const repairedOutput = await acquired.runtime.run(
+              () =>
+                solveTask(
+                  repairPrompt,
+                  task.domain,
+                  bundle.mountedNames,
+                  procedureNames,
+                  enrichedPlaybooks,
+                  latestFiles.slice(0, 200),
+                ),
+              repairSignal ? { signal: repairSignal } : undefined,
+            );
+            rawOutput = repairedOutput;
+            writtenFiles = collectWrittenFiles();
+          } catch (err) {
+            actions.push({
+              tool: 'specCritic.repair',
+              args: { round: repairRound, error: (err instanceof Error ? err.message : String(err)).slice(0, 200) },
+              ok: false,
+            });
+            break;
+          }
+
+          const postRemainingMs = maxSeconds
+            ? Math.max(5_000, maxSeconds * 1000 - (Date.now() - runStartedMs))
+            : undefined;
+          const postCritic = await runAdversarialSpecCritic({
+            driver: acquired.criticDriver,
+            taskPrompt: task.prompt,
+            env,
+            candidateOutput: rawOutput,
+            editedFiles: writtenFiles,
+            options: postRemainingMs !== undefined ? { timeoutMs: Math.min(postRemainingMs, 45_000) } : undefined,
+          });
+          specCriticTokens += postCritic.tokens;
+          specCriticTurns += postCritic.turns;
+          currentVerdict = postCritic.verdict;
+          currentSkipped = Boolean(postCritic.skipped);
+          actions.push({
+            tool: 'specCritic.postRepairAudit',
+            args: {
+              round: repairRound,
+              passed: postCritic.verdict.passed,
+              violationCount: postCritic.verdict.violations.length,
+              ...(postCritic.skipped ? { skipped: true } : {}),
+            },
+            ok: postCritic.verdict.passed,
+          });
+          if (!postCritic.skipped && postCritic.verdict.passed) {
+            specCriticRepaired = true;
+            break;
+          }
+        }
+      }
       const output =
         typeof rawOutput === 'string'
           ? { summary: rawOutput, editedFiles: writtenFiles, capabilitiesUsed: [] as string[] }
@@ -1876,8 +1997,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         modelId: acquired.modelId,
         ...(stats.rootCallId ? { callId: stats.rootCallId } : {}),
         ...(config.callStoreDir ? { callStoreDir: resolve(config.callStoreDir) } : {}),
-        turns: stats.turns,
-        tokens: stats.tokens,
+        turns: stats.turns + specCriticTurns,
+        tokens: stats.tokens + specCriticTokens,
         compiledHit: stats.compiledHit || calledCrispHelpers.size > 0,
         exercisedCapabilities: exercised,
         ...(allCalledProcedures.length ? { calledProcedures: allCalledProcedures } : {}),
@@ -1886,6 +2007,13 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ...(stats.activeSoftStates.length ? { activeSoftStates: stats.activeSoftStates } : {}),
         ...(stats.retrievedKbIds.length ? { retrievedKbIds: stats.retrievedKbIds } : {}),
         ...(stats.appliedKbIds.length ? { appliedKbIds: stats.appliedKbIds } : {}),
+        ...(specCriticRan
+          ? {
+              specCriticRan: true,
+              specCriticViolations,
+              specCriticRepaired,
+            }
+          : {}),
         actions,
         ...(trajectory.length ? { trajectory } : {}),
         ...(executionGraph.length ? { executionGraph } : {}),

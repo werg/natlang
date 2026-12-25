@@ -57,6 +57,34 @@ export {
 } from './agent-runner.js';
 export type { ModelRunnerConfig } from './agent-runner.js';
 export {
+  AUDIT_SPEC_CONTRACT_NL_SOURCE,
+  RESOLVE_BORDERLINE_CONSENSUS_NL_SOURCE,
+  auditSpecContract,
+  collectCandidateArtifacts,
+  formatCriticFeedbackForRepair,
+  reconcileBorderlineConsensus,
+  resolveBorderlineLabel,
+  resolveSpecCriticEnabled,
+  runAdversarialSpecCritic,
+  selectBestCandidateWithCritic,
+} from './spec-critic.js';
+export type {
+  BorderlineConsensusOptions,
+  BorderlineConsensusResult,
+  CandidateForSelection,
+  CandidateSelectionEvaluation,
+  CandidateSelectionResult,
+  CollectCandidateArtifactsInput,
+  CollectedCandidateArtifacts,
+  ConsensusItemInput,
+  ConsensusResolvedItem,
+  RunAdversarialSpecCriticInput,
+  SpecCriticOptions,
+  SpecCriticRunResult,
+  SpecCriticVerdict,
+  SpecViolation,
+} from './spec-critic.js';
+export {
   SimulatedEnterpriseToolHost,
   assertPathOutsideWorkspace,
   createSimulatedEnterpriseToolHost,

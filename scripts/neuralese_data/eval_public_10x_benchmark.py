@@ -124,6 +124,8 @@ def build_evolve_eval_command(
     exclusions: Path | None = None,
     executor_temperature: float = 0.0,
     executor_top_p: float = 0.95,
+    spec_critic: bool = False,
+    best_of_n: int = 1,
 ) -> list[str]:
     cmd = [
         node_bin,
@@ -155,6 +157,10 @@ def build_evolve_eval_command(
         cmd.extend(["--decision-head", decision_head])
     if exclusions and exclusions.is_file():
         cmd.extend(["--exclusions", str(exclusions.resolve())])
+    if spec_critic:
+        cmd.append("--spec-critic")
+    if int(best_of_n) > 1:
+        cmd.extend(["--best-of-n", str(int(best_of_n))])
     return cmd
 
 
@@ -787,6 +793,11 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
             strip_adaptation=bool(args.strip_adaptation),
         )
 
+        best_of_n = int(getattr(args, "best_of_n", 1) or 1)
+        if best_of_n < 1:
+            raise ValueError(f"--best-of-n must be >= 1 (received {best_of_n})")
+        spec_critic = bool(getattr(args, "spec_critic", False))
+
         cmd = build_evolve_eval_command(
             node_bin=node_bin,
             work_domain=work_domain,
@@ -799,6 +810,8 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
             exclusions=exclusions if exclusions.is_file() else None,
             executor_temperature=float(getattr(args, "executor_temperature", 0.0)),
             executor_top_p=float(getattr(args, "executor_top_p", 0.95)),
+            spec_critic=spec_critic,
+            best_of_n=best_of_n,
         )
 
         if args.dry_run:
@@ -844,6 +857,8 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         "empty_domain": bool(args.empty_domain),
         "compile_site_url": args.compile_site_url or None,
         "weights": args.weights or None,
+        **({"spec_critic": True} if getattr(args, "spec_critic", False) else {}),
+        **({"best_of_n": int(getattr(args, "best_of_n", 1))} if int(getattr(args, "best_of_n", 1) or 1) > 1 else {}),
         "suite_dir": str(suite_dir),
         "suites": arm_suites,
     }
@@ -1157,6 +1172,17 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=0.95,
         help="Nucleus sampling top_p when --executor-temperature > 0 (default: 0.95 to prevent degenerate repetition loops; 1.0 to disable)",
+    )
+    p_run.add_argument(
+        "--spec-critic",
+        action="store_true",
+        help="Enable opt-in adversarial spec-critic pre-return contract audit + 1 bounded repair round (default: off)",
+    )
+    p_run.add_argument(
+        "--best-of-n",
+        type=int,
+        default=1,
+        help="Parallel candidate count for test-time scaling with spec-critic selection (default: 1 = off)",
     )
     p_run.add_argument("--limit", type=int, default=0, help="Optional cap on tasks per suite (0 = all)")
     p_run.add_argument(
