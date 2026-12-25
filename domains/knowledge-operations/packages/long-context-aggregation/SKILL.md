@@ -1,8 +1,18 @@
-# Long-Context Coarse-Batched Aggregation
+# Long-Context Coarse-Batched Aggregation & Chunked Map-Reduce
 
-Use `chunkRecords.ts` (`batchRecords`, `tallyCounts`, `rankCounts`) for exact splitting and counting, and `classifyRecordBatch.nl` only for genuinely semantic per-item judgments.
+Use `chunkedMapReduce.ts` (`splitDocumentChunks`, `mapReduceDocument`, `reduceChunkFindings`) built natively on `askBatch` + `compressOutput` for arbitrary 16k–100k+ char documents/logs, and `chunkRecords.ts` (`parsePipeRecords`, `batchRecords`, `tallyCounts`, `rankCounts`) + `classifyRecordBatch.nl` for pipe-delimited record tables.
 
-1. **Parse and batch directly inside `eval` (one turn, zero bash temp files).** Read `question.md` and `context.txt` directly with `await env.readFile(...)`, extract records with `parsePipeRecords(raw, (line, fields) => ...)` (or standard JS parsing), partition with `batchRecords(records, { maxBatches: 10, maxCharsPerBatch: 14000 })`, and classify all batches in parallel in one `eval` call:
+1. **Chunked map-reduce over large documents/logs (built on `askBatch` + `compressOutput`):**
+   ```ts
+   const doc = String(await read('context.txt'));
+   const res = await chunkedMapReduce.mapReduceDocument(doc, extractionGoal, synthesisGoal, {
+     maxChunkChars: 12000,
+     concurrency: 4,
+     representation: 'text',
+   });
+   ```
+   Or call the runtime primitives directly inside `eval`: `await askBatch(prompts, { concurrency: 4, instruction })` for parallel fan-out, `await compressOutput(textOrHandle, goal, { representation: 'text' })` for lossless query-conditioned compaction, and `await spawnInspector(question, { paths })` for isolated multi-file reads.
+2. **Parse and batch structured pipe records directly inside `eval` (one turn, zero bash temp files):**
    ```ts
    const raw = await env.readFile('context.txt');
    const records = parsePipeRecords(raw, (_l, f) => Boolean(f.Instance));
@@ -11,6 +21,5 @@ Use `chunkRecords.ts` (`batchRecords`, `tallyCounts`, `rankCounts`) for exact sp
    const counts = tallyCounts(parts.flatMap((p) => p.results.map((r) => r.label)));
    const ranked = rankCounts(counts);
    ```
-2. **Keep deterministic work in crisp code.** Exact string matching, date/user filtering, numeric comparisons, deduplication, and final counting/ranking belong in JS inside `eval` with zero model calls.
-3. **Coarse-batch semantic labeling (4–12 parallel calls total).** Pass 20–60 items per `classifyRecordBatch` call via `batchRecords` + `Promise.all` so the entire classification finishes in one parallel fan-out.
-4. **Aggregate and verify before finishing.** Merge batch outputs deterministically via `tallyCounts` / `rankCounts`, verify exact answer formatting (e.g. `answer.txt` or `answer.json`), and write the final answer cleanly.
+3. **Keep deterministic work in crisp code.** Exact string matching, date/user filtering, numeric comparisons, deduplication, and final counting/ranking belong in JS inside `eval` with zero model calls.
+4. **Aggregate and verify before finishing.** Merge batch outputs deterministically via `tallyCounts` / `rankCounts` or `reduceChunkFindings`, verify exact answer formatting (`answer.txt` or `answer.json`), and write the final answer cleanly.

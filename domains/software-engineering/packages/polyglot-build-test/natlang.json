@@ -1,0 +1,65 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-polyglot-build-test",
+  "version": "0.1.0",
+  "description": "Polyglot build and test detection, execution, structured pass/fail parsing, and bounded log summaries for Node/TS, C++17, Rust, Go, and Python.",
+  "include": [
+    "SKILL.md",
+    "polyglotBuildTest.ts"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "reproduce-failure",
+      "verify-preserved-behavior"
+    ],
+    "matches": {
+      "files": [
+        "package.json",
+        "tsconfig.json",
+        "CMakeLists.txt",
+        "Makefile",
+        "Cargo.toml",
+        "go.mod",
+        "pyproject.toml",
+        "pytest.ini"
+      ],
+      "extensions": [
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".tsx",
+        ".cpp",
+        ".cc",
+        ".cxx",
+        ".c",
+        ".h",
+        ".hpp",
+        ".rs",
+        ".go",
+        ".py"
+      ],
+      "tags": [
+        "polyglot",
+        "javascript",
+        "typescript",
+        "node",
+        "vitest",
+        "jest",
+        "mocha",
+        "cpp",
+        "c++",
+        "cmake",
+        "rust",
+        "cargo",
+        "go",
+        "pytest",
+        "build",
+        "test"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 12
+  }
+}

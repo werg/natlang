@@ -6,6 +6,7 @@
   "include": [
     "SKILL.md",
     "chunkRecords.ts",
+    "chunkedMapReduce.ts",
     "classifyRecordBatch.nl"
   ],
   "domainPackage": {

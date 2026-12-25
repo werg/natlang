@@ -9,7 +9,8 @@
     "reviewSqlPlan.nl",
     "sqlInspectBeforeWrite.ts",
     "verifyQuery.ts",
-    "sqliteCommand.ts"
+    "sqliteCommand.ts",
+    "sqliteVerifier.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",

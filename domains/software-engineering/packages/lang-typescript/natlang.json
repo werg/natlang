@@ -7,6 +7,9 @@
     "SKILL.md",
     "checkTypeScript.nl"
   ],
+  "dependencies": {
+    "polyglot-build-test": "0.1.0"
+  },
   "domainPackage": {
     "domain": "software-engineering",
     "provides": [

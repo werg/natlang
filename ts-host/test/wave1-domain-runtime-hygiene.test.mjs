@@ -21,7 +21,7 @@ function loadDomainTsModule(relPath) {
   return moduleObj.exports;
 }
 
-test('all 23 domain packages across all 4 domains load with ZERO warnings via loadMountedDomainProcedures and pass checkDomainAndPackages', async () => {
+test('all 24 domain packages across all 4 domains load with ZERO warnings via loadMountedDomainProcedures and pass checkDomainAndPackages', async () => {
   const { discoverDomainPackages, mountDomainPackages } = await import('../dist/package/domain-packages.js');
   const { loadMountedDomainProcedures } = await import('../dist/evolution/agent-runner.js');
   const { checkProject, nodeProjectFiles } = await import('../dist/compiler/node-project.js');
@@ -52,7 +52,7 @@ test('all 23 domain packages across all 4 domains load with ZERO warnings via lo
     assert.equal(check.checkedPackages.length, pkgs.length, `${domain}: expected all packages checked`);
   }
 
-  assert.equal(totalPackages, 23, 'expected all 23 packages across the 4 domains');
+  assert.equal(totalPackages, 24, 'expected all 24 packages across the 4 domains');
 
   // Also verify platform-linux-docker/SKILL.md stays cleanly under MAX_SKILL_CHARS (4500).
   const linuxSkill = readFileSync(

@@ -1,6 +1,6 @@
 # Contract & NDA Clause Auditing Playbook
 
-Use `spanCitations.ts` exports in `eval` (`indexContractSpans`, `searchSpansByTerms`, `validateVerdictMap`) alongside `adjudicateNdaClause.nl` before writing `audit.json`.
+Use `citationVerification.ts` (`buildCitationIndex`, `retrieveRelevantCitations`, `detectExceptionAndNegationCues`, `verifyStructuredEntailment`, `verifyVerdictBatch`) and `spanCitations.ts` (`indexContractSpans`, `searchSpansByTerms`, `validateVerdictMap`) in `eval` alongside `adjudicateNdaClause.nl`, `await askBatch(prompts, { concurrency: 4, instruction })` for parallel clause checks, and `await compressOutput(text, goal, { representation: 'text' })` for large contracts before writing `audit.json`.
 
 1. **Read the entire contract via indexed spans — never guess from headers alone.** Carve-outs, exceptions ("except", "unless", "notwithstanding"), definitions of Confidential Information, and survival clauses often appear in a different section from the main obligation.
 2. **Distinguish `entailed`, `contradicted`, and `not_mentioned` strictly:**

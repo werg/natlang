@@ -1,6 +1,13 @@
 # SQLite Analytics Playbook
 
-Use `sqlHelper.ts` exports in `eval` (`quoteIdentifier`, `buildSchemaProbeSql`, `buildCardinalityProbeSql`, `detectSqlTraps`, `normalizeResultRows`) alongside `reviewSqlPlan.nl` before finalizing the requested `.sql` file (`answer.sql` or `query.sql` per the task prompt).
+Use `sqliteVerifier.ts` (`inspectSqliteDatabase`, `verifySqliteQuery`, `writeAndVerifySqlFile`) and `sqlHelper.ts` (`quoteIdentifier`, `buildCardinalityProbeSql`, `detectSqlTraps`, `normalizeResultRows`) in `eval` alongside `reviewSqlPlan.nl` before finalizing the requested `.sql` file (`answer.sql` or `query.sql` per the task prompt).
+
+```ts
+const schema = await sqliteVerifier.inspectSqliteDatabase(sh, dbFile, { sampleLimit: 3 });
+const check = await sqliteVerifier.verifySqliteQuery(sh, dbFile, candidateSql);
+const saved = await sqliteVerifier.writeAndVerifySqlFile(env, dbFile, outputSqlPath, candidateSql);
+```
+For large schemas or verbose query diagnostics, compact with `await compressOutput(schema.summaryText, question, { representation: 'text' })`.
 
 1. **Inspect schema and real sample values first.** Run `SELECT name, sql FROM sqlite_master WHERE type='table'` and inspect `PRAGMA table_info(...)`, `PRAGMA foreign_key_list(...)`, `LIMIT 5` sample rows, and `DISTINCT` values for filter columns before drafting SQL.
 2. **Project ONLY the exact columns asked by the question.** Execution-accuracy SQL verifiers compare the exact returned tuple set. Return strictly the requested column(s) in the requested order—omit extra diagnostic, ID, count, or label columns unless the question explicitly asks for them. Follow any provided `evidence` formula literally (`AVG` vs `SUM`/`COUNT`, `CAST(... AS REAL)`, `LIMIT 1` for single-winner superlatives like "highest"/"most").

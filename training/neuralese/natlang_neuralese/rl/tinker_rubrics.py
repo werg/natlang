@@ -322,13 +322,15 @@ def format_collection_steering_prompt(
         if is_multifile_or_long_context:
             deleg_line = (
                 'Delegation regime (heavy): decompose multi-file or long-context inspection into parallel '
-                'subtasks using askBatch(...) or spawnInspector(...) (or dedicated child subcalls) so each '
+                'subtasks using askBatch(prompts, { concurrency, instruction }) or spawnInspector(question, { paths }), '
+                'and compact large logs or document handles with compressOutput(textOrHandle, goal) so each '
                 'inspector handles a focused slice and the root synthesizes the verified result.'
             )
         else:
             deleg_line = (
                 'Delegation regime (heavy): offload independent sub-questions or file checks via '
-                'askBatch(...) or spawnInspector(...) (or child subcalls) and synthesize the final answer cleanly.'
+                'askBatch(prompts, { concurrency, instruction }) or spawnInspector(question, { paths }), '
+                'compact oversized outputs via compressOutput(textOrHandle, goal), and synthesize the final answer cleanly.'
             )
     elif deleg == 'solo':
         deleg_line = (
@@ -337,8 +339,9 @@ def format_collection_steering_prompt(
         )
     else:
         deleg_line = (
-            'Delegation regime (balanced): delegate via askBatch(...), spawnInspector(...), or child subcalls '
-            'when parallel offload reduces root context and token work; otherwise finish directly.'
+            'Delegation regime (balanced): delegate via askBatch(prompts, { concurrency, instruction }) or '
+            'spawnInspector(question, { paths }), and compact large logs/files with compressOutput(textOrHandle, goal) '
+            'when offload reduces root context and token work; otherwise finish directly.'
         )
 
     if eff == 'low':
