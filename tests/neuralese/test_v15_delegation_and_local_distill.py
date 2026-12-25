@@ -310,11 +310,19 @@ def test_collection_steering_stripped_keeping_only_clean_metadata_tag_in_proxy_a
     class _FakeSampler:
         def __init__(self):
             self.seen_inputs: list[list[int]] = []
+            self.reanchor_inputs: list[tuple[list[int], int | None]] = []
 
         def sample(self, mi, num_samples=1, sampling_params=None, **_kwargs):
             self.seen_inputs.append(list(mi.tokens))
             seq = SimpleNamespace(tokens=[30, 31], logprobs=[-0.2, -0.3], stop_reason='stop')
             return SimpleNamespace(result=lambda timeout=None: SimpleNamespace(sequences=[seq]))
+
+        def compute_logprobs(self, mi, prompt_logprobs_last_n=None):
+            toks = list(mi.to_ints()) if hasattr(mi, 'to_ints') else list(getattr(mi, 'tokens', ()))
+            self.reanchor_inputs.append((toks, prompt_logprobs_last_n))
+            # Return clean-prompt logprobs distinct from steered sampling logprobs [-0.2, -0.3].
+            out = [None] * max(0, len(toks) - 2) + [-0.55, -0.65]
+            return SimpleNamespace(result=lambda timeout=None: out)
 
     monkeypatch.setattr(trl, 'render_oai_request_to_inkling', _fake_render)
     monkeypatch.setattr(trl, 'parse_inkling_tokens_to_oai_message', _fake_parse)
@@ -351,6 +359,14 @@ def test_collection_steering_stripped_keeping_only_clean_metadata_tag_in_proxy_a
     assert '[effort=high, delegation=heavy]' in t0['messages'][0]['content']
     assert resp['x_natlang_rl_capture']['prompt_ids'] == [10, 11, 20]
     assert resp['x_natlang_rl_capture']['collection_steering_stripped'] is True
+    # Sampling logprobs are re-anchored under clean_prompt_ids [10, 11, 20] + comp_tokens [30, 31]
+    # so GSPO importance ratios start at 1.0 instead of spuriously clipping 90%+ of tokens.
+    assert sampler.reanchor_inputs == [([10, 11, 20, 30, 31], 2)]
+    assert t0['sampling_logprobs'] == [-0.55, -0.65]
+    assert t0['collection_sampling_logprobs'] == [-0.2, -0.3]
+    assert t0['clean_logprobs_reanchored'] is True
+    assert resp['x_natlang_rl_capture']['sampling_logprobs'] == [-0.55, -0.65]
+    assert resp['x_natlang_rl_capture']['clean_logprobs_reanchored'] is True
 
 
 def test_single_model_delegation_steering_keeps_inkling_child_turns_in_grpo_datums(tmp_path: Path, monkeypatch):

@@ -2248,18 +2248,48 @@ class TinkerSamplingProxy:
             _, clean_prompt_ids, _ = render_oai_request_to_inkling(clean_messages, tools, self.renderer)
         # Per INTELLECT-4, collection-only steering is stripped from RL training prompt_ids while keeping ONLY
         # the clean [effort=..., delegation=...] metadata control tag (privileged hindsight remains excluded from RL).
-        eff_prompt_ids = (
-            clean_prompt_ids
-            if (steering_injected and not inject_hindsight and clean_prompt_ids)
-            else prompt_ids
-        )
+        # Whenever steering is stripped so `eff_prompt_ids != prompt_ids`, re-anchor `eff_comp_logprobs` under
+        # `clean_prompt_ids` via the same sampling client's `compute_logprobs` so GSPO importance ratios start at
+        # 1.0 (preventing spurious 90%+ sequence-level clipping from steered-vs-clean prompt shift) and reverse-KL
+        # compares `log pi_ref(y | clean)` against `log pi_old(y | clean)` on the exact same conditioning prompt.
+        steering_stripped = bool(steering_injected and not inject_hindsight and clean_prompt_ids)
+        eff_prompt_ids = clean_prompt_ids if steering_stripped else prompt_ids
+        eff_comp_logprobs = comp_logprobs
+        clean_logprobs_reanchored = False
+        if (
+            steering_stripped
+            and comp_tokens
+            and eff_prompt_ids != prompt_ids
+            and len(eff_prompt_ids) + len(comp_tokens) <= DEFAULT_MAX_SEQ_LEN
+        ):
+            compute_fn = getattr(client, 'compute_logprobs', None)
+            if callable(compute_fn):
+                try:
+                    full_clean_ids = list(eff_prompt_ids) + list(comp_tokens)
+                    reanchor_fut = compute_fn(
+                        tinker.ModelInput.from_ints(full_clean_ids),
+                        prompt_logprobs_last_n=len(comp_tokens),
+                    )
+                    raw_clean_lps = self._await_tinker_future(
+                        reanchor_fut,
+                        timeout_s=timeout_s,
+                        op_name='reanchor_clean_logprobs',
+                        client_generation=client_gen,
+                    )
+                    if isinstance(raw_clean_lps, Sequence) and len(raw_clean_lps) >= len(comp_tokens):
+                        tail_lps = raw_clean_lps[-len(comp_tokens):]
+                        if all(x is not None and math.isfinite(float(x)) for x in tail_lps):
+                            eff_comp_logprobs = [float(x) for x in tail_lps]
+                            clean_logprobs_reanchored = True
+                except Exception:
+                    pass
         turn_rec = {
             'turn_index': turn_index,
             'actor_role': 'inkling',
             'invocation_role': inv_role,
             'prompt_ids': eff_prompt_ids,
             'completion_ids': comp_tokens,
-            'sampling_logprobs': comp_logprobs,
+            'sampling_logprobs': eff_comp_logprobs,
             'prompt_tokens': len(eff_prompt_ids),
             'completion_tokens': len(comp_tokens),
             'messages': recorded_messages,
@@ -2275,6 +2305,9 @@ class TinkerSamplingProxy:
             turn_rec['collection_steering_stripped'] = True
             turn_rec['clean_prompt_ids'] = clean_prompt_ids
             turn_rec['collection_prompt_ids'] = prompt_ids
+            if clean_logprobs_reanchored:
+                turn_rec['clean_logprobs_reanchored'] = True
+                turn_rec['collection_sampling_logprobs'] = comp_logprobs
         if packed_topk_sample is not None:
             turn_rec['topk_sample_logprobs'] = packed_topk_sample
         req_phase = str(body.get('x_natlang_phase') or '').strip().lower()
@@ -2318,10 +2351,10 @@ class TinkerSamplingProxy:
                 'prompt': [{'kind': 'tokens', 'token_ids': eff_prompt_ids}],
                 'prompt_ids': eff_prompt_ids,
                 'completion_ids': comp_tokens,
-                'sampling_logprobs': comp_logprobs,
+                'sampling_logprobs': eff_comp_logprobs,
                 'samples': [
                     {'token_id': int(tok), 'logprob': float(lp)}
-                    for tok, lp in zip(comp_tokens, comp_logprobs)
+                    for tok, lp in zip(comp_tokens, eff_comp_logprobs)
                 ],
             }
             if cond_tag is not None:
@@ -2331,6 +2364,8 @@ class TinkerSamplingProxy:
             if steering_injected and clean_prompt_ids:
                 capture_payload['collection_steering_stripped'] = True
                 capture_payload['clean_prompt_ids'] = clean_prompt_ids
+                if clean_logprobs_reanchored:
+                    capture_payload['clean_logprobs_reanchored'] = True
             if inject_hindsight:
                 capture_payload['privileged_hindsight_injected'] = True
                 capture_payload['student_prompt_ids'] = turn_rec['student_prompt_ids']
