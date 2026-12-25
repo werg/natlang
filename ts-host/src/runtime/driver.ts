@@ -10,6 +10,10 @@ import type { ModelDriver } from './runtime.js';
 export function wrapDriver(inner: ModelDriver, wrap: { turn?: ModelDriver; decide?: (inner: DecisionScorer) => DecisionScorer } = {}): ModelDriver {
   const turn = wrap.turn ?? inner;
   const wrapped: ModelDriver = Object.assign((...args: Parameters<ModelDriver>) => turn(...args), inner);
+  for (const key of ['images', 'neuralese'] as const) {
+    const desc = Object.getOwnPropertyDescriptor(inner, key);
+    if (desc?.get) Object.defineProperty(wrapped, key, desc);
+  }
   if (inner.decide && wrap.decide) wrapped.decide = wrap.decide(inner.decide);
   return wrapped;
 }

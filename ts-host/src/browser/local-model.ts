@@ -12,21 +12,36 @@ import { archiveNeuraleseReplyArtifacts, requestNativeStateIds, restoreNativeSta
 import { decodeNativeState, encodeNativeStateWire, nativeStateBlockMeta, type NativeArtifactSource,
   type NativeStateArtifact, type NeuraleseBlockMeta, type NeuralesePort, type NeuraleseStore } from '../native/neuralese-store.js';
 import { hexDigest } from '../native/hash.js';
+import { inlineImagesEnabled } from '../native/image.js';
 import type { NeuraleseRuntimeOptions } from '../native/neuralese.js';
 import type { CapturedCall, NativeCapture } from '../native/operator-frames.js';
 import { opfsWarmStateStore, pageWarmOpenings, warmTag, type PageWarmOpening, type WarmSlotEngine, type WarmStateStore } from './warm-openings.js';
 import { BROWSER_MODEL_RELEASE } from '../model-default.js';
 
-type ModelMessage = { role: 'system' | 'user' | 'assistant' | 'tool'; content?: string | null;
+type ModelMessage = { role: 'system' | 'user' | 'assistant' | 'tool'; content?: string | unknown[] | null;
   tool_calls?: unknown[]; tool_call_id?: string };
 type LoadParams = { n_ctx: number; n_parallel: number; n_gpu_layers?: number; n_threads?: number; jinja: boolean;
   reasoning: boolean; chat_template?: string; swa_full?: boolean; default_template_kwargs?: Record<string, unknown>;
   lora_adapters?: { blob: Blob; scale: number }[]; lora_init_without_apply?: boolean; lora_per_sequence?: boolean;
   shared_basis_adapters?: { path?: string; blob?: Blob }[];
   position_memory?: { path?: string; blob?: Blob; scope?: string; top_k?: number; threshold?: number };
+  mmproj?: { path?: string; blob?: Blob };
+  visual_lora?: { path?: string; blob?: Blob };
   native_states?: { blob: Blob }[];
   progressCallback?: (progress: { loaded: number; total: number }) => void;
   signal?: AbortSignal };
+
+/** Multimodal vision projector GGUF (`mmproj.gguf`) loaded with a browser model (`wllama` `mmproj`). */
+export type BrowserMmprojOptions = {
+  readonly path?: string;
+  readonly blob?: Blob;
+};
+
+/** Visual-presence-gated LoRA GGUF loaded with a browser model (`wllama` `visual_lora`). */
+export type BrowserVisualLoraOptions = {
+  readonly path?: string;
+  readonly blob?: Blob;
+};
 
 /** Shared-Basis LoRA basis GGUF/safetensors adapter loaded with a browser model (`wllama` `shared_basis_adapters`). */
 export type BrowserSharedBasisAdapter = {
@@ -95,11 +110,13 @@ export type BrowserInferenceEngine = {
    * `WarmSlotEngine` (browser/warm-openings.ts) and `id_slot` on completions; `nativeStateStore`: `putNativeState` and
    * `getNativeState`; `nativeStateWrite`: `writeTextNativeState` and `captureNativeState`; `neuraleseInfo`: `getNeuraleseInfo`;
    * `sharedBasisLora`: `shared_basis_adapters`, `putSharedBasisCore`, and per-request `shared_basis_cores`;
-   * `positionMemory`: `position_memory`, `loadPositionMemory`, `setPositionMemoryEnabled`, and `x_natlang_position_memory`. */
+   * `positionMemory`: `position_memory`, `loadPositionMemory`, `setPositionMemoryEnabled`, and `x_natlang_position_memory`;
+   * `mmproj` / `images`: multimodal projector loading and OpenAI `image_url` content parts; `visualLora`: visual-presence-gated LoRA. */
   readonly capabilities?: { readonly loraBlobs?: boolean; readonly nativeStates?: boolean; readonly natlangScore?: boolean;
     readonly slotState?: boolean; readonly nativeStateStore?: boolean;
     readonly nativeStateWrite?: boolean; readonly neuraleseInfo?: boolean;
-    readonly sharedBasisLora?: boolean; readonly positionMemory?: boolean };
+    readonly sharedBasisLora?: boolean; readonly positionMemory?: boolean;
+    readonly images?: boolean; readonly mmproj?: boolean; readonly visualLora?: boolean };
   exit(): Promise<void>;
 } & Partial<WarmSlotEngine>;
 
@@ -120,6 +137,10 @@ export type BrowserModelLoadOptions = {
   sharedBasisAdapters?: readonly BrowserSharedBasisAdapter[];
   /** Position-Memory GGUF artifact bundle loaded with the model (requires wllama `capabilities.positionMemory`). */
   positionMemory?: BrowserPositionMemoryOptions;
+  /** Multimodal vision projector GGUF (`mmproj.gguf`) loaded with the model (enables inline `image_url` inputs; requires wllama `capabilities.mmproj` / `capabilities.images`). */
+  mmproj?: BrowserMmprojOptions;
+  /** Visual-presence-gated LoRA GGUF loaded with the model (scale 0.0 for text-only prompts, 1.0 when images are present; requires wllama `capabilities.visualLora`). */
+  visualLora?: BrowserVisualLoraOptions;
   /** Tuned soft instruction/skill states (a release's `states/<id>.nzs` store files as Blobs, `loadBrowserRelease`): exact native state
    * spans the model consumes wherever a message carries the state's sentinel (ts-host/vendor/wllama). */
   nativeStates?: readonly { readonly id: string; readonly blob: Blob }[];
@@ -278,6 +299,23 @@ export function wllamaChatTransport(engine: BrowserInferenceEngine, tuned?: Reco
   };
 }
 
+/** Resolve explicit multimodal image capability from a `/v1/neuralese/info` descriptor, or undefined when absent. */
+function explicitImagesFromInfo(info: Record<string, unknown> | undefined): boolean | undefined {
+  if (!info) return undefined;
+  const native = info.native as Record<string, unknown> | undefined;
+  const bridge = info.vision_bridge as Record<string, unknown> | undefined;
+  const hasExplicit = typeof info['native.images'] === 'boolean' ||
+    typeof native?.images === 'boolean' ||
+    typeof bridge?.mmproj_loaded === 'boolean';
+  if (!hasExplicit) return undefined;
+  return Boolean(
+    info['native.images'] === true ||
+    native?.images === true ||
+    bridge?.mmproj_loaded === true ||
+    (Array.isArray(info.capabilities) && info.capabilities.includes('native.images')),
+  );
+}
+
 /** GGUF inference in a browser worker; WebGPU offloads all layers when available. */
 export class BrowserLocalModel {
   readonly engine: BrowserInferenceEngine;
@@ -297,6 +335,8 @@ export class BrowserLocalModel {
   private nativeStateStore: NeuraleseStore | undefined;
   /** Cached `/v1/neuralese/info` descriptor queried from upgraded wllama builds at load. */
   private cachedNeuraleseInfo: Record<string, unknown> | undefined;
+  /** Whether a multimodal vision projector (`mmproj`) is active on the currently loaded model. */
+  private mmprojLoaded = false;
   /** The reply form of this load's decision readouts (`BrowserModelLoadOptions.decisionReply`). */
   private decisionReply: DecisionReplySetting = 'auto';
   /** Cached decline when an older/custom wllama engine rejects `response_format` / `json_schema`. */
@@ -324,9 +364,16 @@ export class BrowserLocalModel {
       enumerable: true,
       configurable: true,
     });
+    Object.defineProperty(this.turn, 'images', {
+      get: () => this.images,
+      enumerable: true,
+      configurable: true,
+    });
   }
 
   get loaded(): boolean { return !this.closed && this.engine.isModelLoaded(); }
+  /** Whether this loaded browser model accepts inline OpenAI `image_url` content parts (`mmproj` loaded & supported, unless `NATLANG_INLINE_IMAGES=0`). */
+  get images(): boolean { return this.loaded && this.mmprojLoaded && inlineImagesEnabled(); }
   /** Browser capability, not a promise that a particular model fits in VRAM. */
   get supportsWebGPU(): boolean { return !this.closed && this.engine.isSupportWebGPU(); }
 
@@ -375,6 +422,33 @@ export class BrowserLocalModel {
         console.warn('natlang: ignoring positionMemory because this wllama build lacks capabilities.positionMemory');
       }
     }
+    let requestedMmproj = false;
+    if (options.mmproj) {
+      if (this.engine.capabilities?.mmproj || this.engine.capabilities?.images) {
+        if (options.mmproj.blob || options.mmproj.path) {
+          params.mmproj = {
+            ...(options.mmproj.blob ? { blob: options.mmproj.blob } : {}),
+            ...(options.mmproj.path ? { path: options.mmproj.path } : {}),
+          };
+          requestedMmproj = true;
+        }
+      } else {
+        console.warn('natlang: ignoring mmproj because this wllama build lacks capabilities.mmproj / capabilities.images');
+      }
+    }
+    if (options.visualLora) {
+      if (this.engine.capabilities?.visualLora) {
+        if (options.visualLora.blob || options.visualLora.path) {
+          params.visual_lora = {
+            ...(options.visualLora.blob ? { blob: options.visualLora.blob } : {}),
+            ...(options.visualLora.path ? { path: options.visualLora.path } : {}),
+          };
+          params.lora_init_without_apply = true;
+        }
+      } else {
+        console.warn('natlang: ignoring visualLora because this wllama build lacks capabilities.visualLora');
+      }
+    }
     this.gpuCapability = await this.gpuProbe();
     if (gpuLayers === undefined) {
       params.n_gpu_layers = this.gpuCapability.usable ? 99999 : 0;
@@ -395,12 +469,15 @@ export class BrowserLocalModel {
       throw new Error('weights-unavailable: this wllama build cannot store native states after load; use the vendored build (ts-host/vendor/wllama)');
     this.nativeStateStore = options.nativeStateStore;
     this.cachedNeuraleseInfo = undefined;
+    this.mmprojLoaded = false;
     this.decisionReply = options.decisionReply ?? 'auto';
     this.responseFormatDeclined = false;
     await action(params);
     if (typeof this.engine.getNeuraleseInfo === 'function' && this.engine.capabilities?.neuraleseInfo !== false) {
       this.cachedNeuraleseInfo = await this.engine.getNeuraleseInfo().catch(() => undefined);
     }
+    const infoImages = explicitImagesFromInfo(this.cachedNeuraleseInfo);
+    this.mmprojLoaded = infoImages ?? requestedMmproj;
     for (const adapter of options.loraAdapters ?? []) this.loraIndex.set(adapter.id, this.loraIndex.size);
     for (const state of options.nativeStates ?? []) this.nativeStates.add(state.id);
     this.lastLoadMs = Math.round(performance.now() - started);
@@ -419,7 +496,7 @@ export class BrowserLocalModel {
     const engine = this.engine;
     const engineBuild = (engine.constructor as { getLibllamaVersion?(): string }).getLibllamaVersion?.();
     if (options.warmOpenings === false || !engine.capabilities?.slotState || !engineBuild || !/^[a-f0-9]{64}$/.test(options.modelSha256 ?? '') ||
-        options.loraAdapters?.length || options.nativeStates?.length || params.shared_basis_adapters?.length || params.position_memory ||
+        options.loraAdapters?.length || options.nativeStates?.length || params.shared_basis_adapters?.length || params.position_memory || params.visual_lora ||
         !engine.applyTemplate || !engine.createCompletion ||
         !engine.saveSlot || !engine.restoreSlot || !engine.eraseSlot) return null;
     const store = options.warmOpenings ?? opfsWarmStateStore();
@@ -478,6 +555,8 @@ export class BrowserLocalModel {
       return undefined;
     const info = await this.queued(() => this.engine.getNeuraleseInfo!());
     this.cachedNeuraleseInfo = info;
+    const infoImages = explicitImagesFromInfo(info);
+    if (infoImages !== undefined) this.mmprojLoaded = infoImages;
     return info;
   }
 

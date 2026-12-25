@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_LOCAL_MODEL, type LocalModelRelease } from '../llama/model-catalog.js';
 import { openAICompatibleModelTurn, serverContextWindow, type OpenAICompatibleOptions } from './openai-compatible.js';
+import { fetchModel, openAIEndpointRoot } from './chat-completion.js';
 import { neuraleseServerModelTurn } from './neuralese-server.js';
 import { ensureNativeServer, stopNativeServer } from './native-managed.js';
 import { schedulerForSettings } from './scheduler.js';
@@ -16,7 +17,8 @@ import { systemOneDecisionScorer } from './system-one.js';
 import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest, SessionTurnOptions } from '../protocol/model.js';
 import type { LlamaRuntimeDiscovery, LlamaServerInspection } from '../llama/runtime.js';
 import * as models from '../llama/models.js';
-import { createLlamaServer, templateKwargs, supportsNativeStates as supportsStates, type PositionMemoryServerOptions } from '../llama/server.js';
+import { createLlamaServer, resolveMmprojPath, templateKwargs, supportsNativeStates as supportsStates,
+  type LlamaAttachment, type LlamaLauncher, type PositionMemoryServerOptions } from '../llama/server.js';
 import { nodeLlamaHost } from '../llama/node.js';
 import { profileEnvironment, resolveModelChoice, storedApiKey, type ModelProfile, type ResolvedModelChoice } from './config.js';
 export { profileEnvironment } from './config.js';
@@ -92,6 +94,14 @@ export type ManagedModelRuntimeOptions = { ensureRuntime?:
   positionMemoryTopK?: number;
   /** Optional retrieval threshold override for Position-Memory (`--position-memory-threshold`). */
   positionMemoryThreshold?: number;
+  /** Multimodal vision projector GGUF the managed server loads with `--mmproj`. */
+  mmprojPath?: string;
+  /** Visual-presence-gated LoRA GGUF the managed server loads with `--visual-lora` (implies `--lora-init-without-apply`). */
+  visualLoraPath?: string;
+  /** Optional custom launcher for the managed llama-server (host-supervised launch). */
+  launch?: LlamaLauncher;
+  /** Optional pre-started llama-server attachment (no process spawned). */
+  attach?: LlamaAttachment;
   /** Native reference server: request exact sampling receipts (`x_natlang_rl_capture`) on every turn, for RL rollouts. */
   rlCapture?: boolean;
   /** With rlCapture: also record the sampler's top-k log-probs at each sampled position (`x_natlang_rl_top_k`,
@@ -127,6 +137,18 @@ export const ensureStockModel = (release: LocalModelRelease, environment: NodeJS
 export const supportsNativeStates = (executable: string, environment: NodeJS.ProcessEnv = process.env): boolean =>
   supportsStates(nodeLlamaHost(environment), executable);
 
+/** Whether a `/v1/neuralese/info` payload advertises active inline image support (`native.images: true`). */
+export function neuraleseInfoSupportsImages(info: unknown): boolean {
+  if (!info || typeof info !== 'object') return false;
+  const record = info as Record<string, unknown>;
+  if (record['native.images'] === true) return true;
+  const native = record.native as Record<string, unknown> | undefined;
+  if (native?.images === true) return true;
+  const bridge = record.vision_bridge as Record<string, unknown> | undefined;
+  if (bridge?.mmproj_loaded === true) return true;
+  return Array.isArray(record.capabilities) && record.capabilities.includes('native.images');
+}
+
 export function createManagedModelSession(profile: ModelProfile,
   environment: NodeJS.ProcessEnv = process.env, error: NodeJS.WritableStream = process.stderr,
   runtimeOptions: ManagedModelRuntimeOptions = {}): ManagedModelSession {
@@ -154,6 +176,10 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   const llamaEnv: NodeJS.ProcessEnv = environment.NATLANG_NEURALESE_SPAN_IN_CONTEXT === undefined
     ? { ...environment, NATLANG_NEURALESE_SPAN_IN_CONTEXT: '0' }
     : environment;
+  const configuredMmproj = managed ? Boolean(resolveMmprojPath({ mmprojPath: runtimeOptions.mmprojPath, local: managed.local }, environment)) : false;
+  let serverReportsImages = false, imagesProbed = false;
+  const inlineImagesAllowed = () => environment.NATLANG_INLINE_IMAGES !== '0';
+  const managedImagesEnabled = () => inlineImagesAllowed() && (configuredMmproj || serverReportsImages);
   const llama = managed ? createLlamaServer(nodeLlamaHost(llamaEnv, error), { release, local: managed.local, chatTemplateKwargs: templateKwargs(managed),
     ...(runtimeOptions.ensureRuntime ? { ensureRuntime: runtimeOptions.ensureRuntime } : {}),
     ...(runtimeOptions.ensureModel ? { ensureModel: runtimeOptions.ensureModel } : {}),
@@ -164,7 +190,11 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     ...(runtimeOptions.positionMemory ? { positionMemory: runtimeOptions.positionMemory } : {}),
     ...(runtimeOptions.positionMemoryScope ? { positionMemoryScope: runtimeOptions.positionMemoryScope } : {}),
     ...(runtimeOptions.positionMemoryTopK !== undefined ? { positionMemoryTopK: runtimeOptions.positionMemoryTopK } : {}),
-    ...(runtimeOptions.positionMemoryThreshold !== undefined ? { positionMemoryThreshold: runtimeOptions.positionMemoryThreshold } : {}) }) : null;
+    ...(runtimeOptions.positionMemoryThreshold !== undefined ? { positionMemoryThreshold: runtimeOptions.positionMemoryThreshold } : {}),
+    ...(runtimeOptions.mmprojPath !== undefined ? { mmprojPath: runtimeOptions.mmprojPath } : {}),
+    ...(runtimeOptions.visualLoraPath !== undefined ? { visualLoraPath: runtimeOptions.visualLoraPath } : {}),
+    ...(runtimeOptions.launch ? { launch: runtimeOptions.launch } : {}),
+    ...(runtimeOptions.attach ? { attach: runtimeOptions.attach } : {}) }) : null;
   // One scheduler over every request of the session; a server found unable to score is not asked again. A managed
   // server's concurrency is its slot count unless configured, and is set once the server has started.
   const scheduler = choice.kind === 'pi-provider' ? undefined : schedulerForSettings(choice);
@@ -184,7 +214,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   const external_score = choice.kind === 'external' && choice.batching?.scoreEndpoint === undefined;
   const openai = (options: OpenAICompatibleOptions) => openAICompatibleModelTurn({ ...options, concurrency: scheduler,
     scoreEndpoint: choice.kind === 'pi-provider' ? undefined : choice.batching?.scoreEndpoint ?? (choice.kind === 'managed-local' || (external_score ? 'discover' : undefined)),
-    ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: false } : external_score ? { scoreAll: true } : {}),
+    ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: managedImagesEnabled() } : external_score ? { scoreAll: true, images: inlineImagesAllowed() } : { images: inlineImagesAllowed() }),
     ...(choice.kind === 'managed-local' ? { tunedRequest, loraIndex: () => llama!.loraIndex, sharedBasis: true, nativeStates: () => llama!.nativeStatesLoaded } : {}) });
   // One driver per server: its scheduler, request limit and decision coalescer are what turns and readouts that
   // arrive together share, so they are not rebuilt per request.
@@ -208,6 +238,16 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     if (!sized) {
       sized = true;
       if (scheduler && managed!.batching?.maxConcurrent === undefined && managed!.concurrency === undefined) scheduler.setMaxConcurrent(llama!.plan()!.slots);
+    }
+    if (!imagesProbed && !configuredMmproj) {
+      imagesProbed = true;
+      try {
+        const response = await fetchModel(openAIEndpointRoot(endpoint) + '/v1/neuralese/info', {
+          signal: AbortSignal.timeout(2000),
+          ...(choice.headers ? { headers: choice.headers } : {}),
+        });
+        if (response.ok) serverReportsImages = neuraleseInfoSupportsImages(await response.json());
+      } catch { /* older or non-fork llama-server without /v1/neuralese/info */ }
     }
     // Prefix caching: a slot keeps the previous prompt's KV, so calls that share a prefix skip its prefill.
     return { endpoint, model: choice.model, headers: choice.headers,
@@ -265,7 +305,11 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     neuralese: !!external?.neuraleseServer,
     guidance: !!external?.neuraleseServer || choice.kind === 'managed-local',
     continuesReplies: choice.kind === 'managed-local',
-    images: choice.kind === 'external' && !systemOne,
+    get images() {
+      if (!inlineImagesAllowed()) return false;
+      if (choice.kind === 'managed-local') return configuredMmproj || serverReportsImages;
+      return choice.kind === 'external' && !systemOne;
+    },
     // A Pi provider has no scorer. A decision needs a separately configured scoring model.
     scoresReplies: choice.kind !== 'pi-provider',
     // Locally-trained custom GGUFs served via llama-server stay on their trained tool-shaped opening unless opted in.

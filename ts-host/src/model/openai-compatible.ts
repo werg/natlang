@@ -54,12 +54,39 @@ export type OpenAICompatibleOptions = HttpChatOptions & {
 export function nativeStateMessages(messages: readonly unknown[], loaded: ReadonlySet<string>): unknown[] {
   return messages.map(message => {
     const content = (message as { content?: unknown })?.content;
-    if (typeof content !== 'string' || !nativeStateSentinelIds(content).length) return message;
-    return { ...(message as object), content: runtimeTextToParts(content).map(part => {
-      if (part.type === 'text') return { type: 'text', text: part.text };
-      if (!loaded.has(part.id)) throw new Error(`weights-unavailable: native state ${part.id} is not loaded by the model server; rerun natlang tune or restart`);
-      return { type: 'native_state', id: part.id };
-    }) };
+    if (typeof content === 'string') {
+      if (!nativeStateSentinelIds(content).length) return message;
+      return { ...(message as object), content: runtimeTextToParts(content).map(part => {
+        if (part.type === 'text') return { type: 'text', text: part.text };
+        if (!loaded.has(part.id)) throw new Error(`weights-unavailable: native state ${part.id} is not loaded by the model server; rerun natlang tune or restart`);
+        return { type: 'native_state', id: part.id };
+      }) };
+    }
+    if (Array.isArray(content)) {
+      let changed = false;
+      const expanded: unknown[] = [];
+      for (const item of content) {
+        if (item && typeof item === 'object' && (item as { type?: unknown }).type === 'text' &&
+            typeof (item as { text?: unknown }).text === 'string' &&
+            nativeStateSentinelIds((item as { text: string }).text).length) {
+          changed = true;
+          for (const part of runtimeTextToParts((item as { text: string }).text)) {
+            if (part.type === 'text') expanded.push({ type: 'text', text: part.text });
+            else {
+              if (!loaded.has(part.id)) throw new Error(`weights-unavailable: native state ${part.id} is not loaded by the model server; rerun natlang tune or restart`);
+              expanded.push({ type: 'native_state', id: part.id });
+            }
+          }
+        } else {
+          if (item && typeof item === 'object' && (item as { type?: unknown }).type === 'native_state' &&
+              typeof (item as { id?: unknown }).id === 'string' && !loaded.has((item as { id: string }).id))
+            throw new Error(`weights-unavailable: native state ${(item as { id: string }).id} is not loaded by the model server; rerun natlang tune or restart`);
+          expanded.push(item);
+        }
+      }
+      return changed ? { ...(message as object), content: expanded } : message;
+    }
+    return message;
   });
 }
 const TUNED: unique symbol = Symbol('natlang.tuned-request');

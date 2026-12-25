@@ -28,6 +28,7 @@ export { listSharedServers, liveLeases, sharedServersDirectory, stopSharedServer
 export type { SharedServer, SupervisedServer } from './shared.js';
 
 export { createLlamaServer, spawnLauncher, supportsNativeStates, supportsSharedBasis, supportsPositionMemory,
-  resolveSharedBasisFiles, resolvePositionMemoryOptions, buildLlamaAdapterAndMemoryArgs } from './server.js';
+  supportsMmproj, supportsVisualLora, resolveSharedBasisFiles, resolvePositionMemoryOptions,
+  resolveMmprojPath, resolveVisualLoraPath, buildLlamaAdapterAndMemoryArgs } from './server.js';
 export type { LlamaServer, LlamaServerOptions, LlamaServerStatus, LlamaLaunch, LlamaLaunched, LlamaLauncher, LlamaAttachment,
   PositionMemoryServerOptions } from './server.js';

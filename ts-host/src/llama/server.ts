@@ -73,6 +73,10 @@ export type LlamaServerOptions = {
   positionMemoryTopK?: number;
   /** Optional cosine/verifier retrieval threshold override for Position-Memory (`--position-memory-threshold`). */
   positionMemoryThreshold?: number;
+  /** Multimodal vision projector GGUF loaded with `--mmproj`. */
+  mmprojPath?: string;
+  /** Visual-presence-gated LoRA GGUF loaded with `--visual-lora` (scale 0.0 on text-only prompts, 1.0 on image requests; implies `--lora-init-without-apply`). */
+  visualLoraPath?: string;
   /** Native state span files (tuned soft states) to load with `--native-state` (the llama.cpp fork). */
   nativeStates?: () => readonly { readonly id: string; readonly path: string }[];
   /** Called when no compatible runtime is found; may install one and return it (a host's consent decides). */
@@ -133,6 +137,10 @@ export const supportsNativeStates = (host: LlamaHost, executable: string) => ser
 export const supportsSharedBasis = (host: LlamaHost, executable: string) => serverSupports(host, executable, '--shared-basis');
 /** Whether a llama-server binary loads Position-Memory bundles (`--position-memory-dir`, llama.cpp fork `natlang-b12102+`). */
 export const supportsPositionMemory = (host: LlamaHost, executable: string) => serverSupports(host, executable, '--position-memory-dir');
+/** Whether a llama-server binary loads a multimodal vision projector (`--mmproj`). */
+export const supportsMmproj = (host: LlamaHost, executable: string) => serverSupports(host, executable, '--mmproj');
+/** Whether a llama-server binary loads visual-presence-gated LoRA adapters (`--visual-lora`, llama.cpp fork `9cbf65e47+`). */
+export const supportsVisualLora = (host: LlamaHost, executable: string) => serverSupports(host, executable, '--visual-lora');
 
 function parseOptionalPositiveInt(raw: string | undefined, label: string): number | undefined {
   if (raw === undefined || raw.trim() === '') return undefined;
@@ -188,27 +196,57 @@ export function resolvePositionMemoryOptions(
   };
 }
 
-/** Build the exact llama-server CLI flags for static LoRAs, Shared-Basis LoRAs, native states, and Position-Memory. */
+/** Resolve multimodal projector GGUF path from explicit options, profile settings, or `NATLANG_LLAMA_MMPROJ`. */
+export function resolveMmprojPath(
+  options: Pick<LlamaServerOptions, 'mmprojPath' | 'local'> = {},
+  environment: NodeJS.ProcessEnv = {},
+): string | undefined {
+  const raw = options.mmprojPath ?? options.local?.mmprojPath ?? environment.NATLANG_LLAMA_MMPROJ;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return trimmed || undefined;
+}
+
+/** Resolve visual-presence-gated LoRA GGUF path from explicit options, profile settings, or `NATLANG_LLAMA_VISUAL_LORA`. */
+export function resolveVisualLoraPath(
+  options: Pick<LlamaServerOptions, 'visualLoraPath' | 'local'> = {},
+  environment: NodeJS.ProcessEnv = {},
+): string | undefined {
+  const raw = options.visualLoraPath ?? options.local?.visualLoraPath ?? environment.NATLANG_LLAMA_VISUAL_LORA;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  return trimmed || undefined;
+}
+
+/** Build the exact llama-server CLI flags for static LoRAs, Shared-Basis LoRAs, multimodal projectors, visual LoRAs, native states, and Position-Memory. */
 export function buildLlamaAdapterAndMemoryArgs(input: {
   adapters?: readonly { readonly path: string }[];
   sharedBasisFiles?: readonly string[];
   nativeStates?: readonly { readonly path: string }[];
   positionMemory?: PositionMemoryServerOptions | null;
+  mmprojPath?: string;
+  visualLoraPath?: string;
   supportsPerSequenceLora?: boolean;
+  supportsMmproj?: boolean;
+  supportsVisualLora?: boolean;
 }): string[] {
   const adapters = input.adapters ?? [];
   const sharedBasisFiles = input.sharedBasisFiles ?? [];
   const nativeStates = input.nativeStates ?? [];
   const positionMemory = input.positionMemory ?? null;
+  const mmprojPath = input.mmprojPath?.trim() || undefined;
+  const visualLoraPath = input.visualLoraPath?.trim() || undefined;
+  const emitMmproj = Boolean(mmprojPath) && input.supportsMmproj !== false;
+  const emitVisualLora = Boolean(visualLoraPath) && input.supportsVisualLora !== false;
   const args: string[] = [];
-  // Adapters and Shared-Basis bases load off; each request sets its own stack (`lora` or `x_natlang_adapters` `shared_basis_cores`).
-  // `--lora-per-sequence` is always enabled when `sharedBasisFiles` is non-empty (and whenever supported for static LoRAs).
-  if (adapters.length || sharedBasisFiles.length) {
+  // Adapters, Shared-Basis bases, and visual-presence-gated LoRAs load off (`--lora-init-without-apply`).
+  // `--lora-per-sequence` is always enabled when `sharedBasisFiles` is non-empty (and whenever supported for static/visual LoRAs).
+  if (adapters.length || sharedBasisFiles.length || emitVisualLora) {
     args.push('--lora-init-without-apply');
     if (input.supportsPerSequenceLora || sharedBasisFiles.length) args.push('--lora-per-sequence');
   }
   for (const adapter of adapters) args.push('--lora', adapter.path);
   for (const basis of sharedBasisFiles) args.push('--shared-basis', basis);
+  if (emitVisualLora) args.push('--visual-lora', visualLoraPath!);
+  if (emitMmproj) args.push('--mmproj', mmprojPath!);
   for (const state of nativeStates) args.push('--native-state', state.path);
   if (positionMemory) {
     args.push('--position-memory-dir', positionMemory.dir);
@@ -366,6 +404,8 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
     const adapters = [...options.loraAdapters?.() ?? []].sort(byId), states = [...options.nativeStates?.() ?? []].sort(byId);
     const sharedBasisFiles = resolveSharedBasisFiles(options, environment);
     const positionMemory = resolvePositionMemoryOptions(options, environment);
+    const mmprojPath = resolveMmprojPath(options, environment);
+    const visualLoraPath = resolveVisualLoraPath(options, environment);
     const tuned = adapters.length > 0 || states.length > 0 || sharedBasisFiles.length > 0 || positionMemory !== null;
     const executable = prerequisites.executable;
     if (states.length && !supportsNativeStates(host, executable))
@@ -374,8 +414,12 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
       throw new Error(`weights-unavailable: ${executable} cannot load Shared-Basis LoRA (--shared-basis needs llama.cpp fork natlang-b12102+)`);
     if (positionMemory && !supportsPositionMemory(host, executable))
       throw new Error(`weights-unavailable: ${executable} cannot load Position-Memory (--position-memory-dir needs llama.cpp fork natlang-b12102+)`);
-    // Warm openings are saved and restored under --slot-save-path (llama/warm.ts); not with adapters, states, or Position-Memory, whose KV differs.
-    const warmAllowed = environment.NATLANG_WARM_PREFIXES !== 'off' && !tuned;
+    if (mmprojPath && !supportsMmproj(host, executable))
+      throw new Error(`weights-unavailable: ${executable} cannot load multimodal projector (--mmproj)`);
+    if (visualLoraPath && !supportsVisualLora(host, executable))
+      throw new Error(`weights-unavailable: ${executable} cannot load visual-presence-gated LoRA (--visual-lora needs llama.cpp fork 9cbf65e47+)`);
+    // Warm openings are saved and restored under --slot-save-path (llama/warm.ts); not with adapters, states, visual LoRA, or Position-Memory, whose KV differs.
+    const warmAllowed = environment.NATLANG_WARM_PREFIXES !== 'off' && !tuned && !visualLoraPath;
     // Scoring renders with server defaults. Generation, shared servers and warm states must name those same effective
     // switches, including explicit profile overrides; a custom file never inherits another model's switches.
     const kwargs = options.chatTemplateKwargs !== undefined ? templateKwargs({ request: { chat_template_kwargs: options.chatTemplateKwargs } }) :
@@ -399,7 +443,11 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
         sharedBasisFiles,
         nativeStates: states,
         positionMemory,
+        mmprojPath,
+        visualLoraPath,
         supportsPerSequenceLora: supportsPerSequenceLora(host, executable),
+        supportsMmproj: mmprojPath ? true : undefined,
+        supportsVisualLora: visualLoraPath ? true : undefined,
       }));
       return args;
     };
@@ -428,7 +476,9 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
         warm: warmAllowed ? host.directories.warmPrefixes : null, adapters: adapters.map(file), states: states.map(file),
         ...(sharedBasisFiles.length ? { sharedBasisFiles: sharedBasisFiles.map(pathIdentity) } : {}),
         ...(positionMemory ? { positionMemory: { dir: pathIdentity(positionMemory.dir), scope: positionMemory.scope ?? null,
-          topK: positionMemory.topK ?? null, threshold: positionMemory.threshold ?? null } } : {}) });
+          topK: positionMemory.topK ?? null, threshold: positionMemory.threshold ?? null } } : {}),
+        ...(mmprojPath ? { mmproj: pathIdentity(mmprojPath) } : {}),
+        ...(visualLoraPath ? { visualLora: pathIdentity(visualLoraPath) } : {}) });
       const startTimeoutMs = Number(environment.NATLANG_MODEL_START_TIMEOUT_MS ?? 120000);
       // A tuned server serves one release's adapters, which later runs rarely ask for again once the next release is
       // made: it stops soon after its last run (at most 30 s) rather than holding memory for the full idle time.

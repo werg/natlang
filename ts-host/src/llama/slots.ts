@@ -30,7 +30,11 @@ export type LocalServerSettings = { contextTokens?: number; gpuLayers?: number; 
   /** Optional top-k retrieval count override for `--position-memory-dir` (`--position-memory-top-k`). */
   positionMemoryTopK?: number;
   /** Optional cosine/verifier retrieval threshold override for `--position-memory-dir` (`--position-memory-threshold`). */
-  positionMemoryThreshold?: number };
+  positionMemoryThreshold?: number;
+  /** Multimodal vision projector GGUF (`--mmproj`). */
+  mmprojPath?: string;
+  /** Visual-presence-gated LoRA GGUF (`--visual-lora`, implies `--lora-init-without-apply`). */
+  visualLoraPath?: string };
 
 export type SlotPlan = { budgetSource: 'configured-parallel' | 'memoryBudgetMiB' | 'NATLANG_MODEL_MEMORY_BUDGET_MIB' | 'default';
   slots: number; contextPerSlot: number; totalContext: number; source: 'configured' | 'memory';
