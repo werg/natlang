@@ -86,6 +86,8 @@ export type ChatCompletionOptions = {
   adapters?: boolean;
   /** Loaded llama.cpp LoRA adapter index (artifact ID -> slot index) for per-request `request.adapters` mapping. */
   loraIndex?: ReadonlyMap<string, number> | (() => ReadonlyMap<string, number>);
+  /** The transport accepts per-request Shared-Basis LoRA `shared_basis_cores` via `x_natlang_adapters` (llama-server / wllama `natlang-b12102+`). */
+  sharedBasis?: boolean;
   /** The transport accepts `x_natlang_rl_capture` (local/LAN SGLang & Tinker proxies) when `request.exact_ids` is set. */
   rlCapture?: boolean;
   /**
@@ -263,7 +265,7 @@ export async function assembleChatCompletion(chunks: AsyncIterable<Json>, onDelt
   };
   for await (const chunk of chunks) {
     if (!Object.keys(head).length) head = { id: chunk.id, model: chunk.model, created: chunk.created };
-    for (const key of ['usage', 'timings', 'system_fingerprint'] as const) if (chunk[key] != null) extra[key] = chunk[key];
+    for (const key of ['usage', 'timings', 'system_fingerprint', 'x_natlang_position_memory'] as const) if (chunk[key] != null) extra[key] = chunk[key];
     if (chunk.x_natlang_message && typeof chunk.x_natlang_message === 'object') {
       final = chunk.x_natlang_message as Json;
       for (const [key, value] of Object.entries(chunk))
@@ -448,35 +450,80 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
       }
       if (request.temperature !== undefined) wireRequest.temperature = request.temperature;
       if (request.top_p !== undefined) wireRequest.top_p = request.top_p;
-      // Weight adapters bound by the calling function's context: native servers receive `x_natlang_adapters`
-      // (with `shared_basis_cores` directly inside each adapter object for SGLang shared-basis slots); llama.cpp
-      // transports with a loaded `loraIndex` map them into per-request `lora` scales.
-      if (request.adapters?.length) {
+      // Weight adapters bound by the calling function's context:
+      // - Native servers (`options.adapters`) receive all entries in `x_natlang_adapters` (including `shared_basis_cores`).
+      // - llama.cpp / wllama (`options.sharedBasis` or `options.loraIndex`) receive entries carrying `shared_basis_cores`
+      //   in `x_natlang_adapters`, while plain static GGUF LoRAs map through `loraIndex` into per-request `lora` scales.
+      const rawNatlang = (request as {
+        natlang?: { shared_basis_cores?: unknown; position_memory?: unknown; positionMemory?: unknown };
+        position_memory?: unknown;
+        positionMemory?: unknown;
+        x_natlang_position_memory?: unknown;
+      });
+      const natlangCores = Array.isArray(rawNatlang.natlang?.shared_basis_cores)
+        ? rawNatlang.natlang.shared_basis_cores.filter((p): p is string => typeof p === 'string' && p.length > 0)
+        : [];
+      const normalizedAdapters: Array<{ id?: string; scale: number; adapter_id?: number; shared_basis_cores?: string }> =
+        request.adapters?.length
+          ? request.adapters.map((entry, idx) => {
+              const rec = entry as { id: string; scale: number; adapter_id?: number; shared_basis_cores?: string; sharedBasisCores?: string };
+              const cores = rec.shared_basis_cores
+                ?? rec.sharedBasisCores
+                ?? natlangCores[idx]
+                ?? (request.adapters!.length === 1 ? natlangCores[0] : undefined);
+              if (!cores) return entry;
+              const { sharedBasisCores: _dropCamel, ...rest } = rec;
+              return { ...rest, shared_basis_cores: cores };
+            })
+          : natlangCores.map(cores => ({ shared_basis_cores: cores, scale: 1 }));
+      if (normalizedAdapters.length) {
         const resolvedLoraIndex = typeof options.loraIndex === 'function' ? options.loraIndex() : options.loraIndex;
         if (options.adapters) {
-          const rawNatlang = (request as { natlang?: { shared_basis_cores?: unknown } }).natlang;
-          const natlangCores = Array.isArray(rawNatlang?.shared_basis_cores)
-            ? rawNatlang.shared_basis_cores.filter((p): p is string => typeof p === 'string' && p.length > 0)
-            : [];
-          wireRequest.x_natlang_adapters = request.adapters.map((entry, idx) => {
-            const rec = entry as { id: string; scale: number; shared_basis_cores?: string; sharedBasisCores?: string };
-            const cores = rec.shared_basis_cores
-              ?? rec.sharedBasisCores
-              ?? natlangCores[idx]
-              ?? (request.adapters!.length === 1 ? natlangCores[0] : undefined);
-            if (!cores) return entry;
-            const { sharedBasisCores: _dropCamel, ...rest } = rec;
-            return { ...rest, shared_basis_cores: cores };
-          });
-        } else if (resolvedLoraIndex) {
-          const lora = perRequestLora(resolvedLoraIndex, 'the model server', request.adapters);
-          if (lora) wireRequest.lora = lora.lora;
+          wireRequest.x_natlang_adapters = normalizedAdapters;
         } else {
-          throw Object.assign(new Error('neuralese-native-adapters-unavailable: this call binds weight ' +
-            'adapters, which only a native-state model server applies; call it through that server'),
-            { code: 'neuralese-native-adapters-unavailable' });
+          const sharedBasisEntries = normalizedAdapters.filter(entry => typeof entry.shared_basis_cores === 'string' && entry.shared_basis_cores.length > 0);
+          const staticEntries = normalizedAdapters.filter(entry => !(typeof entry.shared_basis_cores === 'string' && entry.shared_basis_cores.length > 0)) as Array<{ id: string; scale: number }>;
+          if (sharedBasisEntries.length) {
+            if (!options.sharedBasis && !resolvedLoraIndex) {
+              throw Object.assign(new Error('neuralese-native-adapters-unavailable: this call binds Shared-Basis weight ' +
+                'adapters, which require a native-state server or llama.cpp / wllama with --shared-basis'),
+                { code: 'neuralese-native-adapters-unavailable' });
+            }
+            wireRequest.x_natlang_adapters = sharedBasisEntries;
+            if (staticEntries.length) {
+              if (!resolvedLoraIndex) {
+                throw Object.assign(new Error('neuralese-native-adapters-unavailable: this call binds weight ' +
+                  'adapters, which only a native-state model server applies; call it through that server'),
+                  { code: 'neuralese-native-adapters-unavailable' });
+              }
+              const lora = perRequestLora(resolvedLoraIndex, 'the model server', staticEntries);
+              if (lora) wireRequest.lora = lora.lora;
+            } else if (resolvedLoraIndex && resolvedLoraIndex.size > 0) {
+              const lora = perRequestLora(resolvedLoraIndex, 'the model server', []);
+              if (lora) wireRequest.lora = lora.lora;
+            }
+          } else if (resolvedLoraIndex) {
+            const lora = perRequestLora(resolvedLoraIndex, 'the model server', staticEntries);
+            if (lora) wireRequest.lora = lora.lora;
+          } else {
+            throw Object.assign(new Error('neuralese-native-adapters-unavailable: this call binds weight ' +
+              'adapters, which only a native-state model server applies; call it through that server'),
+              { code: 'neuralese-native-adapters-unavailable' });
+          }
         }
       }
+      const positionMemory = typeof rawNatlang.x_natlang_position_memory === 'boolean'
+        ? rawNatlang.x_natlang_position_memory
+        : typeof rawNatlang.position_memory === 'boolean'
+          ? rawNatlang.position_memory
+          : typeof rawNatlang.positionMemory === 'boolean'
+            ? rawNatlang.positionMemory
+            : typeof rawNatlang.natlang?.position_memory === 'boolean'
+              ? rawNatlang.natlang.position_memory
+              : typeof rawNatlang.natlang?.positionMemory === 'boolean'
+                ? rawNatlang.natlang.positionMemory
+                : undefined;
+      if (positionMemory !== undefined) wireRequest.x_natlang_position_memory = positionMemory;
       if (request.guidance) wireRequest.guidance = request.guidance;
       // A call rendered without reasoning (a learned operator's): the template switch, merged into the profile's own.
       if (request.thinking === false && options.adapters)

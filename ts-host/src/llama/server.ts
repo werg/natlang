@@ -41,6 +41,18 @@ export type LlamaAttachment = { endpoint: string; slots: number; contextPerSlot:
    * server settings. Use warm:false when the host cannot declare these; no identity is guessed from the endpoint. */
   renderingIdentity?: string };
 
+/** Position-Memory bundle and optional retrieval overrides passed to `llama-server` (`--position-memory-*`). */
+export type PositionMemoryServerOptions = {
+  /** Directory with `position-memory.gguf` (+ optional `kb.bin`) or a `.gguf` file (`--position-memory-dir`). */
+  dir: string;
+  /** Optional scope label override (`--position-memory-scope`). */
+  scope?: string;
+  /** Optional top-k retrieval count override (`--position-memory-top-k`). */
+  topK?: number;
+  /** Optional cosine/verifier retrieval threshold override (`--position-memory-threshold`). */
+  threshold?: number;
+};
+
 export type LlamaServerOptions = {
   release?: LocalModelRelease;
   local?: LocalServerSettings;
@@ -49,6 +61,18 @@ export type LlamaServerOptions = {
   chatTemplateKwargs?: Record<string, unknown> | null;
   /** Tuned weight adapters (GGUF LoRA exports) to load at start, keyed by artifact ID; see `LlamaServer.loraIndex`. */
   loraAdapters?: () => readonly { readonly id: string; readonly path: string }[];
+  /** Shared-Basis LoRA basis files (GGUF or safetensors) loaded with `--shared-basis` (implies `--lora-per-sequence`). */
+  sharedBasisFiles?: readonly string[] | (() => readonly string[]);
+  /** Position-Memory artifact bundle directory (`position-memory.gguf` + optional `kb.bin`) or `.gguf` file (`--position-memory-dir`). */
+  positionMemoryPath?: string;
+  /** Position-Memory bundle and optional retrieval overrides (`--position-memory-dir`, `--position-memory-scope`, `--position-memory-top-k`, `--position-memory-threshold`). */
+  positionMemory?: PositionMemoryServerOptions;
+  /** Optional scope label override for Position-Memory (`--position-memory-scope`). */
+  positionMemoryScope?: string;
+  /** Optional top-k retrieval count override for Position-Memory (`--position-memory-top-k`). */
+  positionMemoryTopK?: number;
+  /** Optional cosine/verifier retrieval threshold override for Position-Memory (`--position-memory-threshold`). */
+  positionMemoryThreshold?: number;
   /** Native state span files (tuned soft states) to load with `--native-state` (the llama.cpp fork). */
   nativeStates?: () => readonly { readonly id: string; readonly path: string }[];
   /** Called when no compatible runtime is found; may install one and return it (a host's consent decides). */
@@ -105,6 +129,95 @@ function serverSupports(host: LlamaHost, executable: string, option: string): bo
 const supportsPerSequenceLora = (host: LlamaHost, executable: string) => serverSupports(host, executable, '--lora-per-sequence');
 /** Whether a llama-server binary imports native state spans exactly (`--native-state`, the llama.cpp fork). */
 export const supportsNativeStates = (host: LlamaHost, executable: string) => serverSupports(host, executable, '--native-state');
+/** Whether a llama-server binary loads Shared-Basis LoRA basis files (`--shared-basis`, llama.cpp fork `natlang-b12102+`). */
+export const supportsSharedBasis = (host: LlamaHost, executable: string) => serverSupports(host, executable, '--shared-basis');
+/** Whether a llama-server binary loads Position-Memory bundles (`--position-memory-dir`, llama.cpp fork `natlang-b12102+`). */
+export const supportsPositionMemory = (host: LlamaHost, executable: string) => serverSupports(host, executable, '--position-memory-dir');
+
+function parseOptionalPositiveInt(raw: string | undefined, label: string): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`${label} must be a positive integer`);
+  return value;
+}
+
+function parseOptionalFiniteNumber(raw: string | undefined, label: string): number | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) throw new RangeError(`${label} must be a finite number`);
+  return value;
+}
+
+/** Resolve Shared-Basis LoRA basis files from explicit options, profile settings, or `NATLANG_LLAMA_SHARED_BASIS`. */
+export function resolveSharedBasisFiles(
+  options: Pick<LlamaServerOptions, 'sharedBasisFiles' | 'local'> = {},
+  environment: NodeJS.ProcessEnv = {},
+): string[] {
+  const explicit = typeof options.sharedBasisFiles === 'function' ? options.sharedBasisFiles() : options.sharedBasisFiles;
+  if (explicit !== undefined) return explicit.map(entry => entry.trim()).filter(Boolean);
+  if (options.local?.sharedBasisFiles !== undefined) return options.local.sharedBasisFiles.map(entry => entry.trim()).filter(Boolean);
+  const rawEnv = environment.NATLANG_LLAMA_SHARED_BASIS;
+  if (!rawEnv || !rawEnv.trim()) return [];
+  const separator = process.platform === 'win32' ? /[;,]/ : /[:,]/;
+  return rawEnv.split(separator).map(entry => entry.trim()).filter(Boolean);
+}
+
+/** Resolve Position-Memory bundle path and retrieval overrides from options, profile settings, or `NATLANG_LLAMA_POSITION_MEMORY*`. */
+export function resolvePositionMemoryOptions(
+  options: Pick<LlamaServerOptions, 'positionMemory' | 'positionMemoryPath' | 'positionMemoryScope' | 'positionMemoryTopK' | 'positionMemoryThreshold' | 'local'> = {},
+  environment: NodeJS.ProcessEnv = {},
+): PositionMemoryServerOptions | null {
+  const rawDir = options.positionMemory?.dir ?? options.positionMemoryPath ?? options.local?.positionMemoryPath ?? environment.NATLANG_LLAMA_POSITION_MEMORY;
+  const dir = typeof rawDir === 'string' ? rawDir.trim() : '';
+  if (!dir) return null;
+  const rawScope = options.positionMemory?.scope ?? options.positionMemoryScope ?? options.local?.positionMemoryScope ?? environment.NATLANG_LLAMA_POSITION_MEMORY_SCOPE;
+  const scope = typeof rawScope === 'string' && rawScope.trim() ? rawScope.trim() : undefined;
+  const topK = options.positionMemory?.topK ?? options.positionMemoryTopK ?? options.local?.positionMemoryTopK
+    ?? parseOptionalPositiveInt(environment.NATLANG_LLAMA_POSITION_MEMORY_TOP_K, 'NATLANG_LLAMA_POSITION_MEMORY_TOP_K');
+  if (topK !== undefined && (!Number.isSafeInteger(topK) || topK < 1))
+    throw new RangeError('positionMemoryTopK must be a positive integer');
+  const threshold = options.positionMemory?.threshold ?? options.positionMemoryThreshold ?? options.local?.positionMemoryThreshold
+    ?? parseOptionalFiniteNumber(environment.NATLANG_LLAMA_POSITION_MEMORY_THRESHOLD, 'NATLANG_LLAMA_POSITION_MEMORY_THRESHOLD');
+  if (threshold !== undefined && !Number.isFinite(threshold))
+    throw new RangeError('positionMemoryThreshold must be a finite number');
+  return {
+    dir,
+    ...(scope !== undefined ? { scope } : {}),
+    ...(topK !== undefined ? { topK } : {}),
+    ...(threshold !== undefined ? { threshold } : {}),
+  };
+}
+
+/** Build the exact llama-server CLI flags for static LoRAs, Shared-Basis LoRAs, native states, and Position-Memory. */
+export function buildLlamaAdapterAndMemoryArgs(input: {
+  adapters?: readonly { readonly path: string }[];
+  sharedBasisFiles?: readonly string[];
+  nativeStates?: readonly { readonly path: string }[];
+  positionMemory?: PositionMemoryServerOptions | null;
+  supportsPerSequenceLora?: boolean;
+}): string[] {
+  const adapters = input.adapters ?? [];
+  const sharedBasisFiles = input.sharedBasisFiles ?? [];
+  const nativeStates = input.nativeStates ?? [];
+  const positionMemory = input.positionMemory ?? null;
+  const args: string[] = [];
+  // Adapters and Shared-Basis bases load off; each request sets its own stack (`lora` or `x_natlang_adapters` `shared_basis_cores`).
+  // `--lora-per-sequence` is always enabled when `sharedBasisFiles` is non-empty (and whenever supported for static LoRAs).
+  if (adapters.length || sharedBasisFiles.length) {
+    args.push('--lora-init-without-apply');
+    if (input.supportsPerSequenceLora || sharedBasisFiles.length) args.push('--lora-per-sequence');
+  }
+  for (const adapter of adapters) args.push('--lora', adapter.path);
+  for (const basis of sharedBasisFiles) args.push('--shared-basis', basis);
+  for (const state of nativeStates) args.push('--native-state', state.path);
+  if (positionMemory) {
+    args.push('--position-memory-dir', positionMemory.dir);
+    if (positionMemory.scope !== undefined) args.push('--position-memory-scope', positionMemory.scope);
+    if (positionMemory.topK !== undefined) args.push('--position-memory-top-k', String(positionMemory.topK));
+    if (positionMemory.threshold !== undefined) args.push('--position-memory-threshold', String(positionMemory.threshold));
+  }
+  return args;
+}
 
 async function stopProcess(child: LlamaProcess): Promise<void> {
   if (child.hasExited()) return;
@@ -251,11 +364,17 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
     // sharing a server agrees on it.
     const byId = (a: { id: string }, b: { id: string }) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     const adapters = [...options.loraAdapters?.() ?? []].sort(byId), states = [...options.nativeStates?.() ?? []].sort(byId);
-    const tuned = adapters.length > 0 || states.length > 0;
+    const sharedBasisFiles = resolveSharedBasisFiles(options, environment);
+    const positionMemory = resolvePositionMemoryOptions(options, environment);
+    const tuned = adapters.length > 0 || states.length > 0 || sharedBasisFiles.length > 0 || positionMemory !== null;
     const executable = prerequisites.executable;
     if (states.length && !supportsNativeStates(host, executable))
       throw new Error(`weights-unavailable: ${executable} cannot import native state spans (tuned soft states need the llama.cpp fork's --native-state)`);
-    // Warm openings are saved and restored under --slot-save-path (llama/warm.ts); not with adapters or states, whose KV differs.
+    if (sharedBasisFiles.length && !supportsSharedBasis(host, executable))
+      throw new Error(`weights-unavailable: ${executable} cannot load Shared-Basis LoRA (--shared-basis needs llama.cpp fork natlang-b12102+)`);
+    if (positionMemory && !supportsPositionMemory(host, executable))
+      throw new Error(`weights-unavailable: ${executable} cannot load Position-Memory (--position-memory-dir needs llama.cpp fork natlang-b12102+)`);
+    // Warm openings are saved and restored under --slot-save-path (llama/warm.ts); not with adapters, states, or Position-Memory, whose KV differs.
     const warmAllowed = environment.NATLANG_WARM_PREFIXES !== 'off' && !tuned;
     // Scoring renders with server defaults. Generation, shared servers and warm states must name those same effective
     // switches, including explicit profile overrides; a custom file never inherits another model's switches.
@@ -275,11 +394,13 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
         // The stock file's sliding-window layers need the full cache for a warm opening or earlier prompt to be reused.
         ...(rendering.swaFull ? ['--swa-full'] : []), ...rendering.args,
         ...(warmAllowed ? ['--slot-save-path', host.directories.warmPrefixes] : [])];
-      // Adapters load off; each request sets its own stack's scales. A server with per-sequence scales (the llama.cpp
-      // fork) also batches requests whose stacks differ; others serialize them.
-      if (adapters.length) args.push('--lora-init-without-apply', ...(supportsPerSequenceLora(host, executable) ? ['--lora-per-sequence'] : []));
-      for (const adapter of adapters) args.push('--lora', adapter.path);
-      for (const state of states) args.push('--native-state', state.path);
+      args.push(...buildLlamaAdapterAndMemoryArgs({
+        adapters,
+        sharedBasisFiles,
+        nativeStates: states,
+        positionMemory,
+        supportsPerSequenceLora: supportsPerSequenceLora(host, executable),
+      }));
       return args;
     };
     const loaded = () => {
@@ -297,11 +418,17 @@ export function createLlamaServer(host: LlamaHost, options: LlamaServerOptions =
       const file = (item: { id: string; path: string }) => {
         try { const stat = statSync(item.path); return [item.id, item.path, stat.size, stat.mtimeMs]; } catch { return [item.id, item.path]; }
       };
+      const pathIdentity = (filePath: string) => {
+        try { const stat = statSync(filePath); return [filePath, stat.size, stat.mtimeMs]; } catch { return [filePath]; }
+      };
       const key = sharedServerKey({ model: sha, runtime: label, template: rendering.template, templateKwargs: rendering.templateKwargs,
         swaFull: rendering.swaFull, gpuLayers: local.gpuLayers ?? null, cacheRamMiB: local.cacheRamMiB ?? null,
         args: rendering.args, parallel: local.parallel ?? null, contextTokens: configuredContextTokens(local, environment) ?? null, memoryBudgetMiB: local.memoryBudgetMiB ?? null,
         kvBytesPerToken: local.kvBytesPerToken ?? null, budgetEnv: environment.NATLANG_MODEL_MEMORY_BUDGET_MIB ?? null,
-        warm: warmAllowed ? host.directories.warmPrefixes : null, adapters: adapters.map(file), states: states.map(file) });
+        warm: warmAllowed ? host.directories.warmPrefixes : null, adapters: adapters.map(file), states: states.map(file),
+        ...(sharedBasisFiles.length ? { sharedBasisFiles: sharedBasisFiles.map(pathIdentity) } : {}),
+        ...(positionMemory ? { positionMemory: { dir: pathIdentity(positionMemory.dir), scope: positionMemory.scope ?? null,
+          topK: positionMemory.topK ?? null, threshold: positionMemory.threshold ?? null } } : {}) });
       const startTimeoutMs = Number(environment.NATLANG_MODEL_START_TIMEOUT_MS ?? 120000);
       // A tuned server serves one release's adapters, which later runs rarely ask for again once the next release is
       // made: it stops soon after its last run (at most 30 s) rather than holding memory for the full idle time.

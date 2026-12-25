@@ -20,7 +20,17 @@ import { freemem } from 'node:os';
 
 /** A managed server's settings: a profile's `local` object (model/config.ts) carries these and adds what selects the model. */
 export type LocalServerSettings = { contextTokens?: number; gpuLayers?: number; parallel?: number; cacheRamMiB?: number; args?: string[];
-  memoryBudgetMiB?: number; kvBytesPerToken?: number };
+  memoryBudgetMiB?: number; kvBytesPerToken?: number;
+  /** Shared-Basis LoRA GGUF/safetensors basis files (`--shared-basis`, repeated; implies `--lora-per-sequence`). */
+  sharedBasisFiles?: readonly string[];
+  /** Position-Memory artifact bundle directory or `.gguf` file (`--position-memory-dir`). */
+  positionMemoryPath?: string;
+  /** Optional scope label override for `--position-memory-dir` (`--position-memory-scope`). */
+  positionMemoryScope?: string;
+  /** Optional top-k retrieval count override for `--position-memory-dir` (`--position-memory-top-k`). */
+  positionMemoryTopK?: number;
+  /** Optional cosine/verifier retrieval threshold override for `--position-memory-dir` (`--position-memory-threshold`). */
+  positionMemoryThreshold?: number };
 
 export type SlotPlan = { budgetSource: 'configured-parallel' | 'memoryBudgetMiB' | 'NATLANG_MODEL_MEMORY_BUDGET_MIB' | 'default';
   slots: number; contextPerSlot: number; totalContext: number; source: 'configured' | 'memory';

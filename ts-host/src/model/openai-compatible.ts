@@ -36,6 +36,8 @@ export type OpenAICompatibleOptions = HttpChatOptions & {
   tunedRequest?: (adapters?: readonly RequestLoraAdapter[]) => Record<string, unknown> | undefined;
   /** Loaded llama.cpp LoRA adapter index (artifact ID -> slot index) for per-request `request.adapters` mapping. */
   loraIndex?: ReadonlyMap<string, number> | (() => ReadonlyMap<string, number>);
+  /** Endpoint accepts per-request Shared-Basis LoRA `shared_basis_cores` via `x_natlang_adapters` (llama-server `natlang-b12102+`). */
+  sharedBasis?: boolean;
   /**
    * Native state spans the server has loaded by ID (the llama.cpp fork's `--native-state`, e.g. tuned soft
    * instructions). Message text holding a state's sentinel is sent as content parts with `{type: "native_state", id}`;
@@ -69,7 +71,7 @@ const isScheduler = (value: unknown): value is Scheduler => typeof (value as Sch
  * the server how many tokens the model's context holds (undefined when the server does not say).
  */
 export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
-  const { toolAliases, request, onExchange, onRequestStart, concurrency, scoreEndpoint, scoreCoalesceMs, scoreAll, tunedRequest, loraIndex, nativeStates,
+  const { toolAliases, request, onExchange, onRequestStart, concurrency, scoreEndpoint, scoreCoalesceMs, scoreAll, tunedRequest, loraIndex, sharedBasis, nativeStates,
     continuesReplies, images, ...http } = options;
   // A bare number keeps its plain FIFO limit; a scheduler adds priority, adjacency and batch records.
   const scheduler = isScheduler(concurrency) ? concurrency : undefined;
@@ -116,14 +118,18 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
   const tunedTurns: typeof turns = (body, signal, meta) => {
     const hasBodyLora = body.lora !== undefined;
     const rawAdapters = Array.isArray(body.x_natlang_adapters)
-      ? (body.x_natlang_adapters as RequestLoraAdapter[])
+      ? (body.x_natlang_adapters as Array<RequestLoraAdapter & { shared_basis_cores?: string }>)
       : undefined;
-    const tuned = hasBodyLora ? undefined : resolveTuned(rawAdapters);
+    // Entries carrying `shared_basis_cores` are handled directly by llama-server's Shared-Basis LoRA dispatcher;
+    // only static GGUF LoRA IDs map through `loraIndex` into per-request `lora` scales.
+    const staticAdapters = rawAdapters?.filter(item => !(typeof item.shared_basis_cores === 'string' && item.shared_basis_cores.length > 0));
+    const tuned = hasBodyLora ? undefined : resolveTuned(staticAdapters?.length ? staticAdapters : undefined);
     const states = withStates(body as { messages?: unknown }) as typeof body;
     return turns(tuned ? { ...states, ...tuned } : states, signal, meta);
   };
   const localRlCapture = /^https?:\/\/(127\.0\.0\.1|localhost|100\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?\b/i.test(http.endpoint ?? '');
-  return Object.assign(chatCompletionModelTurn(tunedTurns, { toolAliases, request, onExchange, onRequestStart, continuesReplies, ...(loraIndex ? { loraIndex } : {}), ...(localRlCapture ? { rlCapture: true } : {}) }),
+  return Object.assign(chatCompletionModelTurn(tunedTurns, { toolAliases, request, onExchange, onRequestStart, continuesReplies,
+    ...(loraIndex ? { loraIndex } : {}), ...(sharedBasis ? { sharedBasis } : {}), ...(localRlCapture ? { rlCapture: true } : {}) }),
     { model: http.model, decide, contextWindow: () => window ??= serverContextWindow(http), ...(continuesReplies ? { continuesReplies: true as const } : {}),
       ...(images !== false ? { images: true as const } : {}) });
 }

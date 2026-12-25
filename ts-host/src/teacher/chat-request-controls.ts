@@ -9,7 +9,7 @@ export function chatRequestControls(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('chat request controls must be an object');
   const controls = value as Record<string, unknown>;
   const allowed = ['max_tokens', 'top_p', 'top_k', 'min_p', 'chat_template_kwargs', 'repetition_penalty', 'reasoning_effort',
-    'x_natlang_adapters', 'x_natlang_rl_capture', 'x_natlang_rl_top_k', 'x_natlang_guidance', 'x_natlang_native_protocol_recovery', 'guidance',
+    'x_natlang_adapters', 'x_natlang_position_memory', 'x_natlang_rl_capture', 'x_natlang_rl_top_k', 'x_natlang_guidance', 'x_natlang_native_protocol_recovery', 'guidance',
     'x_natlang_native_coefficient_policy', 'x_natlang_omit_seed', 'x_natlang_host_call_fields',
     'x_natlang_history_reasoning', 'x_natlang_include_thoughts'];
   if (Object.keys(controls).some(key => !allowed.includes(key))) throw new Error('unsupported chat request control');
@@ -46,11 +46,17 @@ export function chatRequestControls(value: unknown): Record<string, unknown> {
   if (controls.reasoning_effort !== undefined && (typeof controls.reasoning_effort !== 'string' ||
       !['none', 'minimal', 'low', 'medium', 'high'].includes(controls.reasoning_effort)))
     throw new Error('reasoning_effort must be none, minimal, low, medium or high');
-  // S7 RL rollouts sample an adapter policy held by the Neuralese server: [{id, scale}] (serve/http.py).
+  if (controls.x_natlang_position_memory !== undefined && typeof controls.x_natlang_position_memory !== 'boolean')
+    throw new Error('x_natlang_position_memory must be boolean');
+  // S7 RL rollouts sample an adapter policy held by the Neuralese server: [{id, scale}] (serve/http.py),
+  // optionally carrying a Shared-Basis LoRA core file path (`shared_basis_cores`).
   if (controls.x_natlang_adapters !== undefined && (!Array.isArray(controls.x_natlang_adapters) ||
       !controls.x_natlang_adapters.every(item => item && typeof item === 'object' && !Array.isArray(item) &&
         typeof (item as { id?: unknown }).id === 'string' && Number.isFinite((item as { scale?: unknown }).scale) &&
-        Object.keys(item).every(key => key === 'id' || key === 'scale'))))
+        ((item as { shared_basis_cores?: unknown }).shared_basis_cores === undefined ||
+          (typeof (item as { shared_basis_cores?: unknown }).shared_basis_cores === 'string' &&
+            ((item as { shared_basis_cores: string }).shared_basis_cores).length > 0)) &&
+        Object.keys(item).every(key => key === 'id' || key === 'scale' || key === 'shared_basis_cores'))))
     throw new Error('x_natlang_adapters must be a list of {id, scale} adapter references');
   if(controls.x_natlang_native_coefficient_policy!==undefined)validateCoefficientRuntime(controls.x_natlang_native_coefficient_policy);
   const serialized = JSON.stringify(controls);

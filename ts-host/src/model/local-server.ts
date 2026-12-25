@@ -16,7 +16,7 @@ import { systemOneDecisionScorer } from './system-one.js';
 import type { DecisionRequest, DecisionScores, ModelTurn, ModelTurnRequest, SessionTurnOptions } from '../protocol/model.js';
 import type { LlamaRuntimeDiscovery, LlamaServerInspection } from '../llama/runtime.js';
 import * as models from '../llama/models.js';
-import { createLlamaServer, templateKwargs, supportsNativeStates as supportsStates } from '../llama/server.js';
+import { createLlamaServer, templateKwargs, supportsNativeStates as supportsStates, type PositionMemoryServerOptions } from '../llama/server.js';
 import { nodeLlamaHost } from '../llama/node.js';
 import { profileEnvironment, resolveModelChoice, storedApiKey, type ModelProfile, type ResolvedModelChoice } from './config.js';
 export { profileEnvironment } from './config.js';
@@ -80,6 +80,18 @@ export type ManagedModelRuntimeOptions = { ensureRuntime?:
   loraAdapters?: () => readonly { readonly id: string; readonly path: string }[];
   /** Native state span files (tuned soft states) the managed server loads with `--native-state` (the llama.cpp fork). */
   nativeStates?: () => readonly { readonly id: string; readonly path: string }[];
+  /** Shared-Basis LoRA basis files the managed server loads with `--shared-basis` (implies `--lora-per-sequence`). */
+  sharedBasisFiles?: readonly string[] | (() => readonly string[]);
+  /** Position-Memory bundle directory or `.gguf` file the managed server loads with `--position-memory-dir`. */
+  positionMemoryPath?: string;
+  /** Position-Memory bundle and optional retrieval overrides (`--position-memory-*`). */
+  positionMemory?: PositionMemoryServerOptions;
+  /** Optional scope label override for Position-Memory (`--position-memory-scope`). */
+  positionMemoryScope?: string;
+  /** Optional top-k retrieval override for Position-Memory (`--position-memory-top-k`). */
+  positionMemoryTopK?: number;
+  /** Optional retrieval threshold override for Position-Memory (`--position-memory-threshold`). */
+  positionMemoryThreshold?: number;
   /** Native reference server: request exact sampling receipts (`x_natlang_rl_capture`) on every turn, for RL rollouts. */
   rlCapture?: boolean;
   /** With rlCapture: also record the sampler's top-k log-probs at each sampled position (`x_natlang_rl_top_k`,
@@ -146,7 +158,13 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     ...(runtimeOptions.ensureRuntime ? { ensureRuntime: runtimeOptions.ensureRuntime } : {}),
     ...(runtimeOptions.ensureModel ? { ensureModel: runtimeOptions.ensureModel } : {}),
     ...(runtimeOptions.loraAdapters ? { loraAdapters: runtimeOptions.loraAdapters } : {}),
-    ...(runtimeOptions.nativeStates ? { nativeStates: runtimeOptions.nativeStates } : {}) }) : null;
+    ...(runtimeOptions.nativeStates ? { nativeStates: runtimeOptions.nativeStates } : {}),
+    ...(runtimeOptions.sharedBasisFiles ? { sharedBasisFiles: runtimeOptions.sharedBasisFiles } : {}),
+    ...(runtimeOptions.positionMemoryPath ? { positionMemoryPath: runtimeOptions.positionMemoryPath } : {}),
+    ...(runtimeOptions.positionMemory ? { positionMemory: runtimeOptions.positionMemory } : {}),
+    ...(runtimeOptions.positionMemoryScope ? { positionMemoryScope: runtimeOptions.positionMemoryScope } : {}),
+    ...(runtimeOptions.positionMemoryTopK !== undefined ? { positionMemoryTopK: runtimeOptions.positionMemoryTopK } : {}),
+    ...(runtimeOptions.positionMemoryThreshold !== undefined ? { positionMemoryThreshold: runtimeOptions.positionMemoryThreshold } : {}) }) : null;
   // One scheduler over every request of the session; a server found unable to score is not asked again. A managed
   // server's concurrency is its slot count unless configured, and is set once the server has started.
   const scheduler = choice.kind === 'pi-provider' ? undefined : schedulerForSettings(choice);
@@ -167,7 +185,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   const openai = (options: OpenAICompatibleOptions) => openAICompatibleModelTurn({ ...options, concurrency: scheduler,
     scoreEndpoint: choice.kind === 'pi-provider' ? undefined : choice.batching?.scoreEndpoint ?? (choice.kind === 'managed-local' || (external_score ? 'discover' : undefined)),
     ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: false } : external_score ? { scoreAll: true } : {}),
-    ...(choice.kind === 'managed-local' ? { tunedRequest, loraIndex: () => llama!.loraIndex, nativeStates: () => llama!.nativeStatesLoaded } : {}) });
+    ...(choice.kind === 'managed-local' ? { tunedRequest, loraIndex: () => llama!.loraIndex, sharedBasis: true, nativeStates: () => llama!.nativeStatesLoaded } : {}) });
   // One driver per server: its scheduler, request limit and decision coalescer are what turns and readouts that
   // arrive together share, so they are not rebuilt per request.
   const drivers = new Map<string, ReturnType<typeof openai> | ReturnType<typeof nativeDriver>>();

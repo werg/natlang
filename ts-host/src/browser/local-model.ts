@@ -21,10 +21,29 @@ type ModelMessage = { role: 'system' | 'user' | 'assistant' | 'tool'; content?: 
   tool_calls?: unknown[]; tool_call_id?: string };
 type LoadParams = { n_ctx: number; n_parallel: number; n_gpu_layers?: number; n_threads?: number; jinja: boolean;
   reasoning: boolean; chat_template?: string; swa_full?: boolean; default_template_kwargs?: Record<string, unknown>;
-  lora_adapters?: { blob: Blob; scale: number }[]; lora_init_without_apply?: boolean;
+  lora_adapters?: { blob: Blob; scale: number }[]; lora_init_without_apply?: boolean; lora_per_sequence?: boolean;
+  shared_basis_adapters?: { path?: string; blob?: Blob }[];
+  position_memory?: { path?: string; blob?: Blob; scope?: string; top_k?: number; threshold?: number };
   native_states?: { blob: Blob }[];
   progressCallback?: (progress: { loaded: number; total: number }) => void;
   signal?: AbortSignal };
+
+/** Shared-Basis LoRA basis GGUF/safetensors adapter loaded with a browser model (`wllama` `shared_basis_adapters`). */
+export type BrowserSharedBasisAdapter = {
+  readonly id?: string;
+  readonly blob?: Blob;
+  readonly path?: string;
+};
+
+/** Position-Memory GGUF artifact bundle loaded with a browser model (`wllama` `position_memory`). */
+export type BrowserPositionMemoryOptions = {
+  readonly blob?: Blob;
+  readonly path?: string;
+  readonly scope?: string;
+  readonly topK?: number;
+  readonly top_k?: number;
+  readonly threshold?: number;
+};
 /** Result shape returned by vendored wllama's `writeTextNativeState` / `captureNativeState` (`wllama@ce017b62c+`). */
 export type BrowserProducedNativeStateResult = {
   id: string;
@@ -63,12 +82,24 @@ export type BrowserInferenceEngine = {
   writeTextNativeState?(request: Record<string, unknown>): Promise<BrowserProducedNativeStateResult>;
   /** Direct in-context reply capture (`POST /v1/neuralese/native-states/capture` equivalent). */
   captureNativeState?(request: Record<string, unknown>): Promise<BrowserProducedNativeStateResult>;
+  /** Stage a Shared-Basis LoRA core file (`.safetensors` or `.gguf`) into WASM FS and return its virtual path (`wllama` `natlang-b12102+`). */
+  putSharedBasisCore?(coreBytes: Uint8Array | Blob, filename?: string): Promise<string>;
+  /** Load (or replace/detach with `null`) a Position-Memory GGUF artifact bundle dynamically after model load (`wllama` `natlang-b12102+`). */
+  loadPositionMemory?(
+    source: Uint8Array | Blob | string | null,
+    opts?: { scope?: string; top_k?: number; threshold?: number },
+  ): Promise<Record<string, unknown> | null>;
+  /** Toggle Position-Memory globally on/off for this loaded wllama instance (`wllama` `natlang-b12102+`). */
+  setPositionMemoryEnabled?(enabled: boolean): Promise<Record<string, unknown> | null>;
   /** Feature detection of the vendored wllama build (ts-host/vendor/wllama). `slotState`: the slot save/restore calls of
    * `WarmSlotEngine` (browser/warm-openings.ts) and `id_slot` on completions; `nativeStateStore`: `putNativeState` and
-   * `getNativeState`; `nativeStateWrite`: `writeTextNativeState` and `captureNativeState`; `neuraleseInfo`: `getNeuraleseInfo`. */
+   * `getNativeState`; `nativeStateWrite`: `writeTextNativeState` and `captureNativeState`; `neuraleseInfo`: `getNeuraleseInfo`;
+   * `sharedBasisLora`: `shared_basis_adapters`, `putSharedBasisCore`, and per-request `shared_basis_cores`;
+   * `positionMemory`: `position_memory`, `loadPositionMemory`, `setPositionMemoryEnabled`, and `x_natlang_position_memory`. */
   readonly capabilities?: { readonly loraBlobs?: boolean; readonly nativeStates?: boolean; readonly natlangScore?: boolean;
     readonly slotState?: boolean; readonly nativeStateStore?: boolean;
-    readonly nativeStateWrite?: boolean; readonly neuraleseInfo?: boolean };
+    readonly nativeStateWrite?: boolean; readonly neuraleseInfo?: boolean;
+    readonly sharedBasisLora?: boolean; readonly positionMemory?: boolean };
   exit(): Promise<void>;
 } & Partial<WarmSlotEngine>;
 
@@ -85,6 +116,10 @@ export type BrowserModelLoadOptions = {
   /** Tuned LoRA adapters (a release's GGUF exports, `loadBrowserRelease`), loaded at scale 0 with the model; each
    * request applies only its own call's stack (ts-host/vendor/wllama). */
   loraAdapters?: readonly { readonly id: string; readonly blob: Blob }[];
+  /** Shared-Basis LoRA basis GGUF adapters loaded with the model (implies `lora_per_sequence`; requires wllama `capabilities.sharedBasisLora`). */
+  sharedBasisAdapters?: readonly BrowserSharedBasisAdapter[];
+  /** Position-Memory GGUF artifact bundle loaded with the model (requires wllama `capabilities.positionMemory`). */
+  positionMemory?: BrowserPositionMemoryOptions;
   /** Tuned soft instruction/skill states (a release's `states/<id>.nzs` store files as Blobs, `loadBrowserRelease`): exact native state
    * spans the model consumes wherever a message carries the state's sentinel (ts-host/vendor/wllama). */
   nativeStates?: readonly { readonly id: string; readonly blob: Blob }[];
@@ -133,7 +168,7 @@ function templateDefaults(options: BrowserModelLoadOptions): Record<string, unkn
   return options.modelSha256 === release.sha256 && release.request?.chat_template_kwargs ? { ...release.request.chat_template_kwargs } : undefined;
 }
 
-function loadParams(options: BrowserModelLoadOptions) {
+function loadParams(options: BrowserModelLoadOptions): LoadParams {
   if (options.gpuLayers !== undefined && (!Number.isInteger(options.gpuLayers) || options.gpuLayers < 0))
     throw new RangeError('gpuLayers must be a nonnegative integer');
   return { n_ctx: options.contextTokens ?? 4096, n_parallel: PAGE_SLOTS, n_gpu_layers: options.gpuLayers ?? 99999,
@@ -144,6 +179,44 @@ function loadParams(options: BrowserModelLoadOptions) {
       lora_init_without_apply: true } : {}),
     ...(options.nativeStates?.length ? { native_states: options.nativeStates.map(state => ({ blob: state.blob })) } : {}),
     progressCallback: options.onProgress, signal: options.signal };
+}
+
+/** Normalize per-request `x_natlang_adapters` entries so `sharedBasisCores` always lands on `shared_basis_cores`. */
+function normalizeWllamaAdapters(raw: unknown): unknown {
+  if (!Array.isArray(raw)) return raw;
+  return raw.map(entry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+    const rec = entry as Record<string, unknown>;
+    const cores = typeof rec.shared_basis_cores === 'string' && rec.shared_basis_cores.length > 0
+      ? rec.shared_basis_cores
+      : typeof rec.sharedBasisCores === 'string' && rec.sharedBasisCores.length > 0
+        ? rec.sharedBasisCores
+        : undefined;
+    if (!cores) return entry;
+    const { sharedBasisCores: _drop, ...rest } = rec;
+    return { ...rest, shared_basis_cores: cores };
+  });
+}
+
+/** Static GGUF LoRA entries from a request (excluding entries carrying Shared-Basis `shared_basis_cores`). */
+function staticLoraAdaptersOf(
+  request: {
+    readonly adapters?: readonly { readonly id: string; readonly scale?: number; readonly shared_basis_cores?: string; readonly sharedBasisCores?: string }[];
+    readonly natlang?: { readonly shared_basis_cores?: readonly string[] };
+  },
+): readonly { readonly id: string; readonly scale?: number }[] | undefined {
+  if (!request.adapters?.length) return undefined;
+  const natlangCores = Array.isArray(request.natlang?.shared_basis_cores)
+    ? request.natlang.shared_basis_cores.filter((p): p is string => typeof p === 'string' && p.length > 0)
+    : [];
+  const filtered = request.adapters.filter((entry, idx) => {
+    const cores = entry.shared_basis_cores
+      ?? entry.sharedBasisCores
+      ?? natlangCores[idx]
+      ?? (request.adapters!.length === 1 ? natlangCores[0] : undefined);
+    return !(typeof cores === 'string' && cores.length > 0);
+  });
+  return filtered.length ? filtered : undefined;
 }
 
 /** Remove natlang-only schema hints before sending the public JSON Schema to llama.cpp. */
@@ -183,7 +256,17 @@ export function wllamaChatTransport(engine: BrowserInferenceEngine, tuned?: Reco
   return async (body, signal) => {
     const messages = body.messages as unknown[];
     try {
-      const request = { ...tuned, ...body, messages: chatMessages(nativeStateMessages(messages, nativeStates ?? new Set())) };
+      const request: Record<string, unknown> = {
+        ...tuned,
+        ...body,
+        messages: chatMessages(nativeStateMessages(messages, nativeStates ?? new Set())),
+      };
+      if (body.x_natlang_adapters !== undefined) {
+        request.x_natlang_adapters = normalizeWllamaAdapters(body.x_natlang_adapters);
+      }
+      if (typeof body.x_natlang_position_memory === 'boolean') {
+        request.x_natlang_position_memory = body.x_natlang_position_memory;
+      }
       await beforeRequest?.(request);
       signal?.throwIfAborted();
       return await engine.createChatCompletion({ ...request, cache_prompt: true, stream: true, abortSignal: signal });
@@ -266,6 +349,32 @@ export class BrowserLocalModel {
       throw new Error('weights-unavailable: this wllama build cannot load LoRA adapters; use the vendored build (ts-host/vendor/wllama)');
     if (options.nativeStates?.length && !this.engine.capabilities?.nativeStates)
       throw new Error('weights-unavailable: this wllama build cannot load native states; use the vendored build (ts-host/vendor/wllama)');
+    if (options.sharedBasisAdapters?.length) {
+      if (this.engine.capabilities?.sharedBasisLora) {
+        params.shared_basis_adapters = options.sharedBasisAdapters.map(adapter => ({
+          ...(adapter.blob ? { blob: adapter.blob } : {}),
+          ...(adapter.path ? { path: adapter.path } : {}),
+        }));
+        params.lora_per_sequence = true;
+      } else {
+        console.warn('natlang: ignoring sharedBasisAdapters because this wllama build lacks capabilities.sharedBasisLora');
+      }
+    }
+    if (options.positionMemory) {
+      if (this.engine.capabilities?.positionMemory) {
+        const pm = options.positionMemory;
+        const topK = pm.top_k ?? pm.topK;
+        params.position_memory = {
+          ...(pm.blob ? { blob: pm.blob } : {}),
+          ...(pm.path ? { path: pm.path } : {}),
+          ...(pm.scope !== undefined ? { scope: pm.scope } : {}),
+          ...(topK !== undefined ? { top_k: topK } : {}),
+          ...(pm.threshold !== undefined ? { threshold: pm.threshold } : {}),
+        };
+      } else {
+        console.warn('natlang: ignoring positionMemory because this wllama build lacks capabilities.positionMemory');
+      }
+    }
     this.gpuCapability = await this.gpuProbe();
     if (gpuLayers === undefined) {
       params.n_gpu_layers = this.gpuCapability.usable ? 99999 : 0;
@@ -310,7 +419,8 @@ export class BrowserLocalModel {
     const engine = this.engine;
     const engineBuild = (engine.constructor as { getLibllamaVersion?(): string }).getLibllamaVersion?.();
     if (options.warmOpenings === false || !engine.capabilities?.slotState || !engineBuild || !/^[a-f0-9]{64}$/.test(options.modelSha256 ?? '') ||
-        options.loraAdapters?.length || options.nativeStates?.length || !engine.applyTemplate || !engine.createCompletion ||
+        options.loraAdapters?.length || options.nativeStates?.length || params.shared_basis_adapters?.length || params.position_memory ||
+        !engine.applyTemplate || !engine.createCompletion ||
         !engine.saveSlot || !engine.restoreSlot || !engine.eraseSlot) return null;
     const store = options.warmOpenings ?? opfsWarmStateStore();
     if (!store) return null;
@@ -369,6 +479,39 @@ export class BrowserLocalModel {
     const info = await this.queued(() => this.engine.getNeuraleseInfo!());
     this.cachedNeuraleseInfo = info;
     return info;
+  }
+
+  /** Stage a Shared-Basis LoRA core file (`.safetensors` or `.gguf`) into WASM FS and return its virtual path for `shared_basis_cores`. */
+  async putSharedBasisCore(coreBytes: Uint8Array | Blob, filename?: string): Promise<string> {
+    if (!this.loaded) throw new Error('load a local GGUF model before staging Shared-Basis cores');
+    if (!this.engine.capabilities?.sharedBasisLora || typeof this.engine.putSharedBasisCore !== 'function')
+      throw new Error('weights-unavailable: this wllama build cannot stage Shared-Basis LoRA cores; use the vendored build (ts-host/vendor/wllama)');
+    return this.queued(() => this.engine.putSharedBasisCore!(coreBytes, filename));
+  }
+
+  /** Load (or replace/detach with `null`) a Position-Memory GGUF artifact bundle dynamically after model load. */
+  async loadPositionMemory(
+    source: Uint8Array | Blob | string | null,
+    opts?: { scope?: string; topK?: number; top_k?: number; threshold?: number },
+  ): Promise<Record<string, unknown> | null> {
+    if (!this.loaded) throw new Error('load a local GGUF model before loading Position-Memory');
+    if (!this.engine.capabilities?.positionMemory || typeof this.engine.loadPositionMemory !== 'function')
+      throw new Error('weights-unavailable: this wllama build cannot load Position-Memory; use the vendored build (ts-host/vendor/wllama)');
+    const topK = opts?.top_k ?? opts?.topK;
+    const normalized = opts ? {
+      ...(opts.scope !== undefined ? { scope: opts.scope } : {}),
+      ...(topK !== undefined ? { top_k: topK } : {}),
+      ...(opts.threshold !== undefined ? { threshold: opts.threshold } : {}),
+    } : undefined;
+    return this.queued(() => this.engine.loadPositionMemory!(source, normalized));
+  }
+
+  /** Toggle Position-Memory globally on/off for this loaded browser model. */
+  async setPositionMemoryEnabled(enabled: boolean): Promise<Record<string, unknown> | null> {
+    if (!this.loaded) throw new Error('load a local GGUF model before toggling Position-Memory');
+    if (!this.engine.capabilities?.positionMemory || typeof this.engine.setPositionMemoryEnabled !== 'function')
+      throw new Error('weights-unavailable: this wllama build cannot toggle Position-Memory; use the vendored build (ts-host/vendor/wllama)');
+    return this.queued(() => this.engine.setPositionMemoryEnabled!(enabled));
   }
 
   /** Verify and archive a native state produced directly by `writeTextNativeState` / `captureNativeState`. */
@@ -578,7 +721,7 @@ export class BrowserLocalModel {
    */
   readonly decide: DecisionScorer = (() => {
     const tag = (item: DecisionRequest) => {
-      const tuned = perRequestLora(this.loraIndex, 'the in-page model', item.adapters);
+      const tuned = perRequestLora(this.loraIndex, 'the in-page model', staticLoraAdaptersOf(item));
       return tuned ? { ...item, tuned } : item;
     };
     const many = (items: DecisionRequest[], signal?: AbortSignal) => this.scoreItems(items, signal);
@@ -603,8 +746,9 @@ export class BrowserLocalModel {
     if (request.privileged_context || request.guidance_policy)
       throw Object.assign(new Error('training-guidance-unavailable: the in-page model does not render training guidance; ' +
         'collect this run through the Python native engine or the SGLang actor'), { code: 'training-guidance-unavailable' });
-    // The calling invocation's own stack (merged with any per-request adapters), read before queueing.
-    const tuned = perRequestLora(this.loraIndex, 'the in-page model', request.adapters);
+    // The calling invocation's own stack (merged with any static per-request adapters), read before queueing.
+    // Shared-Basis LoRA entries carrying `shared_basis_cores` flow directly through `x_natlang_adapters`.
+    const tuned = perRequestLora(this.loraIndex, 'the in-page model', staticLoraAdaptersOf(request));
     return this.queued(async () => {
       const toolSchemaBytes = new TextEncoder().encode(JSON.stringify(modelTools(request.tools))).length;
       let stats: ChatTurnStats | undefined;
@@ -627,7 +771,8 @@ export class BrowserLocalModel {
         }
       };
       const turn = await chatCompletionModelTurn(guardedTransport,
-        { onTurn: value => { stats = value; }, loraIndex: this.loraIndex })(effectiveRequest, signal);
+        { onTurn: value => { stats = value; }, loraIndex: this.loraIndex,
+          sharedBasis: this.engine.capabilities?.sharedBasisLora !== false })(effectiveRequest, signal);
       if (stats) {
         this.lastTurn = { ...stats, toolSchemaBytes, tokensPerSecond: stats.completionTokens !== null && stats.durationMs > 0 ?
           Math.round(stats.completionTokens * 1000 / stats.durationMs * 10) / 10 : null };

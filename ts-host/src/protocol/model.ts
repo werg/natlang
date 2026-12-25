@@ -50,8 +50,13 @@ export type ModelTurnRequest = { invocation_id?: string; messages: unknown[]; to
   decision_reasoning?: { index: number; samples: number };
   /** "required": the reply must be a tool call (a turn that offers exactly the tool it must use). Default "auto". */
   tool_choice?: 'auto' | 'required';
-  /** Weight adapters bound in the calling function's context (Neuralese servers only; others refuse the call). */
-  adapters?: { id: string; scale: number }[];
+  /** Weight adapters bound in the calling function's context (Neuralese servers, or llama.cpp / wllama with static LoRA or `shared_basis_cores`). */
+  adapters?: { id: string; scale: number; shared_basis_cores?: string; sharedBasisCores?: string; adapter_id?: number }[];
+  /** Optional per-request natlang controls (Shared-Basis core paths and Position-Memory toggle). */
+  natlang?: { shared_basis_cores?: readonly string[]; position_memory?: boolean; positionMemory?: boolean };
+  /** Optional per-request Position-Memory override (`x_natlang_position_memory`; omitted = server default). */
+  position_memory?: boolean;
+  positionMemory?: boolean;
   /**
    * Template readout (Neuralese servers only): the reply is forced to a call of `call` with `arguments`, cut at its
    * `value` argument; `write` makes the value a written native state span and closes the call, `decode` decodes the value.
@@ -177,7 +182,11 @@ export type ModelTurnOptions = { onDelta?: (delta: ModelTurnDelta) => void;
  * decision-score-failed; HTTP/transport failures preserve their operational error. Dispatched failures must never
  * be relabelled as a no-work capability decline. Missing usage remains unknown rather than being reported as zero.
  */
-export type DecisionRequest = { messages: unknown[]; options: string[]; adapters?: { id: string; scale: number }[];
+export type DecisionRequest = { messages: unknown[]; options: string[];
+  adapters?: { id: string; scale: number; shared_basis_cores?: string; sharedBasisCores?: string; adapter_id?: number }[];
+  /** Optional per-request Position-Memory override (`x_natlang_position_memory`). */
+  position_memory?: boolean; positionMemory?: boolean;
+  natlang?: { shared_basis_cores?: readonly string[]; position_memory?: boolean; positionMemory?: boolean };
   /** Exact native input contracts/capture; transport metadata, never model instructions. */
   native_state_modes?: Record<string,'same-base-adapter-state'>; native_recording?: boolean;
   /** The call this readout answers and whether it is the run's root or a child call (host metadata: rollout turn

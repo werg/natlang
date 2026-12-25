@@ -27,5 +27,7 @@ export type { Opening, WarmPrefix } from './warm.js';
 export { listSharedServers, liveLeases, sharedServersDirectory, stopSharedServer } from './shared.js';
 export type { SharedServer, SupervisedServer } from './shared.js';
 
-export { createLlamaServer, spawnLauncher, supportsNativeStates } from './server.js';
-export type { LlamaServer, LlamaServerOptions, LlamaServerStatus, LlamaLaunch, LlamaLaunched, LlamaLauncher, LlamaAttachment } from './server.js';
+export { createLlamaServer, spawnLauncher, supportsNativeStates, supportsSharedBasis, supportsPositionMemory,
+  resolveSharedBasisFiles, resolvePositionMemoryOptions, buildLlamaAdapterAndMemoryArgs } from './server.js';
+export type { LlamaServer, LlamaServerOptions, LlamaServerStatus, LlamaLaunch, LlamaLaunched, LlamaLauncher, LlamaAttachment,
+  PositionMemoryServerOptions } from './server.js';

@@ -76,7 +76,7 @@ export { chatCompletionModelTurn, httpChatTransport, assembleChatCompletion, fet
 export type { ChatTransport, ChatCompletionOptions, ChatTurnStats, HttpChatOptions, RequestLimit } from '../model/chat-completion.js';
 export { openAICompatibleModelTurn } from '../model/openai-compatible.js';
 export type { BrowserModelLoadOptions, BrowserInferenceEngine, BrowserModelDiagnostics, BrowserModelSource,
-  BrowserModelStatus, LoadedBrowserModel } from './local-model.js';
+  BrowserModelStatus, LoadedBrowserModel, BrowserSharedBasisAdapter, BrowserPositionMemoryOptions } from './local-model.js';
 export { BROWSER_MODEL_CATALOG, loadBrowserModelCatalog, checkModelStorage } from './models.js';
 export type { BrowserModelManifest, BrowserModelCatalog, BrowserStorageStatus } from './models.js';
 export { probeBrowserGpu } from './gpu.js';
