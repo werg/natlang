@@ -1,0 +1,32 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "data-ana-sys-sql-inspect",
+  "version": "0.1.0",
+  "description": "Read-only SQLite schema inspection and verified read-only query execution for data-analytics tasks.",
+  "include": [
+    "SKILL.md",
+    "inspectSchema.ts",
+    "runReadOnlyQuery.ts",
+    "inspect-schema.nl",
+    "inspect-schema/inspect.nl",
+    "inspect-schema/verify.nl"
+  ],
+  "domainPackage": {
+    "domain": "data-analytics",
+    "provides": [
+      "inspectSchema",
+      "runReadOnlyQuery",
+      "inspect-schema"
+    ],
+    "matches": {
+      "tags": [
+        "sqlite",
+        "schema",
+        "read-only",
+        "inspect"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}
