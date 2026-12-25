@@ -1638,6 +1638,14 @@ test('validateDomainTypeScriptSource and evolve promote reject syntax-broken and
     'Terminal automation task (OpenThoughts-Agent-v1-RL task_5256): Created /workspace/word.txt containing a single y. No other files modified.',
   );
   assert.equal(rWorkspaceTaskSpoiler.ok, false);
+  const rProseWalkthroughSpoiler = checkLessonGraduationHygiene(
+    'BigCodeBench task_func: Read prompt.md, then implement task_func(url): download the file via urllib.request.urlretrieve, read it, count occurrences of the search pattern with re.findall, and return the count.',
+  );
+  assert.equal(rProseWalkthroughSpoiler.ok, false);
+  const rEssayRubricSpoiler = checkLessonGraduationHygiene(
+    'CORS vs CSP comparison: Include both exact phrases "Same-Origin Policy" and "same-origin", then give at least five distinct differences and use cases.',
+  );
+  assert.equal(rEssayRubricSpoiler.ok, false);
   const rGeneral = checkLessonGraduationHygiene(
     'When testing concurrent I/O in Python, spawn one worker thread per independent task and join all workers before measuring elapsed wall-clock time.',
   );

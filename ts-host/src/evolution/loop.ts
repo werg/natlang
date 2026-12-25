@@ -574,9 +574,12 @@ export function checkLessonGraduationHygiene(
     /\bOpenThoughts-Agent\b|\btask_\d{3,}\b|\bNo other files modified\b/i.test(trimmed) ||
     /\bprint\s+"[^"]+"\s+and\s+"[^"]+"/i.test(trimmed) ||
     /\bTest\s*1\b[\s\S]{0,160}\bTest\s*2\b/i.test(trimmed) ||
-    /\b[a-z0-9_]+\.py\b[\s\S]{0,160}\btime\.sleep\s*\(/i.test(trimmed)
+    /\b[a-z0-9_]+\.py\b[\s\S]{0,160}\btime\.sleep\s*\(/i.test(trimmed) ||
+    /\bimplement\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:/i.test(trimmed) ||
+    /\binclude\s+both\s+exact\s+phrases\b/i.test(trimmed) ||
+    /\bgive\s+at\s+least\s+(?:three|four|five|six|seven|eight|nine|ten|\d+)\s+distinct\s+differences\b/i.test(trimmed)
   ) {
-    return { ok: false, reason: 'contains single-task hardcoded print contract, task ID, or test fixture' };
+    return { ok: false, reason: 'contains single-task hardcoded print contract, function walkthrough spoiler, task ID, or rubric fixture' };
   }
   // 3. Reject calls to unverified non-existent camelCase helper functions not in package exports
   if (exportedHelpers) {

@@ -14,9 +14,6 @@
 <!-- kb:kb_d5b565693b88 -->
 - **[pkg:lang-python | lift=0.50]** Python stdout buffering with tee: use python3 -u client.py | tee logfile for the command solution; use print(..., flush=True) on every print for the code solution. Pipes normally block-buffer stdout; tee cannot flush the producer. PYTHONUNBUFFERED=1 is another option. flush is not a valid reconfigure or TextIOWrapper keyword; reconfigure(line_buffering=True) is valid. Test a bounded run and inspect both captured output and logfile.
 
-<!-- kb:kb_9fe7846ac93a -->
-- **[pkg:lang-python | lift=0.58]** CORS vs CSP comparison: explicitly state that the browser Same-Origin Policy is the baseline that CORS relaxes for cross-origin reads, while CSP restricts page resources. Include both exact phrases "Same-Origin Policy" and "same-origin". Explain CORS as server-side response access and CSP as client-side resource loading, then give at least five distinct differences and use cases.
-
 <!-- kb:kb_a00c0ef414ca -->
 - **[pkg:lang-python | lift=0.50]** For summing one signed integer per line, use Python arbitrary-precision int with a streaming reduction: with open(input_path) as source: total = sum(int(line) for line in source). Bind input_path and output_path to the actual task paths first; create the output parent with pathlib.Path(output_path).parent.mkdir(parents=True, exist_ok=True), then write str(total) + "\n". Execute this against the complete file, not a tool preview. Avoid shell per-line loops and floating-point or fixed-width accumulators for unrestricted integers. Independently recompute from the source and compare with int(saved_output); reading back a written value does not verify its sum.
 
