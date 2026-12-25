@@ -2,7 +2,7 @@
 
 Multi-hop / deep-research answer.json writer.
 
-## Crisp helpers (packages/answer-writer/answerWriter.ts)
+## Crisp helpers (packages/answer-writer/answerWriterHelpers.ts)
 
 - `buildAnswerJson(answer)` — build the canonical {"answer": "..."} payload.
 - `serializeAnswerJson(answer)` — exact JSON text to write to answer.json.

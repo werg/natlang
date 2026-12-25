@@ -17,6 +17,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import statistics
@@ -362,6 +363,70 @@ def _inspect_calls_sqlite_quiesce_causes(suite_path: Path) -> collections.Counte
     return counts
 
 
+_RLM_PRIMITIVE_NAMES = ("askBatch", "spawnInspector", "compressOutput", "iterateOn")
+_RLM_PRIMITIVE_CALL_RE = re.compile(r"\b(askBatch|spawnInspector|compressOutput|iterateOn)\s*\(")
+
+
+def _count_rlm_primitive_hits_in_trajectory_row(row: dict[str, Any]) -> collections.Counter[str]:
+    """Count RLM primitive invocations strictly in executed assistant actions (never system prompts)."""
+    hits: collections.Counter[str] = collections.Counter()
+    turns = row.get("trajectory") or row.get("turns") or ()
+    if not isinstance(turns, list):
+        return hits
+
+    def _scan_args_text(val: Any) -> None:
+        if isinstance(val, str):
+            for m in _RLM_PRIMITIVE_CALL_RE.finditer(val):
+                hits[m.group(1)] += 1
+        elif isinstance(val, dict):
+            for v in val.values():
+                _scan_args_text(v)
+        elif isinstance(val, list):
+            for item in val:
+                _scan_args_text(item)
+
+    for turn in turns:
+        if not isinstance(turn, dict):
+            continue
+        # Handle ts-host evolve export (`assistant: {content, calls}`) and OpenAI chat (`target`/`assistant_message`).
+        for container_key in ("assistant", "target", "assistant_message", "model_response"):
+            act = turn.get(container_key)
+            if not isinstance(act, dict):
+                continue
+            calls = act.get("calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    tname = str(call.get("tool") or call.get("name") or "").strip()
+                    if tname in _RLM_PRIMITIVE_NAMES:
+                        hits[tname] += 1
+                    _scan_args_text(call.get("arguments") if "arguments" in call else call.get("args"))
+            tool_calls = act.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    tname = str(fn.get("name") or tc.get("name") or "").strip()
+                    if tname in _RLM_PRIMITIVE_NAMES:
+                        hits[tname] += 1
+                    raw_args = fn.get("arguments") if "arguments" in fn else tc.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed = json.loads(raw_args)
+                            _scan_args_text(parsed)
+                        except Exception:
+                            _scan_args_text(raw_args)
+                    else:
+                        _scan_args_text(raw_args)
+            content = act.get("content")
+            if isinstance(content, str) and content:
+                for m in _RLM_PRIMITIVE_CALL_RE.finditer(content):
+                    hits[m.group(1)] += 1
+    return hits
+
+
 def diagnose_arm(
     arm_dirs: Sequence[Path],
     *,
@@ -445,11 +510,20 @@ def diagnose_arm(
             }
 
         # Scan exported executor trajectories if present for RLM/Neuralese primitive adoption
+        # (strictly executed assistant actions, never raw system-prompt substring matches).
         traj_path = suite_path / "exports" / "executor_trajectories.jsonl"
-        if traj_path.is_file():
-            txt = traj_path.read_text(encoding="utf-8", errors="ignore")
-            for kw in ("askBatch", "spawnInspector", "compressOutput", "iterateOn"):
-                rlm_hits[kw] += txt.count(kw)
+        if traj_path.is_file() and not s_trace_rlm_hits:
+            with traj_path.open("r", encoding="utf-8", errors="ignore") as tfh:
+                for line in tfh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        trow = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(trow, dict):
+                        rlm_hits.update(_count_rlm_primitive_hits_in_trajectory_row(trow))
 
         tot = len(results)
         suite_breakdown[suite] = {

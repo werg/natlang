@@ -1931,6 +1931,7 @@ def _collect_verified_episodes_by_package(
                     'task_id': ep['task_id'],
                     'source_group': ep['source_group'],
                     'package_id': pkg,
+                    'mounted_packages': list(ep.get('mounted_packages') or ()),
                     'exercised_capabilities': list(ep.get('exercised_capabilities') or ()),
                 }
             )
@@ -2284,6 +2285,128 @@ def _run_layer1_consolidate(
         'command': cmd,
         'report': parsed,
     }
+
+
+def _package_lexical_tokens(domain_root: Path, pkg: str, episodes: Sequence[Mapping[str, Any]]) -> set[str]:
+    tokens: set[str] = set()
+    pkg_dir = domain_root / 'packages' / pkg
+    parts: list[str] = [pkg.replace('-', ' ').replace('_', ' ')]
+    manifest = _read_json_if_exists(pkg_dir / 'natlang.json')
+    if isinstance(manifest, Mapping):
+        for field in ('name', 'description'):
+            if isinstance(manifest.get(field), str):
+                parts.append(str(manifest[field]))
+        dp = manifest.get('domainPackage')
+        if isinstance(dp, Mapping):
+            for field in ('provides',):
+                vals = dp.get(field)
+                if isinstance(vals, list):
+                    parts.extend(str(v) for v in vals if v)
+            matches = dp.get('matches')
+            if isinstance(matches, Mapping):
+                for field in ('tags', 'files'):
+                    vals = matches.get(field)
+                    if isinstance(vals, list):
+                        parts.extend(str(v) for v in vals if v)
+    skill_path = pkg_dir / 'SKILL.md'
+    if skill_path.is_file():
+        try:
+            parts.append(skill_path.read_text(encoding='utf-8')[:2000])
+        except OSError:
+            pass
+    for ep in episodes:
+        for cap in ep.get('exercised_capabilities') or ():
+            parts.append(str(cap))
+    for chunk in parts:
+        for tok in re.findall(r'[a-z0-9]{2,}', chunk.lower()):
+            tokens.add(tok)
+    return tokens
+
+
+def _compute_low_dof_package_fit_inputs(
+    *,
+    domain_root: Path,
+    pkg: str,
+    episodes: Sequence[Mapping[str, Any]],
+    by_pkg: Mapping[str, Sequence[Mapping[str, Any]]],
+    meta_bank_pt: Path,
+) -> dict[str, Any]:
+    """Compute package-specific targets/weights for low-data (`2..9` episodes) meta-bank fitting.
+
+    Prefers existing raw package LoRA factors when present; otherwise computes empirical affinity weights
+    over trained meta-bank packages from co-mounted episodes, shared tasks/source-groups, and package
+    manifest/capability lexical similarity instead of stamping identical `mean_coefficients`.
+    """
+    import torch
+
+    weights_dir = domain_root / 'packages' / pkg / '.natlang' / 'weights'
+    for candidate_path in (
+        weights_dir / 'factors' / 'lora_factors.pt',
+        weights_dir / 'adapter' / 'adapter_model.safetensors',
+        weights_dir / 'adapter_model.safetensors',
+    ):
+        if candidate_path.is_file():
+            try:
+                if candidate_path.suffix == '.safetensors':
+                    from safetensors.torch import load_file as load_sf
+
+                    loaded = load_sf(str(candidate_path))
+                else:
+                    loaded = torch.load(str(candidate_path), map_location='cpu', weights_only=True)
+                if isinstance(loaded, Mapping) and loaded:
+                    return {'target_factors': loaded, 'fit_mode': 'target_factors'}
+            except Exception:
+                pass
+
+    bank = torch.load(str(meta_bank_pt), map_location='cpu', weights_only=True)
+    pkg_coeffs_map = bank.get('package_coefficients') if isinstance(bank, Mapping) else None
+    if not isinstance(pkg_coeffs_map, Mapping) or not pkg_coeffs_map:
+        return {'fit_mode': 'mean_prior'}
+
+    bank_pkgs = [str(p) for p in pkg_coeffs_map.keys() if str(p) != pkg]
+    if not bank_pkgs:
+        return {'fit_mode': 'mean_prior'}
+
+    n_eps = max(1, len(episodes))
+    pkg_tasks = {str(ep.get('task_id') or '') for ep in episodes if ep.get('task_id')}
+    pkg_groups = {str(ep.get('source_group') or '') for ep in episodes if ep.get('source_group')}
+    pkg_tokens = _package_lexical_tokens(domain_root, pkg, episodes)
+
+    co_counts: Counter[str] = Counter()
+    for ep in episodes:
+        for other in ep.get('mounted_packages') or ():
+            if other != pkg and other in pkg_coeffs_map:
+                co_counts[str(other)] += 1
+
+    raw_weights: dict[str, float] = {}
+    for src_pkg in bank_pkgs:
+        score = 0.0
+        # 1. Direct co-mounted episode evidence (strongest signal).
+        if co_counts.get(src_pkg, 0) > 0:
+            score += 2.0 * (co_counts[src_pkg] / n_eps)
+        # 2. Shared task / source_group overlap with the trained package's verified episodes.
+        src_eps = by_pkg.get(src_pkg, ())
+        if src_eps:
+            src_tasks = {str(ep.get('task_id') or '') for ep in src_eps if ep.get('task_id')}
+            src_groups = {str(ep.get('source_group') or '') for ep in src_eps if ep.get('source_group')}
+            if pkg_tasks and src_tasks:
+                score += 1.5 * (len(pkg_tasks & src_tasks) / max(1, len(pkg_tasks | src_tasks)))
+            if pkg_groups and src_groups:
+                score += 1.0 * (len(pkg_groups & src_groups) / max(1, len(pkg_groups | src_groups)))
+        # 3. Manifest/SKILL.md/capability lexical similarity.
+        src_tokens = _package_lexical_tokens(domain_root, src_pkg, src_eps)
+        if pkg_tokens and src_tokens:
+            score += 1.0 * (len(pkg_tokens & src_tokens) / max(1, len(pkg_tokens | src_tokens)))
+        if score > 0.0:
+            raw_weights[src_pkg] = round(score, 6)
+
+    if not raw_weights:
+        return {'fit_mode': 'mean_prior'}
+
+    # Light shrinkage toward uniform across meta-bank packages to avoid overfitting 2-3 episodes.
+    shrink = 0.05 / len(bank_pkgs)
+    combined = {src_pkg: round(raw_weights.get(src_pkg, 0.0) + shrink, 6) for src_pkg in bank_pkgs}
+    return {'package_weights': combined, 'fit_mode': 'episode_affinity_weights'}
 
 
 def run_sleep_compile(
@@ -2752,9 +2875,18 @@ def run_sleep_compile(
                 if ps['verified_episodes'] >= 2:
                     weights_dir = domain_root / 'packages' / pkg / '.natlang' / 'weights'
                     try:
+                        fit_inputs = _compute_low_dof_package_fit_inputs(
+                            domain_root=domain_root,
+                            pkg=pkg,
+                            episodes=by_pkg.get(pkg, ()),
+                            by_pkg=by_pkg,
+                            meta_bank_pt=meta_bank_pt,
+                        )
                         warm = fit_low_dof_package_from_meta_bank(
                             meta_bank_pt,
                             package_id=pkg,
+                            target_factors=fit_inputs.get('target_factors'),
+                            package_weights=fit_inputs.get('package_weights'),
                             weights_out=weights_dir,
                             domain=domain_name,
                             base_native_identity=resolved_identity,
@@ -2765,6 +2897,8 @@ def run_sleep_compile(
                             'package_id': pkg,
                             'verified_episodes': int(ps['verified_episodes']),
                             'dof': int(warm['dof']),
+                            'fit_mode': fit_inputs.get('fit_mode', 'mean_prior'),
+                            **({'package_weights': fit_inputs['package_weights']} if 'package_weights' in fit_inputs else {}),
                             'meta_bank_path': str(meta_bank_pt),
                             'artifact_id': rel.get('artifact_id'),
                             'artifact_path': rel.get('artifact_path'),
@@ -2774,6 +2908,7 @@ def run_sleep_compile(
                         }
                         low_dof_warm_started.append(warm_entry)
                         cand_entry['warm_started'] = True
+                        cand_entry['fit_mode'] = fit_inputs.get('fit_mode', 'mean_prior')
                         cand_entry['artifact_id'] = rel.get('artifact_id')
                         ps.update({
                             'has_weights': True,

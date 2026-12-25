@@ -11,7 +11,7 @@ import {
   buildCardinalityProbeSql,
   detectSqlTraps,
   type SqlTrapWarning,
-} from './sqlHelper';
+} from './sqlHelper.js';
 
 export interface SqlInspection {
   schemaProbeSql: string;

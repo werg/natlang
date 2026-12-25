@@ -64,6 +64,8 @@ export type PackageMoERoute = {
   readonly packageId: string;
   /** One or more adapters attached when calls execute inside this package. */
   readonly adapters: readonly PackageAdapterEntry[];
+  /** Optional route-level shared-basis core paths applied when individual adapter entries omit `sharedBasisCores`. */
+  readonly sharedBasisCores?: readonly string[] | string;
   /** Optional trained soft prompts scoped to this package/domain (reachable via API/config, not env vars). */
   readonly softPrompts?: SoftPromptConfig;
   /** Optional function/site names owned by this package (for automatic site -> package routing). */
@@ -74,7 +76,7 @@ export type PackageMoERoute = {
 
 export type ResolvedPackageRoute = {
   readonly packageId: string | null;
-  readonly adapters: readonly { readonly id: string; readonly scale: number }[];
+  readonly adapters: readonly { readonly id: string; readonly scale: number; readonly shared_basis_cores?: string }[];
   readonly sharedBasisCores: readonly string[];
   readonly softPromptBank?: SystemPromptBank;
   readonly matchedBy: 'explicit' | 'scope' | 'site' | 'message' | 'default' | 'none';
@@ -326,16 +328,19 @@ export function inferPackageAndSiteFromRequest(
   return { explicitPackage, site, messagePackage };
 }
 
+type WireAdapterEntry = { id: string; scale: number; shared_basis_cores?: string };
+
 function mergeAdapters(
-  existing: readonly { id: string; scale: number }[] | undefined,
-  routed: readonly { id: string; scale: number }[],
-): { id: string; scale: number }[] {
+  existing: readonly ({ id: string; scale: number; shared_basis_cores?: string; sharedBasisCores?: string })[] | undefined,
+  routed: readonly ({ id: string; scale: number; shared_basis_cores?: string; sharedBasisCores?: string })[],
+): WireAdapterEntry[] {
   const seen = new Set<string>();
-  const out: { id: string; scale: number }[] = [];
+  const out: WireAdapterEntry[] = [];
   for (const item of [...routed, ...(existing ?? [])]) {
     if (!item.id || seen.has(item.id)) continue;
     seen.add(item.id);
-    out.push({ id: item.id, scale: item.scale });
+    const cores = item.shared_basis_cores ?? item.sharedBasisCores;
+    out.push({ id: item.id, scale: item.scale, ...(cores ? { shared_basis_cores: cores } : {}) });
   }
   return out;
 }
@@ -485,13 +490,28 @@ export class PerCallPackageAdapterRouter {
       if (!cand.pkg) continue;
       const route = this.routes.get(cand.pkg);
       if (!route) continue;
-      const adapters = route.adapters.map((a) => ({
-        id: a.id,
-        scale: a.scale ?? 1.0,
-      }));
-      const sharedBasisCores = route.adapters
-        .map((a) => a.sharedBasisCores)
-        .filter((p): p is string => typeof p === 'string' && p.length > 0);
+      const routeCores =
+        typeof route.sharedBasisCores === 'string'
+          ? [route.sharedBasisCores]
+          : Array.isArray(route.sharedBasisCores)
+            ? route.sharedBasisCores.filter((p): p is string => typeof p === 'string' && p.length > 0)
+            : [];
+      const adapters = route.adapters.map((a, idx) => {
+        const cores = a.sharedBasisCores ?? routeCores[idx] ?? routeCores[0];
+        return {
+          id: a.id,
+          scale: a.scale ?? 1.0,
+          ...(cores ? { shared_basis_cores: cores } : {}),
+        };
+      });
+      const sharedBasisCores = [
+        ...new Set([
+          ...route.adapters
+            .map((a) => a.sharedBasisCores)
+            .filter((p): p is string => typeof p === 'string' && p.length > 0),
+          ...routeCores,
+        ]),
+      ];
       const softPromptBank = this.resolvedSoftPromptBank(route.packageId);
       return {
         packageId: route.packageId,

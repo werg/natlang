@@ -675,21 +675,37 @@ def run_segmented_distill_loop(
     metrics_path = work_dir / 'segmented_distill_metrics.jsonl'
     ledger_path = visit_ledger_path if visit_ledger_path is not None else (work_dir / 'segment_visit_ledger.json')
     visits = load_visit_ledger(ledger_path)
-    prev_sampler_path: str | None = init_sampler_path
-    prev_state_path: str | None = None
-
-    def _prune(old_path: str | None) -> None:
-        if not old_path or rest_client is None:
-            return
+    ckpts_ledger_path = work_dir / 'segmented_checkpoints.json'
+    saved_samplers: list[str] = []
+    saved_states: list[str] = []
+    if ckpts_ledger_path.is_file():
         try:
-            from tinker_natlang import load_protected_tinker_checkpoints
-
-            if old_path in load_protected_tinker_checkpoints():
-                return
-            fut = rest_client.delete_checkpoint_from_tinker_path(old_path)
-            _await_result(fut, 60.0)
+            prev_ckpts = json.loads(ckpts_ledger_path.read_text(encoding='utf-8'))
+            if isinstance(prev_ckpts, dict):
+                saved_samplers = [str(p) for p in (prev_ckpts.get('samplers') or ()) if isinstance(p, str) and p.strip()]
+                saved_states = [str(p) for p in (prev_ckpts.get('states') or ()) if isinstance(p, str) and p.strip()]
         except Exception:
             pass
+    if init_sampler_path and init_sampler_path not in saved_samplers:
+        saved_samplers.append(init_sampler_path)
+
+    def _persist_ckpts() -> None:
+        try:
+            ckpts_ledger_path.write_text(
+                json.dumps({'samplers': saved_samplers, 'states': saved_states}, indent=2, sort_keys=True) + '\n',
+                encoding='utf-8',
+            )
+        except OSError:
+            pass
+
+    def _prune_history(ckpt_list: list[str], *, keep: int = 1) -> list[str]:
+        if rest_client is None or len(ckpt_list) <= keep:
+            return []
+        from tinker_natlang import _prune_old_checkpoints
+
+        deleted = _prune_old_checkpoints(rest_client, ckpt_list, keep=keep)
+        _persist_ckpts()
+        return deleted
     cur_sampler = sampling_client
     history: list[dict[str, Any]] = []
     # Deduplicate by segment_key so duplicate rows in a merged JSONL never bypass max_epochs.
@@ -726,15 +742,16 @@ def run_segmented_distill_loop(
         return picked
 
     def _save_final_state_if_needed() -> str | None:
-        nonlocal prev_state_path, last_saved_state_step
+        nonlocal last_saved_state_step
         if int(save_every) <= 0 or last_updated_step <= last_saved_state_step:
             return None
         st_fut = training_client.save_state(f'seg-state-{last_updated_step:06d}')
         final_path = _await_result(st_fut, 300.0).path
         last_saved_state_step = last_updated_step
-        if prev_state_path and prev_state_path != final_path:
-            _prune(prev_state_path)
-        prev_state_path = final_path
+        if final_path and final_path not in saved_states:
+            saved_states.append(final_path)
+        _persist_ckpts()
+        _prune_history(saved_states, keep=1)
         for hrow in reversed(history):
             if hrow.get('step') == last_updated_step:
                 hrow['state_path'] = final_path
@@ -830,16 +847,18 @@ def run_segmented_distill_loop(
             sampler_path = _await_result(s_fut, 300.0).path
             c_fut = service_client.create_sampling_client(model_path=sampler_path)
             cur_sampler = _await_result(c_fut, 120.0)
-            if prev_sampler_path and prev_sampler_path != sampler_path:
-                _prune(prev_sampler_path)
-            prev_sampler_path = sampler_path
+            if sampler_path and sampler_path not in saved_samplers:
+                saved_samplers.append(sampler_path)
+            _persist_ckpts()
+            _prune_history(saved_samplers, keep=1)
             if int(save_every) > 0 and (step % int(save_every) == 0 or step == int(steps)):
                 st_fut = training_client.save_state(f'seg-state-{step:06d}')
                 state_path = _await_result(st_fut, 300.0).path
                 last_saved_state_step = step
-                if prev_state_path and prev_state_path != state_path:
-                    _prune(prev_state_path)
-                prev_state_path = state_path
+                if state_path and state_path not in saved_states:
+                    saved_states.append(state_path)
+                _persist_ckpts()
+                _prune_history(saved_states, keep=1)
 
         row = {
             'step': step,

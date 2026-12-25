@@ -138,7 +138,11 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   let closed = false;
   const release = managed?.release ?? DEFAULT_LOCAL_MODEL;
   // The managed llama.cpp server (llama/server.ts), over the Node host.
-  const llama = managed ? createLlamaServer(nodeLlamaHost(environment, error), { release, local: managed.local, chatTemplateKwargs: templateKwargs(managed),
+  // True latent Neuralese splicing by default for `'span'` states (`NATLANG_NEURALESE_SPAN_IN_CONTEXT=1` opts in to debug text fallback).
+  const llamaEnv: NodeJS.ProcessEnv = environment.NATLANG_NEURALESE_SPAN_IN_CONTEXT === undefined
+    ? { ...environment, NATLANG_NEURALESE_SPAN_IN_CONTEXT: '0' }
+    : environment;
+  const llama = managed ? createLlamaServer(nodeLlamaHost(llamaEnv, error), { release, local: managed.local, chatTemplateKwargs: templateKwargs(managed),
     ...(runtimeOptions.ensureRuntime ? { ensureRuntime: runtimeOptions.ensureRuntime } : {}),
     ...(runtimeOptions.ensureModel ? { ensureModel: runtimeOptions.ensureModel } : {}),
     ...(runtimeOptions.loraAdapters ? { loraAdapters: runtimeOptions.loraAdapters } : {}),
@@ -148,7 +152,8 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   const scheduler = choice.kind === 'pi-provider' ? undefined : schedulerForSettings(choice);
   const systemOne = external?.decisionProtocol === 'systemone' ? systemOneDecisionScorer({ endpoint: external.endpoint,
     model: external.model, headers: external.headers, apiKey: storedApiKey(external.apiKeyEnv, environment), concurrency: scheduler }) : undefined;
-  const tunedRequest = () => perRequestLora(llama!.loraIndex, 'the managed model server');
+  const tunedRequest = (adapters?: readonly { readonly id: string; readonly scale?: number }[]) =>
+    perRequestLora(llama!.loraIndex, 'the managed model server', adapters);
   // A native reference server: one driver whose requests carry the exact native adapter stack and state parts.
   let native: ReturnType<typeof neuraleseServerModelTurn> | undefined;
   const nativeDriver = () => native ??= neuraleseServerModelTurn({ endpoint: external!.endpoint, model: external!.model,
@@ -162,7 +167,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   const openai = (options: OpenAICompatibleOptions) => openAICompatibleModelTurn({ ...options, concurrency: scheduler,
     scoreEndpoint: choice.kind === 'pi-provider' ? undefined : choice.batching?.scoreEndpoint ?? (choice.kind === 'managed-local' || (external_score ? 'discover' : undefined)),
     ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: false } : external_score ? { scoreAll: true } : {}),
-    ...(choice.kind === 'managed-local' ? { tunedRequest, nativeStates: () => llama!.nativeStatesLoaded } : {}) });
+    ...(choice.kind === 'managed-local' ? { tunedRequest, loraIndex: () => llama!.loraIndex, nativeStates: () => llama!.nativeStatesLoaded } : {}) });
   // One driver per server: its scheduler, request limit and decision coalescer are what turns and readouts that
   // arrive together share, so they are not rebuilt per request.
   const drivers = new Map<string, ReturnType<typeof openai> | ReturnType<typeof nativeDriver>>();

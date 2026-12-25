@@ -3,7 +3,7 @@ description: Inspect the real SQLite schema (tables, columns, DDL) before writin
 args:
   dbFile: string
   table: string
-returns: "{ tables: Array<{ name: string; sql: string }>; columns: Array<{ cid: number; name: string; type: string; notnull: number; dflt_value: string | null; pk: number }> }"
+returns: "{ tables: { name: string; sql: string }[]; columns: { cid: number; name: string; type: string; notnull: number; dflt_value: string | null; pk: number }[] }"
 ---
 Inspect the real schema of the database file at "dbFile".
 

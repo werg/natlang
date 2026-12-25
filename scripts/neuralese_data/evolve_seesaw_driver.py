@@ -385,13 +385,23 @@ def _record_is_excluded(rec: dict[str, Any], excluded: set[str]) -> bool:
     return False
 
 
-def _load_sqlite_kb_records(kb_path: Path) -> tuple[int, int, dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
-    """Read `(key_dim, value_dim, by_record_id, by_scope)` read-only from a `ScopedExperienceKB` SQLite DB."""
+def _load_sqlite_kb_records(
+    kb_path: Path,
+) -> tuple[int, int, dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], set[str]]:
+    """Read `(key_dim, value_dim, by_record_id, by_scope, writer_identities)` read-only from a `ScopedExperienceKB` SQLite DB."""
     con = sqlite3.connect(f"file:{kb_path.resolve()}?mode=ro", uri=True)
     try:
         meta = dict(con.execute("SELECT k, v FROM meta").fetchall())
         key_dim = int(meta.get("key_dim", 128))
         value_dim = int(meta.get("value_dim", 256))
+        writer_identities: set[str] = set()
+        has_prov = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experience_writer_provenance'"
+        ).fetchone()
+        if has_prov:
+            for (wid,) in con.execute("SELECT DISTINCT writer_identity FROM experience_writer_provenance"):
+                if wid:
+                    writer_identities.add(str(wid).strip())
         by_record_id: dict[str, list[dict[str, Any]]] = {}
         by_scope: dict[str, list[dict[str, Any]]] = {}
         for _row_id, scope, k_blob, v_blob, raw_meta in con.execute(
@@ -419,9 +429,133 @@ def _load_sqlite_kb_records(kb_path: Path) -> tuple[int, int, dict[str, list[dic
             }
             by_record_id.setdefault(rid, []).append(item)
             by_scope.setdefault(str(scope), []).append(item)
-        return key_dim, value_dim, by_record_id, by_scope
+        return key_dim, value_dim, by_record_id, by_scope, writer_identities
     finally:
         con.close()
+
+
+def _is_trigram_writer_identity(wid: str) -> bool:
+    low = str(wid or "").strip().lower()
+    return ("trigram" in low) or ("stage-a-deterministic" in low)
+
+
+def _encoder_matches_kb_keys(
+    encode_fn: Any,
+    sample_items: Sequence[dict[str, Any]],
+    *,
+    min_cosine: float = 0.95,
+) -> bool:
+    """Verify mathematically that ``encode_fn`` lies in the exact same key space as stored KB entries."""
+    checked = 0
+    for item in sample_items:
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        stored_k = item["key"].float()
+        if float(stored_k.norm().item()) < 1e-6:
+            continue
+        enc_k, _, _ = encode_fn(text)
+        enc_k = torch.as_tensor(enc_k, dtype=torch.float32).reshape(-1)
+        if enc_k.shape != stored_k.shape or float(enc_k.norm().item()) < 1e-6:
+            return False
+        cos = float(F.cosine_similarity(enc_k.unsqueeze(0), stored_k.unsqueeze(0)).item())
+        if cos < min_cosine:
+            return False
+        checked += 1
+        if checked >= 3:
+            break
+    return checked > 0
+
+
+def _resolve_kb_matching_query_encoder(
+    *,
+    key_dim: int,
+    value_dim: int,
+    by_record_id: dict[str, list[dict[str, Any]]],
+    writer_identities: set[str],
+    encode_fn: Any = None,
+    pplx_revision: str | None = None,
+    warmstart_dir: Path | None = None,
+    writer_checkpoint: Path | None = None,
+    encoder_device: str = "auto",
+) -> tuple[Any | None, str | None, str | None]:
+    """Resolve a query encoder guaranteed to match ``hkb_overlay.sqlite``'s stored key space.
+
+    Returns ``(encoder_fn, resolved_writer_identity, error_reason)``. Never silently falls back to
+    bag-of-trigrams against PPLX-0.6B / neural keys — fails closed instead.
+    """
+    from natlang_neuralese.compiler.kb_overlay import default_deterministic_text_encoder
+
+    samples = [cands[0] for cands in by_record_id.values() if cands and cands[0].get("text")][:5]
+    if encode_fn is not None:
+        if samples and not _encoder_matches_kb_keys(encode_fn, samples, min_cosine=0.90):
+            return None, None, "explicit_encoder_key_space_mismatch"
+        return encode_fn, "explicit", None
+
+    trigram_enc = default_deterministic_text_encoder(key_dim=key_dim, value_dim=value_dim)
+    if writer_identities:
+        if all(_is_trigram_writer_identity(w) for w in writer_identities):
+            return trigram_enc, sorted(writer_identities)[0], None
+        # Neural writer provenance recorded: attempt to load the matching neural encoder and verify key-space parity.
+        try:
+            from evolve_adaptation_pipeline import build_neural_hkb_encoder
+
+            inferred_rev = pplx_revision
+            if not inferred_rev:
+                for wid in sorted(writer_identities):
+                    if wid.startswith("pplx-embed-v2-late-0.6b:") and len(wid.split(":", 1)[1]) >= 8:
+                        inferred_rev = None  # let build_neural_hkb_encoder auto-discover cached revision
+                        break
+            neural_enc, neural_wid, _ = build_neural_hkb_encoder(
+                key_dim=key_dim,
+                value_dim=value_dim,
+                pplx_revision=inferred_rev,
+                warmstart_dir=warmstart_dir,
+                writer_checkpoint=writer_checkpoint,
+                device=encoder_device,
+            )
+            if (neural_wid in writer_identities) or (
+                samples and _encoder_matches_kb_keys(neural_enc, samples, min_cosine=0.95)
+            ):
+                return neural_enc, neural_wid, None
+            return (
+                None,
+                None,
+                f"neural encoder {neural_wid!r} does not match KB writer_identities={sorted(writer_identities)!r}",
+            )
+        except Exception as exc:
+            return (
+                None,
+                None,
+                f"cannot load matching neural encoder for KB writer_identities={sorted(writer_identities)!r}: {exc}",
+            )
+
+    # No writer provenance table: verify directly against stored keys so test trigram DBs pass while
+    # unlabelled neural/PPLX DBs never get corrupted by bag-of-trigrams.
+    if samples and _encoder_matches_kb_keys(trigram_enc, samples, min_cosine=0.99):
+        return trigram_enc, "trigram-verified", None
+
+    try:
+        from evolve_adaptation_pipeline import build_neural_hkb_encoder
+
+        neural_enc, neural_wid, _ = build_neural_hkb_encoder(
+            key_dim=key_dim,
+            value_dim=value_dim,
+            pplx_revision=pplx_revision,
+            warmstart_dir=warmstart_dir,
+            writer_checkpoint=writer_checkpoint,
+            device=encoder_device,
+        )
+        if samples and _encoder_matches_kb_keys(neural_enc, samples, min_cosine=0.95):
+            return neural_enc, neural_wid, None
+    except Exception:
+        pass
+
+    return (
+        None,
+        None,
+        "KB keys do not match deterministic trigram encoder and no matching neural encoder was verified",
+    )
 
 
 def export_variational_kb_rollouts(
@@ -433,15 +567,19 @@ def export_variational_kb_rollouts(
     extra_exclusions: Sequence[Path] | None = None,
     excluded: set[str] | None = None,
     retrieval_temperature: float = 0.25,
+    encode_fn: Any = None,
+    pplx_revision: str | None = None,
+    warmstart_dir: Path | None = None,
+    writer_checkpoint: Path | None = None,
+    encoder_device: str = "auto",
 ) -> dict[str, Any]:
     """Harvest verified `student_train` KB retrieval rollouts from `run_dirs` against `hkb_overlay.sqlite`.
 
     Emits exact Plackett-Luce retrieval rollout rows (`scope`, `split: 'student_train'`, `record_id`,
     `task_id`, `group`, `reward`, `z_sample`, `query_key`, `candidate_keys`, `retrieved_indices`,
     `entry_candidate_idx`, `entry_ids`, `old_ret_log_p`, `retrieval_temperature`) accepted directly by
-    `train_kb_only_rl.py`, with fail-closed held/source-group exclusion.
+    `train_kb_only_rl.py`, with fail-closed held/source-group exclusion and strict key-space parity.
     """
-    from natlang_neuralese.compiler.kb_overlay import default_deterministic_text_encoder
     from natlang_neuralese.compiler.variational_kb import plackett_luce_log_prob
 
     kb_file = Path(kb_path).resolve()
@@ -450,11 +588,47 @@ def export_variational_kb_rollouts(
         return {"out_path": str(dest), "rows": 0, "dropped_excluded": 0, "reason": "kb_missing"}
 
     excl, excl_sources = _resolve_exclusions(manifests, extra_exclusions, excluded)
-    key_dim, value_dim, by_rid, by_scope = _load_sqlite_kb_records(kb_file)
+    key_dim, value_dim, by_rid, by_scope, writer_identities = _load_sqlite_kb_records(kb_file)
     if not by_rid:
         return {"out_path": str(dest), "rows": 0, "dropped_excluded": 0, "reason": "kb_empty"}
 
-    encoder = default_deterministic_text_encoder(key_dim=key_dim, value_dim=value_dim)
+    encoder, resolved_writer_id, mismatch_reason = _resolve_kb_matching_query_encoder(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        by_record_id=by_rid,
+        writer_identities=writer_identities,
+        encode_fn=encode_fn,
+        pplx_revision=pplx_revision,
+        warmstart_dir=warmstart_dir,
+        writer_checkpoint=writer_checkpoint,
+        encoder_device=encoder_device,
+    )
+    if encoder is None:
+        warning = (
+            f"Skipping variational KB rollout export for {kb_file}: {mismatch_reason}. "
+            "Refusing to encode queries with bag-of-trigrams against a neural key space."
+        )
+        print(
+            json.dumps({
+                "event": "seesaw_kb_rollout_export_skipped",
+                "reason": "writer_key_space_mismatch",
+                "kb_path": str(kb_file),
+                "kb_writer_identities": sorted(writer_identities),
+                "warning": warning,
+            }),
+            file=sys.stderr,
+            flush=True,
+        )
+        return {
+            "out_path": str(dest),
+            "rows": 0,
+            "dropped_excluded": 0,
+            "reason": "writer_key_space_mismatch",
+            "warning": warning,
+            "kb_writer_identities": sorted(writer_identities),
+            "exclusion_sources": excl_sources,
+        }
+
     dropped_excluded = 0
     raw_episodes: list[dict[str, Any]] = []
     attempts_per_task: dict[str, int] = {}

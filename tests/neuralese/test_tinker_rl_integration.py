@@ -487,8 +487,14 @@ def test_apply_reference_kl_to_grpo_datums_shapes_only_completion_tokens_and_log
     assert stats['kl_datums_failed'] == 0
     assert stats['mean_kl_to_ref'] > 0.0
     assert stats['mean_log_ratio_to_ref'] == pytest.approx(1.5)
-    # Prompt token j=0 stays 0.0; j=1 gets 1.0 - 0.1*(-1.0 - -2.0)=0.9; j=2 gets 1.0 - 0.1*(-1.0 - -3.0)=0.8
-    assert datum.loss_fn_inputs['advantages'] == pytest.approx([0.0, 0.9, 0.8])
+    # Prompt token j=0 stays 0.0; j=1,2 use zero-mean k3-gradient shaping:
+    # adv + beta * (exp(log_ref - log_old) - 1)
+    import math as _math
+    exp_j1 = 1.0 + 0.1 * (_math.exp(-1.0) - 1.0)
+    exp_j2 = 1.0 + 0.1 * (_math.exp(-2.0) - 1.0)
+    assert stats['kl_estimator'] == 'k3_grad'
+    assert stats['mean_kl_scale'] == pytest.approx(1.0)
+    assert datum.loss_fn_inputs['advantages'] == pytest.approx([0.0, exp_j1, exp_j2])
 
 
 # --------------------------------------------------------------------------- Item 1: Hindsight Hints
@@ -950,9 +956,11 @@ def test_zero_privileged_hindsight_leakage_into_student_turns_and_grpo_exact_tur
     # Explicit student role always stays False even with extra flags
     assert trl._should_inject_privileged_hindsight({'jolt_role': 'student', 'is_retry': True}, tricky_student_msgs, ep_cfg) is False
 
-    # Explicit structured phase markers inject hindsight when explicitly tagged as privileged teacher/retry
-    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'architect'}, tricky_student_msgs, ep_cfg) is True
-    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'retry_executor'}, tricky_student_msgs, ep_cfg) is True
+    # On-policy evolve_architect phase tags MUST NOT auto-inject privileged hindsight so Architect & Retry
+    # Executor turns remain trainable in GRPO even after the hindsight hint bank fills!
+    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'architect'}, tricky_student_msgs, ep_cfg) is False
+    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'retry_executor'}, tricky_student_msgs, ep_cfg) is False
+    # Explicit privileged roles/flags still inject hindsight cleanly
     assert trl._should_inject_privileged_hindsight({'jolt_role': 'architect'}, tricky_student_msgs, ep_cfg) is True
     assert trl._should_inject_privileged_hindsight({'jolt_role': 'teacher'}, tricky_student_msgs, ep_cfg) is True
     assert trl._should_inject_privileged_hindsight({'is_retry': True}, tricky_student_msgs, ep_cfg) is True
@@ -1249,3 +1257,238 @@ def test_apply_reference_kl_with_recovery_rebuilds_closed_ref_client():
     assert stats['kl_datums_failed'] == 0
     assert stats['kl_tokens_scored'] == 2
     assert stats['mean_kl_to_ref'] > 0.0
+
+
+def test_reference_kl_k3_grad_zero_expectation_clamping_and_episode_scale_invariance():
+    import math
+    import tinker
+    import tinker_natlang as tn
+
+    # 1. Exact zero-expectation property under pi_old: E_{y~pi_old}[exp(log_ref - log_old) - 1] == 0.
+    pi_old = [0.1, 0.3, 0.6]
+    pi_ref = [0.25, 0.5, 0.25]
+    expected_delta = sum(p * (math.exp(math.log(q) - math.log(p)) - 1.0) for p, q in zip(pi_old, pi_ref))
+    assert expected_delta == pytest.approx(0.0, abs=1e-12)
+
+    # 2. Scale-matching with build_grpo_datums (episode_mean_loss + prompt_mean_loss):
+    # Short passing episode (2 tokens) vs long failing episode (10 tokens): ep_unit_scale differs by 5x,
+    # so KL penalty MUST also scale by ep_unit_scale * g_scale so KL-to-RL ratio is identical on both!
+    rollouts = [
+        {
+            'task_id': 'kl_scale_t', 'group_id': 'g1', 'episode_id': 'ep_short',
+            'prompt_ids': [1, 2], 'completion_ids': [10, 11],
+            'sampling_logprobs': [-1.0, -1.0], 'reward': 1.0, 'passed': True,
+        },
+        {
+            'task_id': 'kl_scale_t', 'group_id': 'g1', 'episode_id': 'ep_long',
+            'prompt_ids': [1, 2], 'completion_ids': [20] * 10,
+            'sampling_logprobs': [-1.0] * 10, 'reward': 0.0, 'passed': False,
+        },
+    ]
+    datums, _ = tn.build_grpo_datums(
+        rollouts, loss_fn='gspo', rl_think_weight=1.0,
+        prompt_mean_loss=True, episode_mean_loss=True, tinker_mod=tinker,
+    )
+    assert len(datums) == 2
+    sc_short = tn.get_datum_kl_scale(datums[0])
+    sc_long = tn.get_datum_kl_scale(datums[1])
+    assert sc_short == pytest.approx(5.0 * sc_long, rel=1e-5)
+
+    adv_before_short = float(datums[0].loss_fn_inputs['advantages'].to_torch()[-1])
+    adv_before_long = float(datums[1].loss_fn_inputs['advantages'].to_torch()[-1])
+
+    class _ConstRefClient:
+        def compute_logprobs(self, model_input, prompt_logprobs_last_n=None):
+            _ = prompt_logprobs_last_n
+            n = sum(len(ch.tokens) for ch in model_input.chunks)
+            return _FakeFuture([-2.0] * n)
+
+    kl_stats = trl.apply_reference_kl_to_grpo_datums(
+        datums, ref_client=_ConstRefClient(), kl_coef=0.1, kl_clip=5.0, tinker_mod=tinker,
+    )
+    assert kl_stats['kl_datums_scored'] == 2
+    adv_after_short = float(datums[0].loss_fn_inputs['advantages'].to_torch()[-1])
+    adv_after_long = float(datums[1].loss_fn_inputs['advantages'].to_torch()[-1])
+    delta_short = adv_after_short - adv_before_short
+    delta_long = adv_after_long - adv_before_long
+    # KL delta ratio matches RL advantage scale ratio (5x), keeping KL-to-RL ratio invariant!
+    assert delta_short / delta_long == pytest.approx(5.0, rel=1e-5)
+    assert abs(delta_short / adv_before_short) == pytest.approx(abs(delta_long / adv_before_long), rel=1e-5)
+
+    # 3. Extreme negative log_old - log_ref is safely clamped to +kl_clip (never exp(+10) explosion!).
+    fake_tinker = _FakeTinkerMod()
+    d_ext = fake_tinker.Datum(
+        fake_tinker.ModelInput.from_ints([1, 2]),
+        {'target_tokens': [2, 3], 'logprobs': [0.0, -15.0], 'advantages': [0.0, 0.0], 'sequence_ratio_mask': [0.0, 1.0]},
+    )
+
+    class _ExtremeRef:
+        def compute_logprobs(self, _mi, prompt_logprobs_last_n=None):
+            _ = prompt_logprobs_last_n
+            return _FakeFuture([None, None, -0.1])
+
+    trl.apply_reference_kl_to_grpo_datums([d_ext], ref_client=_ExtremeRef(), kl_coef=0.1, kl_clip=5.0, tinker_mod=fake_tinker)
+    assert d_ext.loss_fn_inputs['advantages'][1] == pytest.approx(0.5)  # 0.1 * clamped 5.0
+
+
+def test_weakness_replay_frontier_band_and_family_saturation_downweighting():
+    tracker = trl.WeaknessReplayTracker()
+    # Record 8 outcomes per family:
+    # - frontier_fam: 50% fail (4 pass, 4 fail) -> peak frontier score 1.0!
+    # - zero_pass_repo: 100% fail (0 pass, 8 fail) -> saturated fail, downweighted to 0.05!
+    # - easy_dolci: 0% fail (8 pass, 0 fail) -> saturated pass, score 0.0!
+    eps = []
+    for i in range(8):
+        eps.append({'task_id': f'f_{i}', 'task_family': 'frontier_fam', 'passed': (i % 2 == 0), 'timed_out': False})
+        eps.append({'task_id': f'z_{i}', 'task_family': 'zero_pass_repo', 'passed': False, 'timed_out': False})
+        eps.append({'task_id': f'e_{i}', 'task_family': 'easy_dolci', 'passed': True, 'timed_out': False})
+    tracker.record_episodes(eps)
+
+    ff = tracker.frontier_families()
+    assert ff['frontier_fam'] == pytest.approx(1.0)
+    assert ff['zero_pass_repo'] < 0.10
+    assert 'easy_dolci' not in ff
+    assert tracker.family_saturation_weight('frontier_fam') == pytest.approx(1.0)
+    assert tracker.family_saturation_weight('zero_pass_repo') < 0.25
+    assert tracker.family_saturation_weight('easy_dolci') < 0.25
+
+    pool = [
+        {'id': 'z_new', 'family': 'zero_pass_repo'},
+        {'id': 'f_new', 'family': 'frontier_fam'},
+        {'id': 'e_new', 'family': 'easy_dolci'},
+    ]
+    pick = tracker.select_weakness_candidate(pool, kind='evolve_swe', rng=None)
+    assert pick is not None and pick[1]['id'] == 'f_new'
+
+    # Scheduler family saturation downweighting avoids wasting draws on saturated families!
+    big_pool = (
+        [{'id': f'e_{i}', 'family': 'easy_dolci'} for i in range(10)]
+        + [{'id': f'z_{i}', 'family': 'zero_pass_repo'} for i in range(10)]
+        + [{'id': f'f_{i}', 'family': 'frontier_fam'} for i in range(10)]
+    )
+    sched = trl.RubricBatchScheduler(
+        {'evolve_swe': big_pool},
+        {'evolve_swe': 1.0},
+        seed=11,
+        curriculum_v2=False,
+        weakness_replay=True,
+        weakness_replay_share=0.0,  # Isolate family-saturation downweighting on normal draws!
+    )
+    sched.weakness_tracker.record_episodes(eps)
+    drawn = [row['family'] for _, row in sched.next_batch(20)]
+    assert drawn.count('frontier_fam') > drawn.count('easy_dolci')
+    assert drawn.count('frontier_fam') > drawn.count('zero_pass_repo')
+
+
+def test_dapo_dynamic_spread_backfill_and_cap():
+    tasks = [{'id': f't{i}', 'family': 'swe'} for i in range(10)]
+    sched = trl.RubricBatchScheduler(
+        {'evolve_swe': tasks},
+        {'evolve_swe': 1.0},
+        seed=3,
+        curriculum_v2=False,
+        weakness_replay=False,
+        bucket_max_epochs={'evolve_swe': 1},
+    )
+    initial = sched.next_batch(2)  # t0, t1
+
+    # t0, t1 have 0 spread (all fail); t2 has spread; t3 has 0 spread; t4 has spread -> stops at 2 spread groups!
+    spread_ids = {'t2', 't4'}
+    seen_ids: list[str] = []
+
+    def _run_group(idx: int, item):
+        _k, row = item
+        tid = row['id']
+        seen_ids.append(tid)
+        gid = f's0001-t{idx:02d}'
+        if tid in spread_ids:
+            eps = [
+                {'task_id': tid, 'group_id': gid, 'reward': 1.0, 'passed': True, 'timed_out': False},
+                {'task_id': tid, 'group_id': gid, 'reward': 0.0, 'passed': False, 'timed_out': False},
+            ]
+        else:
+            eps = [
+                {'task_id': tid, 'group_id': gid, 'reward': 0.0, 'passed': False, 'timed_out': False},
+                {'task_id': tid, 'group_id': gid, 'reward': 0.0, 'passed': False, 'timed_out': False},
+            ]
+        return [{'task_id': tid, 'group_id': gid}], eps
+
+    turns, eps, backfilled = trl.collect_step_with_spread_backfill(
+        initial,
+        scheduler=sched,
+        run_group_fn=_run_group,
+        min_spread_groups=2,
+        max_total_tasks=6,
+        max_workers=1,
+    )
+    assert len(seen_ids) == 5  # t0, t1 + backfill t2, t3, t4
+    assert backfilled == 3
+    assert trl._count_spread_groups_in_episodes(eps) == 2
+    assert len(turns) == 5
+
+    # Opt-out min_spread_groups=0 draws zero backfill tasks.
+    seen_optout: list[str] = []
+    _, _, bf_off = trl.collect_step_with_spread_backfill(
+        [('evolve_swe', {'id': 'x0'})],
+        scheduler=sched,
+        run_group_fn=lambda i, it: (seen_optout.append(it[1]['id']) or [{'task_id': it[1]['id']}], [{'task_id': it[1]['id'], 'group_id': 'g', 'reward': 0.0, 'passed': False, 'timed_out': False}]),
+        min_spread_groups=0,
+        max_total_tasks=5,
+    )
+    assert bf_off == 0 and seen_optout == ['x0']
+
+
+def test_opsd_turn_selection_prioritizes_solution_and_final_turns_over_read_boilerplate():
+    tok = _WordTokenizer()
+    fake_tinker = _FakeTinkerMod()
+    twin = {
+        'task_id': 'opsd_prio_1',
+        'verified_retry_attempt_id': 'retry_p1',
+        'source_group': 'sg_p1',
+        'split': 'train',
+        'answers_withheld': True,
+        'student_turns': [],
+        'verified_retry_turns': [
+            {
+                'verified': True,
+                'prompt': [{'role': 'user', 'content': 'Fix bug'}],
+                'target': {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c0', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"path":"READ_BOILERPLATE_0"}'}}]},
+            },
+            {
+                'verified': True,
+                'prompt': [{'role': 'user', 'content': 'Fix bug'}],
+                'target': {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{"path":"READ_BOILERPLATE_1"}'}}]},
+            },
+            {
+                'verified': True,
+                'prompt': [{'role': 'user', 'content': 'Fix bug'}],
+                'target': {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c2', 'type': 'function', 'function': {'name': 'write_file', 'arguments': '{"path":"SOLUTION_WRITE_2"}'}}]},
+            },
+            {
+                'verified': True,
+                'prompt': [{'role': 'user', 'content': 'Fix bug'}],
+                'target': {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c3', 'type': 'function', 'function': {'name': 'return_result', 'arguments': '{"value":"FINAL_RETURN_3"}'}}]},
+            },
+        ],
+    }
+    ce_datums, stats = trl.build_opsd_twin_ce_datums(
+        [twin], renderer=None, tokenizer=tok, max_datums=2, max_datums_per_twin=2, tinker_mod=fake_tinker,
+    )
+    assert stats['datums_built'] == 2
+    decoded = [
+        tok.decode([t for t, w in zip(d.loss_fn_inputs['target_tokens'], d.loss_fn_inputs['weights']) if w > 0.0])
+        for d in ce_datums
+    ]
+    assert 'FINAL_RETURN_3' in decoded[0]
+    assert 'SOLUTION_WRITE_2' in decoded[1]
+    assert all('READ_BOILERPLATE' not in s for s in decoded)
+
+
+def test_capture_topk_logprobs_defaults_false_with_cli_opt_in(tmp_path: Path):
+    args_def = trl.parse_args(['--work', str(tmp_path)])
+    assert args_def.capture_topk_logprobs is False
+    args_in = trl.parse_args(['--work', str(tmp_path), '--capture-topk-logprobs'])
+    assert args_in.capture_topk_logprobs is True
+    proxy = trl.TinkerSamplingProxy(object(), object(), object())
+    assert proxy.capture_topk_logprobs == 0
+

@@ -272,6 +272,18 @@ def find_dev_node_bin() -> str:
     return shutil.which("node") or "node"
 
 
+def _sglang_fork_supports_position_memory() -> bool:
+    """Return True when the configured SGLang fork advertises native GPU ``NATLANG_POSITION_MEMORY``."""
+    try:
+        script_dir = str(Path(__file__).resolve().parent)
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        from serve_native_checkpoint import _sglang_fork_supports_position_memory as _probe_pm
+        return bool(_probe_pm(argparse.Namespace()))
+    except Exception:
+        return False
+
+
 def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str]:
     py = sys.executable
     no_pm = bool(getattr(args, "no_position_memory", False))
@@ -288,7 +300,10 @@ def build_actor_command(args: argparse.Namespace, actor_store: Path) -> list[str
     adapter_rank = int(getattr(args, "adapter_rank", 48))
 
     req_engine = getattr(args, "engine", "auto") or "auto"
-    engine_mode = ("native" if posmem_dir else "sglang") if req_engine == "auto" else req_engine
+    if req_engine == "auto":
+        engine_mode = "sglang" if (not posmem_dir or _sglang_fork_supports_position_memory()) else "native"
+    else:
+        engine_mode = req_engine
     cmd = [
         py,
         str(REPO_ROOT / "scripts" / "neuralese_data" / "serve_native_checkpoint.py"),

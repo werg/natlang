@@ -6,7 +6,7 @@
   "include": [
     "SKILL.md",
     "triageIncident.nl",
-    "triageIncident.ts"
+    "triageIncidentHelpers.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",

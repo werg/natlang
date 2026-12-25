@@ -14,7 +14,7 @@ export function parseAccountingNumber(raw: string | number | null | undefined): 
 }
 
 /** Standard financial half-away-from-zero rounding to `decimals` fractional digits. */
-export function roundHalfUp(value: number, decimals = 2): number {
+export function roundHalfUp(value: number, decimals: number = 2): number {
   if (!Number.isFinite(value)) throw new Error('Cannot round non-finite numeric value');
   const factor = 10 ** decimals;
   const sign = value < 0 ? -1 : 1;
@@ -36,7 +36,7 @@ export function convertToBaseCurrency(
 }
 
 /** Compute percentage margin safely, returning null when denominator is zero. */
-export function computeMarginPct(revenue: number, cost: number, decimals = 2): number | null {
+export function computeMarginPct(revenue: number, cost: number, decimals: number = 2): number | null {
   if (Math.abs(revenue) < 1e-12) return null;
   return roundHalfUp(((revenue - cost) / revenue) * 100, decimals);
 }

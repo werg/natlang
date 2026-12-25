@@ -5,7 +5,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { output, usageError } from './args.js';
-import { checkProject } from '../compiler/node-project.js';
+import { checkProject, nodeProjectFiles } from '../compiler/node-project.js';
+import { checkDomainAndPackages } from '../compiler/project.js';
 import {
   consolidateDomainWorkspace,
   createNatlangDomainArchitect,
@@ -501,6 +502,18 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       sanityPackagesById.set(st.id, [...new Set([...matched.map((m) => m.pkg.id), ...(st.packages ?? [])])]);
     }
     const measuredSanityBaseline = new Map<string, boolean>();
+    const pendingSanityPassingSets: Set<string>[] = [];
+    const commitPendingSanityBaseline = (admitted: boolean): void => {
+      if (admitted && pendingSanityPassingSets.length > 0) {
+        const firstSet = pendingSanityPassingSets[0]!;
+        for (const id of firstSet) {
+          if (pendingSanityPassingSets.every((s) => s.has(id))) {
+            measuredSanityBaseline.set(id, true);
+          }
+        }
+      }
+      pendingSanityPassingSets.length = 0;
+    };
     const MAX_SHARED_SANITY_TASKS = 2;
 
     const passedTrainAnchors: DomainTaskSpec[] = [];
@@ -544,6 +557,24 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       // has zero explicit sanity-split tasks (so working shared package edits are never deadlocked).
       try {
         discoverDomainPackages(candidateDomainRoot);
+        const kbOnly =
+          Boolean(ctx?.changedFiles.length) &&
+          ctx!.changedFiles.every((f) => f === '.natlang/kb/store.json' || f.endsWith('/.natlang/kb/store.json'));
+        if (!kbOnly) {
+          const domainCheck = checkDomainAndPackages(candidateDomainRoot, {
+            files: nodeProjectFiles,
+            write: false,
+            checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
+          });
+          const domainErrs = domainCheck.diagnostics.filter((d) => d.severity === 'error');
+          if (domainErrs.length > 0) {
+            return {
+              ok: false,
+              criticalFailure: false,
+              reason: `candidate domain package validation failed: ${domainErrs[0]!.file}: ${domainErrs[0]!.message}`,
+            };
+          }
+        }
       } catch (err) {
         return {
           ok: false,
@@ -597,7 +628,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         }
         if (res.finalPassed) newlyPassing.push(st.id);
       }
-      for (const id of newlyPassing) measuredSanityBaseline.set(id, true);
+      // Defer baseline promotion until Pareto actually admits & publishes this candidate to live `domainRoot`.
+      pendingSanityPassingSets.push(new Set(newlyPassing));
       return { ok: true };
     };
 
@@ -625,6 +657,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         ...(sandbox ? { sandbox } : {}),
         ...(image ? { dockerImage: image } : {}),
       };
+      pendingSanityPassingSets.length = 0;
       const step = await runLivingEvolutionStep({
         domainRoot,
         task,
@@ -640,6 +673,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         excludedIds,
         exporter,
       });
+      commitPendingSanityBaseline(step.architectAdmitted);
       results.push(step);
       if (
         !sanityTasks.length &&
@@ -656,6 +690,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         admissionsSinceConsolidation++;
         if (consolidator && consolidateEvery > 0 && admissionsSinceConsolidation >= archConsolidateEvery) {
           admissionsSinceConsolidation = 0;
+          pendingSanityPassingSets.length = 0;
           const consReport = await runArchitecturalConsolidation({
             domainRoot,
             domain: task.domain,
@@ -663,6 +698,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             quickSanityCheck,
             exporter,
           });
+          commitPendingSanityBaseline(consReport.admitted);
           consolidations.push(consReport);
         }
       }
@@ -680,6 +716,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     if (results.length > 0 && useArchitect) {
       if (consolidator && admissionsSinceConsolidation > 0) {
         admissionsSinceConsolidation = 0;
+        pendingSanityPassingSets.length = 0;
         const consReport = await runArchitecturalConsolidation({
           domainRoot,
           domain: results[0]?.domain ?? 'unknown',
@@ -687,6 +724,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           quickSanityCheck,
           exporter,
         });
+        commitPendingSanityBaseline(consReport.admitted);
         consolidations.push(consReport);
       }
       consolidateDomainWorkspace(domainRoot, {
@@ -808,6 +846,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     // Includes local adaptation artifacts (.natlang/weights, .natlang/compiled, .natlang/hkb, .natlang/capabilities)
     // so soft prompts, LoRA adapters, compiled decision heads, and HKB overlays evolve as part of the codebase.
     const isAllowedDomainFile = (rel: string): boolean => {
+      if (rel.includes('/.natlang/') || rel.startsWith('.natlang/')) return false;
       if (rel === 'natlang.json') return true;
       if (rel.startsWith('kernel/') && /\.(?:nl|ts|md|json)$/.test(rel)) return true;
       if (rel.startsWith('packages/') && /\.(?:nl|ts|md|json)$/.test(rel)) return true;
@@ -844,7 +883,11 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           cpSync(join(sourceRoot, rel), dst);
         }
         discoverDomainPackages(stageDir);
-        const check = checkProject(stageDir);
+        const check = checkDomainAndPackages(stageDir, {
+          files: nodeProjectFiles,
+          write: false,
+          checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
+        });
         const tsHelperErrors: string[] = [];
         for (const rel of changedCodeFiles) {
           if (!rel.endsWith('.ts') || rel.endsWith('.d.ts')) continue;
@@ -907,6 +950,34 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       domainFallbackScope: `domain:${domainName}`,
     });
 
+    // Also merge & compact package-level KBs (`packages/<pkg>/.natlang/kb/store.json`) without clobbering target entries.
+    const packageKbMerged: Record<string, { added: number; updated: number; afterCount: number }> = {};
+    for (const srcPkg of discoverDomainPackages(sourceRoot)) {
+      const srcPkgKbPath = join(srcPkg.root, '.natlang', 'kb', 'store.json');
+      const dstPkgRoot = join(targetRoot, 'packages', srcPkg.id);
+      if (!existsSync(srcPkgKbPath) || !existsSync(dstPkgRoot)) continue;
+      const srcPkgMem = srcMemory.forSubRoot(srcPkg.root);
+      const dstPkgMem = dstMemory.forSubRoot(dstPkgRoot);
+      const pkgMerge = dstPkgMem.mergeLessonsFrom(srcPkgMem.listLessons(), {
+        excludeTasks: [...excludedIds],
+        excludeSourceGroups: [...excludedIds],
+        reason: `evolve:promote:${sourceRoot}:pkg:${srcPkg.id}`,
+      });
+      const pkgCompact = dstPkgMem.compactLessons({
+        dropTaskDiaries: true,
+        pruneNegativeLift: true,
+        minUsesToPrune: 2,
+        maxLiftToPrune: -0.05,
+      });
+      if (pkgMerge.added > 0 || pkgMerge.updated > 0 || pkgCompact.afterCount > 0) {
+        packageKbMerged[srcPkg.id] = {
+          added: pkgMerge.added,
+          updated: pkgMerge.updated,
+          afterCount: pkgCompact.afterCount,
+        };
+      }
+    }
+
     // Promote verified local adaptation artifacts (weights/LoRAs, compiled heads, HKB overlays, capability graph).
     const adaptationPromoted: string[] = [];
     for (const rel of adaptationFiles) {
@@ -929,6 +1000,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(codeRejectedReason ? { codeRejectedReason } : {}),
       kbMerged: mergedKb,
       kbCompacted: compacted,
+      ...(Object.keys(packageKbMerged).length ? { packageKbMerged } : {}),
     };
     if (asJson) {
       output(JSON.stringify(report, null, 2), false);

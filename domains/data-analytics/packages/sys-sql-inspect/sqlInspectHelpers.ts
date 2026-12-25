@@ -69,8 +69,7 @@ export function validateQueryAgainstSchema(
   const known = new Set(tables.map((t) => t.name.toLowerCase()));
   const referenced = new Set<string>();
   const re = /\bFROM\s+(?:"([^"]+)"|'([^']+)'|([A-Za-z_][A-Za-z0-9_]*))/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(candidateSql)) !== null) {
+  for (const m of candidateSql.matchAll(re)) {
     const name = m[1] ?? m[2] ?? m[3];
     if (name) referenced.add(name.toLowerCase());
   }

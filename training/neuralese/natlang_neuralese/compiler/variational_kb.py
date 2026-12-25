@@ -58,7 +58,7 @@ class VariationalKBConfig:
         return cls(
             enabled=bool(data.get('enabled', False)),
             kl_beta=float(data.get('kl_beta', 1e-3)),
-            free_bits=float(data.get('free_bits', 0.1)),
+            free_bits=float(data.get('free_bits', 0.002)),
             init_log_sigma=float(data.get('init_log_sigma', -1.4)),
             min_log_sigma=float(data.get('min_log_sigma', -6.0)),
             max_log_sigma=float(data.get('max_log_sigma', -0.5)),

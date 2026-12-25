@@ -32,7 +32,7 @@ def test_direct_native_endpoint_metrics_include_failures(monkeypatch):
     front.native_endpoint_metrics = {}
     monkeypatch.setattr(Engine, 'native_write_text', lambda self, text, **kw: (text, kw))
     assert front.native_write_text('hello', value_type='string', adapters=[]) == (
-        'hello', {'value_type': 'string', 'adapters': [], 'context': None})
+        'hello', {'value_type': 'string', 'adapters': [], 'context': None, 'producer_kind': None})
     def fail(*args, **kwargs):
         raise ValueError('bad input')
     monkeypatch.setattr(Engine, 'native_init_body', fail)
@@ -383,10 +383,11 @@ def test_imported_native_state_is_recorded_like_the_native_engine(tmp_path):
 
 def test_text_written_state_is_read_as_its_tokens_in_the_readers_context(tmp_path, monkeypatch):
     """A state written from text (write-text) is a produce span at the end of its producing call (here, with no call
-    given, `Engine.text_producer_messages`), the same on both engines. It is consumed as its exact tokens inline in the
-    reader's own context (`in-context-text`, no consume markers) until readers read spliced states (DECISIONS
-    2026-11-25). The reader's logits equal those of the same tokens inline; NATLANG_NEURALESE_SPAN_IN_CONTEXT=0 splices
-    the stored state. A legacy context-free text write (no producer kind) reads in context only where its store marked it."""
+    given, `Engine.text_producer_messages`), the same on both engines. By default (NATLANG_NEURALESE_SPAN_IN_CONTEXT=0)
+    both engines splice the stored latent KV/conv state (`exact-native-state`); NATLANG_NEURALESE_SPAN_IN_CONTEXT=1
+    is the opt-in debug override that consumes its exact tokens inline (`in-context-text`, no consume markers).
+    A legacy context-free text write ('text' or store-marked pre-header state) still reads in context unless
+    NATLANG_NEURALESE_TEXT_IN_CONTEXT=0."""
     import torch
     from natlang_neuralese.model.shared_state import native_step
     native, front, roles, word, stored = _span_fixture(tmp_path)
@@ -414,10 +415,22 @@ def test_text_written_state_is_read_as_its_tokens_in_the_readers_context(tmp_pat
     seen = []
     script = iter(reply)
     native._native_token = lambda seq: (seen.append(seq.logits.detach().clone()), (next(script), -0.5))[1]
-    expected = native.generate(later())
     records = [record(-0.5, [t, t + 1], [-0.5, -1.5]) for t in reply]
     sent = []
     front._sglang_generate = lambda body: (sent.append(body), {'output_ids': reply, 'meta_info': {'natlang_top_k': records}})[1]
+    # Default: true Neuralese latent state splicing (`exact-native-state`), no plain-text fallback.
+    default_native = native.generate(later())
+    default_front = front.generate(later())
+    assert default_native['native_state']['imports'][0]['mode'] == 'exact-native-state'
+    assert default_front['native_state']['imports'][0]['mode'] == 'exact-native-state'
+    assert sent[0]['sampling_params']['custom_params']['natlang_import']
+    assert not front.reads_in_context(block_id, front.stored_native_state(block_id))
+    # Opt-in debug override: NATLANG_NEURALESE_SPAN_IN_CONTEXT=1 reads the span as inline tokens.
+    monkeypatch.setenv('NATLANG_NEURALESE_SPAN_IN_CONTEXT', '1')
+    seen.clear()
+    sent.clear()
+    script = iter(reply)
+    expected = native.generate(later())
     actual = front.generate(later())
     receipt = {'id': block_id, 'mode': 'in-context-text', 'observed_native_state_id': block_id}
     assert expected['native_state']['imports'] == actual['native_state']['imports'] == [receipt]
@@ -437,13 +450,8 @@ def test_text_written_state_is_read_as_its_tokens_in_the_readers_context(tmp_pat
     from natlang_neuralese.serve.engine import role_bans
     inline[..., sorted(role_bans(roles))] = float('-inf')   # the draw's logits carry the consume-marker bans
     assert torch.allclose(seen[0].float(), inline.float(), atol=1e-4)
-    # Opt-out: the stored state is spliced.
-    monkeypatch.setenv('NATLANG_NEURALESE_SPAN_IN_CONTEXT', '0')
-    script = iter(reply)
-    assert native.generate(later())['native_state']['imports'][0]['mode'] == 'exact-native-state'
-    monkeypatch.delenv('NATLANG_NEURALESE_SPAN_IN_CONTEXT')
     # The state's header says it is a produce span: an engine with no memory of the write (a restarted front, another
-    # engine's store the file was carried to) still reads it in context.
+    # engine's store the file was carried to) honors the env override consistently.
     import dataclasses
     stored_block = native.store.get_native_state(block_id).block
     assert stored_block.producer_kind == 'span' and front.stored_native_state(block_id).producer_kind == 'span'
@@ -451,6 +459,7 @@ def test_text_written_state_is_read_as_its_tokens_in_the_readers_context(tmp_pat
     script = iter(reply)
     assert native.generate(later())['native_state']['imports'][0]['mode'] == 'in-context-text'
     assert front.reads_in_context(block_id, front.stored_native_state(block_id))
+    monkeypatch.delenv('NATLANG_NEURALESE_SPAN_IN_CONTEXT')
     # A legacy text write: 'text' reads in context unless NATLANG_NEURALESE_TEXT_IN_CONTEXT=0, and one stored before the
     # header field existed reads in context only where its store marked it.
     legacy_text = native.store.put_native_state(dataclasses.replace(stored_block, producer_kind='text')).id
@@ -471,10 +480,9 @@ def test_text_written_state_is_read_as_its_tokens_in_the_readers_context(tmp_pat
 
 
 def test_produce_span_is_read_as_its_tokens_in_the_readers_context(tmp_path, monkeypatch):
-    """A produce span read by another call (here sampled in generation; `native.capture` stores the same kind) is
-    consumed as its exact tokens inline on both engines, like a text write: its header carries `producer_kind` 'span'
-    and the receipt is `in-context-text`, with no consume markers and no import. NATLANG_NEURALESE_SPAN_IN_CONTEXT=0
-    splices it as stored."""
+    """A produce span read by another call splices its stored latent KV/conv state (`exact-native-state`) by default
+    on both engines; NATLANG_NEURALESE_SPAN_IN_CONTEXT=1 is the opt-in debug override that consumes its exact tokens
+    inline (`in-context-text`, no consume markers, no natlang_import)."""
     native, front, roles, word, stored = _span_fixture(tmp_path)
     tokens = word('t4') + [roles.produce_open] + word('t6 t7') + [roles.produce_close] + [sorted(front.stop_ids)[0]]
     make = lambda: GenerationRequest(messages=[{'role': 'user', 'content': 't4 t5'}], temperature=1.0, max_tokens=32,
@@ -491,12 +499,19 @@ def test_produce_span_is_read_as_its_tokens_in_the_readers_context(tmp_path, mon
     later = lambda: GenerationRequest(messages=messages, temperature=1.0, max_tokens=8, rl_capture=True, rl_top_k=2,
                                       native_recording=True, request_id='r2', seed=2)
     reply = word('t8') + [sorted(front.stop_ids)[0]]
-    script = iter(reply)
-    native._native_token = lambda seq: (next(script), -0.5)
-    expected = native.generate(later())
     records = [record(-0.5, [t, t + 1], [-0.5, -1.5]) for t in reply]
     sent = []
     front._sglang_generate = lambda body: (sent.append(body), {'output_ids': reply, 'meta_info': {'natlang_top_k': records}})[1]
+    script = iter(reply)
+    native._native_token = lambda seq: (next(script), -0.5)
+    assert native.generate(later())['native_state']['imports'][0]['mode'] == 'exact-native-state'
+    assert front.generate(later())['native_state']['imports'][0]['mode'] == 'exact-native-state'
+    assert sent[0]['sampling_params']['custom_params']['natlang_import']
+    # Opt-in debug override: NATLANG_NEURALESE_SPAN_IN_CONTEXT=1 reads inline as tokens.
+    monkeypatch.setenv('NATLANG_NEURALESE_SPAN_IN_CONTEXT', '1')
+    sent.clear()
+    script = iter(reply)
+    expected = native.generate(later())
     actual = front.generate(later())
     receipt = {'id': block_id, 'mode': 'in-context-text', 'observed_native_state_id': block_id}
     assert expected['native_state']['imports'] == actual['native_state']['imports'] == [receipt]
@@ -505,12 +520,6 @@ def test_produce_span_is_read_as_its_tokens_in_the_readers_context(tmp_path, mon
     assert roles.consume_open not in ids and roles.consume_close not in ids
     assert any(ids[i:i + len(span)] == span for i in range(len(ids)))
     assert 'natlang_import' not in sent[0]['sampling_params'].get('custom_params', {})
-    monkeypatch.setenv('NATLANG_NEURALESE_SPAN_IN_CONTEXT', '0')
-    script = iter(reply)
-    assert native.generate(later())['native_state']['imports'][0]['mode'] == 'exact-native-state'
-    sent.clear()
-    assert front.generate(later())['native_state']['imports'][0]['mode'] == 'exact-native-state'
-    assert sent[0]['sampling_params']['custom_params']['natlang_import']
 
 
 def test_same_base_adapter_state_mode_imports_with_the_native_receipt(tmp_path):

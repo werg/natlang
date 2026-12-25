@@ -7,8 +7,7 @@
     "SKILL.md",
     "financeMath.ts",
     "auditFinancialReport.nl",
-    "financial-reconciliation.ts",
-    "write-answer.ts"
+    "financialReconciliation.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",

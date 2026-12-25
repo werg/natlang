@@ -69,6 +69,7 @@ export interface CompiledSiteEntry {
   nativeStateId: string | null;
   createdAtMs: number;
   hits: number;
+  rolloutId?: string;
   variationalRollout?: VariationalRolloutRecord;
 }
 
@@ -310,6 +311,7 @@ export interface DurableSupportQuery {
 
 export interface DelayedOutcomeInput {
   verified: boolean;
+  reward?: number;
   verificationOutcome?: VerificationOutcome;
   evidenceSource?: EvidenceSource;
   lessonText?: string;
@@ -320,6 +322,9 @@ export interface DelayedOutcomeInput {
   revision?: number;
   scope?: string;
   modelIdentity?: string;
+  cacheKey?: string;
+  rolloutId?: string;
+  split?: string;
   pushToKb?: boolean;
 }
 
@@ -367,6 +372,26 @@ export interface RecordRemoteSupportResult {
   revision?: number | null;
   kbGeneration?: string | number | null;
   kbReloadCount?: number | null;
+}
+
+export interface CompileSiteOutcomeInput {
+  reward: number;
+  passed?: boolean;
+  cacheKey?: string;
+  rolloutId?: string;
+  siteId?: string;
+  taskId?: string;
+  group?: string;
+  split?: string;
+  variationalRollout?: VariationalRolloutRecord;
+}
+
+export interface RecordRemoteOutcomeResult {
+  ok: boolean;
+  logged?: number;
+  reason?: string;
+  split?: string;
+  reward?: number;
 }
 
 /**
@@ -894,6 +919,24 @@ export async function recordDelayedOutcome(
   ) {
     await jit.recordSupportRemote(record);
   }
+  if (jit?.recordOutcomeRemote && outcome.pushToKb !== false) {
+    const passed = effectiveOutcome === 'passed' || effectiveOutcome === 'repaired';
+    const reward = typeof outcome.reward === 'number' && Number.isFinite(outcome.reward)
+      ? outcome.reward
+      : (passed ? 1.0 : 0.0);
+    const taskId = outcome.taskId ?? pending.task_id;
+    const group = outcome.sourceGroup ?? pending.source_group ?? taskId;
+    await jit.recordOutcomeRemote({
+      reward,
+      passed,
+      ...(outcome.cacheKey ? { cacheKey: outcome.cacheKey } : {}),
+      ...(outcome.rolloutId ? { rolloutId: outcome.rolloutId } : {}),
+      siteId: pending.site_id,
+      ...(taskId ? { taskId } : {}),
+      ...(group ? { group } : {}),
+      ...(outcome.split ? { split: outcome.split } : {}),
+    });
+  }
   return record;
 }
 
@@ -1079,6 +1122,7 @@ export async function compileOnCreateClosure(
   compileFn: (req: CompileClosureRequest, headerSha: string) => Promise<{
     adapterId: string | null;
     nativeStateId: string | null;
+    rolloutId?: string;
     variationalRollout?: VariationalRolloutRecord;
   }>,
 ): Promise<CompiledSiteEntry> {
@@ -1115,6 +1159,7 @@ export async function compileOnCreateClosure(
       nativeStateId: built.nativeStateId,
       createdAtMs: Date.now(),
       hits: 0,
+      ...(built.rolloutId ? { rolloutId: built.rolloutId } : {}),
       ...(built.variationalRollout !== undefined ? { variationalRollout: built.variationalRollout } : {}),
     };
   }
@@ -1138,6 +1183,7 @@ export async function compileOnCreateClosure(
       adapterId: built.adapterId,
       nativeStateId: built.nativeStateId,
       createdAtMs: Date.now(),
+      ...(built.rolloutId ? { rolloutId: built.rolloutId } : {}),
       ...(built.variationalRollout !== undefined ? { variationalRollout: built.variationalRollout } : {}),
     });
   })();
@@ -1224,6 +1270,8 @@ export interface JitCompilerConfig {
   syncSupportToKb?: boolean;
   /** Optional remote write-through hook pushing verified support/rules to `POST /v1/compiler/support/record`. */
   recordSupportRemote?: (record: DurableSupportRecord) => Promise<RecordRemoteSupportResult | void>;
+  /** Optional remote outcome reporter pushing delayed verification rewards to `POST /v1/natlang/compile-site/outcome`. */
+  recordOutcomeRemote?: (input: CompileSiteOutcomeInput) => Promise<RecordRemoteOutcomeResult | void>;
   compile: (args: {
     siteId: string;
     resolvedHeaderText: string;
@@ -1240,6 +1288,7 @@ export interface JitCompilerConfig {
   }) => Promise<{
     adapterId: string | null;
     nativeStateId: string | null;
+    rolloutId?: string;
     variationalRollout?: VariationalRolloutRecord;
   }>;
 }
@@ -1432,6 +1481,51 @@ export function createHttpSupportRecorder(
 }
 
 /**
+ * Create an HTTP delayed-outcome reporter posting oracle rewards to `POST ${baseUrl}/v1/natlang/compile-site/outcome`
+ * so the T3 server logs verified variational KB rollouts (`variational_rollouts.jsonl`).
+ */
+export function createHttpCompileSiteOutcomeRecorder(
+  endpoint: string,
+  options: Pick<HttpJitCompilerOptions, 'timeoutMs' | 'fetchImpl'> = {},
+): NonNullable<JitCompilerConfig['recordOutcomeRemote']> {
+  const baseUrl = endpoint.replace(/\/+$/, '');
+  const doFetch = options.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  return async input => {
+    const controller = timeoutMs > 0 ? new AbortController() : undefined;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
+    try {
+      const response = await doFetch(`${baseUrl}/v1/natlang/compile-site/outcome`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          reward: input.reward,
+          ...(input.passed !== undefined ? { passed: input.passed } : {}),
+          ...(input.cacheKey ? { cache_key: input.cacheKey } : {}),
+          ...(input.rolloutId ? { rollout_id: input.rolloutId } : {}),
+          ...(input.siteId ? { site_id: input.siteId } : {}),
+          ...(input.taskId ? { task_id: input.taskId } : {}),
+          ...(input.group ? { group: input.group } : {}),
+          ...(input.split ? { split: input.split } : {}),
+          ...(input.variationalRollout ? { variational_rollout: input.variationalRollout } : {}),
+        }),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (response.status === 404) {
+        return { ok: false, reason: 'not-found' };
+      }
+      if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        throw new Error(`T3 compile-site outcome failed (${response.status}): ${text.slice(0, 200)}`);
+      }
+      return await response.json() as RecordRemoteOutcomeResult;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+}
+
+/**
  * Create a live Mode-P T3 HTTP JIT compiler callback backed by `natlang_neuralese.compiler.t3_server`
  * (`POST /v1/natlang/compile-site`). Plugs directly into `NatlangRuntimeOptions.compiler.jit.compile`.
  */
@@ -1481,6 +1575,7 @@ export function createHttpJitCompiler(
       const payload = await response.json() as {
         adapterId?: string | null;
         nativeStateId?: string | null;
+        rolloutId?: string | null;
         kbGeneration?: string | number | null;
         kbReloadCount?: number | null;
         variationalRollout?: VariationalRolloutRecord;
@@ -1493,6 +1588,7 @@ export function createHttpJitCompiler(
       return {
         adapterId: payload.adapterId ?? null,
         nativeStateId: payload.nativeStateId ?? null,
+        ...(typeof payload.rolloutId === 'string' && payload.rolloutId ? { rolloutId: payload.rolloutId } : {}),
         ...(payload.variationalRollout !== undefined ? { variationalRollout: payload.variationalRollout } : {}),
       };
     } finally {
@@ -1631,6 +1727,10 @@ export async function createHttpJitConfig(
       onKbMeta: handleKbMeta,
     })
     : undefined;
+  const recordOutcomeRemote = createHttpCompileSiteOutcomeRecorder(baseUrl, {
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+  });
   return {
     cache,
     compilerSha,
@@ -1654,6 +1754,7 @@ export async function createHttpJitConfig(
     ...(options.excludeSourceGroups ? { excludeSourceGroups: options.excludeSourceGroups } : {}),
     ...(options.syncSupportToKb !== undefined ? { syncSupportToKb: options.syncSupportToKb } : {}),
     ...(recordSupportRemote ? { recordSupportRemote } : {}),
+    recordOutcomeRemote,
     compile,
   };
 }

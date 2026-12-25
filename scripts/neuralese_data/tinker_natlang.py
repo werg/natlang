@@ -21,10 +21,12 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import time
 import urllib.request
+import weakref
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
@@ -50,6 +52,43 @@ DEFAULT_MAX_SEQ_LEN = 61440  # Safely below the 65,536-token free-tier context c
 DEFAULT_TINKER_OP_TIMEOUT_S = 300.0  # Upper bound for any Tinker RPC future wait (prevents infinite HTTP/2 hangs).
 _THINK_CLOSE_MARKERS = ('</think>', '<|/think|>', '</thought>')
 RL_THINK_WEIGHT_DEFAULT = 0.20
+
+_DATUM_KL_SCALES: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+_DATUM_KL_SCALES_BY_ID: dict[int, tuple[Any, float]] = {}
+_DATUM_KL_SCALES_BY_ID_MAX = 4096
+
+
+def register_datum_kl_scale(datum: Any, scale: float) -> None:
+    """Attach a per-datum RL token scale (``ep_unit_scale * g_scale``) without mutating frozen ``tinker.Datum``."""
+    sc = float(scale)
+    if not (math.isfinite(sc) and sc > 0.0):
+        return
+    try:
+        _DATUM_KL_SCALES[datum] = sc
+        return
+    except TypeError:
+        pass
+    # Pydantic/frozen tinker.Datum instances may be unhashable or non-weakrefable;
+    # keep a bounded id-keyed fallback storing the object reference so id reuse cannot alias.
+    if len(_DATUM_KL_SCALES_BY_ID) >= _DATUM_KL_SCALES_BY_ID_MAX:
+        _DATUM_KL_SCALES_BY_ID.pop(next(iter(_DATUM_KL_SCALES_BY_ID)))
+    _DATUM_KL_SCALES_BY_ID[id(datum)] = (datum, sc)
+
+
+def get_datum_kl_scale(datum: Any, default: float = 1.0) -> float:
+    """Retrieve the per-datum RL token scale attached by ``build_grpo_datums`` (defaults to ``1.0``)."""
+    try:
+        val = _DATUM_KL_SCALES.get(datum)
+        if val is not None and math.isfinite(float(val)) and float(val) > 0.0:
+            return float(val)
+    except TypeError:
+        pass
+    hit = _DATUM_KL_SCALES_BY_ID.get(id(datum))
+    if hit is not None and hit[0] is datum:
+        sc = float(hit[1])
+        if math.isfinite(sc) and sc > 0.0:
+            return sc
+    return float(default)
 
 
 def await_tinker_future(
@@ -240,32 +279,36 @@ def load_held_exclusions(
     *,
     allow_unverified: bool = False,
 ) -> frozenset[str]:
-    """Fail-closed loader for held-v3/v2 task IDs and source-group exclusions."""
+    """Fail-closed unified loader matching ``scripts/ingest_evolve_tasks.py:load_held_exclusions``.
+
+    Loads the full exclusion union across ``training/source-split-reservations.json``,
+    ``training/public-10x-benchmark-exclusions.json``, and all discovered/registered held manifests
+    (``held-v2``, ``held-v3``, ``held-v4``, ``held-inv``, reservation manifests) plus any explicit
+    ``held_manifest`` override.
+    """
     try:
-        from natlang_neuralese.rl import held_eval
+        scripts_dir = str(REPO / 'scripts')
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import ingest_evolve_tasks as iet
+
+        merged: set[str] = set()
+        repo_ids, _ = iet.load_held_exclusions(None)
+        merged.update(str(x) for x in repo_ids if x)
         if held_manifest is not None:
-            ids = held_eval.exclusion_ids(Path(held_manifest))
-        else:
+            extra_ids, _ = iet.load_held_exclusions([str(held_manifest)])
+            merged.update(str(x) for x in extra_ids if x)
+        try:
             import grpo as grpo_mod
+            from natlang_neuralese.rl import held_eval
+
             default_manifest = grpo_mod.default_held()
-            ids = held_eval.exclusion_ids(default_manifest)
-        merged = {str(x) for x in ids if x}
-        pub_excl_path = Path(__file__).resolve().parents[2] / 'training' / 'public-10x-benchmark-exclusions.json'
-        if pub_excl_path.is_file():
-            pub_data = json.loads(pub_excl_path.read_text(encoding='utf-8'))
-            for key in ('excludedIds', 'excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups'):
-                vals = pub_data.get(key)
-                if isinstance(vals, list):
-                    merged.update(str(v) for v in vals if v)
-            benchmarks_map = pub_data.get('benchmarks')
-            if isinstance(benchmarks_map, dict):
-                for binfo in benchmarks_map.values():
-                    if not isinstance(binfo, dict):
-                        continue
-                    for key in ('excluded_ids', 'task_ids', 'slugs', 'db_ids', 'source_groups', 'doc_ids', 'question_ids'):
-                        vals = binfo.get(key)
-                        if isinstance(vals, list):
-                            merged.update(str(v) for v in vals if v)
+            if default_manifest is not None:
+                merged.update(str(x) for x in held_eval.exclusion_ids(default_manifest) if x)
+        except Exception:
+            pass
+        if not merged:
+            raise RuntimeError('Unified held exclusion loader returned an empty exclusion set')
         return frozenset(merged)
     except Exception as exc:
         if allow_unverified:
@@ -819,23 +862,27 @@ def build_grpo_datums(
     grouped_pending_chains: list[tuple[int, list[dict[str, Any]]]] = []
 
     for items in groups.values():
-        # Split episode-level (supervisor / standard) baselines from per-case executor baselines in joint episodes
-        # so opposite executor outcomes (e.g. case A pass=1.0 vs case B fail=0.0) inside one app get distinct credit!
-        ep_rewards: dict[str, float] = {}
-        ep_passed: dict[str, bool | None] = {}
-        exec_case_rewards: dict[tuple[str, str], float] = {}
-        exec_case_passed: dict[tuple[str, str], bool | None] = {}
+        # Partition group baselines by reward scope so distinct credit scopes inside a single episode
+        # (joint executor_case vs supervisor, or evolve_architect initial_executor vs architect/retry_executor)
+        # never cross-contaminate advantages (e.g. failed initial attempts never earn positive advantage from repair).
+        def _item_scope_and_unit(idx_i: int, x: Mapping[str, Any]) -> tuple[str, Any, str]:
+            ekey_i = x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
+            raw_scope = x.get('reward_scope')
+            if raw_scope == 'executor_case' and x.get('executor_case_id') is not None:
+                return 'executor_case', (ekey_i, str(x['executor_case_id'])), ekey_i
+            if isinstance(raw_scope, str) and raw_scope.strip():
+                return raw_scope.strip(), ekey_i, ekey_i
+            return '__ep__', ekey_i, ekey_i
+
+        scope_rewards: dict[str, dict[Any, float]] = defaultdict(dict)
+        scope_passed: dict[str, dict[Any, bool | None]] = defaultdict(dict)
+        item_scopes: list[tuple[str, Any, str]] = []
         for idx_i, x in enumerate(items):
-            ekey = x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
-            if x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None:
-                ckey = (ekey, str(x['executor_case_id']))
-                if ckey not in exec_case_rewards:
-                    exec_case_rewards[ckey] = x['reward']
-                    exec_case_passed[ckey] = x['passed']
-            else:
-                if ekey not in ep_rewards:
-                    ep_rewards[ekey] = x['reward']
-                    ep_passed[ekey] = x['passed']
+            skey, uid, ekey = _item_scope_and_unit(idx_i, x)
+            item_scopes.append((skey, uid, ekey))
+            if uid not in scope_rewards[skey]:
+                scope_rewards[skey][uid] = x['reward']
+                scope_passed[skey][uid] = x['passed']
 
         def _stats_for(r_map: Mapping[Any, float], p_map: Mapping[Any, bool | None]) -> tuple[bool, float, float]:
             vals = list(r_map.values())
@@ -856,22 +903,21 @@ def build_grpo_datums(
                 return True, mu, 1.0
             return True, mu, max(sd, eff_min_std, float(adv_eps))
 
-        all_rewards.extend(ep_rewards.values())
-        all_rewards.extend(exec_case_rewards.values())
-        ep_valid, ep_mean, ep_denom = _stats_for(ep_rewards, ep_passed)
-        exec_valid, exec_mean, exec_denom = _stats_for(exec_case_rewards, exec_case_passed)
-        if not ep_valid and not exec_valid:
-            rewards = list(ep_rewards.values()) + list(exec_case_rewards.values())
+        for r_map in scope_rewards.values():
+            all_rewards.extend(r_map.values())
+        scope_stats: dict[str, tuple[bool, float, float]] = {
+            skey: _stats_for(scope_rewards[skey], scope_passed[skey])
+            for skey in scope_rewards
+        }
+        if not any(valid for valid, _, _ in scope_stats.values()):
+            rewards = [r for r_map in scope_rewards.values() for r in r_map.values()]
             if len(rewards) >= 2 and (max(rewards) - min(rewards)) < eff_min_spread:
                 stats['skipped_small_spread'] = int(stats['skipped_small_spread']) + 1
             elif len(rewards) >= 2:
                 stats['skipped_all_pass_small_spread'] = int(stats['skipped_all_pass_small_spread']) + 1
             continue
         stats['groups_with_spread'] = int(stats['groups_with_spread']) + 1
-        item_keys = [
-            x['episode_id'] if x['episode_id'] is not None else f'__row_{idx_i}'
-            for idx_i, x in enumerate(items)
-        ]
+        item_keys = [ekey for _, _, ekey in item_scopes]
         item_masks: list[list[bool] | None] = [
             _completion_think_mask(
                 x['completion_ids'],
@@ -884,9 +930,8 @@ def build_grpo_datums(
             for x in items
         ]
         ep_think_counts: dict[str, list[int]] = {}
-        for ekey, x, tmask in zip(item_keys, items, item_masks):
-            is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
-            if (is_exec_case and not exec_valid) or ((not is_exec_case) and not ep_valid):
+        for (skey, _uid, ekey), x, tmask in zip(item_scopes, items, item_masks):
+            if not scope_stats[skey][0]:
                 continue
             if tmask is None:
                 continue
@@ -908,9 +953,8 @@ def build_grpo_datums(
         # Keep each episode's total weight unchanged.
         role_mass = defaultdict(lambda: [0.0, 0.0])
         roles = {'supervisor': 0, 'executor': 1}
-        for ekey, x, mask in zip(item_keys, items, item_masks):
-            is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
-            if (is_exec_case and not exec_valid) or ((not is_exec_case) and not ep_valid):
+        for (skey, _uid, ekey), x, mask in zip(item_scopes, items, item_masks):
+            if not scope_stats[skey][0]:
                 continue
             if x['joint_role'] in roles:
                 n = len(x['completion_ids'])
@@ -921,49 +965,56 @@ def build_grpo_datums(
             from natlang_neuralese.rl.workflow_rubric import compute_split_joint_credit_weights
             for key, (sup, exe) in role_mass.items():
                 role_weights[key] = compute_split_joint_credit_weights([sup], [exe], target_supervisor_share=joint_supervisor_share)
-        # Per-episode token normalization within the group: give every episode equal gradient mass
-        # regardless of how many completion tokens or turns it consumed, preventing rambling passes
-        # from dominating concise passes and keeping within-group net advantage sum zero-biased.
+        # Per-episode token normalization within each active scope via exact iterative water-filling:
+        # gives every episode equal gradient mass regardless of length while STRICTLY capping every
+        # per-episode scale <= episode_mean_max_scale even after conserving total token mass.
         ep_unit_scale: dict[tuple[Any, ...], float] = {}
         if use_ep_mean:
-            unit_tokens: dict[tuple[Any, ...], int] = defaultdict(int)
-            for ekey, x in zip(item_keys, items):
-                is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
-                if (is_exec_case and not exec_valid) or ((not is_exec_case) and not ep_valid):
+            unit_tokens_by_scope: dict[str, dict[tuple[Any, ...], int]] = defaultdict(lambda: defaultdict(int))
+            for (skey, uid, _ekey), x in zip(item_scopes, items):
+                if not scope_stats[skey][0]:
                     continue
-                ukey: tuple[Any, ...] = (
-                    ('exec', ekey, str(x['executor_case_id'])) if is_exec_case else ('ep', ekey)
-                )
-                unit_tokens[ukey] += len(x['completion_ids'])
-            if len(unit_tokens) >= 2:
+                ukey: tuple[Any, ...] = (skey, uid)
+                unit_tokens_by_scope[skey][ukey] += len(x['completion_ids'])
+            for unit_tokens in unit_tokens_by_scope.values():
+                if len(unit_tokens) < 2:
+                    continue
                 group_tot = float(sum(unit_tokens.values()))
-                mean_u = group_tot / float(len(unit_tokens))
-                raw_scales = {
-                    ukey: min(max_ep_scale, mean_u / float(toks))
-                    for ukey, toks in unit_tokens.items()
-                    if toks > 0
+                uncapped: dict[tuple[Any, ...], int] = {
+                    uk: toks for uk, toks in unit_tokens.items() if toks > 0
                 }
-                weighted_tot = sum(float(unit_tokens[ukey]) * sc for ukey, sc in raw_scales.items())
-                renorm_u = (group_tot / weighted_tot) if weighted_tot > 0.0 else 1.0
-                for ukey, sc in raw_scales.items():
-                    final_sc = sc * renorm_u
-                    ep_unit_scale[ukey] = final_sc
-                    if final_sc > float(stats['episode_mean_max_scale_applied']):
-                        stats['episode_mean_max_scale_applied'] = round(final_sc, 4)
+                solved_scales: dict[tuple[Any, ...], float] = {}
+                remaining_mass = group_tot
+                while uncapped:
+                    per_unit_mass = remaining_mass / float(len(uncapped))
+                    newly_capped = [
+                        uk for uk, toks in uncapped.items()
+                        if (per_unit_mass / float(toks)) > (max_ep_scale + 1e-12)
+                    ]
+                    if not newly_capped:
+                        for uk, toks in uncapped.items():
+                            solved_scales[uk] = min(max_ep_scale, max(0.0, per_unit_mass / float(toks)))
+                        break
+                    for uk in newly_capped:
+                        solved_scales[uk] = max_ep_scale
+                        remaining_mass -= float(uncapped.pop(uk)) * max_ep_scale
+                    if remaining_mass <= 0.0:
+                        for uk in list(uncapped):
+                            solved_scales[uk] = 0.0
+                        break
+                for ukey, final_sc in solved_scales.items():
+                    clamped_sc = min(max_ep_scale, max(0.0, final_sc))
+                    ep_unit_scale[ukey] = clamped_sc
+                    if clamped_sc > float(stats['episode_mean_max_scale_applied']):
+                        stats['episode_mean_max_scale_applied'] = round(clamped_sc, 4)
 
         pending_chains: list[dict[str, Any]] = []
-        for ekey, x, tmask in zip(item_keys, items, item_masks):
-            is_exec_case = x.get('reward_scope') == 'executor_case' and x.get('executor_case_id') is not None
-            if is_exec_case:
-                if not exec_valid:
-                    continue
-                adv = (x['reward'] - exec_mean) / exec_denom
-                ukey = ('exec', ekey, str(x['executor_case_id']))
-            else:
-                if not ep_valid:
-                    continue
-                adv = (x['reward'] - ep_mean) / ep_denom
-                ukey = ('ep', ekey)
+        for (skey, uid, ekey), x, tmask in zip(item_scopes, items, item_masks):
+            s_valid, s_mean, s_denom = scope_stats[skey]
+            if not s_valid:
+                continue
+            adv = (x['reward'] - s_mean) / s_denom
+            ukey = (skey, uid)
             # Never reinforce a zero-reward failed attempt with positive advantage (e.g. when a zero-pass
             # group contains negative penalties such as critical_failure or budget_exhaustion_penalty).
             # Counterfactual-lift safe no-op SKIP (reward=0.0 vs -0.5 timeout) is deliberately exempt.
@@ -974,8 +1025,9 @@ def build_grpo_datums(
                 and x.get('rubric_kind') != 'counterfactual_lift'
             ):
                 adv = 0.0
+            unit_sc = ep_unit_scale.get(ukey, 1.0)
             if ukey in ep_unit_scale:
-                adv *= ep_unit_scale[ukey]
+                adv *= unit_sc
             if x['joint_role'] in roles and ekey in role_weights:
                 adv *= role_weights[ekey][roles[x['joint_role']]]
             if w_think < 1.0 and tmask is not None and ekey in ep_renorm:
@@ -992,17 +1044,17 @@ def build_grpo_datums(
             c_ids = x['completion_ids']
             c_lps = x['sampling_logprobs']
             chain_scope = (
-                (x.get('joint_role'), x.get('reward_scope'), x.get('executor_case_id'))
+                (x.get('joint_role'), skey, x.get('executor_case_id'))
                 if str(loss_fn) == 'gspo'
-                else None
+                else (skey,)
             )
             merged_into_prev = False
             if merge_prefix_chains and pending_chains:
                 # Exact causal prefix-chain merge: if a prior turn from the same episode is a bit-for-bit
                 # prefix of this turn's prompt_ids and the combined sequence fits within max_seq_len,
                 # append the unmasked gap (tool/user tokens with adv=0, mask=0) + this completion.
-                # For GSPO, also keep distinct joint_role/reward_scope/executor_case_id chains separate so
-                # sequence_ratio_mask never mixes distinct advantage baselines.
+                # Always keep distinct reward_scope chains separate (and joint_role/executor_case_id for GSPO)
+                # so distinct advantage baselines and per-episode scales never mix.
                 for prev in reversed(pending_chains):
                     if prev['ekey'] != ekey or prev['scope'] != chain_scope:
                         continue
@@ -1029,6 +1081,7 @@ def build_grpo_datums(
                 pending_chains.append({
                     'ekey': ekey,
                     'scope': chain_scope,
+                    'ep_scale': float(unit_sc),
                     'full_ids': p_ids + c_ids,
                     'logprobs': [0.0] * pad_len + list(c_lps),
                     'advantages': [0.0] * pad_len + list(comp_adv),
@@ -1075,6 +1128,7 @@ def build_grpo_datums(
                 model_input=tinker_mod.ModelInput.from_ints(input_ids),
                 loss_fn_inputs=lf_inputs,
             )
+            register_datum_kl_scale(datum, float(chain.get('ep_scale', 1.0)) * float(g_scale))
             datums.append(datum)
 
     stats['datums_built'] = len(datums)
@@ -1182,6 +1236,16 @@ def load_protected_tinker_checkpoints(path: str | os.PathLike[str] | None = None
     return out
 
 
+def _is_checkpoint_not_found_error(exc: BaseException) -> bool:
+    """Return True iff ``exc`` indicates the remote Tinker checkpoint was already deleted (HTTP 404 / Not Found)."""
+    for attr in ('status_code', 'code', 'http_status'):
+        val = getattr(exc, attr, None)
+        if val == 404 or str(val) == '404':
+            return True
+    msg = str(exc)
+    return bool(re.search(r'\b404\b|not\s*found', msg, re.I))
+
+
 def _prune_old_checkpoints(
     rest_client: Any,
     history: list[str],
@@ -1189,7 +1253,11 @@ def _prune_old_checkpoints(
     *,
     protected: Iterable[str] | None = None,
 ) -> list[str]:
-    """Delete oldest unprotected Tinker checkpoint paths in ``history`` beyond ``keep`` (fail-closed if pins unreadable)."""
+    """Delete oldest unprotected Tinker checkpoint paths in ``history`` beyond ``keep`` (fail-closed if pins unreadable).
+
+    Only removes a path from ``history`` AFTER remote deletion succeeds or confirms 404 Not Found, so transient
+    network/API errors leave unpruned paths persisted for retry on subsequent steps.
+    """
     if keep < 0 or len(history) <= keep:
         return []
     try:
@@ -1216,13 +1284,29 @@ def _prune_old_checkpoints(
         if cand in pinned:
             idx += 1
             continue
-        old_path = history.pop(idx)
         try:
-            fut = rest_client.delete_checkpoint_from_tinker_path(old_path)
+            fut = rest_client.delete_checkpoint_from_tinker_path(cand)
             await_tinker_future(fut, timeout_s=60.0, op_name='delete_checkpoint')
-            deleted.append(old_path)
-        except Exception:
-            pass
+            history.pop(idx)
+            deleted.append(cand)
+        except Exception as exc:
+            if _is_checkpoint_not_found_error(exc):
+                history.pop(idx)
+                deleted.append(cand)
+            else:
+                print(
+                    json.dumps(
+                        {
+                            'event': 'tinker_prune_delete_failed',
+                            'path': cand,
+                            'error': f'{type(exc).__name__}: {exc}',
+                        },
+                        sort_keys=True,
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                idx += 1
     return deleted
 
 
@@ -1236,21 +1320,41 @@ def _publish_recovery_pointer(
     milestone_samplers=None,
     *,
     keep_samplers: int | None = None,
+    protected: Iterable[str] | None = None,
+    external_weights: list[str] | None = None,
 ):
-    """Make the new recovery pointer durable before deleting its predecessors."""
+    """Make the new recovery pointer durable before deleting predecessors, then persist post-prune lists."""
     write_json_durable(path, metadata)
     retention = max(1, keep) if keep >= 0 else -1
-    sampler_retention = (
-        max(1, int(keep_samplers))
-        if (keep >= 0 and keep_samplers is not None)
-        else retention
-    )
+    if keep >= 0 and keep_samplers is not None:
+        # Allow keep_samplers=0 when the active sampler is separately retained in milestone_samplers
+        # (e.g. pruning stale rl-init-step-* under --save-state-every 1).
+        min_keep = 0 if milestone_samplers else 1
+        sampler_retention = max(min_keep, int(keep_samplers))
+    else:
+        sampler_retention = retention
     deleted = (
-        _prune_old_checkpoints(rest_client, samplers, sampler_retention)
-        + _prune_old_checkpoints(rest_client, states, retention)
+        _prune_old_checkpoints(rest_client, samplers, sampler_retention, protected=protected)
+        + _prune_old_checkpoints(rest_client, states, retention, protected=protected)
     )
     if milestone_samplers is not None:
-        deleted += _prune_old_checkpoints(rest_client, milestone_samplers, retention)
+        deleted += _prune_old_checkpoints(rest_client, milestone_samplers, retention, protected=protected)
+    if external_weights is not None:
+        deleted += _prune_old_checkpoints(rest_client, external_weights, retention, protected=protected)
+    # Persist post-prune checkpoint lists (including any paths whose delete failed so they retry next step!).
+    if isinstance(metadata, Mapping) and any(
+        k in metadata for k in ('remote_samplers', 'remote_states', 'remote_milestone_samplers', 'remote_external_weights')
+    ):
+        updated_meta = dict(metadata)
+        if 'remote_samplers' in updated_meta:
+            updated_meta['remote_samplers'] = list(samplers)
+        if 'remote_states' in updated_meta:
+            updated_meta['remote_states'] = list(states)
+        if 'remote_milestone_samplers' in updated_meta and milestone_samplers is not None:
+            updated_meta['remote_milestone_samplers'] = list(milestone_samplers)
+        if 'remote_external_weights' in updated_meta and external_weights is not None:
+            updated_meta['remote_external_weights'] = list(external_weights)
+        write_json_durable(path, updated_meta)
     return deleted
 
 

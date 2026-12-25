@@ -115,18 +115,20 @@ def sglang_position_memory_launch_args(
 
 
 def position_memory_cache_key(body):
-    """``body`` with SGLang's radix-cache ``extra_key`` tagged for explicit ``natlang_position_memory`` overrides.
+    """``body`` with SGLang's radix-cache ``extra_key`` tagged when ``natlang_position_memory`` is explicitly disabled.
 
-    Paired ``with_kb`` vs ``empty_kb`` ablations on the same running SGLang server must never share cached KV/conv
-    prefixes across Position-Memory states. ``NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY=0`` opts out.
+    Explicit ``True`` and omitted share the default Position-Memory-on radix-cache namespace so paired evaluations and
+    normal requests never split cached prefixes, while explicit ``False`` gets its own ``natlang-pm:off`` namespace so
+    ``with_kb`` vs ``empty_kb`` ablations never share cached KV/conv prefixes.
+    ``NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY=0`` opts out.
     """
     custom = (body.get('sampling_params') or {}).get('custom_params') or {}
     if POSITION_MEMORY_KEY not in custom or os.environ.get('NATLANG_SGLANG_POSITION_MEMORY_CACHE_KEY', '1') == '0':
         return body
     flag = custom[POSITION_MEMORY_KEY]
-    if not isinstance(flag, bool):
+    if not isinstance(flag, bool) or flag is True:
         return body
-    key = 'natlang-pm:on' if flag else 'natlang-pm:off'
+    key = 'natlang-pm:off'
     extra = body.get('extra_key')
     return {**body, 'extra_key': f'{extra}|{key}' if extra else key}
 
@@ -289,12 +291,32 @@ class SglangEngine(Engine):
         self.__dict__['_native_backbone'] = value
 
     def release_native(self, loader):
-        """Drop the resident native model; `loader` holds load_native_checkpoint's arguments for a lazy reload."""
+        """Drop the resident native model (and any front-process Position-Memory tensors); `loader` holds
+        load_native_checkpoint's arguments for a lazy reload."""
         import gc
         import torch
         self.native_dtype = str(self.__dict__['_native_backbone'].embedding_weight.dtype).replace('torch.', '')
         self.__dict__.setdefault('_native_lock', threading.RLock())
         self.__dict__['_native_loader'] = dict(loader)
+        pm = getattr(self, 'position_memory', None)
+        if pm is not None:
+            if self.__dict__.get('_position_memory_loader') is None and getattr(pm, 'directory', None) is not None:
+                self.__dict__['_position_memory_loader'] = {
+                    'dir': str(pm.directory),
+                    'device': loader.get('device', getattr(self, 'device', 'cuda')),
+                    'scope': getattr(pm, 'scope', None),
+                    'top_k': getattr(pm, 'top_k', None),
+                    'threshold': getattr(pm, 'threshold', None),
+                }
+            if hasattr(pm, 'close'):
+                try:
+                    pm.close()
+                except Exception:
+                    pass
+            self.position_memory = None
+        native_model = self.__dict__.get('_native_model')
+        if native_model is not None and hasattr(native_model, '_position_memory'):
+            native_model._position_memory = None
         self.__dict__['_native_model'] = self.__dict__['_native_backbone'] = None
         self.__dict__['_native_training_state'] = None  # the last reference into the checkpoint mmap
         gc.collect()
@@ -333,6 +355,20 @@ class SglangEngine(Engine):
                 self._load_native_source(model, source)
             self.__dict__['_native_backbone'] = model.port
             self.__dict__['_native_model'] = model
+            if getattr(self, 'position_memory', None) is None and self.__dict__.get('_position_memory_loader') is not None:
+                pm_cfg = dict(self.__dict__['_position_memory_loader'])
+                from .position_memory import PositionMemoryRuntime
+                self.position_memory = PositionMemoryRuntime.from_dir(
+                    pm_cfg['dir'],
+                    model,
+                    device=pm_cfg.get('device', getattr(self, 'device', 'cuda')),
+                    scope=pm_cfg.get('scope'),
+                    top_k=pm_cfg.get('top_k'),
+                    threshold=pm_cfg.get('threshold'),
+                    index=pm_cfg.get('index'),
+                    expected_checkpoint_sha256=pm_cfg.get('expected_checkpoint_sha256'),
+                    strict_identity=bool(pm_cfg.get('strict_identity', False)),
+                )
             if getattr(self, 'position_memory', None) is not None:
                 model._position_memory = self.position_memory
             self.__dict__['_native_training_state'] = _state.get('training') or _state.get('shared_training') or {}
@@ -976,14 +1012,15 @@ class SglangEngine(Engine):
                     pass
         return self._measure_native_endpoint('compiler_query_sglang', capture)
 
-    def native_write_text(self, text, *, value_type=None, adapters=None, context=None):
+    def native_write_text(self, text, *, value_type=None, adapters=None, context=None, producer_kind=None):
         effective = getattr(self, 'native_default_adapters', None) if adapters is None else (adapters or None)
         if effective or not self.sglang_url:
             return self._measure_native_endpoint('write_text', lambda: super(SglangEngine, self).native_write_text(
-                text, value_type=value_type, adapters=adapters, context=context))
-        return self._measure_native_endpoint('write_text_sglang', lambda: self._sglang_write_text(text, value_type, context))
+                text, value_type=value_type, adapters=adapters, context=context, producer_kind=producer_kind))
+        return self._measure_native_endpoint('write_text_sglang', lambda: self._sglang_write_text(
+            text, value_type, context, producer_kind=producer_kind))
 
-    def _sglang_write_text(self, text, value_type, context=None):
+    def _sglang_write_text(self, text, value_type, context=None, *, producer_kind=None):
         """`Engine.native_write_text` on SGLang: the text written as a produce span at the end of its producing call
         (`Engine.write_context`), exported by one capture request (`_sglang_native_capture`), so a write never reloads
         the native model into the front (~14 GB per actor on the GB10, 2026-11-12)."""
@@ -992,7 +1029,7 @@ class SglangEngine(Engine):
         if not isinstance(text, str):
             raise RequestError('neuralese-native-state-text', 'native text writes require text')
         return self.write_in_context(text, context, lambda prompt, segments, reply: self._sglang_native_capture(
-            prompt, reply, None, value_type, segments, text=text))
+            prompt, reply, None, value_type, segments, text=text, producer_kind=producer_kind))
 
     def _capture_exact(self, block):
         return self._sglang_exact(block)
@@ -1031,7 +1068,7 @@ class SglangEngine(Engine):
                 % (2 ** 31 - 1 - base) for index in range(count)]
 
     def _sglang_native_capture(self, prompt_token_ids, reply_token_ids, select, value_type, prompt_segments=None,
-                               text=None):
+                               text=None, *, producer_kind=None):
         """`_native_capture_impl` on SGLang: one capture request of the reply's content span in its own context, the
         prompt's imported states (`prompt_segments`) as the fork's imports where they stood."""
         if not getattr(self, 'native_state_enabled', False):
@@ -1052,7 +1089,7 @@ class SglangEngine(Engine):
         ids.extend(prefix[last:])
         start = len(ids)
         ids.extend(span)
-        kind = 'capture' if text is None else 'span'   # engine._native_capture_impl
+        kind = producer_kind if producer_kind in ('text', 'span', 'capture') else ('capture' if text is None else 'span')   # engine._native_capture_impl
         if text is None:
             text = self.tokenizer.decode(span, skip_special_tokens=False)
         block, record = self._native_store_capture(span, [{'ids': ids, 'start': start, 'end': len(ids),
@@ -1198,7 +1235,11 @@ class SglangEngine(Engine):
         """Why SGLang cannot serve this request on this actor (None: it can)."""
         reason = self.sglang_unsupported(request, plan)
         names = [name for name in (reason or '').split(', ') if name]
-        if getattr(self, 'position_memory', None) is not None and not self._sglang_serves_position_memory():
+        has_native_pm = (
+            getattr(self, 'position_memory', None) is not None
+            or self.__dict__.get('_position_memory_loader') is not None
+        )
+        if has_native_pm and not self._sglang_serves_position_memory():
             names.append('position_memory')
         entries = self._adapter_entries(request)
         if 'adapters' in names:

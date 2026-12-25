@@ -6,9 +6,17 @@
  * persistent `CallStore` trajectory recording, scoped KB + compiled artifacts, and resettable
  * sandbox host services (`env.asNatlangService()`).
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
+import { loadProgramWeights } from '../adaptation/weights/program-weights.js';
+import {
+  PerCallPackageAdapterRouter,
+  parseDomainPackageAdapterConfig,
+  wrapDriverWithPackageMoERouting,
+  type PackageMoERoute,
+} from '../calls/moe-routing.js';
 import { checkProject } from '../compiler/node-project.js';
 import { natlangRuntime } from '../configured-runtime.js';
 import { namedModelEnvironment } from '../model/config.js';
@@ -18,6 +26,7 @@ import { openUnifiedMemory } from '../memory/unified-store.js';
 import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang, invokeAt } from '../runtime/callable.js';
+import { shownCharsFor } from '../native/cutoff.js';
 import { hexDigest } from '../native/hash.js';
 import { isNeuraleseRef, NeuraleseUnsupportedError, supportsNeuralese } from '../native/neuralese.js';
 import { readNeuraleseForCurrentTask } from '../neuralese/combinators.js';
@@ -278,18 +287,24 @@ export function loadMountedDomainProcedures(
         source: relative(root, dirAbs).split(sep).join('/') || namespaceKey,
         codebase: loaded,
       };
-      formatItemSignatures(nsName, loaded, procedureNames);
-      // Also expose unambiguous top-level items so the executor can call e.g. `await reproducePytest(...)`
+      // Expose unambiguous top-level items so the executor can call e.g. `await reproducePytest(...)`
       // or `scriptTools.formatBash(...)` directly without needing the package namespace prefix.
+      // Emit each item's signature once in `procedureNames` (unqualified when top-level, qualified only on collision).
       const topLevelItems: Record<string, ItemRecord> = {};
+      const qualifiedOnlyItems: Record<string, ItemRecord> = {};
       for (const [itemName, item] of Object.entries(loaded)) {
         if (!(itemName in codebase)) {
           codebase[itemName] = item;
           topLevelItems[itemName] = item;
+        } else {
+          qualifiedOnlyItems[itemName] = item;
         }
       }
       if (Object.keys(topLevelItems).length) {
         formatItemSignatures('', topLevelItems, procedureNames);
+      }
+      if (Object.keys(qualifiedOnlyItems).length) {
+        formatItemSignatures(nsName, qualifiedOnlyItems, procedureNames);
       }
     } catch (err) {
       warnings.push(
@@ -303,7 +318,74 @@ export function loadMountedDomainProcedures(
     mountDirAsNamespace(pkg.root, pkg.id);
   }
 
-  return { codebase, procedureNames: procedureNames.sort(), warnings };
+  return { codebase, procedureNames: [...new Set(procedureNames)].sort(), warnings };
+}
+
+function isRunnableWeightsDir(dir: string): { path: string; manifest: Record<string, unknown> } | null {
+  const resultPath = join(dir, 'result.json');
+  const manifestPath = join(dir, 'manifest.json');
+  const filePath = existsSync(resultPath) ? resultPath : (existsSync(manifestPath) ? manifestPath : null);
+  if (!filePath) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.schema !== 'natlang.package-weights-manifest/1' &&
+      parsed.schema !== 'natlang.sleep-compiler-package/1' &&
+      parsed.schema !== 'natlang.sleep-compiler-state/1'
+    ) {
+      return { path: dir, manifest: parsed };
+    }
+  } catch {
+    // Ignore malformed manifest.
+  }
+  return null;
+}
+
+/**
+ * Discover per-package MoE adapter routes across all mounted packages that have runnable
+ * `.natlang/weights` releases (including optional SGLang `shared_basis_core_fp32.safetensors`).
+ */
+export function discoverMountedPackageMoERoutes(
+  programRoot: string,
+  mountedPackages?: readonly string[],
+  codebase?: Record<string, ItemRecord>,
+): { routes: PackageMoERoute[]; weightDirs: string[]; siteToPackage: Record<string, string> } {
+  const routes: PackageMoERoute[] = [];
+  const weightDirs: string[] = [];
+  const siteToPackage: Record<string, string> = {};
+  for (const pkg of mountedPackages ?? []) {
+    const dir = join(programRoot, 'packages', pkg, '.natlang', 'weights');
+    const runnable = isRunnableWeightsDir(dir);
+    if (!runnable) continue;
+    const parsed = parseDomainPackageAdapterConfig(runnable.manifest, pkg);
+    if (!parsed) continue;
+    const coreFile = join(dir, 'shared_basis_core_fp32.safetensors');
+    const hasCore = existsSync(coreFile);
+    const adapters = hasCore
+      ? parsed.adapters.map((a) => (a.sharedBasisCores ? a : { ...a, sharedBasisCores: coreFile }))
+      : parsed.adapters;
+    const nsName = safeIdentifier(pkg);
+    const nsItem = codebase?.[nsName];
+    const pkgSites = new Set<string>(parsed.sites ?? []);
+    if (nsItem?.kind === 'namespace') {
+      for (const itemName of Object.keys(nsItem.codebase)) {
+        pkgSites.add(itemName);
+        pkgSites.add(`${nsName}.${itemName}`);
+        siteToPackage[itemName] = pkg;
+        siteToPackage[`${nsName}.${itemName}`] = pkg;
+      }
+    }
+    routes.push({
+      ...parsed,
+      packageId: pkg,
+      adapters,
+      ...(pkgSites.size ? { sites: [...pkgSites] } : {}),
+    });
+    weightDirs.push(dir);
+  }
+  return { routes, weightDirs, siteToPackage };
 }
 
 /**
@@ -383,6 +465,9 @@ async function acquireRuntime(
   extra: {
     programRoot: string;
     mountedPackages?: readonly string[];
+    codebase?: Record<string, ItemRecord>;
+    compileSiteScopes?: readonly string[];
+    compileSiteExcludeTasks?: readonly string[];
     phase?: 'initial_executor' | 'architect' | 'retry_executor';
     services: Record<string, object>;
     hostTools?: NatlangRuntimeOptions['hostTools'];
@@ -530,20 +615,46 @@ async function acquireRuntime(
   }
 
   const hasExplicitSelector = Boolean(config.profile || config.provider || config.model);
-  const autoWeightsDir = resolveAutoWeightsPath(extra.programRoot, extra.mountedPackages, config.weightsPath);
+  const baseEnv: Record<string, string | undefined> = hasExplicitSelector
+    ? { ...namedModelEnvironment(process.env) }
+    : { ...process.env };
+  const moeDiscovered = !config.weightsPath && !baseEnv.NATLANG_PROGRAM_WEIGHTS
+    ? discoverMountedPackageMoERoutes(extra.programRoot, extra.mountedPackages, extra.codebase)
+    : { routes: [], weightDirs: [], siteToPackage: {} };
+  const useMultiPackageMoE = moeDiscovered.routes.length >= 2;
+  const moeRouter = useMultiPackageMoE
+    ? new PerCallPackageAdapterRouter({
+        routes: moeDiscovered.routes,
+        siteToPackage: moeDiscovered.siteToPackage,
+        defaultPackageId: moeDiscovered.routes[0]!.packageId,
+      })
+    : undefined;
+  const autoWeightsDir = useMultiPackageMoE
+    ? undefined
+    : resolveAutoWeightsPath(extra.programRoot, extra.mountedPackages, config.weightsPath);
   const hasAutoWeights = Boolean(autoWeightsDir);
+  const wrapWithCaptureAndMoE = (inner: ModelDriver): ModelDriver => {
+    const captured = attachCapture(inner);
+    if (moeRouter && supportsNeuralese(inner)) {
+      return wrapDriverWithPackageMoERouting(captured, moeRouter);
+    }
+    return captured;
+  };
   const buildRuntime = async (envOverride: Record<string, string | undefined>) => {
     const rt = await natlangRuntime({
       profile: config.profile,
       provider: config.provider,
       model: config.model,
+      ...(config.maxTurns ? { maxTurns: config.maxTurns } : {}),
       environment: envOverride,
       programRoot: extra.programRoot,
       ...(config.fusion !== undefined ? { fusion: config.fusion } : {}),
       ...(config.compileSiteUrl ? { compileSiteUrl: config.compileSiteUrl } : {}),
+      ...(extra.compileSiteScopes?.length ? { compileSiteScopes: extra.compileSiteScopes } : {}),
+      ...(extra.compileSiteExcludeTasks?.length ? { compileSiteExcludeTasks: extra.compileSiteExcludeTasks } : {}),
       ...(config.decisionHead ? { decisionHead: config.decisionHead } : {}),
       compiled: false, // Domain bundle supplies exact mounted compiled artifacts & scoped KB.
-      wrapDriver: attachCapture,
+      wrapDriver: wrapWithCaptureAndMoE,
       runtime: {
         services: extra.services,
         ...(effectiveSeed ? { seed: effectiveSeed } : {}),
@@ -554,6 +665,28 @@ async function acquireRuntime(
       },
     });
     await rt.prepare();
+    if (useMultiPackageMoE && rt.runtime.options.neuralese?.store && rt.runtime.options.neuralese.nativeStateConsumer) {
+      const reader = rt.runtime.options.neuralese.nativeStateConsumer;
+      const publishedOnly = envOverride.NATLANG_PREPUBLISHED_WEIGHTS === '1';
+      for (const dir of moeDiscovered.weightDirs) {
+        try {
+          await loadProgramWeights(dir, {
+            store: rt.runtime.options.neuralese.store,
+            executor: {
+              architecture: reader.architecture,
+              checkpoint_sha256: reader.checkpoint_sha256,
+              embedding_weight_sha256: reader.embedding_weight_sha256,
+              tokenizer_fingerprint: reader.tokenizer_fingerprint,
+            },
+            nativeState: true,
+            strict: false,
+            publishedOnly,
+          });
+        } catch {
+          // Best-effort artifact hydration for multi-package MoE routes.
+        }
+      }
+    }
     const effectiveNeuralese = ensureNativeCompactionCapture(
       config.neuralese ?? rt.runtime.options.neuralese,
       rt.driver,
@@ -564,9 +697,6 @@ async function acquireRuntime(
     ensureDomainJitSupportStore(rt.runtime, envOverride);
     return rt;
   };
-  const baseEnv: Record<string, string | undefined> = hasExplicitSelector
-    ? { ...namedModelEnvironment(process.env) }
-    : { ...process.env };
   let configured: Awaited<ReturnType<typeof natlangRuntime>>;
   if (config.weightsPath) {
     configured = await buildRuntime({ ...baseEnv, NATLANG_PROGRAM_WEIGHTS: resolve(config.weightsPath) });
@@ -675,10 +805,10 @@ args:
   workspaceFiles: string[]
 returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }
 ---
-Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) or \`eval\` (which binds \`sh\`, \`read\`, \`write\`, \`ls\`, \`env\`, \`milestones\`, \`spawnInspector\`, \`readSkill\`, \`iterateOn\`, inline \`nl\` calls, and every mounted helper in \`mountedProcedures\`).
+Solve \`taskPrompt\` inside the sandbox using your direct sandbox tools (\`bash\`, \`read_file\`, \`write_file\`, \`list_files\`) or \`eval\` (which binds \`sh\`, \`read\`, \`write\`, \`ls\`, \`env\`, \`milestones\`, \`askBatch\`, \`spawnInspector\`, \`compressOutput\`, \`readSkill\`, \`iterateOn\`, inline \`nl\` calls, and every mounted helper in \`mountedProcedures\`).
 
-1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are automatically compacted on native servers and saved to handles you can inspect in \`eval\` via \`env.sliceOutput(handle, start, len)\` or \`env.searchOutput(handle, pattern)\`.
-2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel sub-queries with standard \`await Promise.all(items.map(item => ...))\` over \`nl\` or \`.nl\` calls, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, iteratively refine complex drafts via \`await iterateOn(...)\`, and record checkpoints with \`milestones.record('name')\`. Native Neuralese handles can be passed directly between sub-calls or unpacked with \`await read(handle)\` when plain string manipulation is needed.
+1. For simple single commands or edits, call \`bash\`, \`list_files\`, \`read_file\`, or \`write_file\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized outputs (>8 KB) are windowed and saved to handles you can inspect in \`eval\` via \`env.sliceOutput(handle, start, len)\`, \`env.searchOutput(handle, pattern)\`, or \`await compressOutput(handle, query)\`.
+2. Use \`eval\` to combine shell/file steps with mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures in \`mountedProcedures\`, fan out parallel sub-queries with \`await askBatch(prompts, { concurrency, instruction })\` or \`await Promise.all(...)\`, delegate read-only multi-file investigation via \`await spawnInspector(question, { paths })\`, iteratively refine complex drafts via \`await iterateOn(...)\`, and record checkpoints with \`milestones.record('name')\`. Native Neuralese handles can be passed directly between sub-calls or unpacked with \`await read(handle)\` when plain string manipulation is needed.
 3. Follow \`mountedPlaybooks\` (when additional mounted skills are progressively disclosed, load any relevant playbook on demand inside \`eval\` with \`await readSkill("<name>")\`) and any injected Experience KB lessons, verify every created or edited artifact directly before finishing, and return a concise summary string (or \`{ summary }\`).
 `;
 
@@ -781,7 +911,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     const actions: Array<{ tool: string; args: unknown; ok: boolean }> = [];
     const rawService = env.asNatlangService();
 
-    const { codebase, procedureNames } = loadMountedDomainProcedures(domainRoot, bundle);
+    const { codebase, procedureNames, warnings: procedureWarnings } = loadMountedDomainProcedures(domainRoot, bundle);
+    for (const warn of procedureWarnings) {
+      process.stderr.write(`natlang evolve: ${warn}\n`);
+      actions.push({ tool: 'domain.mount', args: { warning: warn }, ok: false });
+    }
     const solveTask = defineNatlang(EXECUTOR_NL_SOURCE, {
       name: 'evolveDomainExecutor',
       codebase,
@@ -817,9 +951,9 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const offloadedOutputs = new Map<string, string>();
     let nextOutputId = 1;
-    let inspectorReadOnlyDepth = 0;
+    const inspectorReadOnlyStorage = new AsyncLocalStorage<boolean>();
     const assertWritable = (op: string): void => {
-      if (inspectorReadOnlyDepth > 0) {
+      if (inspectorReadOnlyStorage.getStore() === true) {
         throw new Error(`spawnInspector is strictly read-only (${op} is blocked); return findings to the parent agent to make edits.`);
       }
     };
@@ -827,6 +961,48 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       const id = `out_${nextOutputId++}`;
       offloadedOutputs.set(id, text);
       return id;
+    };
+
+    let runtimeRef: NatlangRuntime | undefined;
+    let cachedContextTokens: number | null | undefined;
+    const hasNativeCompaction = (): boolean => {
+      if (process.env.NATLANG_NEURALESE_COMPACTION?.trim() === 'crisp') return false;
+      const neuralese = runtimeRef?.options.neuralese;
+      if (!neuralese?.capture || neuralese.compaction === 'crisp') return false;
+      const modelOpt = runtimeRef?.options.model;
+      const driver = typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver;
+      return supportsNeuralese(driver);
+    };
+    const resolveContextTokens = async (): Promise<number | null> => {
+      if (cachedContextTokens !== undefined) return cachedContextTokens;
+      const modelOpt = runtimeRef?.options.model;
+      const configured =
+        typeof modelOpt === 'object' && modelOpt
+          ? (modelOpt as { contextWindow?: number }).contextWindow
+          : undefined;
+      if (typeof configured === 'number' && Number.isFinite(configured) && configured > 0) {
+        cachedContextTokens = configured;
+        return cachedContextTokens;
+      }
+      const driver = (typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver) as
+        | (ModelDriver & { contextWindow?: () => Promise<number | undefined> })
+        | undefined;
+      if (driver?.contextWindow) {
+        try {
+          const w = await driver.contextWindow();
+          if (typeof w === 'number' && Number.isFinite(w) && w > 0) {
+            cachedContextTokens = w;
+            return cachedContextTokens;
+          }
+        } catch { /* ignore */ }
+      }
+      cachedContextTokens = null;
+      return null;
+    };
+    const willTriggerNativeCompactValue = async (charLength: number): Promise<boolean> => {
+      if (!hasNativeCompaction()) return false;
+      const ctxTokens = await resolveContextTokens();
+      return charLength > shownCharsFor(ctxTokens);
     };
 
     const sliceOutputSync = (id: string, full: string, start = 0, length = 4000) => {
@@ -952,8 +1128,15 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         const key = `readFile:${resolvedPath}`;
         try {
           const res = await rawService.readFile(resolvedPath);
-          recordRepeat(key, `env.readFile(${JSON.stringify(resolvedPath)})`, `ok:${String(res)}`);
+          const text = String(res ?? '');
+          recordRepeat(key, `env.readFile(${JSON.stringify(resolvedPath)})`, `ok:${text}`);
           actions.push({ tool: 'env.readFile', args: { relPath: resolvedPath }, ok: true });
+          if (text.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
+            const handle = storeOffloadedOutput(text);
+            if (!(await willTriggerNativeCompactValue(text.length))) {
+              return untrusted(windowOversizedOutput(text, handle).text, `env:${env.id}:file:${resolvedPath}`);
+            }
+          }
           return res;
         } catch (err) {
           const errMsg = String(err instanceof Error ? err.message : err);
@@ -971,6 +1154,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ...(rawService.chmod
         ? {
             chmod: async (relPath: unknown, mode: number | string | unknown) => {
+              assertWritable('chmod');
               resetLoopTracker();
               const resolvedPath = containsNeuraleseRef(relPath) ? await resolveTextBoundaryString(relPath) : String(relPath ?? '');
               const resolvedMode = (containsNeuraleseRef(mode) ? await resolveTextBoundaryString(mode) : mode) as number | string;
@@ -992,6 +1176,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ...(rawService.mkdir
         ? {
             mkdir: async (relPath: unknown) => {
+              assertWritable('mkdir');
               const resolvedPath = containsNeuraleseRef(relPath) ? await resolveTextBoundaryString(relPath) : String(relPath ?? '');
               const res = await rawService.mkdir!(resolvedPath);
               recordRepeat(`mkdir:${resolvedPath}`, `env.mkdir(${JSON.stringify(resolvedPath)})`, 'ok');
@@ -1128,7 +1313,31 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             resetLoopTracker();
           }
         }
-        return res;
+        const stdoutStr = res.stdout ? String(res.stdout) : '';
+        const stderrFull = res.stderr ? String(res.stderr) : '';
+        let outStdout = res.stdout;
+        let outStderr = res.stderr;
+        let stdoutHandle: string | undefined;
+        let stderrHandle: string | undefined;
+        if (stdoutStr.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
+          stdoutHandle = storeOffloadedOutput(stdoutStr);
+          if (!(await willTriggerNativeCompactValue(stdoutStr.length))) {
+            outStdout = untrusted(windowOversizedOutput(stdoutStr, stdoutHandle).text, `env:${env.id}:stdout`);
+          }
+        }
+        if (stderrFull.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
+          stderrHandle = storeOffloadedOutput(stderrFull);
+          if (!(await willTriggerNativeCompactValue(stderrFull.length))) {
+            outStderr = untrusted(windowOversizedOutput(stderrFull, stderrHandle).text, `env:${env.id}:stderr`);
+          }
+        }
+        return {
+          ...res,
+          stdout: outStdout,
+          stderr: outStderr,
+          ...(stdoutHandle ? { stdoutHandle, stdoutTotalChars: stdoutStr.length } : {}),
+          ...(stderrHandle ? { stderrHandle, stderrTotalChars: stderrFull.length } : {}),
+        };
       },
       snapshot: async (label?: unknown) => {
         const resolvedLabel = label === undefined ? undefined : await resolveTextBoundaryString(label);
@@ -1137,6 +1346,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         return res;
       },
       restore: async (snapshotId: unknown) => {
+        assertWritable('restore');
         resetLoopTracker();
         const resolvedId = await resolveTextBoundaryString(snapshotId);
         const res = await rawService.restore(resolvedId);
@@ -1153,17 +1363,6 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
     };
 
-    let runtimeRef: NatlangRuntime | undefined;
-
-    const hasNativeCompaction = (): boolean => {
-      if (process.env.NATLANG_NEURALESE_COMPACTION?.trim() === 'crisp') return false;
-      const neuralese = runtimeRef?.options.neuralese;
-      if (!neuralese?.capture || neuralese.compaction === 'crisp') return false;
-      const modelOpt = runtimeRef?.options.model;
-      const driver = typeof modelOpt === 'function' ? modelOpt : modelOpt?.driver;
-      return supportsNeuralese(driver);
-    };
-
     const sandboxHostTools: NonNullable<NatlangRuntimeOptions['hostTools']> = [
       {
         name: 'bash',
@@ -1173,40 +1372,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           timeout_ms: { type: 'integer', minimum: 1, description: 'Optional timeout in milliseconds.' },
         },
         required: ['command'],
-        execute: async (args) => {
-          const res = await auditedEnvService.exec(
+        execute: async (args) =>
+          auditedEnvService.exec(
             String(args.command ?? ''),
             typeof args.timeout_ms === 'number' ? { timeoutMs: args.timeout_ms } : undefined,
-          );
-          const stdoutStr = res.stdout ? String(res.stdout) : '';
-          const stderrStr = res.stderr ? String(res.stderr) : '';
-          let outStdout = res.stdout;
-          let outStderr = res.stderr;
-          let stdoutHandle: string | undefined;
-          let stderrHandle: string | undefined;
-          const nativeCompaction = hasNativeCompaction();
-          if (stdoutStr.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
-            stdoutHandle = storeOffloadedOutput(stdoutStr);
-            if (!nativeCompaction) {
-              const win = windowOversizedOutput(stdoutStr, stdoutHandle);
-              outStdout = untrusted(win.text, `env:${env.id}:stdout`);
-            }
-          }
-          if (stderrStr.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
-            stderrHandle = storeOffloadedOutput(stderrStr);
-            if (!nativeCompaction) {
-              const win = windowOversizedOutput(stderrStr, stderrHandle);
-              outStderr = untrusted(win.text, `env:${env.id}:stderr`);
-            }
-          }
-          return {
-            ...res,
-            stdout: outStdout,
-            stderr: outStderr,
-            ...(stdoutHandle ? { stdoutHandle, stdoutTotalChars: stdoutStr.length } : {}),
-            ...(stderrHandle ? { stderrHandle, stderrTotalChars: stderrStr.length } : {}),
-          };
-        },
+          ),
       },
       {
         name: 'list_files',
@@ -1219,20 +1389,13 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       },
       {
         name: 'read_file',
-        description: 'Read a text file from the task sandbox (oversized files are automatically compacted on native servers or windowed and saved to an env.outputs handle).',
+        description: 'Read a text file from the task sandbox (oversized files >8 KB are windowed and saved to an env.outputs handle).',
         parameters: {
           path: { type: 'string', description: 'Relative or /app path of the file to read.' },
         },
         required: ['path'],
         readOnly: true,
-        execute: async (args) => {
-          const raw = await auditedEnvService.readFile(String(args.path ?? ''));
-          const text = String(raw ?? '');
-          if (text.length <= MAX_INLINE_TOOL_OUTPUT_CHARS) return raw;
-          const handle = storeOffloadedOutput(text);
-          if (hasNativeCompaction()) return raw;
-          return untrusted(windowOversizedOutput(text, handle).text, `env:${env.id}:file:${String(args.path ?? '')}`);
-        },
+        execute: async (args) => auditedEnvService.readFile(String(args.path ?? '')),
       },
       {
         name: 'write_file',
@@ -1335,13 +1498,9 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     ): Promise<unknown> => {
       const hintPaths = Array.isArray(options?.paths) ? options!.paths.map(String) : [];
       const questionArg = isNeuraleseRef(question) ? question : String(question ?? '');
-      inspectorReadOnlyDepth += 1;
-      let invoked: { value: unknown; useNeuralese: boolean; repr: { kind: 'crisp' } | { kind: 'neuralese' } };
-      try {
-        invoked = await invokeGenericSubagent(inspectorFn, [questionArg, hintPaths], options?.representation);
-      } finally {
-        inspectorReadOnlyDepth -= 1;
-      }
+      const invoked = await inspectorReadOnlyStorage.run(true, () =>
+        invokeGenericSubagent(inspectorFn, [questionArg, hintPaths], options?.representation),
+      );
       actions.push({
         tool: 'spawnInspector',
         args: {
@@ -1475,9 +1634,23 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       }
     }
 
+    const compileSiteScopes = [
+      ...new Set([
+        ...bundle.mountedNames.map((p) => `pkg:${p}`),
+        `domain:${task.domain}`,
+        'natlang:global',
+      ]),
+    ];
+    const compileSiteExcludeTasks = [
+      ...new Set([task.id, ...(task.sourceGroup ? [task.sourceGroup] : [])].filter(Boolean)),
+    ];
+
     const acquired = await acquireRuntime(config, {
       programRoot: domainRoot,
       mountedPackages: bundle.mountedNames,
+      codebase,
+      compileSiteScopes,
+      compileSiteExcludeTasks,
       phase: executorPhase,
       services: coreServices,
       hostTools: sandboxHostTools,
@@ -1504,16 +1677,25 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       }
     }
 
+    let runtimeClosed = false;
+    let deferredCloseTimer: ReturnType<typeof setTimeout> | undefined;
+    const closeRuntimeOnce = async (): Promise<void> => {
+      if (runtimeClosed) return;
+      runtimeClosed = true;
+      if (deferredCloseTimer) {
+        clearTimeout(deferredCloseTimer);
+        deferredCloseTimer = undefined;
+      }
+      await acquired.close();
+    };
+    let deferCloseToOracle = false;
+
     try {
       const workspaceFiles = await env.listFiles();
-      const crispSignatures = procedureNames.filter((sig) => sig.includes('[crisp TS]'));
-      const helperBanner = crispSignatures.length
-        ? `## Mounted Crisp TS Helpers (ready to call directly inside \`eval\`)\n${crispSignatures.map((s) => `- \`${s}\``).join('\n')}\n\n`
-        : '';
       const simBanner = simHost
         ? `## Mounted Simulated Enterprise Services (ready to call directly inside \`eval\` or via \`enterprise.<name>\`)\n${simHost.formatPlaybookSummary()}\n\n`
         : '';
-      const enrichedPlaybooks = `${helperBanner}${simBanner}${bundle.combinedSkillText}`.trim();
+      const enrichedPlaybooks = `${simBanner}${bundle.combinedSkillText}`.trim();
       let rawOutput: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] } | undefined;
       let failureMode: string | undefined;
       const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
@@ -1581,6 +1763,16 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           .map((sig) => sig.split('(')[0]?.split(':')[0]?.trim() ?? '')
           .filter(Boolean),
       );
+      for (const [nsKey, nsVal] of Object.entries(codebase)) {
+        if (nsVal.kind !== 'namespace') continue;
+        const qualifiedSigs: string[] = [];
+        formatItemSignatures(nsKey, nsVal.codebase, qualifiedSigs);
+        for (const sig of qualifiedSigs) {
+          if (!sig.includes('[crisp TS]')) continue;
+          const name = sig.split('(')[0]?.split(':')[0]?.trim() ?? '';
+          if (name) crispHelperNames.add(name);
+        }
+      }
       const calledCrispHelpers = new Set<string>();
       if (crispHelperNames.size > 0) {
         const helperPatterns = [...crispHelperNames].map((helper) => {
@@ -1616,9 +1808,31 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ];
 
       const allCalledProcedures = [...new Set([...stats.calledProcedures, ...calledCrispHelpers])];
-      const hasActiveJit = Boolean(acquired.runtime.options.compiler?.jit);
+      const activeJit = acquired.runtime.options.compiler?.jit;
+      const hasActiveJit = Boolean(activeJit);
       const primaryPkg = bundle.mountedNames.find((p) => p !== 'platform-linux-docker') ?? bundle.mountedNames[0];
       const primaryScope = primaryPkg ? `pkg:${primaryPkg}` : `domain:${task.domain}`;
+      const jitBoundEvents: Array<{
+        callId?: string;
+        siteId?: string;
+        cacheKey?: string;
+        rolloutId?: string;
+        variationalRollout?: import('../runtime/jit.js').VariationalRolloutRecord;
+      }> = [];
+      for (const tr of traces) {
+        for (const ev of tr.events) {
+          if (ev.kind !== 'jit_compile_bound') continue;
+          jitBoundEvents.push({
+            callId: typeof ev.call_id === 'string' ? ev.call_id : tr.callId,
+            siteId: typeof ev.site_id === 'string' ? ev.site_id : tr.definitionId,
+            cacheKey: typeof ev.cache_key === 'string' ? ev.cache_key : undefined,
+            rolloutId: typeof ev.rollout_id === 'string' ? ev.rollout_id : undefined,
+            variationalRollout: ev.variational_rollout && typeof ev.variational_rollout === 'object'
+              ? (ev.variational_rollout as import('../runtime/jit.js').VariationalRolloutRecord)
+              : undefined,
+          });
+        }
+      }
       const recordOracleOutcome = hasActiveJit
         ? async (verdict: {
             passed: boolean;
@@ -1628,50 +1842,95 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             taskId?: string;
             sourceGroup?: string;
           }): Promise<number> => {
-            const verified = Boolean(verdict.passed && !verdict.criticalFailure);
-            const taskId = verdict.taskId ?? task.id;
-            const sourceGroup = verdict.sourceGroup ?? task.sourceGroup;
-            const lessonSummary = [
-              output?.summary ? output.summary.slice(0, 260) : '',
-              verdict.summary ? `Verifier: ${verdict.summary.slice(0, 180)}` : '',
-            ]
-              .filter(Boolean)
-              .join(' | ');
-            let recorded = 0;
-            const seenCallIds = new Set<string>();
-            for (const tr of traces) {
-              if (!tr.callId || seenCallIds.has(tr.callId)) continue;
-              seenCallIds.add(tr.callId);
-              const rec = await recordDelayedOutcome(acquired.runtime, tr.callId, {
-                verified,
-                verificationOutcome: verified ? 'passed' : 'failed_negative',
-                evidenceSource: 'oracle_verified',
-                taskId,
-                ...(sourceGroup ? { sourceGroup } : {}),
-                scope: primaryScope,
-                ...(verified && lessonSummary ? { verifiedResult: lessonSummary } : {}),
-              });
-              if (rec) recorded += 1;
+            try {
+              const verified = Boolean(verdict.passed && !verdict.criticalFailure);
+              const taskId = verdict.taskId ?? task.id;
+              const sourceGroup = verdict.sourceGroup ?? task.sourceGroup;
+              const lessonSummary = [
+                output?.summary ? output.summary.slice(0, 260) : '',
+                verdict.summary ? `Verifier: ${verdict.summary.slice(0, 180)}` : '',
+              ]
+                .filter(Boolean)
+                .join(' | ');
+              let recorded = 0;
+              const seenCallIds = new Set<string>();
+              const reportedOutcomeKeys = new Set<string>();
+              for (const tr of traces) {
+                if (!tr.callId || seenCallIds.has(tr.callId)) continue;
+                seenCallIds.add(tr.callId);
+                const bound = jitBoundEvents.find((b) => b.callId === tr.callId);
+                const rec = await recordDelayedOutcome(acquired.runtime, tr.callId, {
+                  verified,
+                  reward: verdict.score,
+                  verificationOutcome: verified ? 'passed' : 'failed_negative',
+                  evidenceSource: 'oracle_verified',
+                  taskId,
+                  ...(sourceGroup ? { sourceGroup } : {}),
+                  scope: primaryScope,
+                  ...(bound?.cacheKey ? { cacheKey: bound.cacheKey } : {}),
+                  ...(bound?.rolloutId ? { rolloutId: bound.rolloutId } : {}),
+                  ...(verified && lessonSummary ? { verifiedResult: lessonSummary } : {}),
+                });
+                if (rec) {
+                  recorded += 1;
+                  if (bound?.cacheKey || bound?.rolloutId) {
+                    reportedOutcomeKeys.add(bound.rolloutId ?? bound.cacheKey!);
+                  }
+                }
+              }
+              if (activeJit?.recordOutcomeRemote) {
+                for (const bound of jitBoundEvents) {
+                  const key = bound.rolloutId ?? bound.cacheKey ?? bound.siteId ?? '';
+                  if (!key || reportedOutcomeKeys.has(key)) continue;
+                  reportedOutcomeKeys.add(key);
+                  try {
+                    await activeJit.recordOutcomeRemote({
+                      reward: verdict.score,
+                      passed: verified,
+                      ...(bound.cacheKey ? { cacheKey: bound.cacheKey } : {}),
+                      ...(bound.rolloutId ? { rolloutId: bound.rolloutId } : {}),
+                      ...(bound.siteId ? { siteId: bound.siteId } : {}),
+                      taskId,
+                      group: sourceGroup ?? taskId,
+                      ...(bound.variationalRollout ? { variationalRollout: bound.variationalRollout } : {}),
+                    });
+                  } catch {
+                    // Best-effort outcome reporting never fails verification.
+                  }
+                }
+              }
+              if (verified && recorded === 0) {
+                const rootTrace = traces.find((t) => t.parentCallId === null) ?? traces[traces.length - 1];
+                const siteId = rootTrace?.definitionId || 'evolveDomainExecutor';
+                const fallbackSummary = lessonSummary || `Verified oracle pass on ${taskId}`;
+                const rec = recordVerifiedJitSupport(acquired.runtime, siteId, fallbackSummary, {
+                  ...(stats.rootCallId ? { traceId: stats.rootCallId } : {}),
+                  evidenceSource: 'oracle_verified',
+                  verificationOutcome: 'passed',
+                  taskId,
+                  ...(sourceGroup ? { sourceGroup } : {}),
+                  scope: primaryScope,
+                  verifiedResult: fallbackSummary,
+                  pushToKb: true,
+                });
+                if (rec) recorded += 1;
+              }
+              return recorded;
+            } finally {
+              await closeRuntimeOnce();
             }
-            if (verified && recorded === 0) {
-              const rootTrace = traces.find((t) => t.parentCallId === null) ?? traces[traces.length - 1];
-              const siteId = rootTrace?.definitionId || 'evolveDomainExecutor';
-              const fallbackSummary = lessonSummary || `Verified oracle pass on ${taskId}`;
-              const rec = recordVerifiedJitSupport(acquired.runtime, siteId, fallbackSummary, {
-                ...(stats.rootCallId ? { traceId: stats.rootCallId } : {}),
-                evidenceSource: 'oracle_verified',
-                verificationOutcome: 'passed',
-                taskId,
-                ...(sourceGroup ? { sourceGroup } : {}),
-                scope: primaryScope,
-                verifiedResult: fallbackSummary,
-                pushToKb: true,
-              });
-              if (rec) recorded += 1;
-            }
-            return recorded;
           }
         : undefined;
+      if (recordOracleOutcome) {
+        // Keep the runtime/session open until the caller's post-verification `recordOracleOutcome` completes,
+        // with an unref'd safety timer so unused hooks (e.g. held-out tasks) never leak or block process exit.
+        deferCloseToOracle = true;
+        const safetyMs = Math.max(120_000, (maxSeconds ?? 60) * 2000);
+        deferredCloseTimer = setTimeout(() => {
+          void closeRuntimeOnce().catch(() => undefined);
+        }, safetyMs);
+        deferredCloseTimer.unref?.();
+      }
       if (simHost?.stateSnapshotPath) {
         simHost.writeStateSnapshot();
       }
@@ -1702,7 +1961,9 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ...(recordOracleOutcome ? { recordOracleOutcome } : {}),
       };
     } finally {
-      await acquired.close();
+      if (!deferCloseToOracle) {
+        await closeRuntimeOnce();
+      }
     }
   };
 }
@@ -1928,11 +2189,62 @@ function createCandidateDomainFs(candidateDomainRoot: string, defaultDomain: str
     },
     checkDomain: () => {
       const res = checkProject(candidateDomainRoot);
-      const diagnostics: Array<{ severity: string; file?: string; message: string }> = res.diagnostics.map((d) => ({
-        severity: d.severity,
-        file: d.file ? relative(candidateDomainRoot, d.file) : undefined,
-        message: d.message,
-      }));
+      const diagnostics: Array<{ severity: string; file?: string; message: string }> = [];
+      const seenDiags = new Set<string>();
+      const pushDiag = (diag: { severity: string; file?: string; message: string }) => {
+        const key = `${diag.severity}\0${diag.file ?? ''}\0${diag.message}`;
+        if (seenDiags.has(key)) return;
+        seenDiags.add(key);
+        diagnostics.push(diag);
+      };
+      for (const d of res.diagnostics) {
+        pushDiag({
+          severity: d.severity,
+          file: d.file ? relative(candidateDomainRoot, d.file).split(sep).join('/') : undefined,
+          message: d.message,
+        });
+      }
+      const files = nodeSourceFiles(candidateDomainRoot);
+      const kernelDir = join(candidateDomainRoot, 'kernel');
+      if (existsSync(kernelDir)) {
+        try {
+          loadCallableFolder(kernelDir, files);
+        } catch (err) {
+          pushDiag({
+            severity: 'error',
+            file: 'kernel',
+            message: `loadCallableFolder failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
+      for (const pkg of discoverDomainPackages(candidateDomainRoot)) {
+        const pkgRel = relative(candidateDomainRoot, pkg.root).split(sep).join('/');
+        try {
+          const pkgRes = checkProject(pkg.root);
+          for (const d of pkgRes.diagnostics) {
+            pushDiag({
+              severity: d.severity,
+              file: d.file ? relative(candidateDomainRoot, d.file).split(sep).join('/') : pkgRel,
+              message: d.message,
+            });
+          }
+        } catch (err) {
+          pushDiag({
+            severity: 'error',
+            file: pkgRel,
+            message: `checkProject failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+        try {
+          loadCallableFolder(pkg.root, files);
+        } catch (err) {
+          pushDiag({
+            severity: 'error',
+            file: pkgRel,
+            message: `loadCallableFolder failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
       for (const rel of listCandidateFiles(candidateDomainRoot)) {
         if (!rel.endsWith('.ts') || rel.endsWith('.d.ts')) continue;
         if (!rel.startsWith('packages/') && !rel.startsWith('kernel/')) continue;
@@ -1940,11 +2252,11 @@ function createCandidateDomainFs(candidateDomainRoot: string, defaultDomain: str
           const check = validateDomainTypeScriptSource(rel, readFileSync(join(candidateDomainRoot, rel), 'utf8'));
           if (!check.ok) {
             for (const msg of check.errors) {
-              diagnostics.push({ severity: 'error', file: rel, message: msg });
+              pushDiag({ severity: 'error', file: rel, message: msg });
             }
           }
         } catch (err) {
-          diagnostics.push({ severity: 'error', file: rel, message: err instanceof Error ? err.message : String(err) });
+          pushDiag({ severity: 'error', file: rel, message: err instanceof Error ? err.message : String(err) });
         }
       }
       return {
@@ -2103,7 +2415,7 @@ export function createNatlangDomainArchitect(
           ...new Set([
             ...bundle.mountedNames,
             ...candidateMatched.map((m) => m.pkg.id),
-            ...(req.pkg ? [req.pkg] : []),
+            ...(pkgName ? [pkgName] : []),
           ]),
         ];
         const allEntries = memory.listLessons();

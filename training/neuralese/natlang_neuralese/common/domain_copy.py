@@ -11,11 +11,11 @@ It also provides two anti-burn-in mechanisms shared across Online RL and
 ``natlang evolve``:
   1. **Structured Externalization Dropout** (group-level deterministic so all
      attempts in a GRPO group compete fairly on the exact same masked view):
-       - ``full`` (50%): full codebase + Layer-1 KB + differentiable adapters/HKB
-       - ``partial`` (20%): drop ~40% of packages and ~40% of KB entries
-       - ``channel_codebase_only`` (8%): keep packages + adapters, empty Layer-1 KB
-       - ``channel_kb_only`` (7%): keep Layer-1 KB + HKB, remove packages
-       - ``cold_start`` (15%): clean empty domain (0 packages, 0 KB, 0 adapters)
+       - ``full`` (85%): full codebase + Layer-1 KB + differentiable adapters/HKB
+       - ``partial`` (7%): drop ~40% of packages and ~40% of KB entries
+       - ``channel_codebase_only`` (2%): keep packages + adapters, empty Layer-1 KB
+       - ``channel_kb_only`` (2%): keep Layer-1 KB + HKB, remove packages
+       - ``cold_start`` (4%): clean empty domain (0 packages, 0 KB, 0 adapters)
   2. **Parallel Independently-Evolving Codebases ("Tri-Arena")**:
      Maintain multiple independent living codebases (e.g. ``alpha``, ``beta``,
      ``gamma``) per domain, partition single-epoch task streams round-robin
@@ -48,10 +48,10 @@ DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
 
 # Cumulative probability schedule for group-level structured externalization dropout.
 DROPOUT_SCHEDULE: tuple[tuple[str, float], ...] = (
-    ('full', 0.50),
-    ('partial', 0.70),
-    ('channel_codebase_only', 0.78),
-    ('channel_kb_only', 0.85),
+    ('full', 0.85),
+    ('partial', 0.92),
+    ('channel_codebase_only', 0.94),
+    ('channel_kb_only', 0.96),
     ('cold_start', 1.00),
 )
 

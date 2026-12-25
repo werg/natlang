@@ -41,17 +41,19 @@ def role_bans(roles):
 
 
 def reads_in_context(block, *, marked=lambda: False):
-    """The `in-context-text` rule shared by every Python engine (`Engine.reads_in_context`): an exact state (the caller
-    checks) with no adapter binding and no derivation whose header says it is the plain forward of its own tokens
-    (`producer_kind` 'text' or 'span'), or, for a header without the field, a text write this store marked
-    (``marked()``). Opt-outs: NATLANG_NEURALESE_TEXT_IN_CONTEXT=0 (text writes), NATLANG_NEURALESE_SPAN_IN_CONTEXT=0
-    (produce spans). A 'capture' (a compaction operator's reply or a note captured in its own context) splices unless
-    NATLANG_NEURALESE_CAPTURE_IN_CONTEXT=1."""
+    """True latent Neuralese state splicing by default (`NATLANG_NEURALESE_SPAN_IN_CONTEXT=0`).
+
+    - `'span'` (typed `Neuralese<T>` values and produce spans): splices latent KV/conv state by default!
+      Set `NATLANG_NEURALESE_SPAN_IN_CONTEXT=1` strictly as an opt-in debugging override to read inline tokens.
+    - `'capture'` (a compaction operator's reply or a note captured in its own context): splices unless
+      `NATLANG_NEURALESE_CAPTURE_IN_CONTEXT=1`.
+    - `'text'` (legacy context-free position-0 text writes, or legacy unmarked writes tracked by `marked()`):
+      splices with `NATLANG_NEURALESE_TEXT_IN_CONTEXT=0`."""
     if getattr(block, 'adapter_binding', None) is not None or getattr(block, 'derivation', None) is not None:
         return False
     kind = getattr(block, 'producer_kind', None)
     if kind == 'span':
-        return os.environ.get('NATLANG_NEURALESE_SPAN_IN_CONTEXT', '1') != '0'
+        return os.environ.get('NATLANG_NEURALESE_SPAN_IN_CONTEXT', '0') == '1'
     if kind == 'capture':
         return os.environ.get('NATLANG_NEURALESE_CAPTURE_IN_CONTEXT', '0') == '1'
     if os.environ.get('NATLANG_NEURALESE_TEXT_IN_CONTEXT', '1') == '0':
@@ -147,6 +149,8 @@ class GenerationRequest:
     images: list | None = None
     # Optional session / invocation identifier for Tier-1 incremental append-only token rendering.
     session_id: str | None = None
+    # Optional per-request Position-Memory bool override (`x_natlang_position_memory`; None: use server default).
+    position_memory: bool | None = None
 
 
 # The chat-template switches a request may set; any other refuses the request (it would otherwise be ignored).
@@ -234,6 +238,8 @@ class Sequence:
     # Live Position-Memory retrieval telemetry accumulated across prefill and decode steps of this call.
     position_memory_hits: int = 0
     position_memory_tokens: int = 0
+    position_memory_token_reads: int = 0
+    memory_read_session: object = None
 
 
 def select_search_start(reply_ids, think_close) -> int:
@@ -369,14 +375,14 @@ class Engine:
                 # replies served unconstrained because the tool grammar refused their templated opening
                 'natlang_tool_grammar_refused_openings_total': getattr(self, 'tool_grammar_refused_openings', 0),
                 **(self.prefix_cache.metrics() if self.prefix_cache is not None else {})}
-        pm = getattr(self, 'position_memory', None)
-        if pm is not None:
-            pm_health = pm.health_payload()
+        pm_health = self.position_memory_health()
+        if isinstance(pm_health, dict) and pm_health.get('position_memory_active', True):
             metrics.update({
                 'natlang_position_memory_active': 1,
-                'natlang_position_memory_ffn_lora_active': 1 if pm_health['ffn_lora_active'] else 0,
-                'natlang_position_memory_hits_total': pm_health['position_memory_hits'],
-                'natlang_position_memory_tokens_total': pm_health['position_memory_tokens'],
+                'natlang_position_memory_ffn_lora_active': 1 if pm_health.get('ffn_lora_active') else 0,
+                'natlang_position_memory_hits_total': int(pm_health.get('position_memory_hits', 0) or 0),
+                'natlang_position_memory_tokens_total': int(pm_health.get('position_memory_tokens', 0) or 0),
+                'natlang_position_memory_token_reads_total': int(pm_health.get('memory_token_reads', 0) or 0),
             })
         session_renderer = getattr(self, 'session_renderer', None)
         if session_renderer is not None:
@@ -688,6 +694,40 @@ class Engine:
         self.position_memory = position_memory
         if getattr(self, "shared_model", None) is not None:
             self.shared_model._position_memory = position_memory
+
+    def position_memory_health(self):
+        """Live Position-Memory health payload for `/health`, `/v1/neuralese/info`, and `/metrics`."""
+        pm = getattr(self, "position_memory", None)
+        return pm.health_payload() if pm is not None else None
+
+    def _native_apply_memory_token_reads(self, seq: Sequence, output: dict, *, token_id: int | None = None) -> None:
+        """Run FWEM uncertainty-gated sparse KB memory-token reads live during autoregressive decode."""
+        pm = getattr(self, "position_memory", None)
+        if (
+            pm is None
+            or not getattr(pm, "memory_token_reader_active", False)
+            or seq.request.position_memory is False
+            or seq.native_capture_open
+        ):
+            return
+        h_final = output.get("h_final")
+        if h_final is None or seq.cache is None:
+            return
+        if seq.memory_read_session is None:
+            from .fwem_memory import MemoryReadSessionState
+
+            seq.memory_read_session = MemoryReadSessionState()
+        h_updated, new_cache, n_reads = pm.step_with_memory_reads(
+            self.shared_model,
+            h_final[:, -1:, :],
+            seq.cache,
+            state=seq.memory_read_session,
+            token_id=token_id,
+        )
+        if n_reads > 0:
+            seq.cache = new_cache
+            seq.logits = self._native_logits(h_updated)
+            seq.position_memory_token_reads += int(n_reads)
 
     def attach_session_renderer(self, session_renderer) -> None:
         """Bind (or clear) a Tier-1 ``AppendOnlySessionRenderer`` on this engine."""
@@ -1537,6 +1577,7 @@ class Engine:
                         seq.logits = self._native_logits(output["h_final"])
                         seq.position_memory_hits += int(output.get("position_memory_hits", 0))
                         seq.position_memory_tokens += int(output.get("position_memory_tokens", 0))
+                        self._native_apply_memory_token_reads(seq, output, token_id=value[-1] if value else None)
                 elif kind in ("native_state","native_state_constant"):
                     begin = len(seq.native_rl_prompt)
                     self._native_consume(seq, value['id'] if isinstance(value,dict) else value,stop_gradient=kind=='native_state_constant',
@@ -1863,7 +1904,7 @@ class Engine:
         return blocks
 
     def _native_capture_impl(self, prompt_token_ids, reply_token_ids, *, prompt_segments=None, select=None, value_type=None,
-                             text=None):
+                             text=None, producer_kind: str | None = None):
         if not getattr(self, "native_state_enabled", False):
             raise RequestError("neuralese-native-state-unavailable", "native captures require shared-state serving")
         prompt, imports = self.capture_prompt(prompt_token_ids, prompt_segments)
@@ -1885,9 +1926,8 @@ class Engine:
                 last = at
             opened = native_step(self.shared_model, tensor(prefix[last:]), cache)
             capture = native_step(self.shared_model, tensor(span), opened["cache"], producing=True)
-        # A reply captured in its own context is a 'capture' (spliced when read); a value's text written after its
-        # producing call is a 'span' (read in context).
-        kind = 'capture' if text is None else 'span'
+        # Honor an explicit valid `producer_kind` (`'capture'`, `'span'`, `'text'`) when provided by the caller.
+        kind = producer_kind if producer_kind in ('text', 'span', 'capture') else ('capture' if text is None else 'span')
         if text is None:
             text = self.tokenizer.decode(span, skip_special_tokens=False)
         block, record = self._native_store_capture(span, [capture], text=text, producer_kind=kind)
@@ -1956,13 +1996,18 @@ class Engine:
                              {"kind": "tokens", "token_ids": [int(self.role_tokens.consume_close)]}]
         return segments
 
-    def native_write_text(self, text: str, *, value_type: str | None = None, adapters=None, context=None):
+    def native_write_text(self, text: str, *, value_type: str | None = None, adapters=None, context=None,
+                          producer_kind: str | None = None):
         """A value's text written as a Neuralese state at the end of its producing call (``write_context``): the
         producer's prompt, its reply, then the text as a produce span. The consumer that imports the state receives
         only the span's rows (KV and conv inputs), never the context they attended to. Before 2026-11-25 the text was
         written from position 0 with nothing before it, a state no reader could use (DECISIONS 2026-11-23)."""
-        return self._native_run(lambda: self._native_write_text_impl(text, value_type=value_type, context=context),
-                                adapters)
+        return self._native_run(
+            lambda: self._native_write_text_impl(
+                text, value_type=value_type, context=context, producer_kind=producer_kind
+            ),
+            adapters,
+        )
 
     def _forced_message_plan(self,forced,tools,*,opening,template_kwargs=None):
         """Render an exact assistant response against its actual prompt, forcing text spans through native roles."""
@@ -2143,7 +2188,8 @@ class Engine:
             raise RequestError('forced-message','native teacher text marker does not resolve to one exact token aligned occurrence')
         return plan
 
-    def _native_write_text_impl(self, text: str, *, value_type: str | None = None, context=None):
+    def _native_write_text_impl(self, text: str, *, value_type: str | None = None, context=None,
+                                producer_kind: str | None = None):
         """Force supplied text through this model's producer transform at the end of its producing call and archive the
         state (``native_write_text``)."""
         if not getattr(self, "native_state_enabled", False):
@@ -2151,7 +2197,7 @@ class Engine:
         if not isinstance(text, str):
             raise RequestError("neuralese-native-state-text", "native text writes require text")
         return self.write_in_context(text, context, lambda prompt, segments, reply: self._native_capture_impl(
-            prompt, reply, prompt_segments=segments, text=text, value_type=value_type))
+            prompt, reply, prompt_segments=segments, text=text, value_type=value_type, producer_kind=producer_kind))
 
     def write_in_context(self, text, context, capture):
         """``capture(prompt, segments, reply)`` of a text write at the end of its producing call (``write_context``). A
@@ -2496,6 +2542,8 @@ class Engine:
             seq.cache, seq.logits = output["cache"], self._native_step_logits(output)
             seq.position_memory_hits += int(output.get("position_memory_hits", 0))
             seq.position_memory_tokens += int(output.get("position_memory_tokens", 0))
+            if not producing:
+                self._native_apply_memory_token_reads(seq, output, token_id=token)
             seq.generated_positions += 1
             self._native_decoded_tokens += 1
             self._native_record_input(seq, token, producing=producing, sample_index=sample_index)
@@ -2706,6 +2754,7 @@ class Engine:
                 'position_memory_active': True,
                 'position_memory_hits': int(seq.position_memory_hits),
                 'position_memory_tokens': int(seq.position_memory_tokens),
+                'memory_token_reads': int(seq.position_memory_token_reads),
                 'ffn_lora_active': bool(self.position_memory.ffn_lora_active),
                 'ffn_lora_rank': int(self.position_memory.ffn_lora_rank),
             }

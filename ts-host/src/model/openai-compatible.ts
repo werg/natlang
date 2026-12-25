@@ -1,6 +1,7 @@
 /** Chat completions over HTTP: the shared adapter (chat-completion.ts) with the HTTP transport. */
 import { chatCompletionModelTurn, fetchModel, httpChatTransport, limitedTransport, openAIEndpointRoot, promptLogprobDecider, requestLimit, withoutClientControls, type ChatExchange, type HttpChatOptions,
   type RequestLimit } from './chat-completion.js';
+import { perRequestLora, type RequestLoraAdapter } from './lora-scales.js';
 import type { ModelTurnRequest } from '../protocol/model.js';
 import type { Scheduler } from './scheduler.js';
 import { coalescingScorer, concurrentScoreMany, explicitBatchScoreMany } from './scoring.js';
@@ -32,7 +33,9 @@ export type OpenAICompatibleOptions = HttpChatOptions & {
    * Extra request fields selecting the current call's tuned weights (llama.cpp's per-request `lora` scales). Read in
    * the calling invocation's context, before any queueing or coalescing, so each request carries its own stack.
    */
-  tunedRequest?: () => Record<string, unknown> | undefined;
+  tunedRequest?: (adapters?: readonly RequestLoraAdapter[]) => Record<string, unknown> | undefined;
+  /** Loaded llama.cpp LoRA adapter index (artifact ID -> slot index) for per-request `request.adapters` mapping. */
+  loraIndex?: ReadonlyMap<string, number> | (() => ReadonlyMap<string, number>);
   /**
    * Native state spans the server has loaded by ID (the llama.cpp fork's `--native-state`, e.g. tuned soft
    * instructions). Message text holding a state's sentinel is sent as content parts with `{type: "native_state", id}`;
@@ -66,7 +69,7 @@ const isScheduler = (value: unknown): value is Scheduler => typeof (value as Sch
  * the server how many tokens the model's context holds (undefined when the server does not say).
  */
 export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
-  const { toolAliases, request, onExchange, onRequestStart, concurrency, scoreEndpoint, scoreCoalesceMs, scoreAll, tunedRequest, nativeStates,
+  const { toolAliases, request, onExchange, onRequestStart, concurrency, scoreEndpoint, scoreCoalesceMs, scoreAll, tunedRequest, loraIndex, nativeStates,
     continuesReplies, images, ...http } = options;
   // A bare number keeps its plain FIFO limit; a scheduler adds priority, adjacency and batch records.
   const scheduler = isScheduler(concurrency) ? concurrency : undefined;
@@ -94,8 +97,14 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
     const loaded = nativeStates?.();
     return Array.isArray(item.messages) ? { ...item, messages: nativeStateMessages(item.messages, loaded ?? new Set()) } : item;
   };
-  const prepareDecision = <T extends { messages?: unknown }>(item: T): T => {
-    const tuned = tunedRequest?.();
+  const resolveTuned = (adapters?: readonly RequestLoraAdapter[]) => {
+    if (tunedRequest) return tunedRequest(adapters);
+    if (!loraIndex) return undefined;
+    const idx = typeof loraIndex === 'function' ? loraIndex() : loraIndex;
+    return perRequestLora(idx, 'the model server', adapters);
+  };
+  const prepareDecision = <T extends { messages?: unknown; adapters?: readonly RequestLoraAdapter[] }>(item: T): T => {
+    const tuned = resolveTuned(item.adapters);
     const states = withStates(item);
     return tuned ? Object.assign({ ...states }, { [TUNED]: tuned }) : states;
   };
@@ -105,12 +114,16 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
       coalesced.scoreMany!(items.map(prepareDecision), signal) });
   const turns = transport(http);
   const tunedTurns: typeof turns = (body, signal, meta) => {
-    const tuned = tunedRequest?.();
+    const hasBodyLora = body.lora !== undefined;
+    const rawAdapters = Array.isArray(body.x_natlang_adapters)
+      ? (body.x_natlang_adapters as RequestLoraAdapter[])
+      : undefined;
+    const tuned = hasBodyLora ? undefined : resolveTuned(rawAdapters);
     const states = withStates(body as { messages?: unknown }) as typeof body;
     return turns(tuned ? { ...states, ...tuned } : states, signal, meta);
   };
   const localRlCapture = /^https?:\/\/(127\.0\.0\.1|localhost|100\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?\b/i.test(http.endpoint ?? '');
-  return Object.assign(chatCompletionModelTurn(tunedTurns, { toolAliases, request, onExchange, onRequestStart, continuesReplies, ...(localRlCapture ? { rlCapture: true } : {}) }),
+  return Object.assign(chatCompletionModelTurn(tunedTurns, { toolAliases, request, onExchange, onRequestStart, continuesReplies, ...(loraIndex ? { loraIndex } : {}), ...(localRlCapture ? { rlCapture: true } : {}) }),
     { model: http.model, decide, contextWindow: () => window ??= serverContextWindow(http), ...(continuesReplies ? { continuesReplies: true as const } : {}),
       ...(images !== false ? { images: true as const } : {}) });
 }

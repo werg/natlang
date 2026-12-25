@@ -1,6 +1,6 @@
 {
   "schema": "natlang.package/v2",
-  "name": "knowledg-sys-invoice-math",
+  "name": "sys-invoice-math",
   "version": "0.1.0",
   "description": "Deterministic invoice math and 3-way match helpers",
   "include": [

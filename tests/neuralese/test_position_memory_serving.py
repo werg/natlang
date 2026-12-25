@@ -235,7 +235,7 @@ def test_position_memory_native_step_batch_and_http_health_end_to_end(tmp_path: 
             pm_active.close()
 
 
-def test_sglang_hybrid_routes_explicitly_and_cli_passthroughs(tmp_path: Path) -> None:
+def test_sglang_hybrid_routes_explicitly_and_cli_passthroughs(tmp_path: Path, monkeypatch) -> None:
     """Verify SglangEngine never silently drops position_memory, and CLI scripts wire flags cleanly."""
     import evolve_seesaw_driver
     import launch_evolve_local_adapted
@@ -267,7 +267,8 @@ def test_sglang_hybrid_routes_explicitly_and_cli_passthroughs(tmp_path: Path) ->
     assert parsed.position_memory_dir == tmp_path / "posmem"
     assert parsed.position_memory_top_k == 8
 
-    # 3. launch_evolve_local_adapted passes --position-memory-dir and defaults --engine auto -> native.
+    # 3. launch_evolve_local_adapted passes --position-memory-dir and keeps --engine sglang when the
+    #    SGLang fork supports GPU Position-Memory, falling back to --engine native on older forks.
     base_args = SimpleNamespace(
         checkpoint=tmp_path / "ckpt.pt",
         checkpoint_sha256="deadbeef",
@@ -288,11 +289,17 @@ def test_sglang_hybrid_routes_explicitly_and_cli_passthroughs(tmp_path: Path) ->
         position_memory_threshold=0.4,
         engine="auto",
     )
+    monkeypatch.setattr(launch_evolve_local_adapted, "_sglang_fork_supports_position_memory", lambda: True)
+    actor_cmd_gpu = launch_evolve_local_adapted.build_actor_command(base_args, tmp_path / "store")
+    assert "--engine" in actor_cmd_gpu and actor_cmd_gpu[actor_cmd_gpu.index("--engine") + 1] == "sglang"
+    assert "--position-memory-dir" in actor_cmd_gpu and str(tmp_path / "posmem") in actor_cmd_gpu
+    assert "--position-memory-scope" in actor_cmd_gpu and "agentic" in actor_cmd_gpu
+    assert "--position-memory-threshold" in actor_cmd_gpu and "0.4" in actor_cmd_gpu
+
+    monkeypatch.setattr(launch_evolve_local_adapted, "_sglang_fork_supports_position_memory", lambda: False)
     actor_cmd = launch_evolve_local_adapted.build_actor_command(base_args, tmp_path / "store")
     assert "--engine" in actor_cmd and actor_cmd[actor_cmd.index("--engine") + 1] == "native"
     assert "--position-memory-dir" in actor_cmd and str(tmp_path / "posmem") in actor_cmd
-    assert "--position-memory-scope" in actor_cmd and "agentic" in actor_cmd
-    assert "--position-memory-threshold" in actor_cmd and "0.4" in actor_cmd
 
     # Without --position-memory-dir, --engine auto keeps sglang.
     base_args_no_pm = SimpleNamespace(**{**vars(base_args), "position_memory_dir": None})

@@ -33,7 +33,12 @@ export function verifyResponse(draft: string, constraints: {
     if (!text.toLowerCase().includes(w.toLowerCase())) errors.push("missing required word: " + w);
   }
   if (constraints.forbiddenWords) for (const w of constraints.forbiddenWords) {
-    if (text.toLowerCase().includes(w.toLowerCase())) errors.push("forbidden word present: " + w);
+    const trimmed = w.trim();
+    if (!trimmed) continue;
+    const esc = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const left = /^\w/.test(trimmed) ? "\\b" : "(?:^|\\s)";
+    const right = /\w$/.test(trimmed) ? "\\b" : "(?:$|\\s)";
+    if (new RegExp(left + esc + right, "i").test(text)) errors.push("forbidden word present: " + w);
   }
   if (constraints.minWords !== undefined) {
     const wc = text.trim().split(/\s+/).filter(Boolean).length;
@@ -78,18 +83,22 @@ export function verifyResponse(draft: string, constraints: {
     const first = words[0] ? words[0].replace(/[^A-Za-z0-9]/g, "").toLowerCase() : "";
     if (first !== constraints.firstWord.toLowerCase()) errors.push("response must start with: " + constraints.firstWord);
   }
+  const splitParagraphs = (raw: string, divider?: string): string[] => {
+    if (divider) {
+      const esc = divider.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return raw.split(new RegExp("\\n\\s*" + esc + "\\s*\\n")).map(s => s.trim()).filter(Boolean);
+    }
+    return raw.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
+  };
   if (constraints.paragraphs !== undefined) {
-    if (constraints.paragraphDivider) {
-      const esc = constraints.paragraphDivider.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const paras = text.split(new RegExp("\\n\\s*" + esc + "\\s*\\n")).map(s => s.trim()).filter(Boolean);
-      if (paras.length !== constraints.paragraphs) errors.push("need exactly " + constraints.paragraphs + " paragraphs (separated by " + constraints.paragraphDivider + "), got " + paras.length);
-    } else {
-      const paras = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
-      if (paras.length !== constraints.paragraphs) errors.push("need exactly " + constraints.paragraphs + " paragraphs (blank-line separated), got " + paras.length);
+    const paras = splitParagraphs(text, constraints.paragraphDivider);
+    if (paras.length !== constraints.paragraphs) {
+      const sepLabel = constraints.paragraphDivider ? "separated by " + constraints.paragraphDivider : "blank-line separated";
+      errors.push("need exactly " + constraints.paragraphs + " paragraphs (" + sepLabel + "), got " + paras.length);
     }
   }
   if (constraints.paragraphStartWord !== undefined) {
-    const paras = text.split(/\n\s*\n/).map(s => s.trim()).filter(Boolean);
+    const paras = splitParagraphs(text, constraints.paragraphDivider);
     const p = paras[constraints.paragraphStartWord.index - 1];
     const first = p ? (p.split(/\s+/).filter(Boolean)[0] || "").replace(/[^A-Za-z0-9]/g, "").toLowerCase() : "";
     if (first !== constraints.paragraphStartWord.word.toLowerCase()) errors.push("paragraph " + constraints.paragraphStartWord.index + " must start with: " + constraints.paragraphStartWord.word);

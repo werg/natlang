@@ -907,10 +907,12 @@ def test_tinker_rl_loop_proxy_piggyback_topk_capture_and_fallback(tmp_path: Path
         assert len(legacy_turns) == 1
         assert 'topk_sample_logprobs' not in legacy_turns[0]
 
-    # Verify CLI default-on and --no-capture-topk-logprobs opt-out.
+    # Verify CLI default-off (avoids unused localhost JSON overhead) and --capture-topk-logprobs opt-in.
     args_default = tinker_rl_loop.parse_args(['--work', str(tmp_path)])
-    assert args_default.capture_topk_logprobs is True
+    assert args_default.capture_topk_logprobs is False
     assert args_default.topk_sample_logprobs == 16
+    args_on = tinker_rl_loop.parse_args(['--work', str(tmp_path), '--capture-topk-logprobs'])
+    assert args_on.capture_topk_logprobs is True
     args_off = tinker_rl_loop.parse_args(['--work', str(tmp_path), '--no-capture-topk-logprobs'])
     assert args_off.capture_topk_logprobs is False
 

@@ -92,6 +92,7 @@ from tinker_natlang import (  # noqa: E402
     build_grpo_datums,
     check_rl_think_weight,
     close_tinker_client,
+    get_datum_kl_scale,
     iter_jsonl_rows,
     load_held_exclusions,
     row_is_held,
@@ -1130,25 +1131,29 @@ def apply_reference_kl_to_grpo_datums(
     kl_coef: float = DEFAULT_KL_COEF,
     kl_clip: float = DEFAULT_KL_LOG_RATIO_CLIP,
     timeout_s: float = 90.0,
+    datum_scales: Sequence[float] | None = None,
     tinker_mod: Any | None = None,
 ) -> dict[str, Any]:
-    """Apply exact per-token reverse-KL regularization against a frozen reference policy.
+    """Apply variance-reduced, scale-matched reverse-KL regularization against a frozen reference policy.
 
     Uses Tinker's prefix-cached ``ref_client.compute_logprobs(..., prompt_logprobs_last_n=last_n)``
     to score only completion tokens on each datum concurrently, then shapes each active completion
-    token's advantage via ``adv_t <- adv_t - kl_coef * clamp(log pi_old(y_t) - log pi_ref(y_t), -kl_clip, kl_clip)``.
-    Returns diagnostic KL telemetry (including non-negative Schulman k3 KL) without mutating
-    non-completion tokens.
+    token's advantage via the zero-mean Schulman k3-gradient-equivalent estimator
+    ``adv_t <- adv_t + kl_coef * datum_scale * clamp(exp(log pi_ref(y_t) - log pi_old(y_t)) - 1, -kl_clip, kl_clip)``,
+    where ``datum_scale = ep_unit_scale * g_scale`` keeps the KL-to-RL ratio invariant across episode
+    and group lengths. Returns diagnostic KL telemetry without mutating non-completion tokens.
     """
     beta = float(kl_coef)
     clip = max(0.1, float(kl_clip))
     stats: dict[str, Any] = {
         'kl_coef': beta,
+        'kl_estimator': 'k3_grad',
         'kl_tokens_scored': 0,
         'kl_datums_scored': 0,
         'kl_datums_failed': 0,
         'mean_kl_to_ref': 0.0,
         'mean_log_ratio_to_ref': 0.0,
+        'mean_kl_scale': 1.0,
     }
     if beta <= 0.0 or ref_client is None or not datums:
         return stats
@@ -1157,8 +1162,8 @@ def apply_reference_kl_to_grpo_datums(
 
     import torch
 
-    pending: list[tuple[Any, list[int], list[float], list[float], Any]] = []
-    for datum in datums:
+    pending: list[tuple[Any, list[int], list[float], list[float], float, Any]] = []
+    for d_idx, datum in enumerate(datums):
         lf = getattr(datum, 'loss_fn_inputs', None)
         if not isinstance(lf, dict):
             continue
@@ -1180,6 +1185,12 @@ def apply_reference_kl_to_grpo_datums(
         ]
         if not active:
             continue
+        if datum_scales is not None and d_idx < len(datum_scales):
+            d_scale = float(datum_scales[d_idx])
+        else:
+            d_scale = get_datum_kl_scale(datum, default=1.0)
+        if not math.isfinite(d_scale) or d_scale <= 0.0:
+            d_scale = 1.0
         full_ids = input_ids + [int(target_ids[-1])]
         first_j = active[0]
         last_n = len(target_ids) - first_j
@@ -1190,14 +1201,15 @@ def apply_reference_kl_to_grpo_datums(
                 tinker_mod.ModelInput.from_ints(full_ids),
                 prompt_logprobs_last_n=last_n,
             )
-            pending.append((datum, active, samp_lps, advs, fut))
+            pending.append((datum, active, samp_lps, advs, d_scale, fut))
         except Exception:
             stats['kl_datums_failed'] += 1
 
     sum_k3_kl = 0.0
     sum_log_ratio = 0.0
+    sum_scale = 0.0
     total_scored = 0
-    for datum, active, samp_lps, advs, fut in pending:
+    for datum, active, samp_lps, advs, d_scale, fut in pending:
         try:
             ref_lps = await_tinker_future(fut, timeout_s=float(timeout_s), op_name='kl_ref_compute_logprobs')
         except Exception:
@@ -1216,11 +1228,15 @@ def apply_reference_kl_to_grpo_datums(
             if not math.isfinite(rlp_f):
                 continue
             diff = float(samp_lps[j]) - rlp_f
-            clipped = max(-clip, min(clip, diff))
-            new_advs[j] = float(new_advs[j]) - beta * clipped
-            neg_diff = max(-10.0, min(10.0, -diff))
+            neg_diff_raw = rlp_f - float(samp_lps[j])
+            # Zero-mean Schulman k3-gradient-equivalent shaping: E_{y~pi_old}[exp(log_ref - log_old) - 1] = 0,
+            # clamped safely to [-clip, clip] and scaled by the datum's RL token weight (ep_unit_scale * g_scale).
+            k3_adv_delta = max(-clip, min(clip, math.exp(max(-20.0, min(20.0, neg_diff_raw))) - 1.0))
+            new_advs[j] = float(new_advs[j]) + beta * d_scale * k3_adv_delta
+            neg_diff = max(-10.0, min(10.0, neg_diff_raw))
             sum_k3_kl += max(0.0, math.exp(neg_diff) - neg_diff - 1.0)
             sum_log_ratio += diff
+            sum_scale += d_scale
             scored_here += 1
         if scored_here > 0:
             orig_adv = datum.loss_fn_inputs['advantages']
@@ -1237,6 +1253,7 @@ def apply_reference_kl_to_grpo_datums(
     if total_scored > 0:
         stats['mean_kl_to_ref'] = round(sum_k3_kl / float(total_scored), 5)
         stats['mean_log_ratio_to_ref'] = round(sum_log_ratio / float(total_scored), 5)
+        stats['mean_kl_scale'] = round(sum_scale / float(total_scored), 5)
     return stats
 
 
@@ -1458,7 +1475,7 @@ class TinkerSamplingProxy:
         intercept_scoring_probes: bool = True,
         score_decisions: bool = True,
         score_prompt_logprobs: bool = False,
-        capture_topk_logprobs: int = DEFAULT_TOPK_SAMPLE_LOGPROBS,
+        capture_topk_logprobs: int = 0,
         record_captures: bool = True,
         refresh_client_fn: Callable[[], Any] | None = None,
         refresh_after_consecutive_timeouts: int = 2,
@@ -2174,6 +2191,11 @@ class TinkerSamplingProxy:
         }
         if packed_topk_sample is not None:
             turn_rec['topk_sample_logprobs'] = packed_topk_sample
+        req_phase = str(body.get('x_natlang_phase') or '').strip().lower()
+        if not req_phase and _is_evolve_architect_system_message(messages):
+            req_phase = 'architect'
+        if req_phase:
+            turn_rec['phase'] = req_phase
         if inject_hindsight:
             turn_rec['privileged_hindsight_injected'] = True
             _, student_prompt_ids, _ = render_oai_request_to_inkling(student_messages, tools, self.renderer)
@@ -3057,16 +3079,14 @@ def _should_inject_privileged_hindsight(
 ) -> bool:
     """Return True iff this request is an explicitly privileged teacher/retry turn eligible for hindsight hints.
 
-    On-policy ``evolve_architect`` Architect calls are NEVER auto-flagged as privileged so architect turns
+    On-policy ``evolve_architect`` Architect and Retry Executor calls (``x_natlang_phase`` in
+    ``('architect', 'retry_executor')``) are NEVER auto-flagged as privileged so architect and retry turns
     always remain trainable in GRPO even after the hindsight hint bank fills.
     """
     _ = messages
     jolt_role = str(body.get('jolt_role') or '').strip().lower()
     if jolt_role == 'student':
         return False
-    phase = str(body.get('x_natlang_phase') or '').strip().lower()
-    if phase in ('architect', 'retry_executor'):
-        return True
     if jolt_role in ('teacher', 'architect'):
         return True
     if bool(body.get('is_retry')) or bool(body.get('hindsight_privileged')):
@@ -3358,6 +3378,49 @@ class WeaknessReplayTracker:
             recorded += 1
         return recorded
 
+    @staticmethod
+    def _frontier_band_score(
+        fail_rate: float,
+        attempts: int,
+        *,
+        min_saturated_attempts: int = 4,
+    ) -> float:
+        """Score a family by Bernoulli GRPO learning-frontier variance ``4 * p * (1 - p)``.
+
+        Peaks at ``fail_rate == 0.5`` (high across ``[0.25, 0.75]``), zeroes solved ``>90%``-pass
+        families, and sharply downweights saturated ``<10%``-pass families once ``attempts >= 4``
+        so replay focuses compute on spread-producing frontier families rather than hammering 0%-pass pools.
+        """
+        f = max(0.0, min(1.0, float(fail_rate)))
+        p = 1.0 - f
+        if p > 0.90:
+            return 0.0
+        if p < 0.10:
+            return 0.05 if int(attempts) >= int(min_saturated_attempts) else 0.20
+        return 4.0 * f * p
+
+    def frontier_families(self, *, min_attempts: int = 1) -> dict[str, float]:
+        """Return families ranked by frontier-band score (peaking at ``fail_rate in [0.25, 0.75]``)."""
+        scored: dict[str, float] = {}
+        for fam, hist in self.family_outcomes.items():
+            if len(hist) < int(min_attempts):
+                continue
+            fail_rate = sum(1 for ok in hist if not ok) / float(len(hist))
+            fscore = self._frontier_band_score(fail_rate, len(hist))
+            if fscore > 0.0:
+                scored[fam] = fscore
+        return dict(sorted(scored.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    def family_saturation_weight(self, family: str, *, min_attempts: int = 4) -> float:
+        """Return a draw-retention weight in ``(0, 1]`` downweighting ``<10%``-pass and ``>90%``-pass families."""
+        hist = self.family_outcomes.get(str(family or ''))
+        if not hist or len(hist) < int(min_attempts):
+            return 1.0
+        pass_rate = sum(1 for ok in hist if ok) / float(len(hist))
+        if pass_rate < 0.10 or pass_rate > 0.90:
+            return 0.15
+        return 1.0
+
     def weak_families(self, *, min_fail_rate: float = 0.5, min_attempts: int = 1) -> dict[str, float]:
         weak: dict[str, float] = {}
         for fam, hist in self.family_outcomes.items():
@@ -3379,7 +3442,7 @@ class WeaknessReplayTracker:
         return modes
 
     def has_weaknesses(self) -> bool:
-        return bool(self.weak_families() or self.weak_modes())
+        return bool(self.frontier_families() or self.weak_modes())
 
     def select_weakness_candidate(
         self,
@@ -3391,9 +3454,9 @@ class WeaknessReplayTracker:
         cap: int | None = None,
         rng: random.Random | None = None,
     ) -> tuple[int, dict[str, Any]] | None:
-        weak_fams = self.weak_families()
+        frontier_fams = self.frontier_families()
         weak_ms = self.weak_modes()
-        if not weak_fams and not weak_ms:
+        if not frontier_fams and not weak_ms:
             return None
         btwr = _btwr_module()
         eff_excl = self.excluded | excluded
@@ -3407,18 +3470,19 @@ class WeaknessReplayTracker:
             if cap is not None and v_cnt >= int(cap):
                 continue
             fam = _extract_task_family(row, fallback=str(btwr.get_episode_family(row) or 'unknown')) or 'unknown'
+            sat_w = self.family_saturation_weight(fam)
             score = 0.0
-            if fam in weak_fams:
-                score += 2.0 * weak_fams[fam]
+            if fam in frontier_fams:
+                score += 2.0 * frontier_fams[fam]
             if btwr.BUCKET_B in weak_ms and (btwr.CODEBASE_TOKEN_RE.search(fam) or btwr.CODEBASE_TOKEN_RE.search(tkey)):
-                score += 1.0
+                score += 1.0 * sat_w
             if btwr.BUCKET_C in weak_ms and (btwr.MULTISTAGE_NAME_RE.search(fam) or btwr.MULTISTAGE_NAME_RE.search(tkey)):
-                score += 1.0
+                score += 1.0 * sat_w
             if score <= 0.0:
                 continue
             # Prefer verified sibling tasks (distinct from the exact failed task_id) and lower visit counts.
             if tkey not in failed_set:
-                score += 0.35
+                score += 0.35 * sat_w
             score /= (1.0 + 0.5 * v_cnt)
             scored.append((score, idx, row))
         if not scored:
@@ -3809,6 +3873,48 @@ class RubricBatchScheduler:
                 return row
         return None
 
+    def _maybe_downweight_saturated_family(
+        self,
+        kind: str,
+        picked: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Downweight draws from saturated (<10%-pass or >90%-pass) families when non-saturated tasks exist."""
+        if not self.weakness_replay or kind not in CURRICULUM_V2_BUCKETS:
+            return picked
+        fam = _extract_task_family(picked, fallback=kind) or kind
+        sat_w = self.weakness_tracker.family_saturation_weight(fam)
+        if sat_w >= 0.5 or self.rng.random() < sat_w:
+            return picked
+        pool = self.buckets.get(kind) or []
+        cap = self.bucket_max_epochs.get(kind)
+        visits = self.task_visits.setdefault(kind, {})
+        picked_key = str(picked.get('id') or picked.get('task_id') or '')
+        alternatives: list[tuple[float, int, dict[str, Any]]] = []
+        for idx, row in enumerate(pool):
+            tkey = self._task_key(kind, idx, row)
+            if tkey == picked_key or self.is_task_retired(tkey):
+                continue
+            if cap is not None and visits.get(tkey, 0) >= cap:
+                continue
+            rfam = _extract_task_family(row, fallback=kind) or kind
+            rw = self.weakness_tracker.family_saturation_weight(rfam)
+            if rw >= 0.5:
+                v_cnt = visits.get(tkey, 0)
+                alternatives.append((rw / (1.0 + 0.5 * v_cnt), idx, row))
+        if not alternatives:
+            return picked
+        # Refund the visit on the skipped saturated-family task and consume on the frontier alternative.
+        if cap is not None and picked_key and visits.get(picked_key, 0) > 0:
+            visits[picked_key] = visits[picked_key] - 1
+        alternatives.sort(key=lambda item: (-item[0], item[1]))
+        top_band = alternatives[: min(8, len(alternatives))]
+        chosen = self.rng.choice(top_band) if len(top_band) > 1 else top_band[0]
+        if self._consume_task_visit(kind, chosen[2]):
+            return chosen[2]
+        if cap is not None and picked_key:
+            visits[picked_key] = visits.get(picked_key, 0) + 1
+        return picked
+
     def _draw_from_bucket(self, kind: str) -> dict[str, Any] | None:
         pool = self.buckets.get(kind) or []
         if not pool:
@@ -3816,7 +3922,7 @@ class RubricBatchScheduler:
         cap = self.bucket_max_epochs.get(kind)
         visits = self.task_visits.setdefault(kind, {})
 
-        # Targeted weakness replay (Item 4): prioritize verified sibling tasks in weak families/failure modes.
+        # Targeted weakness replay (Item 4): prioritize frontier-band sibling tasks (peaking at 25-75% fail rate).
         if (
             self.weakness_replay
             and self.weakness_replay_share > 0.0
@@ -3847,7 +3953,7 @@ class RubricBatchScheduler:
         if self.curriculum_v2 and kind in CURRICULUM_V2_BUCKETS:
             picked = self._draw_from_bucket_curriculum_v2(kind)
             if picked is not None:
-                return picked
+                return self._maybe_downweight_saturated_family(kind, picked)
 
         # Legacy sequential cursor draw (used when --no-curriculum-v2 or non-curriculum buckets).
         n = len(pool)
@@ -3862,7 +3968,7 @@ class RubricBatchScheduler:
                 if cap is not None:
                     visits[tkey] = visits.get(tkey, 0) + 1
                 self.cursors[kind] = (idx + 1) % n
-                return row
+                return self._maybe_downweight_saturated_family(kind, row)
         return None
 
     def _consume_task_visit(self, kind: str, row: Mapping[str, Any]) -> bool:
@@ -5060,9 +5166,14 @@ def extract_evolve_exact_id_turns(
                 rec_item['prompt_token_ids'] = eff_rec_p_ids
             if c_ids:
                 rec_item['completion_token_ids'] = c_ids
+            raw_phase = str(t.get('x_natlang_phase') or '').strip().lower()
+            if not raw_phase and _is_evolve_architect_system_message(raw_prompt_msgs):
+                raw_phase = 'architect'
+            if raw_phase:
+                rec_item['phase'] = raw_phase
             rec_turns.append(rec_item)
             if p_ids and c_ids and lps is not None and not has_privileged:
-                exact_turns.append({
+                ex_item: dict[str, Any] = {
                     'turn_index': idx,
                     'invocation_id': inv_id,
                     'invocation_role': inv_role,
@@ -5070,7 +5181,10 @@ def extract_evolve_exact_id_turns(
                     'completion_ids': c_ids,
                     'sampling_logprobs': lps,
                     'truncated': truncated,
-                })
+                }
+                if raw_phase:
+                    ex_item['phase'] = raw_phase
+                exact_turns.append(ex_item)
 
     if not exact_turns and proxy_turns:
         for idx, pt in enumerate(proxy_turns):
@@ -5087,7 +5201,10 @@ def extract_evolve_exact_id_turns(
                 and isinstance(lps, list) and len(lps) == len(c_ids)
                 and all(math.isfinite(float(x)) for x in lps)
             ):
-                exact_turns.append({
+                pt_phase = str(pt.get('phase') or pt.get('x_natlang_phase') or '').strip().lower()
+                if not pt_phase and _is_evolve_architect_system_message(list(pt.get('messages') or ())):
+                    pt_phase = 'architect'
+                ex_item = {
                     'turn_index': int(pt.get('turn_index', idx)),
                     'invocation_id': str(pt.get('invocation_id') or f'proxy_{idx}'),
                     'invocation_role': str(pt.get('invocation_role') or 'root'),
@@ -5095,7 +5212,10 @@ def extract_evolve_exact_id_turns(
                     'completion_ids': [int(x) for x in c_ids],
                     'sampling_logprobs': [float(x) for x in lps],
                     'truncated': bool(pt.get('truncated')),
-                })
+                }
+                if pt_phase:
+                    ex_item['phase'] = pt_phase
+                exact_turns.append(ex_item)
 
     if not rec_turns and proxy_turns:
         for idx, pt in enumerate(proxy_turns):
@@ -5114,6 +5234,9 @@ def extract_evolve_exact_id_turns(
             )
             eff_rec_p_ids = student_p_ids if student_p_ids else ([int(x) for x in p_ids] if (p_ids and not has_privileged) else None)
             c_ids = pt.get('completion_ids') or []
+            pt_phase = str(pt.get('phase') or pt.get('x_natlang_phase') or '').strip().lower()
+            if not pt_phase and _is_evolve_architect_system_message(raw_msgs):
+                pt_phase = 'architect'
             rec_item = {
                 'turn_index': int(pt.get('turn_index', idx)),
                 'invocation_id': str(pt.get('invocation_id') or f'proxy_{idx}'),
@@ -5127,6 +5250,8 @@ def extract_evolve_exact_id_turns(
                 'actor_role': str(pt.get('actor_role') or 'inkling'),
                 'truncated': bool(pt.get('truncated')),
             }
+            if pt_phase:
+                rec_item['phase'] = pt_phase
             if student_p_ids:
                 rec_item['student_prompt_ids'] = student_p_ids
             if eff_rec_p_ids:
@@ -5424,8 +5549,9 @@ def run_evolve_swe_group(
         sp['id'] = tid_val
         sp['domain'] = str(sp.get('domain') or domain_src.name or 'software-engineering')
         sp['split'] = 'train'
-        sp.setdefault('sandbox', 'docker')
-        sp['dockerImage'] = str(evolve_image)
+        sp.setdefault('sandbox', 'docker' if evolve_image else 'git')
+        if str(sp.get('sandbox') or '').strip().lower() == 'docker' or not sp.get('dockerImage'):
+            sp['dockerImage'] = str(evolve_image)
         if not sp.get('sourceGroup'):
             sp['sourceGroup'] = str(
                 (sgs_val[0] if isinstance(sgs_val, Sequence) and not isinstance(sgs_val, (str, bytes)) and sgs_val else None)
@@ -5522,6 +5648,9 @@ def run_evolve_swe_group(
             'NATLANG_DECISION_HEAD': '0',
             'NATLANG_ESCALATION_EXAMPLES': 'off',
         })
+        eff_sandbox = str(task_spec.get('sandbox') or ('docker' if evolve_image else 'git')).strip() or (
+            'docker' if evolve_image else 'git'
+        )
         cmd = [
             str(node_bin),
             str(cli_js),
@@ -5532,8 +5661,8 @@ def run_evolve_swe_group(
             '--rl-capture',
             '--no-reference-executor',
             '--consolidate-every', '0',
-            '--sandbox', 'docker' if evolve_image else str(task_spec.get('sandbox') or 'docker'),
-            '--image', str(evolve_image),
+            '--sandbox', eff_sandbox,
+            '--image', str(task_spec.get('dockerImage') or evolve_image),
             '--max-seconds', str(int(evolve_max_seconds)),
             '--executor-temperature', f'{eff_temp:.4f}',
             '--exclusions', str(merged_excl_path),
@@ -5798,9 +5927,18 @@ def run_evolve_swe_group(
             or (exec_row is None and step_res is None)
             or (not raw_passed and not verified_t2_repair and bool(re.search(r'aborted due to timeout|timed out|TimeoutError', trace_summary, re.I)))
         )
+        high_turn_rot = bool(
+            not raw_passed
+            and not verified_t2_repair
+            and not critical_failure
+            and len(rec_turns) >= 20
+        )
         outcome_label = (
             'timeout' if timed_out_ep
-            else ('critical_failure' if critical_failure else ('task_success' if raw_passed else 'task_failure'))
+            else (
+                'critical_failure' if critical_failure
+                else ('task_success' if raw_passed else ('high_turn_context_rot' if high_turn_rot else 'task_failure'))
+            )
         )
         scored_stub = {
             'outcome': outcome_label,
@@ -5892,8 +6030,34 @@ def run_evolve_swe_group(
         }
         episodes_out.append(ep_record)
 
+        # Split evolve_architect turn credit cleanly by phase so failed initial attempts NEVER earn
+        # positive advantage from a subsequent Architect repair or Task-2 transfer.
+        has_phase_tags = (
+            eff_rubric == 'evolve_architect'
+            and any(
+                str(et.get('phase') or '').strip().lower() in ('initial_executor', 'architect', 'retry_executor')
+                for et in exact_turns
+            )
+        )
         for et in exact_turns:
-            grpo_turns.append({
+            et_phase = str(et.get('phase') or '').strip().lower()
+            turn_scope: str | None = None
+            turn_reward = float(rubric_score.reward)
+            turn_passed = bool(rubric_score.passed)
+            if has_phase_tags:
+                if et_phase == 'initial_executor':
+                    turn_scope = 'phase_initial_executor'
+                    if initial_passed and not timed_out_ep and not critical_failure and not sanity_regressed:
+                        turn_reward = float(rubric_score.reward)
+                        turn_passed = True
+                    else:
+                        turn_reward = 0.0
+                        turn_passed = False
+                elif et_phase in ('architect', 'retry_executor'):
+                    turn_scope = 'phase_architect_repair'
+                    turn_reward = float(rubric_score.reward)
+                    turn_passed = bool(rubric_score.passed)
+            gt_row: dict[str, Any] = {
                 'task_id': task_id,
                 'source_groups': source_groups,
                 'group_id': group_id,
@@ -5902,14 +6066,19 @@ def run_evolve_swe_group(
                 'prompt_ids': et['prompt_ids'],
                 'completion_ids': et['completion_ids'],
                 'sampling_logprobs': et['sampling_logprobs'],
-                'reward': float(rubric_score.reward),
-                'passed': bool(rubric_score.passed),
+                'reward': turn_reward,
+                'passed': turn_passed,
                 'timed_out': bool(rubric_score.timed_out),
                 'truncated': bool(
                     effective_trunc
                     or (et.get('truncated') and not rubric_score.passed and not verified_t2_repair)
                 ),
-            })
+            }
+            if turn_scope is not None:
+                gt_row['reward_scope'] = turn_scope
+            if et_phase:
+                gt_row['phase'] = et_phase
+            grpo_turns.append(gt_row)
 
     apply_tinker_reward_shaping(
         episodes_out,
@@ -5922,7 +6091,12 @@ def run_evolve_swe_group(
     for gt in grpo_turns:
         eid = gt['episode_id']
         if eid in reward_by_ep:
-            gt['reward'] = reward_by_ep[eid]
+            if gt.get('reward_scope') == 'phase_initial_executor' and gt.get('passed') is False:
+                # Never leak positive Architect repair / transfer reward back onto a failed initial attempt;
+                # preserve 0.0 (or any negative penalty if the episode itself failed with penalty).
+                gt['reward'] = min(0.0, reward_by_ep[eid])
+            else:
+                gt['reward'] = reward_by_ep[eid]
 
     return grpo_turns, episodes_out
 
@@ -6186,9 +6360,45 @@ def build_opsd_twin_ce_datums(
             src_turn = verified_turns[seg.turn_index] if 0 <= seg.turn_index < len(verified_turns) else {}
             candidate_segments.append((bool(seg.is_repair_turn), ep_len, int(seg.turn_index), twin_key, seg, src_turn))
 
-    # Prioritize verified repair turns first, then shortest clean episodes (never bloated late-turn tails),
-    # capped per twin so a single trajectory cannot monopolize the step's CE budget.
-    candidate_segments.sort(key=lambda item: (not item[0], item[1], item[2]))
+    _opsd_high_value_tools = frozenset({
+        'write_file', 'edit_file', 'edit', 'eval', 'return_result', 'submit', 'apply_patch',
+    })
+    _opsd_boilerplate_tools = frozenset({
+        'read_file', 'list_files', 'grep_files', 'search_files', 'glob', 'ls',
+    })
+
+    def _opsd_action_tier(seg_obj: Any, src_t: Mapping[str, Any], ep_n: int) -> int:
+        if bool(seg_obj.is_repair_turn):
+            return 0
+        target = getattr(seg_obj, 'teacher_action', None)
+        if not isinstance(target, Mapping):
+            target = src_t.get('target') if isinstance(src_t.get('target'), Mapping) else {}
+        tool_names: set[str] = set()
+        for tc in (target.get('tool_calls') or ()):
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get('function') if isinstance(tc.get('function'), Mapping) else {}
+            tname = str(fn.get('name') or tc.get('name') or '').strip()
+            if tname:
+                tool_names.add(tname)
+        is_final = ep_n > 0 and int(seg_obj.turn_index) >= (ep_n - 1)
+        if (tool_names & _opsd_high_value_tools) or is_final:
+            return 1
+        if tool_names and tool_names.issubset(_opsd_boilerplate_tools):
+            return 3
+        return 2
+
+    # Prioritize verified repair turns first, then shortest clean episodes, and within each episode
+    # prioritize solution/verification/final turns (write_file/eval/return_result, descending turn_index)
+    # over Turn 0-1 read_file exploration boilerplate.
+    candidate_segments.sort(
+        key=lambda item: (
+            not item[0],
+            item[1],
+            _opsd_action_tier(item[4], item[5], item[1]),
+            -item[2],
+        )
+    )
 
     ce_specs: list[dict[str, Any]] = []
     used_per_twin: dict[str, int] = {}
@@ -6769,9 +6979,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--max-tokens-per-call', type=int, default=4096)
     p.add_argument('--no-cap-max-tokens', action='store_true', default=False,
                    help='Opt-out: allow client request max_tokens to exceed --max-tokens-per-call (default: capped)')
-    p.add_argument('--capture-topk-logprobs', action=argparse.BooleanOptionalAction, default=True,
-                   help='Piggyback top-K per-token logprobs during live rollout sampling for free soft distillation '
-                        'targets (default: on; --no-capture-topk-logprobs opts out)')
+    p.add_argument('--capture-topk-logprobs', action=argparse.BooleanOptionalAction, default=False,
+                   help='Opt-in to piggyback top-K per-token logprobs during live rollout sampling for soft '
+                        'distillation targets (default: off to avoid wasted per-token localhost JSON payload; '
+                        '--capture-topk-logprobs opts in)')
     p.add_argument('--topk-sample-logprobs', type=int, default=DEFAULT_TOPK_SAMPLE_LOGPROBS,
                    help='Number of top-K sample logprobs captured per generated token when --capture-topk-logprobs '
                         'is enabled (default 16, strictly clamped <= 20)')
@@ -6939,6 +7150,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--audit-task-verifiers', action=argparse.BooleanOptionalAction, default=True,
                    help='Run the 3-check Verifier Admission Gate on newly loaded evolve task specs '
                         '(default: on; --no-audit-task-verifiers opts out)')
+    p.add_argument('--min-spread-groups', type=int, default=None,
+                   help='DAPO-style dynamic spread backfill target: if a step yields fewer than this many '
+                        'spread groups, backfill extra tasks (up to --max-backfill-tasks) until met or '
+                        'scheduler exhausts (default: max(2, tasks_per_step // 2); 0 opts out)')
+    p.add_argument('--max-backfill-tasks', type=int, default=None,
+                   help='Hard cap on total tasks rolled out in a single step including DAPO spread backfill '
+                        '(default: tasks_per_step + 4)')
 
     raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
     args = p.parse_args(argv)
@@ -6974,6 +7192,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--weakness-replay-share must be finite and in [0, 1]')
     if int(args.retire_saturated_after) < 0:
         p.error('--retire-saturated-after must be >= 0')
+    if getattr(args, 'min_spread_groups', None) is not None and int(args.min_spread_groups) < 0:
+        p.error('--min-spread-groups must be >= 0')
+    if getattr(args, 'max_backfill_tasks', None) is not None and int(args.max_backfill_tasks) < 1:
+        p.error('--max-backfill-tasks must be >= 1')
     try:
         args.rl_think_weight = check_rl_think_weight(args.rl_think_weight)
     except ValueError as exc:
@@ -7166,6 +7388,114 @@ def _count_jsonl_lines(path: Path) -> int:
             return sum(1 for ln in fh if ln.strip())
     except OSError:
         return 0
+
+
+def _count_spread_groups_in_episodes(
+    episodes: Sequence[Mapping[str, Any]],
+    *,
+    min_spread: float = 1e-4,
+    all_pass_min_spread: float = 0.05,
+) -> int:
+    """Count distinct ``(task_id, group_id)`` groups in ``episodes`` that exhibit non-trivial reward spread."""
+    by_g: dict[tuple[str, str], list[float]] = {}
+    by_p: dict[tuple[str, str], list[bool]] = {}
+    for ep in episodes:
+        gkey = (str(ep.get('task_id') or ''), str(ep.get('group_id') or '0'))
+        by_g.setdefault(gkey, []).append(float(ep.get('reward') or 0.0))
+        by_p.setdefault(gkey, []).append(bool(ep.get('passed')) and not bool(ep.get('timed_out')))
+    spread_cnt = 0
+    for gkey, rews in by_g.items():
+        if len(rews) < 2:
+            continue
+        sp = max(rews) - min(rews)
+        if sp < float(min_spread):
+            continue
+        pvals = by_p.get(gkey) or []
+        if pvals and all(pvals) and sp < float(all_pass_min_spread):
+            continue
+        spread_cnt += 1
+    return spread_cnt
+
+
+def collect_step_with_spread_backfill(
+    initial_items: Sequence[tuple[str, dict[str, Any]]],
+    *,
+    scheduler: Any,
+    run_group_fn: Callable[[int, tuple[str, dict[str, Any]]], tuple[list[dict[str, Any]], list[dict[str, Any]]]],
+    min_spread_groups: int = 0,
+    max_total_tasks: int | None = None,
+    max_workers: int = 1,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Roll out ``initial_items`` and dynamically backfill extra tasks (DAPO-style) until ``min_spread_groups``
+    is met, ``max_total_tasks`` is reached, or ``scheduler`` is exhausted.
+
+    Returns ``(all_turns, all_episodes, backfill_tasks_drawn)``.
+    """
+    items = list(initial_items)
+    if not items:
+        return [], [], 0
+    cap_total = max(len(items), int(max_total_tasks)) if max_total_tasks is not None else (len(items) + 4)
+    target_spread = max(0, int(min_spread_groups))
+
+    all_turns: list[dict[str, Any]] = []
+    all_eps: list[dict[str, Any]] = []
+
+    def _run_wave(wave_items: Sequence[tuple[str, dict[str, Any]]], start_idx: int) -> None:
+        if not wave_items:
+            return
+        w_workers = max(1, min(len(wave_items), int(max_workers)))
+        indexed = [(start_idx + off, it) for off, it in enumerate(wave_items)]
+        if w_workers <= 1 or len(indexed) == 1:
+            for pair in indexed:
+                turns, eps = run_group_fn(pair[0], pair[1])
+                all_turns.extend(turns)
+                all_eps.extend(eps)
+        else:
+            with ThreadPoolExecutor(max_workers=w_workers) as tpool:
+                for turns, eps in tpool.map(lambda p: run_group_fn(p[0], p[1]), indexed):
+                    all_turns.extend(turns)
+                    all_eps.extend(eps)
+
+    _run_wave(items, 0)
+    total_run = len(items)
+    backfilled = 0
+
+    while target_spread > 0 and total_run < cap_total:
+        if not all_turns:
+            break
+        spread_now = _count_spread_groups_in_episodes(all_eps)
+        if spread_now >= target_spread:
+            break
+        need = min(target_spread - spread_now, cap_total - total_run)
+        if need <= 0:
+            break
+        extra_items = list(scheduler.next_batch(need))
+        if not extra_items:
+            break
+        _run_wave(extra_items, total_run)
+        total_run += len(extra_items)
+        backfilled += len(extra_items)
+
+    return all_turns, all_eps, backfilled
+
+
+def _rotate_scheduler_state_files(work: Path, *, keep: int = 3) -> list[Path]:
+    """Keep at most the newest ``keep`` ``scheduler-state-*.json`` milestone snapshots in ``work``."""
+    if int(keep) < 0:
+        return []
+    snap_re = re.compile(r'^scheduler-state-\d+\.json$')
+    files = sorted(p for p in Path(work).glob('scheduler-state-*.json') if snap_re.match(p.name))
+    if len(files) <= int(keep):
+        return []
+    to_remove = files[:-int(keep)] if int(keep) > 0 else files
+    removed: list[Path] = []
+    for p in to_remove:
+        try:
+            p.unlink()
+            removed.append(p)
+        except OSError:
+            pass
+    return removed
 
 
 def load_persisted_external_checkpoints(work: Path) -> tuple[list[str], str | None]:
@@ -7598,7 +7928,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             score_decisions=not bool(args.no_score_decisions),
             capture_topk_logprobs=(
                 clamp_tinker_topk(args.topk_sample_logprobs)
-                if bool(getattr(args, 'capture_topk_logprobs', True))
+                if bool(getattr(args, 'capture_topk_logprobs', False))
                 else 0
             ),
             refresh_client_fn=_refresh_rl_sampling_client,
@@ -7620,7 +7950,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         last_updated_sched_state: dict[str, Any] | None = None
         t0 = time.monotonic()
         def publish_recovery():
-            keep_n = max(1, int(args.keep_checkpoints)) if int(args.keep_checkpoints) >= 0 else -1
+            # Pass FULL untruncated checkpoint lists to _publish_recovery_pointer so durable metadata is
+            # written before pruning AND post-prune lists (including any failed deletes) are re-persisted.
+            # When cur_sampler_path is retained in saved_milestone_samplers (e.g. --save-state-every 1),
+            # prune stale non-milestone samplers such as rl-init-step-* down to keep_samplers=0.
+            protected_ckpts = {kl_ref_sampler_path} if (kl_coef > 0.0 and kl_ref_sampler_path) else None
+            keep_non_milestone_samplers = 0 if (cur_sampler_path in saved_milestone_samplers) else 1
             _publish_recovery_pointer(latest_path, {
                 'mode': 'online_grpo',
                 'base_model': args.base_model,
@@ -7636,18 +7971,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'sampler_path': cur_sampler_path,
                 'state_path': cur_state_path,
                 'external_path': cur_external_path,
-                'remote_samplers': list(saved_samplers[-1:]) if (keep_n >= 0 and saved_samplers) else list(saved_samplers),
-                'remote_states': list(saved_states[-keep_n:]) if (keep_n >= 0 and saved_states) else list(saved_states),
-                'remote_external_weights': (
-                    list(saved_external_weights[-keep_n:])
-                    if (keep_n >= 0 and saved_external_weights)
-                    else list(saved_external_weights)
-                ),
-                'remote_milestone_samplers': (
-                    list(saved_milestone_samplers[-keep_n:])
-                    if (keep_n >= 0 and saved_milestone_samplers)
-                    else list(saved_milestone_samplers)
-                ),
+                'remote_samplers': list(saved_samplers),
+                'remote_states': list(saved_states),
+                'remote_external_weights': list(saved_external_weights),
+                'remote_milestone_samplers': list(saved_milestone_samplers),
                 'oai_base_url': TINKER_OAI_BASE_URL,
                 'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
                 'recorded_total': int(recorder.written),
@@ -7668,7 +7995,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 },
                 'commit': _git_commit(),
             }, rc, saved_samplers, saved_states, args.keep_checkpoints,
-                milestone_samplers=saved_milestone_samplers, keep_samplers=1)
+                milestone_samplers=saved_milestone_samplers,
+                keep_samplers=keep_non_milestone_samplers,
+                protected=protected_ckpts,
+                external_weights=saved_external_weights)
 
         while step < int(args.start_step) + int(args.max_steps):
             step += 1
@@ -7751,14 +8081,27 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 )
 
             task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
+            min_spread_target = (
+                max(2, int(args.tasks_per_step) // 2)
+                if getattr(args, 'min_spread_groups', None) is None
+                else int(args.min_spread_groups)
+            )
+            max_backfill_total = (
+                int(args.tasks_per_step) + 4
+                if getattr(args, 'max_backfill_tasks', None) is None
+                else max(int(args.tasks_per_step), int(args.max_backfill_tasks))
+            )
+            backfill_tasks_drawn = 0
             max_attempts = 1 if bool(getattr(args, 'no_retry_empty_step', False)) else 4
             for attempt in range(max_attempts):
-                all_turns = []
-                all_eps = []
-                with ThreadPoolExecutor(max_workers=task_workers) as tpool:
-                    for turns, eps in tpool.map(_do_group, enumerate(step_items)):
-                        all_turns.extend(turns)
-                        all_eps.extend(eps)
+                all_turns, all_eps, backfill_tasks_drawn = collect_step_with_spread_backfill(
+                    step_items,
+                    scheduler=scheduler,
+                    run_group_fn=lambda i, it: _do_group((i, it)),
+                    min_spread_groups=min_spread_target,
+                    max_total_tasks=max_backfill_total,
+                    max_workers=task_workers,
+                )
                 if all_turns or attempt + 1 >= max_attempts:
                     break
                 print(json.dumps({
@@ -8070,6 +8413,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         except Exception:
                             pass
                     write_json_durable(work / f'scheduler-state-{step:06d}.json', last_updated_sched_state)
+                    _rotate_scheduler_state_files(work, keep=3)
 
             pass_cnt = sum(1 for e in all_eps if e['passed'])
             to_cnt = sum(1 for e in all_eps if e['timed_out'])
@@ -8114,6 +8458,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'weakness_replay_draws_total': int(scheduler.weakness_replay_draws),
                 'weak_families_count': len(outcome_sched_summary.get('weak_families') or {}),
                 'curriculum_breadth_draws_total': int(scheduler.curriculum_breadth_draws),
+                'backfill_tasks_drawn': int(backfill_tasks_drawn),
                 'groups_with_spread': stats.get('groups_with_spread', 0),
                 'recorded_total': recorder.written,
                 'evolve_opsd_twins_step': step_evolve_twins,
@@ -8140,6 +8485,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             saved_states.append(cur_state_path)
             if last_updated_sched_state is not None:
                 write_json_durable(work / f'scheduler-state-{last_updated_step:06d}.json', last_updated_sched_state)
+                _rotate_scheduler_state_files(work, keep=3)
             publish_recovery()
     finally:
         if proxy is not None:

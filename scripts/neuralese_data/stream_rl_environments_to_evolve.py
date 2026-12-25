@@ -68,6 +68,7 @@ for _p in (
 import allenai_rl_adapters as allenai  # noqa: E402
 import ingest_broad_domains as broad  # noqa: E402
 import ingest_evolve_tasks as evolve_ingest  # noqa: E402
+import v14_stream_adapters as v14  # noqa: E402
 from natlang_neuralese.common.paths import resolve as resolve_logical_path  # noqa: E402
 
 DEFAULT_STREAM_ROOT = resolve_logical_path("data_nvme", "evolve-single-epoch-stream")
@@ -81,21 +82,24 @@ DEFAULT_PRIOR_POOLS = (
     resolve_logical_path("data_nvme", "evolve-context-folding-20261220", "tasks_train.json"),
 )
 DEFAULT_QUOTAS: dict[str, int] = {
-    "repo_impact_triage": 25,
-    "real_repo_tracing": 35,
-    "terminal_lego": 35,
-    "openthoughts_pymethods2test": 45,
-    "openthoughts_nl2bash": 30,
-    "bigcodebench_nonhard": 55,
-    "dolci_instruct_code": 45,
-    "dolci_think_math": 45,
+    "repo_impact_triage": 15,
+    "real_repo_tracing": 20,
+    "terminal_lego": 22,
+    "openthoughts_pymethods2test": 25,
+    "openthoughts_nl2bash": 18,
+    "bigcodebench_nonhard": 32,
+    "dolci_instruct_code": 25,
+    "polyglot_js": 55,
+    "polyglot_cpp": 55,
+    "dolci_think_math": 35,
     "bird_sql_train": 95,
-    "contractnli_train": 44,
-    "scifact_train": 38,
-    "deep_research": 20,
-    "strict_multidoc": 20,
-    "entity_matching": 30,
-    "allenai_if_multi": 38,
+    "contractnli_train": 35,
+    "scifact_train": 30,
+    "synth_long_context": 60,
+    "deep_research": 15,
+    "strict_multidoc": 15,
+    "entity_matching": 20,
+    "allenai_if_multi": 28,
 }
 DISALLOWED_BENCHMARK_SOURCES: frozenset[str] = frozenset({
     "oolong_val",
@@ -234,6 +238,8 @@ class ExclusionIndex:
                     self._compiled_patterns.append((pat, re.compile(pat)))
         self.bird_dev_dbs: set[str] = set(broad.BIRD_DEV_EXCLUDED_DBS)
         self.bcb_hard_ids: set[str] = set()
+        self.aider_polyglot_slugs: set[str] = set()
+        self.aider_polyglot_bare_slugs: set[str] = set()
         self.oolong_test_ids: set[str] = set()
         self.oolong_test_windows: set[str] = set()
         self.contractnli_test_doc_ids: set[int] = set()
@@ -265,6 +271,20 @@ class ExclusionIndex:
                 self.bcb_hard_ids.add(sx)
                 if sx.startswith("BigCodeBench/"):
                     self.bcb_hard_ids.add(sx.split("/", 1)[1])
+
+        ap_info = bmap.get("aider_polyglot") or {}
+        for x in (ap_info.get("slugs") or []) + (ap_info.get("task_ids") or []) + (ap_info.get("source_groups") or []):
+            sx = str(x).strip().lower()
+            if not sx:
+                continue
+            self.aider_polyglot_slugs.add(sx)
+            bare_cand = sx.split(":", 1)[-1]
+            m_poly = re.match(r"^(?:aider_)?polyglot_[a-z0-9]+_(.+)$", bare_cand)
+            if m_poly:
+                bare = m_poly.group(1)
+                self.aider_polyglot_bare_slugs.add(bare)
+                self.aider_polyglot_bare_slugs.add(bare.replace("-", "_"))
+                self.aider_polyglot_bare_slugs.add(bare.replace("_", "-"))
 
         ol_info = bmap.get("oolong_synth_test") or {}
         for x in (ol_info.get("excluded_ids") or []) + (ol_info.get("task_ids") or []) + (ol_info.get("source_groups") or []):
@@ -432,6 +452,21 @@ class ExclusionIndex:
             low = sk.lower()
             if low in self.normalized_ids:
                 return low
+        return None
+
+    def is_aider_polyglot_excluded(self, slug: str, *, lang: str = "") -> str | None:
+        raw = str(slug or "").strip().lower()
+        if not raw:
+            return None
+        hyph = raw.replace("_", "-")
+        snake = raw.replace("-", "_")
+        for cand in (raw, hyph, snake):
+            if cand in self.aider_polyglot_slugs or cand in self.aider_polyglot_bare_slugs:
+                return cand
+            if lang:
+                pref = f"polyglot_{lang.lower()}_{cand}"
+                if pref in self.aider_polyglot_slugs:
+                    return pref
         return None
 
     def match_prompt(self, text: str) -> str | None:
@@ -871,7 +906,7 @@ if not db_path.exists():
 
 cleaned = strip_sql_comments_and_fences(query_path.read_text(encoding="utf-8"))
 if not cleaned:
-    print(json.dumps({"passed": False, "error": "empty query.sql"}))
+    print(json.dumps({"passed": False, "error": f"empty {query_path.name}"}))
     sys.exit(1)
 if not re.match(r"^(SELECT|WITH)\b", cleaned, flags=re.I):
     print(json.dumps({"passed": False, "error": "only read-only SELECT/WITH queries allowed"}))
@@ -1112,6 +1147,7 @@ def _write_shared_verifiers(verifiers_dir: Path) -> dict[str, Path]:
         p.chmod(0o755)
         out[key] = p
     out.update(allenai.write_allenai_verifiers(verifiers_dir))
+    out.update(v14.write_v14_verifiers(verifiers_dir))
     return out
 
 
@@ -2295,8 +2331,17 @@ def stream_bigcodebench_nonhard(
 def _bird_sql_complexity_score(sql: str) -> int:
     up = sql.upper()
     score = 0
-    if "JOIN " in up:
-        score += 3 + min(3, up.count("JOIN "))
+    join_cnt = up.count("JOIN ")
+    if join_cnt > 0:
+        score += 3 + min(6, 2 * join_cnt)
+    if "LEFT JOIN" in up or "LEFT OUTER JOIN" in up:
+        score += 2
+    if re.search(r"\bIS\s+(?:NOT\s+)?NULL\b|\b(?:COALESCE|IFNULL|NULLIF)\s*\(", up):
+        score += 3
+    if re.search(r"\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(", up):
+        score += 2
+    if "CAST(" in up or "1.0" in up:
+        score += 2
     if re.search(r"\bWITH\b", up):
         score += 4
     if "OVER (" in up or "OVER(" in up:
@@ -2430,10 +2475,10 @@ def stream_bird_sql_train(
                     "\n## Output Contract\n\n"
                     "Inspect `database.sqlite` (read-only) using `sqlite3` (`sqlite_master`, `PRAGMA table_info`, "
                     "`PRAGMA foreign_key_list`, sample rows) and write one single read-only SQLite `SELECT` / "
-                    "`WITH ... SELECT` statement into `query.sql`.\n"
+                    "`WITH ... SELECT` statement into `answer.sql`.\n"
                 )
                 (ws / "question.md").write_text(q_md, encoding="utf-8")
-                (ws / "query.sql").write_text("-- Write your read-only SQLite SELECT query here\n", encoding="utf-8")
+                (ws / "answer.sql").write_text("-- Write your read-only SQLite SELECT query here\n", encoding="utf-8")
                 broad._git_init_workspace(ws, f"init bird sql train {tid}")
 
                 ordered = bool(re.search(r"\bORDER\s+BY\b", cand["sql"], flags=re.I))
@@ -2458,11 +2503,11 @@ def stream_bird_sql_train(
                         "difficulty": "hard" if cand["complexity"] >= 6 else "medium",
                         "sandbox": "git",
                         "sourceDir": str(ws),
-                        "verifierCommand": shlex.join([sys.executable, str(verify_bird_py), str(oracle_file), "query.sql", "database.sqlite"]),
+                        "verifierCommand": shlex.join([sys.executable, str(verify_bird_py), str(oracle_file), "answer.sql", "database.sqlite"]),
                         "prompt": (
                             f"BIRD-SQL analytics task on `{db_id}` (`database.sqlite`): Read `question.md`, inspect the "
                             "schema, foreign keys, NULLs, and sample rows of read-only `database.sqlite`, and write one "
-                            "verified read-only SQLite query into `query.sql`."
+                            "verified read-only SQLite query into `answer.sql`."
                         ),
                         "tags": ["sql", "sqlite", "bird", "data-analytics", db_id],
                         "packages": ["sql-sqlite-analytics"],
@@ -3211,7 +3256,11 @@ def run_preflight_sample(
     for t in tasks:
         parts = str(t.get("taskFamily") or "unknown").split(":")
         # Keep distinct subfamilies like openthoughts_rl:nl2bash vs openthoughts_rl:pymethods2test separate!
-        fam_bucket = ":".join(parts[:2]) if parts[0] in ("openthoughts_rl", "real_repo", "deep_research", "dolci_rl") else parts[0]
+        fam_bucket = (
+            ":".join(parts[:2])
+            if parts[0] in ("openthoughts_rl", "real_repo", "deep_research", "dolci_rl", "polyglot_js", "polyglot_cpp", "synth_long_context")
+            else parts[0]
+        )
         by_family[fam_bucket].append(t)
 
     results: list[dict[str, Any]] = []
@@ -3557,6 +3606,58 @@ def materialize_next_batch(
         source_stats["allenai_if_multi"] = st
         print(f"[stream] allenai_if_multi: {len(t)} tasks", flush=True)
 
+        # 16. Polyglot JS (Exercism non-heldout ESM/Jest + HumanEval-X JS, Docker gold-verified!)
+        t, l, st = v14.stream_polyglot_js(
+            quota=q.get("polyglot_js", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_js_mjs=verifiers["polyglot_js"],
+            verify_hx_js_mjs=verifiers["humanevalx_js"],
+            excl=excl,
+            seen=seen,
+            docker_image=docker_image,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["polyglot_js"] = st
+        print(f"[stream] polyglot_js: {len(t)} tasks ({st.get('by_subsource', {})})", flush=True)
+
+        # 17. Polyglot C++17 (Exercism non-heldout Catch2 + HumanEval-X C++, Docker gold-verified!)
+        t, l, st = v14.stream_polyglot_cpp(
+            quota=q.get("polyglot_cpp", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_cpp_sh=verifiers["polyglot_cpp"],
+            verify_hx_cpp_sh=verifiers["humanevalx_cpp"],
+            excl=excl,
+            seen=seen,
+            docker_image=docker_image,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["polyglot_cpp"] = st
+        print(f"[stream] polyglot_cpp: {len(t)} tasks ({st.get('by_subsource', {})})", flush=True)
+
+        # 18. Synthetic Long-Context Aggregation / RLM-Required (16k-48k tokens, strict answer.txt, non-OOLONG)
+        t, l, st = v14.stream_synth_long_context(
+            quota=q.get("synth_long_context", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_lc_py=verifiers["synth_long_context"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            batch_tag=eff_batch_id,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["synth_long_context"] = st
+        print(f"[stream] synth_long_context: {len(t)} tasks ({st.get('by_scenario', {})})", flush=True)
+
     # Final hard invariants before writing & advancing ledger!
     seen_in_batch: set[str] = set()
     for task in all_tasks:
@@ -3572,6 +3673,13 @@ def materialize_next_batch(
         assert excl.match_prompt(str(task.get("prompt") or "")) is None, f"Prompt contamination leaked into batch: {tid}"
         tfam = str(task.get("taskFamily") or "").lower()
         assert "oolong" not in tfam and "ds1000" not in tfam, f"Disallowed benchmark family leaked into batch: {tid} ({tfam})"
+        if tfam.startswith("polyglot_js:exercism") or tfam.startswith("polyglot_cpp:exercism"):
+            slug = sg.rsplit(":", 1)[-1]
+            assert excl.is_aider_polyglot_excluded(slug) is None, f"Aider polyglot slug leaked into batch: {tid} ({slug})"
+        if tfam.startswith("bird_sqlite:"):
+            db_name = tfam.split(":", 1)[1]
+            assert db_name not in excl.bird_dev_dbs, f"BIRD dev DB leaked into batch: {tid} ({db_name})"
+            assert "answer.sql" in task["verifierCommand"], f"BIRD train task must use answer.sql: {tid}"
 
     rng.shuffle(all_tasks)
     tasks_path = batch_dir / "tasks.json"
@@ -3622,6 +3730,8 @@ def materialize_next_batch(
             "exclusion_sources": excl.sources,
             "bird_dev_dbs_blocked": len(excl.bird_dev_dbs),
             "bigcodebench_hard_ids_blocked": len(excl.bcb_hard_ids),
+            "aider_polyglot_slugs_blocked": len(excl.aider_polyglot_slugs),
+            "aider_polyglot_bare_slugs_blocked": len(excl.aider_polyglot_bare_slugs),
             "oolong_test_windows_blocked": len(excl.oolong_test_windows),
             "leak_count": 0,
         },

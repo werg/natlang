@@ -524,8 +524,6 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
       args.push(
         '-v',
         `${options.pyBootstrapDir}:/natlang-py-bootstrap:ro`,
-        '-e',
-        'PYTHONPATH=/natlang-py-bootstrap',
       );
     }
     const mountedContainerPaths = new Set<string>();
@@ -544,11 +542,15 @@ export class DockerSandboxEnvironment implements ResettableEnvironment {
     for (const [k, v] of Object.entries(options.env ?? {})) {
       args.push('-e', `${k}=${v}`);
     }
+    const pyBootstrapPrefix =
+      options.includeVerifier && options.pyBootstrapDir
+        ? 'export PYTHONPATH="/natlang-py-bootstrap${PYTHONPATH:+:$PYTHONPATH}"; '
+        : '';
     args.push(
       this.image,
       'sh',
       '-c',
-      'if command -v bash >/dev/null 2>&1; then exec bash -lc "$1"; else exec sh -lc "$1"; fi',
+      `${pyBootstrapPrefix}if command -v bash >/dev/null 2>&1; then exec bash -c "$1"; else exec sh -c "$1"; fi`,
       'natlang-exec',
       command,
     );

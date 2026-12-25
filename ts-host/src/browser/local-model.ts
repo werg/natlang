@@ -183,7 +183,7 @@ export function wllamaChatTransport(engine: BrowserInferenceEngine, tuned?: Reco
   return async (body, signal) => {
     const messages = body.messages as unknown[];
     try {
-      const request = { ...body, ...tuned, messages: chatMessages(nativeStateMessages(messages, nativeStates ?? new Set())) };
+      const request = { ...tuned, ...body, messages: chatMessages(nativeStateMessages(messages, nativeStates ?? new Set())) };
       await beforeRequest?.(request);
       signal?.throwIfAborted();
       return await engine.createChatCompletion({ ...request, cache_prompt: true, stream: true, abortSignal: signal });
@@ -481,8 +481,12 @@ export class BrowserLocalModel {
           write: async (text, extra = {}) => {
             if (!this.loaded) throw new Error('load a local GGUF model before writing native state');
             const { context, ...rest } = extra;
+            const rawProducerKind = typeof rest.producer?.kind === 'string' ? rest.producer.kind : undefined;
+            const producerKind = rawProducerKind === 'text' || rawProducerKind === 'span' || rawProducerKind === 'capture'
+              ? rawProducerKind
+              : undefined;
             return this.queued(async () => {
-              const body: Record<string, unknown> = { text, ...rest };
+              const body: Record<string, unknown> = { text, ...rest, ...(producerKind ? { producer_kind: producerKind } : {}) };
               await populateCallContext(body, context, true);
               const result = await this.engine.writeTextNativeState!(body);
               return this.archiveProducedNativeState(store, result, { type: extra.type, producer: extra.producer });
@@ -556,7 +560,8 @@ export class BrowserLocalModel {
     const response = await this.queued(async () => {
       await this.restoreStates(items.map(item => item.messages));
       const body = { items: items.map(item => batchScoreItem(
-        { ...item, messages: chatMessages(nativeStateMessages(item.messages, this.nativeStates)) }, item.tuned)) };
+        { ...item, messages: chatMessages(nativeStateMessages(item.messages, this.nativeStates)) }, item.tuned,
+        { loraIndex: this.loraIndex, server: 'the in-page model' })) };
       for (const item of body.items) await this.warm?.before(item);
       signal?.throwIfAborted();
       return this.engine.createNatlangScore!(body);
@@ -573,7 +578,7 @@ export class BrowserLocalModel {
    */
   readonly decide: DecisionScorer = (() => {
     const tag = (item: DecisionRequest) => {
-      const tuned = perRequestLora(this.loraIndex, 'the in-page model');
+      const tuned = perRequestLora(this.loraIndex, 'the in-page model', item.adapters);
       return tuned ? { ...item, tuned } : item;
     };
     const many = (items: DecisionRequest[], signal?: AbortSignal) => this.scoreItems(items, signal);
@@ -598,8 +603,8 @@ export class BrowserLocalModel {
     if (request.privileged_context || request.guidance_policy)
       throw Object.assign(new Error('training-guidance-unavailable: the in-page model does not render training guidance; ' +
         'collect this run through the Python native engine or the SGLang actor'), { code: 'training-guidance-unavailable' });
-    // The calling invocation's own stack, read before queueing.
-    const tuned = perRequestLora(this.loraIndex, 'the in-page model');
+    // The calling invocation's own stack (merged with any per-request adapters), read before queueing.
+    const tuned = perRequestLora(this.loraIndex, 'the in-page model', request.adapters);
     return this.queued(async () => {
       const toolSchemaBytes = new TextEncoder().encode(JSON.stringify(modelTools(request.tools))).length;
       let stats: ChatTurnStats | undefined;
@@ -622,7 +627,7 @@ export class BrowserLocalModel {
         }
       };
       const turn = await chatCompletionModelTurn(guardedTransport,
-        { onTurn: value => { stats = value; } })(effectiveRequest, signal);
+        { onTurn: value => { stats = value; }, loraIndex: this.loraIndex })(effectiveRequest, signal);
       if (stats) {
         this.lastTurn = { ...stats, toolSchemaBytes, tokensPerSecond: stats.completionTokens !== null && stats.durationMs > 0 ?
           Math.round(stats.completionTokens * 1000 / stats.durationMs * 10) / 10 : null };

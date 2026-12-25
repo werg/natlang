@@ -5,7 +5,7 @@
   "description": "Multi-hop and deep-research answer.json writer: build, validate, and emit the exact {\"answer\": \"...\"} artifact.",
   "include": [
     "SKILL.md",
-    "answerWriter.ts",
+    "answerWriterHelpers.ts",
     "answerWriter.nl"
   ],
   "domainPackage": {

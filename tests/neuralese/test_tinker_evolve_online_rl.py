@@ -578,7 +578,8 @@ def test_evolve_swe_timeout_recovers_proxy_captures_and_proxy_ep_models_route(tm
     )
     assert len(episodes) == 2
     ep_to, ep_ok = episodes[0], episodes[1]
-    assert ep_to['timed_out'] is True and ep_to['reward'] == 0.0 and not ep_to['passed']
+    assert ep_to['timed_out'] is True and ep_to['reward'] == pytest.approx(-0.10) and not ep_to['passed']
+    assert ep_to['budget_exhaustion_penalty'] == pytest.approx(0.10)
     assert ep_ok['timed_out'] is False and ep_ok['passed'] is True and ep_ok['reward'] >= 1.0
     assert len(grpo_turns) == 2  # Both timed-out and passing turns recovered from proxy!
 
@@ -1246,7 +1247,7 @@ def test_evolve_swe_transfer_pair_truncation_does_not_erase_verified_task1_pass(
     assert eps[0]['reward'] >= 1.0
     assert eps[1]['passed'] is False
     assert eps[1]['timed_out'] is True
-    assert eps[1]['reward'] == 0.0
+    assert eps[1]['reward'] == pytest.approx(-0.10)
     datums, stats = tn.build_grpo_datums(turns, loss_fn='gspo')
     assert stats['groups_with_spread'] == 1
     assert len(datums) > 0
@@ -1459,7 +1460,7 @@ def test_evolve_swe_task2_subprocess_timeout_does_not_erase_verified_task1_retry
     assert 0.80 <= eps[0]['reward'] < 0.95
     assert eps[1]['passed'] is False
     assert eps[1]['timed_out'] is True
-    assert eps[1]['reward'] == 0.0
+    assert eps[1]['reward'] == pytest.approx(-0.10)
 
 
 def test_merge_fb_metrics_sums_colon_sum_and_weights_scalar_means():
@@ -1668,4 +1669,233 @@ def test_score_evolve_architect_no_change_failure_earns_zero():
     assert sc_no_change.reward == 0.0
     assert sc_tried_and_failed.reward == 0.0
     assert sc_no_change.reward <= sc_tried_and_failed.reward
+
+
+def test_evolve_architect_retains_architect_and_retry_turns_and_splits_phase_credit(tmp_path: Path):
+    """On-policy architect & retry_executor turns MUST remain trainable in GRPO, and phase credit assignment
+    MUST ensure failed initial_executor attempts NEVER receive positive advantage from Architect repair."""
+    ep_cfg = {'hindsight_retry_only': True, 'rubric_kind': 'evolve_architect'}
+    msgs = [{'role': 'system', 'content': 'Domain prompt'}, {'role': 'user', 'content': 'Solve task'}]
+    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'architect'}, msgs, ep_cfg) is False
+    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'retry_executor'}, msgs, ep_cfg) is False
+    assert trl._should_inject_privileged_hindsight({'x_natlang_phase': 'initial_executor'}, msgs, ep_cfg) is False
+
+    domain_dir = tmp_path / 'domain'
+    (domain_dir / '.natlang').mkdir(parents=True)
+    task_row = {
+        'id': 'arch_phase_1',
+        'rubric_kind': 'evolve_architect',
+        'family': 'lang-python',
+        'source_groups': ['sg_arch_phase_1'],
+        'evolve_spec': {
+            'id': 'arch_phase_1',
+            'domain': 'software-engineering',
+            'split': 'train',
+            'prompt': 'Fix module',
+            'sourceDir': str(tmp_path / 'src_p1'),
+        },
+    }
+
+    class _PhaseProxy:
+        def configure_episode(self, ep_key: str, *, delegate_children: bool = False, explicit_child_only: bool = False) -> None:
+            pass
+
+        def get_sampling_client(self):
+            return object(), 'tinker://inkling-phase'
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f'http://127.0.0.1:19995/ep/{ep_key}'
+
+        def pop_episode_captures(self, ep_key: str):
+            # s00: direct pass (initial_executor only)
+            # s01: failed initial -> architect repaired -> retry passed
+            # s02: failed initial -> architect failed -> retry failed
+            if ep_key.endswith('evolve-s00'):
+                return [
+                    {'turn_index': 0, 'phase': 'initial_executor', 'prompt_ids': [1, 2], 'completion_ids': [10, 11], 'sampling_logprobs': [-0.1, -0.1], 'truncated': False},
+                ], []
+            return [
+                {'turn_index': 0, 'phase': 'initial_executor', 'prompt_ids': [1, 2], 'completion_ids': [20, 21], 'sampling_logprobs': [-0.2, -0.2], 'truncated': False},
+                {'turn_index': 1, 'phase': 'architect', 'prompt_ids': [5, 6], 'completion_ids': [30, 31], 'sampling_logprobs': [-0.15, -0.15], 'truncated': False},
+                {'turn_index': 2, 'phase': 'retry_executor', 'prompt_ids': [7, 8], 'completion_ids': [40, 41], 'sampling_logprobs': [-0.12, -0.12], 'truncated': False},
+            ], []
+
+    def _fake_sub(cmd, *, cwd, env, capture_output, text, timeout):
+        out_dir = Path(cmd[cmd.index('--out') + 1])
+        ekey = out_dir.parent.name
+        if ekey == 'evolve-s00':
+            res = {'taskId': 'arch_phase_1', 'initialPassed': True, 'finalPassed': True, 'initialScore': 1.0, 'finalScore': 1.0}
+        elif ekey == 'evolve-s01':
+            res = {'taskId': 'arch_phase_1', 'initialPassed': False, 'finalPassed': True, 'initialScore': 0.0, 'finalScore': 1.0, 'architectIntervened': True, 'architectAdmitted': True}
+        else:
+            res = {'taskId': 'arch_phase_1', 'initialPassed': False, 'finalPassed': False, 'initialScore': 0.0, 'finalScore': 0.0, 'architectIntervened': True, 'architectAdmitted': False}
+        return SimpleNamespace(returncode=0, stdout=json.dumps({'results': [res]}), stderr='')
+
+    turns, eps = trl.run_evolve_swe_group(
+        task_row,
+        group_id='g_phase',
+        group_size=3,
+        work_dir=tmp_path / 'work_phase',
+        proxy=_PhaseProxy(),
+        rubric_kind='evolve_architect',
+        enable_architect=True,
+        evolve_domain=domain_dir,
+        evolve_cli_path=tmp_path / 'cli.js',
+        subprocess_run_fn=_fake_sub,
+    )
+    # Direct pass (s00) MUST strictly dominate fail-then-repair (s01) even after reward shaping!
+    assert eps[0]['reward'] > eps[1]['reward'] > eps[2]['reward']
+
+    # s01's failed initial_executor turn MUST have reward=0.0, passed=False (NOT s01's repair reward!)
+    s01_init = [t for t in turns if t['episode_id'].endswith('evolve-s01') and t.get('phase') == 'initial_executor']
+    s01_arch = [t for t in turns if t['episode_id'].endswith('evolve-s01') and t.get('phase') in ('architect', 'retry_executor')]
+    assert len(s01_init) == 1 and s01_init[0]['reward'] == 0.0 and s01_init[0]['passed'] is False
+    assert len(s01_arch) == 2 and all(t['reward'] > 0.70 and t['passed'] is True for t in s01_arch)
+
+    datums, stats = tn.build_grpo_datums(turns, loss_fn='gspo', rl_think_weight=1.0, merge_prefix_chains=False, tinker_mod=tinker)
+    assert stats['groups_with_spread'] == 1
+    assert len(datums) == 7  # 1 (s00) + 3 (s01) + 3 (s02)
+    adv_by_idx = [float(d.loss_fn_inputs['advantages'].tolist()[-1]) for d in datums]
+    # d[0]=s00 init (>0), d[1]=s01 init (<0!), d[2]=s01 arch (>0!), d[3]=s01 retry (>0!),
+    # d[4]=s02 init (<0!), d[5]=s02 arch (<0!), d[6]=s02 retry (<0!)
+    assert adv_by_idx[0] > 0.0
+    assert adv_by_idx[1] < 0.0
+    assert adv_by_idx[2] > 0.0 and adv_by_idx[3] > 0.0
+    assert adv_by_idx[4] < 0.0 and adv_by_idx[5] < 0.0 and adv_by_idx[6] < 0.0
+
+    # Even when NO episode passes initially (only s01 repairs vs s02 fails), s01's failed initial turn MUST get 0 datums (never >0)!
+    turns_no_direct = [t for t in turns if not t['episode_id'].endswith('evolve-s00')]
+    d_nd, _ = tn.build_grpo_datums(turns_no_direct, loss_fn='gspo', rl_think_weight=1.0, merge_prefix_chains=False, tinker_mod=tinker)
+    # Only the 4 architect/retry turns (s01 > 0, s02 < 0) train; both failed initial turns have zero spread and are skipped!
+    assert len(d_nd) == 4
+    nd_advs = [float(d.loss_fn_inputs['advantages'].tolist()[-1]) for d in d_nd]
+    assert nd_advs[0] > 0.0 and nd_advs[1] > 0.0 and nd_advs[2] < 0.0 and nd_advs[3] < 0.0
+
+
+def test_evolve_architect_shaping_preserves_direct_pass_dominance_over_repair():
+    sc_direct = tr.score_evolve_architect_rubric(
+        initial_passed=True, final_passed=True, transfer_passed=False,
+        completion_tokens=12000, token_budget=12000, model_calls=30, call_budget=30,
+    )
+    sc_repair = tr.score_evolve_architect_rubric(
+        initial_passed=False, final_passed=True, architect_intervened=True, architect_admitted=True,
+        changed_files=['packages/a.ts'], applied_kb_count=2, transfer_passed=False,
+        completion_tokens=500, token_budget=12000, model_calls=2, call_budget=30,
+    )
+    sc_fail = tr.score_evolve_architect_rubric(initial_passed=False, final_passed=False)
+    eps = [
+        {'rubric_kind': 'evolve_architect', 'initial_passed': True, 'passed': True, 'timed_out': False,
+         'reward': sc_direct.reward, 'rubric_score': sc_direct, 'model_calls': 25, 'completion_tokens': 9000,
+         'idiomatic_signals': tr.IdiomaticSignals(bash_calls=3).to_dict(), 'turns': []},
+        {'rubric_kind': 'evolve_architect', 'initial_passed': False, 'passed': True, 'timed_out': False,
+         'reward': sc_repair.reward, 'rubric_score': sc_repair, 'model_calls': 2, 'completion_tokens': 300,
+         'idiomatic_signals': tr.IdiomaticSignals(natlang_eval_calls=3, rlm_primitive_calls=2).to_dict(), 'turns': []},
+        {'rubric_kind': 'evolve_architect', 'initial_passed': False, 'passed': False, 'timed_out': False,
+         'reward': sc_fail.reward, 'rubric_score': sc_fail, 'model_calls': 5, 'completion_tokens': 1000, 'turns': []},
+    ]
+    tr.apply_tinker_reward_shaping(eps, concise_pass_bonus=0.05, idiomatic_bonus=0.05, max_total_shaping_bonus=0.15)
+    assert eps[0]['reward'] > eps[1]['reward']
+    assert eps[1]['reward'] <= 0.94 + 1e-6
+
+
+def test_evolve_respects_native_sandbox_git_vs_docker(tmp_path: Path):
+    domain_dir = tmp_path / 'domain'
+    (domain_dir / '.natlang').mkdir(parents=True)
+    seen_sandboxes: list[str] = []
+
+    def _fake_sub(cmd, *, cwd, env, capture_output, text, timeout):
+        seen_sandboxes.append(cmd[cmd.index('--sandbox') + 1])
+        return SimpleNamespace(returncode=0, stdout='{"results":[{"initialPassed":true,"finalPassed":true}]}', stderr='')
+
+    git_task = {
+        'id': 'git_native_task',
+        'rubric_kind': 'evolve_swe',
+        'source_groups': ['sg_git'],
+        'evolve_spec': {
+            'id': 'git_native_task',
+            'domain': 'software-engineering',
+            'split': 'train',
+            'sandbox': 'git',
+            'prompt': 'Fix python bug in git repo.',
+            'sourceDir': str(tmp_path / 'src_git'),
+        },
+    }
+    docker_task = {
+        'id': 'docker_native_task',
+        'rubric_kind': 'evolve_swe',
+        'source_groups': ['sg_doc'],
+        'evolve_spec': {
+            'id': 'docker_native_task',
+            'domain': 'software-engineering',
+            'split': 'train',
+            'sandbox': 'docker',
+            'prompt': 'Fix container service.',
+            'sourceDir': str(tmp_path / 'src_doc'),
+        },
+    }
+    proxy = _make_fake_proxy()
+    for t in (git_task, docker_task):
+        trl.run_evolve_swe_group(
+            t,
+            group_id=f"g_{t['id']}",
+            group_size=1,
+            work_dir=tmp_path / f"w_{t['id']}",
+            proxy=proxy,
+            evolve_domain=domain_dir,
+            evolve_image='natlang-swe-py312:v4',
+            evolve_cli_path=tmp_path / 'cli.js',
+            subprocess_run_fn=_fake_sub,
+        )
+    assert seen_sandboxes == ['git', 'docker']
+
+
+def test_high_turn_context_rot_penalty_idiomatic_eval_with_bash_and_all_pass_gating():
+    # 1. High-turn context-rot (>=20 turns non-passing) triggers budget_exhaustion_penalty in mixed group.
+    rot_group = [
+        {'passed': True, 'timed_out': False, 'outcome': 'task_success', 'reward': 1.0, 'model_calls': 4, 'turns': []},
+        {'passed': False, 'timed_out': False, 'outcome': 'high_turn_context_rot', 'reward': 0.0, 'model_calls': 22, 'turns': []},
+        {'passed': False, 'timed_out': False, 'outcome': 'task_failure', 'reward': 0.0, 'model_calls': 5, 'turns': []},
+    ]
+    tr.apply_tinker_reward_shaping(rot_group, budget_exhaustion_penalty=0.10)
+    assert rot_group[0]['reward'] == pytest.approx(1.0)
+    assert rot_group[1]['reward'] == pytest.approx(-0.10)
+    assert rot_group[1]['budget_exhaustion_penalty'] == pytest.approx(0.10)
+    assert rot_group[2]['reward'] == pytest.approx(0.0)
+
+    # 2. Idiomatic signals count read_file/write_file/RLM primitives and stop zeroing eval bonus when bash_calls > 0.
+    turns = [
+        {
+            'invocation_role': 'root',
+            'target': {
+                'tool_calls': [
+                    {'function': {'name': 'read_file', 'arguments': '{"path":"app.py"}'}},
+                    {'function': {'name': 'eval', 'arguments': json.dumps({'code': 'const x = await spawnInspector("logs"); return await compressOutput(x);'})}},
+                    {'function': {'name': 'write_file', 'arguments': '{"path":"app.py","content":"ok"}'}},
+                    {'function': {'name': 'bash', 'arguments': '{"command":"pytest -q"}'}},
+                ],
+            },
+        },
+    ]
+    sig = tr.extract_idiomatic_signals(turns, scored_row={'called_procedures_count': 1})
+    assert sig.file_tool_calls == 2
+    assert sig.rlm_primitive_calls == 2
+    assert sig.natlang_eval_calls == 1
+    assert sig.bash_calls == 1
+    assert sig.mounted_proc_calls == 1
+    bonus = tr.compute_idiomatic_bonus(sig, passed=True, cap=0.05)
+    assert bonus > 0.02
+
+    # 3. ALL_PASS_GATED_RUBRIC_BONUSES strips nested_proc and kb_used on all-pass groups.
+    assert 'nested_proc' in tr.ALL_PASS_GATED_RUBRIC_BONUSES
+    assert 'kb_used' in tr.ALL_PASS_GATED_RUBRIC_BONUSES
+    sc_a = tr.score_evolve_swe_rubric(passed=True, called_procedures=1, applied_kb_count=2)
+    sc_b = tr.score_evolve_swe_rubric(passed=True, called_procedures=0, applied_kb_count=0)
+    all_pass = [
+        {'passed': True, 'timed_out': False, 'reward': sc_a.reward, 'rubric_score': sc_a, 'turns': []},
+        {'passed': True, 'timed_out': False, 'reward': sc_b.reward, 'rubric_score': sc_b, 'turns': []},
+    ]
+    tr.apply_tinker_reward_shaping(all_pass)
+    assert all_pass[0]['reward'] == pytest.approx(1.0)
+    assert all_pass[1]['reward'] == pytest.approx(1.0)
+
 

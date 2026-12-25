@@ -7,8 +7,8 @@
     "SKILL.md",
     "sqlHelper.ts",
     "reviewSqlPlan.nl",
-    "sql-inspect-before-write.ts",
-    "verify-query.ts",
+    "sqlInspectBeforeWrite.ts",
+    "verifyQuery.ts",
     "sqliteCommand.ts"
   ],
   "domainPackage": {

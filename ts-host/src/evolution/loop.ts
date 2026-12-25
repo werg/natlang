@@ -36,7 +36,10 @@ import {
 } from '../environments/index.js';
 import { loadCallableFolder, type ItemRecord, type ModuleRecord } from '../runtime/loader.js';
 import { nodeSourceFiles } from '../runtime/node-source-files.js';
-import { checkProject } from '../compiler/node-project.js';
+import { checkProject, nodeProjectFiles } from '../compiler/node-project.js';
+import { checkDomainAndPackages } from '../compiler/project.js';
+import type { DurableSupportRecord, PendingCallTraceRecord } from '../runtime/jit.js';
+import { openFileDurableJitSupportStore } from '../runtime/jit-support-store-node.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
 import { isTaskDiaryNoise, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
 import { openUnifiedMemory } from '../memory/unified-store.js';
@@ -488,14 +491,41 @@ const KNOWN_BUILTIN_CAMEL_CALLS = new Set([
   'writeFile', 'readFile', 'listFiles', 'editFile', 'patchFile', 'sliceOutput', 'searchOutput',
   'readSkill', 'spawnInspector', 'askBatch', 'compressOutput', 'iterateOn', 'withMeasure', 'withLimit',
   'readText', 'writeText', 'checkDomain', 'scaffoldPackage', 'recordOutcome', 'curateWithCanaryGuard',
-  'returnResult', 'compactHistory', 'readPage', 'readCode',
-  // Standard JS/TS / Node / Python camelCase methods & helpers
+  'returnResult', 'compactHistory', 'readPage', 'readCode', 'listLessons', 'addLesson', 'retireLesson',
+  'mergeLessonsFrom', 'compactLessons', 'asNatlangService',
+  // Standard JS/TS / Node / Python / Web camelCase methods & helpers
   'toString', 'valueOf', 'hasOwnProperty', 'startsWith', 'endsWith', 'indexOf', 'lastIndexOf',
   'toLowerCase', 'toUpperCase', 'charAt', 'charCodeAt', 'slice', 'splice', 'concat', 'forEach',
-  'flatMap', 'findIndex', 'isArray', 'fromEntries', 'defineProperty', 'getPrototypeOf', 'setTimeout',
-  'clearTimeout', 'setInterval', 'clearInterval', 'parseInt', 'parseFloat', 'isFinite', 'isNaN',
-  'encodeURIComponent', 'decodeURIComponent', 'readFileSync', 'writeFileSync', 'existsSync', 'mkdirSync',
-  'readdirSync', 'rmSync', 'chmodSync', 'execFileSync', 'toFixed', 'toISOString', 'getTime',
+  'flatMap', 'findIndex', 'findLast', 'findLastIndex', 'reduceRight', 'toSorted', 'toReversed', 'toSpliced',
+  'isArray', 'fromEntries', 'defineProperty', 'getPrototypeOf', 'getOwnPropertyNames', 'getOwnPropertyDescriptor',
+  'hasOwn', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'parseInt', 'parseFloat',
+  'isFinite', 'isNaN', 'isInteger', 'isSafeInteger', 'encodeURIComponent', 'decodeURIComponent',
+  'readFileSync', 'writeFileSync', 'existsSync', 'mkdirSync', 'readdirSync', 'rmSync', 'chmodSync',
+  'execFileSync', 'execSync', 'spawnSync', 'statSync', 'lstatSync', 'realpathSync', 'readlinkSync',
+  'unlinkSync', 'renameSync', 'copyFileSync', 'cpSync', 'appendFileSync', 'openSync', 'closeSync',
+  'writeSync', 'readSync', 'toFixed', 'toPrecision', 'toExponential', 'toISOString', 'toLocaleString',
+  'getTime', 'getFullYear', 'getMonth', 'getDate', 'getHours', 'getMinutes', 'getSeconds', 'getMilliseconds',
+  'trimStart', 'trimEnd', 'padStart', 'padEnd', 'replaceAll', 'matchAll', 'localeCompare',
+  'fromCharCode', 'fromCodePoint', 'codePointAt', 'allSettled', 'addEventListener', 'removeEventListener',
+  'querySelector', 'querySelectorAll', 'getElementById', 'createElement', 'appendChild', 'removeChild',
+  'setAttribute', 'getAttribute', 'hasAttribute', 'preventDefault', 'stopPropagation', 'arrayBuffer', 'getReader',
+]);
+
+const KNOWN_EXTERNAL_RECEIVERS = new Set([
+  // Standard JS/Node/Web globals & stdlib modules
+  'JSON', 'Math', 'Object', 'Array', 'Number', 'String', 'Date', 'Promise', 'RegExp', 'Map', 'Set',
+  'WeakMap', 'WeakSet', 'Symbol', 'BigInt', 'Error', 'Buffer', 'Reflect', 'Intl', 'URL', 'URLSearchParams',
+  'TextEncoder', 'TextDecoder', 'console', 'process', 'globalThis', 'window', 'document', 'navigator',
+  'crypto', 'fs', 'path', 'os', 'child_process', 'http', 'https', 'net', 'tls', 'dns', 'stream',
+  'zlib', 'util', 'vm', 'assert', 'timers',
+  // Standard Python / Java / C++ libraries & namespaces
+  'plt', 'np', 'pd', 're', 'sys', 'subprocess', 'shutil', 'sqlite3', 'datetime', 'collections',
+  'itertools', 'functools', 'unittest', 'pytest', 'logging', 'argparse', 'json', 'csv', 'xml',
+  'urllib', 'requests', 'flask', 'django', 'torch', 'tf', 'cv2', 'sklearn', 'scipy', 'sympy',
+  'matplotlib', 'seaborn', 'PIL', 'Image', 'System', 'Collections', 'Arrays', 'Files', 'Paths',
+  'Objects', 'Optional', 'Stream', 'Collectors', 'Integer', 'Double', 'Long', 'Boolean',
+  'BigDecimal', 'BigInteger', 'LocalDate', 'LocalDateTime', 'Instant', 'Duration', 'Pattern',
+  'Matcher', 'Runtime', 'Thread', 'ProcessBuilder', 'DriverManager', 'PreparedStatement', 'ResultSet', 'std',
 ]);
 
 /** Collect all real exported function/module names from `.ts` and `.nl` files in a package (and optional domain kernel). */
@@ -581,20 +611,77 @@ export function checkLessonGraduationHygiene(
   ) {
     return { ok: false, reason: 'contains single-task hardcoded print contract, function walkthrough spoiler, task ID, or rubric fixture' };
   }
-  // 3. Reject calls to unverified non-existent camelCase helper functions not in package exports
+  // 3. Reject calls to unverified non-existent camelCase helper functions (bare or module-qualified `mod.fakeFn()`)
+  // not exported by the target package.
   if (exportedHelpers) {
-    for (const m of trimmed.matchAll(/(?<![.\w$/])([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\s*\(/g)) {
-      const fnName = m[1]!;
+    for (const m of trimmed.matchAll(/(?<![\w$/])(?:([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*)?([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\s*\(/g)) {
+      const receiver = m[1];
+      const fnName = m[2]!;
+      if (receiver && KNOWN_EXTERNAL_RECEIVERS.has(receiver)) continue;
       if (KNOWN_BUILTIN_CAMEL_CALLS.has(fnName)) continue;
       if (!exportedHelpers.has(fnName)) {
+        const display = receiver ? `${receiver}.${fnName}()` : `${fnName}()`;
         return {
           ok: false,
-          reason: `references unverified non-existent helper function "${fnName}()" not exported by the target package`,
+          reason: `references unverified non-existent helper function "${display}" not exported by the target package`,
         };
       }
     }
   }
   return { ok: true };
+}
+
+function countJitSupportLines(rootDir: string): number {
+  const filePath = join(rootDir, '.natlang', 'jit-support.jsonl');
+  if (!existsSync(filePath)) return 0;
+  try {
+    return readFileSync(filePath, 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean).length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Persist newly appended JIT support records written inside a transient `candidateDomainRoot`
+ * (during counterfactual retry or reference execution) atomically to `liveDomainRoot/.natlang/jit-support.jsonl`
+ * so oracle-verified JIT support is never discarded when `candidateDomainRoot` is cleaned up.
+ */
+function persistCandidateJitSupport(
+  liveDomainRoot: string,
+  candidateRoot: string,
+  priorLineCount: number,
+): number {
+  const candPath = join(candidateRoot, '.natlang', 'jit-support.jsonl');
+  if (!existsSync(candPath)) return priorLineCount;
+  let lines: string[];
+  try {
+    lines = readFileSync(candPath, 'utf8')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+  } catch {
+    return priorLineCount;
+  }
+  if (lines.length <= priorLineCount) return lines.length;
+  const liveStore = openFileDurableJitSupportStore(join(liveDomainRoot, '.natlang', 'jit-support.jsonl'));
+  for (const line of lines.slice(priorLineCount)) {
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (parsed.entry_kind === 'pending_trace') {
+        const { entry_kind: _ignored, ...trace } = parsed;
+        liveStore.recordPendingTrace(trace as unknown as PendingCallTraceRecord);
+      } else {
+        const { entry_kind: _ignored, ...rec } = parsed;
+        liveStore.append(rec as unknown as DurableSupportRecord);
+      }
+    } catch {
+      // Skip malformed line cleanly.
+    }
+  }
+  return lines.length;
 }
 
 function recordKbOutcomesAcrossDomain(
@@ -1235,6 +1322,7 @@ export async function runLivingEvolutionStep(options: {
           let secondRun: ExecutorRunOutput;
           let secondMilestones: MilestoneEvent[];
           let activeCandidateBundle = bundle;
+          let candJitLineCount = isLocalRepair ? 0 : countJitSupportLines(candidateDomainRoot);
           if (isLocalRepair) {
             const second = await withMilestoneCollector(() =>
               activeRetryExecutor({ task, env, bundle, attemptIndex: round, domainRoot }),
@@ -1245,6 +1333,7 @@ export async function runLivingEvolutionStep(options: {
             // Shared edit: true counterfactual reset + re-discover/mount any newly scaffolded packages in candidateDomainRoot
             await env.reset();
             activeCandidateBundle = mountForRoot(candidateDomainRoot);
+            candJitLineCount = countJitSupportLines(candidateDomainRoot);
             const second = await withMilestoneCollector(() =>
               activeRetryExecutor({
                 task,
@@ -1290,6 +1379,11 @@ export async function runLivingEvolutionStep(options: {
                 sourceGroup: task.sourceGroup,
               });
             } catch { /* never fail a retry on JIT support recording */ }
+          }
+          if (elig.canLearn && !isLocalRepair) {
+            try {
+              candJitLineCount = persistCandidateJitSupport(domainRoot, candidateDomainRoot, candJitLineCount);
+            } catch { /* never fail a retry on JIT support persistence */ }
           }
 
           const { changedFiles, deletedFiles, fileDiffs } = preDiff;
@@ -1363,6 +1457,11 @@ export async function runLivingEvolutionStep(options: {
                   sourceGroup: task.sourceGroup,
                 });
               } catch { /* never fail a reference run on JIT support recording */ }
+            }
+            if (elig.canLearn) {
+              try {
+                candJitLineCount = persistCandidateJitSupport(domainRoot, candidateDomainRoot, candJitLineCount);
+              } catch { /* never fail a reference run on JIT support persistence */ }
             }
             if (elig.canExport && options.exporter) {
               const refDiff = captureWorkspaceDiff(env.workspaceRoot);
@@ -1678,8 +1777,8 @@ export async function runLivingEvolutionStep(options: {
           if (roundAdmitted) {
             if (selectionStrategy !== 'pareto' || round >= maxRounds) break;
             // Never reset/wipe a passing local_repair workspace or burn a redundant 2nd Architect+retry round
-            // once the student already passes verification + sanity check cleanly.
-            if (isLocalRepair || (secondPassed && !secondCritical && (!roundSanityRan || sanityOk))) break;
+            // once the candidate is already cleanly verified (`student_verified` or `reference_verified`).
+            if (isLocalRepair || roundTier === 'reference_verified' || (secondPassed && !secondCritical && (!roundSanityRan || sanityOk))) break;
             const latestCand = paretoCandidates[paretoCandidates.length - 1];
             if (latestCand && latestCand.passed && latestCand.quality >= 1 && latestCand.servingCostMultiplier <= 1) break;
             rmSync(candidateDomainRoot, { recursive: true, force: true });
@@ -1869,6 +1968,8 @@ export function isDuplicateGraduatedSkillBullet(existingBullet: string, candidat
   return jaccard >= 0.55 || (Math.min(a.size, b.size) >= 6 && overlap >= 0.5);
 }
 
+export const MAX_SKILL_CHARS = 4500;
+
 /**
  * Periodic cleanup & compression ("sleep") pass for a living domain codebase.
  * Includes originating `taskIds` and `sourceGroups` on KB curation exports so exclusions apply cleanly.
@@ -1977,27 +2078,35 @@ export function consolidateDomainWorkspace(
     for (const [skillPath, bucket] of bySkillPath) {
       if (!bucket.items.length) continue;
       const existingSkill = existsSync(skillPath) ? readFileSync(skillPath, 'utf8') : '';
-      const additions = bucket.items.map(
-        (e) => `\n<!-- kb:${e.recordId} -->\n- **[${e.scope} | lift=${e.observedLift.toFixed(2)}]** ${e.text}\n`,
-      );
       const hasGraduatedHeader = existingSkill.includes('## Graduated Experience');
       const header = existingSkill.trim().length
         ? hasGraduatedHeader
           ? `${existingSkill.trimEnd()}\n`
           : `${existingSkill.trimEnd()}\n\n## Graduated Experience\n`
         : `# ${bucket.label} Playbook\n\n## Graduated Experience\n`;
+      const acceptedItems: ProjectKbEntry[] = [];
+      const acceptedAdditions: string[] = [];
+      let totalChars = header.length;
+      for (const e of bucket.items) {
+        const block = `\n<!-- kb:${e.recordId} -->\n- **[${e.scope} | lift=${e.observedLift.toFixed(2)}]** ${e.text}\n`;
+        if (totalChars + block.length > MAX_SKILL_CHARS) continue;
+        acceptedItems.push(e);
+        acceptedAdditions.push(block);
+        totalChars += block.length;
+      }
+      if (!acceptedItems.length) continue;
       mkdirSync(dirname(skillPath), { recursive: true });
-      writeFileSync(skillPath, `${header}${additions.join('')}`, 'utf8');
-      graduated.push({ target: bucket.label, count: bucket.items.length, skillPath });
+      writeFileSync(skillPath, `${header}${acceptedAdditions.join('')}`, 'utf8');
+      graduated.push({ target: bucket.label, count: acceptedItems.length, skillPath });
       try {
-        for (const entry of bucket.items) {
+        for (const entry of acceptedItems) {
           domainMemory.mirrorLessonToJit(entry);
           if (entry.scope.startsWith('fn:')) {
             domainMemory.invalidateCompiledArtifacts({ kind: 'all', siteId: entry.scope.slice('fn:'.length) });
           }
         }
       } catch { /* never fail consolidation on JIT mirroring */ }
-      for (const entry of bucket.items) {
+      for (const entry of acceptedItems) {
         options.exporter?.recordKbCuration({
           domain: options.domain ?? 'unknown',
           action: 'GRADUATE',
@@ -2161,7 +2270,11 @@ export async function runArchitecturalConsolidation(options: {
       };
     }
 
-    const check = checkProject(candidateDomainRoot);
+    const check = checkDomainAndPackages(candidateDomainRoot, {
+      files: nodeProjectFiles,
+      write: false,
+      checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
+    });
     const errors = check.diagnostics.filter((d) => d.severity === 'error');
     if (errors.length) {
       return {

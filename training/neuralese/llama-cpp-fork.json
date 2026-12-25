@@ -1,8 +1,9 @@
 {
-  "description": "llama.cpp fork serving natlang's native models: native state spans (consume), native state production (producer adapter and capture) and the native-state protocol (/v1/neuralese/info, /v1/neuralese/native-states), decision readout (/v1/natlang/score), guided generation (guidance) and per-sequence LoRA in llama-server; parity dumps in tools/neuralese. The pinned commit is the default branch neuralese merged with upstream 0893ec98f (NATLANG_FORK.md there), including backend-sampling RL capture and guidance bans; it is also natlang's managed runtime release natlang-b12067. A separate git checkout, not vendored; vendor/llama.cpp is a converter snapshot of the pinned commit. The browser's wllama is built from this branch.",
+  "description": "llama.cpp fork serving natlang's native models: native state spans (consume), native state production (producer adapter, text-write, and capture) and the native-state protocol (/v1/neuralese/info, /v1/neuralese/native-states), decision readout (/v1/natlang/score with 1-token single-pass fast path, reasoned scoring, shared prefix promotion, and template kwargs), guided generation (guidance) and per-sequence LoRA in llama-server; parity dumps in tools/neuralese. The pinned commit is the default branch neuralese at natlang's managed runtime release natlang-b12101 (20ea0aacb), which ships single-pass Decision Head scoring (fa520b783), reasoned decision scoring (0bee37915), shared-prefix decision scoring (af0f93100), native.text-write/native.capture, and default_template_kwargs. A separate git checkout, not vendored; vendor/llama.cpp is a converter snapshot. The browser's wllama is built from this branch.",
   "path": "../llama.cpp-neuralese",
   "branch": "neuralese",
-  "commit": "a6401bbd37529eda6b94e38d8ab63a35647c5204",
+  "commit": "20ea0aacb255e73cd21869561e1dc77eb82265d5",
+  "release": "natlang-b12101",
   "upstream": "https://github.com/ggml-org/llama.cpp",
   "repository": "https://github.com/werg/llama.cpp-neuralese",
   "converter_snapshot": {

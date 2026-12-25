@@ -6,9 +6,9 @@
  * counterfactual worlds for causal swaps, retries, and RL rollouts.
  */
 import { spawn } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { untrusted, type Untrusted } from '../runtime/surface.js';
 import {
   assertWritablePath,
@@ -351,6 +351,34 @@ function listBaselineRelativeFiles(root: string): Set<string> {
   return out;
 }
 
+function listBaselineSymlinks(root: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const walk = (dir: string) => {
+    if (!existsSync(dir)) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        try {
+          out.set(relative(root, full).split(sep).join('/'), readlinkSync(full));
+        } catch {
+          // Ignore unreadable symlink.
+        }
+      } else if (entry.isDirectory()) {
+        walk(full);
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
 const TRUSTED_VERIFIER_SITECUSTOMIZE = [
   'def _natlang_install_guards():',
   '    import builtins, os, sys',
@@ -532,6 +560,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
   private readonly sourceDir: string;
   private readonly baselineGitConfig: string;
   readonly baselineFiles: ReadonlySet<string>;
+  private readonly baselineSymlinks: ReadonlyMap<string, string>;
   private readonly verifierCommand?: string;
   private readonly verifierDir?: string;
   private readonly verifierFn?: GitWorktreeEnvironmentOptions['verifierFn'];
@@ -545,6 +574,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     baseCommit: string,
     baselineGitConfig: string,
     baselineFiles: ReadonlySet<string>,
+    baselineSymlinks: ReadonlyMap<string, string>,
     security: SecurityPolicy,
     options: Pick<GitWorktreeEnvironmentOptions, 'verifierCommand' | 'verifierDir' | 'verifierFn'>,
   ) {
@@ -554,6 +584,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     this.baseCommit = baseCommit;
     this.baselineGitConfig = baselineGitConfig;
     this.baselineFiles = baselineFiles;
+    this.baselineSymlinks = baselineSymlinks;
     this.security = security;
     this.verifierCommand = options.verifierCommand;
     this.verifierDir = options.verifierDir ? resolve(options.verifierDir) : undefined;
@@ -594,12 +625,13 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     sanitizeGitConfigForHost(workspaceRoot);
     const baselineGitConfig = readFileSync(join(workspaceRoot, '.git', 'config'), 'utf8');
     const baselineFiles = listBaselineRelativeFiles(workspaceRoot);
+    const baselineSymlinks = listBaselineSymlinks(workspaceRoot);
     // Force-add all copied files (including .gitignore'd fixtures/deps) so reset() restores the exact initial state.
     await runGit(workspaceRoot, ['add', '-A', '-f']);
     await runGit(workspaceRoot, ['commit', '-q', '--allow-empty', '-m', 'natlang-sandbox-baseline']);
     const baseCommit = await runGit(workspaceRoot, ['rev-parse', 'HEAD']);
     const security = mergeSecurityPolicy(options.security);
-    const env = new GitWorktreeEnvironment(id, workspaceRoot, src, baseCommit, baselineGitConfig, baselineFiles, security, {
+    const env = new GitWorktreeEnvironment(id, workspaceRoot, src, baseCommit, baselineGitConfig, baselineFiles, baselineSymlinks, security, {
       verifierCommand: options.verifierCommand,
       verifierDir: options.verifierDir,
       verifierFn: options.verifierFn,
@@ -679,9 +711,38 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
     scrubGitHooks(this.workspaceRoot);
   }
 
+  private isBaselineSymlinkPath(relPath: string): boolean {
+    if (!this.baselineSymlinks.size) return false;
+    let candidateRel: string;
+    try {
+      candidateRel = resolveWorkspacePath(this.workspaceRoot, relPath, { allowExternalSymlinks: true }).rel;
+    } catch {
+      return false;
+    }
+    const parts = candidateRel.split('/').filter(Boolean);
+    let cur = '';
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      const expectedTarget = this.baselineSymlinks.get(cur);
+      if (expectedTarget !== undefined) {
+        try {
+          const full = join(this.workspaceRoot, cur);
+          if (lstatSync(full).isSymbolicLink() && readlinkSync(full) === expectedTarget) {
+            return true;
+          }
+        } catch {
+          return false;
+        }
+      }
+    }
+    return false;
+  }
+
   async readFile(relPath: string): Promise<Untrusted<string>> {
     this.assertActive();
-    const { abs } = resolveWorkspacePath(this.workspaceRoot, relPath);
+    const { abs } = resolveWorkspacePath(this.workspaceRoot, relPath, {
+      allowExternalSymlinks: this.isBaselineSymlinkPath(relPath),
+    });
     try {
       const content = readFileSync(abs, 'utf8');
       return untrusted(content, `env:${this.id}:file:${relPath}`);
@@ -728,7 +789,9 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
 
   async exists(relPath: string): Promise<boolean> {
     this.assertActive();
-    const { abs } = resolveWorkspacePath(this.workspaceRoot, relPath);
+    const { abs } = resolveWorkspacePath(this.workspaceRoot, relPath, {
+      allowExternalSymlinks: this.isBaselineSymlinkPath(relPath),
+    });
     return existsSync(abs);
   }
 
@@ -804,6 +867,13 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
         const full = join(dir, entry.name);
         if (entry.isDirectory()) walk(full);
         else if (entry.isFile()) out.push(relative(this.workspaceRoot, full).split(sep).join('/'));
+        else if (entry.isSymbolicLink()) {
+          try {
+            if (statSync(full).isFile()) out.push(relative(this.workspaceRoot, full).split(sep).join('/'));
+          } catch {
+            // Ignore dangling or unreadable symlinks.
+          }
+        }
       }
     };
     walk(abs);
@@ -869,7 +939,7 @@ export class GitWorktreeEnvironment implements ResettableEnvironment {
         PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
         HOME: isolatedHome,
         NATLANG_WORKSPACE: this.workspaceRoot,
-        PYTHONPATH: pyBootstrapDir,
+        PYTHONPATH: process.env.PYTHONPATH ? `${pyBootstrapDir}${delimiter}${process.env.PYTHONPATH}` : pyBootstrapDir,
         PYTHONDONTWRITEBYTECODE: '1',
         PYTHONNOUSERSITE: '1',
         ...(this.verifierDir ? { NATLANG_VERIFIER_DIR: this.verifierDir } : {}),

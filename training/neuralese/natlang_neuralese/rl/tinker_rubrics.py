@@ -49,6 +49,9 @@ DEFAULT_RUBRIC_MIX: dict[str, float] = {
 _NL_CALL_RE = re.compile(r'\bnl(?:\.with)?\s*(?:<|`|\()')
 _PARALLEL_RE = re.compile(r'\bPromise\.(?:all|allSettled)\s*\(')
 _AWAIT_SUBCALL_RE = re.compile(r'\bawait\s+[A-Za-z_][A-Za-z0-9_]*\s*\(')
+_RLM_PRIMITIVE_RE = re.compile(r'\b(?:spawnInspector|askBatch|compressOutput|iterateOn)\s*\(')
+_FILE_TOOLS = frozenset(('read_file', 'write_file', 'edit_file'))
+_RLM_TOOLS = frozenset(('spawnInspector', 'askBatch', 'compressOutput', 'iterateOn'))
 _RUBRIC_ALIASES = {
     'default': 'natlang_grpo',
     'grpo': 'natlang_grpo',
@@ -97,6 +100,9 @@ class IdiomaticSignals:
     repeated_actions: int = 0
     uses_parallel: bool = False
     uses_finish_eval: bool = False
+    file_tool_calls: int = 0
+    rlm_primitive_calls: int = 0
+    mounted_proc_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -287,6 +293,8 @@ def extract_idiomatic_signals(
     eval_calls = 0
     nl_subcalls = 0
     bash_calls = 0
+    file_tool_calls = 0
+    rlm_primitive_calls = 0
     uses_parallel = False
     uses_finish_eval = False
     child_invocations: set[str] = set()
@@ -318,6 +326,12 @@ def extract_idiomatic_signals(
             args = _parse_tool_args(fn.get('arguments') if 'arguments' in fn else tc.get('arguments'))
             if name == 'bash':
                 bash_calls += 1
+            elif name in _FILE_TOOLS:
+                file_tool_calls += 1
+            elif name in _RLM_TOOLS:
+                rlm_primitive_calls += 1
+                if name == 'askBatch':
+                    uses_parallel = True
             elif name == 'eval':
                 eval_calls += 1
                 code = str(args.get('code') or '')
@@ -328,8 +342,20 @@ def extract_idiomatic_signals(
                     if turn_nl == 0:
                         turn_nl = len(_AWAIT_SUBCALL_RE.findall(code))
                     nl_subcalls += turn_nl
+                    rlm_hits = _RLM_PRIMITIVE_RE.findall(code)
+                    if rlm_hits:
+                        rlm_primitive_calls += len(rlm_hits)
+                        if any('askBatch' in h for h in rlm_hits):
+                            uses_parallel = True
                     if _PARALLEL_RE.search(code):
                         uses_parallel = True
+
+    mounted_proc_calls = 0
+    if isinstance(scored_row, Mapping):
+        mounted_proc_calls = (
+            int(scored_row.get('called_procedures_count') or len(scored_row.get('calledProcedures') or ()))
+            + int(scored_row.get('nested_child_calls') or scored_row.get('nestedChildCalls') or 0)
+        )
 
     # Real between-call Neuralese exchanges from execution_graph (never from text markers!).
     neuralese_exchanges = 0
@@ -401,6 +427,9 @@ def extract_idiomatic_signals(
         repeated_actions=repeated_actions,
         uses_parallel=uses_parallel,
         uses_finish_eval=uses_finish_eval,
+        file_tool_calls=file_tool_calls,
+        rlm_primitive_calls=rlm_primitive_calls,
+        mounted_proc_calls=mounted_proc_calls,
     )
 
 
@@ -413,31 +442,53 @@ def compute_idiomatic_bonus(
 ) -> float:
     """Compute a strictly pass-only, capped bonus in ``[0, cap]`` for idiomatic Natlang usage.
 
-    Rewards real between-call Neuralese exchanges, clean ``nl`` / subfunction composition, and clean ``eval`` usage
-    without brute-force ``bash`` loops or repeated no-progress actions. Never applies on failing or timed-out episodes
-    and never pushes a passing episode below its base pass reward.
+    Rewards real between-call Neuralese exchanges, clean ``nl`` / mounted procedure / RLM primitive composition,
+    structured file tools, and ``eval`` usage (including when paired with ``bash`` for test runners / sqlite3),
+    while keeping pure raw ``bash`` loops at 0. Never applies on failing or timed-out episodes and never pushes a
+    passing episode below its base pass reward.
     """
     c = float(cap or 0.0)
     if c <= 0.0 or not passed or timed_out:
         return 0.0
-    # Pure raw bash without Natlang primitives earns 0 idiomatic bonus.
-    if signals.bash_calls > 0 and signals.natlang_eval_calls == 0 and signals.child_invocations == 0 and signals.nl_subcalls == 0:
+    # Pure raw bash without Natlang, RLM, mounted procedure, or structured file tools earns 0 idiomatic bonus.
+    if (
+        signals.bash_calls > 0
+        and signals.natlang_eval_calls == 0
+        and signals.child_invocations == 0
+        and signals.nl_subcalls == 0
+        and signals.rlm_primitive_calls == 0
+        and signals.mounted_proc_calls == 0
+        and signals.file_tool_calls == 0
+    ):
         return 0.0
 
     score_frac = 0.0
     if signals.neuralese_exchanges > 0:
         score_frac += 0.40
-    if (signals.child_invocations > 0 or signals.nl_subcalls > 0) and signals.repeated_actions == 0:
-        score_frac += 0.35
-    elif signals.child_invocations > 0 or signals.nl_subcalls > 0:
-        score_frac += 0.15
-    if signals.natlang_eval_calls > 0 and signals.bash_calls == 0:
-        score_frac += 0.25 if signals.repeated_actions == 0 else 0.10
+    if signals.child_invocations > 0 or signals.nl_subcalls > 0 or signals.mounted_proc_calls > 0:
+        score_frac += 0.35 if signals.repeated_actions == 0 else 0.15
+    if signals.rlm_primitive_calls > 0:
+        score_frac += 0.30 if signals.repeated_actions == 0 else 0.15
+    if signals.natlang_eval_calls > 0:
+        if signals.bash_calls == 0:
+            score_frac += 0.25 if signals.repeated_actions == 0 else 0.10
+        else:
+            # Reward verified passes combining eval with bash (e.g. pytest/sqlite3) instead of zeroing out.
+            score_frac += 0.20 if signals.repeated_actions == 0 else 0.10
     elif signals.uses_parallel and signals.bash_calls == 0:
         score_frac += 0.15
+    if signals.file_tool_calls > 0 and signals.repeated_actions == 0:
+        score_frac += 0.15
 
-    # Dampen if brute-force bash dominates over Natlang calls.
-    if signals.bash_calls >= 3 and signals.bash_calls > (signals.natlang_eval_calls + signals.child_invocations):
+    # Dampen if brute-force bash dominates over structured Natlang/RLM/file calls.
+    structured_calls = (
+        signals.natlang_eval_calls
+        + signals.child_invocations
+        + signals.rlm_primitive_calls
+        + signals.mounted_proc_calls
+        + signals.file_tool_calls
+    )
+    if signals.bash_calls >= 3 and signals.bash_calls > structured_calls:
         score_frac *= 0.5
     if signals.repeated_actions >= 2:
         score_frac *= 0.5
@@ -485,13 +536,33 @@ def _episode_repeated_actions(ep: Mapping[str, Any]) -> int:
     return 0
 
 
-BUDGET_EXHAUSTION_OUTCOMES = frozenset(('budget_exhaustion', 'repetition'))
+def _episode_turn_count(ep: Mapping[str, Any]) -> int:
+    """Extract total turn / model-call count for one episode."""
+    turns = ep.get('turns')
+    n_turns = len(turns) if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)) else 0
+    return max(
+        n_turns,
+        int(ep.get('model_calls') or 0),
+        int(ep.get('inkling_calls') or 0),
+    )
+
+
+BUDGET_EXHAUSTION_OUTCOMES = frozenset((
+    'budget_exhaustion',
+    'repetition',
+    'timeout',
+    'timed_out',
+    'high_turn_context_rot',
+))
 LOOPING_FAILURE_REPEATED_ACTIONS = 4
+HIGH_TURN_ROT_TURNS = 20
 ALL_PASS_GATED_RUBRIC_BONUSES = (
     'efficiency',
     'compactness',
     'inkling_efficiency',
     'worker_delegation',
+    'nested_proc',
+    'kb_used',
 )
 
 
@@ -550,11 +621,16 @@ def apply_tinker_reward_shaping(
             stripped = 0.0
             if isinstance(sc, RubricScore):
                 new_comps = dict(sc.components)
+                stripped_arch = 0.0
                 for bonus_key in ALL_PASS_GATED_RUBRIC_BONUSES:
                     val = float(new_comps.get(bonus_key) or 0.0)
                     if val > 0.0:
                         stripped += val
                         new_comps[bonus_key] = 0.0
+                        if bonus_key in ('nested_proc', 'kb_used'):
+                            stripped_arch += val
+                if stripped_arch > 0.0 and 'architecture' in new_comps:
+                    new_comps['architecture'] = max(0.0, float(new_comps['architecture'] or 0.0) - stripped_arch)
                 if stripped > 0.0:
                     ep['reward'] = float(ep['reward']) - stripped
                     ep['all_pass_micro_bonuses_zeroed'] = True
@@ -604,8 +680,9 @@ def apply_tinker_reward_shaping(
                             components=new_comps,
                         )
 
-    # 0b. Explicit budget_exhaustion / repetition / action-loop penalty (mixed pass/fail groups ONLY;
-    # never fire on zero-pass groups where negative penalties would manufacture positive advantage on wrong answers).
+    # 0b. Explicit budget_exhaustion / repetition / timeout / high-turn context-rot / action-loop penalty
+    # (mixed pass/fail groups ONLY; never fire on zero-pass groups where negative penalties would manufacture
+    # positive advantage on wrong answers).
     b_pen = max(0.0, float(budget_exhaustion_penalty or 0.0))
     penalized_ids: set[int] = set()
     if b_pen > 0.0 and passing and len(episodes) >= 2:
@@ -614,7 +691,9 @@ def apply_tinker_reward_shaping(
             if (not bool(ep.get('passed')) or bool(ep.get('timed_out')))
             and (
                 str(ep.get('outcome') or '') in BUDGET_EXHAUSTION_OUTCOMES
+                or bool(ep.get('timed_out'))
                 or _episode_repeated_actions(ep) >= LOOPING_FAILURE_REPEATED_ACTIONS
+                or _episode_turn_count(ep) >= HIGH_TURN_ROT_TURNS
             )
         ]
         if exhausted and len(exhausted) < len(episodes):
@@ -700,12 +779,30 @@ def apply_tinker_reward_shaping(
             cb *= scale
             ib *= scale
         added = cb + ib
+        # Preserve strict dominance of direct Task-1 pass (>= 1.0 + transfer) over fail-then-repair in evolve_architect:
+        # shaping bonuses must never push a fail-then-repair episode to or above the direct-pass floor.
+        sc = ep.get('rubric_score')
+        if (
+            added > 0.0
+            and str(ep.get('rubric_kind') or (sc.family if isinstance(sc, RubricScore) else '')) == 'evolve_architect'
+            and ep.get('initial_passed') is False
+            and passed
+        ):
+            t_comp = float(sc.components.get('transfer') or 0.0) if isinstance(sc, RubricScore) else (
+                0.35 if ep.get('transfer_passed') is True else 0.0
+            )
+            repair_cap = 0.94 + t_comp
+            headroom = max(0.0, repair_cap - float(ep['reward']))
+            if added > headroom:
+                scale = headroom / added if added > 0.0 else 0.0
+                cb *= scale
+                ib *= scale
+                added = cb + ib
 
         ep['concise_pass_bonus'] = round(cb, 6)
         ep['idiomatic_bonus'] = round(ib, 6)
         if added > 0.0:
             ep['reward'] = float(ep['reward']) + added
-        sc = ep.get('rubric_score')
         if isinstance(sc, RubricScore):
             new_comps = dict(sc.components)
             new_comps['concise_pass_bonus'] = round(cb, 6)
@@ -1144,6 +1241,7 @@ def score_evolve_architect_rubric(
                 'admitted': 0.0,
                 'transfer': transfer_bonus,
                 'architecture': nested_bonus + kb_bonus,
+                'nested_proc': nested_bonus,
                 'kb_used': kb_bonus,
                 'efficiency': eff,
             },
@@ -1159,8 +1257,9 @@ def score_evolve_architect_rubric(
         mod_bonus = 0.06 if (has_modular_code or int(called_procedures) > 0 or int(nested_child_calls) > 0) else 0.0
         kb_bonus = 0.04 if int(applied_kb_count) > 0 else 0.0
         arch_bonus = mod_bonus + kb_bonus
-        # Cap pre-transfer fail-then-repair reward strictly below 0.95 (and strictly below 1.0 direct-pass baseline).
-        max_repair_pre_transfer = 0.94
+        # Cap pre-transfer fail-then-repair reward strictly below 0.90 (and strictly below 1.0 direct-pass baseline,
+        # leaving headroom so even pass-only shaping bonuses can never allow fail-first + repair to match direct pass).
+        max_repair_pre_transfer = 0.89
         raw_pre_transfer = lift + admitted_bonus + arch_bonus + eff
         eff_applied = max(0.0, min(eff, max_repair_pre_transfer - (lift + admitted_bonus + arch_bonus)))
         pre_transfer = min(max_repair_pre_transfer, raw_pre_transfer)

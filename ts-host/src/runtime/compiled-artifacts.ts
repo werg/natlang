@@ -204,8 +204,15 @@ export function instantiateCrispFastPathSource(
     const msgs = errors.map((d) => ts.flattenDiagnosticMessageText(d.messageText, ' ')).join('; ');
     return { ok: false, reason: `TypeScript compilation failed: ${msgs}` };
   }
-  const moduleObj: { exports: Record<string, unknown> } = { exports: {} };
-  const sandbox = vm.createContext({ exports: moduleObj.exports, module: moduleObj });
+  const exportsObj = Object.create(null) as Record<string, unknown>;
+  const moduleObj = Object.assign(Object.create(null) as { exports: Record<string, unknown> }, { exports: exportsObj });
+  const sandboxBase = Object.assign(Object.create(null) as Record<string, unknown>, {
+    exports: exportsObj,
+    module: moduleObj,
+  });
+  const sandbox = vm.createContext(sandboxBase, {
+    codeGeneration: { strings: false, wasm: false },
+  });
   try {
     const script = new vm.Script(transpiled.outputText, { filename: `${safeSite}.js` });
     script.runInContext(sandbox, { timeout: 500 });
@@ -213,6 +220,12 @@ export function instantiateCrispFastPathSource(
     return { ok: false, reason: `failed to initialize: ${err instanceof Error ? err.message : String(err)}` };
   }
   const exp = moduleObj.exports;
+  if (typeof exp === 'function') {
+    return { ok: true, fn: exp as unknown as CrispFastPathFn<unknown[], unknown>, exportName: 'default' };
+  }
+  if (!exp || typeof exp !== 'object') {
+    return { ok: false, reason: `module does not export a callable function for "${siteId}"` };
+  }
   const candidates = [preferredExport, siteId, 'default', 'fastPath'].filter((v): v is string => !!v);
   for (const name of candidates) {
     if (typeof exp[name] === 'function') {

@@ -59,7 +59,7 @@ export function detectSqlTraps(sql: string): SqlTrapWarning[] {
 }
 
 /** Normalize SQLite result cells for deterministic comparison (trimming whitespace and rounding floats). */
-export function normalizeResultRows(rows: readonly (readonly unknown[])[], decimals = 4): string[][] {
+export function normalizeResultRows(rows: readonly (readonly unknown[])[], decimals: number = 4): string[][] {
   const factor = 10 ** decimals;
   return rows.map((row) =>
     row.map((cell) => {

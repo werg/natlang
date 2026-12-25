@@ -280,18 +280,21 @@ test('an opening larger than the budget does not make every turn a compaction re
     'compaction is asked for at most once while it cannot remove anything');
 });
 
-test('shownCharsFor and COMPACTION_NOTICE scale down proportionally for 57k and 65k context budgets vs 131k', async () => {
-  const { shownCharsFor } = await import('../dist/native/cutoff.js');
-  assert.equal(shownCharsFor(131072), 57344);
-  assert.equal(shownCharsFor(65536), 28672);
-  assert.equal(shownCharsFor(57344), 25088);
-  assert.equal(shownCharsFor(49152), 21504);
-  assert.equal(shownCharsFor(65536), shownCharsFor(131072) / 2);
+test('shownCharsFor caps default page at 10k while scaling proportionally below cap, and COMPACTION_NOTICE triggers proactively on 131k windows', async () => {
+  const { shownCharsFor, DEFAULT_MAX_SHOWN_CHARS } = await import('../dist/native/cutoff.js');
+  assert.equal(DEFAULT_MAX_SHOWN_CHARS, 10_000);
+  assert.equal(shownCharsFor(16384), 7168);
+  assert.equal(shownCharsFor(49152), 10_000);
+  assert.equal(shownCharsFor(57344), 10_000);
+  assert.equal(shownCharsFor(65536), 10_000);
+  assert.equal(shownCharsFor(131072), 10_000);
+  assert.equal(shownCharsFor(131072, { maxChars: Infinity }), 57344);
+  assert.equal(shownCharsFor(65536, { maxChars: Infinity }), 28672);
 
-  // At 57,344 tokens, COMPACTION_NOTICE triggers past 75% (~43k tokens), whereas at 131,072 tokens the exact same
-  // tool outputs never trigger compaction.
-  const runAt = async contextTokens => {
-    const { session } = open({ type: '() => number', instructions: 'Inspect three big tool outputs.' });
+  // Even on 131k context windows, proactive COMPACTION_NOTICE triggers once prompt tokens pass 28k (not 98k),
+  // while compactionMaxTokens: Infinity restores the uncapped 75% threshold.
+  const runAt = async (contextTokens, extraOpts = {}) => {
+    const { session } = open({ type: '() => number', instructions: 'Inspect multiple big tool outputs.' });
     const requests = [];
     let turn = 0;
     const driver = request => {
@@ -299,16 +302,18 @@ test('shownCharsFor and COMPACTION_NOTICE scale down proportionally for 57k and 
       turn++;
       if (compacting(request))
         return { calls: [['compact_history', { note: `Compacted at turn ${turn}.` }]], prompt_tokens: promptOf(request) };
-      if (turn <= 8)
-        return { calls: [['eval', { code: `console.log('a'.repeat(24000)); ${turn}` }]], prompt_tokens: promptOf(request) };
+      if (turn <= 14)
+        return { calls: [['eval', { code: `console.log('a'.repeat(9500)); ${turn}` }]], prompt_tokens: promptOf(request) };
       return { calls: [['return_result', { status: 'success', value: turn }]], prompt_tokens: promptOf(request) };
     };
-    await new NativeToolAgent(driver, { contextTokens, maxTurns: 20 }).run(session);
+    await new NativeToolAgent(driver, { contextTokens, maxTurns: 25, ...extraOpts }).run(session);
     return requests;
   };
   const tight = await runAt(57344);
-  const wide = await runAt(131072);
-  assert.ok(tight.some(compacting), '57k context triggers COMPACTION_NOTICE before reaching 57k tokens');
+  const wideProactive = await runAt(131072);
+  const wideUncapped = await runAt(131072, { compactionMaxTokens: Infinity });
+  assert.ok(tight.some(compacting), '57k context triggers COMPACTION_NOTICE proactively');
   assert.ok(tight.every(req => promptOf(req) < 57344), 'every prompt under 57k budget stays below 57,344 tokens');
-  assert.equal(wide.some(compacting), false, '131k context leaves the same ~50k conversation uncompacted');
+  assert.ok(wideProactive.some(compacting), '131k context triggers proactive COMPACTION_NOTICE past 28k tokens');
+  assert.equal(wideUncapped.some(compacting), false, '131k context with compactionMaxTokens: Infinity leaves ~40k conversation uncompacted');
 });

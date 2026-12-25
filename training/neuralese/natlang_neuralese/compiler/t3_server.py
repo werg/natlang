@@ -104,6 +104,286 @@ def _append_jsonl_atomic(path: Path, payload: dict) -> None:
             os.close(fd)
 
 
+class InklingSteeringBank:
+    """Thread-safe serving loader & retriever for Inkling KB steering vectors and codebooks.
+
+    Loads trained artifacts from:
+      - ``steering_bank.jsonl`` / ``inkling_steering_bank.jsonl`` (written by ``bank_steering_vectors``)
+      - ``codebook-step-*.pt`` checkpoints (written by ``train_inkling_kb_encoder.py``)
+      - or a directory containing either/both (auto-selecting latest ``codebook-step-*.pt``).
+
+    Returns exact variational slot 5-tuples ``(z, k, w, valid, log_sigma)`` consumable directly by
+    ``PerCallNeuralHKBCompiler`` alongside ``seed_kb`` and ``scoped_kb``, with fail-closed
+    ``exclude_tasks`` filtering and live retrieval telemetry.
+    """
+
+    def __init__(
+        self,
+        *,
+        source_path: Path,
+        key_dim: int,
+        value_dim: int,
+        entries: list[dict],
+        codebook_weight: torch.Tensor | None = None,
+        codebook_key_weight: torch.Tensor | None = None,
+    ) -> None:
+        self.source_path = Path(source_path).resolve()
+        self.key_dim = int(key_dim)
+        self.value_dim = int(value_dim)
+        self._entries = entries
+        self._codebook_weight = codebook_weight
+        self._codebook_key_weight = codebook_key_weight
+        self._lock = threading.Lock()
+        self._queries = 0
+        self._hits = 0
+        self._slots_injected = 0
+
+    @classmethod
+    def from_path(
+        cls,
+        path: str | Path,
+        *,
+        key_dim: int = 128,
+        value_dim: int = 256,
+        min_ablation_gain: float = 0.0,
+    ) -> 'InklingSteeringBank':
+        resolved = Path(path).resolve(strict=True)
+        jsonl_files: list[Path] = []
+        codebook_file: Path | None = None
+        if resolved.is_dir():
+            for name in ('steering_bank.jsonl', 'inkling_steering_bank.jsonl'):
+                cand = resolved / name
+                if cand.is_file():
+                    jsonl_files.append(cand)
+            cb_cands = sorted(resolved.glob('codebook-step-*.pt'))
+            if cb_cands:
+                codebook_file = cb_cands[-1]
+        elif resolved.suffix == '.jsonl':
+            jsonl_files.append(resolved)
+        elif resolved.suffix == '.pt':
+            codebook_file = resolved
+        else:
+            raise ValueError(f'Unsupported Inkling steering artifact path: {resolved}')
+
+        entries: list[dict] = []
+        for jf in jsonl_files:
+            with jf.open('r', encoding='utf-8') as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict) or 'z_slots' not in rec:
+                        continue
+                    gain = float(rec.get('ablation_gain', 0.0) or 0.0)
+                    if gain < float(min_ablation_gain):
+                        continue
+                    z_raw = torch.as_tensor(rec['z_slots'], dtype=torch.float32)
+                    if z_raw.ndim == 1:
+                        z_raw = z_raw.unsqueeze(0)
+                    if z_raw.ndim != 2 or int(z_raw.shape[-1]) != int(value_dim) or not torch.isfinite(z_raw).all():
+                        continue
+                    k_tensor: torch.Tensor | None = None
+                    if rec.get('key') is not None:
+                        kt = torch.as_tensor(rec['key'], dtype=torch.float32).reshape(-1)
+                        if int(kt.shape[0]) == int(key_dim) and torch.isfinite(kt).all() and float(kt.norm().item()) > 1e-6:
+                            k_tensor = torch.nn.functional.normalize(kt, dim=-1)
+                    entries.append({
+                        'task_id': str(rec.get('task_id') or '').strip() or None,
+                        'scope': str(rec.get('scope') or 'agentic'),
+                        'ablation_gain': gain,
+                        'z_slots': z_raw.contiguous(),
+                        'key': k_tensor,
+                        'text': str(rec.get('text') or ''),
+                    })
+        entries.sort(key=lambda item: float(item['ablation_gain']), reverse=True)
+
+        cb_weight: torch.Tensor | None = None
+        cb_key_weight: torch.Tensor | None = None
+        if codebook_file is not None and codebook_file.is_file():
+            payload = torch.load(codebook_file, map_location='cpu', weights_only=False)
+            cb_sd = payload.get('codebook') if isinstance(payload, dict) else None
+            if isinstance(cb_sd, dict) and 'weight' in cb_sd:
+                w = torch.as_tensor(cb_sd['weight'], dtype=torch.float32)
+                if w.ndim == 2 and int(w.shape[-1]) == int(value_dim) and torch.isfinite(w).all():
+                    cb_weight = w.contiguous()
+                if 'key_weight' in cb_sd and cb_sd['key_weight'] is not None:
+                    kw = torch.as_tensor(cb_sd['key_weight'], dtype=torch.float32)
+                    if (
+                        kw.ndim == 2
+                        and cb_weight is not None
+                        and int(kw.shape[0]) == int(cb_weight.shape[0])
+                        and int(kw.shape[-1]) == int(key_dim)
+                        and torch.isfinite(kw).all()
+                    ):
+                        cb_key_weight = torch.nn.functional.normalize(kw, dim=-1).contiguous()
+
+        if not entries and cb_weight is None:
+            raise ValueError(
+                f'Inkling steering path {resolved} yielded zero compatible steering entries or codebook vectors '
+                f'(expected key_dim={key_dim}, value_dim={value_dim})'
+            )
+        return cls(
+            source_path=resolved,
+            key_dim=key_dim,
+            value_dim=value_dim,
+            entries=entries,
+            codebook_weight=cb_weight,
+            codebook_key_weight=cb_key_weight,
+        )
+
+    def retrieve_variational_slots(
+        self,
+        q_vec: torch.Tensor | None,
+        *,
+        exclude_tasks: tuple[str, ...] = (),
+        max_slots: int = 4,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Retrieve up to ``max_slots`` Inkling steering vectors as ``(z, k, w, valid, log_sigma)``."""
+        cap = max(1, int(max_slots))
+        excluded = {str(t).strip() for t in exclude_tasks if t}
+        q_norm: torch.Tensor | None = None
+        if q_vec is not None:
+            qt = torch.as_tensor(q_vec, dtype=torch.float32).reshape(-1)
+            if int(qt.shape[0]) == self.key_dim and torch.isfinite(qt).all() and float(qt.norm().item()) > 1e-6:
+                q_norm = torch.nn.functional.normalize(qt, dim=-1)
+
+        chosen_z: list[torch.Tensor] = []
+        chosen_k: list[torch.Tensor] = []
+        chosen_w: list[float] = []
+
+        scored_entries: list[tuple[float, dict]] = []
+        for ent in self._entries:
+            if ent['task_id'] and ent['task_id'] in excluded:
+                continue
+            sim = 0.0
+            if q_norm is not None and ent['key'] is not None:
+                sim = float(torch.dot(q_norm, ent['key']).item())
+            score = sim + 0.05 * max(0.0, float(ent['ablation_gain']))
+            scored_entries.append((score, ent))
+        scored_entries.sort(key=lambda pair: pair[0], reverse=True)
+
+        for score, ent in scored_entries:
+            if len(chosen_z) >= cap:
+                break
+            z_mat = ent['z_slots']
+            ent_k = ent['key'] if ent['key'] is not None else torch.zeros(self.key_dim, dtype=torch.float32)
+            weight_val = max(0.1, min(1.0, 0.5 + 0.5 * score))
+            for slot_row in z_mat:
+                if len(chosen_z) >= cap:
+                    break
+                chosen_z.append(slot_row)
+                chosen_k.append(ent_k)
+                chosen_w.append(weight_val)
+
+        # Fall back / supplement from trained codebook atoms when bank entries didn't fill `cap`.
+        if len(chosen_z) < cap and self._codebook_weight is not None:
+            need = cap - len(chosen_z)
+            if q_norm is not None and self._codebook_key_weight is not None:
+                sims = self._codebook_key_weight @ q_norm
+                top_k = min(need, int(sims.shape[0]))
+                vals, idxs = torch.topk(sims, k=top_k)
+                for s_val, idx in zip(vals.tolist(), idxs.tolist()):
+                    chosen_z.append(self._codebook_weight[int(idx)])
+                    chosen_k.append(self._codebook_key_weight[int(idx)])
+                    chosen_w.append(max(0.1, min(1.0, 0.5 + 0.5 * float(s_val))))
+            else:
+                top_k = min(need, int(self._codebook_weight.shape[0]))
+                for idx in range(top_k):
+                    chosen_z.append(self._codebook_weight[idx])
+                    chosen_k.append(torch.zeros(self.key_dim, dtype=torch.float32))
+                    chosen_w.append(0.5)
+
+        with self._lock:
+            self._queries += 1
+            if chosen_z:
+                self._hits += 1
+                self._slots_injected += len(chosen_z)
+
+        if not chosen_z:
+            return (
+                torch.zeros((1, 1, self.value_dim), dtype=torch.float32),
+                torch.zeros((1, 1, self.key_dim), dtype=torch.float32),
+                torch.zeros((1, 1), dtype=torch.float32),
+                torch.zeros((1, 1), dtype=torch.bool),
+                torch.full((1, 1, self.value_dim), -1.4, dtype=torch.float32),
+            )
+
+        z_t = torch.stack(chosen_z, dim=0).unsqueeze(0)
+        k_t = torch.stack(chosen_k, dim=0).unsqueeze(0)
+        w_t = torch.tensor(chosen_w, dtype=torch.float32).unsqueeze(0)
+        v_t = torch.ones((1, len(chosen_z)), dtype=torch.bool)
+        ls_t = torch.full((1, len(chosen_z), self.value_dim), -1.4, dtype=torch.float32)
+        return z_t, k_t, w_t, v_t, ls_t
+
+    def health_payload(self) -> dict:
+        with self._lock:
+            queries = int(self._queries)
+            hits = int(self._hits)
+            slots = int(self._slots_injected)
+        return {
+            'active': True,
+            'source_path': str(self.source_path),
+            'bank_entries': len(self._entries),
+            'codebook_size': int(self._codebook_weight.shape[0]) if self._codebook_weight is not None else 0,
+            'has_codebook_keys': self._codebook_key_weight is not None,
+            'key_dim': self.key_dim,
+            'value_dim': self.value_dim,
+            'queries': queries,
+            'hits': hits,
+            'slots_injected': slots,
+        }
+
+
+class _CompositeSeedKB:
+    """Combines an optional SQLite ``SeedKnowledgeBase`` with an in-memory ``InklingSteeringBank``."""
+
+    def __init__(self, base_seed_kb, steering_bank: InklingSteeringBank) -> None:
+        self.base_seed_kb = base_seed_kb
+        self.steering_bank = steering_bank
+        self.path = str(base_seed_kb.path) if base_seed_kb is not None else str(steering_bank.source_path)
+        self.scopes = tuple(getattr(base_seed_kb, 'scopes', ())) + ('inkling:steering',)
+        self.key_dim = steering_bank.key_dim
+        self.value_dim = steering_bank.value_dim
+        self.kb = getattr(base_seed_kb, 'kb', None)
+
+    def retrieve_variational_slots(
+        self,
+        q_vec: torch.Tensor,
+        *,
+        exclude_tasks: tuple[str, ...] = (),
+        max_slots: int = 8,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        steer_cap = max(1, min(4, int(max_slots) // 2 if self.base_seed_kb is not None else int(max_slots)))
+        st_z, st_k, st_w, st_v, st_ls = self.steering_bank.retrieve_variational_slots(
+            q_vec, exclude_tasks=exclude_tasks, max_slots=steer_cap,
+        )
+        if self.base_seed_kb is None:
+            return st_z, st_k, st_w, st_v, st_ls
+        base_cap = max(1, int(max_slots) - int(st_v.sum().item()))
+        bz, bk, bw, bv, bls = self.base_seed_kb.retrieve_variational_slots(
+            q_vec, exclude_tasks=exclude_tasks, max_slots=base_cap,
+        )
+        if not bool(st_v.any()):
+            return bz, bk, bw, bv, bls
+        if not bool(bv.any()):
+            return st_z, st_k, st_w, st_v, st_ls
+        return (
+            torch.cat([bz, st_z], dim=1),
+            torch.cat([bk, st_k], dim=1),
+            torch.cat([bw, st_w], dim=1),
+            torch.cat([bv, st_v], dim=1),
+            torch.cat([bls, st_ls], dim=1),
+        )
+
+    def close(self) -> None:
+        if self.base_seed_kb is not None and hasattr(self.base_seed_kb, 'close'):
+            self.base_seed_kb.close()
+
+
 class CompiledSiteService:
     """Thread-safe Mode-P compiled-site service backed by `PerCallNeuralHKBCompiler`."""
 
@@ -116,10 +396,12 @@ class CompiledSiteService:
         support_store_path: str | Path | None = None,
         allow_kb_writes: bool | None = None,
         kb_rollout_log: str | Path | None = None,
+        inkling_steering: InklingSteeringBank | None = None,
     ):
         self.compiler = compiler
         self.compiler_sha = str(compiler_sha)
         self.policy_sha = str(policy_sha)
+        self.inkling_steering = inkling_steering
         self._support_store_path = Path(support_store_path) if support_store_path is not None else None
         self._kb_rollout_log = Path(kb_rollout_log) if kb_rollout_log is not None else None
         self._pending_kb_rollouts: OrderedDict[str, dict] = OrderedDict()
@@ -209,9 +491,11 @@ class CompiledSiteService:
                 if kb is not None else None
             )
             skb = self.compiler.seed_kb
+            base_skb = skb.base_seed_kb if isinstance(skb, _CompositeSeedKB) else skb
+            steering_bank = skb.steering_bank if isinstance(skb, _CompositeSeedKB) else self.inkling_steering
             seed_spec = (
-                (skb.path, skb.scopes, skb.key_dim, skb.value_dim, skb.kb.index_kind, bool(getattr(skb.kb, 'immutable', False)))
-                if skb is not None else None
+                (base_skb.path, base_skb.scopes, base_skb.key_dim, base_skb.value_dim, base_skb.kb.index_kind, bool(getattr(base_skb.kb, 'immutable', False)))
+                if base_skb is not None else None
             )
             q: queue.Queue = queue.Queue()
             startup_evt = threading.Event()
@@ -235,9 +519,15 @@ class CompiledSiteService:
                         worker_dv = _sqlite_data_version(thread_kb)
                     if seed_spec is not None:
                         s_path, s_scopes, s_kd, s_vd, s_idx, s_immutable = seed_spec
-                        thread_seed_kb = SeedKnowledgeBase(
+                        raw_thread_seed = SeedKnowledgeBase(
                             s_path, scopes=s_scopes, key_dim=s_kd, value_dim=s_vd, index=s_idx, immutable=s_immutable,
                         )
+                        thread_seed_kb = (
+                            _CompositeSeedKB(raw_thread_seed, steering_bank)
+                            if steering_bank is not None else raw_thread_seed
+                        )
+                    elif steering_bank is not None:
+                        thread_seed_kb = _CompositeSeedKB(None, steering_bank)
                 except BaseException as exc:
                     if thread_kb is not None:
                         try:
@@ -462,6 +752,7 @@ class CompiledSiteService:
         support_store_path: str | Path | None = None,
         allow_kb_writes: bool | None = None,
         kb_rollout_log: str | Path | None = None,
+        inkling_steering: InklingSteeringBank | str | Path | None = None,
     ) -> 'CompiledSiteService':
         """Load a Mode-P T3 service from a T2 ``learner-state.pt`` or ``best-compiler-state.pt``.
 
@@ -559,9 +850,19 @@ class CompiledSiteService:
         )
         if not resolved_policy_sha:
             raise ValueError('from_t2_state could not determine policy_sha; pass policy_sha or checkpoint')
+        steering_bank: InklingSteeringBank | None = None
+        if isinstance(inkling_steering, InklingSteeringBank):
+            steering_bank = inkling_steering
+        elif inkling_steering is not None:
+            steering_bank = InklingSteeringBank.from_path(
+                inkling_steering,
+                key_dim=config.key_dim,
+                value_dim=config.value_dim,
+            )
+        effective_seed_kb = _CompositeSeedKB(seed_kb, steering_bank) if steering_bank is not None else seed_kb
         compiler = PerCallNeuralHKBCompiler(
             engine, head, adapter_id=adapter_id, release_root=release_root,
-            writer=writer, scoped_kb=scoped_kb, seed_kb=seed_kb, basis_module=basis_module,
+            writer=writer, scoped_kb=scoped_kb, seed_kb=effective_seed_kb, basis_module=basis_module,
             native_query_projector=native_query_projector,
             immutable_basis=immutable_basis,
             max_cache_entries=int(max_cache_entries),
@@ -575,6 +876,7 @@ class CompiledSiteService:
             support_store_path=support_store_path,
             allow_kb_writes=allow_kb_writes,
             kb_rollout_log=kb_rollout_log,
+            inkling_steering=steering_bank,
         )
 
     def health_payload(self) -> dict:
@@ -602,6 +904,7 @@ class CompiledSiteService:
             'kbReloadCount': int(self._kb_reload_count),
             'kbRolloutLog': str(self._kb_rollout_log) if self._kb_rollout_log is not None else None,
             'kbRolloutsLogged': int(self._kb_rollouts_logged),
+            'inklingSteering': self.inkling_steering.health_payload() if self.inkling_steering is not None else None,
             'cacheStats': cache_stats,
         }
 

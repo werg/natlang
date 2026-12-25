@@ -238,8 +238,18 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     if vision_bridge_loaded and hasattr(vision_bridge, "visual_lora_config")
                     else None
                 )
-                pm = getattr(engine, "position_memory", None)
-                pm_info = pm.health_payload() if pm is not None else None
+                pm_health_fn = getattr(engine, "position_memory_health", None)
+                if callable(pm_health_fn):
+                    pm_info = pm_health_fn()
+                else:
+                    pm = getattr(engine, "position_memory", None)
+                    pm_info = pm.health_payload() if pm is not None else None
+                if isinstance(pm_info, dict) and not pm_info.get("position_memory_active", True):
+                    pm_info = None
+                inkling_steering = getattr(engine, "inkling_steering", None) or (
+                    getattr(compile_site_service, "inkling_steering", None) if compile_site_service is not None else None
+                )
+                inkling_info = inkling_steering.health_payload() if inkling_steering is not None else None
                 return self._json(200, {"dialects": [engine.dialect], "width": engine.width,
                                         "dtype": getattr(engine, "native_dtype", None) or str(engine.backbone.embedding_weight.dtype).replace("torch.", ""),
                                         "store": {"owners": True, "persistent": engine.store.directory is not None},
@@ -248,6 +258,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                         "native.images": bool(vision_bridge_loaded),
                                         **({"vision_bridge": vision_bridge_info} if vision_bridge_info is not None else {}),
                                         **({"position_memory": pm_info} if pm_info is not None else {}),
+                                        **({"inkling_steering": inkling_info} if inkling_info is not None else {}),
                                         "native_state": {"enabled": True, "format": 'neuralese.native-state/1',
                                                               "consumption_modes": ["exact-native-state",
                                                                                      "same-base-adapter-state",
@@ -427,8 +438,19 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     # the producing call the text is written at the end of (Engine.write_context); none: its own frame
                     context = {key: body[key] for key in ("messages", "tools", "prompt_token_ids", "prompt_segments",
                                                           "reply_token_ids", "chat_template_kwargs") if key in body}
-                    return self._json(201, engine.native_write_text(body.get("text"), value_type=body.get("type"),
-                                                                    adapters=body.get('adapters'), context=context or None))
+                    raw_producer = body.get("producer")
+                    req_producer_kind = body.get("producer_kind") or (
+                        raw_producer.get("kind") if isinstance(raw_producer, dict) else None
+                    )
+                    if req_producer_kind not in ("text", "span", "capture"):
+                        req_producer_kind = None
+                    return self._json(201, engine.native_write_text(
+                        body.get("text"),
+                        value_type=body.get("type"),
+                        adapters=body.get('adapters'),
+                        context=context or None,
+                        producer_kind=req_producer_kind,
+                    ))
                 if self.path == "/v1/neuralese/native-states/capture":
                     body = self._object()
                     return self._json(201, engine.native_capture(body.get("prompt_token_ids"), body.get("reply_token_ids"),
@@ -747,6 +769,9 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
             require_raw_state_splice = body.get('x_natlang_require_raw_state_splice', False)
             if type(require_raw_state_splice) is not bool:
                 raise RequestError('bad-request', 'x_natlang_require_raw_state_splice must be a boolean')
+            position_memory_override = body.get('x_natlang_position_memory')
+            if position_memory_override is not None and type(position_memory_override) is not bool:
+                raise RequestError('bad-request', 'x_natlang_position_memory must be a boolean')
             messages = body.get("messages") or []
             image_parts = self._check_image_parts(messages)
             session_id = extract_session_id(self.headers, body)
@@ -756,6 +781,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                 chat_template_kwargs=engine.template_kwargs(body.get('chat_template_kwargs')),
                 images=image_parts or None,
                 session_id=session_id,
+                position_memory=position_memory_override,
                 max_tokens=completion_limit(body),
                 temperature=float(body.get("temperature") or 0.0), top_p=top_p, seed=body.get("seed"),
                 template=body.get("neuralese_template"),

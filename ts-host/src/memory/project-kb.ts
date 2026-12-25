@@ -1696,6 +1696,14 @@ export class ProjectKbStore {
       const rawUses = typeof raw.uses === 'number' && Number.isFinite(raw.uses) && raw.uses >= 0 ? Math.floor(raw.uses) : 0;
       const rawLift = typeof raw.observedLift === 'number' && Number.isFinite(raw.observedLift) ? raw.observedLift : 0;
       const rawEmbedding = normalizeEmbedding(raw.embedding);
+      const rawEmbeddingModel = typeof raw.embeddingModel === 'string' && raw.embeddingModel.trim()
+        ? raw.embeddingModel.trim()
+        : undefined;
+      const rawTextDigest = embeddingTextDigest(text);
+      const rawEmbeddingSha = typeof raw.embeddingTextSha256 === 'string' && raw.embeddingTextSha256.trim()
+        ? raw.embeddingTextSha256.trim()
+        : undefined;
+      const rawEmbeddingValid = Boolean(rawEmbedding && (!rawEmbeddingSha || rawEmbeddingSha === rawTextDigest));
 
       const key = normKey(raw.scope, text);
       const idIdx = raw.recordId ? byId.get(raw.recordId) : undefined;
@@ -1718,19 +1726,53 @@ export class ProjectKbStore {
           ? rawLift
           : prev.observedLift;
         const nextText = text.length > prev.text.length && rawNewer ? text : prev.text;
-        const nextEmbedding = (rawEmbedding && (!prev.embedding || rawNewer)) ? rawEmbedding : prev.embedding;
+        const textChanged = nextText !== prev.text;
+        const nextTextDigest = embeddingTextDigest(nextText);
+        const prevEmbeddingValid = Boolean(
+          prev.embedding && (!prev.embeddingTextSha256 || prev.embeddingTextSha256 === embeddingTextDigest(prev.text)),
+        );
+        let nextEmbedding: number[] | undefined;
+        let nextEmbeddingModel: string | undefined;
+        let nextEmbeddingSha: string | undefined;
+        if (textChanged) {
+          // Text switched to `raw.text`: strip `prev`'s stale embedding; only keep `raw`'s if fresh for `nextText`.
+          if (rawEmbeddingValid && rawEmbedding) {
+            nextEmbedding = [...rawEmbedding];
+            nextEmbeddingModel = rawEmbeddingModel;
+            nextEmbeddingSha = nextTextDigest;
+          }
+        } else if (rawEmbeddingValid && rawEmbedding && (!prevEmbeddingValid || rawNewer)) {
+          nextEmbedding = [...rawEmbedding];
+          nextEmbeddingModel = rawEmbeddingModel;
+          nextEmbeddingSha = nextTextDigest;
+        } else if (prevEmbeddingValid && prev.embedding) {
+          nextEmbedding = [...prev.embedding];
+          nextEmbeddingModel = prev.embeddingModel;
+          nextEmbeddingSha = prev.embeddingTextSha256 ?? nextTextDigest;
+        }
+        const embeddingChanged =
+          Boolean(nextEmbedding) !== Boolean(prev.embedding) ||
+          nextEmbeddingModel !== prev.embeddingModel ||
+          nextEmbeddingSha !== prev.embeddingTextSha256 ||
+          (Boolean(nextEmbedding) && Boolean(rawEmbeddingValid) && rawNewer);
         const changed =
           mergedTasks.length !== prev.taskIds.length ||
           mergedGroups.length !== prev.sourceGroups.length ||
           nextWeight !== prev.weight ||
           nextUses !== prev.uses ||
           nextLift !== prev.observedLift ||
-          nextText !== prev.text ||
-          (!!rawEmbedding && !prev.embedding);
+          textChanged ||
+          embeddingChanged;
         if (changed) {
           ensureSnapshot();
+          const {
+            embedding: _prevEmb,
+            embeddingModel: _prevEmbModel,
+            embeddingTextSha256: _prevEmbSha,
+            ...prevClean
+          } = prev;
           this.state.entries[existingIdx] = {
-            ...prev,
+            ...prevClean,
             text: nextText,
             taskIds: mergedTasks,
             sourceGroups: mergedGroups,
@@ -1738,7 +1780,9 @@ export class ProjectKbStore {
             uses: nextUses,
             observedLift: nextLift,
             updatedAt: rawNewer ? raw.updatedAt : prev.updatedAt,
-            ...(nextEmbedding ? { embedding: [...nextEmbedding] } : {}),
+            ...(nextEmbedding ? { embedding: nextEmbedding } : {}),
+            ...(nextEmbedding && nextEmbeddingModel ? { embeddingModel: nextEmbeddingModel } : {}),
+            ...(nextEmbedding && nextEmbeddingSha ? { embeddingTextSha256: nextEmbeddingSha } : {}),
           };
           byNorm.set(normKey(prev.scope, nextText), existingIdx);
           updated += 1;
@@ -1764,7 +1808,9 @@ export class ProjectKbStore {
         observedLift: rawLift,
         createdAt: raw.createdAt || now,
         updatedAt: raw.updatedAt || now,
-        ...(rawEmbedding ? { embedding: rawEmbedding } : {}),
+        ...(rawEmbeddingValid && rawEmbedding ? { embedding: [...rawEmbedding] } : {}),
+        ...(rawEmbeddingValid && rawEmbedding && rawEmbeddingModel ? { embeddingModel: rawEmbeddingModel } : {}),
+        ...(rawEmbeddingValid && rawEmbedding ? { embeddingTextSha256: rawTextDigest } : {}),
       };
       this.state.entries.push(entry);
       byId.set(entry.recordId, idx);
@@ -1864,16 +1910,32 @@ export class ProjectKbStore {
         const preferEntryText =
           (entry.kind === 'repair' && prev.kind !== 'repair') ||
           (entry.kind === prev.kind && entry.text.length > prev.text.length);
+        const nextText = preferEntryText ? entry.text : prev.text;
+        const chosenSource = preferEntryText ? entry : prev;
+        const nextDigest = embeddingTextDigest(nextText);
+        const chosenValid = Boolean(
+          chosenSource.embedding &&
+          (!chosenSource.embeddingTextSha256 || chosenSource.embeddingTextSha256 === nextDigest),
+        );
+        const {
+          embedding: _prevEmb,
+          embeddingModel: _prevEmbModel,
+          embeddingTextSha256: _prevEmbSha,
+          ...prevClean
+        } = prev;
         kept[idx] = {
-          ...prev,
+          ...prevClean,
           kind: prev.kind === 'repair' || entry.kind === 'repair' ? 'repair' : prev.kind,
-          text: preferEntryText ? entry.text : prev.text,
+          text: nextText,
           taskIds: [...new Set([...prev.taskIds, ...entry.taskIds])],
           sourceGroups: [...new Set([...prev.sourceGroups, ...entry.sourceGroups])],
           weight: Math.max(prev.weight, entry.weight),
           uses: totalUses,
           observedLift: mergedLift,
           updatedAt: entry.updatedAt > prev.updatedAt ? entry.updatedAt : prev.updatedAt,
+          ...(chosenValid && chosenSource.embedding ? { embedding: [...chosenSource.embedding] } : {}),
+          ...(chosenValid && chosenSource.embedding && chosenSource.embeddingModel ? { embeddingModel: chosenSource.embeddingModel } : {}),
+          ...(chosenValid && chosenSource.embedding ? { embeddingTextSha256: nextDigest } : {}),
         };
         byNorm.set(normKey(kept[idx]!.scope, kept[idx]!.text), idx);
         deduped += 1;
@@ -1888,18 +1950,17 @@ export class ProjectKbStore {
       this.state.history.splice(0, this.state.history.length - MAX_HISTORY_SNAPSHOTS);
     }
     const trimmedHistory = histBefore - this.state.history.length;
-    const changed =
+    const entriesChanged =
       kept.length !== beforeCount ||
       deduped > 0 ||
       droppedDiaries > 0 ||
       prunedNegative > 0 ||
-      rehomedPhantomScopes > 0 ||
-      trimmedHistory > 0;
-    if (changed) {
+      rehomedPhantomScopes > 0;
+    if (entriesChanged) {
+      this.pushHistory(options.reason ?? 'compact');
       this.state.entries = kept;
-      if (this.state.history.length > MAX_HISTORY_SNAPSHOTS) {
-        this.state.history.splice(0, this.state.history.length - MAX_HISTORY_SNAPSHOTS);
-      }
+      this.save();
+    } else if (trimmedHistory > 0) {
       this.save();
     }
     return {

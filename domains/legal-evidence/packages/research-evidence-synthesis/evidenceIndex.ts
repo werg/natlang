@@ -28,7 +28,7 @@ function tokenize(text: string): Set<string> {
 export function rankCandidateDocuments(
   claim: string,
   documents: readonly CorpusDocument[],
-  topK = 5,
+  topK: number = 5,
 ): Array<{ doc_id: number; score: number; title: string }> {
   const qTokens = tokenize(claim);
   const scored = documents.map((doc) => {

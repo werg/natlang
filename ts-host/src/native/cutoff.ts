@@ -61,14 +61,30 @@ export const OUTPUT_CONTEXT_SHARE = 1 / 8;
 /** Characters per prompt token for sizing pages (the agent's initial estimate, before server calibration). */
 export const PAGE_CHARS_PER_TOKEN = 3.5;
 
+/** Default upper cap on characters shown per tool output page so wide windows (e.g. 128k) do not cause context rot. */
+export const DEFAULT_MAX_SHOWN_CHARS = 10_000;
+
 /**
- * How many characters of one output a message shows, from the call's context budget in prompt tokens (no fixed page
- * size, owner 2026-10-11): a long text fits in one read where the context allows, and only text that truly exceeds an
- * eighth of the context is cut off and paged (read_page). Never below SHOWN_CHARS; `null` (no budget) gives that floor.
+ * How many characters of one output a message shows, from the call's context budget in prompt tokens:
+ * scales with an eighth of the context window up to `DEFAULT_MAX_SHOWN_CHARS` (10,000 chars by default;
+ * override via `options.maxChars` or `NATLANG_MAX_SHOWN_CHARS`, with `<= 0` or `Infinity` disabling the cap).
+ * Never below `SHOWN_CHARS`; `null` (no budget) gives that floor.
  */
-export function shownCharsFor(contextTokens: number | null | undefined): number {
+export function shownCharsFor(
+  contextTokens: number | null | undefined,
+  options?: { maxChars?: number },
+): number {
   if (contextTokens === null || contextTokens === undefined || !Number.isFinite(contextTokens)) return SHOWN_CHARS;
-  return Math.max(SHOWN_CHARS, Math.floor(contextTokens * OUTPUT_CONTEXT_SHARE * PAGE_CHARS_PER_TOKEN));
+  const envRaw = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_MAX_SHOWN_CHARS;
+  const envCap = envRaw !== undefined && envRaw.trim() !== '' ? Number(envRaw) : undefined;
+  const rawCap =
+    options?.maxChars !== undefined
+      ? options.maxChars
+      : envCap !== undefined && Number.isFinite(envCap)
+        ? envCap
+        : DEFAULT_MAX_SHOWN_CHARS;
+  const cap = rawCap <= 0 || !Number.isFinite(rawCap) ? Infinity : Math.max(SHOWN_CHARS, Math.floor(rawCap));
+  return Math.min(cap, Math.max(SHOWN_CHARS, Math.floor(contextTokens * OUTPUT_CONTEXT_SHARE * PAGE_CHARS_PER_TOKEN)));
 }
 
 /**

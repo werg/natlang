@@ -14,6 +14,7 @@ import { runtimePartsToText, type RuntimeContentPart } from '../native/neuralese
 import { SECOND_THINK_CLOSE, secondThinkClose, TOOL_MARKUP } from '../native/tool-markup.js';
 import { parseNativeXmlCalls } from './native-xml-calls.js';
 import { promptLogprobRequest, scoresFromPromptLogprobs, type PromptLogprobResponse } from './decision-scoring.js';
+import { perRequestLora } from './lora-scales.js';
 import { NATIVE_XML_POLICY_SHA256 } from './native-xml-policy.js';
 
 type Json = Record<string, unknown>;
@@ -79,9 +80,12 @@ export type ChatCompletionOptions = {
   onTurn?: (stats: ChatTurnStats) => void;
   /**
    * The transport carries weight adapters (`x_natlang_adapters`, a native-state server). Other transports refuse a
-   * request that names adapters instead of sending a field the server would ignore.
+   * request that names adapters instead of sending a field the server would ignore, unless `loraIndex` maps them
+   * to llama.cpp per-request `lora` scales.
    */
   adapters?: boolean;
+  /** Loaded llama.cpp LoRA adapter index (artifact ID -> slot index) for per-request `request.adapters` mapping. */
+  loraIndex?: ReadonlyMap<string, number> | (() => ReadonlyMap<string, number>);
   /** The transport accepts `x_natlang_rl_capture` (local/LAN SGLang & Tinker proxies) when `request.exact_ids` is set. */
   rlCapture?: boolean;
   /**
@@ -444,12 +448,34 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
       }
       if (request.temperature !== undefined) wireRequest.temperature = request.temperature;
       if (request.top_p !== undefined) wireRequest.top_p = request.top_p;
-      // Weight adapters bound by the calling function's context; only Neuralese transports send them.
+      // Weight adapters bound by the calling function's context: native servers receive `x_natlang_adapters`
+      // (with `shared_basis_cores` directly inside each adapter object for SGLang shared-basis slots); llama.cpp
+      // transports with a loaded `loraIndex` map them into per-request `lora` scales.
       if (request.adapters?.length) {
-        if (!options.adapters) throw Object.assign(new Error('neuralese-native-adapters-unavailable: this call binds weight ' +
-          'adapters, which only a native-state model server applies; call it through that server'),
-          { code: 'neuralese-native-adapters-unavailable' });
-        wireRequest.x_natlang_adapters = request.adapters;
+        const resolvedLoraIndex = typeof options.loraIndex === 'function' ? options.loraIndex() : options.loraIndex;
+        if (options.adapters) {
+          const rawNatlang = (request as { natlang?: { shared_basis_cores?: unknown } }).natlang;
+          const natlangCores = Array.isArray(rawNatlang?.shared_basis_cores)
+            ? rawNatlang.shared_basis_cores.filter((p): p is string => typeof p === 'string' && p.length > 0)
+            : [];
+          wireRequest.x_natlang_adapters = request.adapters.map((entry, idx) => {
+            const rec = entry as { id: string; scale: number; shared_basis_cores?: string; sharedBasisCores?: string };
+            const cores = rec.shared_basis_cores
+              ?? rec.sharedBasisCores
+              ?? natlangCores[idx]
+              ?? (request.adapters!.length === 1 ? natlangCores[0] : undefined);
+            if (!cores) return entry;
+            const { sharedBasisCores: _dropCamel, ...rest } = rec;
+            return { ...rest, shared_basis_cores: cores };
+          });
+        } else if (resolvedLoraIndex) {
+          const lora = perRequestLora(resolvedLoraIndex, 'the model server', request.adapters);
+          if (lora) wireRequest.lora = lora.lora;
+        } else {
+          throw Object.assign(new Error('neuralese-native-adapters-unavailable: this call binds weight ' +
+            'adapters, which only a native-state model server applies; call it through that server'),
+            { code: 'neuralese-native-adapters-unavailable' });
+        }
       }
       if (request.guidance) wireRequest.guidance = request.guidance;
       // A call rendered without reasoning (a learned operator's): the template switch, merged into the profile's own.

@@ -1122,10 +1122,10 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     // Keep the exact pre-call query on the invocation, including calls collected without a compiler.
     runtime.trace.emit('call_retrieval_query', { call_id: callId, query_text: jitQueryText });
     let effectiveWeights = weights;
-    if (!effectiveWeights && compilerOpts?.jit) {
-      // Tier-1 JIT (plans/NATLANG_COMPILER.md §6): the compiled site serves as a tuned stack, its adapter and its
-      // instruction state together, exactly as a static release binds them (both are read from the invocation frame:
-      // `activeNativeAdapters`, `activeSoftStates` -> same-base-adapter-state).
+    if (compilerOpts?.jit) {
+      // Tier-1/T3 JIT (plans/NATLANG_COMPILER.md §6): the compiled site serves as a tuned stack, its adapter and its
+      // instruction state together, composing cleanly with any package/release LoRAs already bound on the call frame
+      // (both are read from the invocation frame: `activeNativeAdapters`, `activeSoftStates` -> same-base-adapter-state).
       const jit = compilerOpts.jit;
       const queryText = includeCallContext ? jitQueryText : undefined;
       const siteContextStore = (includeCallContext || includeSupportTraces)
@@ -1199,12 +1199,31 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
         if (entry.nativeStateId && !isNativeStateId(entry.nativeStateId))
           throw new TypeError(`the JIT compiler returned ${JSON.stringify(entry.nativeStateId)}, not a native-state block ID`);
         if (entry.adapterId || entry.nativeStateId) {
-          const stackEntries = entry.adapterId ? [{ id: entry.adapterId, scale: 1.0, node: `jit:${definition.id}` }] : [];
+          const jitEntries = entry.adapterId ? [{ id: entry.adapterId, scale: 1.0, node: `jit:${definition.id}` }] : [];
+          const baseWeights = effectiveWeights;
+          const mergedRequested = baseWeights
+            ? [...baseWeights.requested, ...jitEntries.filter(j => !baseWeights.requested.some(b => b.id === j.id))]
+            : jitEntries;
+          const mergedEffective = baseWeights
+            ? [...baseWeights.effective, ...jitEntries.filter(j => !baseWeights.effective.some(b => b.id === j.id))]
+            : jitEntries;
+          const mergedSoft = entry.nativeStateId
+            ? {
+                instructions: { state: entry.nativeStateId, textSha256: hexDigest(instructions) },
+                skills: { ...(baseWeights?.soft?.skills ?? {}) },
+              }
+            : baseWeights?.soft;
           const jitStack: ResolvedWeightStack = {
-            release: `jit:${entry.cacheKey.slice(0, 16)}`, program: owner ?? definition.programId ?? 'jit', binding: definition.id,
-            requested: stackEntries, effective: stackEntries, skipped: [], identity: entry.cacheKey,
-            baseIdentity: jit.baseGgufSha256 ?? jit.policySha, status: 'ready',
-            ...(entry.nativeStateId ? { soft: { instructions: { state: entry.nativeStateId, textSha256: hexDigest(instructions) }, skills: {} } } : {}),
+            release: baseWeights ? `${baseWeights.release}+jit:${entry.cacheKey.slice(0, 16)}` : `jit:${entry.cacheKey.slice(0, 16)}`,
+            program: baseWeights?.program ?? owner ?? definition.programId ?? 'jit',
+            binding: baseWeights?.binding ?? definition.id,
+            requested: mergedRequested,
+            effective: mergedEffective,
+            skipped: baseWeights ? [...baseWeights.skipped] : [],
+            identity: baseWeights ? `${baseWeights.identity}+${entry.cacheKey}` : entry.cacheKey,
+            baseIdentity: baseWeights?.baseIdentity ?? jit.baseGgufSha256 ?? jit.policySha,
+            status: 'ready',
+            ...(mergedSoft ? { soft: mergedSoft } : {}),
           };
           effectiveWeights = jitStack;
           // The model calls read the stack from the frame: this call's own, and the copy its runtime keeps
@@ -1212,11 +1231,12 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           (childFrame as { weights?: ResolvedWeightStack }).weights = jitStack;
           if (runtime.frame) runtime.frame = { ...runtime.frame, weights: jitStack };
           const recorded = { release: jitStack.release, binding: jitStack.binding, identity: jitStack.identity, status: jitStack.status,
-            effective: stackEntries.map(({ id, scale }) => ({ id, scale })) };
+            effective: mergedEffective.map(({ id, scale }) => ({ id, scale })) };
           const manifestEvent = runtime.trace.events[0] as Record<string, unknown> | undefined;
           if (manifestEvent?.kind === 'manifest') manifestEvent.weight_stack = recorded;
-          adaptationProvenance = { ...(adaptationProvenance ?? {}), weights: { ...recorded, requested: stackEntries, skipped: [] } };
+          adaptationProvenance = { ...(adaptationProvenance ?? {}), weights: { ...recorded, requested: mergedRequested, skipped: jitStack.skipped } };
           runtime.trace.emit('jit_compile_bound', { call_id: callId, trace_id: callId, site_id: definition.id, cache_key: entry.cacheKey,
+            ...(entry.rolloutId ? { rollout_id: entry.rolloutId } : {}),
             adapter_id: entry.adapterId, native_state_id: entry.nativeStateId, cache_hits: entry.hits,
             ...(entry.provenance.querySha ? { query_sha: entry.provenance.querySha } : {}),
             ...(supportTraces?.length ? { support_traces_count: supportTraces.length } : {}),

@@ -14,7 +14,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
-import { checkProject } from '../compiler/node-project.js';
+import { checkProject, nodeProjectFiles } from '../compiler/node-project.js';
+import { checkDomainAndPackages } from '../compiler/project.js';
+import { validateDomainTypeScriptSource } from './agent-runner.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
 import type { ProjectKbKind } from '../memory/project-kb.js';
 import { openUnifiedMemory } from '../memory/unified-store.js';
@@ -196,7 +198,11 @@ export async function reconstructCandidateFromArchitectRecord(
       return { ok: true, id, packageId: id };
     },
     checkDomain: async () => {
-      const res = checkProject(candidateDomainRoot);
+      const res = checkDomainAndPackages(candidateDomainRoot, {
+        files: nodeProjectFiles,
+        write: false,
+        checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
+      });
       const errs = res.diagnostics.filter((d) => d.severity === 'error');
       return { ok: errs.length === 0, diagnostics: res.diagnostics };
     },
@@ -433,7 +439,7 @@ export async function reconstructCandidateFromArchitectRecord(
     if (applied.has(rel) || rel.endsWith('store.json')) continue;
     if (typeof preview !== 'string') continue;
     const m = /^\+\+\+ [^\n]+ \(new file, (\d+) chars\)\n([\s\S]*)$/.exec(preview);
-    if (m && Number(m[1]) <= 1990) {
+    if (m && Number(m[1]) <= 4800) {
       const full = safePath(rel);
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, m[2]!, 'utf8');
@@ -599,9 +605,22 @@ export async function salvageRejectedArchitectRuns(options: {
       }
       reconstructedCount++;
 
-      const checkRes = checkProject(candidateRoot);
+      const checkRes = checkDomainAndPackages(candidateRoot, {
+        files: nodeProjectFiles,
+        write: false,
+        checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
+      });
       const checkErrors = checkRes.diagnostics.filter((d) => d.severity === 'error');
-      if (checkErrors.length > 0) {
+      const tsHelperErrors: string[] = [];
+      for (const rel of recon.appliedFiles) {
+        if (!rel.endsWith('.ts') || rel.endsWith('.d.ts')) continue;
+        const abs = join(candidateRoot, rel);
+        if (!existsSync(abs)) continue;
+        const v = validateDomainTypeScriptSource(rel, readFileSync(abs, 'utf8'));
+        if (!v.ok) tsHelperErrors.push(...v.errors);
+      }
+      if (checkErrors.length > 0 || tsHelperErrors.length > 0) {
+        const firstReason = checkErrors[0]?.message ?? tsHelperErrors[0] ?? '';
         results.push({
           taskId: task.id,
           changedFiles: recon.appliedFiles,
@@ -610,7 +629,7 @@ export async function salvageRejectedArchitectRuns(options: {
           referencePassed: false,
           criticalFailure: false,
           salvaged: false,
-          reason: `checkProject failed (${checkErrors.length} errors): ${checkErrors[0]?.message ?? ''}`,
+          reason: `domain validation failed (${checkErrors.length} check errors, ${tsHelperErrors.length} TS helper errors): ${firstReason}`,
         });
         continue;
       }

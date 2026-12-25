@@ -5,18 +5,18 @@
   "description": "Write final answer/report files for data-analytics tasks with verification.",
   "include": [
     "SKILL.md",
-    "writeAnswer.ts",
+    "answerWriterHelpers.ts",
     "writeReport.ts",
-    "write-answer.nl",
-    "write-answer/write.nl",
-    "write-answer/verify.nl"
+    "writeAnswer.nl",
+    "writeAnswer/write.nl",
+    "writeAnswer/verify.nl"
   ],
   "domainPackage": {
     "domain": "data-analytics",
     "provides": [
       "writeAnswer",
       "writeReport",
-      "write-answer"
+      "answerWriterHelpers"
     ],
     "matches": {
       "tags": [

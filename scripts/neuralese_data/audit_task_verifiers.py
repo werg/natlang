@@ -107,7 +107,6 @@ _FORBIDDEN_WORKSPACE_FILES = frozenset({
     'ground_truth.json',
     'ground_truth.txt',
     'expected_answer.txt',
-    'answer.txt',
     'gold_answer.txt',
 })
 _MAX_SCAN_FILES = 256

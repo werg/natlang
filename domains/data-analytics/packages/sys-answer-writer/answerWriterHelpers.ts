@@ -42,6 +42,7 @@ export function isSafeAnswerPath(path: string): boolean {
 /** Validate that answer content is non-empty and single-line (no embedded newlines). */
 export function isValidAnswerContent(content: string): boolean {
   if (!content || typeof content !== 'string') return false;
+  if (/[\r\n]/.test(content)) return false;
   if (content.trim().length === 0) return false;
   return true;
 }

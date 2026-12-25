@@ -49,6 +49,8 @@ import { parseFusionSettings, type FusionSettings } from './fusion/settings.js';
 export type NatlangRuntimeConfiguration = {
   /** Model selection: a profile name, or a Pi provider / model override (as `--profile`, `--provider`, `--model`). */
   profile?: string; provider?: string; model?: string;
+  /** Optional turn-count override applied to the resolved student model config. */
+  maxTurns?: number;
   /** A separately configured decision profile; false selects only the executor's own scorer. */
   decisionModel?: string | false;
   /** Optional live Mode-P T3 compile-site endpoint (`--compile-site-url` or `NATLANG_COMPILE_SITE_URL`); auto-discovered on compile-capable model servers (`NATLANG_COMPILE_SITE=0` opts out). */
@@ -540,8 +542,32 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       ? { ...(escalating?.options.models ?? {}), ...(tieredModels ?? {}) }
       : undefined;
     const mergedEscalation = escalating?.options.escalation ? { escalation: escalating.options.escalation } : {};
+    const runtimeOverrides = configuration.runtime as Partial<NatlangRuntimeOptions> | undefined;
+    const mergedStudentModel = (() => {
+      const baseModel = student.model;
+      const overrideModel = runtimeOverrides?.model;
+      const maxTurnsOverride = configuration.maxTurns;
+      if (!overrideModel && maxTurnsOverride === undefined) return baseModel;
+      if (typeof overrideModel === 'function') {
+        return maxTurnsOverride !== undefined ? { driver: overrideModel, maxTurns: maxTurnsOverride } : overrideModel;
+      }
+      const baseObj: ModelConfig = typeof baseModel === 'function'
+        ? { driver: baseModel }
+        : { ...(baseModel as ModelConfig) };
+      return {
+        ...baseObj,
+        ...(overrideModel && typeof overrideModel === 'object' ? overrideModel : {}),
+        ...(maxTurnsOverride !== undefined ? { maxTurns: maxTurnsOverride } : {}),
+      };
+    })();
+    const effectiveStudent = {
+      ...student,
+      ...(mergedStudentModel ? { model: mergedStudentModel } : {}),
+      ...(runtimeOverrides?.seed !== undefined ? { seed: runtimeOverrides.seed } : {}),
+      ...(runtimeOverrides?.neuralese !== undefined ? { neuralese: runtimeOverrides.neuralese } : {}),
+    };
     const runtime = createNatlangRuntime({ ...(calls !== undefined ? { calls: calls === null ? false as const : openMachineStore(calls, environment) } : {}),
-      ...configuration.runtime, ...(compiler ? { compiler } : {}), ...(envChunkyBridge ? { chunkyBridge: envChunkyBridge } : {}), ...student, ...(decision ? { decisionModel: decision.model } : {}), ...(program ? { program } : {}), adaptation, executorIdentity,
+      ...configuration.runtime, ...(compiler ? { compiler } : {}), ...(envChunkyBridge ? { chunkyBridge: envChunkyBridge } : {}), ...effectiveStudent, ...(decision ? { decisionModel: decision.model } : {}), ...(program ? { program } : {}), adaptation, executorIdentity,
       ...(root ? { programRoot: configuration.runtime?.programRoot ?? root } : {}),
       ...traceSinks(configuration.runtime?.trace, escalating?.notice),
       ...(mergedModels ? { models: mergedModels } : {}), ...mergedEscalation,

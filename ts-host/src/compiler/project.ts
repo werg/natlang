@@ -117,6 +117,11 @@ export type BuildOptions = {
   /** Type roots shipped with the runtime (Node's `@types`), used for `types` entries the project cannot resolve. */
   runtimeTypeRoots?: string[];
   /**
+   * When checking (`emit === false`) a living domain workspace containing `packages/*`,
+   * also validate every discovered domain package via `compileProject` and `loadCallableFolder` (default true).
+   */
+  validateDomainPackages?: boolean;
+  /**
    * Law-based combinator rewrites (spec/NEURALESE_REWRITES.md) applied to emitted code that imports `natlang:neuralese`.
    * Without a gate, or with no recorded measurement for the current model and dialect, no rule fires.
    */
@@ -928,9 +933,190 @@ function compileProjectInSession(options: BuildOptions, files: SourceFiles): Bui
       diagnostics.push(fromTypeScript(diagnostic, diagnostic.file ? rel(diagnostic.file.fileName) : ''));
     if (options.write !== false) fs.write?.(join(outDir, 'natlang-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
   }
-  diagnostics.sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start);
-  return { ok: !diagnostics.some(item => item.severity === 'error'), diagnostics, outputs, declarations, manifest, outDir, rewrites,
+  if (!emitting && options.validateDomainPackages !== false && isLivingDomainWorkspace(fs, root)) {
+    const nested = checkDomainAndPackages(root, {
+      ...options,
+      write: false,
+      checkRoot: (dir) =>
+        dir === root
+          ? { ok: true, diagnostics: [], outputs: {}, declarations: {}, manifest, outDir, rewrites }
+          : compileProject({ ...options, project: dir, emit: false, write: false, validateDomainPackages: false }),
+    });
+    diagnostics.push(...nested.diagnostics);
+  }
+  const dedupedDiagnostics = deduplicateDiagnostics(diagnostics);
+  dedupedDiagnostics.sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start);
+  return { ok: !dedupedDiagnostics.some(item => item.severity === 'error'), diagnostics: dedupedDiagnostics, outputs, declarations, manifest, outDir, rewrites,
     ...(refinedSlots.length ? { refinedSlots } : {}) };
+}
+
+export type DomainAndPackagesCheckResult = {
+  ok: boolean;
+  diagnostics: NatlangDiagnostic[];
+  checkedPackages: string[];
+};
+
+function deduplicateDiagnostics(diagnostics: readonly NatlangDiagnostic[]): NatlangDiagnostic[] {
+  const out: NatlangDiagnostic[] = [];
+  const seen = new Set<string>();
+  for (const d of diagnostics) {
+    const key = `${d.file}:${d.line}:${d.column}:${d.severity}:${d.code}:${d.message}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(d);
+  }
+  return out;
+}
+
+function hasDomainPackageManifest(fs: ProjectFiles, manifestPath: string): boolean {
+  if (!fs.isFile(manifestPath)) return false;
+  try {
+    const parsed = JSON.parse(fs.read(manifestPath)) as { domainPackage?: unknown };
+    return Boolean(parsed && typeof parsed === 'object' && parsed.domainPackage && typeof parsed.domainPackage === 'object');
+  } catch {
+    return false;
+  }
+}
+
+function isLivingDomainWorkspace(fs: ProjectFiles, root: string): boolean {
+  const packagesDir = join(root, 'packages');
+  if (!fs.isDirectory(packagesDir)) return false;
+  if (hasDomainPackageManifest(fs, join(root, 'natlang.json'))) return true;
+  for (const entry of fs.list(packagesDir)) {
+    if (entry.startsWith('.') || SKIPPED_DIRS.has(entry)) continue;
+    const pkgRoot = join(packagesDir, entry);
+    if (fs.isDirectory(pkgRoot) && hasDomainPackageManifest(fs, join(pkgRoot, 'natlang.json'))) return true;
+  }
+  return false;
+}
+
+function validateCallableDir(
+  fs: ProjectFiles,
+  dir: string,
+  prefix: string,
+  diagnostics: NatlangDiagnostic[],
+): void {
+  const pkgFiles = sourceFiles(fs, dir);
+  const qualify = (rawPath: string): string => {
+    const relPath = rawPath.startsWith('/') ? relative(dir, rawPath) : rawPath;
+    if (!relPath || relPath === '.') return prefix;
+    return relPath.startsWith(`${prefix}/`) || relPath === prefix ? relPath : `${prefix}/${relPath}`;
+  };
+  const pushError = (file: string, message: string, code: NatlangDiagnostic['code'] = 'callable-scope', line = 1, column = 1, hint?: string) => {
+    diagnostics.push({ file: qualify(file), start: 0, end: 0, line, column, code, message, severity: 'error', ...(hint ? { hint } : {}) });
+  };
+  let loaded: Record<string, ItemRecord>;
+  try {
+    loaded = loadCallableFolder(dir, pkgFiles);
+  } catch (error) {
+    if (error instanceof NatlangSourceError) {
+      if (error.diagnostics?.length) {
+        for (const item of error.diagnostics) {
+          pushError(error.path, item.message, item.code as NatlangDiagnostic['code'], item.line, item.column);
+        }
+      } else {
+        pushError(error.path, error.reason, (error.code ?? 'callable-scope') as NatlangDiagnostic['code'], error.line, 1, error.hint);
+      }
+    } else {
+      pushError(dir, error instanceof Error ? error.message : String(error));
+    }
+    return;
+  }
+  const checked = new Set<ItemRecord>();
+  const compiledModules = new Set<string>();
+  const walk = (level: Record<string, ItemRecord>) => {
+    for (const item of Object.values(level)) {
+      if (checked.has(item)) continue;
+      checked.add(item);
+      if (item.kind === 'module' && !compiledModules.has(item.source)) {
+        compiledModules.add(item.source);
+        try {
+          compileModule(item, level);
+        } catch (error) {
+          pushError(item.source, error instanceof Error ? error.message : String(error));
+        }
+      }
+      walk(item.codebase);
+    }
+  };
+  walk(loaded);
+}
+
+/**
+ * Validate a living domain root (`kernel/` + root sources) AND every discovered package under
+ * `packages/*` using both `compileProject` (or caller-supplied `checkRoot`) and `loadCallableFolder`.
+ */
+export function checkDomainAndPackages(
+  domainRoot: string,
+  options: Omit<BuildOptions, 'project' | 'emit'> & {
+    checkRoot?: (root: string) => BuildResult;
+  },
+): DomainAndPackagesCheckResult {
+  const fs = options.files;
+  const root = normalize(domainRoot);
+  const diagnostics: NatlangDiagnostic[] = [];
+  const runCheck = (dir: string): BuildResult =>
+    options.checkRoot
+      ? options.checkRoot(dir)
+      : compileProject({
+          ...options,
+          project: dir,
+          emit: false,
+          write: options.write ?? false,
+          validateDomainPackages: false,
+        });
+
+  const rootCheck = runCheck(root);
+  diagnostics.push(...rootCheck.diagnostics);
+
+  const kernelDir = join(root, 'kernel');
+  if (fs.isDirectory(kernelDir)) {
+    validateCallableDir(fs, kernelDir, 'kernel', diagnostics);
+  }
+
+  const checkedPackages: string[] = [];
+  const packagesDir = join(root, 'packages');
+  if (fs.isDirectory(packagesDir)) {
+    for (const entry of fs.list(packagesDir).sort()) {
+      if (entry.startsWith('.') || SKIPPED_DIRS.has(entry)) continue;
+      const pkgRoot = join(packagesDir, entry);
+      if (!fs.isDirectory(pkgRoot)) continue;
+      const manifestPath = join(pkgRoot, 'natlang.json');
+      if (!fs.isFile(manifestPath)) continue;
+      checkedPackages.push(entry);
+      const pkgPrefix = `packages/${entry}`;
+      try {
+        JSON.parse(fs.read(manifestPath));
+      } catch (err) {
+        diagnostics.push({
+          file: `${pkgPrefix}/natlang.json`,
+          start: 0,
+          end: 0,
+          line: 1,
+          column: 1,
+          code: 'callable-scope',
+          message: `Invalid package manifest JSON: ${err instanceof Error ? err.message : String(err)}`,
+          severity: 'error',
+        });
+      }
+      const pkgCheck = runCheck(pkgRoot);
+      for (const d of pkgCheck.diagnostics) {
+        const file = d.file && !d.file.startsWith(`${pkgPrefix}/`) && d.file !== pkgPrefix
+          ? `${pkgPrefix}/${d.file}`
+          : (d.file || pkgPrefix);
+        diagnostics.push({ ...d, file });
+      }
+      validateCallableDir(fs, pkgRoot, pkgPrefix, diagnostics);
+    }
+  }
+
+  const deduped = deduplicateDiagnostics(diagnostics);
+  deduped.sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start);
+  return {
+    ok: !deduped.some((d) => d.severity === 'error'),
+    diagnostics: deduped,
+    checkedPackages,
+  };
 }
 
 function walkNz(fs: ProjectFiles, root: string): string[] {

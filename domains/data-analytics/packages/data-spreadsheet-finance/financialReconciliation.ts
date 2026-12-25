@@ -10,7 +10,7 @@ import {
   parseAccountingNumber,
   deduplicateByKey,
   roundHalfUp,
-} from './financeMath';
+} from './financeMath.js';
 
 export interface ReconciliationResult<T> {
   uniqueRows: T[];

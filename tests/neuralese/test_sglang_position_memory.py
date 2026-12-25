@@ -154,7 +154,7 @@ def test_sglang_reason_routes_to_sglang_when_supported_and_loaded_else_falls_bac
 
 
 def test_position_memory_cache_key_and_request_override_forwarding():
-    # Explicit False / True overrides get isolated extra_keys; default requests stay untouched.
+    # Explicit False gets isolated natlang-pm:off; omitted and explicit True share the exact same radix extra_key!
     body_default = {"input_ids": [1, 2], "sampling_params": {"custom_params": {}}}
     assert position_memory_cache_key(body_default) == body_default
 
@@ -164,12 +164,25 @@ def test_position_memory_cache_key_and_request_override_forwarding():
     }
     assert position_memory_cache_key(body_off)["extra_key"] == "natlang-pm:off"
 
+    body_off_adapted = {
+        "input_ids": [1, 2],
+        "extra_key": "natlang-adapter:abc",
+        "sampling_params": {"custom_params": {POSITION_MEMORY_KEY: False}},
+    }
+    assert position_memory_cache_key(body_off_adapted)["extra_key"] == "natlang-adapter:abc|natlang-pm:off"
+
     body_on = {
         "input_ids": [1, 2],
         "extra_key": "natlang-adapter:abc",
         "sampling_params": {"custom_params": {POSITION_MEMORY_KEY: True}},
     }
-    assert position_memory_cache_key(body_on)["extra_key"] == "natlang-adapter:abc|natlang-pm:on"
+    assert position_memory_cache_key(body_on)["extra_key"] == "natlang-adapter:abc"
+
+    body_on_bare = {
+        "input_ids": [1, 2],
+        "sampling_params": {"custom_params": {POSITION_MEMORY_KEY: True}},
+    }
+    assert "extra_key" not in position_memory_cache_key(body_on_bare)
 
     # Per-request override helper extracts explicit bools cleanly.
     req_off = GenerationRequest(messages=[])

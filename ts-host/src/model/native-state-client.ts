@@ -259,7 +259,18 @@ export async function nativeStateWritePort(options: NativeClientOptions): Promis
   const dialect = `native-state/${native.architecture}`;
   return { dialect, forcedText: true, async write(text, extra = {}) {
     const { context, ...rest } = extra;
-    return (await nativeTextOperation({ ...options, info }, 'write-text', { text, ...rest, ...await writeContextBody(context) })).meta;
+    const rawProducerKind = typeof (rest as { producer_kind?: unknown }).producer_kind === 'string'
+      ? (rest as { producer_kind: string }).producer_kind
+      : (typeof rest.producer?.kind === 'string' ? rest.producer.kind : undefined);
+    const producerKind = rawProducerKind === 'text' || rawProducerKind === 'span' || rawProducerKind === 'capture'
+      ? rawProducerKind
+      : undefined;
+    return (await nativeTextOperation({ ...options, info }, 'write-text', {
+      text,
+      ...rest,
+      ...(producerKind ? { producer_kind: producerKind } : {}),
+      ...await writeContextBody(context),
+    })).meta;
   } };
 }
 

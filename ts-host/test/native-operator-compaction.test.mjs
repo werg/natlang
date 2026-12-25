@@ -194,7 +194,7 @@ test('learned compaction cuts and compacts values over its threshold whatever th
   const { compactionPageChars, OPERATOR_COMPACT_CHARS } = await import('../dist/native/operator-frames.js');
   const { operatorSite } = await import('../dist/native/operator-site.js');
   assert.equal(OPERATOR_COMPACT_CHARS, 8000);
-  assert.equal(compactionPageChars(131072), 57344);
+  assert.equal(compactionPageChars(131072), 10000);
   assert.equal(compactionPageChars(131072, OPERATOR_COMPACT_CHARS), 8000);
   const output = 'line of data\n'.repeat(800);
   const site = operatorSite({ operator: 'compact-value', value: output, purpose: 'count lines', tool: 'bash', context_tokens: 131072 });
@@ -268,7 +268,8 @@ test('invalid NATLANG_NEURALESE_COMPACTION_CHARS falls back to shownCharsFor(bud
       compaction: 'nl',
       neuralese: { store: new MemoryNeuraleseStore(), dialect: 'native-state/test', capture: async () => { throw new Error('unused'); } },
     });
-    assert.equal(agent['pageChars'](131072), 57344);
+    const { shownCharsFor } = await import('../dist/native/cutoff.js');
+    assert.equal(agent['pageChars'](131072), shownCharsFor(131072));
   } finally {
     if (prev === undefined) delete process.env.NATLANG_NEURALESE_COMPACTION_CHARS;
     else process.env.NATLANG_NEURALESE_COMPACTION_CHARS = prev;
@@ -362,7 +363,7 @@ test('default learned compaction does not clamp 131k pageChars to 8000, while ex
   const { NativeToolAgent } = await import('../dist/native/agent.js');
   const store = new MemoryNeuraleseStore();
   const { port, capture } = makeFixtureCapture(store);
-  const mediumOutput = 'file line content 0123456789\n'.repeat(700); // ~20,300 chars (> 8,000, < 57,344)
+  const mediumOutput = 'file line content 0123456789\n'.repeat(310); // ~8,990 chars (> 8,000, < 10,000 default cap)
 
   async function runWith(options = {}) {
     const operatorCalls = [], mainRequests = [];
@@ -388,7 +389,7 @@ test('default learned compaction does not clamp 131k pageChars to 8000, while ex
     return { operatorCalls, toolMsg: mainRequests[1].messages.at(-1).content };
   }
 
-  // Default (no compactionChars / no env): 20KB output fits inside shownCharsFor(131072) = 57,344 -> no cut, no operator call.
+  // Default (no compactionChars / no env): ~9KB output fits inside shownCharsFor(131072) = 10,000 -> no cut, no operator call.
   const def = await runWith();
   assert.equal(def.operatorCalls.length, 0);
   assert.ok(typeof def.toolMsg === 'string' && !def.toolMsg.includes('<<cut off:'));

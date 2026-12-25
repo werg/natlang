@@ -5,9 +5,9 @@
   "description": "Deterministic math/quantitative reasoning: read problem.md, verify derivation with a quick Python script, write the final answer to answer.txt.",
   "include": [
     "SKILL.md",
-    "verify-answer.ts",
-    "verify-answer.nl",
-    "verify-script.ts"
+    "verifyAnswerHelpers.ts",
+    "verifyAnswer.nl",
+    "verifyScript.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",

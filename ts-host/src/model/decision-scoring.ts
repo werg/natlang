@@ -12,6 +12,7 @@
  */
 import type { DecisionRequest, DecisionScorer, DecisionScores, DecisionWork } from '../protocol/model.js';
 import { aggregateDecisionUsage, decisionUsageFields } from '../protocol/decision-usage.js';
+import { perRequestLora } from './lora-scales.js';
 
 type Json = Record<string, unknown>;
 
@@ -102,8 +103,11 @@ export function sendReasoningIds(): boolean {
 
 /** One item of the explicit-batch endpoint's request: the prompt and its replies as continuations. */
 export function batchScoreItem(item: Pick<DecisionRequest, 'messages' | 'options'> & Partial<Pick<DecisionRequest, 'adapters' | 'native_state_modes' | 'native_recording' | 'cache_messages' | 'open_reply' | 'reasoning' | 'reasoning_ids'>> & { x_natlang_privileged_context?: Json },
-  extra?: Json): Json {
-  return { ...extra, messages: item.messages, continuations: item.options,
+  extra?: Json, options?: { loraIndex?: ReadonlyMap<string, number>; server?: string }): Json {
+  const loraExtra = extra?.lora === undefined && options?.loraIndex
+    ? perRequestLora(options.loraIndex, options.server ?? 'the model server', item.adapters)
+    : undefined;
+  return { ...extra, ...loraExtra, messages: item.messages, continuations: item.options,
     ...(item.cache_messages ? { cache_messages: item.cache_messages } : {}),
     ...(item.open_reply ? { open_reply: true } : {}),
     ...(item.options.length >= 2 && splitTokenization() ? { split_tokenization: true } : {}),

@@ -913,10 +913,15 @@ export class NativeToolAgent {
        */
       onDelta?: (turn: number, delta: ModelTurnDelta) => void;
       /**
-       * Context budget in prompt tokens (default 16384; null never compacts). Past three quarters of it the oldest
-       * tool outputs are elided until the prompt is back under half.
+       * Context budget in prompt tokens (default 16384; null never compacts). Past three quarters of it (or
+       * `compactionMaxTokens`, default 28,000) the oldest tool outputs are compacted.
        */
-      contextTokens?: number | null } = {}) {
+      contextTokens?: number | null;
+      /**
+       * Proactive token ceiling at which `compact_history` is requested even on wide-context servers (default 28,000,
+       * or env `NATLANG_COMPACT_MAX_TOKENS`; set `<= 0` or `Infinity` to use `contextTokens * 0.75` uncapped).
+       */
+      compactionMaxTokens?: number } = {}) {
     if (options.maxFailureRepairs !== undefined &&
         (!Number.isInteger(options.maxFailureRepairs) || options.maxFailureRepairs < 0))
       throw new RangeError('maxFailureRepairs must be a non-negative integer');
@@ -3403,8 +3408,19 @@ export class NativeToolAgent {
       // Compaction can only remove what lies between the opening (with the pinned note) and the latest exchange; when
       // nothing does, asking for it would only ask again on every turn.
       const compactable = !continued && messages.length - protectedLength > 2;
+      const envCompactMaxRaw = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_COMPACT_MAX_TOKENS;
+      const envCompactMax = envCompactMaxRaw !== undefined && envCompactMaxRaw.trim() !== '' ? Number(envCompactMaxRaw) : undefined;
+      const rawCompactMax =
+        this.options.compactionMaxTokens !== undefined
+          ? this.options.compactionMaxTokens
+          : envCompactMax !== undefined && Number.isFinite(envCompactMax)
+            ? envCompactMax
+            : 28_000;
+      const proactiveCap = rawCompactMax <= 0 || !Number.isFinite(rawCompactMax) ? Infinity : rawCompactMax;
+      const proactiveTarget = budget === null ? 0 : Math.min(budget * 0.75, proactiveCap);
+      const growthStep = budget === null ? 0 : Math.min(budget * 0.25, proactiveTarget / 3);
       const nearLimit = budget !== null && compactable && compactedTurn !== turns && only('compact_history').length > 0 && estimate(allTools) >
-        Math.min(budget - reply, Math.max(budget * 0.75, compactedAt + budget * 0.25));
+        Math.min(budget - reply, Math.max(proactiveTarget, compactedAt + growthStep));
       const availableTools = lastTurn ? only('return_result') : nearLimit ? only('compact_history') : allTools;
       // Every turn offers every tool: the tool block is early in the prompt, so changing it would rewrite everything
       // after it (two full re-prefills per compaction). The turn that must compact or return says so at the end of the
@@ -3962,7 +3978,7 @@ export class NativeToolAgent {
           return `eval repair limit reached: ${session.failureDebug?.message ?? 'failure'}`;
         continue;
       }
-      if (!session.failureDebug && results.some((result, index) => calls[index]?.[0] === 'eval' && result.kind === 'ok'))
+      if (!session.failureDebug && results.some(result => result.kind === 'ok'))
         failureRepairs = 0;
       if (!results.some(result => ['error', 'rejected', 'refused'].includes(result.kind))) { repeatedFailure = ''; repeatedFailures = 0; repeatedError = ''; repeatedErrors = 0; }
       // A rejected or errored tool call is reported back to the model like a failed eval, within the same repair budget.

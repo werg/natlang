@@ -21,7 +21,7 @@ export interface MathAnswerPlan {
  * @param answerFile - The exact filename named in the task prompt (default "answer.txt").
  * @returns The answer file path, the exact text to write, and the ordered write steps.
  */
-export function buildMathAnswerPlan(answer: string, answerFile = 'answer.txt'): MathAnswerPlan {
+export function buildMathAnswerPlan(answer: string, answerFile: string = 'answer.txt'): MathAnswerPlan {
   const trimmed = answer.trim();
   if (!trimmed) {
     throw new Error('Answer must be a non-empty string before writing the answer file.');

@@ -27,8 +27,22 @@ function isEscapingRel(rel: string): boolean {
   return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
 }
 
+export type ResolveWorkspacePathOptions = {
+  /**
+   * Allow read-only resolution through pre-existing symlinks whose realpath lies outside
+   * `workspaceRoot` (e.g. read-only benchmark fixtures mounted outside the workspace).
+   * Lexical traversal (`..` / absolute paths outside root) and symlink loops are still rejected.
+   * Never enable for write operations (`assertWritablePath` always rejects external symlinks).
+   */
+  allowExternalSymlinks?: boolean;
+};
+
 /** Resolve `relPath` strictly inside `workspaceRoot`, rejecting traversal and escaping symlinks. */
-export function resolveWorkspacePath(workspaceRoot: string, relPath: string): { abs: string; rel: string } {
+export function resolveWorkspacePath(
+  workspaceRoot: string,
+  relPath: string,
+  options: ResolveWorkspacePathOptions = {},
+): { abs: string; rel: string } {
   if (!relPath || relPath.includes('\0')) {
     throw new EnvironmentSecurityError('PATH_ESCAPE', 'Invalid empty or null-byte path.');
   }
@@ -39,13 +53,15 @@ export function resolveWorkspacePath(workspaceRoot: string, relPath: string): { 
     throw new EnvironmentSecurityError('PATH_ESCAPE', `Path "${relPath}" escapes workspace root.`);
   }
 
-  // Verify both existing ancestors and any dangling symlinks stay strictly inside rootReal.
+  // Verify both existing ancestors and any dangling symlinks stay strictly inside rootReal
+  // (unless read-only external symlink access is explicitly enabled for pre-existing fixtures).
+  const allowExternal = options.allowExternalSymlinks === true;
   const assertWithinRoot = (targetPath: string, depth: number): void => {
     if (depth > 40) {
       throw new EnvironmentSecurityError('PATH_ESCAPE', `Symlink loop detected while resolving "${relPath}".`);
     }
     const targetRel = relative(rootReal, targetPath);
-    if (isEscapingRel(targetRel)) {
+    if (!allowExternal && isEscapingRel(targetRel)) {
       throw new EnvironmentSecurityError('PATH_ESCAPE', `Symlink in "${relPath}" escapes workspace root.`);
     }
     let probe = targetPath;
@@ -68,7 +84,7 @@ export function resolveWorkspacePath(workspaceRoot: string, relPath: string): { 
     if (existsSync(probe)) {
       const probeReal = realpathSync(probe);
       const realRel = relative(rootReal, probeReal);
-      if (isEscapingRel(realRel)) {
+      if (!allowExternal && isEscapingRel(realRel)) {
         throw new EnvironmentSecurityError('PATH_ESCAPE', `Symlink in "${relPath}" escapes workspace root.`);
       }
     }

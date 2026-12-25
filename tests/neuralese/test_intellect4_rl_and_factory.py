@@ -232,9 +232,9 @@ def test_tinker_build_grpo_datums_episode_mean_eliminates_within_group_length_bi
     )
     assert len(out_datums) == 2
     tiny_tok_adv = float(out_datums[0].loss_fn_inputs['advantages'].to_torch()[-1])
-    # Without cap, raw scale would be ~100.5x (+50.25); with cap=8.0, bounded well under +10!
+    # Without cap, raw scale would be ~100.5x (+50.25); iterative water-filling keeps scale STRICTLY <= 8.0!
     assert 0.0 < tiny_tok_adv < 10.0
-    assert out_stats['episode_mean_max_scale_applied'] <= 16.0
+    assert out_stats['episode_mean_max_scale_applied'] <= 8.0 + 1e-6
 
 
 def test_local_grpo_loss_scales_prompt_mean_invariance():
@@ -696,3 +696,186 @@ def test_tinker_rl_loop_load_evolve_tasks_audit_hook_and_opt_out(tmp_path: Path)
         audit_verifiers=False,
     )
     assert {r['id'] for r in loaded_raw} == {'ev_clean_1', 'ev_spoiler_1'}
+
+
+def test_episode_mean_water_filling_strictly_respects_cap_and_conserves_mass():
+    # 3-episode skewed group: tiny (1 tok), small (2 toks), huge (100 toks), cap = 4.0.
+    rollouts = [
+        {'task_id': 'wf_t', 'group_id': 'g1', 'episode_id': 'e_tiny', 'prompt_ids': [1, 2], 'completion_ids': [10], 'sampling_logprobs': [-0.1], 'reward': 1.0, 'passed': True},
+        {'task_id': 'wf_t', 'group_id': 'g1', 'episode_id': 'e_small', 'prompt_ids': [1, 2], 'completion_ids': [11, 12], 'sampling_logprobs': [-0.1, -0.1], 'reward': 1.0, 'passed': True},
+        {'task_id': 'wf_t', 'group_id': 'g1', 'episode_id': 'e_huge', 'prompt_ids': [1, 2], 'completion_ids': [13] * 100, 'sampling_logprobs': [-0.1] * 100, 'reward': 0.0, 'passed': False},
+    ]
+    datums, stats = tn.build_grpo_datums(
+        rollouts, loss_fn='gspo', rl_think_weight=1.0,
+        prompt_mean_loss=True, episode_mean_loss=True, episode_mean_max_scale=4.0,
+    )
+    assert len(datums) == 3
+    assert stats['episode_mean_max_scale_applied'] <= 4.0 + 1e-6
+    scales = [tn.get_datum_kl_scale(d) for d in datums]
+    assert all(sc <= 4.0 + 1e-6 for sc in scales)
+    # Exact token-mass conservation: sum(T_i * s_i) == sum(T_i) == 103.
+    toks = [1, 2, 100]
+    assert sum(t * s for t, s in zip(toks, scales)) == pytest.approx(103.0, rel=1e-5)
+
+
+def test_prune_old_checkpoints_retains_failed_deletes_handles_404_and_prunes_init_under_save_every_1(tmp_path: Path):
+    # 1. Transient failure keeps path in history & latest.json; 404 removes already-deleted path; retry succeeds!
+    calls: list[str] = []
+    fail_once = {'tinker://r/s/1': True}
+
+    class _FlakyRC:
+        def delete_checkpoint_from_tinker_path(self, path: str):
+            calls.append(path)
+            if fail_once.get(path):
+                fail_once[path] = False
+                raise RuntimeError('503 Service Unavailable')
+            if path == 'tinker://r/s/404':
+                raise RuntimeError('404 Not Found')
+            return SimpleNamespace(result=lambda timeout=None: None)
+
+    rc = _FlakyRC()
+    samplers = ['tinker://r/s/1', 'tinker://r/s/404', 'tinker://r/s/2']
+    states = ['tinker://r/st/1', 'tinker://r/st/2']
+    milestones = ['tinker://r/s/step-1']
+    latest = tmp_path / 'latest.json'
+
+    # First publish: 'tinker://r/s/1' fails transiently -> MUST remain in samplers AND latest.json!
+    # 'tinker://r/s/404' returns 404 -> removed! 'tinker://r/s/2' pruned because keep_samplers=0 with milestone!
+    tn._publish_recovery_pointer(
+        latest,
+        {
+            'step': 1,
+            'remote_samplers': list(samplers),
+            'remote_states': list(states),
+            'remote_milestone_samplers': list(milestones),
+        },
+        rc,
+        samplers,
+        states,
+        keep=1,
+        milestone_samplers=milestones,
+        keep_samplers=0,
+    )
+    assert samplers == ['tinker://r/s/1']
+    assert states == ['tinker://r/st/2']
+    persisted1 = json.loads(latest.read_text(encoding='utf-8'))
+    assert persisted1['remote_samplers'] == ['tinker://r/s/1']
+    assert persisted1['remote_states'] == ['tinker://r/st/2']
+
+    # Second publish: retries 'tinker://r/s/1' -> succeeds and disappears from latest.json!
+    tn._publish_recovery_pointer(
+        latest,
+        {
+            'step': 2,
+            'remote_samplers': list(samplers),
+            'remote_states': list(states),
+            'remote_milestone_samplers': list(milestones),
+        },
+        rc,
+        samplers,
+        states,
+        keep=1,
+        milestone_samplers=milestones,
+        keep_samplers=0,
+    )
+    assert samplers == []
+    persisted2 = json.loads(latest.read_text(encoding='utf-8'))
+    assert persisted2['remote_samplers'] == []
+
+    # 2. _rotate_scheduler_state_files keeps strictly the last 3 numbered snapshots.
+    for step in range(1, 7):
+        (tmp_path / f'scheduler-state-{step:06d}.json').write_text('{}', encoding='utf-8')
+    (tmp_path / 'scheduler-state.json').write_text('{}', encoding='utf-8')
+    removed = trl._rotate_scheduler_state_files(tmp_path, keep=3)
+    assert len(removed) == 3
+    remaining = sorted(p.name for p in tmp_path.glob('scheduler-state*.json'))
+    assert remaining == [
+        'scheduler-state-000004.json',
+        'scheduler-state-000005.json',
+        'scheduler-state-000006.json',
+        'scheduler-state.json',
+    ]
+
+
+def test_tinker_natlang_load_held_exclusions_unifies_reservations_and_public_10x():
+    import ingest_evolve_tasks as iet
+
+    unified = tn.load_held_exclusions()
+    ingest_ids, _ = iet.load_held_exclusions(None)
+    # Unified loader MUST be a superset of ingest_evolve_tasks.load_held_exclusions (source-split-reservations,
+    # public-10x-benchmark-exclusions, held-v2/v3/v4, held-inv)!
+    assert ingest_ids.issubset(unified)
+    assert len(unified) >= len(ingest_ids) > 100
+
+
+def test_audit_task_verifiers_allows_stub_answer_txt_while_blocking_spoiler_answer_txt(tmp_path: Path):
+    ws_stub = tmp_path / 'ws_stub'
+    ws_stub.mkdir()
+    (ws_stub / 'answer.txt').write_text('# TODO: write your final answer here\n', encoding='utf-8')
+    stub_task = {
+        'id': 'valid_answer_stub',
+        'prompt': 'Write the computed result to answer.txt.',
+        'sourceDir': str(ws_stub),
+        'expected_answer': 'COMPUTED_RESULT_9988',
+        'reference_answer': 'COMPUTED_RESULT_9988',
+        'split': 'train',
+    }
+    res_stub = atv._check_static_schema_and_leakage(
+        stub_task, excluded=frozenset(), require_train_split=True, require_verifier=True, verifier_fn=None,
+    )
+    assert res_stub['passed'] is True
+
+    # If answer.txt actually leaks the ground truth, needle check STILL rejects it!
+    ws_leak = tmp_path / 'ws_leak'
+    ws_leak.mkdir()
+    (ws_leak / 'answer.txt').write_text('COMPUTED_RESULT_9988\n', encoding='utf-8')
+    leak_task = {**stub_task, 'id': 'spoiler_answer_file', 'sourceDir': str(ws_leak)}
+    res_leak = atv._check_static_schema_and_leakage(
+        leak_task, excluded=frozenset(), require_train_split=True, require_verifier=True, verifier_fn=None,
+    )
+    assert res_leak['passed'] is False
+    assert 'workspace_spoiler' in res_leak['flags']
+
+
+def test_eval_public_10x_rlm_primitive_hits_ignores_system_prompt_and_counts_executed_actions():
+    import eval_public_10x_benchmark as eval10x
+
+    # System prompt mentions all 4 primitives, but assistant only executes bash -> MUST count 0!
+    row_prompt_only = {
+        'trajectory': [
+            {
+                'context': [
+                    {'role': 'system', 'content': 'You may call askBatch(), spawnInspector(), compressOutput(), iterateOn().'},
+                ],
+                'assistant': {
+                    'content': 'Running pytest.',
+                    'calls': [{'tool': 'bash', 'arguments': {'command': 'pytest -q'}}],
+                },
+            },
+        ],
+    }
+    assert dict(eval10x._count_rlm_primitive_hits_in_trajectory_row(row_prompt_only)) == {}
+
+    # Assistant actually calls spawnInspector and askBatch inside eval -> counts ONLY executed actions!
+    row_executed = {
+        'trajectory': [
+            {
+                'context': [
+                    {'role': 'system', 'content': 'askBatch spawnInspector compressOutput iterateOn'},
+                ],
+                'assistant': {
+                    'content': '',
+                    'calls': [
+                        {'tool': 'eval', 'arguments': {'code': 'const a = await askBatch(qs); return await spawnInspector(a);'}},
+                        {'tool': 'compressOutput', 'arguments': {'text': 'long output'}},
+                    ],
+                },
+            },
+        ],
+    }
+    assert dict(eval10x._count_rlm_primitive_hits_in_trajectory_row(row_executed)) == {
+        'askBatch': 1,
+        'spawnInspector': 1,
+        'compressOutput': 1,
+    }
+

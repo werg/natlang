@@ -198,6 +198,11 @@ def build_parser():
                         help='optional KB index override for --position-memory-dir')
     parser.add_argument('--position-memory-strict-identity', action='store_true', default=False,
                         help='refuse --position-memory-dir when its decoder_identity does not match --checkpoint-sha256')
+    parser.add_argument('--inkling-steering', type=Path, default=None,
+                        help='optional Inkling KB steering bank (steering_bank.jsonl), codebook checkpoint '
+                             '(codebook-step-*.pt), or directory containing them for live T3 steering injection')
+    parser.add_argument('--no-inkling-steering', action='store_true', default=False,
+                        help='opt out of Inkling KB steering (overrides --adaptation-manifest / --inkling-steering)')
     parser.add_argument('--auto-discover-adaptation', action=argparse.BooleanOptionalAction, default=None,
                         help='explicitly opt in to auto-discovering T3 JIT, HKB overlay, seed KB, native query projector, '
                              'position-memory, and calibrated decision head from the filesystem (default: STRICTLY OFF so '
@@ -310,6 +315,7 @@ def _load_pinned_adaptation_manifest(manifest_path: Path) -> dict[str, Path | No
         'sglang_shared_basis',
         'position_memory_dir',
         'decision_head',
+        'inkling_steering',
     )
     resolved: dict[str, Path | None] = {}
     for k in keys:
@@ -374,6 +380,8 @@ def apply_adaptation_auto_discovery(args, checkpoint=None, *, data_nvme_root=Non
             args.position_memory_dir = discovered.get('position_memory_dir')
         if not no_dh and getattr(args, 'decision_head', None) is None:
             args.decision_head = discovered.get('decision_head')
+        if not bool(getattr(args, 'no_inkling_steering', False)) and getattr(args, 'inkling_steering', None) is None:
+            args.inkling_steering = discovered.get('inkling_steering')
 
     if no_t3:
         args.t3_compiler_state = None
@@ -385,6 +393,8 @@ def apply_adaptation_auto_discovery(args, checkpoint=None, *, data_nvme_root=Non
         args.position_memory_dir = None
     if no_dh:
         args.decision_head = None
+    if bool(getattr(args, 'no_inkling_steering', False)):
+        args.inkling_steering = None
 
     return discovered
 
@@ -440,11 +450,37 @@ def resolve_effective_engine(args) -> str:
     return req
 
 
-def build_adaptation_stack_summary(args, *, compile_site_service=None, position_memory=None, decision_head=None):
+def build_adaptation_stack_summary(args, *, compile_site_service=None, position_memory=None, decision_head=None, engine=None):
     """Build structured `adaptation_stack_summary` boot event enumerating every externalization pillar."""
     compiler = getattr(compile_site_service, 'compiler', None) if compile_site_service is not None else None
     scoped_kb = getattr(compiler, 'scoped_kb', None) if compiler is not None else None
     seed_kb = getattr(compiler, 'seed_kb', None) if compiler is not None else None
+    inkling_steering = (
+        getattr(compile_site_service, 'inkling_steering', None)
+        if compile_site_service is not None else None
+    ) or getattr(engine, 'inkling_steering', None)
+    pm_health = (
+        engine.position_memory_health()
+        if engine is not None and callable(getattr(engine, 'position_memory_health', None))
+        else (position_memory.health_payload() if position_memory is not None else None)
+    )
+    pm_active = bool(position_memory is not None or (isinstance(pm_health, dict) and pm_health.get('position_memory_active')))
+    pm_dir = (
+        str(getattr(position_memory, 'directory', None))
+        if position_memory is not None
+        else (pm_health.get('position_memory_dir') if isinstance(pm_health, dict) else (
+            str(args.position_memory_dir) if pm_active and getattr(args, 'position_memory_dir', None) else None
+        ))
+    )
+    ffn_active = bool(
+        (position_memory is not None and getattr(position_memory, 'ffn_lora_active', False))
+        or (isinstance(pm_health, dict) and pm_health.get('ffn_lora_active', False))
+    )
+    ffn_rank = int(
+        (getattr(position_memory, 'ffn_lora_rank', 0) if position_memory is not None else 0)
+        or (pm_health.get('ffn_lora_rank', 0) if isinstance(pm_health, dict) else 0)
+        or 0
+    )
     sglang_slots = int(getattr(args, 'sglang_adapter_slots', 0) or 0)
     sglang_rank = getattr(args, 'sglang_adapter_rank', None)
     eff_rank = int(sglang_rank) if sglang_rank is not None else DEFAULT_ADAPTER_RANK
@@ -474,14 +510,19 @@ def build_adaptation_stack_summary(args, *, compile_site_service=None, position_
             'path': str(args.t3_seed_kb) if getattr(args, 't3_seed_kb', None) else None,
             'index': getattr(args, 't3_seed_kb_index', None),
         },
+        'inkling_steering': {
+            'active': inkling_steering is not None,
+            'path': str(inkling_steering.source_path) if inkling_steering is not None else None,
+            'opted_out': bool(getattr(args, 'no_inkling_steering', False)),
+        },
         'position_memory': {
-            'active': position_memory is not None,
-            'dir': str(getattr(position_memory, 'directory', None)) if position_memory is not None else None,
+            'active': pm_active,
+            'dir': pm_dir,
             'opted_out': bool(getattr(args, 'no_position_memory', False)),
         },
         'ffn_hyperlora': {
-            'active': bool(position_memory is not None and getattr(position_memory, 'ffn_lora_active', False)),
-            'rank': int(getattr(position_memory, 'ffn_lora_rank', 0) or 0) if position_memory is not None else 0,
+            'active': ffn_active,
+            'rank': ffn_rank,
         },
         'decision_head': {
             'active': decision_head is not None,
@@ -495,13 +536,25 @@ def build_adaptation_stack_summary(args, *, compile_site_service=None, position_
 def load_position_memory_for_engine(engine, args, *, expected_checkpoint_sha256: str | None = None):
     """Load and attach an optional ``PositionMemoryRuntime`` from ``--position-memory-dir``.
 
-    Under ``--engine sglang``, SGLang's external C++ process cannot run per-token ``PositionReader``
-    retrieval + dynamic FFN HyperLoRA hooks without a fork primitive, so ``SglangEngine._sglang_reason``
-    explicitly routes turns to the co-hosted native engine (zero silent no-ops) and emits a structured
-    startup event documenting the hybrid route.
+    Under ``--engine sglang`` when the SGLang fork supports ``NATLANG_POSITION_MEMORY``, skips eager
+    front-process CUDA loading (reclaiming ~2 GiB VRAM) and stores a lazy loader spec on ``engine``
+    used only if a native fallback turn ever reloads the Python model. On older forks without
+    ``NATLANG_POSITION_MEMORY``, loads on the native fallback and emits ``position_memory_sglang_hybrid_route``.
     """
     pm_dir = getattr(args, 'position_memory_dir', None)
     if pm_dir is None:
+        return None
+    if getattr(args, 'engine', 'native') == 'sglang' and _sglang_fork_supports_position_memory(args):
+        engine._position_memory_loader = {
+            'dir': str(Path(pm_dir).resolve()),
+            'device': args.device,
+            'scope': getattr(args, 'position_memory_scope', None),
+            'top_k': getattr(args, 'position_memory_top_k', None),
+            'threshold': getattr(args, 'position_memory_threshold', None),
+            'index': getattr(args, 'position_memory_index', None),
+            'expected_checkpoint_sha256': expected_checkpoint_sha256,
+            'strict_identity': bool(getattr(args, 'position_memory_strict_identity', False)),
+        }
         return None
     from natlang_neuralese.serve.position_memory import PositionMemoryRuntime
 
@@ -679,8 +732,14 @@ def main(*, store_factory=None) -> None:
         compile_site_service=compile_site_service,
         position_memory=position_memory,
         decision_head=decision_head,
+        engine=engine,
     )
     print(json.dumps(adaptation_summary), flush=True)
+    pm_boot_health = (
+        engine.position_memory_health()
+        if callable(getattr(engine, 'position_memory_health', None))
+        else (position_memory.health_payload() if position_memory is not None else None)
+    )
     print(json.dumps({'event': 'native_training_checkpoint_serving',
         'native_state': True,
         'checkpoint_sha256': args.training_source_sha256 if args.transport_receipt else args.checkpoint_sha256,
@@ -694,8 +753,8 @@ def main(*, store_factory=None) -> None:
         **({'vision_bridge': str(args.vision_bridge.resolve()),
             'vision_bridge_visual_lora_rank': int(getattr(vision_bridge, 'visual_lora_rank', 0))}
            if vision_bridge is not None else {}),
-        **({'position_memory': position_memory.health_payload()}
-           if position_memory is not None else {}),
+        **({'position_memory': pm_boot_health}
+           if isinstance(pm_boot_health, dict) and pm_boot_health.get('position_memory_active', True) else {}),
         'listening': f'http://{server.server_address[0]}:{server.server_address[1]}'}), flush=True)
     try:
         server.serve_forever()
@@ -796,7 +855,13 @@ def build_t3_compile_site_service(engine, args, checkpoint):
         writer_snapshot=getattr(args, 't3_writer_snapshot', None),
         immutable_basis=share_sglang,
         kb_rollout_log=getattr(args, 't3_kb_rollout_log', None),
+        inkling_steering=(
+            None if bool(getattr(args, 'no_inkling_steering', False))
+            else getattr(args, 'inkling_steering', None)
+        ),
     )
+    if service.inkling_steering is not None and engine is not None:
+        engine.inkling_steering = service.inkling_steering
     if (args.engine == 'sglang'
             and not getattr(args, 'sglang_shared_basis', None)
             and resolve_sglang_shared_basis_slots(args) > 0):

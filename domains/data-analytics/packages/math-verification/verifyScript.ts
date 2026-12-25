@@ -20,7 +20,7 @@ export interface VerifyScriptPlan {
  * @param scriptPath - Relative path inside the workspace (default "verify.py").
  * @returns The relative script path, the python3 run command, and ordered steps.
  */
-export function buildVerifyScriptPlan(scriptPath = 'verify.py'): VerifyScriptPlan {
+export function buildVerifyScriptPlan(scriptPath: string = 'verify.py'): VerifyScriptPlan {
   const trimmed = scriptPath.trim();
   if (!trimmed) {
     throw new Error('scriptPath must be a non-empty relative path inside the workspace.');
