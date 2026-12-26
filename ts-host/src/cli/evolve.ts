@@ -1064,26 +1064,19 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           }
           if (rel === 'SKILL.md' || rel.endsWith('/SKILL.md')) {
             const skillText = readFileSync(join(stageDir, rel), 'utf8');
-            const existingTargetSkill = existsSync(join(targetRoot, rel))
-              ? readFileSync(join(targetRoot, rel), 'utf8')
-              : '';
-            const existingTargetKbIds = new Set(
-              [...existingTargetSkill.matchAll(/<!--\s*kb:([A-Za-z0-9_:-]+)\s*-->/g)].map((m) => m[1]!),
-            );
             const pkgMatch = /^packages\/([^/]+)\/SKILL\.md$/.exec(rel);
             const allowedExports = (pkgMatch && stagedPkgExports.get(pkgMatch[1]!)) || stagedAllExports;
-            // Check every graduated bullet verbatim, enforce KB provenance (uses>=4 & observedLift>=0.25)
-            // on NEWLY graduated bullets, and check all non-fenced prose for leaked benchmark headers/paths.
+            // Check EVERY graduated bullet verbatim and enforce KB provenance (uses>=4 & observedLift>=0.25)
+            // on all graduated `kb:*` bullets, plus check all non-fenced prose for leaked benchmark headers/paths.
             const gradIdx = skillText.indexOf('## Graduated Experience');
             if (gradIdx >= 0) {
               const gradSection = skillText.slice(gradIdx);
               for (const m of gradSection.matchAll(/<!--\s*kb:([A-Za-z0-9_:-]+)\s*-->/g)) {
                 const kbId = m[1]!;
-                if (existingTargetKbIds.has(kbId)) continue;
                 const rec = kbRecordsById.get(kbId);
                 if (!rec || rec.uses < 4 || rec.observedLift < 0.25) {
                   skillHygieneErrors.push(
-                    `${rel}: newly graduated SKILL.md bullet "${kbId}" lacks required KB provenance (requires uses >= 4 and observedLift >= 0.25; found ${
+                    `${rel}: graduated SKILL.md bullet "${kbId}" lacks required KB provenance (requires uses >= 4 and observedLift >= 0.25; found ${
                       rec ? `uses=${rec.uses}, observedLift=${rec.observedLift.toFixed(2)}` : 'record not found'
                     })`,
                   );
@@ -1095,7 +1088,6 @@ export async function evolveCommand(argv: string[]): Promise<number> {
                 const checkBullet = checkLessonGraduationHygiene(bullet, allowedExports);
                 if (!checkBullet.ok) {
                   skillHygieneErrors.push(`${rel}: ${checkBullet.reason}`);
-                  break;
                 }
               }
             }
@@ -1138,70 +1130,102 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       }
     }
 
-    // Merge and compact KB through UnifiedMemoryFacade (mirroring positive-lift lessons & retracting dropped/pruned/deduped rows).
-    const mergedKb = dstMemory.mergeLessonsFrom(srcMemory.listLessons(), {
-      excludeTasks: [...excludedIds],
-      excludeSourceGroups: [...excludedIds],
-      reason: `evolve:promote:${sourceRoot}`,
-    });
-    const targetPackages = discoverDomainPackages(targetRoot);
-    const validPackages = targetPackages.map((p) => p.id);
-    const targetManifest = existsSync(join(targetRoot, 'natlang.json'))
-      ? (JSON.parse(readFileSync(join(targetRoot, 'natlang.json'), 'utf8')) as {
-          name?: string;
-          domain?: string;
-          domainPackage?: { domain?: string };
-        })
-      : {};
-    const domainName = String(
-      targetManifest.domainPackage?.domain ??
-        targetManifest.domain ??
-        targetManifest.name ??
-        'software-engineering',
-    )
-      .replace(/^@[^/]+\//, '')
-      .replace(/^domain-/, '');
-    const compacted = dstMemory.compactLessons({
-      dropTaskDiaries: true,
-      pruneNegativeLift: true,
-      minUsesToPrune: 2,
-      maxLiftToPrune: -0.05,
-      maxUnusedPerScope,
-      validPackages,
-      domainFallbackScope: `domain:${domainName}`,
-    });
-
-    // Also merge & compact package-level KBs (`packages/<pkg>/.natlang/kb/store.json`) without clobbering target entries.
+    // Merge and compact KB through UnifiedMemoryFacade only when code promotion was not rejected.
+    const dstCountBefore = dstMemory.listLessons().length;
+    let mergedKb: ReturnType<typeof dstMemory.mergeLessonsFrom> = {
+      added: 0,
+      updated: 0,
+      skippedExcluded: 0,
+      entryCount: dstCountBefore,
+      digest: '',
+      mirroredToJit: 0,
+      invalidatedArtifacts: [],
+    };
+    let compacted: ReturnType<typeof dstMemory.compactLessons> = {
+      beforeCount: dstCountBefore,
+      afterCount: dstCountBefore,
+      deduped: 0,
+      droppedDiaries: 0,
+      prunedNegative: 0,
+      prunedStaleUnused: 0,
+      rehomedPhantomScopes: 0,
+      trimmedHistory: 0,
+      digest: '',
+      retractedRecordIds: [],
+      retractedFromJit: 0,
+      invalidatedArtifacts: [],
+    };
     const packageKbMerged: Record<string, { added: number; updated: number; afterCount: number }> = {};
-    for (const srcPkg of discoverDomainPackages(sourceRoot)) {
-      const srcPkgKbPath = join(srcPkg.root, '.natlang', 'kb', 'store.json');
-      const dstPkgRoot = join(targetRoot, 'packages', srcPkg.id);
-      if (!existsSync(srcPkgKbPath) || !existsSync(dstPkgRoot)) continue;
-      const srcPkgMem = srcMemory.forSubRoot(srcPkg.root);
-      const dstPkgMem = dstMemory.forSubRoot(dstPkgRoot);
-      const pkgMerge = dstPkgMem.mergeLessonsFrom(srcPkgMem.listLessons(), {
+    let embeddings: Awaited<ReturnType<typeof syncProjectKbEmbeddings>> = {
+      embedded: 0,
+      rootsUpdated: 0,
+      skipped: true,
+      ...(codeRejectedReason ? { reason: `code promotion rejected: ${codeRejectedReason}` } : {}),
+    };
+    if (!codeRejectedReason) {
+      mergedKb = dstMemory.mergeLessonsFrom(srcMemory.listLessons(), {
         excludeTasks: [...excludedIds],
         excludeSourceGroups: [...excludedIds],
-        reason: `evolve:promote:${sourceRoot}:pkg:${srcPkg.id}`,
+        reason: `evolve:promote:${sourceRoot}`,
       });
-      const pkgCompact = dstPkgMem.compactLessons({
+      const targetPackages = discoverDomainPackages(targetRoot);
+      const validPackages = targetPackages.map((p) => p.id);
+      const targetManifest = existsSync(join(targetRoot, 'natlang.json'))
+        ? (JSON.parse(readFileSync(join(targetRoot, 'natlang.json'), 'utf8')) as {
+            name?: string;
+            domain?: string;
+            domainPackage?: { domain?: string };
+          })
+        : {};
+      const domainName = String(
+        targetManifest.domainPackage?.domain ??
+          targetManifest.domain ??
+          targetManifest.name ??
+          'software-engineering',
+      )
+        .replace(/^@[^/]+\//, '')
+        .replace(/^domain-/, '');
+      compacted = dstMemory.compactLessons({
         dropTaskDiaries: true,
         pruneNegativeLift: true,
         minUsesToPrune: 2,
         maxLiftToPrune: -0.05,
         maxUnusedPerScope,
+        validPackages,
+        domainFallbackScope: `domain:${domainName}`,
       });
-      if (pkgMerge.added > 0 || pkgMerge.updated > 0 || pkgCompact.afterCount > 0) {
-        packageKbMerged[srcPkg.id] = {
-          added: pkgMerge.added,
-          updated: pkgMerge.updated,
-          afterCount: pkgCompact.afterCount,
-        };
-      }
-    }
 
-    const kbRootsToEmbed = [targetRoot, ...targetPackages.map((p) => p.root)];
-    const embeddings = await syncProjectKbEmbeddings(kbRootsToEmbed);
+      // Also merge & compact package-level KBs (`packages/<pkg>/.natlang/kb/store.json`) without clobbering target entries.
+      for (const srcPkg of discoverDomainPackages(sourceRoot)) {
+        const srcPkgKbPath = join(srcPkg.root, '.natlang', 'kb', 'store.json');
+        const dstPkgRoot = join(targetRoot, 'packages', srcPkg.id);
+        if (!existsSync(srcPkgKbPath) || !existsSync(dstPkgRoot)) continue;
+        const srcPkgMem = srcMemory.forSubRoot(srcPkg.root);
+        const dstPkgMem = dstMemory.forSubRoot(dstPkgRoot);
+        const pkgMerge = dstPkgMem.mergeLessonsFrom(srcPkgMem.listLessons(), {
+          excludeTasks: [...excludedIds],
+          excludeSourceGroups: [...excludedIds],
+          reason: `evolve:promote:${sourceRoot}:pkg:${srcPkg.id}`,
+        });
+        const pkgCompact = dstPkgMem.compactLessons({
+          dropTaskDiaries: true,
+          pruneNegativeLift: true,
+          minUsesToPrune: 2,
+          maxLiftToPrune: -0.05,
+          maxUnusedPerScope,
+        });
+        if (pkgMerge.added > 0 || pkgMerge.updated > 0 || pkgCompact.afterCount > 0) {
+          packageKbMerged[srcPkg.id] = {
+            added: pkgMerge.added,
+            updated: pkgMerge.updated,
+            afterCount: pkgCompact.afterCount,
+          };
+        }
+      }
+
+      const kbRootsToEmbed = [targetRoot, ...targetPackages.map((p) => p.root)];
+      embeddings = await syncProjectKbEmbeddings(kbRootsToEmbed);
+    }
 
     // Promote verified local adaptation artifacts (weights/LoRAs, compiled heads, HKB overlays, capability graph).
     const adaptationPromoted: string[] = [];

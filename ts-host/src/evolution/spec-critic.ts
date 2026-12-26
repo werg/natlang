@@ -48,6 +48,8 @@ export type SpecCriticOptions = {
   maxArtifactChars?: number;
   /** Maximum turns permitted for the read-only critic call (default 3). */
   maxTurns?: number;
+  /** Maximum completion tokens per critic turn (default 1024). */
+  maxTokens?: number;
   /** Optional AbortSignal for the critic call. */
   signal?: AbortSignal;
   /** Optional timeout in milliseconds when `signal` is not provided (default 30000). */
@@ -689,11 +691,164 @@ export function hasWorkspaceChanges(env?: ResettableEnvironment, workspaceRoot?:
   return Boolean(diff && diff.trim().length > 0);
 }
 
+function parseCsvLineSimple(line: string): string[] {
+  const cells: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      cells.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur);
+  return cells;
+}
+
+function inferDoctestExpectedType(rawExpected: string): string | null {
+  const s = rawExpected.trim();
+  if (!s || /^traceback\b/i.test(s)) return null;
+  if (s.startsWith('[(') || /^\[\s*\(/.test(s)) return 'list[tuple]';
+  if (s.startsWith('[[') || /^\[\s*\[/.test(s)) return 'list[list]';
+  if (s.startsWith('[{') || /^\[\s*\{/.test(s)) return 'list[dict]';
+  if (s.startsWith('[')) return 'list';
+  if (s.startsWith('(')) return 'tuple';
+  if (s.startsWith('{')) return s.includes(':') ? 'dict' : 'set';
+  if (s === 'True' || s === 'False') return 'bool';
+  if (s === 'None') return 'None';
+  if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) return 'str';
+  if (/^-?\d+\.\d+(?:e[+-]?\d+)?$/i.test(s)) return 'float';
+  if (/^-?\d+$/.test(s)) return 'int';
+  return null;
+}
+
+/** Extract deterministic doctest return-type contracts from `prompt.md` / task spec text. */
+export function extractDoctestReturnContracts(specText: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const lines = specText.split(/\r?\n/);
+  for (let i = 0; i < lines.length - 1 && out.length < 8; i++) {
+    const m = /^\s*>>>\s*([A-Za-z_]\w*\s*\([^)]*\))\s*$/.exec(lines[i]!);
+    if (!m) continue;
+    const callExpr = m[1]!.trim();
+    const expectedLine = lines[i + 1]!.trim();
+    if (!expectedLine || expectedLine.startsWith('>>>') || expectedLine.startsWith('...')) continue;
+    const inferred = inferDoctestExpectedType(expectedLine);
+    if (!inferred) continue;
+    const sig = `${callExpr.split('(')[0]!}->${inferred}`;
+    if (seen.has(sig)) continue;
+    seen.add(sig);
+    out.push(
+      `[pre-check:doctest_contract] Doctest \`${callExpr}\` expects return type \`${inferred}\` (example: \`${expectedLine.slice(0, 80)}\`).`,
+    );
+  }
+  return out;
+}
+
+/** Flag JS/TS unary-minus `-0` risks inside getters or numeric return expressions lacking zero canonicalization. */
+export function detectJsNegativeZeroRisks(relPath: string, source: string): string[] {
+  if (!/\.(?:js|mjs|cjs|ts|mts)$/i.test(relPath)) return [];
+  const risks: string[] = [];
+  const getterRe = /\bget\s+([A-Za-z_$][\w$]*)\s*\(\s*\)\s*\{([^}]{0,600})\}/g;
+  for (const m of source.matchAll(getterRe)) {
+    const getterName = m[1]!;
+    const body = m[2]!;
+    const negMatch = /(?<![\w.)\]]\s*)-\s*(?:this\.[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)/.exec(body);
+    if (!negMatch) continue;
+    if (/\+\s*0\b|\|\|\s*0\b|===\s*0\s*\?\s*0\s*:|Object\.is\s*\(/.test(body)) continue;
+    risks.push(
+      `[pre-check:js_negative_zero] ${relPath} getter \`${getterName}\` uses unary minus (\`${negMatch[0].trim()}\`) without zero normalization; in JS \`-0\` fails Object.is / Jest toEqual(0) — canonicalize with \`(x === 0 ? 0 : -x)\` or \`(-x + 0)\`.`,
+    );
+    if (risks.length >= 4) break;
+  }
+  return risks;
+}
+
+function runCrispSqlDryRunPreCheck(workspaceRoot: string, dbRel: string, sqlRel: string, sqlText: string): string | null {
+  const trimmed = sqlText.trim();
+  if (!trimmed || !/^(?:SELECT|WITH)\b/i.test(trimmed)) return null;
+  if (/\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|VACUUM|PRAGMA)\b/i.test(trimmed)) return null;
+  const dbAbs = resolve(workspaceRoot, dbRel);
+  if (!existsSync(dbAbs)) return null;
+  try {
+    const out = execFileSync('sqlite3', ['-readonly', '-header', '-csv', dbAbs], {
+      cwd: workspaceRoot,
+      input: trimmed,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 2500,
+      maxBuffer: 1024 * 1024,
+    }).toString('utf8');
+    const lines = out.length > 0 ? out.replace(/\r\n/g, '\n').split('\n') : [];
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    if (lines.length === 0) {
+      return `[pre-check:sql_dry_run] ${sqlRel} on ${dbRel}: 0 row(s), 0 col(s) | FLAGS: empty_result`;
+    }
+    const cols = parseCsvLineSimple(lines[0]!);
+    const dataLines = lines.slice(1, 201);
+    const rowCount = Math.max(0, lines.length - 1);
+    const flags: string[] = [];
+    if (rowCount === 0) {
+      flags.push('empty_result');
+    } else {
+      const nullCounts = new Array<number>(cols.length).fill(0);
+      for (const line of dataLines) {
+        const cells = parseCsvLineSimple(line);
+        for (let c = 0; c < cols.length; c++) {
+          const v = (cells[c] ?? '').trim();
+          if (v === '' || v.toUpperCase() === 'NULL') nullCounts[c]! += 1;
+        }
+      }
+      for (let c = 0; c < cols.length; c++) {
+        const colName = cols[c] || `col_${c + 1}`;
+        if (nullCounts[c] === dataLines.length) flags.push(`all_null_column:${colName}`);
+        else if (nullCounts[c]! > 0) flags.push(`nulls_in_${colName}:${nullCounts[c]}/${dataLines.length}`);
+      }
+    }
+    return `[pre-check:sql_dry_run] ${sqlRel} on ${dbRel}: ${rowCount} row(s), ${cols.length} col(s) [${cols.join(', ')}]${flags.length ? ` | FLAGS: ${flags.join(', ')}` : ''}`;
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'ENOENT') return null;
+    const stderr = String((err as { stderr?: Buffer | string })?.stderr ?? '').trim().split(/\r?\n/)[0]?.slice(0, 180);
+    return stderr ? `[pre-check:sql_dry_run] ${sqlRel} on ${dbRel}: ERROR ${stderr}` : null;
+  }
+}
+
+function wrapCriticDriver(driver: ModelDriver, maxTokens = 1024): ModelDriver {
+  const cap = Math.max(128, Math.floor(maxTokens));
+  return (request, signal, options) => {
+    const effMax =
+      typeof request.max_tokens === 'number' && request.max_tokens > 0
+        ? Math.min(request.max_tokens, cap)
+        : cap;
+    return driver(
+      {
+        ...request,
+        thinking: false,
+        max_tokens: effMax,
+      },
+      signal,
+      options,
+    );
+  };
+}
+
 /**
  * Collect a bounded, clean snapshot of:
  *  (a) the exact task specification (`taskPrompt` + workspace spec files),
  *  (b) starter files / schemas / test signatures (plus git `HEAD` starter content of modified files), and
- *  (c) candidate artifacts (git diff, modified/untracked/answer files, shell test/build summary, and candidate output).
+ *  (c) candidate artifacts (git diff, modified/untracked/answer files, crisp pre-checks, shell test/build summary, and candidate output).
  */
 export async function collectCandidateArtifacts(
   input: CollectCandidateArtifactsInput,
@@ -834,10 +989,12 @@ export async function collectCandidateArtifacts(
     }
   }
 
+  const candidateFileTexts = new Map<string, string>();
   for (const rel of candidateFileOrder) {
-    if (artifactBudget.chars <= 128) break;
     const text = await readFileText(rel);
     if (!text || !text.trim()) continue;
+    candidateFileTexts.set(rel, text);
+    if (artifactBudget.chars <= 128) continue;
     // Skip re-emitting a modified tracked file if the full git diff already covers it and it's not an answer file.
     if (gitDiff && !isAnswerFile(rel) && modifiedSet.has(rel) && !untrackedSet.has(rel)) {
       continue;
@@ -845,6 +1002,24 @@ export async function collectCandidateArtifacts(
     if (appendSection(artifactSections, artifactBudget, `## Candidate File: ${rel}`, text)) {
       inspectedFiles.add(rel);
     }
+  }
+
+  // Crisp deterministic pre-checks (JS -0 getter risks, Python doctest return contracts, SQL dry-run column/row/NULL flags).
+  const crispPreChecks: string[] = [];
+  const combinedSpecText = specSections.join('\n\n');
+  if (combinedSpecText) {
+    crispPreChecks.push(...extractDoctestReturnContracts(combinedSpecText));
+  }
+  const dbRel = workspaceFiles.find((f) => /\.(?:sqlite3?|db)$/i.test(f));
+  for (const [rel, text] of candidateFileTexts) {
+    crispPreChecks.push(...detectJsNegativeZeroRisks(rel, text));
+    if (workspaceRoot && dbRel && extname(rel).toLowerCase() === '.sql') {
+      const sqlPre = runCrispSqlDryRunPreCheck(workspaceRoot, dbRel, rel, text);
+      if (sqlPre) crispPreChecks.push(sqlPre);
+    }
+  }
+  if (crispPreChecks.length > 0) {
+    appendSection(artifactSections, artifactBudget, '## Crisp Contract Pre-Checks', crispPreChecks.slice(0, 12).join('\n'));
   }
 
   const autoCheckEntries = Object.entries(input.autoChecks ?? {})
@@ -1012,7 +1187,7 @@ export async function runAdversarialSpecCritic(
   const traces: InvocationTrace[] = [];
   const isolatedRuntime = createNatlangRuntime({
     model: {
-      driver,
+      driver: wrapCriticDriver(driver, opts.maxTokens ?? 1024),
       id: 'spec-critic',
       maxTurns: opts.maxTurns ?? 3,
       temperature: 0,
@@ -1181,7 +1356,7 @@ export async function runPairwiseCandidateJudge(input: {
   const traces: InvocationTrace[] = [];
   const isolatedRuntime = createNatlangRuntime({
     model: {
-      driver,
+      driver: wrapCriticDriver(driver, opts.maxTokens ?? 1024),
       id: 'spec-critic-pairwise',
       maxTurns: Math.min(opts.maxTurns ?? 2, 3),
       temperature: 0,
@@ -1476,7 +1651,7 @@ export async function reconcileBorderlineConsensus<L extends string = string>(
     const traces: InvocationTrace[] = [];
     const isolatedRuntime = createNatlangRuntime({
       model: {
-        driver,
+        driver: wrapCriticDriver(driver, 512),
         id: 'borderline-consensus-tiebreaker',
         maxTurns: 2,
         temperature: 0,

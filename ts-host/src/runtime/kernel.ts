@@ -1110,6 +1110,11 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
     runtime.trace.emit('call_retrieval_query', { call_id: callId, query_text: jitQueryText });
     if (chunkyBridge) {
       chunkyParams = definition.params.map((param, index) => ({ name: param.name, type: param.type, value: normalizedInputs[index] }));
+      const driverFn = typeof model === 'function' ? model : model?.driver;
+      const isChunkyNative = Boolean(
+        (driverFn && (driverFn as { chunkyNative?: boolean }).chunkyNative === true)
+        || (typeof model === 'object' && model !== null && (model as { chunkyNative?: boolean }).chunkyNative === true)
+      );
       try {
         const startFn = chunkyBridge.onInvocationStart as
           | ((ctx: {
@@ -1123,6 +1128,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
               returns: string;
               queryText?: string;
               family?: string;
+              chunkyNative?: boolean;
             }) => void | Promise<void>)
           | undefined;
         await startFn?.call(chunkyBridge, {
@@ -1131,6 +1137,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           params: chunkyParams, returns: definition.returns,
           queryText: jitQueryText,
           ...(jitConfig?.sourceGroup ? { family: jitConfig.sourceGroup } : {}),
+          chunkyNative: isChunkyNative,
         });
         const getKbCtx = (chunkyBridge as { getInvocationKbContext?: (id: string) => { sessionId: string; hits: readonly unknown[]; telemetry: unknown; contextText: string; hasTextSnippets?: boolean } | undefined }).getInvocationKbContext;
         const kbCtx = getKbCtx?.call(chunkyBridge, callId);
@@ -1138,8 +1145,6 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           runtime.trace.emit('chunky_kb_query', {
             call_id: callId, session_id: kbCtx.sessionId, hits: kbCtx.hits, telemetry: kbCtx.telemetry,
           });
-          const driverFn = typeof model === 'function' ? model : model?.driver;
-          const isChunkyNative = Boolean(driverFn && (driverFn as { chunkyNative?: boolean }).chunkyNative === true);
           if (kbCtx.contextText && (kbCtx.hasTextSnippets === true || isChunkyNative)) {
             handoff = handoff ? `${handoff}\n\n${kbCtx.contextText}` : kbCtx.contextText;
           }

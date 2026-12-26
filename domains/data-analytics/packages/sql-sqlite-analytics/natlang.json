@@ -24,6 +24,7 @@
       "files": [
         "database.sqlite",
         "question.txt",
+        "answer.sql",
         "query.sql"
       ],
       "extensions": [

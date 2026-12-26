@@ -290,6 +290,7 @@ test('KB credit blocks self-grading on originTaskId and graduation hygiene rejec
 
     const makeTask = (id) => ({
       id,
+      sourceGroup: `grp-${id}`,
       domain: 'software-engineering',
       split: 'train',
       tags: ['python'],

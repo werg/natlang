@@ -178,7 +178,10 @@ async function startMockChunkyServer(opts: MockServerOptions = {}) {
       const sid = decodeURIComponent(genMatch[1]!);
       const sess = sessions.get(sid);
       if (!sess || sess.deleted) return send(404, { error: 'unknown session' });
-      const userText = typeof body.user_text === 'string' ? body.user_text : '';
+      const msgText = Array.isArray(body.messages)
+        ? (body.messages as Array<{ content?: unknown }>).map(m => String(m.content ?? '')).join('\n')
+        : '';
+      const userText = typeof body.user_text === 'string' ? body.user_text : msgText;
       if (userText.includes('RETURN_SUCCESS')) {
         return send(200, {
           text: '',
@@ -473,7 +476,7 @@ test('chunky-driver stateful decide(), retry watermark safety, parallel tool res
     ]);
     assert.equal('tool_response' in parallelReq.body, false);
 
-    // Stateful decide() on live session: passes session_id + delta user_text, NOT stateless messages!
+    // Isolated decide() on live session: passes BOTH session_id (KB scope) AND stateless enriched messages!
     const scores = await driver.decide({
       invocation_id: 'inv_flow_1',
       messages: [
@@ -491,9 +494,12 @@ test('chunky-driver stateful decide(), retry watermark safety, parallel tool res
     assert.ok(scores.log_probs[1]! > scores.log_probs[0]!);
     const scoreReq = mock.requests.filter(r => r.url === '/v1/natlang/score').at(-1)!;
     assert.equal(scoreReq.body.session_id, sid);
-    assert.equal(scoreReq.body.user_text, 'Final decision: approve or reject?');
     assert.equal(scoreReq.body.reasoning, 'Tests passed.');
-    assert.equal('messages' in scoreReq.body, false, 'Stateful decide() must use session_id instead of stateless messages');
+    assert.ok(Array.isArray(scoreReq.body.messages), 'decide() must pass stateless messages alongside session_id for KB scope');
+    assert.equal(
+      (scoreReq.body.messages as Array<{ content?: unknown }>).at(-1)?.content,
+      'Final decision: approve or reject?',
+    );
 
     // Stateless decide() when no live session exists falls back to messages
     await driver.decide({
@@ -703,6 +709,341 @@ test('KB hits with resolved text snippets ARE injected cleanly and ChunkySession
     ]);
 
     await client.deleteSession(sid);
+    await bridge.close();
+  } finally {
+    await mock.close();
+  }
+});
+
+test('WS4: tool_call_id->name map, multi-role Turn 1 messages, compact_history recovery, and deferred KB-only child forks', async () => {
+  const mock = await startMockChunkyServer();
+  try {
+    const bridge = new ChunkyMegachunkBridge({ endpoint: mock.endpoint, kbId: 'ops_kb', queryKbOnStart: true });
+    const driver = createChunkyDriver({ endpoint: mock.endpoint, bridge });
+
+    // 1. onInvocationStart with native chunkyDriver MUST NOT eagerly create a prompt-less session!
+    await bridge.onInvocationStart({
+      callId: 'parent_1',
+      parentCallId: null,
+      taskId: 't_1',
+      definitionId: 'def_parent',
+      name: 'parentFn',
+      instructions: 'Coordinate work.',
+      params: [],
+      returns: 'string',
+      chunkyNative: true,
+    });
+    assert.equal(bridge.getSessionId('parent_1'), undefined, 'Generation session creation must be deferred to Turn 1');
+    assert.equal(mock.requests.filter(r => r.url === '/v1/chunky/sessions').length, 0);
+
+    // 2. Turn 1 with synthetic assistant scope_0 + tool scope_0 sends structured `messages` with real tool name `eval`!
+    const tools = [{ type: 'function', function: { name: 'eval', description: 'Run JS', parameters: { type: 'object' } } }];
+    await driver({
+      invocation_id: 'parent_1',
+      messages: [
+        { role: 'system', content: 'Parent system rules.' },
+        { role: 'user', content: 'Coordinate task.' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'scope_0', type: 'function', function: { name: 'eval', arguments: '{"code":"x"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'scope_0', content: '42' },
+      ],
+      tools,
+      seed: null,
+      max_tokens: 32,
+    });
+    const parentSid = driver.getSessionId('parent_1');
+    assert.ok(parentSid);
+    const parentGen1 = mock.requests.filter(r => r.url === `/v1/chunky/sessions/${parentSid}/generate`)[0]!;
+    assert.ok(Array.isArray(parentGen1.body.messages), 'Multi-role Turn 1 must send structured messages');
+    const sentTurn1Msgs = parentGen1.body.messages as Array<{ role: string; name?: string; content?: string }>;
+    assert.equal(sentTurn1Msgs[0]!.role, 'system');
+    assert.match(String(sentTurn1Msgs[0]!.content), /Parent system rules\./);
+    assert.match(String(sentTurn1Msgs[0]!.content), /Available tools:/);
+    assert.equal(sentTurn1Msgs[3]!.role, 'tool');
+    assert.equal(sentTurn1Msgs[3]!.name, 'eval', 'scope_0 tool response must carry real tool name "eval"');
+
+    // 3. Turn 2 tool responses without explicit `name` resolve real names from preceding `assistant.tool_calls`
+    await driver({
+      invocation_id: 'parent_1',
+      messages: [
+        { role: 'system', content: 'Parent system rules.' },
+        { role: 'user', content: 'Coordinate task.' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'scope_0', type: 'function', function: { name: 'eval', arguments: '{"code":"x"}' } }],
+        },
+        { role: 'tool', tool_call_id: 'scope_0', content: '42' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 'c_1', type: 'function', function: { name: 'read_code', arguments: '{"path":"a.ts"}' } },
+            { id: 'c_2', type: 'function', function: { name: 'list_files', arguments: '{}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'c_1', content: 'export const a = 1;' },
+        { role: 'tool', tool_call_id: 'c_2', content: 'a.ts\nb.ts' },
+      ],
+      tools,
+      seed: null,
+      max_tokens: 32,
+    });
+    const parentGen2 = mock.requests.filter(r => r.url === `/v1/chunky/sessions/${parentSid}/generate`)[1]!;
+    assert.deepEqual(parentGen2.body.tool_responses, [
+      { tool_name: 'read_code', content: 'export const a = 1;' },
+      { tool_name: 'list_files', content: 'a.ts\nb.ts' },
+    ]);
+
+    // 4. compact_history shrinks message list from 7 -> 5 with a new tool result: MUST advance (NOT send empty delta!)
+    await driver({
+      invocation_id: 'parent_1',
+      messages: [
+        { role: 'system', content: 'Parent system rules.' },
+        { role: 'user', content: 'Coordinate task.' },
+        { role: 'user', content: '[Compacted summary of turns 1-2]' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'c_cmp', type: 'function', function: { name: 'compact_history', arguments: '{}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c_cmp', content: 'Compacted 4 messages.' },
+      ],
+      tools,
+      seed: null,
+      max_tokens: 32,
+    });
+    const parentGen3 = mock.requests.filter(r => r.url === `/v1/chunky/sessions/${parentSid}/generate`)[2]!;
+    assert.equal(parentGen3.body.tool_name, 'compact_history');
+    assert.equal(parentGen3.body.tool_response, 'Compacted 4 messages.');
+
+    // Subsequent turn after compaction (len 7 == pre-compaction len!) MUST still advance!
+    await driver({
+      invocation_id: 'parent_1',
+      messages: [
+        { role: 'system', content: 'Parent system rules.' },
+        { role: 'user', content: 'Coordinate task.' },
+        { role: 'user', content: '[Compacted summary of turns 1-2]' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'c_cmp', type: 'function', function: { name: 'compact_history', arguments: '{}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c_cmp', content: 'Compacted 4 messages.' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 'c_fin', type: 'function', function: { name: 'return_result', arguments: '{}' } }],
+        },
+        { role: 'tool', tool_call_id: 'c_fin', content: 'accepted' },
+      ],
+      tools,
+      seed: null,
+      max_tokens: 32,
+    });
+    const parentGen4 = mock.requests.filter(r => r.url === `/v1/chunky/sessions/${parentSid}/generate`)[3]!;
+    assert.equal(parentGen4.body.tool_name, 'return_result');
+    assert.equal(parentGen4.body.tool_response, 'accepted');
+
+    // 5. Child invocation inherits parent KB via KB-only fork (`inherit_kv: false` + `reset_conversation: true`)
+    await bridge.onInvocationStart({
+      callId: 'child_1',
+      parentCallId: 'parent_1',
+      taskId: 't_1',
+      definitionId: 'def_child',
+      name: 'childFn',
+      instructions: 'Do child work.',
+      params: [],
+      returns: 'string',
+      chunkyNative: true,
+    });
+    assert.equal(bridge.getSessionId('child_1'), undefined, 'Child fork also deferred to Turn 1');
+
+    await driver({
+      invocation_id: 'child_1',
+      messages: [
+        { role: 'system', content: 'Child system prompt.' },
+        { role: 'user', content: 'Execute child task.' },
+      ],
+      tools,
+      seed: null,
+      max_tokens: 32,
+    });
+    const forkReq = mock.requests.find(r => r.url === `/v1/chunky/sessions/${parentSid}/fork`);
+    assert.ok(forkReq, 'Child Turn 1 must fork parent session for KB inheritance');
+    assert.equal(forkReq.body.inherit_kv, false, 'Child fork must separate KB inheritance from KV inheritance');
+    const childSid = driver.getSessionId('child_1')!;
+    const childGen1 = mock.requests.filter(r => r.url === `/v1/chunky/sessions/${childSid}/generate`)[0]!;
+    assert.equal(childGen1.body.reset_conversation, true, 'Child Turn 1 must start fresh conversation state');
+    assert.ok(Array.isArray(childGen1.body.messages), 'Child Turn 1 must pack child system + user cleanly');
+
+    await driver.close();
+    await bridge.close();
+  } finally {
+    await mock.close();
+  }
+});
+
+test('WS4: isolates decision_reasoning & concurrent branchSearch, accumulates multi-turn returnTensors without disabling writeToKb/promoteOnVerified, and preserves chunkyNative across wrapDriver', async () => {
+  const mock = await startMockChunkyServer();
+  try {
+    const bridge = new ChunkyMegachunkBridge({
+      endpoint: mock.endpoint,
+      writeToKb: true,
+      promoteOnVerified: true,
+      promoteTargetKbId: 'verified_kb',
+      queryKbOnStart: false,
+    });
+    const driver = createChunkyDriver({ endpoint: mock.endpoint, bridge });
+
+    // Start main invocation
+    await driver({
+      invocation_id: 'inv_iso',
+      messages: [
+        { role: 'system', content: 'Sys.' },
+        { role: 'user', content: 'Main question.' },
+      ],
+      tools: [],
+      seed: null,
+      max_tokens: 16,
+    });
+    const mainSid = driver.getSessionId('inv_iso')!;
+
+    // 1. decision_reasoning runs on isolated temporary forked sessions (never mutating mainSid) and deletes them!
+    const preMainGens = mock.requests.filter(r => r.url === `/v1/chunky/sessions/${mainSid}/generate`).length;
+    await Promise.all([
+      driver({
+        invocation_id: 'inv_iso',
+        messages: [
+          { role: 'system', content: 'Sys.' },
+          { role: 'user', content: 'Reason sample 0' },
+        ],
+        tools: [],
+        seed: 1,
+        max_tokens: 16,
+        decision_reasoning: { index: 0, samples: 2 },
+      }),
+      driver({
+        invocation_id: 'inv_iso',
+        messages: [
+          { role: 'system', content: 'Sys.' },
+          { role: 'user', content: 'Reason sample 1' },
+        ],
+        tools: [],
+        seed: 2,
+        max_tokens: 16,
+        decision_reasoning: { index: 1, samples: 2 },
+      }),
+    ]);
+    assert.equal(
+      mock.requests.filter(r => r.url === `/v1/chunky/sessions/${mainSid}/generate`).length,
+      preMainGens,
+      'decision_reasoning must NOT generate on shared stateful session',
+    );
+    const forkedTempSids = mock.requests
+      .filter(r => r.url === `/v1/chunky/sessions/${mainSid}/fork`)
+      .map(r => r);
+    assert.equal(forkedTempSids.length, 2);
+    assert.equal(mock.requests.filter(r => r.method === 'DELETE').length, 2, 'Temp decision_reasoning sessions must be deleted');
+
+    // 2. Concurrent branchSearch calls on the SAME invocation_id isolate parallel candidates onto temp sessions
+    await Promise.all([
+      driver({
+        invocation_id: 'inv_iso',
+        messages: [
+          { role: 'system', content: 'Sys.' },
+          { role: 'user', content: 'Main question.' },
+          { role: 'assistant', content: 'ok:Main question.' },
+          { role: 'user', content: 'Branch step.' },
+        ],
+        tools: [],
+        seed: 10,
+        max_tokens: 16,
+      }),
+      driver({
+        invocation_id: 'inv_iso',
+        messages: [
+          { role: 'system', content: 'Sys.' },
+          { role: 'user', content: 'Main question.' },
+          { role: 'assistant', content: 'ok:Main question.' },
+          { role: 'user', content: 'Branch step.' },
+        ],
+        tools: [],
+        seed: 11,
+        max_tokens: 16,
+      }),
+    ]);
+    // At least one temp session was forked and cleaned up for the concurrent candidate!
+    assert.ok(mock.requests.filter(r => r.method === 'DELETE').length >= 3);
+
+    // 3. Multi-turn child returnTensors accumulates ALL turns (axis-0 concat) AND preserves writeToKb + promoteOnVerified!
+    const mkPkt = (t: number, fill: number) => ({
+      format: 'rolling.codes.v1',
+      code_b64: Buffer.alloc(t * 2 * 4 * 2, fill).toString('base64'),
+      code_shape: [t, 2, 4],
+      dtype: 'bfloat16',
+      byte_size: t * 2 * 4 * 2,
+    });
+    bridge.registerChildEncodedMegachunk('child_multi', mkPkt(1, 0x11));
+    bridge.registerChildEncodedMegachunk('child_multi', mkPkt(2, 0x22));
+    const tel = await bridge.onChildComplete({
+      callId: 'child_multi',
+      parentCallId: 'inv_iso',
+      taskId: 't_iso',
+      definitionId: 'def_c',
+      name: 'multiTurnChild',
+      instructions: 'Run 2 turns.',
+      params: [],
+      returns: 'string',
+      outcome: 'done',
+      detail: 'done',
+      returnValue: 'final-val',
+      hasReturnValue: true,
+      events: [],
+    });
+    assert.equal(tel.handoff_mode, 'encoded_tensor');
+    assert.equal(tel.write_to_kb, true, 'Direct tensor handoff must NOT silently disable writeToKb');
+    const lastPrefill = mock.requests.filter(r => r.url.endsWith('/prefill_megachunk')).at(-1)!;
+    const sentEnc = lastPrefill.body.encoded_megachunk as { code_shape: number[]; code_b64: string };
+    assert.deepEqual(sentEnc.code_shape, [3, 2, 4], 'Multi-turn child encoded packets must accumulate [1+2, 2, 4]');
+    const rawBuf = Buffer.from(sentEnc.code_b64, 'base64');
+    assert.equal(rawBuf[0], 0x11);
+    assert.equal(rawBuf[rawBuf.length - 1], 0x22);
+    assert.ok(
+      mock.requests.some(r => r.url === `/v1/chunky/sessions/${mainSid}/kb/attach`),
+      'writeToKb must index child trace into parent local KB via /kb/attach',
+    );
+    await bridge.onInvocationEnd('inv_iso', null, { outcome: 'done', verified: true, taskId: 't_iso' });
+    assert.ok(
+      mock.requests.some(r => r.url === `/v1/chunky/sessions/${mainSid}/kb/promote`),
+      'promoteOnVerified must still promote verified parent after direct tensor child handoff',
+    );
+
+    // 4. configured-runtime.ts preserves chunkyNative: true across wrapDriver!
+    const configured = await natlangRuntime({
+      profile: 'chunky',
+      environment: { NATLANG_CHUNKY_URL: mock.endpoint },
+      log: { write: () => true } as unknown as NodeJS.WritableStream,
+      runtime: { calls: false },
+      wrapDriver: inner => Object.assign(
+        (req: Parameters<typeof inner>[0], sig?: AbortSignal, opts?: Parameters<typeof inner>[2]) => inner(req, sig, opts),
+        { ...(inner.decide ? { decide: inner.decide } : {}) },
+      ),
+    });
+    try {
+      assert.equal(
+        (configured.driver as { chunkyNative?: boolean }).chunkyNative,
+        true,
+        'wrapDriver must preserve chunkyNative: true',
+      );
+    } finally {
+      await configured.close();
+    }
+
+    await driver.close();
     await bridge.close();
   } finally {
     await mock.close();

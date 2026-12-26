@@ -31,9 +31,18 @@ test('executed successful eval resets the no-action failures, malformed proposal
   assert.match(bad.result.outcome.detail, /repair limit reached/);
 });
 
-test('no new default repair cap; successful ordinary results and a pending decode remain allowed', async () => {
-  const unlimited = await runReplies(index => index < 5 ? truncated(index) : done, { maxTurns: 8 });
-  assert.equal(unlimited.result.value, 1); assert.equal(unlimited.requests.length, 5);
+test('consecutive truncated no-action replies escalate sampling, disable thinking after 2, and quiesce cleanly on attempt 4', async () => {
+  const capped = await runReplies(index => truncated(index), { maxTurns: 8, temperature: 0.1 });
+  assert.equal(capped.result.outcome.kind, 'quiesced');
+  assert.match(capped.result.outcome.detail, /^model_incomplete: truncated_without_action/);
+  assert.equal(capped.requests.length, 4);
+  assert.ok(capped.requests[1].temperature >= 0.4, 'recovery turn 1 must escalate temperature >= 0.4');
+  assert.equal(capped.requests[1].top_p, 0.95);
+  assert.equal(capped.requests[1].thinking, undefined);
+  assert.equal(capped.requests[2].thinking, false, 'after 2 consecutive truncated turns thinking must be disabled');
+  assert.equal(capped.requests[3].thinking, false);
+  const recovered = await runReplies(index => index < 4 ? truncated(index) : done, { maxTurns: 8 });
+  assert.equal(recovered.result.value, 1); assert.equal(recovered.requests.length, 4);
   const text = await runReplies(index => index === 1 ? truncated(0) : done, { maxFailureRepairs: 1 });
   assert.equal(text.result.value, 1);
   let release, calls = 0;
@@ -104,7 +113,6 @@ test('truncated zero-action repetition loops trim the degenerate tail before his
   assert.equal(requests.length, 2);
   const prevAssistant = requests[1].messages.at(-2);
   assert.equal(prevAssistant.role, 'assistant');
-  assert.ok(String(prevAssistant.reasoning_content).length < 500);
-  assert.match(String(prevAssistant.reasoning_content), /\[truncated after repetition loop\]$/);
+  assert.equal(prevAssistant.reasoning_content, undefined, 'looping reasoning_content must be dropped from history so preserved-thinking templates cannot re-prime the loop');
   assert.match(requests[1].messages.at(-1).content, /while repeating itself before any tool call\. Stop repeating and take the next step with one tool call\./);
 });

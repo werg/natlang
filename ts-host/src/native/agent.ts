@@ -69,6 +69,53 @@ import type { ModelBudget } from './model-budget.js';
 const UNRUN_CALL = 'Not run: an earlier call in this reply failed; call it again if you still need it.';
 /** Calls that only read the folder or code: a failed call earlier in the same reply cannot change what they return. */
 const READ_ONLY_TOOLS = new Set(['read_file', 'list_files', 'search_files', 'diff_files', 'read_code', 'diff_code', 'read_page']);
+const EVAL_ONLY_HELPER_TOOLS = new Set(['searchOutput', 'sliceOutput', 'compressOutput', 'askBatch', 'spawnInspector', 'readSkill']);
+
+export type NativeAgentRuntimeHooks = {
+  /** Called inside `pinNote(...)` on both manual and automatic compactions to append a 1-line workspace anchor once into the pinned compaction note. */
+  buildCompactionAnchor?: (ctx: { isRootCall: boolean }) => string | null;
+  /** Called when history compaction runs (manual or automatic) so host loop trackers can reset cleanly. */
+  onCompaction?: () => void;
+  /** Optional one-shot guard invoked before accepting `return_result` with status `"success"`. Return a 1-sentence error to reject, or null/undefined to allow. */
+  returnResultGuard?: (args: Record<string, unknown>, ctx: { isRootCall: boolean }) => string | null | undefined;
+};
+
+const runtimeNativeAgentHooks = new WeakMap<object, NativeAgentRuntimeHooks>();
+
+/** Attach runtime-scoped compaction anchor and return-result guard callbacks to `NativeToolAgent` runs. */
+export function registerNativeAgentHooks(runtime: object, hooks: NativeAgentRuntimeHooks): void {
+  runtimeNativeAgentHooks.set(runtime, hooks);
+}
+
+/** Extract a compaction note from a plain-text or truncated pseudo-call such as `compact_history({"note":"..."})` or `compact_history{"note":"..."}`. */
+export function extractPseudoCompactNote(text: string | undefined): string | null {
+  if (!text) return null;
+  const raw = text.trim();
+  if (!raw) return null;
+  const fullObj = /(?:compact_history\s*\(?\s*)?(\{[\s\S]*\})\s*\)?\s*$/.exec(raw);
+  if (fullObj?.[1]) {
+    try {
+      const parsed = JSON.parse(fullObj[1]) as { note?: unknown };
+      if (typeof parsed?.note === 'string' && parsed.note.trim()) {
+        return clampCompactionNote(parsed.note.trim()).note;
+      }
+    } catch {
+      // Fall through to truncated JSON extraction below.
+    }
+  }
+  const partialNote = /compact_history[\s\S]{0,40}?"note"\s*:\s*"((?:\\.|[^"\\])*)(?:"|$)/.exec(raw)
+    ?? /^\s*\{\s*"note"\s*:\s*"((?:\\.|[^"\\])*)(?:"|$)/.exec(raw);
+  if (partialNote?.[1]) {
+    const unescaped = partialNote[1]
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '\t')
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\')
+      .trim();
+    if (unescaped) return clampCompactionNote(unescaped).note;
+  }
+  return null;
+}
 /** What a reply said before its tool calls stays in the transcript: the history is the reply as it was sampled. */
 const replyText = (response: { text?: string }): string => response.text ?? '';
 
@@ -921,7 +968,13 @@ export class NativeToolAgent {
        * Proactive token ceiling at which `compact_history` is requested even on wide-context servers (default 28,000,
        * or env `NATLANG_COMPACT_MAX_TOKENS`; set `<= 0` or `Infinity` to use `contextTokens * 0.75` uncapped).
        */
-      compactionMaxTokens?: number } = {}) {
+      compactionMaxTokens?: number;
+      /** Optional callback invoked inside `pinNote(...)` to append a static workspace anchor into the pinned compaction note. */
+      buildCompactionAnchor?: (ctx: { isRootCall: boolean }) => string | null;
+      /** Optional callback invoked whenever history compaction runs. */
+      onCompaction?: () => void;
+      /** Optional guard invoked before accepting `return_result` with status `"success"`. */
+      returnResultGuard?: (args: Record<string, unknown>, ctx: { isRootCall: boolean }) => string | null | undefined } = {}) {
     if (options.maxFailureRepairs !== undefined &&
         (!Number.isInteger(options.maxFailureRepairs) || options.maxFailureRepairs < 0))
       throw new RangeError('maxFailureRepairs must be a non-negative integer');
@@ -3192,11 +3245,34 @@ export class NativeToolAgent {
     // Tool call id -> index in session.transcript, for compaction stubs.
     // Messages compaction never touches: the opening, and the latest compaction note once there is one.
     let protectedLength = openingLength;
-    // Pins the model's compaction note after the opening (null: the automatic note, unless a note is already pinned).
+    const isRootCall = !session.runtime.options.parentCallId;
+    const rtAgentHooks = session.runtime.frame?.task?.runtime
+      ? runtimeNativeAgentHooks.get(session.runtime.frame.task.runtime)
+      : undefined;
+    const buildCompactionAnchor = this.options.buildCompactionAnchor ?? rtAgentHooks?.buildCompactionAnchor;
+    const onCompactionHook = this.options.onCompaction ?? rtAgentHooks?.onCompaction;
+    const returnResultGuard = this.options.returnResultGuard ?? rtAgentHooks?.returnResultGuard;
+    // Pins the model's compaction note after the opening (null: the automatic note, unless a note is already pinned),
+    // appending any workspace-state anchor ONCE at compaction time so subsequent turns keep an immutable KV prefix.
     // Returns 0, so it can be added to a count of removed messages.
     const pinNote = (note: string | null): number => {
-      if (note === null && protectedLength > openingLength) return 0;
-      const pinned = { role: 'user', content: note === null ? AUTOMATIC_NOTE : HANDOVER_NOTE_OPEN + note + HANDOVER_NOTE_CLOSE };
+      onCompactionHook?.();
+      const anchorRaw = buildCompactionAnchor?.({ isRootCall });
+      const anchor = typeof anchorRaw === 'string' && anchorRaw.trim() ? anchorRaw.trim() : null;
+      if (note === null && protectedLength > openingLength) {
+        if (anchor) {
+          const existing = messages[openingLength];
+          if (existing && typeof existing.content === 'string') {
+            const stripped = existing.content.replace(/\n\[Workspace state:[^\n]*\]$/, '');
+            const updated = `${stripped}\n${anchor}`;
+            if (updated !== existing.content) messages[openingLength] = { ...existing, content: updated };
+          }
+        }
+        return 0;
+      }
+      const baseContent = note === null ? AUTOMATIC_NOTE : HANDOVER_NOTE_OPEN + note + HANDOVER_NOTE_CLOSE;
+      const content = anchor && !baseContent.includes(anchor) ? `${baseContent}\n${anchor}` : baseContent;
+      const pinned = { role: 'user', content };
       if (protectedLength > openingLength) messages[openingLength] = pinned;
       else { messages.splice(openingLength, 0, pinned); protectedLength = openingLength + 1; }
       return 0;
@@ -3243,7 +3319,7 @@ export class NativeToolAgent {
         next.turnTokens : Math.min(this.options.turnTokens, next.turnTokens);
       if (next.contextTokens !== undefined && next.contextTokens !== null)
         budget = budget === null ? next.contextTokens : Math.min(budget, next.contextTokens);
-      statedWindow = null; tokensPerChar = 1 / 3.5; compactedAt = 0;
+      statedWindow = null; tokensPerChar = 1 / 3.5; compactedAt = 0; consecutiveTruncatedNoAction = 0;
       session.pages.budget = this.pageChars(budget);
       fallbackIndex++;
       session.runtime.trace.emit('model_escalation', { call_id: session.runtime.currentCallId ?? null, from, to: currentActor.id,
@@ -3255,6 +3331,7 @@ export class NativeToolAgent {
       return undefined;
     };
     let consecutiveEmptyEosWithoutResult = 0;
+    let consecutiveTruncatedNoAction = 0;
     // A malformed producer span is not a rejected typed value: retry the
     // declared write readout on the same call, with the failure preserved.
     let retryProtocolWriteTemplate = false;
@@ -3536,6 +3613,11 @@ export class NativeToolAgent {
               throw error;
             }
           } } : {}) } : undefined;
+        const recoveryTemperature = consecutiveTruncatedNoAction > 0
+          ? Math.max(0.4, currentTemperature ?? 0)
+          : currentTemperature;
+        const recoveryTopP = consecutiveTruncatedNoAction > 0 ? 0.95 : undefined;
+        const disableThinkingForRecovery = consecutiveTruncatedNoAction >= 2;
         const turnRequest: ModelTurnRequest = { ...(callId ? { invocation_id: callId } : {}), ...(adapters.length ? { adapters } : {}),
           ...(session.executionOccurrence() ? { native_execution_occurrence: session.executionOccurrence() } : {}),
           ...(template ?? forcedCall ? { template: template ?? forcedCall } : {}),
@@ -3547,9 +3629,11 @@ export class NativeToolAgent {
           // A turn that offers one tool it must use (the compaction turn, the last turn) requires a tool call.
           ...(availableTools !== allTools && currentRendering !== 'program-header' ? { tool_choice: 'required' as const } : {}),
           // The compaction turn's note is captured in place from its exact ids under learned compaction (noteRef).
-          ...(nearLimit && !lastTurn && this.options.neuralese?.capture && (currentTemperature ?? 0) > 0 &&
+          ...(nearLimit && !lastTurn && this.options.neuralese?.capture && (recoveryTemperature ?? 0) > 0 &&
             pluggableMode(this.compactionSetting(), this.defaultCompactionMode()) !== 'crisp' ? { exact_ids: true as const } : {}),
-          ...(currentTemperature === undefined ? {} : { temperature: currentTemperature }),
+          ...(recoveryTemperature === undefined ? {} : { temperature: recoveryTemperature }),
+          ...(recoveryTopP !== undefined ? { top_p: recoveryTopP } : {}),
+          ...(disableThinkingForRecovery ? { thinking: false as const } : {}),
           seed: session.runtime.seedPolicy.mode === 'backend' ? null :
             deriveSeed(session.runtime.seedPolicy.root!, runSeedKey(session.runtime.options), session.lam.attempts,
               continued ? `model-turn-continuation-${continued.requests}` : 'model-turn', turn - 1),
@@ -3713,7 +3797,10 @@ export class NativeToolAgent {
       // and the next request's reply room fit in the window. A turn that had to compact or return, or a templated
       // readout, ends as before.
       const messageTokens = (continued?.tokens ?? 0) + generated;
-      if (response.truncated && !response.calls?.length && !response.raw_calls?.length && currentDriver.continuesReplies && availableTools === allTools &&
+      const hasRepetitionLoop = response.truncated && (
+        trimDegenerateRepetitionTail(response.text).trimmed || trimDegenerateRepetitionTail(response.reasoning).trimmed
+      );
+      if (response.truncated && !hasRepetitionLoop && !response.calls?.length && !response.raw_calls?.length && currentDriver.continuesReplies && availableTools === allTools &&
           !lastTurn && !templated && budget !== null && !exhausted()) {
         const nextReply = Math.min(allowance() ?? budget, Math.floor(budget / 4));
         const nextPrompt = response.prompt_tokens !== undefined ? response.prompt_tokens + generated :
@@ -3726,15 +3813,21 @@ export class NativeToolAgent {
           continue;
         }
       }
-      if (!response.calls?.length && availableTools !== allTools && !lastTurn && !response.truncated) {
-        // The compaction turn was answered without the tool: its text is not a result. Compact without a note.
+      if (!response.calls?.length && availableTools !== allTools && !lastTurn) {
+        // The compaction turn was answered without the tool (including truncated or plain-text pseudo-calls like
+        // `compact_history{...}`): immediately compact and pin any extracted note rather than burning another turn.
         consecutiveEmptyEosWithoutResult = 0;
+        consecutiveTruncatedNoAction = 0;
+        const extractedNote = extractPseudoCompactNote(response.text);
         const elided = collapseHistory(messages, protectedLength);
-        if (elided) { pinNote(null); compactionEpoch++; }
+        if (elided || extractedNote !== null) {
+          pinNote(extractedNote);
+          if (elided) compactionEpoch++;
+        }
         compactedTurn = turns;
         compactedAt = estimate(allTools);
         session.runtime.trace.emit('compaction', { call_id: session.runtime.currentCallId ?? null, turn: turns,
-          elided, note: null, estimated_tokens: Math.round(estimate(allTools)) });
+          elided, note: extractedNote, estimated_tokens: Math.round(estimate(allTools)) });
         continue;
       }
       if (response.malformed_call) {
@@ -3790,10 +3883,16 @@ export class NativeToolAgent {
             repetitionTrimmed = true;
           }
           if (trimmedReasoning.trimmed) {
-            historyReasoning = trimmedReasoning.text;
             repetitionTrimmed = true;
           }
+          // Never push looping reasoning_content (or a repetition marker inside thought) into message history,
+          // so preserved-thinking chat templates cannot re-prime the exact same <think> loop on the next turn.
+          if (repetitionTrimmed) {
+            historyReasoning = undefined;
+          }
         }
+        if (response.truncated) consecutiveTruncatedNoAction++;
+        else consecutiveTruncatedNoAction = 0;
         const feedback = response.truncated ? (continued ? `Your reply was cut off after ${messageTokens} tokens before any tool call, and this conversation has no room left to continue it. ` :
           repetitionTrimmed ? `Your reply was cut off ${limit === null ? 'at the length limit' : `at the ${limit}-token limit`} while repeating itself before any tool call. Stop repeating and ` :
           `Your reply was cut off ${limit === null ? 'at the length limit' : `at the ${limit}-token limit`} before any tool call. `) +
@@ -3804,6 +3903,13 @@ export class NativeToolAgent {
             reason: 'truncated_without_action', evidence: 'completed_truncated_reply_without_executable_action',
             failed_continuations: failureRepairs, repair_limit: this.options.maxFailureRepairs });
           return 'model_incomplete: truncated_without_action (configured repair limit reached)';
+        }
+        if (response.truncated && consecutiveTruncatedNoAction >= 4) {
+          session.runtime.trace.emit('model_incomplete', { call_id: callId, turn: turns,
+            reason: 'truncated_without_action',
+            evidence: repetitionTrimmed ? 'four_consecutive_repetition_truncated_replies' : 'four_consecutive_truncated_replies_without_action',
+            consecutive_truncated: consecutiveTruncatedNoAction });
+          return `model_incomplete: truncated_without_action (${consecutiveTruncatedNoAction} consecutive replies were cut off before any tool call)`;
         }
         // A reply cut off at its length limit is a decode still in progress, bounded by the turn budget and the repair
         // limit; only complete replies count.
@@ -3818,6 +3924,7 @@ export class NativeToolAgent {
         continue;
       }
       repliesWithoutAction = 0;
+      consecutiveTruncatedNoAction = 0;
       this.proposals.push({ calls, value_confidence: response.value_confidence ?? [], released: true, messages: [...messages] });
       session.runtime.trace.emit('proposal', { call_id: session.runtime.currentCallId ?? null,
         phase: 'released', turn: turns, calls });
@@ -3897,6 +4004,34 @@ export class NativeToolAgent {
           continue;
         }
         let appliedArgs = args;
+        if (EVAL_ONLY_HELPER_TOOLS.has(name) && !(this.options.hostTools?.some(t => t.name === name))) {
+          results.push({
+            kind: 'rejected',
+            text: `${name} is an eval-only helper, not a top-level tool; call eval with env.${name}(...) instead.`,
+            codes: ['eval-only-helper'],
+          });
+          stoppedAt ??= index;
+          continue;
+        }
+        if (name === 'read_code' && typeof appliedArgs.name === 'string' && /^\s*read_code\s*\(/i.test(appliedArgs.name)) {
+          const inner = /^\s*read_code\s*\(\s*(?:\{\s*name\s*:\s*)?['"`]([^'"`]+)['"`]/i.exec(appliedArgs.name)?.[1];
+          const bareHint = inner ? ` such as ${JSON.stringify(inner)}` : '';
+          results.push({
+            kind: 'rejected',
+            text: `Pass only the bare symbol name${bareHint} to read_code rather than a call expression.`,
+            codes: ['nested-read-code'],
+          });
+          stoppedAt ??= index;
+          continue;
+        }
+        if (name === 'return_result' && returnResultGuard && (appliedArgs.status ?? 'success') === 'success') {
+          const guardMessage = returnResultGuard(appliedArgs, { isRootCall });
+          if (guardMessage) {
+            results.push({ kind: 'rejected', text: guardMessage, codes: ['return-result-guard'] });
+            stoppedAt ??= index;
+            continue;
+          }
+        }
         if (name === 'return_result' && hintGuard && (appliedArgs.status ?? 'success') === 'success') {
           const failure = hintFailure(appliedArgs.value);
           if (failure) {

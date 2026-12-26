@@ -41,7 +41,7 @@ import { checkDomainAndPackages } from '../compiler/project.js';
 import type { DurableSupportRecord, PendingCallTraceRecord } from '../runtime/jit.js';
 import { openFileDurableJitSupportStore } from '../runtime/jit-support-store-node.js';
 import { isExperienceScope, type ExperienceScope } from '../memory/experience-kb.js';
-import { isTaskDiaryNoise, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
+import { checkKbLessonHygiene, isTaskDiaryNoise, retrieveFromProjectKbEntries, type ProjectKbEntry } from '../memory/project-kb.js';
 import { openUnifiedMemory } from '../memory/unified-store.js';
 import { attributeFailedAttemptCausal, type FailedAttemptCausalSummary } from '../optimization/causal.js';
 import { selectParetoCandidate, type ParetoCandidateScore } from '../optimization/pareto.js';
@@ -501,7 +501,7 @@ function extractSuccessKbLesson(options: {
     .slice(0, 120);
   const cmdPart = okCommands.length ? ` Pattern: ${okCommands.slice(0, 2).join(' ; ')}.` : '';
   const text = `${topic} — ${rawSummary.slice(0, 260)}${cmdPart}`.trim().slice(0, 520);
-  if (text.length < 70 || isTaskDiaryNoise(text)) return null;
+  if (text.length < 70 || !checkLessonGraduationHygiene(text).ok) return null;
 
   const primaryPkg = options.mountedPackages.find((p) => p !== 'platform-linux-docker') ?? options.mountedPackages[0];
   const scope = (primaryPkg ? `pkg:${primaryPkg}` : `domain:${options.task.domain}`) as ExperienceScope;
@@ -599,49 +599,9 @@ export function checkLessonGraduationHygiene(
   text: string,
   exportedHelpers?: ReadonlySet<string>,
 ): { ok: true } | { ok: false; reason: string } {
+  const baseHygiene = checkKbLessonHygiene(text);
+  if (!baseHygiene.ok) return baseHygiene;
   const trimmed = text.trim();
-  if (!trimmed) return { ok: false, reason: 'empty lesson text' };
-  if (isTaskDiaryNoise(trimmed)) {
-    return { ok: false, reason: 'contains single-task diary or benchmark prompt header' };
-  }
-  // 1. Reject raw task solution code & code blocks
-  if (/```/.test(trimmed)) {
-    return { ok: false, reason: 'contains fenced code block' };
-  }
-  if (/\bdef\s+__init__\s*\(|\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|\bclass\s+[A-Za-z_]\w*\s*(?:\([^)]*\))?\s*:|\bfunction\s+[A-Za-z_]\w*\s*\([^)]*\)\s*\{/.test(trimmed)) {
-    return { ok: false, reason: 'contains raw task solution function/class definition' };
-  }
-  if (/(?:;\s*){4,}/.test(trimmed) || /\bfor\s+[\w_]+\s+in\s+range\s*\(/.test(trimmed) || /\bself\.[A-Za-z_]\w*\s*=/.test(trimmed)) {
-    return { ok: false, reason: 'contains inline task solution code snippet' };
-  }
-  // 2. Reject hardcoded task-specific workspace/output/solution paths, benchmark task IDs, and single-task fixture spoilers
-  if (
-    /\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/app\/solution\.\w+|\/app\/prompt\b|\/app\/[A-Za-z0-9._-]+\.(?:js|mjs|cjs|ts|py|cpp|cc|cxx|h|hpp|rs|go|java|rb|sql|txt|json)\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-|\/workspace\/[A-Za-z0-9._-]+/.test(
-      trimmed,
-    )
-  ) {
-    return { ok: false, reason: 'contains hardcoded task-specific path' };
-  }
-  // 2b. Reject single-task episode summaries that leaked into legacy KB records (e.g. "Polyglot ... engineering task (`raindrops`): ... Implemented the raindrops ESM solution in ...")
-  if (
-    /\bengineering\s+task\s*\([`'"]?[A-Za-z0-9._-]+[`'"]?\)/i.test(trimmed) ||
-    /\bImplemented\s+the\s+[A-Za-z0-9._-]+(?:\s+(?:ESM|JS|JavaScript|TypeScript|C\+\+|Python|SQL))?\s+solution\b/i.test(trimmed) ||
-    /\bRead\s+[`'"]?INSTRUCTIONS\b.*\bImplemented\b/i.test(trimmed) ||
-    /\bPattern:\s*rm\s+-f\s+<tmp>/i.test(trimmed)
-  ) {
-    return { ok: false, reason: 'contains single-task episode summary' };
-  }
-  if (
-    /\bOpenThoughts-Agent\b|\btask_\d{3,}\b|\bNo other files modified\b/i.test(trimmed) ||
-    /\bprint\s+"[^"]+"\s+and\s+"[^"]+"/i.test(trimmed) ||
-    /\bTest\s*1\b[\s\S]{0,160}\bTest\s*2\b/i.test(trimmed) ||
-    /\b[a-z0-9_]+\.py\b[\s\S]{0,160}\btime\.sleep\s*\(/i.test(trimmed) ||
-    /\bimplement\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:/i.test(trimmed) ||
-    /\binclude\s+both\s+exact\s+phrases\b/i.test(trimmed) ||
-    /\bgive\s+at\s+least\s+(?:three|four|five|six|seven|eight|nine|ten|\d+)\s+distinct\s+differences\b/i.test(trimmed)
-  ) {
-    return { ok: false, reason: 'contains single-task hardcoded print contract, function walkthrough spoiler, task ID, or rubric fixture' };
-  }
   // 3. Reject calls to unverified non-existent camelCase helper functions (bare or module-qualified `mod.fakeFn()`)
   // not exported by the target package.
   if (exportedHelpers) {
@@ -2105,6 +2065,12 @@ export async function runLivingEvolutionStep(options: {
 
     const finalSpecCriticRan = Boolean(finalRun.specCriticRan || initialRun.specCriticRan);
     const effectiveSpecCriticRun = finalRun.specCriticRan ? finalRun : initialRun;
+    const effectiveAutoChecks =
+      finalRun.autoChecks && Object.keys(finalRun.autoChecks).length > 0
+        ? finalRun.autoChecks
+        : initialRun.autoChecks && Object.keys(initialRun.autoChecks).length > 0
+          ? initialRun.autoChecks
+          : undefined;
     return {
       taskId: task.id,
       domain: task.domain,
@@ -2135,6 +2101,7 @@ export async function runLivingEvolutionStep(options: {
             specCriticRepaired: Boolean(effectiveSpecCriticRun.specCriticRepaired),
           }
         : {}),
+      ...(effectiveAutoChecks ? { autoChecks: effectiveAutoChecks } : {}),
       ...(bestOfN > 1 ? { bestOfN } : {}),
     };
   } finally {
@@ -2272,7 +2239,7 @@ export function consolidateDomainWorkspace(
         const distinctTasks = new Set(e.taskIds.filter(Boolean));
         if (distinctTasks.size < minDistinctTasks) return false;
         const distinctSourceGroups = new Set(e.sourceGroups.filter(Boolean));
-        if (distinctSourceGroups.size > 0 && distinctSourceGroups.size < minDistinctSourceGroups) return false;
+        if (minDistinctSourceGroups > 0 && distinctSourceGroups.size < minDistinctSourceGroups) return false;
         const pkgId = e.scope.startsWith('pkg:') ? e.scope.slice('pkg:'.length) : undefined;
         const allowedExports = (pkgId && pkgExportsById.get(pkgId)) || allDomainExports;
         return checkLessonGraduationHygiene(e.text, allowedExports).ok;

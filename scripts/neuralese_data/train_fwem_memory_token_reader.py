@@ -417,13 +417,12 @@ def train_memory_token_reader_loop(
 
         # FWEM dual prior-anchor regularizer (empty-KB + wrong/mismatched-KB anchored to frozen base p_0).
         dual_prior_loss = torch.zeros((), device=hidden.device, dtype=torch.float32)
+        kl_oracle_val = 0.0
+        kl_empty_val = 0.0
+        kl_wrong_val = 0.0
         if float(dual_prior_weight) > 0.0 and (float(lambda_empty) > 0.0 or float(lambda_wrong) > 0.0):
-            zero_val = hidden.new_zeros((*hidden.shape[:-1], reader.value_dim), dtype=torch.float32)
-            mem_empty = reader.project_memory_token(
-                zero_val,
-                embedding_weight=embedding_weight,
-                target_rms=step_target_rms,
-            ).to(hidden.dtype)
+            # Exact zero memory-token vector matching inference empty-KB miss abstention (0 -> 0).
+            mem_empty = torch.zeros_like(hidden)
             empty_kb_logits = predict_logits_from_hidden(advance_with_memory_token(hidden, mem_empty))
             # Wrong-KB counterfactual: shift memory tokens across positions (irrelevant KB payload)
             # weighted by gate probability on non-beneficial positions so wrong reads stay anchored to p_0.
@@ -435,12 +434,15 @@ def train_memory_token_reader_loop(
             wrong_kb_logits = predict_logits_from_hidden(
                 advance_with_memory_token(hidden, gate_prob * wrong_mem)
             )
-            ref_oracle = (
-                oracle_logits.detach()
-                if isinstance(oracle_logits, torch.Tensor)
-                else read_logits.detach()
-            )
-            dual_prior_loss = fwem_dual_prior_anchor_loss(
+            oracle_hidden = batch.get("oracle_hidden")
+            if isinstance(oracle_logits, torch.Tensor):
+                ref_oracle = oracle_logits.detach().to(device=hidden.device)
+            elif isinstance(oracle_hidden, torch.Tensor):
+                with torch.no_grad():
+                    ref_oracle = predict_logits_from_hidden(oracle_hidden.detach().to(device=hidden.device, dtype=hidden.dtype))
+            else:
+                ref_oracle = read_logits.detach()
+            dual_prior_loss, dual_comps = fwem_dual_prior_anchor_loss(
                 ref_oracle,
                 read_logits,
                 prior_logits=base_logits.detach(),
@@ -448,7 +450,11 @@ def train_memory_token_reader_loop(
                 wrong_kb_logits=wrong_kb_logits,
                 lambda_empty=float(lambda_empty),
                 lambda_wrong=float(lambda_wrong),
+                return_components=True,
             )
+            kl_oracle_val = float(dual_comps["kl_oracle"].detach().item())
+            kl_empty_val = float(dual_comps["kl_empty"].detach().item())
+            kl_wrong_val = float(dual_comps["kl_wrong"].detach().item())
 
         gate_bce = torch.zeros((), device=hidden.device, dtype=torch.float32)
         pos_rate = 0.0
@@ -498,6 +504,9 @@ def train_memory_token_reader_loop(
             "empty_minus_read_nats": gain,
             "gate_bce": float(gate_bce.item()),
             "dual_prior_loss": float(dual_prior_loss.item()),
+            "kl_oracle": kl_oracle_val,
+            "kl_empty": kl_empty_val,
+            "kl_wrong": kl_wrong_val,
             "query_align_loss": float(query_align_loss.item()),
             "residual_scale": cur_scale_f,
             "hit_rate": float(hit_f.mean().item()),
@@ -516,6 +525,11 @@ def train_memory_token_reader_loop(
     reader.fixed_read_warmup = False
     reader.eval()
     last = metrics_history[-1]
+    oracle_teacher_batches = sum(
+        1
+        for b in batches
+        if isinstance(b.get("oracle_logits"), torch.Tensor) or isinstance(b.get("oracle_hidden"), torch.Tensor)
+    )
     return {
         "steps": total_steps,
         "warmup_fixed_reads": int(warmup_fixed_reads),
@@ -523,15 +537,127 @@ def train_memory_token_reader_loop(
         "query_lr": eff_query_lr,
         "initial_residual_scale": float(init_residual_scale) if use_learnable_scale else 1.0,
         "final_residual_scale": final_residual_scale,
+        "oracle_teacher_batches": oracle_teacher_batches,
         "final_loss_no_read": last["loss_no_read"],
         "final_loss_with_read": last["loss_with_read"],
         "final_empty_minus_read_nats": last["empty_minus_read_nats"],
         "final_gate_bce": last["gate_bce"],
         "final_dual_prior_loss": last["dual_prior_loss"],
+        "final_kl_oracle": last["kl_oracle"],
+        "final_kl_empty": last["kl_empty"],
+        "final_kl_wrong": last["kl_wrong"],
         "final_query_align_loss": last["query_align_loss"],
         "final_hit_rate": last["hit_rate"],
         "history_tail": metrics_history[-5:],
     }
+
+
+@torch.no_grad()
+def evaluate_memory_token_reader(
+    *,
+    reader: UncertaintyGatedMemoryTokenReader,
+    batches: Sequence[Mapping[str, torch.Tensor]],
+    lookup_fn: Callable,
+    predict_logits_from_hidden: Callable[[torch.Tensor], torch.Tensor],
+    advance_with_memory_token: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    embedding_weight: torch.Tensor | None = None,
+    target_rms: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate a trained ``UncertaintyGatedMemoryTokenReader`` on held-out batches."""
+    if not batches:
+        return {"evaluated": False, "batches": 0, "tokens": 0}
+
+    def _clean_lookup(q: torch.Tensor, *, hidden: torch.Tensor | None = None):
+        try:
+            return lookup_fn(q, hidden=None)
+        except TypeError:
+            return lookup_fn(q)
+
+    prev_mode = reader.training
+    prev_warmup = reader.fixed_read_warmup
+    reader.eval()
+    reader.fixed_read_warmup = False
+    try:
+        total_tokens = 0
+        sum_loss_no_read = 0.0
+        sum_loss_always = 0.0
+        sum_loss_gated = 0.0
+        sum_loss_empty = 0.0
+        sum_loss_wrong = 0.0
+        sum_hits = 0.0
+        sum_triggers = 0.0
+        sum_eff_reads = 0.0
+        for batch in batches:
+            hidden = batch["hidden"].detach()
+            target_ids = batch["target_ids"].detach().long()
+            n_tok = int(target_ids.numel())
+            if n_tok == 0:
+                continue
+            base_logits = predict_logits_from_hidden(hidden)
+            loss_no_read = F.cross_entropy(base_logits.float(), target_ids, reduction="sum")
+
+            mem_always, hit_mask = reader.emit_memory_token(
+                hidden,
+                _clean_lookup,
+                embedding_weight=embedding_weight,
+                target_rms=target_rms,
+            )
+            always_logits = predict_logits_from_hidden(advance_with_memory_token(hidden, mem_always))
+            loss_always = F.cross_entropy(always_logits.float(), target_ids, reduction="sum")
+
+            gated_out = reader(
+                hidden,
+                _clean_lookup,
+                embedding_weight=embedding_weight,
+                target_rms=target_rms,
+                force_read=False,
+            )
+            gated_logits = predict_logits_from_hidden(advance_with_memory_token(hidden, gated_out["memory_token"]))
+            loss_gated = F.cross_entropy(gated_logits.float(), target_ids, reduction="sum")
+
+            empty_logits = predict_logits_from_hidden(advance_with_memory_token(hidden, torch.zeros_like(hidden)))
+            loss_empty = F.cross_entropy(empty_logits.float(), target_ids, reduction="sum")
+
+            wrong_mem = torch.roll(mem_always, shifts=1, dims=0) if mem_always.shape[0] >= 2 else -mem_always
+            wrong_logits = predict_logits_from_hidden(advance_with_memory_token(hidden, wrong_mem))
+            loss_wrong = F.cross_entropy(wrong_logits.float(), target_ids, reduction="sum")
+
+            total_tokens += n_tok
+            sum_loss_no_read += float(loss_no_read.item())
+            sum_loss_always += float(loss_always.item())
+            sum_loss_gated += float(loss_gated.item())
+            sum_loss_empty += float(loss_empty.item())
+            sum_loss_wrong += float(loss_wrong.item())
+            sum_hits += float(hit_mask.float().sum().item())
+            sum_triggers += float(gated_out["triggered"].float().sum().item())
+            sum_eff_reads += float(gated_out["hit_mask"].float().sum().item())
+
+        if total_tokens == 0:
+            return {"evaluated": False, "batches": len(batches), "tokens": 0}
+        mean_no_read = sum_loss_no_read / total_tokens
+        mean_always = sum_loss_always / total_tokens
+        mean_gated = sum_loss_gated / total_tokens
+        mean_empty = sum_loss_empty / total_tokens
+        mean_wrong = sum_loss_wrong / total_tokens
+        return {
+            "evaluated": True,
+            "batches": len(batches),
+            "tokens": total_tokens,
+            "mean_loss_no_read": round(mean_no_read, 6),
+            "mean_loss_always_read": round(mean_always, 6),
+            "mean_loss_gated_read": round(mean_gated, 6),
+            "mean_loss_empty_kb": round(mean_empty, 6),
+            "mean_loss_wrong_kb": round(mean_wrong, 6),
+            "always_read_gain_nats": round(mean_no_read - mean_always, 6),
+            "gated_read_gain_nats": round(mean_no_read - mean_gated, 6),
+            "empty_kb_drift_nats": round(abs(mean_empty - mean_no_read), 6),
+            "kb_hit_rate": round(sum_hits / total_tokens, 4),
+            "gate_trigger_rate": round(sum_triggers / total_tokens, 4),
+            "effective_read_rate": round(sum_eff_reads / total_tokens, 4),
+        }
+    finally:
+        reader.fixed_read_warmup = prev_warmup
+        reader.train(prev_mode)
 
 
 def _load_jsonl_records(path: Path, *, max_rows: int = 128) -> list[dict[str, Any]]:
@@ -621,24 +747,30 @@ def _collect_backbone_batches(
                         target_queries_all = pm_runtime.reader.query(hq).detach()
                         _, kb_hit_mask_all = pm_runtime.lookup(target_queries_all, hidden=hq)
 
+                pm_logits_all: torch.Tensor | None = None
+                h_pm_all: torch.Tensor | None = None
+                if pm_runtime is not None and _native_step is not None and hasattr(port, "lm_head"):
+                    try:
+                        pm_out = _native_step(shared_model, input_ids, position_memory=pm_runtime)
+                        h_pm = pm_out["h_final"]
+                        if h_pm.ndim == 3:
+                            h_pm = h_pm[0]
+                        if int(h_pm.shape[0]) == seq_len:
+                            h_pm_all = h_pm
+                            h_pm_cast = h_pm.to(embed_dtype) if embed_dtype is not None else h_pm
+                            pm_logits_all = port.lm_head(h_pm_cast)
+                    except Exception:
+                        pm_logits_all = None
+                        h_pm_all = None
+
                 if use_counterfactual_positions and hasattr(port, "lm_head"):
                     h_for_head = hidden.to(embed_dtype) if embed_dtype is not None else hidden
                     base_logits = port.lm_head(h_for_head)
                     loss_base = F.cross_entropy(base_logits.float(), targets, reduction="none")
                     nll_gap: torch.Tensor | None = None
-                    if pm_runtime is not None and _native_step is not None:
-                        try:
-                            pm_out = _native_step(shared_model, input_ids, position_memory=pm_runtime)
-                            h_pm = pm_out["h_final"]
-                            if h_pm.ndim == 3:
-                                h_pm = h_pm[0]
-                            if int(h_pm.shape[0]) == seq_len:
-                                h_pm_cast = h_pm.to(embed_dtype) if embed_dtype is not None else h_pm
-                                pm_logits = port.lm_head(h_pm_cast)
-                                loss_pm = F.cross_entropy(pm_logits.float(), targets, reduction="none")
-                                nll_gap = loss_base - loss_pm
-                        except Exception:
-                            nll_gap = None
+                    if pm_logits_all is not None:
+                        loss_pm = F.cross_entropy(pm_logits_all.float(), targets, reduction="none")
+                        nll_gap = loss_base - loss_pm
                     sel, pos_stats = select_counterfactual_positions(
                         loss_base,
                         nll_gap=nll_gap,
@@ -659,6 +791,16 @@ def _collect_backbone_batches(
                 }
                 if target_queries_all is not None:
                     item["target_queries"] = target_queries_all.index_select(0, sel).detach()
+                if h_pm_all is not None:
+                    item["oracle_hidden"] = h_pm_all.index_select(0, sel).detach()
+                if pm_logits_all is not None:
+                    sel_oracle = pm_logits_all.index_select(0, sel).detach()
+                    # Keep large-vocab teacher logits compact in CPU half/bf16 to avoid GPU VRAM pressure.
+                    if int(sel_oracle.shape[-1]) > 8192:
+                        compact_dt = torch.bfloat16 if sel_oracle.dtype == torch.bfloat16 else torch.float16
+                        item["oracle_logits"] = sel_oracle.to(device="cpu", dtype=compact_dt)
+                    else:
+                        item["oracle_logits"] = sel_oracle
                 batches.append(item)
         finally:
             if hook_handle is not None:
@@ -850,6 +992,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         reloaded = load_memory_token_reader(saved_path, device="cpu")
         assert reloaded.hidden_dim == hidden_dim and reloaded.key_dim == key_dim and reloaded.value_dim == value_dim
 
+        held_eval: dict[str, Any] | None = None
+        held_batches_count = 0
+        if args.held is not None:
+            held_path = args.held.expanduser().resolve()
+            held_records = _load_jsonl_records(held_path, max_rows=int(args.max_seqs))
+            held_msgs = [r["messages"] for r in held_records]
+            held_batches = _collect_backbone_batches(
+                shared_model=model,
+                tokenizer=tokenizer,
+                message_lists=held_msgs,
+                max_tokens=int(args.max_tokens),
+                device=eff_device,
+                pm_runtime=pm_runtime,
+                use_counterfactual_positions=False,
+            )
+            held_batches_count = len(held_batches)
+            held_eval = evaluate_memory_token_reader(
+                reader=mtr,
+                batches=held_batches,
+                lookup_fn=_cosine_lookup_no_verifier,
+                predict_logits_from_hidden=_predict_logits,
+                advance_with_memory_token=_advance_with_mem_tok,
+            )
+
         report = {
             **plan,
             "saved_path": str(saved_path),
@@ -863,7 +1029,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "target_embed_rms": round(float(mtr.target_embed_rms.item()), 6),
             "counterfactual_filter": cf_stats,
             "train_batches": len(batches),
+            "held_batches": held_batches_count,
             "train_summary": train_summary,
+            "held_eval": held_eval,
         }
         eval_path = posmem_dir / "memory_token_reader_eval.json"
         eval_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

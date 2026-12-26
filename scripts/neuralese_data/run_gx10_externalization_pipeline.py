@@ -39,16 +39,18 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import glob
+import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in (
@@ -66,7 +68,213 @@ from natlang_neuralese.common.hashing import sha256_file_hex_cached  # noqa: E40
 from natlang_neuralese.common.paths import root as logical_root  # noqa: E402
 from sleep_compiler import discover_all_domains  # noqa: E402
 
-DEFAULT_SMOKE_SUITES = "terminal_bench_2_1,bird_sql_dev,oolong_synth_test,contractnli_scifact_test"
+DEFAULT_SMOKE_SUITES = (
+    "terminal_bench_2_1,bigcodebench_hard,aider_polyglot,"
+    "bird_sql_dev,oolong_synth_test,contractnli_scifact_test"
+)
+PRODUCTION_DOMAIN_NAMES = frozenset({
+    "software-engineering",
+    "data-analytics",
+    "knowledge-operations",
+    "legal-evidence",
+})
+EXCLUDED_NON_PRODUCTION_DOMAINS = frozenset({
+    "game-arenas",
+})
+
+
+def _domain_has_externalization_state(domain_dir: Path) -> bool:
+    """Return True if ``domain_dir`` carries real KB, HKB, priors, meta-bank, or package adapter weights."""
+    natlang_dir = domain_dir / ".natlang"
+    for sub in ("kb", "hkb", "adaptation-priors.json", "meta-bank"):
+        if (natlang_dir / sub).exists():
+            return True
+    pkgs_dir = domain_dir / "packages"
+    if pkgs_dir.is_dir():
+        for wdir in pkgs_dir.glob("*/.natlang/weights"):
+            if wdir.is_dir() and any(wdir.iterdir()):
+                return True
+    return False
+
+
+def _filter_production_domains(domains: Sequence[Path]) -> list[Path]:
+    """Filter discovered domains to exclude empty / non-production domains like ``domains/game-arenas``."""
+    filtered: list[Path] = []
+    for d in domains:
+        if d.name in EXCLUDED_NON_PRODUCTION_DOMAINS and not _domain_has_externalization_state(d):
+            continue
+        if d.name in PRODUCTION_DOMAIN_NAMES or _domain_has_externalization_state(d):
+            filtered.append(d)
+    return filtered
+
+
+def _read_sqlite_hkb_writer_identities(db_path: Path) -> list[str]:
+    if not db_path.is_file():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "experience_writer_provenance" not in tables:
+                return []
+            rows = con.execute("SELECT DISTINCT writer_identity FROM experience_writer_provenance").fetchall()
+            return [str(r[0]) for r in rows if r and r[0]]
+        finally:
+            con.close()
+    except Exception:
+        return []
+
+
+def _writer_h_sha12(d: Path) -> str | None:
+    wh = d / "writer_H.pt"
+    if not wh.is_file():
+        return None
+    try:
+        return hashlib.sha256(wh.read_bytes()).hexdigest()[:12]
+    except Exception:
+        return None
+
+
+def _discover_aligned_hkb_warmstart_dir(
+    *,
+    domains_root: Path,
+    domains: Sequence[Path],
+    existing_posmem_dir: Path | None,
+    data_nvme: Path,
+    data_hdd: Path | None,
+    explicit_warmstart_dir: Path | None = None,
+) -> tuple[Path | None, str | None]:
+    """Auto-discover a ``writer_H.pt`` warmstart directory aligned to existing ``pplx-warmstart-writer`` HKB DBs."""
+    if explicit_warmstart_dir is not None:
+        p = explicit_warmstart_dir.expanduser().resolve()
+        sha12 = _writer_h_sha12(p)
+        return p, (f"pplx-warmstart-writer:{sha12}" if sha12 else "explicit")
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add_cand(p: Path | None) -> None:
+        if p is None or not p.is_dir():
+            return
+        rp = p.expanduser().resolve()
+        if rp in seen or not (rp / "writer_H.pt").is_file():
+            return
+        seen.add(rp)
+        candidates.append(rp)
+
+    _add_cand(existing_posmem_dir)
+    for pat in (
+        "evolve-terminal-lego-*/ambitious-wave*/posmem-*",
+        "compiler-t2-*/warmstart-*",
+        "warmstart-*",
+    ):
+        matches = sorted(
+            (p for p in data_nvme.glob(pat) if p.is_dir() and (p / "writer_H.pt").is_file()),
+            key=lambda p: (p.stat().st_mtime, p.as_posix()),
+            reverse=True,
+        )
+        for m in matches:
+            _add_cand(m)
+    if data_hdd is not None and data_hdd.is_dir():
+        for m in sorted(
+            (p for p in data_hdd.glob("compiler-t2-*/warmstart-*") if p.is_dir() and (p / "writer_H.pt").is_file()),
+            key=lambda p: (p.stat().st_mtime, p.as_posix()),
+            reverse=True,
+        ):
+            _add_cand(m)
+
+    if not candidates:
+        return None, None
+
+    cand_by_wid: dict[str, Path] = {}
+    for c in candidates:
+        sha12 = _writer_h_sha12(c)
+        if sha12:
+            wid = f"pplx-warmstart-writer:{sha12}"
+            cand_by_wid.setdefault(wid, c)
+
+    # Check existing federated + per-domain HKB overlays for a consistent pplx-warmstart-writer identity.
+    db_wids: list[str] = []
+    for db in (
+        domains_root / ".natlang" / "hkb" / "all_domains_overlay.sqlite",
+        *[d / ".natlang" / "hkb" / "hkb_overlay.sqlite" for d in domains],
+    ):
+        for wid in _read_sqlite_hkb_writer_identities(db):
+            if wid.startswith("pplx-warmstart-writer:"):
+                db_wids.append(wid)
+
+    if db_wids:
+        # Prefer the most common (or sole consistent) existing DB writer identity if a matching dir exists.
+        counts: dict[str, int] = {}
+        for wid in db_wids:
+            counts[wid] = counts.get(wid, 0) + 1
+        for wid, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            if wid in cand_by_wid:
+                return cand_by_wid[wid], wid
+
+    first = candidates[0]
+    sha12 = _writer_h_sha12(first)
+    return first, (f"pplx-warmstart-writer:{sha12}" if sha12 else None)
+
+
+def _resolve_stage_c_decision_head(
+    *,
+    decision_head: Path | None,
+    run_stage_0: bool,
+    effective_checkpoint: Path,
+    effective_checkpoint_sha: str,
+) -> tuple[Path | None, str | None]:
+    """Guard Stage C against passing an old checkpoint-bound ``decision_head.json`` into a new checkpoint."""
+    if decision_head is None:
+        return None, None
+    dh_path = Path(decision_head).expanduser().resolve()
+    if run_stage_0:
+        try:
+            dh_in_stage0 = dh_path.is_relative_to(effective_checkpoint.parent.resolve())
+        except Exception:
+            dh_in_stage0 = False
+        if not dh_in_stage0:
+            reason = (
+                f"skipped_stale_for_stage_0_checkpoint: {dh_path} was calibrated for a prior base checkpoint, "
+                f"not fresh Stage 0 output {effective_checkpoint}"
+            )
+            print(
+                json.dumps({"event": "stage_c_decision_head_skipped", "reason": reason}, sort_keys=True),
+                file=sys.stderr,
+                flush=True,
+            )
+            return None, reason
+
+    # Also verify explicit checkpoint SHA metadata inside decision_head.json when present.
+    if dh_path.is_file() and dh_path.suffix.lower() == ".json":
+        try:
+            meta = json.loads(dh_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = None
+        if isinstance(meta, Mapping):
+            bound_sha = (
+                meta.get("checkpoint_sha256")
+                or meta.get("source_checkpoint_sha256")
+                or meta.get("base_checkpoint_sha256")
+                or meta.get("model_sha256")
+            )
+            if (
+                bound_sha
+                and len(str(bound_sha)) == 64
+                and len(str(effective_checkpoint_sha)) == 64
+                and str(bound_sha).lower() != str(effective_checkpoint_sha).lower()
+            ):
+                reason = (
+                    f"skipped_checkpoint_sha_mismatch: {dh_path} binds {str(bound_sha)[:12]} "
+                    f"!= effective checkpoint {str(effective_checkpoint_sha)[:12]}"
+                )
+                print(
+                    json.dumps({"event": "stage_c_decision_head_skipped", "reason": reason}, sort_keys=True),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return None, reason
+    return dh_path, None
 
 
 def _utc_stamp() -> str:
@@ -142,6 +350,22 @@ def _default_runs_globs(data_nvme: Path) -> list[str]:
     lego_root = data_nvme / "evolve-terminal-lego-20261215"
     if lego_root.is_dir() and any(lego_root.glob("run-*batch*")):
         globs.append(str(lego_root / "run-*batch*"))
+    # Include high-performing Tinker online RL runs (v13..v18+) carrying recorded-rollouts / evolve-opsd-twins.
+    for root in (data_nvme / "lfm3-rl-dgx-20261029" / "ops", data_nvme):
+        if not root.is_dir():
+            continue
+        for pat in ("tinker-online-evolve-rl-v1[3-9]*", "tinker-online-evolve-rl-v[2-9][0-9]*"):
+            matches = [
+                p
+                for p in sorted(root.glob(pat))
+                if p.is_dir()
+                and (
+                    any(p.glob("recorded-rollouts*.jsonl*"))
+                    or any(p.glob("evolve-opsd-twins*.jsonl*"))
+                )
+            ]
+            if matches:
+                globs.append(str(root / pat))
     return globs
 
 
@@ -308,7 +532,9 @@ def _resolve_inputs(args: argparse.Namespace) -> dict[str, Any]:
         if getattr(args, "domains_root", None) is not None
         else (REPO_ROOT / "domains")
     )
-    domains = discover_all_domains(domains_root)
+    raw_domains = discover_all_domains(domains_root)
+    domains = _filter_production_domains(raw_domains)
+    excluded_domains = [d for d in raw_domains if d not in domains]
     primary_domain = (
         Path(args.primary_domain).expanduser().resolve()
         if getattr(args, "primary_domain", None) is not None
@@ -388,12 +614,23 @@ def _resolve_inputs(args: argparse.Namespace) -> dict[str, Any]:
         else (data_nvme / f"gx10-externalization-{args.run_id}")
     )
 
+    aligned_hkb_warmstart_dir, aligned_hkb_writer_id = _discover_aligned_hkb_warmstart_dir(
+        domains_root=domains_root,
+        domains=domains,
+        existing_posmem_dir=existing_posmem,
+        data_nvme=data_nvme,
+        data_hdd=data_hdd,
+        explicit_warmstart_dir=getattr(args, "hkb_warmstart_dir", None),
+    )
+
     return {
         "data_nvme": data_nvme,
         "data_hdd": data_hdd,
         "hindsight_kb_root": hindsight_kb_root,
         "domains_root": domains_root,
         "domains": domains,
+        "raw_domains": raw_domains,
+        "excluded_domains": excluded_domains,
         "primary_domain": primary_domain,
         "checkpoint": checkpoint,
         "checkpoint_sha256": ckpt_sha or "<RESOLVE_ON_LIVE_RUN>",
@@ -403,11 +640,14 @@ def _resolve_inputs(args: argparse.Namespace) -> dict[str, Any]:
         "t3_seed_kb": t3_seed_kb,
         "t3_native_query_projector": t3_nqp,
         "existing_posmem_dir": existing_posmem,
+        "aligned_hkb_warmstart_dir": aligned_hkb_warmstart_dir,
+        "aligned_hkb_writer_identity": aligned_hkb_writer_id,
         "existing_inkling_steering": existing_inkling,
         "decision_head": decision_head,
         "shared_basis": shared_basis,
         "manifests": manifests,
         "runs_globs": runs_globs,
+        "matched_runs": matched_runs,
         "matched_run_count": len(matched_runs),
         "distill_tinker_runs": distill_tinker_runs,
         "suite_dir": suite_dir,
@@ -486,13 +726,20 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         offline_hf=not stage_0_fetches_tinker,
     )
 
-    # Stage A: Sleep Compiler across ALL 4 domains
+    # Stage A: Sleep Compiler across ALL production domains (excluding empty non-production domains like game-arenas)
     sleep_work_dir = out_dir / "stage-a-sleep-work"
     sleep_report = out_dir / "stage-a-sleep-report.json"
+    stage_a_domain_args: list[str]
+    if inputs["excluded_domains"]:
+        stage_a_domain_args = []
+        for dom_path in inputs["domains"]:
+            stage_a_domain_args.extend(["--domain", str(dom_path)])
+    else:
+        stage_a_domain_args = ["--all-domains"]
     stage_a_inner: list[str] = [
         py,
         str(REPO_ROOT / "scripts" / "neuralese_data" / "sleep_compiler.py"),
-        "--all-domains",
+        *stage_a_domain_args,
         "--domains-root",
         str(inputs["domains_root"]),
         "--work-dir",
@@ -523,8 +770,27 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         stage_a_inner.extend(["--runs-glob", pat])
     for m in inputs["manifests"]:
         stage_a_inner.extend(["--manifest", str(m)])
-    if inputs["existing_posmem_dir"] is not None:
-        stage_a_inner.extend(["--hkb-writer-checkpoint", str(inputs["existing_posmem_dir"])])
+    hkb_warmstart_dir: Path | None = inputs["aligned_hkb_warmstart_dir"]
+    explicit_hkb_writer = getattr(args, "hkb_writer_checkpoint", None)
+    if explicit_hkb_writer is not None:
+        hkb_writer_ckpt: Path | None = explicit_hkb_writer
+    elif hkb_warmstart_dir is not None:
+        # Keep --hkb-writer-checkpoint strictly aligned with --hkb-warmstart-dir so Stage A & Stage B share one key space.
+        hkb_writer_ckpt = (
+            inputs["existing_posmem_dir"]
+            if (
+                inputs["existing_posmem_dir"] is not None
+                and _writer_h_sha12(inputs["existing_posmem_dir"]) == _writer_h_sha12(hkb_warmstart_dir)
+            )
+            else None
+        )
+    else:
+        hkb_writer_ckpt = inputs["existing_posmem_dir"]
+
+    if hkb_warmstart_dir is not None:
+        stage_a_inner.extend(["--hkb-warmstart-dir", str(hkb_warmstart_dir)])
+    if hkb_writer_ckpt is not None:
+        stage_a_inner.extend(["--hkb-writer-checkpoint", str(hkb_writer_ckpt)])
     if args.no_tinker_topk:
         stage_a_inner.append("--no-tinker-topk-distill")
 
@@ -613,10 +879,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         stage_b_inner.extend(["--t2-state", str(inputs["t3_compiler_state"])])
     if effective_t3_kb is not None:
         stage_b_inner.extend(["--kb-overlay", str(effective_t3_kb)])
-    hkb_writer_ckpt = getattr(args, "hkb_writer_checkpoint", None) or inputs["existing_posmem_dir"]
     if hkb_writer_ckpt is not None:
         stage_b_inner.extend(["--hkb-writer-checkpoint", str(hkb_writer_ckpt)])
-    hkb_warmstart_dir = getattr(args, "hkb_warmstart_dir", None)
     if hkb_warmstart_dir is not None:
         stage_b_inner.extend(["--hkb-warmstart-dir", str(hkb_warmstart_dir)])
     if args.no_inkling_steering_train:
@@ -645,6 +909,12 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
     serve_shared_basis = effective_shared_basis
     serve_t3_kb = effective_t3_kb
     t3_rollout_log = inputs["primary_domain"] / ".natlang" / "hkb" / "variational_rollouts.jsonl"
+    stage_c_decision_head, decision_head_skipped_reason = _resolve_stage_c_decision_head(
+        decision_head=inputs["decision_head"],
+        run_stage_0=run_stage_0,
+        effective_checkpoint=effective_checkpoint,
+        effective_checkpoint_sha=effective_checkpoint_sha,
+    )
 
     pinned_manifest_path = out_dir / "pinned_externalization_manifest.json"
     pinned_manifest = {
@@ -661,7 +931,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
             "t3_kb_rollout_log": str(t3_rollout_log),
             "sglang_shared_basis": str(serve_shared_basis) if serve_shared_basis else None,
             "position_memory_dir": str(serve_posmem_dir) if serve_posmem_dir else None,
-            "decision_head": str(inputs["decision_head"]) if inputs["decision_head"] else None,
+            "decision_head": str(stage_c_decision_head) if stage_c_decision_head else None,
             "inkling_steering": str(serve_inkling_dir) if serve_inkling_dir else None,
         },
     }
@@ -721,15 +991,15 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         ext_actor_inner.extend(["--t3-kb-rollout-log", str(t3_rollout_log)])
     if serve_inkling_dir is not None:
         ext_actor_inner.extend(["--inkling-steering", str(serve_inkling_dir)])
-    if inputs["decision_head"] is not None:
-        ext_actor_inner.extend(["--decision-head", str(inputs["decision_head"])])
+    if stage_c_decision_head is not None:
+        ext_actor_inner.extend(["--decision-head", str(stage_c_decision_head)])
 
     chunky_endpoint = getattr(args, "chunky_endpoint", None)
     stage_c_actor_env: dict[str, str] = {"NATLANG_NEURALESE_SPAN_IN_CONTEXT": "0"}
-    stage_c_smoke_env: dict[str, str] | None = None
+    stage_c_ext_smoke_env: dict[str, str] = {"NATLANG_NEURALESE_SERVER": "1"}
     if chunky_endpoint:
         stage_c_actor_env["NATLANG_CHUNKY_URL"] = str(chunky_endpoint)
-        stage_c_smoke_env = {"NATLANG_CHUNKY_URL": str(chunky_endpoint)}
+        stage_c_ext_smoke_env["NATLANG_CHUNKY_URL"] = str(chunky_endpoint)
 
     ext_actor_unit = f"gx10-ext-actor-full-{run_id}"
     ext_actor_cmd = _build_ledger_wrapper(
@@ -747,6 +1017,20 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
     plain_arm_dir = smoke_root / "plain_small"
     actor_url = f"http://127.0.0.1:{int(args.port)}"
 
+    smoke_limit = getattr(args, "smoke_limit", None)
+    smoke_fast_pulse = bool(getattr(args, "smoke_fast_pulse", True)) and not (
+        smoke_limit is not None and int(smoke_limit) > 0
+    )
+    smoke_selection_args: list[str]
+    if smoke_fast_pulse:
+        smoke_selection_args = [
+            "--fast-pulse",
+            "--pulse-per-suite",
+            str(int(getattr(args, "smoke_pulse_per_suite", 5) or 5)),
+        ]
+    else:
+        smoke_selection_args = ["--limit", str(int(smoke_limit or 2))]
+
     ext_smoke_inner = [
         py,
         "-u",
@@ -758,8 +1042,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         str(inputs["suite_dir"]),
         "--suites",
         str(args.smoke_suites),
-        "--limit",
-        str(int(args.smoke_limit)),
+        *smoke_selection_args,
         "--server",
         actor_url,
         "--model",
@@ -770,18 +1053,19 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         str(inputs["domains_root"]),
         "--compile-site-url",
         actor_url,
+        "--neuralese-server",
         "--max-seconds",
         str(int(args.smoke_max_seconds)),
     ]
-    if inputs["decision_head"] is not None:
-        ext_smoke_inner.extend(["--decision-head", str(inputs["decision_head"])])
+    if stage_c_decision_head is not None:
+        ext_smoke_inner.extend(["--decision-head", str(stage_c_decision_head)])
     ext_smoke_cmd = _build_ledger_wrapper(
         python_bin=py,
         unit=f"gx10-ext-smoke-full-{run_id}",
         budget_gb=float(args.smoke_budget_gb),
         priority="medium",
         cmd=ext_smoke_inner,
-        extra_env=stage_c_smoke_env,
+        extra_env=stage_c_ext_smoke_env,
     )
 
     plain_store = out_dir / "stage-c-actor-plain"
@@ -844,8 +1128,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         str(inputs["suite_dir"]),
         "--suites",
         str(args.smoke_suites),
-        "--limit",
-        str(int(args.smoke_limit)),
+        *smoke_selection_args,
         "--server",
         actor_url,
         "--model",
@@ -856,6 +1139,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         str(inputs["domains_root"]),
         "--empty-domain",
         "--strip-adaptation",
+        "--no-neuralese-server",
         "--max-seconds",
         str(int(args.smoke_max_seconds)),
     ]
@@ -865,6 +1149,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         budget_gb=float(args.smoke_budget_gb),
         priority="medium",
         cmd=plain_smoke_inner,
+        extra_env={"NATLANG_NEURALESE_SERVER": "0"},
     )
 
     diagnose_cmd = _build_ledger_wrapper(
@@ -957,6 +1242,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         "selected_stages": sorted(selected_stages),
         "resolved_inventory": {
             "domains": [str(d) for d in inputs["domains"]],
+            "excluded_domains": [str(d) for d in inputs["excluded_domains"]],
             "primary_domain": str(inputs["primary_domain"]),
             "checkpoint": str(inputs["checkpoint"]),
             "checkpoint_sha256": inputs["checkpoint_sha256"],
@@ -972,7 +1258,8 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
             "t3_seed_kb": str(inputs["t3_seed_kb"]) if inputs["t3_seed_kb"] else None,
             "t3_native_query_projector": str(inputs["t3_native_query_projector"]) if inputs["t3_native_query_projector"] else None,
             "existing_inkling_steering": str(inputs["existing_inkling_steering"]) if inputs["existing_inkling_steering"] else None,
-            "decision_head": str(inputs["decision_head"]) if inputs["decision_head"] else None,
+            "decision_head": str(stage_c_decision_head) if stage_c_decision_head else None,
+            "decision_head_skipped_reason": decision_head_skipped_reason,
             "shared_basis": str(inputs["shared_basis"]) if inputs["shared_basis"] else None,
             "manifests": [str(m) for m in inputs["manifests"]],
             "runs_globs": inputs["runs_globs"],
@@ -981,6 +1268,9 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
             "out_dir": str(out_dir),
             "hkb_writer_checkpoint": str(hkb_writer_ckpt) if hkb_writer_ckpt else None,
             "hkb_warmstart_dir": str(hkb_warmstart_dir) if hkb_warmstart_dir else None,
+            "hkb_writer_identity": inputs["aligned_hkb_writer_identity"],
+            "stage_c_neuralese_server": True,
+            "stage_c_smoke_fast_pulse": smoke_fast_pulse,
             "chunky_endpoint": str(chunky_endpoint) if chunky_endpoint else None,
         },
         "pinned_manifest_preview": pinned_manifest,
@@ -1001,6 +1291,129 @@ def _wait_for_health(url: str, timeout_s: int = 360) -> dict[str, Any]:
             pass
         time.sleep(3)
     raise TimeoutError(f"Actor did not become healthy at {health_url} within {timeout_s}s")
+
+
+def _fetch_json_optional(url: str, timeout_s: int = 10) -> dict[str, Any] | None:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+            if resp.status == 200:
+                raw = resp.read().decode("utf-8", errors="ignore")
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {"raw": parsed}
+    except Exception:
+        return None
+    return None
+
+
+def verify_stage_c_activation(
+    ext_arm_dir: Path,
+    *,
+    ext_health: Mapping[str, Any] | None = None,
+    neuralese_info: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Post-smoke verification of Neuralese & per-package adapter activation in Stage C."""
+    arm_dir = Path(ext_arm_dir)
+    arm_summary_path = arm_dir / "arm_summary.json"
+    neuralese_server_enabled = False
+    if arm_summary_path.is_file():
+        try:
+            arm_summary = json.loads(arm_summary_path.read_text(encoding="utf-8"))
+            if isinstance(arm_summary, Mapping):
+                neuralese_server_enabled = bool(arm_summary.get("neuralese_server"))
+        except Exception:
+            pass
+
+    suites_checked = 0
+    episodes_checked = 0
+    compiled_hits = 0
+    kb_applied_episodes = 0
+    adapters_loaded: set[str] = set()
+    soft_states_loaded: set[str] = set()
+    adapter_active_episodes = 0
+
+    if arm_dir.is_dir():
+        for suite_dir in sorted(p for p in arm_dir.iterdir() if p.is_dir()):
+            traj_path = suite_dir / "exports" / "executor_trajectories.jsonl"
+            rep_path = suite_dir / "run_report.json"
+            if traj_path.is_file() or rep_path.is_file():
+                suites_checked += 1
+            if traj_path.is_file():
+                for line in traj_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, Mapping):
+                        continue
+                    episodes_checked += 1
+                    if bool(rec.get("compiledHit") or rec.get("compiled_hit")):
+                        compiled_hits += 1
+                    if rec.get("appliedKbIds") or rec.get("applied_kb_ids"):
+                        kb_applied_episodes += 1
+                    row_adapters = [
+                        str(a)
+                        for a in (rec.get("activeWeightAdapters") or rec.get("active_weight_adapters") or ())
+                        if a
+                    ]
+                    if row_adapters:
+                        adapter_active_episodes += 1
+                        adapters_loaded.update(row_adapters)
+                    for st in (rec.get("activeSoftStates") or rec.get("active_soft_states") or ()):
+                        if st:
+                            soft_states_loaded.add(str(st))
+
+    health_adapters = 0
+    pm_active = False
+    mtr_reads = 0
+    if isinstance(ext_health, Mapping):
+        pm_info = ext_health.get("position_memory")
+        if isinstance(pm_info, Mapping):
+            pm_active = bool(pm_info.get("active") or pm_info.get("enabled"))
+            mtr_reads = int(pm_info.get("memory_token_reads") or 0)
+        for k in ("adapters_loaded", "loaded_adapters", "adapter_hits", "shared_basis_hits"):
+            v = ext_health.get(k)
+            if isinstance(v, int):
+                health_adapters = max(health_adapters, v)
+            elif isinstance(v, list):
+                health_adapters = max(health_adapters, len(v))
+
+    adapters_loaded_count = max(len(adapters_loaded), health_adapters)
+    warnings: list[str] = []
+    if not neuralese_server_enabled:
+        warnings.append("Stage C externalized arm ran without neuralese_server=true in arm_summary.json.")
+    if adapters_loaded_count == 0:
+        warnings.append(
+            "Stage C post-smoke check observed 0 adapters loaded across externalized smoke episodes/health; "
+            "verify PerCallPackageAdapterRouter, NATLANG_NEURALESE_SERVER=1, and package .natlang/weights."
+        )
+
+    result = {
+        "schema": "natlang.stage-c-activation-check/1",
+        "arm_dir": str(arm_dir),
+        "neuralese_server_enabled": neuralese_server_enabled,
+        "neuralese_info_ok": bool(isinstance(neuralese_info, Mapping) and neuralese_info),
+        "suites_checked": suites_checked,
+        "episodes_checked": episodes_checked,
+        "adapters_loaded_count": adapters_loaded_count,
+        "adapter_active_episodes": adapter_active_episodes,
+        "adapters_loaded": sorted(adapters_loaded),
+        "soft_states_loaded": sorted(soft_states_loaded),
+        "compiled_hits": compiled_hits,
+        "kb_applied_episodes": kb_applied_episodes,
+        "position_memory_active": pm_active,
+        "memory_token_reads": mtr_reads,
+        "warnings": warnings,
+    }
+    if warnings:
+        print(
+            json.dumps({"event": "stage_c_activation_warning", **result}, sort_keys=True),
+            file=sys.stderr,
+            flush=True,
+        )
+    return result
 
 
 def _stop_user_unit(unit: str) -> None:
@@ -1061,10 +1474,20 @@ def execute_pipeline(plan: dict[str, Any]) -> dict[str, Any]:
             subprocess.run(ext["actor_cmd"], check=True)
             try:
                 ext_health = _wait_for_health(actor_url, timeout_s=420)
+                ext_neuralese_info = _fetch_json_optional(f"{actor_url.rstrip('/')}/v1/neuralese/info")
                 (out_dir / "stage-c-externalized-health.json").write_text(
                     json.dumps(ext_health, indent=2) + "\n", encoding="utf-8"
                 )
                 subprocess.run(ext["smoke_cmd"], check=True)
+                post_health = _fetch_json_optional(f"{actor_url.rstrip('/')}/health") or ext_health
+                activation_check = verify_stage_c_activation(
+                    Path(ext["arm_dir"]),
+                    ext_health=post_health,
+                    neuralese_info=ext_neuralese_info,
+                )
+                (out_dir / "stage-c-activation-check.json").write_text(
+                    json.dumps(activation_check, indent=2) + "\n", encoding="utf-8"
+                )
             finally:
                 _stop_user_unit(ext["actor_unit"])
 
@@ -1124,8 +1547,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--runs-glob", action="append", default=[], help="Completed evolve run dir glob(s) (auto-discovers multidomain stream if omitted)")
     ap.add_argument("--manifest", action="append", default=[], help="Held-out manifest.json path(s) (auto-discovers held-v2/v3/v4 if omitted)")
     ap.add_argument("--suite-dir", type=Path, default=None, help="Public 10x benchmark suite root for Stage C paired smoke")
-    ap.add_argument("--smoke-suites", default=DEFAULT_SMOKE_SUITES, help=f"Comma-separated suites for Stage C paired smoke (default: {DEFAULT_SMOKE_SUITES})")
-    ap.add_argument("--smoke-limit", type=int, default=2, help="Tasks per suite for Stage C paired smoke (default: 2)")
+    ap.add_argument("--smoke-suites", default=DEFAULT_SMOKE_SUITES, help=f"Comma-separated suites for Stage C paired smoke (default: all 6 suites: {DEFAULT_SMOKE_SUITES})")
+    ap.add_argument("--smoke-fast-pulse", action=argparse.BooleanOptionalAction, default=True, help="Use stratified --fast-pulse across all 6 suites for Stage C smoke (default: on; overridden if --smoke-limit is set)")
+    ap.add_argument("--smoke-pulse-per-suite", type=int, default=5, help="Tasks per suite when --smoke-fast-pulse is active (default: 5)")
+    ap.add_argument("--smoke-limit", type=int, default=None, help="Optional fixed task-per-suite cap for Stage C smoke (overrides --smoke-fast-pulse when set > 0)")
     ap.add_argument("--smoke-max-seconds", type=int, default=300, help="Per-task wall-clock limit in Stage C smoke (default: 300)")
     ap.add_argument("--model-label", default="lfm3-1.7b-externalized")
     ap.add_argument("--port", type=int, default=8410)

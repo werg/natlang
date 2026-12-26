@@ -98,7 +98,7 @@ def test_tinker_rl_and_exp0_sft_default_on_flags_and_opt_outs(tmp_path: Path):
     args = trl.parse_args(['--work', str(tmp_path)])
     assert args.curriculum_v2 is True
     assert args.train_opsd_twins is True
-    assert args.opsd_max_datums_per_step == 4
+    assert args.opsd_max_datums_per_step == 8
     assert args.opsd_action_weight == pytest.approx(0.12)
     assert args.hindsight_hints is True
     assert args.weakness_replay is True
@@ -1333,12 +1333,12 @@ def test_reference_kl_k3_grad_zero_expectation_clamping_and_episode_scale_invari
 
 def test_weakness_replay_frontier_band_and_family_saturation_downweighting():
     tracker = trl.WeaknessReplayTracker()
-    # Record 8 outcomes per family:
-    # - frontier_fam: 50% fail (4 pass, 4 fail) -> peak frontier score 1.0!
-    # - zero_pass_repo: 100% fail (0 pass, 8 fail) -> saturated fail, downweighted to 0.05!
-    # - easy_dolci: 0% fail (8 pass, 0 fail) -> saturated pass, score 0.0!
+    # Record 12 outcomes per family (>= min_saturated_attempts=12):
+    # - frontier_fam: 50% fail (6 pass, 6 fail) -> peak frontier score 1.0!
+    # - zero_pass_repo: 100% fail (0 pass, 12 fail) -> saturated fail, downweighted to 0.05!
+    # - easy_dolci: 0% fail (12 pass, 0 fail) -> saturated pass, score 0.0!
     eps = []
-    for i in range(8):
+    for i in range(12):
         eps.append({'task_id': f'f_{i}', 'task_family': 'frontier_fam', 'passed': (i % 2 == 0), 'timed_out': False})
         eps.append({'task_id': f'z_{i}', 'task_family': 'zero_pass_repo', 'passed': False, 'timed_out': False})
         eps.append({'task_id': f'e_{i}', 'task_family': 'easy_dolci', 'passed': True, 'timed_out': False})

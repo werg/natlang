@@ -767,8 +767,9 @@ export async function primeRetrievedLessonsAsNeuralese(
 export function curateProjectKbCrisp(context: ProjectKbCurationContext): ProjectKbCurationDecision {
   const { candidate, existingMatches } = context;
   const text = String(candidate.text ?? '').trim();
-  if (!text || isTaskDiaryNoise(text)) {
-    return { action: 'SKIP', reason: 'empty or task-diary noise' };
+  const hygiene = checkKbLessonHygiene(text);
+  if (!hygiene.ok) {
+    return { action: 'SKIP', reason: hygiene.reason };
   }
   const excludedTasks = new Set((candidate.excludeTasks ?? []).map(String).filter(Boolean));
   const excludedGroups = new Set((candidate.excludeSourceGroups ?? []).map(String).filter(Boolean));
@@ -842,9 +843,9 @@ export function createProjectKbCurationPolicy(
 
 const TASK_DIARY_NOISE_RE = /^#?\s*task\s*:.*(?:working commands|summary)\s*:/i;
 const BENCHMARK_TASK_HEADER_RE =
-  /\b(?:AllenAI\s+Dolci-Instruct-RL\s+coding\s+task|BigCodeBench\s+Python\s+Engineering|se_dolci_code_[0-9a-f]+|BigCodeBench\/\d+|SQLite\s+analytics\s+task\s+on|BIRD-SQL\s+analytics\s+task|Multi-document\s+evidence\s+synthesis\s+task|Multi-constraint\s+compliance\s+task|ContractNLI\s+(?:NDA|legal|entailment)\s+(?:task|clause\s+audit)|\bdoc_id\s*=\s*\d+|northstar_cloud|strict_multidoc_fanin_[a-z0-9_]+|amazon-google|(?:da|le|ko|cf|se)_[a-z0-9]+_(?:train|dev|test|val)_[0-9a-f]+|da_(?:bird|dolci)_[a-z0-9_]+|le_(?:evid|cnli)_[a-z0-9_]+|ko_(?:invoice|triage|policy|catalog|research|ifmulti|multidoc)_[a-z0-9_]+|cf_(?:em|oolong)_[a-z0-9_]+)\b/i;
+  /\b(?:AllenAI\s+Dolci-Instruct-RL\s+coding\s+task|BigCodeBench\s+Python\s+Engineering|se_dolci_code_[0-9a-f]+|BigCodeBench\/\d+|SQLite\s+analytics\s+task\s+on|BIRD-SQL\s+analytics\s+task|Multi-document\s+evidence\s+synthesis\s+task|Multi-constraint\s+compliance\s+task|ContractNLI\s+(?:NDA|legal|entailment)\s+(?:task|clause\s+audit)|\bdoc_id\s*=\s*\d+|northstar_cloud|strict_multidoc_fanin_[a-z0-9_]+|amazon-google|(?:da|le|ko|cf|se)_[a-z0-9]+_(?:train|dev|test|val)_[0-9a-f]+|da_(?:bird|dolci)_[a-z0-9_]+|le_(?:evid|cnli|sf|nda)_[a-z0-9_]+|ko_(?:invoice|triage|policy|catalog|research|ifmulti|multidoc|syn_lc)(?:_[a-z0-9_]+)?|cf_(?:em|oolong)_[a-z0-9_]+|support_tickets|service_telemetry|deployment_audit|transaction_ledger|cross_file_callers)\b|Long-context\s+structured\s+aggregation\s*\(|Deep-research\s+multi-document\s+task\s*\(|Hard-negative\s+entity\s+matching\s+task\s*\(/i;
 const TASK_SOLUTION_DIARY_RE =
-  /\bRead\s+[`'"]?\/app\/prompt\b|\bImplemented\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s+in\s+[`'"]?\/app\/solution\.\w+|\bWrote\s+(?:verified\s+read-only\s+query\.sql\s+for|verdicts\.json\s+with|decision\.json\s+for|matches\.json\s+with|audit\.json\s+(?:for|with))\b|\bCompleted\s+the\s+NDA\s+clause\s+audit\b|\bexecutor\s+error:\s*evolveDomainExecutor:|\bquiesced:\s*model_incomplete:|\brepeated_failed_action\s*\(/i;
+  /\bRead\s+[`'"]?\/app\/prompt\b|\bRead\s+[`'"](?:BRIEF|question|INSTRUCTIONS)(?:[`'"]|\s*(?:—|--|\u2014))|\bInspect\s+[`'"]pairs\b|\b(?:Filtered|Parsed|Computed)\s+all\s+\d+\s+records\s+in\b|\bImplemented\s+[A-Za-z_]\w*(?:\s*\([^)]*\))?\s+in\s+[`'"]?\/app\/solution\.\w+|\bWrote\s+(?:verified\s+read-only\s+query\.sql\s+for|verdicts\.json\s+with|decision\.json\s+for|matches\.json\s+with|predictions\.json\s+with\s+\d+|audit\.json\s+(?:for|with))\b|\bCompleted\s+the\s+NDA\s+clause\s+audit\b|\bspan\s+\d+\s+['"]|\bexecutor\s+error:\s*evolveDomainExecutor:|\bquiesced:\s*model_incomplete:|\brepeated_failed_action\s*\(/i;
 
 export function isTaskDiaryNoise(text: string): boolean {
   const t = String(text ?? '').trim();
@@ -856,6 +857,53 @@ export function isTaskDiaryNoise(text: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Core text hygiene check shared by `curateProjectKbCrisp`, `extractSuccessKbLesson`, and
+ * `checkLessonGraduationHygiene`. Blocks single-task diaries, raw solution code, hardcoded
+ * `/app/` or task-fixture paths, and single-task spoilers.
+ */
+export function checkKbLessonHygiene(text: string): { ok: true } | { ok: false; reason: string } {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) return { ok: false, reason: 'empty lesson text' };
+  if (isTaskDiaryNoise(trimmed)) {
+    return { ok: false, reason: 'contains single-task diary or benchmark prompt header' };
+  }
+  if (/```/.test(trimmed)) {
+    return { ok: false, reason: 'contains fenced code block' };
+  }
+  if (/\bdef\s+__init__\s*\(|\bdef\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|\bclass\s+[A-Za-z_]\w*\s*(?:\([^)]*\))?\s*:|\bfunction\s+[A-Za-z_]\w*\s*\([^)]*\)\s*\{/.test(trimmed)) {
+    return { ok: false, reason: 'contains raw task solution function/class definition' };
+  }
+  if (/(?:;\s*){4,}/.test(trimmed) || /\bfor\s+[\w_]+\s+in\s+range\s*\(/.test(trimmed) || /\bself\.[A-Za-z_]\w*\s*=/.test(trimmed)) {
+    return { ok: false, reason: 'contains inline task solution code snippet' };
+  }
+  if (
+    /(?:^|[\s`'"(,=])\/app\/|\/task_file\/|\/verifier\/|\/tmp\/natlang-|\/workspace\/[A-Za-z0-9._-]+/.test(trimmed)
+  ) {
+    return { ok: false, reason: 'contains hardcoded task-specific path' };
+  }
+  if (
+    /\bengineering\s+task\s*\([`'"]?[A-Za-z0-9._-]+[`'"]?\)/i.test(trimmed) ||
+    /\bImplemented\s+the\s+[A-Za-z0-9._-]+(?:\s+(?:ESM|JS|JavaScript|TypeScript|C\+\+|Python|SQL))?\s+solution\b/i.test(trimmed) ||
+    /\bRead\s+[`'"]?INSTRUCTIONS\b.*\bImplemented\b/i.test(trimmed) ||
+    /\bPattern:\s*rm\s+-f\s+<tmp>/i.test(trimmed)
+  ) {
+    return { ok: false, reason: 'contains single-task episode summary' };
+  }
+  if (
+    /\bOpenThoughts-Agent\b|\btask_\d{3,}\b|\bNo other files modified\b/i.test(trimmed) ||
+    /\bprint\s+"[^"]+"\s+and\s+"[^"]+"/i.test(trimmed) ||
+    /\bTest\s*1\b[\s\S]{0,160}\bTest\s*2\b/i.test(trimmed) ||
+    /\b[a-z0-9_]+\.py\b[\s\S]{0,160}\btime\.sleep\s*\(/i.test(trimmed) ||
+    /\bimplement\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:/i.test(trimmed) ||
+    /\binclude\s+both\s+exact\s+phrases\b/i.test(trimmed) ||
+    /\bgive\s+at\s+least\s+(?:three|four|five|six|seven|eight|nine|ten|\d+)\s+distinct\s+differences\b/i.test(trimmed)
+  ) {
+    return { ok: false, reason: 'contains single-task hardcoded print contract, function walkthrough spoiler, task ID, or rubric fixture' };
+  }
+  return { ok: true };
 }
 
 const STOP_WORDS = new Set([

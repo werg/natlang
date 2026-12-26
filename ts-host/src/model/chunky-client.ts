@@ -30,6 +30,7 @@ export type ChunkyHealthResponse = {
 
 export type ChunkyCreateSessionOptions = {
   systemPrompt?: string;
+  messages?: readonly unknown[];
   kbId?: string;
   kb_id?: string;
   family?: string;
@@ -54,6 +55,8 @@ export type ChunkyForkSessionOptions = {
   family?: string;
   sourceId?: string;
   source_id?: string;
+  inheritKv?: boolean;
+  inherit_kv?: boolean;
 };
 
 export type ChunkyForkSessionResponse = {
@@ -110,6 +113,9 @@ export type ChunkyToolResponseItem = {
 };
 
 export type ChunkyGenerateRequest = {
+  messages?: readonly unknown[];
+  resetConversation?: boolean;
+  reset_conversation?: boolean;
   userText?: string;
   toolResponse?: string;
   toolName?: string;
@@ -438,9 +444,11 @@ export class ChunkySessionClient {
     if (opts) {
       const taskId = opts.task_id ?? opts.taskId;
       const sourceId = opts.source_id ?? opts.sourceId;
+      const inheritKv = opts.inherit_kv ?? opts.inheritKv;
       if (taskId !== undefined) payload.task_id = taskId;
       if (opts.family !== undefined) payload.family = opts.family;
       if (sourceId !== undefined) payload.source_id = sourceId;
+      if (inheritKv !== undefined) payload.inherit_kv = inheritKv;
     }
     const result = await this.requestJson<ChunkyForkSessionResponse>(
       'POST',
@@ -527,7 +535,7 @@ export class ChunkySessionClient {
     return result;
   }
 
-  /** `POST /v1/chunky/sessions/{id}/generate` (supports `userText` OR `toolResponse` + `toolName`). */
+  /** `POST /v1/chunky/sessions/{id}/generate` (supports `messages`, `userText`, `toolResponse`, or `toolResponses`). */
   async generate(
     sessionId: string,
     req: ChunkyGenerateRequest,
@@ -535,6 +543,9 @@ export class ChunkySessionClient {
   ): Promise<ChunkyGenerateResponse> {
     if (!sessionId) throw new ChunkyClientError('chunky-invalid-request', 'generate requires a non-empty sessionId');
     const {
+      messages,
+      resetConversation,
+      reset_conversation,
       userText,
       toolResponse,
       toolName,
@@ -550,7 +561,12 @@ export class ChunkySessionClient {
       useTaskControls,
       ...rest
     } = req;
+    const hasMessages = Array.isArray(messages) && messages.length > 0;
     const hasToolList = Array.isArray(toolResponses) && toolResponses.length > 0;
+    const effectiveResetConversation = reset_conversation ?? resetConversation;
+    if (hasMessages && (userText || toolResponse || hasToolList)) {
+      throw new ChunkyClientError('chunky-invalid-request', 'generate accepts either messages or userText/toolResponse, not both');
+    }
     if (userText && (toolResponse || hasToolList)) {
       throw new ChunkyClientError('chunky-invalid-request', 'generate accepts either userText or toolResponse, not both');
     }
@@ -559,6 +575,8 @@ export class ChunkySessionClient {
     }
     const payload: Record<string, unknown> = {
       ...rest,
+      ...(hasMessages ? { messages: [...messages] } : {}),
+      ...(effectiveResetConversation !== undefined ? { reset_conversation: effectiveResetConversation } : {}),
       ...(userText !== undefined ? { user_text: userText } : {}),
       ...(toolResponse !== undefined ? { tool_response: toolResponse } : {}),
       ...(toolName !== undefined ? { tool_name: toolName } : {}),

@@ -27,7 +27,9 @@ import { openMachineStore } from '../platform/machine-store.js';
 import { createNatlangRuntime } from '../platform/node.js';
 import { defineNatlang, invokeAt } from '../runtime/callable.js';
 import { shownCharsFor } from '../native/cutoff.js';
+import { registerNativeAgentHooks } from '../native/agent.js';
 import { hexDigest } from '../native/hash.js';
+import type { ModelTurnRequest } from '../protocol/model.js';
 import { isNeuraleseRef, NeuraleseUnsupportedError, supportsNeuralese } from '../native/neuralese.js';
 import { readNeuraleseForCurrentTask } from '../neuralese/combinators.js';
 import { prepareFusion } from '../fusion/prepare.js';
@@ -593,15 +595,20 @@ async function acquireRuntime(
   },
 ): Promise<AcquiredRuntime> {
   const callsOption = config.callStoreDir ? openMachineStore(resolve(config.callStoreDir)) : (false as const);
-  let activeCompactionAnchor: string | null = null;
+  const pmScopes = extra.compileSiteScopes?.filter(Boolean);
   const attachCapture = (inner: ModelDriver): ModelDriver =>
     wrapDriver(inner, {
       turn: async (request, signal) => {
-        const effTemp = typeof config.temperature === 'number' ? config.temperature : request.temperature;
+        const effTemp =
+          typeof request.temperature === 'number' && typeof config.temperature === 'number'
+            ? Math.max(config.temperature, request.temperature)
+            : (typeof config.temperature === 'number' ? config.temperature : request.temperature);
         const effTopP =
           typeof config.topP === 'number' && Number.isFinite(config.topP)
             ? config.topP
-            : (typeof effTemp === 'number' && effTemp > 0 && request.top_p === undefined ? 0.95 : undefined);
+            : (request.top_p !== undefined
+              ? request.top_p
+              : (typeof effTemp === 'number' && effTemp > 0 ? 0.95 : undefined));
         const turnCap =
           config.maxTurnTokens === 0
             ? undefined
@@ -614,55 +621,18 @@ async function acquireRuntime(
             : (typeof request.max_tokens === 'number' && request.max_tokens > 0
               ? Math.min(request.max_tokens, turnCap)
               : turnCap);
-        let effMessages = request.messages;
-        if (activeCompactionAnchor && Array.isArray(request.messages) && request.messages.length > 0) {
-          const anchor = activeCompactionAnchor;
-          const msgList = request.messages as Array<Record<string, unknown>>;
-          const alreadyPresent = msgList.some(
-            (m) => m && typeof m === 'object' && typeof m.content === 'string' && m.content.includes(anchor),
-          );
-          if (!alreadyPresent) {
-            let targetIdx = msgList.findIndex(
-              (m) =>
-                m &&
-                typeof m === 'object' &&
-                m.role === 'user' &&
-                typeof m.content === 'string' &&
-                (m.content.startsWith('Your note from compacting this conversation:') ||
-                  m.content.startsWith('This conversation reached its context limit')),
-            );
-            if (targetIdx < 0) {
-              for (let i = msgList.length - 1; i >= 0; i--) {
-                const candidate = msgList[i];
-                if (candidate && typeof candidate === 'object' && candidate.role === 'tool' && typeof candidate.content === 'string') {
-                  targetIdx = i;
-                  break;
-                }
-              }
-            }
-            if (targetIdx >= 0) {
-              effMessages = msgList.map((m, idx) =>
-                idx === targetIdx && m && typeof m === 'object' && typeof m.content === 'string'
-                  ? { ...m, content: `${m.content}\n${anchor}` }
-                  : m,
-              );
-            }
-          }
-        }
-        const effReq = {
+        const effReq: ModelTurnRequest & { x_natlang_position_memory_scope?: string[] } = {
           ...request,
-          ...(effMessages !== request.messages ? { messages: effMessages } : {}),
           ...(config.rlCapture ? { exact_ids: true as const } : {}),
-          ...(typeof config.temperature === 'number' ? { temperature: config.temperature } : {}),
+          ...(effTemp !== undefined ? { temperature: effTemp } : {}),
           ...(effTopP !== undefined ? { top_p: effTopP } : {}),
           ...(effMaxTokens !== undefined ? { max_tokens: effMaxTokens } : {}),
           ...(extra.phase && request.x_natlang_phase === undefined ? { x_natlang_phase: extra.phase } : {}),
+          ...(pmScopes?.length && (request as { x_natlang_position_memory_scope?: unknown }).x_natlang_position_memory_scope === undefined
+            ? { x_natlang_position_memory_scope: [...pmScopes] }
+            : {}),
         };
         const response = await inner(effReq, signal);
-        if (response.calls?.some(([toolName]) => toolName === 'compact_history')) {
-          extra.onCompaction?.();
-          activeCompactionAnchor = extra.buildCompactionAnchor?.() ?? null;
-        }
         extra.capturedTurns.push(trajectoryTurn(effReq, response));
         return response;
       },
@@ -1065,13 +1035,14 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     // WITHOUT killing legitimate status polls (where external state/output changes) or post-compaction re-reads.
     const READ_ONLY_SHELL_VERB_RE =
       /^(?:ls|cat|head|tail|stat|pwd|id|whoami|find|grep|egrep|fgrep|rg|wc|file|du|df|ps|env|printenv|which|type|test|\[|mkdir|sed|awk|gawk|mawk|cut|sort|uniq|tr|echo|printf|nl|jq|less|more|paste|comm|diff|dirname|basename|realpath|readlink|date|true|false)$/;
+    const READ_ONLY_GIT_SUBCMD_RE = /^(?:status|log|diff|show|branch)$/;
     const SKIPPED_FP_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.natlang', '.pytest_cache']);
-    const computeWorkspaceFingerprint = (): string => {
+    const snapshotWorkspaceFiles = (): Map<string, string> => {
+      const snap = new Map<string, string>();
       const root = env.workspaceRoot;
-      if (!root || !existsSync(root)) return '';
-      const entries: string[] = [];
+      if (!root || !existsSync(root)) return snap;
       const walk = (dir: string, depth: number) => {
-        if (depth > 4 || entries.length >= 300) return;
+        if (depth > 4 || snap.size >= 300) return;
         let items;
         try {
           items = readdirSync(dir, { withFileTypes: true });
@@ -1079,7 +1050,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           return;
         }
         for (const item of items) {
-          if (entries.length >= 300) return;
+          if (snap.size >= 300) return;
           if (SKIPPED_FP_DIRS.has(item.name)) continue;
           const full = join(dir, item.name);
           if (item.isDirectory()) {
@@ -1087,14 +1058,44 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           } else {
             try {
               const st = statSync(full);
-              entries.push(`${relative(root, full)}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+              snap.set(relative(root, full).split(sep).join('/'), `${st.size}:${Math.trunc(st.mtimeMs)}`);
             } catch { /* ignore transient file */ }
           }
         }
       };
       walk(root, 0);
-      entries.sort();
+      return snap;
+    };
+    const computeWorkspaceFingerprint = (snap = snapshotWorkspaceFiles()): string => {
+      if (snap.size === 0) return '';
+      const entries = [...snap.entries()].map(([k, v]) => `${k}:${v}`).sort();
       return hexDigest(entries.join('\n'));
+    };
+
+    const isReadOnlyGitSegment = (stripped: string): boolean => {
+      const tokens = stripped.split(/\s+/);
+      let idx = 1;
+      while (idx < tokens.length) {
+        const tok = tokens[idx]!;
+        if (tok === '-C' || tok === '-c' || tok === '--git-dir' || tok === '--work-tree') {
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-')) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      const sub = tokens[idx] ?? '';
+      if (!READ_ONLY_GIT_SUBCMD_RE.test(sub)) return false;
+      if (sub === 'branch') {
+        const rest = tokens.slice(idx + 1);
+        const hasMutatingFlag = rest.some((t) => /^-(?:[dDmMcCf]|-delete|-move|-copy|-force|-unset-upstream|-set-upstream)/.test(t));
+        const hasPositionalBranch = rest.some((t) => t.length > 0 && !t.startsWith('-') && !t.startsWith('>') && !t.startsWith('<'));
+        return !hasMutatingFlag && !hasPositionalBranch;
+      }
+      return true;
     };
 
     const classifyShellCommand = (cmd: string): { isReadOnlyOrTmpPipe: boolean; cmdClass: string } => {
@@ -1119,11 +1120,14 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       }
       if (cur.trim()) segments.push(cur.trim());
       const verbs: string[] = [];
+      let allSegmentsReadOnly = segments.length > 0;
       let writesWorkspaceTarget = false;
       for (const seg of segments) {
         const stripped = seg.replace(/^[A-Za-z_][A-Za-z0-9_]*=\S*\s+/, '').trim();
         const verb = stripped.split(/\s+/)[0]?.replace(/^.*\//, '') ?? '';
         if (verb) verbs.push(verb);
+        const segReadOnly = READ_ONLY_SHELL_VERB_RE.test(verb) || (verb === 'git' && isReadOnlyGitSegment(stripped));
+        if (!segReadOnly) allSegmentsReadOnly = false;
         if ((verb === 'sed' || verb === 'gsed') && /\s-i(?:\b|\S)/.test(stripped)) {
           writesWorkspaceTarget = true;
         }
@@ -1134,20 +1138,21 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           writesWorkspaceTarget = true;
         }
       }
-      const isReadOnlyOrTmpPipe =
-        verbs.length > 0 &&
-        verbs.every((v) => READ_ONLY_SHELL_VERB_RE.test(v)) &&
-        !writesWorkspaceTarget;
+      const isReadOnlyOrTmpPipe = allSegmentsReadOnly && !writesWorkspaceTarget;
       return { isReadOnlyOrTmpPipe, cmdClass: verbs.join('|') || (cmd.trim().split(/\s+/)[0] ?? '') };
     };
 
     const repeatState = new Map<string, { count: number; lastSignature: string }>();
-    let lastWorkspaceFingerprint = computeWorkspaceFingerprint();
+    let lastWorkspaceSnapshot = snapshotWorkspaceFiles();
+    let lastWorkspaceFingerprint = computeWorkspaceFingerprint(lastWorkspaceSnapshot);
     let lastNonReadOnlyCmdClass = '';
     const resetLoopTracker = (refreshWorkspaceFp = true) => {
       repeatState.clear();
       lastNonReadOnlyCmdClass = '';
-      if (refreshWorkspaceFp) lastWorkspaceFingerprint = computeWorkspaceFingerprint();
+      if (refreshWorkspaceFp) {
+        lastWorkspaceSnapshot = snapshotWorkspaceFiles();
+        lastWorkspaceFingerprint = computeWorkspaceFingerprint(lastWorkspaceSnapshot);
+      }
     };
     const recordRepeat = (key: string, toolLabel: string, outputSignature: string): void => {
       const sigHash = hexDigest(outputSignature);
@@ -1168,7 +1173,76 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const autoChecksByFile = new Map<string, string>();
     const autoCheckErrorsByFile = new Map<string, boolean>();
+    const autoCheckBlockingByFile = new Map<string, string>();
+    const bashModifiedDeliverables = new Set<string>();
+    let deliverableWriteVersion = 0;
+    let lastGuardedVersion = -1;
+    let latestWrittenDeliverable = '';
     const shellQuoteSingle = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+
+    const parseCsvRow = (line: string): string[] => {
+      const cells: string[] = [];
+      let cur = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i]!;
+        if (inQuotes) {
+          if (ch === '"') {
+            if (line[i + 1] === '"') { cur += '"'; i++; }
+            else inQuotes = false;
+          } else {
+            cur += ch;
+          }
+        } else if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ',') {
+          cells.push(cur);
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      cells.push(cur);
+      return cells;
+    };
+
+    const isBashDeliverablePath = (relPath: string): boolean => {
+      const norm = relPath.replace(/\\/g, '/');
+      if (norm.startsWith('.scratch/') || norm.startsWith('.natlang/')) return false;
+      const base = basename(norm).toLowerCase();
+      if (
+        base === 'answer.sql' ||
+        base === 'query.sql' ||
+        base === 'solution.sql' ||
+        base === 'audit.json' ||
+        base === 'verdicts.json' ||
+        base === 'solution.py'
+      ) {
+        return true;
+      }
+      const ext = extname(base);
+      return ext === '.js' || ext === '.mjs' || ext === '.cjs' || ext === '.cpp' || ext === '.cc' || ext === '.cxx' || ext === '.h' || ext === '.hpp';
+    };
+
+    const recordAutoCheckState = (
+      relPath: string,
+      checkResult: { summary: string; hasError: boolean; blockingReason?: string } | null,
+    ): void => {
+      const keyPath = normalizeWorkspaceRelPath(relPath, env.workspaceRoot) || relPath;
+      deliverableWriteVersion += 1;
+      latestWrittenDeliverable = keyPath;
+      if (checkResult) {
+        autoChecksByFile.set(keyPath, checkResult.summary);
+        autoCheckErrorsByFile.set(keyPath, checkResult.hasError);
+        if (checkResult.blockingReason) {
+          autoCheckBlockingByFile.set(keyPath, checkResult.blockingReason);
+        } else {
+          autoCheckBlockingByFile.delete(keyPath);
+        }
+      } else {
+        autoCheckBlockingByFile.delete(keyPath);
+      }
+    };
 
     const detectSqlTrapsCrisp = (sql: string): Array<{ code: string; message: string }> => {
       const warnings: Array<{ code: string; message: string }> = [];
@@ -1211,7 +1285,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     const runPostWriteAutoCheck = async (
       normRelPath: string,
       contentText: string,
-    ): Promise<{ summary: string; hasError: boolean } | null> => {
+    ): Promise<{ summary: string; hasError: boolean; blockingReason?: string } | null> => {
       const cleanRel = normalizeWorkspaceRelPath(normRelPath, env.workspaceRoot);
       if (!cleanRel) return null;
       const base = basename(cleanRel).toLowerCase();
@@ -1227,6 +1301,12 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             const traps = detectSqlTrapsCrisp(contentText);
             const lines: string[] = [];
             let hasError = traps.some((t) => t.code === 'empty_sql' || t.code === 'mutating_statement');
+            const blockingTraps: string[] = [];
+            for (const t of traps) {
+              if (t.code === 'empty_sql' || t.code === 'mutating_statement' || t.code === 'possible_integer_division') {
+                blockingTraps.push(`${t.code}: ${t.message}`);
+              }
+            }
             if (traps.length > 0) {
               lines.push(`[auto-check] SQL traps (${cleanRel}): ${traps.map((t) => `${t.code} (${t.message})`).join(' | ')}`);
             }
@@ -1241,28 +1321,62 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
                 // sqlite3 unavailable in sandbox; keep trap diagnostics only.
               } else if (dryRun.timedOut) {
                 hasError = true;
-                lines.push(`[auto-check] SQLite dry-run (${dbFile}): timed out after 3s.`);
+                const msg = `SQLite dry-run (${dbFile}) timed out after 3s.`;
+                blockingTraps.push(msg);
+                lines.push(`[auto-check] ${msg}`);
               } else if (dryRun.exitCode !== 0) {
                 hasError = true;
                 const errLine = String(dryRun.stderr ?? '').trim().split(/\r?\n/)[0]?.slice(0, 180) || `exit ${dryRun.exitCode}`;
+                blockingTraps.push(`SQLite dry-run error: ${errLine}`);
                 lines.push(`[auto-check] SQLite dry-run ERROR (${dbFile}): ${errLine}`);
               } else {
-                const outLines = String(dryRun.stdout ?? '')
-                  .split(/\r?\n/)
-                  .filter((l) => l.length > 0);
+                const rawOut = String(dryRun.stdout ?? '');
+                const outLines = rawOut.length > 0 ? rawOut.replace(/\r\n/g, '\n').split('\n') : [];
+                if (outLines.length > 0 && outLines[outLines.length - 1] === '') outLines.pop();
                 const header = outLines[0] ?? '';
-                const cols = header ? header.split(',').length : 0;
+                const colNames = header ? parseCsvRow(header) : [];
+                const cols = colNames.length;
                 const rowCount = Math.max(0, outLines.length - (header ? 1 : 0));
-                const firstRow = outLines[1] ? outLines[1].slice(0, 140) : '(0 rows)';
+                const firstRow = rowCount > 0 ? (outLines[1] || '(NULL)').slice(0, 140) : '(0 rows)';
+                const runtimeFlags: string[] = [];
+                if (rowCount === 0) {
+                  runtimeFlags.push('empty_result (query returned 0 rows; verify filter literals, casing, and join keys)');
+                  blockingTraps.push('empty_result: query returned 0 rows');
+                } else if (cols > 0) {
+                  const dataRows = outLines.slice(1, 201);
+                  const allNullCols: string[] = [];
+                  for (let c = 0; c < cols; c++) {
+                    let nonNull = 0;
+                    for (const rowLine of dataRows) {
+                      const cells = parseCsvRow(rowLine);
+                      const cell = (cells[c] ?? '').trim();
+                      if (cell !== '' && cell.toUpperCase() !== 'NULL') {
+                        nonNull += 1;
+                        break;
+                      }
+                    }
+                    if (nonNull === 0) allNullCols.push(colNames[c] || `col_${c + 1}`);
+                  }
+                  if (allNullCols.length > 0) {
+                    const msg = `all_null_column (${allNullCols.join(', ')}: every returned row is NULL/empty)`;
+                    runtimeFlags.push(msg);
+                    blockingTraps.push(msg);
+                  }
+                }
+                const flagSuffix = runtimeFlags.length ? ` | WARNING: ${runtimeFlags.join(' | ')}` : '';
                 lines.push(
-                  `[auto-check] SQLite dry-run OK (${dbFile}): ${rowCount} row(s), ${cols} col(s) [${header.slice(0, 100)}] | row 1: ${firstRow}`,
+                  `[auto-check] SQLite dry-run OK (${dbFile}): ${rowCount} row(s), ${cols} col(s) [${header.slice(0, 100)}] | row 1: ${firstRow}${flagSuffix}`,
                 );
               }
             } else if (!lines.length && !dbFile) {
               return null;
             }
             if (lines.length > 0) {
-              return { summary: lines.slice(0, 2).join('\n'), hasError };
+              return {
+                summary: lines.slice(0, 3).join('\n'),
+                hasError,
+                ...(blockingTraps.length ? { blockingReason: blockingTraps.slice(0, 2).join('; ') } : {}),
+              };
             }
           }
         } catch {
@@ -1291,6 +1405,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             return {
               summary: `[auto-check] ERROR: Invalid JSON in ${cleanRel}: ${(err instanceof Error ? err.message : String(err)).slice(0, 180)}`,
               hasError: true,
+              blockingReason: `Invalid JSON: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`,
             };
           }
           const errors: string[] = [];
@@ -1443,6 +1558,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             return {
               summary: `[auto-check] ERROR (${cleanRel}): ${errors.length} issue(s): ${errors.slice(0, 4).join(' ; ')}`,
               hasError: true,
+              blockingReason: errors.slice(0, 2).join(' ; '),
             };
           }
           return {
@@ -1462,7 +1578,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           if (check.exitCode === 127 || check.timedOut) return null;
           if (check.exitCode !== 0) {
             const errLine = String(check.stderr || check.stdout || '').trim().split(/\r?\n/).slice(-2).join(' | ').slice(0, 200);
-            return { summary: `[auto-check] ERROR (python syntax in ${cleanRel}): ${errLine}`, hasError: true };
+            return {
+              summary: `[auto-check] ERROR (python syntax in ${cleanRel}): ${errLine}`,
+              hasError: true,
+              blockingReason: `Python syntax error: ${errLine.slice(0, 140)}`,
+            };
           }
           return { summary: `[auto-check] OK (${cleanRel}): passed python3 py_compile.`, hasError: false };
         }
@@ -1471,7 +1591,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           if (check.exitCode === 127 || check.timedOut) return null;
           if (check.exitCode !== 0) {
             const errLine = String(check.stderr || check.stdout || '').trim().split(/\r?\n/).slice(0, 2).join(' | ').slice(0, 200);
-            return { summary: `[auto-check] ERROR (JS syntax in ${cleanRel}): ${errLine}`, hasError: true };
+            return {
+              summary: `[auto-check] ERROR (JS syntax in ${cleanRel}): ${errLine}`,
+              hasError: true,
+              blockingReason: `JS syntax error: ${errLine.slice(0, 140)}`,
+            };
           }
           return { summary: `[auto-check] OK (${cleanRel}): passed node --check.`, hasError: false };
         }
@@ -1486,7 +1610,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           if (check.exitCode !== 0) {
             const errLines = String(check.stderr || check.stdout || '').trim().split(/\r?\n/);
             const firstErr = (errLines.find((l) => /\berror:/i.test(l)) ?? errLines[0] ?? '').slice(0, 200);
-            return { summary: `[auto-check] ERROR (C++17 syntax in ${cleanRel}): ${firstErr}`, hasError: true };
+            return {
+              summary: `[auto-check] ERROR (C++17 syntax in ${cleanRel}): ${firstErr}`,
+              hasError: true,
+              blockingReason: `C++17 syntax error: ${firstErr.slice(0, 140)}`,
+            };
           }
           return { summary: `[auto-check] OK (${cleanRel}): passed g++ -fsyntax-only -std=c++17.`, hasError: false };
         }
@@ -1507,12 +1635,13 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     ];
     const buildWorkspaceStateAnchor = (): string | null => {
       try {
-        const writtenSet = new Set<string>(
-          actions
+        const writtenSet = new Set<string>([
+          ...actions
             .filter((a) => a.tool === 'env.writeFile' && a.ok && typeof (a.args as { relPath?: unknown })?.relPath === 'string')
             .map((a) => normalizeWorkspaceRelPath(String((a.args as { relPath: string }).relPath), env.workspaceRoot))
             .filter(Boolean),
-        );
+          ...bashModifiedDeliverables,
+        ]);
         const root = env.workspaceRoot;
         const pendingDeliverables: string[] = [];
         for (const name of DELIVERABLE_CANDIDATES) {
@@ -1702,6 +1831,16 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           res.stderr = untrusted(stderrText, `env:${env.id}:stderr`);
         }
       }
+      // Teach immediately when bash fails trying to `cd /app` in a non-container workspace root.
+      if (
+        res.exitCode !== 0 &&
+        /\bcd\b[^\n;|&]*\/app\b/.test(resolvedCommand) &&
+        /cd:[^\n]*\/app[^\n]*no such file or directory/i.test(stderrText)
+      ) {
+        const cwdHint = '[Hint: Your current working directory is already the workspace root; run commands directly with relative paths.]';
+        stderrText = stderrText ? `${stderrText}\n${cwdHint}` : cwdHint;
+        res.stderr = untrusted(stderrText, `env:${env.id}:stderr`);
+      }
       // Teach immediately when bash references an in-memory offloaded eval handle (e.g. `out_1`) as a disk filename.
       const outHandleMatch = /\b(out_\d+)\b/.exec(resolvedCommand);
       if (
@@ -1732,21 +1871,48 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       });
       const trimmedCmd = resolvedCommand.trim();
       const execSig = `${res.exitCode}\0${stdoutStr}\0${stderrText}`;
+      const bashAutoCheckSummaries: string[] = [];
       if (!ok) {
         recordRepeat(`exec:${trimmedCmd}`, `failing env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
       } else {
-        const nextFp = computeWorkspaceFingerprint();
+        const prevSnapshot = lastWorkspaceSnapshot;
+        const nextSnapshot = snapshotWorkspaceFiles();
+        const nextFp = computeWorkspaceFingerprint(nextSnapshot);
         const workspaceChanged = nextFp !== lastWorkspaceFingerprint;
-        if (workspaceChanged) lastWorkspaceFingerprint = nextFp;
+        if (workspaceChanged) {
+          lastWorkspaceSnapshot = nextSnapshot;
+          lastWorkspaceFingerprint = nextFp;
+        }
         const { isReadOnlyOrTmpPipe, cmdClass } = classifyShellCommand(trimmedCmd);
         if (workspaceChanged) {
-          resetLoopTracker();
+          resetLoopTracker(false);
+          const modifiedDeliverables: string[] = [];
+          for (const [rel, meta] of nextSnapshot) {
+            if (prevSnapshot.get(rel) !== meta && isBashDeliverablePath(rel)) {
+              modifiedDeliverables.push(rel);
+              bashModifiedDeliverables.add(rel);
+              if (modifiedDeliverables.length >= 4) break;
+            }
+          }
+          for (const rel of modifiedDeliverables) {
+            try {
+              const contentText = String((await rawService.readFile(rel)) ?? '');
+              const checkResult = await runPostWriteAutoCheck(rel, contentText);
+              recordAutoCheckState(rel, checkResult);
+              if (checkResult) {
+                bashAutoCheckSummaries.push(checkResult.summary);
+              }
+            } catch {
+              // Ignore unreadable transient deliverable.
+            }
+          }
         } else if (isReadOnlyOrTmpPipe) {
-          // Pipes (`grep ... | ...`) and `/tmp` redirections (`> /tmp/...`) never defeat the loop breaker.
+          // Pipes (`grep ... | ...`), read-only git checks, and `/tmp` redirections (`> /tmp/...`) never defeat the loop breaker.
           recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
         } else if (cmdClass && cmdClass !== lastNonReadOnlyCmdClass) {
-          resetLoopTracker();
+          resetLoopTracker(false);
           lastNonReadOnlyCmdClass = cmdClass;
+          recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
         } else {
           recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
         }
@@ -1771,6 +1937,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ...res,
         stdout: outStdout,
         stderr: outStderr,
+        ...(bashAutoCheckSummaries.length ? { autoCheck: bashAutoCheckSummaries.join('\n') } : {}),
         ...(stdoutHandle ? { stdoutHandle, stdoutTotalChars: stdoutStr.length } : {}),
         ...(stderrHandle ? { stderrHandle, stderrTotalChars: stderrFull.length } : {}),
       };
@@ -1959,10 +2126,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           resetLoopTracker(true);
           actions.push({ tool: 'env.writeFile', args: { relPath: normPath, bytes }, ok: true });
           const checkResult = await runPostWriteAutoCheck(normPath, contentStr);
+          recordAutoCheckState(normPath, checkResult);
           if (checkResult) {
-            const keyPath = normalizeWorkspaceRelPath(normPath, env.workspaceRoot) || normPath;
-            autoChecksByFile.set(keyPath, checkResult.summary);
-            autoCheckErrorsByFile.set(keyPath, checkResult.hasError);
             return { ...res, autoCheck: checkResult.summary };
           }
           return res;
@@ -2336,6 +2501,22 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     });
     runtimeRef = acquired.runtime;
     criticDriverRef = acquired.criticDriver;
+    registerNativeAgentHooks(acquired.runtime, {
+      buildCompactionAnchor: ({ isRootCall }) => (isRootCall ? buildWorkspaceStateAnchor() : null),
+      onCompaction: () => resetLoopTracker(true),
+      returnResultGuard: (_args, { isRootCall }) => {
+        if (!isRootCall || autoCheckBlockingByFile.size === 0) return null;
+        if (lastGuardedVersion === deliverableWriteVersion) return null;
+        const targetFile =
+          latestWrittenDeliverable && autoCheckBlockingByFile.has(latestWrittenDeliverable)
+            ? latestWrittenDeliverable
+            : [...autoCheckBlockingByFile.keys()][0]!;
+        const reason = autoCheckBlockingByFile.get(targetFile);
+        if (!reason) return null;
+        lastGuardedVersion = deliverableWriteVersion;
+        return `Unresolved [auto-check] issue in ${targetFile} (${reason}); fix it before finishing or call return_result again if you verified it is intentional.`;
+      },
+    });
     registerContextHelperHooks(acquired.runtime, {
       resolveHandle: (key) => offloadedOutputs.get(key),
       onAskBatchCall: (ev) => {

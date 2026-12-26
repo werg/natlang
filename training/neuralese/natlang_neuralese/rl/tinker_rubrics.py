@@ -1048,11 +1048,12 @@ def compute_exoskeleton_leverage_bonus(
     *,
     passed: bool,
     timed_out: bool = False,
-    cap: float = 0.03,
+    cap: float = 0.04,
 ) -> float:
-    """Strictly pass-only bonus (capped at ``<= 0.04``, strictly dominated by pass) when a passing episode
-    genuinely leverages NatLang's differentiable exoskeleton: mounted domain helpers (``mounted_proc_calls``),
-    RLM fan-out primitives (``askBatch`` / ``spawnInspector``), or real between-call ``neuralese_exchanges``.
+    """Strictly pass-only bonus (default ``0.04``, capped at ``<= 0.04``, strictly dominated by pass) when a
+    passing episode genuinely leverages NatLang's differentiable exoskeleton: mounted domain helpers
+    (``mounted_proc_calls``), RLM primitives (``askBatch`` / ``spawnInspector`` / ``compressOutput`` /
+    ``iterateOn`` via ``rlm_primitive_calls``), or real between-call ``neuralese_exchanges``.
     NEVER rewards failed, timed-out, or looping episodes."""
     c = min(MAX_EXOSKELETON_LEVERAGE_CAP, max(0.0, float(cap or 0.0)))
     if c <= 0.0 or not passed or timed_out:
@@ -1062,7 +1063,7 @@ def compute_exoskeleton_leverage_bonus(
     score_frac = 0.0
     if signals.mounted_proc_calls > 0:
         score_frac += 0.50
-    if signals.ask_batch_calls > 0 or signals.spawn_inspector_calls > 0:
+    if signals.ask_batch_calls > 0 or signals.spawn_inspector_calls > 0 or signals.rlm_primitive_calls > 0:
         score_frac += 0.40
     if signals.neuralese_exchanges > 0:
         score_frac += 0.50
@@ -1267,7 +1268,7 @@ def apply_tinker_reward_shaping(
     gate_redundant_delegation: bool = True,
     budget_exhaustion_penalty: float = 0.10,
     contract_verify_bonus: float = 0.03,
-    exoskeleton_leverage_bonus: float = 0.03,
+    exoskeleton_leverage_bonus: float = 0.04,
     delegation_heavy_child_bonus: float = 0.03,
     heavy_long_context_chars: int = HEAVY_LONG_CONTEXT_CHARS,
     undelegated_bloat_tokens: int = UNDELEGATED_BLOAT_TOKENS,

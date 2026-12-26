@@ -62,6 +62,9 @@ type RawMsg = {
   role?: unknown;
   content?: unknown;
   name?: unknown;
+  tool_call_id?: unknown;
+  tool_calls?: readonly unknown[];
+  reasoning_content?: unknown;
 };
 
 function renderMessageContent(content: unknown): string {
@@ -154,14 +157,107 @@ function buildSystemPrompt(messages: readonly RawMsg[], tools: readonly unknown[
   return combined || undefined;
 }
 
-function formatMessageDeltaForText(messages: readonly RawMsg[]): string {
+function buildToolCallNameMap(messages: readonly RawMsg[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const m of messages) {
+    if (String(m?.role ?? '').toLowerCase() !== 'assistant') continue;
+    const rawCalls = m?.tool_calls;
+    if (!Array.isArray(rawCalls)) continue;
+    for (const tc of rawCalls) {
+      if (!tc || typeof tc !== 'object') continue;
+      const obj = tc as Record<string, unknown>;
+      const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+      const fn = (obj.function && typeof obj.function === 'object' ? obj.function : obj) as Record<string, unknown>;
+      const name = typeof fn.name === 'string' ? fn.name.trim() : '';
+      if (id && name) map.set(id, name);
+    }
+  }
+  return map;
+}
+
+function resolveToolName(msg: RawMsg, toolCallNames: ReadonlyMap<string, string>): string {
+  if (typeof msg?.name === 'string' && msg.name.trim()) return msg.name.trim();
+  if (typeof msg?.tool_call_id === 'string' && msg.tool_call_id.trim()) {
+    const mapped = toolCallNames.get(msg.tool_call_id.trim());
+    if (mapped) return mapped;
+  }
+  return 'tool';
+}
+
+function fingerprintMessage(m: RawMsg): string {
+  const role = String(m?.role ?? '').toLowerCase();
+  const content = renderMessageContent(m?.content);
+  const name = typeof m?.name === 'string' ? m.name.trim() : '';
+  const tcId = typeof m?.tool_call_id === 'string' ? m.tool_call_id.trim() : '';
+  let tcSig = '';
+  if (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0) {
+    try {
+      tcSig = JSON.stringify(m.tool_calls);
+    } catch {
+      tcSig = String(m.tool_calls.length);
+    }
+  }
+  return `${role}|${name}|${tcId}|${content}|${tcSig}`;
+}
+
+function assistantOutputSignature(text: string | undefined, rawCalls: readonly unknown[] | undefined): string {
+  const cleanText = (text ?? '').trim();
+  let callSig = '';
+  if (Array.isArray(rawCalls) && rawCalls.length > 0) {
+    try {
+      callSig = JSON.stringify(
+        rawCalls.map(item => {
+          const obj = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+          const fn = (obj.function && typeof obj.function === 'object' ? obj.function : obj) as Record<string, unknown>;
+          return { name: String(fn.name ?? ''), arguments: String(fn.arguments ?? '') };
+        }),
+      );
+    } catch {
+      callSig = String(rawCalls.length);
+    }
+  }
+  return `${cleanText}|${callSig}`;
+}
+
+function enrichMessagesForChunky(
+  messages: readonly RawMsg[],
+  toolCallNames: ReadonlyMap<string, string>,
+  opts: { tools?: readonly unknown[]; includeSystem?: boolean } = {},
+): Record<string, unknown>[] {
+  const includeSystem = opts.includeSystem !== false;
+  const toolHint = includeSystem && opts.tools ? formatToolsAddendum(opts.tools) : '';
+  const out: Record<string, unknown>[] = [];
+  let attachedToolHint = false;
+  for (const m of messages) {
+    const role = String(m?.role ?? 'user').toLowerCase();
+    if (role === 'system' && !includeSystem) continue;
+    const cloned: Record<string, unknown> = { ...(m as Record<string, unknown>), role };
+    if (role === 'system' && toolHint && !attachedToolHint) {
+      const base = renderMessageContent(m.content);
+      cloned.content = `${base}${toolHint}`.trim();
+      attachedToolHint = true;
+    } else if (role === 'tool') {
+      cloned.name = resolveToolName(m, toolCallNames);
+    }
+    out.push(cloned);
+  }
+  if (includeSystem && toolHint && !attachedToolHint) {
+    out.unshift({ role: 'system', content: toolHint.trim() });
+  }
+  return out;
+}
+
+function formatMessageDeltaForText(
+  messages: readonly RawMsg[],
+  toolCallNames: ReadonlyMap<string, string>,
+): string {
   return messages
     .map(m => {
       const role = String(m?.role ?? '').toLowerCase();
       const body = renderMessageContent(m.content).trim();
       if (!body) return '';
       if (role === 'tool') {
-        const name = typeof m.name === 'string' && m.name.trim() ? m.name.trim() : 'tool';
+        const name = resolveToolName(m, toolCallNames);
         return `[tool:${name}] ${body}`;
       }
       return body;
@@ -184,16 +280,25 @@ export function createChunkyDriver(options: ChunkyDriverOptions): ChunkyModelDri
     fetchImpl: 'fetchImpl' in options ? options.fetchImpl : undefined,
   });
   const bridge = options.bridge;
+  bridge?.setNativeDriverAttached?.(true);
   const localSessions = new Map<string, string>();
   const ownedSessions = new Set<string>();
-  const seenMessageCounts = new Map<string, number>();
+  const seenMessageFingerprints = new Map<string, string[]>();
   const systemPromptSent = new Set<string>();
+  const inFlightInvocations = new Map<string, number>();
+  const concurrentBranchInvocations = new Set<string>();
+  const dirtyAfterBranch = new Set<string>();
+  const lastEmittedAssistant = new Map<string, string>();
 
   const endInvocation = (invocationId: string): void => {
-    seenMessageCounts.delete(invocationId);
+    seenMessageFingerprints.delete(invocationId);
     systemPromptSent.delete(invocationId);
     localSessions.delete(invocationId);
     ownedSessions.delete(invocationId);
+    inFlightInvocations.delete(invocationId);
+    concurrentBranchInvocations.delete(invocationId);
+    dirtyAfterBranch.delete(invocationId);
+    lastEmittedAssistant.delete(invocationId);
   };
 
   const unsubscribeBridgeEnd = bridge?.addInvocationEndListener?.(endInvocation);
@@ -205,32 +310,57 @@ export function createChunkyDriver(options: ChunkyDriverOptions): ChunkyModelDri
     invocationId: string,
     systemPrompt: string | undefined,
     signal?: AbortSignal,
-  ): Promise<{ sessionId: string; createdWithSystemPrompt: boolean }> => {
+  ): Promise<{ sessionId: string; createdWithSystemPrompt: boolean; needsConversationReset: boolean }> => {
     const existing = getSessionId(invocationId);
     if (existing) {
+      const needsReset = Boolean(bridge?.consumeConversationReset?.(invocationId));
       return {
         sessionId: existing,
-        createdWithSystemPrompt: systemPromptSent.has(invocationId) || Boolean(bridge?.hasSystemPrompt?.(invocationId)),
+        createdWithSystemPrompt: !needsReset && (systemPromptSent.has(invocationId) || Boolean(bridge?.hasSystemPrompt?.(invocationId))),
+        needsConversationReset: needsReset,
       };
     }
+
+    // Separate KB inheritance from KV inheritance on child calls: if this invocation has a
+    // parent with an active Chunky session, fork parent's scoped KB with `inheritKv: false`
+    // and reset conversation state on Turn 1 so the child starts a clean conversation!
+    const parentCallId = bridge?.getParentCallId?.(invocationId);
+    const parentSessionId = parentCallId ? getSessionId(parentCallId) : undefined;
+    if (bridge && parentCallId && parentSessionId && bridge.shouldForkChildSessions()) {
+      const meta = bridge.getInvocationMeta?.(invocationId);
+      const sid = await bridge.forkChildSession(parentCallId, invocationId, {
+        taskId: meta?.taskId ?? invocationId,
+        ...(meta?.family ?? options.family ? { family: meta?.family ?? options.family } : {}),
+        inheritKv: false,
+      });
+      const needsReset = bridge.consumeConversationReset(invocationId);
+      return {
+        sessionId: sid,
+        createdWithSystemPrompt: false,
+        needsConversationReset: needsReset,
+      };
+    }
+
+    const meta = bridge?.getInvocationMeta?.(invocationId);
+    const effFamily = meta?.family ?? options.family;
     const createOpts = {
       ...(systemPrompt ? { systemPrompt } : {}),
       ...(options.kbId ? { kbId: options.kbId } : {}),
-      ...(options.family ? { family: options.family } : {}),
-      taskId: invocationId,
+      ...(effFamily ? { family: effFamily } : {}),
+      taskId: meta?.taskId ?? invocationId,
     };
     if (bridge) {
       const sid = await bridge.ensureSession(invocationId, createOpts);
       const hasSys = Boolean(bridge.hasSystemPrompt?.(invocationId));
       if (hasSys) systemPromptSent.add(invocationId);
-      return { sessionId: sid, createdWithSystemPrompt: hasSys };
+      return { sessionId: sid, createdWithSystemPrompt: hasSys, needsConversationReset: false };
     }
     const created = await client.createSession(createOpts, signal);
     localSessions.set(invocationId, created.session_id);
     ownedSessions.add(invocationId);
     const hasSys = Boolean(systemPrompt);
     if (hasSys) systemPromptSent.add(invocationId);
-    return { sessionId: created.session_id, createdWithSystemPrompt: hasSys };
+    return { sessionId: created.session_id, createdWithSystemPrompt: hasSys, needsConversationReset: false };
   };
 
   const forkSession = async (
@@ -254,87 +384,27 @@ export function createChunkyDriver(options: ChunkyDriverOptions): ChunkyModelDri
     return forked.session_id;
   };
 
-  const turnFn = async (
+  const buildBaseGenerateReq = (
     request: ModelTurnRequest,
-    signal?: AbortSignal,
-    _turnOptions?: ModelTurnOptions,
-  ): Promise<ModelTurn> => {
-    const invocationId = request.invocation_id ?? `chunky_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const messages = (Array.isArray(request.messages) ? request.messages : []) as RawMsg[];
-    const prevCount = seenMessageCounts.get(invocationId) ?? 0;
+    invocationId: string,
+    includeTensors: boolean,
+  ): ChunkyGenerateRequest => ({
+    ...(request.max_tokens !== null && request.max_tokens !== undefined ? { maxTokens: request.max_tokens } : {}),
+    ...(request.max_tokens === null && options.defaultMaxChunks !== undefined
+      ? { maxChunks: options.defaultMaxChunks }
+      : {}),
+    ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+    ...(request.top_p !== undefined ? { topP: request.top_p } : {}),
+    ...(options.jacobi !== undefined ? { jacobi: options.jacobi } : {}),
+    ...(options.jacobiLockProb !== undefined ? { jacobiLockProb: options.jacobiLockProb } : {}),
+    ...(options.selfCorrect !== undefined ? { selfCorrect: options.selfCorrect } : {}),
+    ...(includeTensors ? { returnTensors: true, compressToMegachunk: true } : {}),
+    taskId: invocationId,
+  });
 
-    const systemPrompt = !systemPromptSent.has(invocationId)
-      ? buildSystemPrompt(messages, request.tools)
-      : undefined;
-
-    const { sessionId, createdWithSystemPrompt } = await ensureSession(invocationId, systemPrompt, signal);
-    const needsInlineSystemPrompt = Boolean(systemPrompt) && !createdWithSystemPrompt && !systemPromptSent.has(invocationId);
-
-    // Never re-prefill the full conversation on retry (`messages.length <= prevCount`).
-    const deltaMessages = prevCount === 0
-      ? messages.filter(m => String(m?.role ?? '').toLowerCase() !== 'system')
-      : (messages.length > prevCount ? messages.slice(prevCount) : []);
-
-    const genReq: ChunkyGenerateRequest = {
-      ...(request.max_tokens !== null && request.max_tokens !== undefined ? { maxTokens: request.max_tokens } : {}),
-      ...(request.max_tokens === null && options.defaultMaxChunks !== undefined
-        ? { maxChunks: options.defaultMaxChunks }
-        : {}),
-      ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
-      ...(request.top_p !== undefined ? { topP: request.top_p } : {}),
-      ...(options.jacobi !== undefined ? { jacobi: options.jacobi } : {}),
-      ...(options.jacobiLockProb !== undefined ? { jacobiLockProb: options.jacobiLockProb } : {}),
-      ...(options.selfCorrect !== undefined ? { selfCorrect: options.selfCorrect } : {}),
-      ...(options.returnTensors ? { returnTensors: true, compressToMegachunk: true } : {}),
-      taskId: invocationId,
-    };
-
-    const nonAssistantDelta = deltaMessages.filter(m => {
-      const role = String(m?.role ?? '').toLowerCase();
-      return role !== 'assistant' && role !== 'system';
-    });
-    const lastObs = nonAssistantDelta.at(-1);
-    const lastRole = String(lastObs?.role ?? '').toLowerCase();
-    const onlyToolDelta = nonAssistantDelta.length > 0
-      && nonAssistantDelta.every(m => String(m?.role ?? '').toLowerCase() === 'tool');
-
-    if (onlyToolDelta && !needsInlineSystemPrompt) {
-      const toolItems = nonAssistantDelta.map(m => ({
-        toolName: typeof m?.name === 'string' && m.name.trim() ? m.name.trim() : 'tool',
-        content: renderMessageContent(m.content),
-      }));
-      if (toolItems.length === 1) {
-        genReq.toolResponse = toolItems[0]!.content;
-        genReq.toolName = toolItems[0]!.toolName;
-      } else {
-        genReq.toolResponses = toolItems;
-      }
-    } else {
-      const bodyText = nonAssistantDelta.length > 0 ? formatMessageDeltaForText(nonAssistantDelta) : '';
-      const combinedUserText = needsInlineSystemPrompt
-        ? (bodyText ? `${systemPrompt}\n\n${bodyText}` : systemPrompt!)
-        : bodyText;
-      if (combinedUserText) {
-        genReq.userText = combinedUserText;
-      } else if (lastRole === 'tool' && lastObs) {
-        genReq.toolResponse = renderMessageContent(lastObs.content);
-        genReq.toolName = typeof lastObs.name === 'string' && lastObs.name.trim() ? lastObs.name.trim() : 'tool';
-      }
-    }
-
-    const response: ChunkyGenerateResponse = await client.generate(sessionId, genReq, signal);
-    if (needsInlineSystemPrompt || createdWithSystemPrompt) {
-      systemPromptSent.add(invocationId);
-    }
-    // Track exact consumed message count so retries (`messages.length <= prevCount`) never re-prefill.
-    seenMessageCounts.set(invocationId, Math.max(prevCount, messages.length));
-
-    if (response.encoded_megachunk && bridge && request.invocation_id) {
-      bridge.registerChildEncodedMegachunk(request.invocation_id, response.encoded_megachunk);
-    }
-
+  const buildModelTurn = (sessionId: string, response: ChunkyGenerateResponse): ModelTurn => {
     const calls = parseToolCalls(response.tool_calls);
-    const turn: ModelTurn = {
+    return {
       ...(response.text ? { text: response.text } : {}),
       ...(response.reasoning_content ? { reasoning: response.reasoning_content } : {}),
       ...(calls ? { calls, raw_calls: response.tool_calls } : {}),
@@ -351,52 +421,310 @@ export function createChunkyDriver(options: ChunkyDriverOptions): ChunkyModelDri
       },
       raw_response: response as unknown as Record<string, unknown>,
     };
-    return turn;
+  };
+
+  /**
+   * Execute an isolated one-shot turn on a temporary forked/fresh session (always deleted in
+   * `finally`) so `decision_reasoning` samples and concurrent `branchSearch` candidates NEVER
+   * mutate the shared stateful session or its message watermarks.
+   */
+  const runIsolatedTurn = async (
+    invocationId: string,
+    messages: readonly RawMsg[],
+    toolCallNames: ReadonlyMap<string, string>,
+    request: ModelTurnRequest,
+    signal?: AbortSignal,
+  ): Promise<ModelTurn> => {
+    const baseSessionId = getSessionId(invocationId)
+      ?? (bridge?.getParentCallId?.(invocationId) ? getSessionId(bridge.getParentCallId(invocationId)!) : undefined);
+    const meta = bridge?.getInvocationMeta?.(invocationId);
+    const effFamily = meta?.family ?? options.family;
+    let tempSessionId: string;
+    let forked = false;
+    if (baseSessionId) {
+      const forkedRes = await client.forkSession(
+        baseSessionId,
+        {
+          taskId: meta?.taskId ?? invocationId,
+          ...(effFamily ? { family: effFamily } : {}),
+          inheritKv: false,
+        },
+        signal,
+      );
+      tempSessionId = forkedRes.session_id;
+      forked = true;
+    } else {
+      const created = await client.createSession(
+        {
+          ...(options.kbId ? { kbId: options.kbId } : {}),
+          ...(effFamily ? { family: effFamily } : {}),
+          taskId: meta?.taskId ?? invocationId,
+        },
+        signal,
+      );
+      tempSessionId = created.session_id;
+    }
+    try {
+      const fullMessages = enrichMessagesForChunky(messages, toolCallNames, {
+        tools: request.tools,
+        includeSystem: true,
+      });
+      const genReq: ChunkyGenerateRequest = {
+        ...buildBaseGenerateReq(request, invocationId, false),
+        ...(forked ? { resetConversation: true } : {}),
+        ...(fullMessages.length > 0 ? { messages: fullMessages } : {}),
+      };
+      const response = await client.generate(tempSessionId, genReq, signal);
+      return buildModelTurn(tempSessionId, response);
+    } finally {
+      await client.deleteSession(tempSessionId).catch(() => undefined);
+    }
+  };
+
+  const turnFn = async (
+    request: ModelTurnRequest,
+    signal?: AbortSignal,
+    _turnOptions?: ModelTurnOptions,
+  ): Promise<ModelTurn> => {
+    const invocationId = request.invocation_id ?? `chunky_turn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const messages = (Array.isArray(request.messages) ? request.messages : []) as RawMsg[];
+    const toolCallNames = buildToolCallNameMap(messages);
+
+    // 1. Always isolate `decision_reasoning` rollouts and concurrent `branchSearch` candidates
+    // onto temporary forked/stateless sessions so parallel samples never corrupt shared state.
+    if (request.decision_reasoning) {
+      return runIsolatedTurn(invocationId, messages, toolCallNames, request, signal);
+    }
+    const activeCount = inFlightInvocations.get(invocationId) ?? 0;
+    if (activeCount > 0) {
+      concurrentBranchInvocations.add(invocationId);
+      return runIsolatedTurn(invocationId, messages, toolCallNames, request, signal);
+    }
+
+    inFlightInvocations.set(invocationId, activeCount + 1);
+    try {
+      const prevPrints = seenMessageFingerprints.get(invocationId) ?? [];
+      const curPrints = messages.map(fingerprintMessage);
+      const isFirstTurn = prevPrints.length === 0;
+
+      // Check whether the previous turn had concurrent branchSearch candidates and a different
+      // branch was chosen as the winner; if so, resync the shared session cleanly via reset.
+      let forceConversationReset = false;
+      if (!isFirstTurn && dirtyAfterBranch.delete(invocationId)) {
+        const prevSig = lastEmittedAssistant.get(invocationId);
+        const newAssistants = messages
+          .slice(prevPrints.length)
+          .filter(m => String(m?.role ?? '').toLowerCase() === 'assistant');
+        const chosenAsst = newAssistants[0];
+        if (prevSig !== undefined && chosenAsst) {
+          const chosenSig = assistantOutputSignature(
+            renderMessageContent(chosenAsst.content),
+            chosenAsst.tool_calls,
+          );
+          if (chosenSig !== prevSig) {
+            forceConversationReset = true;
+          }
+        }
+      }
+
+      // Multi-role Turn 1 opening (e.g. NatLang `[system, user, synthetic assistant scope_0, tool scope_0]`):
+      // pack via structured `messages` on `generate` (with `add_bos=True`) instead of flattening into user_text.
+      const hasMultiRoleOpening = isFirstTurn && messages.some(m => {
+        const r = String(m?.role ?? '').toLowerCase();
+        return r === 'assistant' || r === 'tool';
+      });
+
+      const systemPrompt = !systemPromptSent.has(invocationId)
+        ? buildSystemPrompt(messages, request.tools)
+        : undefined;
+
+      // When sending structured multi-role opening messages, defer systemPrompt into `messages`
+      // so `engine.generate_session` packs `[system, user, assistant(scope_0), tool(scope_0)]` together.
+      const { sessionId, createdWithSystemPrompt, needsConversationReset } = await ensureSession(
+        invocationId,
+        hasMultiRoleOpening ? undefined : systemPrompt,
+        signal,
+      );
+      const resetConversation = forceConversationReset || needsConversationReset;
+      const needsInlineSystemPrompt = Boolean(systemPrompt)
+        && !createdWithSystemPrompt
+        && !systemPromptSent.has(invocationId)
+        && !resetConversation;
+
+      const genReq: ChunkyGenerateRequest = buildBaseGenerateReq(
+        request,
+        invocationId,
+        Boolean(options.returnTensors),
+      );
+
+      if (resetConversation || (hasMultiRoleOpening && !createdWithSystemPrompt)) {
+        if (resetConversation) genReq.resetConversation = true;
+        const fullMessages = enrichMessagesForChunky(messages, toolCallNames, {
+          tools: request.tools,
+          includeSystem: true,
+        });
+        if (fullMessages.length > 0) {
+          genReq.messages = fullMessages;
+        }
+      } else if (hasMultiRoleOpening && createdWithSystemPrompt) {
+        const nonSysMessages = enrichMessagesForChunky(messages, toolCallNames, {
+          includeSystem: false,
+        });
+        if (nonSysMessages.length > 0) {
+          genReq.messages = nonSysMessages;
+        }
+      } else {
+        // Compute delta messages safely, handling exact retries, normal appends, AND
+        // history compaction / prefix divergence (`compact_history` shrink or rewrite).
+        let commonPrefix = 0;
+        while (
+          commonPrefix < prevPrints.length
+          && commonPrefix < curPrints.length
+          && prevPrints[commonPrefix] === curPrints[commonPrefix]
+        ) {
+          commonPrefix += 1;
+        }
+
+        let deltaMessages: RawMsg[] = [];
+        let rewoundFullHistory = false;
+        if (isFirstTurn) {
+          deltaMessages = messages.filter(m => String(m?.role ?? '').toLowerCase() !== 'system');
+        } else if (commonPrefix === prevPrints.length) {
+          // Exact retry (`curPrints.length === prevPrints.length`) -> `deltaMessages = []`!
+          // Normal append (`curPrints.length > prevPrints.length`) -> new suffix!
+          deltaMessages = curPrints.length > prevPrints.length ? messages.slice(prevPrints.length) : [];
+        } else {
+          // Message list shrunk or prefix diverged (e.g. `compact_history` replaced older turns).
+          const prevSet = new Set(prevPrints);
+          // Case A: trailing unseen tool response(s) following an assistant turn (in-turn tool reply after compaction).
+          let toolStart = messages.length;
+          while (
+            toolStart > 0
+            && String(messages[toolStart - 1]?.role ?? '').toLowerCase() === 'tool'
+            && !prevSet.has(curPrints[toolStart - 1]!)
+          ) {
+            toolStart -= 1;
+          }
+          if (
+            toolStart < messages.length
+            && toolStart > 0
+            && String(messages[toolStart - 1]?.role ?? '').toLowerCase() === 'assistant'
+          ) {
+            deltaMessages = messages.slice(toolStart);
+          } else {
+            // Case B: advance all trailing messages after the rightmost previously-seen message.
+            let lastSeenIdx = commonPrefix - 1;
+            for (let i = messages.length - 1; i >= commonPrefix; i -= 1) {
+              if (prevSet.has(curPrints[i]!)) {
+                lastSeenIdx = i;
+                break;
+              }
+            }
+            deltaMessages = messages.slice(lastSeenIdx + 1).filter(
+              m => String(m?.role ?? '').toLowerCase() !== 'system',
+            );
+            if (deltaMessages.length === 0) {
+              // Full rewind where all remaining messages existed earlier -> cleanly resync session.
+              rewoundFullHistory = true;
+            }
+          }
+        }
+
+        if (rewoundFullHistory) {
+          genReq.resetConversation = true;
+          const fullMessages = enrichMessagesForChunky(messages, toolCallNames, {
+            tools: request.tools,
+            includeSystem: true,
+          });
+          if (fullMessages.length > 0) genReq.messages = fullMessages;
+        } else {
+          const nonAssistantDelta = deltaMessages.filter(m => {
+            const role = String(m?.role ?? '').toLowerCase();
+            return role !== 'assistant' && role !== 'system';
+          });
+          const hasMixedRoles = nonAssistantDelta.some(m => String(m?.role ?? '').toLowerCase() === 'tool')
+            && nonAssistantDelta.some(m => String(m?.role ?? '').toLowerCase() !== 'tool');
+          const onlyToolDelta = nonAssistantDelta.length > 0
+            && nonAssistantDelta.every(m => String(m?.role ?? '').toLowerCase() === 'tool');
+
+          if (onlyToolDelta && !needsInlineSystemPrompt) {
+            const toolItems = nonAssistantDelta.map(m => ({
+              toolName: resolveToolName(m, toolCallNames),
+              content: renderMessageContent(m.content),
+            }));
+            if (toolItems.length === 1) {
+              genReq.toolResponse = toolItems[0]!.content;
+              genReq.toolName = toolItems[0]!.toolName;
+            } else {
+              genReq.toolResponses = toolItems;
+            }
+          } else if (hasMixedRoles && !needsInlineSystemPrompt) {
+            genReq.messages = enrichMessagesForChunky(deltaMessages, toolCallNames, {
+              includeSystem: false,
+            });
+          } else {
+            const bodyText = nonAssistantDelta.length > 0
+              ? formatMessageDeltaForText(nonAssistantDelta, toolCallNames)
+              : '';
+            const combinedUserText = needsInlineSystemPrompt
+              ? (bodyText ? `${systemPrompt}\n\n${bodyText}` : systemPrompt!)
+              : bodyText;
+            if (combinedUserText) {
+              genReq.userText = combinedUserText;
+            } else {
+              const lastObs = nonAssistantDelta.at(-1);
+              if (lastObs && String(lastObs.role ?? '').toLowerCase() === 'tool') {
+                genReq.toolResponse = renderMessageContent(lastObs.content);
+                genReq.toolName = resolveToolName(lastObs, toolCallNames);
+              }
+            }
+          }
+        }
+      }
+
+      const response: ChunkyGenerateResponse = await client.generate(sessionId, genReq, signal);
+      if (needsInlineSystemPrompt || createdWithSystemPrompt || resetConversation || hasMultiRoleOpening) {
+        systemPromptSent.add(invocationId);
+      }
+      // Track exact current message fingerprints (never `Math.max(prev, len)`) so post-compaction
+      // turns advance cleanly from the compacted length while exact retries still skip re-prefill.
+      seenMessageFingerprints.set(invocationId, curPrints);
+      lastEmittedAssistant.set(invocationId, assistantOutputSignature(response.text, response.tool_calls));
+      if (concurrentBranchInvocations.delete(invocationId)) {
+        dirtyAfterBranch.add(invocationId);
+      }
+
+      if (response.encoded_megachunk && bridge && request.invocation_id) {
+        bridge.registerChildEncodedMegachunk(request.invocation_id, response.encoded_megachunk);
+      }
+
+      return buildModelTurn(sessionId, response);
+    } finally {
+      const rem = (inFlightInvocations.get(invocationId) ?? 1) - 1;
+      if (rem <= 0) inFlightInvocations.delete(invocationId);
+      else inFlightInvocations.set(invocationId, rem);
+    }
   };
 
   const decide = async (request: DecisionRequest, signal?: AbortSignal): Promise<DecisionScores> => {
     const invocationId = request.invocation_id;
     const existingSession = invocationId ? getSessionId(invocationId) : undefined;
-    const scoreReq = (() => {
-      if (existingSession) {
-        const reqMsgs = (Array.isArray(request.messages) ? request.messages : []) as RawMsg[];
-        const prevCount = invocationId ? (seenMessageCounts.get(invocationId) ?? 0) : 0;
-        const hasSys = invocationId
-          ? (systemPromptSent.has(invocationId) || Boolean(bridge?.hasSystemPrompt?.(invocationId)))
-          : false;
-        const deltaMsgs = prevCount === 0
-          ? reqMsgs.filter(m => {
-              const role = String(m?.role ?? '').toLowerCase();
-              return role !== 'assistant' && (!hasSys || role !== 'system');
-            })
-          : (reqMsgs.length > prevCount
-              ? reqMsgs.slice(prevCount).filter(m => {
-                  const role = String(m?.role ?? '').toLowerCase();
-                  return role !== 'assistant' && role !== 'system';
-                })
-              : []);
-        const deltaUserText = formatMessageDeltaForText(deltaMsgs);
-        return {
-          options: request.options,
-          sessionId: existingSession,
-          ...(deltaUserText ? { userText: deltaUserText } : {}),
-          ...(request.reasoning !== undefined ? { reasoning: request.reasoning } : {}),
-          ...(request.open_reply !== undefined ? { openReply: request.open_reply } : {}),
-          ...(options.kbId ? { kbId: options.kbId } : {}),
-          ...(options.family ? { family: options.family } : {}),
-          ...(invocationId ? { taskId: invocationId } : {}),
-        };
-      }
-      return {
-        options: request.options,
-        messages: request.messages,
-        ...(request.reasoning !== undefined ? { reasoning: request.reasoning } : {}),
-        ...(request.open_reply !== undefined ? { openReply: request.open_reply } : {}),
-        ...(options.kbId ? { kbId: options.kbId } : {}),
-        ...(options.family ? { family: options.family } : {}),
-        ...(invocationId ? { taskId: invocationId } : {}),
-      };
-    })();
+    const reqMsgs = (Array.isArray(request.messages) ? request.messages : []) as RawMsg[];
+    const toolCallNames = buildToolCallNameMap(reqMsgs);
+    const enrichedMessages = enrichMessagesForChunky(reqMsgs, toolCallNames, { includeSystem: true });
+    // Always pass stateless enriched `messages` alongside optional `sessionId` (for KB scope)
+    // so concurrent `decide()` / `decision_reasoning` samples never mutate or collide on the
+    // shared stateful conversation state.
+    const scoreReq = {
+      options: request.options,
+      messages: enrichedMessages,
+      ...(existingSession ? { sessionId: existingSession } : {}),
+      ...(request.reasoning !== undefined ? { reasoning: request.reasoning } : {}),
+      ...(request.open_reply !== undefined ? { openReply: request.open_reply } : {}),
+      ...(options.kbId ? { kbId: options.kbId } : {}),
+      ...(options.family ? { family: options.family } : {}),
+      ...(invocationId ? { taskId: invocationId } : {}),
+    };
     const res = await client.scoreOptions(scoreReq, signal);
     return {
       log_probs: res.log_probs,
@@ -412,8 +740,12 @@ export function createChunkyDriver(options: ChunkyDriverOptions): ChunkyModelDri
     localSessions.clear();
     const owned = new Set(ownedSessions);
     ownedSessions.clear();
-    seenMessageCounts.clear();
+    seenMessageFingerprints.clear();
     systemPromptSent.clear();
+    inFlightInvocations.clear();
+    concurrentBranchInvocations.clear();
+    dirtyAfterBranch.clear();
+    lastEmittedAssistant.clear();
     await Promise.allSettled(
       entries
         .filter(([invId]) => owned.has(invId))

@@ -324,12 +324,12 @@ def _extract_candidate_identifiers(record: Mapping[str, Any]) -> tuple[list[str]
     if isinstance(record.get('prompt'), str):
         prompt_text = record['prompt']
     if not prompt_text:
-        for turn_list_key in ('turns', 'verified_retry_turns'):
+        for turn_list_key in ('turns', 'trajectory', 'verified_retry_turns'):
             tlist = record.get(turn_list_key)
             if isinstance(tlist, list) and tlist:
                 t0 = tlist[0]
                 if isinstance(t0, Mapping):
-                    msgs = t0.get('messages') or t0.get('prompt') or ()
+                    msgs = t0.get('messages') or t0.get('prompt') or t0.get('context') or ()
                     if isinstance(msgs, list):
                         for m in msgs:
                             if isinstance(m, Mapping) and str(m.get('role') or '') == 'user':
@@ -457,22 +457,40 @@ def _discover_inputs(
         if not rd.is_dir():
             continue
         label = rd.name
+        found_converted_rollouts = False
         for rel, kind in _DISCOVERED_RUN_FILES:
             base = rd / rel
+            matched_this_rel = False
             # Also include rotated gzip shards (e.g. recorded-rollouts.part-001.jsonl.gz) before active file.
-            for part in sorted(base.parent.glob(f'{base.stem}.part-*.jsonl.gz')):
-                if part.is_file():
-                    rp = part.resolve()
-                    if rp not in seen:
-                        seen.add(rp)
-                        found.append((rp, kind, label))
+            if base.parent.is_dir():
+                for part in sorted(base.parent.glob(f'{base.stem}.part-*.jsonl.gz')):
+                    if part.is_file():
+                        rp = part.resolve()
+                        if rp not in seen:
+                            seen.add(rp)
+                            found.append((rp, kind, label))
+                        matched_this_rel = True
             for cand in (base, Path(f'{base}.gz'), Path(f'{base}.zst')):
                 if cand.is_file():
                     rc = cand.resolve()
                     if rc not in seen:
                         seen.add(rc)
                         found.append((rc, kind, label))
+                    matched_this_rel = True
                     break
+            if matched_this_rel and rel == 'converted/executor_rollouts.jsonl':
+                found_converted_rollouts = True
+        # Fall back to raw exports/executor_trajectories.jsonl when converted/ is absent (e.g. live unconverted slices).
+        if not found_converted_rollouts:
+            for raw_rel in ('exports/executor_trajectories.jsonl', 'executor_trajectories.jsonl'):
+                base = rd / raw_rel
+                for cand in (base, Path(f'{base}.gz'), Path(f'{base}.zst')):
+                    if cand.is_file():
+                        rc = cand.resolve()
+                        if rc not in seen:
+                            seen.add(rc)
+                            found.append((rc, 'raw_evolve_trajectory', label))
+                        break
     for raw_in in input_jsonls:
         p = Path(raw_in).resolve()
         if not p.is_file():
@@ -543,6 +561,92 @@ def _turn_is_broken(
             if tool_replies and tsd._turn_triggered_syntax_or_check_error(tool_replies):
                 return True
     return False
+
+
+def _normalize_raw_evolve_target(raw_asst: Any) -> dict[str, Any] | None:
+    """Normalize raw evolve ``assistant`` dict (with ``calls`` / ``reasoning`` / ``content``) to OpenAI assistant dict."""
+    if raw_asst is None:
+        return None
+    if isinstance(raw_asst, str):
+        return {'role': 'assistant', 'content': raw_asst} if raw_asst.strip() else None
+    if not isinstance(raw_asst, Mapping):
+        return None
+    out: dict[str, Any] = {'role': 'assistant'}
+    content = raw_asst.get('content')
+    out['content'] = content if isinstance(content, str) else (json.dumps(content, ensure_ascii=False) if content is not None else '')
+    reasoning = raw_asst.get('reasoning_content') or raw_asst.get('reasoning')
+    if isinstance(reasoning, str) and reasoning.strip():
+        out['reasoning_content'] = reasoning
+    if isinstance(raw_asst.get('tool_calls'), list) and raw_asst['tool_calls']:
+        out['tool_calls'] = copy.deepcopy(list(raw_asst['tool_calls']))
+    elif isinstance(raw_asst.get('calls'), list) and raw_asst['calls']:
+        tool_calls: list[dict[str, Any]] = []
+        for ci, call in enumerate(raw_asst['calls']):
+            if isinstance(call, Mapping):
+                fname = str(call.get('tool') or call.get('name') or call.get('source_tool') or '').strip()
+                fargs = call.get('arguments')
+                if not isinstance(fargs, str):
+                    fargs = json.dumps(fargs if fargs is not None else {}, ensure_ascii=False)
+                if fname:
+                    tool_calls.append({
+                        'id': str(call.get('id') or f'call_{ci}'),
+                        'type': 'function',
+                        'function': {'name': fname, 'arguments': fargs},
+                    })
+            elif isinstance(call, (list, tuple)) and len(call) >= 1:
+                fname = str(call[0] or '').strip()
+                fargs = call[1] if len(call) > 1 else {}
+                if not isinstance(fargs, str):
+                    fargs = json.dumps(fargs if fargs is not None else {}, ensure_ascii=False)
+                if fname:
+                    tool_calls.append({
+                        'id': f'call_{ci}',
+                        'type': 'function',
+                        'function': {'name': fname, 'arguments': fargs},
+                    })
+        if tool_calls:
+            out['tool_calls'] = tool_calls
+    if not str(out.get('content') or '').strip() and not out.get('tool_calls'):
+        return None
+    return out
+
+
+def _normalize_raw_evolve_turns(rec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract/normalize turns from either converted ``turns`` lists or raw ``exports/executor_trajectories.jsonl`` ``trajectory`` lists."""
+    raw_turns = rec.get('turns')
+    if isinstance(raw_turns, list) and raw_turns:
+        return [dict(t) for t in raw_turns if isinstance(t, Mapping)]
+    raw_traj = rec.get('trajectory')
+    if not isinstance(raw_traj, list) or not raw_traj:
+        return []
+    normalized: list[dict[str, Any]] = []
+    for idx, t in enumerate(raw_traj):
+        if not isinstance(t, Mapping):
+            continue
+        msgs = t.get('messages') or t.get('prompt') or t.get('context')
+        if not isinstance(msgs, list) or not msgs:
+            continue
+        raw_asst = t.get('target') or t.get('assistant_message') or t.get('assistant')
+        tgt = _normalize_raw_evolve_target(raw_asst)
+        if tgt is None and isinstance(t.get('model_response'), Mapping):
+            tgt = _normalize_raw_evolve_target(t['model_response'])
+        if tgt is None:
+            continue
+        tools = t.get('tools') if isinstance(t.get('tools'), list) else (
+            t.get('tools_offered') if isinstance(t.get('tools_offered'), list) else None
+        )
+        normalized.append({
+            'turn_index': int(t.get('turn_index', idx)),
+            'invocation_id': str(t.get('invocation_id') or 'root'),
+            'invocation_role': str(t.get('invocation_role') or 'root'),
+            'phase': t.get('phase'),
+            'messages': list(msgs),
+            'tools': list(tools) if tools is not None else None,
+            'target': tgt,
+            'truncated': bool(t.get('truncated')),
+            'is_decision_score': bool(t.get('is_decision_score')),
+        })
+    return normalized
 
 
 def _sanitize_episode_turns(
@@ -756,8 +860,8 @@ def harvest_tinker_evolve_episodes(
                 stats['dropped_low_reward'] += 1
                 continue
 
-            raw_turns = rec.get('turns')
-            if not isinstance(raw_turns, list) or not raw_turns:
+            raw_turns = _normalize_raw_evolve_turns(rec)
+            if not raw_turns:
                 stats['dropped_empty'] += 1
                 continue
             sanitized, t_counts = _sanitize_episode_turns(

@@ -92,6 +92,7 @@ test('runLivingEvolutionStep credit-assigns applied KB records and consolidateDo
 
     const makeTask = (id, pass) => ({
       id,
+      sourceGroup: `grp-${id}`,
       domain: 'software-engineering',
       split: 'train',
       prompt: `Fix python task ${id}`,

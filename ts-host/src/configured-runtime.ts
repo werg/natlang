@@ -448,7 +448,11 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       if (compilerEndpointBase && compilerFetch && !compilerSharesModel) await checkRelease(compilerEndpointBase, compilerFetch);
     }
     const rawDriver: ModelDriver = chunkyDriver ?? sessionDriver(session!);
+    const isRawChunkyNative = Boolean((rawDriver as { chunkyNative?: boolean }).chunkyNative === true);
     const driver = configuration.wrapDriver ? configuration.wrapDriver(rawDriver) : rawDriver;
+    if (isRawChunkyNative && (driver as { chunkyNative?: boolean }).chunkyNative !== true) {
+      Object.assign(driver, { chunkyNative: true as const });
+    }
     const student = await runtimeModel(choice, driver);
     const publishedOnly = environment.NATLANG_PREPUBLISHED_WEIGHTS === '1';
     const promptStates = environment.NATLANG_NEURALESE_PROMPT_STATES;

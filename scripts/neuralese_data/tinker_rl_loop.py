@@ -114,9 +114,9 @@ DEFAULT_EVOLVE_DOMAIN = 'domains/software-engineering'
 DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
 DEFAULT_EVOLVE_MAX_SECONDS = 240
 DEFAULT_EVOLVE_MAX_EPOCHS = 1
-DEFAULT_OPSD_MAX_DATUMS_PER_STEP = 4
+DEFAULT_OPSD_MAX_DATUMS_PER_STEP = 8
 DEFAULT_OPSD_ACTION_WEIGHT = 0.12
-DEFAULT_OPSD_MAX_EPISODE_TURNS = 16
+DEFAULT_OPSD_MAX_EPISODE_TURNS = 32
 DEFAULT_OPSD_MAX_DATUMS_PER_TWIN = 2
 DEFAULT_KL_COEF = 0.02
 DEFAULT_KL_LOG_RATIO_CLIP = 5.0
@@ -3454,6 +3454,134 @@ class HindsightHintBank:
                 self.by_family[str(fam)] = kept
 
 
+_MICRO_FAMILY_PARENT_PREFIXES = (
+    'bigcodebench_nonhard',
+    'bigcodebench_hard',
+    'bigcodebench',
+    'bird_sqlite',
+    'bird_sql',
+    'real_repo',
+    'aider_polyglot',
+    'polyglot',
+    'terminal_bench',
+    'oolong',
+    'contractnli',
+    'scifact',
+)
+_TRAILING_ID_SUFFIX_RE = re.compile(r'[-_]\d+$')
+_DIAGNOSTIC_ERROR_LINE_RE = re.compile(
+    r'(?:AssertionError|SyntaxError|TypeError|ValueError|KeyError|AttributeError|ImportError|'
+    r'ModuleNotFoundError|NameError|RuntimeError|IndexError|ZeroDivisionError|'
+    r'sqlite3\.\w*Error|OperationalError|Traceback|FAILED|ERROR:|exit code [1-9])',
+    re.IGNORECASE,
+)
+
+
+def _canonical_parent_family(family: str) -> str:
+    """Map micro-families (e.g. ``bigcodebench_nonhard:task_42``, ``bird_sqlite:california``) to parent prefix."""
+    raw = str(family or '').strip()
+    if not raw:
+        return 'unknown'
+    low = raw.lower()
+    for prefix in _MICRO_FAMILY_PARENT_PREFIXES:
+        if low == prefix or low.startswith((f'{prefix}:', f'{prefix}_', f'{prefix}-', f'{prefix}/')):
+            return prefix
+    for sep in (':', '/'):
+        if sep in raw:
+            head = raw.split(sep, 1)[0].strip()
+            if head:
+                return head
+    stripped = _TRAILING_ID_SUFFIX_RE.sub('', raw).strip('_-')
+    return stripped or raw
+
+
+def _synthesize_group_diagnostic_hints(
+    episodes: Sequence[Mapping[str, Any]],
+    *,
+    max_hints: int = 2,
+) -> list[dict[str, Any]]:
+    """Synthesize sanitized, strictly answer-withheld verifier-diagnostic hints from 0-pass group attempts."""
+    diagnostics: list[str] = []
+    seen: set[str] = set()
+
+    def _add_diag(text: str) -> None:
+        clean = re.sub(r'\s+', ' ', str(text or '')).strip()
+        if not clean:
+            return
+        # Never embed long raw code/answer dumps; keep concise procedural error diagnostics only.
+        clean = clean[:240]
+        sig = clean.lower()[:96]
+        if sig in seen:
+            return
+        seen.add(sig)
+        diagnostics.append(clean)
+
+    for ep in episodes:
+        if bool(ep.get('passed')):
+            continue
+        outcome = str(ep.get('outcome') or '').strip()
+        vs = ep.get('verifier_summary') or ep.get('verifierSummary')
+        if isinstance(vs, Mapping):
+            for k in ('summary', 'error', 'reason', 'message', 'failure'):
+                if vs.get(k):
+                    _add_diag(f'Prior attempt failed verifier check ({outcome or "failure"}): {vs[k]}')
+                    break
+        elif isinstance(vs, str) and vs.strip():
+            _add_diag(f'Prior attempt failed verifier check ({outcome or "failure"}): {vs}')
+
+        # Inspect trailing tool/error messages from the attempt's turns for concrete runtime/assertion errors.
+        turns = ep.get('turns')
+        if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)):
+            for t in reversed(turns):
+                if not isinstance(t, Mapping):
+                    continue
+                msgs = t.get('messages') or t.get('context') or ()
+                if not isinstance(msgs, list):
+                    continue
+                for m in reversed(msgs):
+                    if not isinstance(m, Mapping) or str(m.get('role') or '').lower() != 'tool':
+                        continue
+                    content = str(m.get('content') or '')
+                    for line in reversed(content.splitlines()):
+                        ls = line.strip()
+                        if ls and _DIAGNOSTIC_ERROR_LINE_RE.search(ls):
+                            _add_diag(f'Avoid repeating prior tool/test error: {ls}')
+                            break
+                    if len(diagnostics) >= max_hints:
+                        break
+                if len(diagnostics) >= max_hints:
+                    break
+
+        if len(diagnostics) < max_hints:
+            if outcome in ('timeout', 'timed_out', 'budget_exhaustion', 'high_turn_context_rot'):
+                _add_diag(
+                    f'Prior attempt ended in {outcome}; work concisely, avoid redundant loops, '
+                    'and run one targeted verification check before returning.'
+                )
+            elif int(ep.get('repeated_actions') or 0) >= 2:
+                _add_diag(
+                    'Prior attempt repeated failing actions; diagnose the root error from tool output '
+                    'and change strategy before editing again.'
+                )
+        if len(diagnostics) >= max_hints:
+            break
+
+    if not diagnostics and episodes:
+        _add_diag(
+            'All prior attempts failed verification; inspect exact specification edge cases, '
+            'verify outputs directly before returning, and avoid repeating failed approaches.'
+        )
+
+    return [
+        {
+            'hint_text': d,
+            'answers_withheld': True,
+            'source': 'group_verifier_diagnostic',
+        }
+        for d in diagnostics[:max_hints]
+    ]
+
+
 class WeaknessReplayTracker:
     """Online tracker of failing task families & weakness modes (reusing ``build_targeted_weakness_replay.py``).
 
@@ -3584,13 +3712,14 @@ class WeaknessReplayTracker:
         fail_rate: float,
         attempts: int,
         *,
-        min_saturated_attempts: int = 4,
+        min_saturated_attempts: int = 12,
     ) -> float:
         """Score a family by Bernoulli GRPO learning-frontier variance ``4 * p * (1 - p)``.
 
         Peaks at ``fail_rate == 0.5`` (high across ``[0.25, 0.75]``), zeroes solved ``>90%``-pass
-        families, and sharply downweights saturated ``<10%``-pass families once ``attempts >= 4``
-        so replay focuses compute on spread-producing frontier families rather than hammering 0%-pass pools.
+        families, and sharply downweights saturated ``<10%``-pass families once
+        ``attempts >= min_saturated_attempts`` (default 12) so a single failed 4-sample group
+        never throttles coding replay.
         """
         f = max(0.0, min(1.0, float(fail_rate)))
         p = 1.0 - f
@@ -3599,6 +3728,14 @@ class WeaknessReplayTracker:
         if p < 0.10:
             return 0.05 if int(attempts) >= int(min_saturated_attempts) else 0.20
         return 4.0 * f * p
+
+    def _parent_family_outcomes(self) -> dict[str, list[bool]]:
+        """Aggregate recorded outcomes under canonical parent prefixes for micro-family rollups."""
+        grouped: dict[str, list[bool]] = {}
+        for fam, hist in self.family_outcomes.items():
+            parent = _canonical_parent_family(fam)
+            grouped.setdefault(parent, []).extend(hist)
+        return {k: v[-self.window:] for k, v in grouped.items()}
 
     def frontier_families(self, *, min_attempts: int = 1) -> dict[str, float]:
         """Return families ranked by frontier-band score (peaking at ``fail_rate in [0.25, 0.75]``)."""
@@ -3612,12 +3749,13 @@ class WeaknessReplayTracker:
                 scored[fam] = fscore
         return dict(sorted(scored.items(), key=lambda kv: (-kv[1], kv[0])))
 
-    def family_saturation_weight(self, family: str, *, min_attempts: int = 4) -> float:
+    def family_saturation_weight(self, family: str, *, min_attempts: int = 12) -> float:
         """Return a draw-retention weight in ``(0, 1]`` throttling saturated families.
 
         - If a family's rolling pass rate over its last ``>= 12`` episodes exceeds ``0.85``,
           cap its draw weight at ``0.05`` so easy families stop crowding out frontier families.
-        - Otherwise, downweight ``<10%``-pass or ``>90%``-pass families over ``>= min_attempts`` to ``0.15``.
+        - Otherwise, downweight ``<10%``-pass or ``>90%``-pass families over ``>= min_attempts``
+          (default 12) to ``0.15``.
         """
         hist = self.family_outcomes.get(str(family or ''))
         if not hist:
@@ -3664,15 +3802,29 @@ class WeaknessReplayTracker:
         visits: Mapping[str, int] | None = None,
         cap: int | None = None,
         rng: random.Random | None = None,
+        micro_family_threshold: int = 8,
+        max_per_family_in_top_band: int = 2,
     ) -> tuple[int, dict[str, Any]] | None:
         frontier_fams = self.frontier_families()
+        parent_outcomes = self._parent_family_outcomes()
+        parent_frontier: dict[str, float] = {}
+        for pfam, phist in parent_outcomes.items():
+            if not phist:
+                continue
+            p_fail = sum(1 for ok in phist if not ok) / float(len(phist))
+            pscore = self._frontier_band_score(p_fail, len(phist))
+            if pscore > 0.0:
+                parent_frontier[pfam] = pscore
         weak_ms = self.weak_modes()
-        if not frontier_fams and not weak_ms:
+        if not frontier_fams and not parent_frontier and not weak_ms:
             return None
         btwr = _btwr_module()
         eff_excl = self.excluded | excluded
         failed_set = set(self.recent_failed_ids)
-        scored: list[tuple[float, int, dict[str, Any]]] = []
+
+        # Pre-count pool tasks per raw family so micro-families (<8 tasks) aggregate up to parent prefix.
+        raw_family_counts: dict[str, int] = {}
+        eligible_rows: list[tuple[int, dict[str, Any], str, str, int]] = []
         for idx, row in enumerate(pool):
             if _row_or_nested_is_held(row, eff_excl) or _evolve_row_is_held(row, eff_excl):
                 continue
@@ -3680,14 +3832,44 @@ class WeaknessReplayTracker:
             v_cnt = int((visits or {}).get(tkey, 0))
             if cap is not None and v_cnt >= int(cap):
                 continue
-            fam = _extract_task_family(row, fallback=str(btwr.get_episode_family(row) or 'unknown')) or 'unknown'
-            sat_w = self.family_saturation_weight(fam)
+            raw_fam = _extract_task_family(row, fallback=str(btwr.get_episode_family(row) or 'unknown')) or 'unknown'
+            raw_family_counts[raw_fam] = raw_family_counts.get(raw_fam, 0) + 1
+            eligible_rows.append((idx, row, tkey, raw_fam, v_cnt))
+
+        def _hist_saturation_weight(hist: Sequence[bool] | None) -> float:
+            if not hist:
+                return 1.0
+            n_obs = len(hist)
+            pass_rate = sum(1 for ok in hist if ok) / float(n_obs)
+            if n_obs >= 12 and pass_rate > 0.85:
+                return 0.05
+            if n_obs < 12:
+                return 1.0
+            if pass_rate < 0.10 or pass_rate > 0.90:
+                return 0.15
+            return 1.0
+
+        scored: list[tuple[float, int, dict[str, Any], str]] = []
+        for idx, row, tkey, raw_fam, v_cnt in eligible_rows:
+            is_micro = raw_family_counts.get(raw_fam, 0) < int(micro_family_threshold)
+            parent_fam = _canonical_parent_family(raw_fam)
+            eff_fam = parent_fam if (is_micro and parent_fam != raw_fam) else raw_fam
+            if eff_fam != raw_fam and eff_fam in parent_outcomes:
+                f_score = parent_frontier.get(eff_fam, 0.0)
+                sat_w = _hist_saturation_weight(parent_outcomes.get(eff_fam))
+            else:
+                f_score = frontier_fams.get(raw_fam, 0.0)
+                if f_score <= 0.0 and parent_fam in parent_frontier and raw_fam not in self.family_outcomes:
+                    f_score = parent_frontier[parent_fam]
+                    sat_w = _hist_saturation_weight(parent_outcomes.get(parent_fam))
+                else:
+                    sat_w = self.family_saturation_weight(raw_fam)
             score = 0.0
-            if fam in frontier_fams:
-                score += 2.0 * frontier_fams[fam]
-            if btwr.BUCKET_B in weak_ms and (btwr.CODEBASE_TOKEN_RE.search(fam) or btwr.CODEBASE_TOKEN_RE.search(tkey)):
+            if f_score > 0.0:
+                score += 2.0 * f_score
+            if btwr.BUCKET_B in weak_ms and (btwr.CODEBASE_TOKEN_RE.search(raw_fam) or btwr.CODEBASE_TOKEN_RE.search(tkey)):
                 score += 1.0 * sat_w
-            if btwr.BUCKET_C in weak_ms and (btwr.MULTISTAGE_NAME_RE.search(fam) or btwr.MULTISTAGE_NAME_RE.search(tkey)):
+            if btwr.BUCKET_C in weak_ms and (btwr.MULTISTAGE_NAME_RE.search(raw_fam) or btwr.MULTISTAGE_NAME_RE.search(tkey)):
                 score += 1.0 * sat_w
             if score <= 0.0:
                 continue
@@ -3695,13 +3877,34 @@ class WeaknessReplayTracker:
             if tkey not in failed_set:
                 score += 0.35 * sat_w
             score /= (1.0 + 0.5 * v_cnt)
-            scored.append((score, idx, row))
+            scored.append((score, idx, row, eff_fam))
         if not scored:
             return None
         scored.sort(key=lambda item: (-item[0], item[1]))
-        top_band = scored[: min(8, len(scored))]
+        # Diversify top_band across distinct families (round-robin up to max_per_family_in_top_band per family,
+        # capped at 8) so one giant family never fills all 8 top_band slots.
+        band_limit = min(8, len(scored))
+        max_per_fam = max(1, int(max_per_family_in_top_band))
+        top_band: list[tuple[float, int, dict[str, Any], str]] = []
+        picked_indices: set[int] = set()
+        for round_cap in range(1, max_per_fam + 1):
+            fam_seen: dict[str, int] = {}
+            for item in top_band:
+                fam_seen[item[3]] = fam_seen.get(item[3], 0) + 1
+            for item in scored:
+                if len(top_band) >= band_limit:
+                    break
+                if item[1] in picked_indices:
+                    continue
+                if fam_seen.get(item[3], 0) >= round_cap:
+                    continue
+                top_band.append(item)
+                picked_indices.add(item[1])
+                fam_seen[item[3]] = fam_seen.get(item[3], 0) + 1
+            if len(top_band) >= band_limit:
+                break
         if rng is not None and len(top_band) > 1:
-            weights = [max(1e-6, s) for s, _, _ in top_band]
+            weights = [max(1e-6, s) for s, _, _, _ in top_band]
             chosen = rng.choices(top_band, weights=weights, k=1)[0]
             return chosen[1], chosen[2]
         return top_band[0][1], top_band[0][2]
@@ -5890,7 +6093,12 @@ def run_evolve_swe_group(
         else None
     )
 
-    def _run_attempt(sample_idx: int, *, force_privileged_hindsight: bool = False) -> dict[str, Any]:
+    def _run_attempt(
+        sample_idx: int,
+        *,
+        force_privileged_hindsight: bool = False,
+        override_hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
+    ) -> dict[str, Any]:
         ekey = f'evolve-hindsight-s{sample_idx:02d}' if force_privileged_hindsight else f'evolve-s{sample_idx:02d}'
         ep_key = f'{group_id}_{ekey}'
         attempt_dir = gdir / ekey
@@ -5925,10 +6133,11 @@ def run_evolve_swe_group(
                 include_collection_steering=bool(ev_conditioning_regime['include_collection_steering']),
                 is_multifile_or_long_context=bool(ev_conditioning_regime['is_multifile_or_long_context']),
             )
-        if hindsight_hints and hasattr(proxy, 'set_episode_hindsight_hints'):
+        eff_attempt_hints = override_hindsight_hints if override_hindsight_hints is not None else hindsight_hints
+        if eff_attempt_hints and hasattr(proxy, 'set_episode_hindsight_hints'):
             proxy.set_episode_hindsight_hints(
                 ep_key,
-                hindsight_hints,
+                eff_attempt_hints,
                 inject_on_retry_only=(not force_privileged_hindsight),
                 rubric_kind=eff_rubric,
             )
@@ -6437,69 +6646,81 @@ def run_evolve_swe_group(
 
     # Privileged-hindsight OPSD retry pass for 0-pass frontier groups (strictly excluded from GRPO `grpo_turns`,
     # feeding ONLY verified passing retry turns with hindsight stripped into `collect_evolve_opsd_twins` -> CE).
+    # Even when `hindsight_bank` has no sibling pass yet, synthesize a sanitized verifier-diagnostic hint from
+    # the group's failed attempts so 0-pass frontier groups still produce verified OPSD repair trajectories.
     if (
         bool(hindsight_opsd_retry)
-        and hindsight_hints
         and episodes_out
         and not any(bool(ep.get('passed')) for ep in episodes_out)
         and task_id not in excluded
     ):
-        try:
-            retry_res = _run_attempt(n_samples, force_privileged_hindsight=True)
-            retry_exec_rows: list[dict[str, Any]] = list(retry_res.get('exec_rows') or ())
-            retry_exec_row = retry_res.get('exec_row')
-            retry_proxy_turns = list(retry_res.get('proxy_turns') or ())
-            retry_stdout = retry_res.get('stdout_summary')
-            retry_timed_out = bool(retry_res.get('proc_timed_out'))
-            retry_passed = False
-            retry_crit = False
-            if isinstance(retry_stdout, Mapping):
-                sr = retry_stdout.get('results')
-                if isinstance(sr, list) and sr and isinstance(sr[0], Mapping):
-                    retry_passed = bool(sr[0].get('finalPassed', sr[0].get('initialPassed', False)))
-                    retry_crit = bool(sr[0].get('criticalFailure', False))
-            elif isinstance(retry_exec_row, Mapping):
-                last_r = retry_exec_rows[-1] if retry_exec_rows else retry_exec_row
-                retry_passed = bool(last_r.get('passed', False))
-                retry_crit = bool(last_r.get('criticalFailure', False))
-            if retry_passed and not retry_timed_out and not retry_crit:
-                _, retry_rec_turns = extract_evolve_exact_id_turns(retry_exec_row, retry_proxy_turns)
-                if retry_rec_turns:
-                    episodes_out.append({
-                        'task_id': task_id,
-                        'source_groups': source_groups,
-                        'group_id': group_id,
-                        'full_episode_key': str(retry_res['ep_key']),
-                        'episode_key': str(retry_res['ekey']),
-                        'attempt_id': str(retry_res['ep_key']),
-                        'rubric_kind': eff_rubric,
-                        'evolve_domain': str(task_spec['domain']),
-                        'evolve_image': str(task_spec.get('dockerImage') or evolve_image),
-                        'passed': True,
-                        'timed_out': False,
-                        'critical_failure': False,
-                        'reward': 1.0,
-                        'outcome': 'hindsight_opsd_pass',
-                        'hindsight_privileged': True,
-                        'hindsight_privileged_retry': True,
-                        'skip_rl': True,
-                        'turns': retry_rec_turns,
-                        'provenance': {'hindsight_privileged': True},
-                    })
-        except Exception as exc:
-            print(
-                json.dumps(
-                    {
-                        'event': 'hindsight_opsd_retry_failed',
-                        'task_id': task_id,
-                        'group_id': group_id,
-                        'error': f'{type(exc).__name__}: {exc}',
-                    },
-                    sort_keys=True,
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
+        eff_retry_hints = (
+            list(hindsight_hints)
+            if hindsight_hints
+            else _synthesize_group_diagnostic_hints(episodes_out)
+        )
+        if eff_retry_hints:
+            try:
+                retry_res = _run_attempt(
+                    n_samples,
+                    force_privileged_hindsight=True,
+                    override_hindsight_hints=eff_retry_hints,
+                )
+                retry_exec_rows: list[dict[str, Any]] = list(retry_res.get('exec_rows') or ())
+                retry_exec_row = retry_res.get('exec_row')
+                retry_proxy_turns = list(retry_res.get('proxy_turns') or ())
+                retry_stdout = retry_res.get('stdout_summary')
+                retry_timed_out = bool(retry_res.get('proc_timed_out'))
+                retry_passed = False
+                retry_crit = False
+                if isinstance(retry_stdout, Mapping):
+                    sr = retry_stdout.get('results')
+                    if isinstance(sr, list) and sr and isinstance(sr[0], Mapping):
+                        retry_passed = bool(sr[0].get('finalPassed', sr[0].get('initialPassed', False)))
+                        retry_crit = bool(sr[0].get('criticalFailure', False))
+                elif isinstance(retry_exec_row, Mapping):
+                    last_r = retry_exec_rows[-1] if retry_exec_rows else retry_exec_row
+                    retry_passed = bool(last_r.get('passed', False))
+                    retry_crit = bool(last_r.get('criticalFailure', False))
+                if retry_passed and not retry_timed_out and not retry_crit:
+                    _, retry_rec_turns = extract_evolve_exact_id_turns(retry_exec_row, retry_proxy_turns)
+                    if retry_rec_turns:
+                        episodes_out.append({
+                            'task_id': task_id,
+                            'source_groups': source_groups,
+                            'group_id': group_id,
+                            'full_episode_key': str(retry_res['ep_key']),
+                            'episode_key': str(retry_res['ekey']),
+                            'attempt_id': str(retry_res['ep_key']),
+                            'rubric_kind': eff_rubric,
+                            'evolve_domain': str(task_spec['domain']),
+                            'evolve_image': str(task_spec.get('dockerImage') or evolve_image),
+                            'passed': True,
+                            'timed_out': False,
+                            'critical_failure': False,
+                            'reward': 1.0,
+                            'outcome': 'hindsight_opsd_pass',
+                            'hindsight_privileged': True,
+                            'hindsight_privileged_retry': True,
+                            'hindsight_hint_source': 'hindsight_bank' if hindsight_hints else 'group_verifier_diagnostic',
+                            'skip_rl': True,
+                            'turns': retry_rec_turns,
+                            'provenance': {'hindsight_privileged': True},
+                        })
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            'event': 'hindsight_opsd_retry_failed',
+                            'task_id': task_id,
+                            'group_id': group_id,
+                            'error': f'{type(exc).__name__}: {exc}',
+                        },
+                        sort_keys=True,
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     return grpo_turns, episodes_out
 
@@ -7086,7 +7307,12 @@ def run_task_group(
         else None
     )
 
-    def _run_one(entry: dict[str, Any], *, force_privileged_hindsight: bool = False) -> tuple[str, int]:
+    def _run_one(
+        entry: dict[str, Any],
+        *,
+        force_privileged_hindsight: bool = False,
+        override_hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
+    ) -> tuple[str, int]:
         ep_key = f"{group_id}_{entry['key']}"
         proxy.configure_episode(ep_key, delegate_children=delegate_children)
         if conditioning_regime is not None and proxy_supports_cond:
@@ -7097,10 +7323,11 @@ def run_task_group(
                 include_collection_steering=bool(conditioning_regime['include_collection_steering']),
                 is_multifile_or_long_context=bool(conditioning_regime['is_multifile_or_long_context']),
             )
-        if hindsight_hints and hasattr(proxy, 'set_episode_hindsight_hints'):
+        eff_one_hints = override_hindsight_hints if override_hindsight_hints is not None else hindsight_hints
+        if eff_one_hints and hasattr(proxy, 'set_episode_hindsight_hints'):
             proxy.set_episode_hindsight_hints(
                 ep_key,
-                hindsight_hints,
+                eff_one_hints,
                 inject_on_retry_only=(not force_privileged_hindsight),
                 rubric_kind=rubric_kind,
             )
@@ -7427,71 +7654,82 @@ def run_task_group(
 
     # Privileged-hindsight OPSD retry pass for 0-pass frontier groups (strictly excluded from GRPO `grpo_turns`,
     # feeding ONLY verified passing retry turns with hindsight stripped into `collect_evolve_opsd_twins` -> CE).
+    # Synthesizes a sanitized verifier-diagnostic hint when `hindsight_bank` has no sibling pass yet.
     if (
         bool(hindsight_opsd_retry)
-        and hindsight_hints
         and entries
         and episodes_out
         and not any(bool(ep.get('passed')) for ep in episodes_out)
         and task_id not in excluded
     ):
-        try:
-            retry_entry = dict(entries[0])
-            retry_entry['key'] = f"{retry_entry['key']}_hindsight_opsd"
-            retry_entry['sample'] = len(entries)
-            retry_ep_key = f"{group_id}_{retry_entry['key']}"
-            _run_one(retry_entry, force_privileged_hindsight=True)
-            retry_inkling_turns, _ = proxy.pop_episode_captures(retry_ep_key)
-            retry_jfile = gdir / f"{retry_entry['key']}.journal.jsonl"
-            retry_rfile = gdir / f"{retry_entry['key']}.rollouts.jsonl"
-            if retry_jfile.is_file():
-                retry_dir = gdir / '_hindsight_opsd_score'
-                retry_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(gdir / 'cases.jsonl', retry_dir / 'cases.jsonl')
-                shutil.copy2(retry_jfile, retry_dir / 'journal.jsonl')
-                task_rollouts.score(retry_dir, retry_rfile, neuralese_bonus=0.0, efficiency_weight=0.0)
-                r_rows = list(read_jsonl(retry_rfile)) if retry_rfile.is_file() else []
-                r_sc = r_rows[0] if r_rows else None
-                if isinstance(r_sc, Mapping) and bool(r_sc.get('passed')) and not bool(r_sc.get('timed_out')) and retry_inkling_turns:
-                    clean_retry_turns = [
-                        {
-                            **_executor_tags(t),
-                            'messages': strip_privileged_hindsight_from_messages(
-                                strip_collection_steering_from_messages(list(t.get('messages') or ()))[0]
-                            )[0],
-                            'tools': list(t.get('tools') or ()),
-                            'target': t['assistant_message'],
-                            'prompt_tokens': int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())),
-                            'completion_tokens': int(t.get('completion_tokens') or len(t.get('completion_ids') or ())),
-                            'actor_role': str(t.get('actor_role') or 'inkling'),
-                            'invocation_role': str(t.get('invocation_role') or 'root'),
-                            'truncated': bool(t.get('truncated')),
-                            **({'student_prompt_ids': list(t['student_prompt_ids'])} if isinstance(t.get('student_prompt_ids'), list) and t.get('student_prompt_ids') else {}),
-                            **({'completion_token_ids': list(t['completion_ids'])} if isinstance(t.get('completion_ids'), list) and t.get('completion_ids') else {}),
-                        }
-                        for t in retry_inkling_turns
-                    ]
-                    episodes_out.append({
-                        'task_id': task_id,
-                        'source_groups': source_groups,
-                        'group_id': group_id,
-                        'full_episode_key': retry_ep_key,
-                        'episode_key': retry_entry['key'],
-                        'attempt_id': retry_ep_key,
-                        'rubric_kind': rubric_kind,
-                        'passed': True,
-                        'timed_out': False,
-                        'critical_failure': False,
-                        'reward': 1.0,
-                        'outcome': 'hindsight_opsd_pass',
-                        'hindsight_privileged': True,
-                        'hindsight_privileged_retry': True,
-                        'skip_rl': True,
-                        'turns': clean_retry_turns,
-                        'provenance': {'hindsight_privileged': True},
-                    })
-        except Exception:
-            pass
+        eff_retry_hints = (
+            list(hindsight_hints)
+            if hindsight_hints
+            else _synthesize_group_diagnostic_hints(episodes_out)
+        )
+        if eff_retry_hints:
+            try:
+                retry_entry = dict(entries[0])
+                retry_entry['key'] = f"{retry_entry['key']}_hindsight_opsd"
+                retry_entry['sample'] = len(entries)
+                retry_ep_key = f"{group_id}_{retry_entry['key']}"
+                _run_one(
+                    retry_entry,
+                    force_privileged_hindsight=True,
+                    override_hindsight_hints=eff_retry_hints,
+                )
+                retry_inkling_turns, _ = proxy.pop_episode_captures(retry_ep_key)
+                retry_jfile = gdir / f"{retry_entry['key']}.journal.jsonl"
+                retry_rfile = gdir / f"{retry_entry['key']}.rollouts.jsonl"
+                if retry_jfile.is_file():
+                    retry_dir = gdir / '_hindsight_opsd_score'
+                    retry_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(gdir / 'cases.jsonl', retry_dir / 'cases.jsonl')
+                    shutil.copy2(retry_jfile, retry_dir / 'journal.jsonl')
+                    task_rollouts.score(retry_dir, retry_rfile, neuralese_bonus=0.0, efficiency_weight=0.0)
+                    r_rows = list(read_jsonl(retry_rfile)) if retry_rfile.is_file() else []
+                    r_sc = r_rows[0] if r_rows else None
+                    if isinstance(r_sc, Mapping) and bool(r_sc.get('passed')) and not bool(r_sc.get('timed_out')) and retry_inkling_turns:
+                        clean_retry_turns = [
+                            {
+                                **_executor_tags(t),
+                                'messages': strip_privileged_hindsight_from_messages(
+                                    strip_collection_steering_from_messages(list(t.get('messages') or ()))[0]
+                                )[0],
+                                'tools': list(t.get('tools') or ()),
+                                'target': t['assistant_message'],
+                                'prompt_tokens': int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())),
+                                'completion_tokens': int(t.get('completion_tokens') or len(t.get('completion_ids') or ())),
+                                'actor_role': str(t.get('actor_role') or 'inkling'),
+                                'invocation_role': str(t.get('invocation_role') or 'root'),
+                                'truncated': bool(t.get('truncated')),
+                                **({'student_prompt_ids': list(t['student_prompt_ids'])} if isinstance(t.get('student_prompt_ids'), list) and t.get('student_prompt_ids') else {}),
+                                **({'completion_token_ids': list(t['completion_ids'])} if isinstance(t.get('completion_ids'), list) and t.get('completion_ids') else {}),
+                            }
+                            for t in retry_inkling_turns
+                        ]
+                        episodes_out.append({
+                            'task_id': task_id,
+                            'source_groups': source_groups,
+                            'group_id': group_id,
+                            'full_episode_key': retry_ep_key,
+                            'episode_key': retry_entry['key'],
+                            'attempt_id': retry_ep_key,
+                            'rubric_kind': rubric_kind,
+                            'passed': True,
+                            'timed_out': False,
+                            'critical_failure': False,
+                            'reward': 1.0,
+                            'outcome': 'hindsight_opsd_pass',
+                            'hindsight_privileged': True,
+                            'hindsight_privileged_retry': True,
+                            'hindsight_hint_source': 'hindsight_bank' if hindsight_hints else 'group_verifier_diagnostic',
+                            'skip_rl': True,
+                            'turns': clean_retry_turns,
+                            'provenance': {'hindsight_privileged': True},
+                        })
+            except Exception:
+                pass
 
     return grpo_turns, episodes_out
 

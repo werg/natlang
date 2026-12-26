@@ -23,6 +23,7 @@ import sqlite3
 import statistics
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -57,6 +58,62 @@ def _save_json(path: Path, payload: Any) -> None:
 
 def _utc_timestamp() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _server_root_url(server_url: str) -> str:
+    base = str(server_url or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3].rstrip("/")
+    return base
+
+
+def probe_neuralese_server(
+    server_url: str,
+    *,
+    api_key: str = "local",
+    timeout_s: float = 3.0,
+) -> bool:
+    """Probe ``GET <server_base>/v1/neuralese/info`` and return True iff HTTP 200."""
+    base = _server_root_url(server_url)
+    if not base:
+        return False
+    info_url = f"{base}/v1/neuralese/info"
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(info_url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+            return int(getattr(resp, "status", 0)) == 200
+    except Exception:
+        return False
+
+
+def _write_ephemeral_neuralese_config(
+    cfg_dir: Path,
+    *,
+    server_url: str,
+    model: str,
+    neuralese_server: bool,
+) -> Path:
+    """Write an isolated ``NATLANG_CONFIG_HOME/config.json`` explicitly binding ``neuraleseServer``."""
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    profile: dict[str, Any] = {
+        "endpoint": _server_root_url(server_url) or str(server_url),
+        "model": str(model),
+        "apiKeyEnv": "NATLANG_API_KEY",
+    }
+    if neuralese_server:
+        profile["neuraleseServer"] = True
+    payload = {
+        "defaultProfile": "eval-arm",
+        "profiles": {
+            "eval-arm": profile,
+        },
+    }
+    cfg_path = cfg_dir / "config.json"
+    cfg_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return cfg_path
 
 
 def _prepare_work_domain(
@@ -738,6 +795,16 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         REPO_ROOT / "training" / "public-10x-benchmark-exclusions.json"
     )
 
+    explicit_neuralese = getattr(args, "neuralese_server", None)
+    if explicit_neuralese is True:
+        use_neuralese_server = True
+    elif explicit_neuralese is False or bool(args.empty_domain) or bool(args.strip_adaptation):
+        use_neuralese_server = False
+    elif args.dry_run:
+        use_neuralese_server = False
+    else:
+        use_neuralese_server = probe_neuralese_server(str(args.server), api_key=str(args.api_key))
+
     arm_suites: dict[str, Any] = {}
     for suite in suites:
         tasks_src = suite_dir / suite / "tasks.json"
@@ -815,15 +882,30 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         )
 
         if args.dry_run:
-            arm_suites[suite] = {"dry_run": True, "command": cmd, "task_count": len(raw_tasks)}
+            arm_suites[suite] = {
+                "dry_run": True,
+                "command": cmd,
+                "task_count": len(raw_tasks),
+                "neuralese_server": use_neuralese_server if explicit_neuralese is not None or bool(args.empty_domain) or bool(args.strip_adaptation) else "auto",
+            }
             continue
 
+        cfg_home = sub_out / "natlang_config"
+        _write_ephemeral_neuralese_config(
+            cfg_home,
+            server_url=str(args.server),
+            model=str(args.model),
+            neuralese_server=use_neuralese_server,
+        )
         env = {
             **os.environ,
             "NATLANG_SERVER": str(args.server),
             "NATLANG_MODEL": str(args.model),
             "NATLANG_API_KEY": str(args.api_key),
+            "NATLANG_CONFIG_HOME": str(cfg_home),
+            "NATLANG_NEURALESE_SERVER": "1" if use_neuralese_server else "0",
         }
+        env.pop("NATLANG_PROFILE", None)
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
         report_path = sub_out / "run_report.json"
         if proc.stderr:
@@ -855,6 +937,8 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         "server": args.server,
         "model": args.model,
         "empty_domain": bool(args.empty_domain),
+        "strip_adaptation": bool(args.strip_adaptation),
+        "neuralese_server": bool(use_neuralese_server),
         "compile_site_url": args.compile_site_url or None,
         "weights": args.weights or None,
         **({"spec_critic": True} if getattr(args, "spec_critic", False) else {}),
@@ -1156,6 +1240,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--domains-dir", default=str(REPO_ROOT / "domains"), help="Root directory containing living domain workspaces")
     p_run.add_argument("--empty-domain", action="store_true", help="Run against a clean empty domain (for cold_base)")
     p_run.add_argument("--strip-adaptation", action="store_true", help="Strip .natlang/{weights,compiled,hkb} from domain copy")
+    p_run.add_argument(
+        "--neuralese-server",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force (--neuralese-server) or disable (--no-neuralese-server) neuraleseServer: true activation; omitted auto-detects via GET /v1/neuralese/info when domain adaptation is active",
+    )
     p_run.add_argument("--compile-site-url", default="", help="Optional T3 compile-site / Differentiable HKB URL")
     p_run.add_argument("--weights", default="", help="Optional weights/LoRA manifest directory")
     p_run.add_argument("--decision-head", default="", help="Optional compiled decision head path")

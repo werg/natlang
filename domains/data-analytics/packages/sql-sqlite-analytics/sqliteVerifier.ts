@@ -267,6 +267,73 @@ export function analyzeQueryRows(
   };
 }
 
+export interface SqliteCompactTableSchema {
+  name: string;
+  ddl: string;
+  columns: string[];
+  foreignKeys: string[];
+}
+
+export interface SqliteCompactSchemaInspection {
+  dbFile: string;
+  tables: SqliteCompactTableSchema[];
+  summaryText: string;
+}
+
+/**
+ * Fast single-command SQLite schema inspection using SQLite table-valued `pragma_table_info` and
+ * `pragma_foreign_key_list` in ONE `sqlite3 -readonly -json` call (with fallback to `sqlite_master` DDL).
+ */
+export async function inspectSqliteSchemaCompact(
+  exec: ShellExecOrEnv,
+  dbFile: string,
+  options: { maxTables?: number; maxChars?: number } = {},
+): Promise<SqliteCompactSchemaInspection> {
+  const runExec = resolveShellExec(exec);
+  assertSafeRelativePath(dbFile, 'dbFile');
+  const maxTables = Math.max(1, Math.floor(options.maxTables ?? 60));
+  const maxChars = Math.max(512, Math.floor(options.maxChars ?? 6_000));
+
+  const compactSql =
+    "SELECT m.name, m.sql, " +
+    "(SELECT group_concat(p.name || ':' || COALESCE(NULLIF(p.type,''),'ANY') || CASE WHEN p.pk>0 THEN '[PK]' ELSE '' END, ', ') FROM pragma_table_info(m.name) p) AS cols, " +
+    "(SELECT group_concat(f.\"from\" || '->' || f.\"table\" || '.' || f.\"to\", ', ') FROM pragma_foreign_key_list(m.name) f) AS fks " +
+    "FROM sqlite_master m WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name;";
+
+  let res = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, compactSql)));
+  if (res.exitCode !== 0) {
+    const fallbackSql = "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;";
+    res = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, fallbackSql)));
+    if (res.exitCode !== 0) {
+      throw new Error(`Failed to inspect SQLite schema for ${dbFile}: ${res.stderr || res.stdout}`);
+    }
+  }
+
+  const rawRows = parseSqliteJsonRows(res.stdout).slice(0, maxTables);
+  const tables: SqliteCompactTableSchema[] = [];
+  const lines: string[] = [`Database: ${dbFile} (${rawRows.length} tables)`];
+
+  for (const row of rawRows) {
+    const name = String(row.name ?? '').trim();
+    if (!name) continue;
+    const ddl = String(row.sql ?? '').trim();
+    const colsRaw = typeof row.cols === 'string' && row.cols.trim() ? row.cols.trim() : '';
+    const fksRaw = typeof row.fks === 'string' && row.fks.trim() ? row.fks.trim() : '';
+    const columns = colsRaw ? colsRaw.split(', ').map((s) => s.trim()).filter(Boolean) : [];
+    const foreignKeys = fksRaw ? fksRaw.split(', ').map((s) => s.trim()).filter(Boolean) : [];
+    tables.push({ name, ddl, columns, foreignKeys });
+    const colSummary = columns.length ? columns.join(', ') : ddl.replace(/\s+/g, ' ').slice(0, 220);
+    const fkSummary = foreignKeys.length ? ` | FKs: ${foreignKeys.join(', ')}` : '';
+    lines.push(`- ${name}: ${colSummary}${fkSummary}`);
+  }
+
+  const fullSummary = lines.join('\n');
+  const summaryText = fullSummary.length > maxChars
+    ? `${fullSummary.slice(0, Math.max(0, maxChars - 32))}\n... [truncated]`
+    : fullSummary;
+  return { dbFile, tables, summaryText };
+}
+
 /**
  * Inspect a SQLite database read-only: discovers all user tables, columns (`PRAGMA table_info`),
  * foreign keys (`PRAGMA foreign_key_list`), exact row counts, and sample rows (`LIMIT N`).

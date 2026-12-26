@@ -348,6 +348,8 @@ test('UnifiedMemoryFacade mirrors verified positive-lift lessons to DurableJitSu
       scope: 'domain:software-engineering',
       kind: 'repair',
       text: 'Always run nginx -t before reloading nginx worker configuration.',
+      taskIds: ['t-nginx-1', 't-nginx-2'],
+      sourceGroups: ['grp-nginx-1', 'grp-nginx-2'],
     });
     kb.recordOutcomesBatch([{ recordId: gradRec.recordId, lift: 0.8 }, { recordId: gradRec.recordId, lift: 0.6 }]);
     const cons = consolidateDomainWorkspace(dir, { minUses: 2, minLift: 0.25, prune: true });

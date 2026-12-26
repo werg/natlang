@@ -7,10 +7,7 @@
  * high-signal errors, and returns bounded `compressOutput`-ready output.
  */
 
-async function compressOutput(text: string, goal: string, _options?: { representation?: string; tool?: string }): Promise<string> {
-  const goalHint = goal ? ` (goal: ${goal})` : '';
-  return `[compressed${goalHint}] ${text.slice(0, 4000)}`;
-}
+import { compressOutput } from '@natlang/node';
 
 export type PolyglotEcosystem = 'node-ts' | 'cpp17' | 'rust' | 'go' | 'python' | 'unknown';
 
@@ -619,4 +616,96 @@ export async function runPolyglotBuildTest(
     commandsRun,
     ...(compressedSummary !== undefined ? { compressedSummary } : {}),
   };
+}
+
+function assertWorkspaceRelativeSmokePath(relPath: string, label: string): string {
+  const clean = String(relPath ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!clean || /[\u0000\r\n]/.test(clean) || clean.startsWith('/') || clean.includes('..')) {
+    throw new Error(`${label} must be a single-line workspace-relative path.`);
+  }
+  return clean;
+}
+
+/** Syntax-check and smoke-test a workspace-relative Python file (optionally running a short Python assertion snippet). */
+export async function runPythonSmoke(
+  exec: ShellExecLike,
+  filePath: string,
+  snippet?: string,
+  maxOutputChars: number = 4000,
+): Promise<ParsedTestSummary> {
+  const rel = assertWorkspaceRelativeSmokePath(filePath, 'filePath');
+  const qRel = shellQuoteArg(rel);
+  const cmd = snippet && snippet.trim()
+    ? `python3 -B -m py_compile ${qRel} && python3 -B -c ${shellQuoteArg(snippet)}`
+    : `python3 -B -m py_compile ${qRel} && python3 -B ${qRel}`;
+  const res = normalizeExecResult(await exec(cmd));
+  return parseBuildTestOutput(res.combined, res.exitCode, 'python', 'unittest', maxOutputChars);
+}
+
+/** Syntax-check and smoke-test a workspace-relative Node ESM file (optionally running an inline ESM check snippet). */
+export async function runNodeEsmSmoke(
+  exec: ShellExecLike,
+  filePath: string,
+  snippet?: string,
+  maxOutputChars: number = 4000,
+): Promise<ParsedTestSummary> {
+  const rel = assertWorkspaceRelativeSmokePath(filePath, 'filePath');
+  const qRel = shellQuoteArg(rel);
+  const cmd = snippet && snippet.trim()
+    ? `node --check ${qRel} && node --input-type=module -e ${shellQuoteArg(snippet)}`
+    : `node --check ${qRel} && node ${qRel}`;
+  const res = normalizeExecResult(await exec(cmd));
+  return parseBuildTestOutput(res.combined, res.exitCode, 'node-ts', 'node-check', maxOutputChars);
+}
+
+export interface CppSmokeOptions {
+  /** C++ language standard (default `'c++17'`). */
+  standard?: string;
+  /** Optional temporary C++ driver code compiled alongside `sources` inside `.scratch/`. */
+  driverCode?: string;
+  /** Optional extra compiler flags (e.g. `['-I.', '-lm']`). */
+  extraFlags?: readonly string[];
+  /** Maximum characters kept in bounded output (default 4000). */
+  maxOutputChars?: number;
+}
+
+/**
+ * Compile and run C++17 workspace-relative sources using a scratch binary under `.scratch/`
+ * (cleaned up immediately after execution so the workspace remains free of stray binaries).
+ */
+export async function compileAndRunCppSmoke(
+  exec: ShellExecLike,
+  sources: readonly string[] | string,
+  options: CppSmokeOptions = {},
+): Promise<ParsedTestSummary> {
+  const list = (Array.isArray(sources) ? sources : [sources]).map((s) =>
+    assertWorkspaceRelativeSmokePath(s, 'source'),
+  );
+  if (list.length === 0) {
+    throw new Error('compileAndRunCppSmoke requires at least one workspace-relative C++ source file.');
+  }
+  const std = options.standard && /^[a-z0-9+]+$/i.test(options.standard) ? options.standard : 'c++17';
+  const extraFlags = (options.extraFlags ?? [])
+    .filter((f) => typeof f === 'string' && f.trim().length > 0 && !/[\u0000\r\n]/.test(f))
+    .map((f) => shellQuoteArg(f.trim()))
+    .join(' ');
+  const binPath = '.scratch/cpp_smoke_bin';
+  const driverPath = '.scratch/cpp_smoke_driver.cpp';
+  const quotedSources = list.map((s) => shellQuoteArg(s)).join(' ');
+  const flagPart = extraFlags ? `${extraFlags} ` : '';
+  const quoteDriver = (code: string): string => {
+    if (code.includes('\u0000')) {
+      throw new Error('C++ driverCode must not contain NUL bytes.');
+    }
+    return "'" + code.replace(/'/g, "'\\''") + "'";
+  };
+  const cmd = options.driverCode && options.driverCode.trim()
+    ? `mkdir -p .scratch && printf '%s' ${quoteDriver(options.driverCode)} > ${driverPath} && ` +
+      `g++ -std=${std} -Wall -Wextra -I. -Iinclude -Isrc ${flagPart}${quotedSources} ${driverPath} -o ${binPath} && ` +
+      `./${binPath}; rc=$?; rm -f ${binPath} ${driverPath}; exit $rc`
+    : `mkdir -p .scratch && ` +
+      `g++ -std=${std} -Wall -Wextra -I. -Iinclude -Isrc ${flagPart}${quotedSources} -o ${binPath} && ` +
+      `./${binPath}; rc=$?; rm -f ${binPath}; exit $rc`;
+  const res = normalizeExecResult(await exec(cmd));
+  return parseBuildTestOutput(res.combined, res.exitCode, 'cpp17', 'gpp-cpp17', options.maxOutputChars ?? 4000);
 }

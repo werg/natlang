@@ -115,9 +115,17 @@ function mergeRequest(defaults: Record<string, unknown>, request: Record<string,
 /** Model selectors choose the initial executor only; explicitly named roles keep their own model and framing. */
 export function namedModelEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const selected = { ...environment };
-  for (const key of ['NATLANG_PROFILE', 'NATLANG_PROVIDER', 'NATLANG_PROTOCOL', 'NATLANG_MODEL_PROTOCOL', 'NATLANG_SERVER', 'NATLANG_MODEL', 'NATLANG_CONCURRENCY',
+  for (const key of ['NATLANG_PROFILE', 'NATLANG_PROVIDER', 'NATLANG_PROTOCOL', 'NATLANG_MODEL_PROTOCOL', 'NATLANG_SERVER', 'NATLANG_NEURALESE_SERVER', 'NATLANG_MODEL', 'NATLANG_CONCURRENCY',
     'NATLANG_MODEL_PATH', 'NATLANG_TEMPLATE', 'NATLANG_MODEL_CONTEXT_TOKENS', 'NATLANG_DECISION_REPLY']) delete selected[key];
   return selected;
+}
+
+function parseEnvBoolean(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(norm)) return true;
+  if (['0', 'false', 'no', 'off'].includes(norm)) return false;
+  return undefined;
 }
 
 const executablePath = (value: string): string => /[/\\]/.test(value) ? resolve(value) : value;
@@ -130,11 +138,15 @@ function effectiveModelProfile(profile: ModelProfile, environment: NodeJS.Proces
     ?? (envProtocol === 'chunky' ? 'chunky' : envProtocol === 'openai' ? 'openai' : undefined);
   const isChunky = protocol === 'chunky' || Boolean(profile.chunky);
   const chunkyEndpoint = !profile.endpoint && isChunky ? (environment.NATLANG_CHUNKY_URL?.trim() || undefined) : undefined;
+  const envNeuraleseServer = parseEnvBoolean(environment.NATLANG_NEURALESE_SERVER);
   const selected: ModelProfile = {
     ...profile,
     ...(decisionReply !== undefined ? { decisionReply } : {}),
     ...(protocol !== undefined ? { protocol } : {}),
     ...(chunkyEndpoint ? { endpoint: chunkyEndpoint } : {}),
+    ...(!isChunky && !profile.provider && (profile.endpoint || environment.NATLANG_SERVER) && envNeuraleseServer !== undefined
+      ? { neuraleseServer: envNeuraleseServer }
+      : {}),
   };
   if (selected.provider || selected.endpoint || selected.native || isChunky) return selected;
   if (profile.local !== undefined && !plainObject(profile.local)) throw new TypeError('local must be an object');
@@ -389,7 +401,10 @@ export function loadModelConfiguration(name?: string, overrides: ModelSelectionO
       native: undefined,
     } : {}),
     ...(endpoint && !provider ? { endpoint, provider: undefined, piOptions: undefined, native: undefined,
-      chatCompletionsUrl: undefined, piPayload: undefined, piMode: undefined, modelOptions: undefined, local: undefined } : {}),
+      chatCompletionsUrl: undefined, piPayload: undefined, piMode: undefined, modelOptions: undefined, local: undefined,
+      ...(parseEnvBoolean(environment.NATLANG_NEURALESE_SERVER) !== undefined
+        ? { neuraleseServer: parseEnvBoolean(environment.NATLANG_NEURALESE_SERVER) }
+        : {}) } : {}),
     ...(overrides.model ?? environment.NATLANG_MODEL ? { model: overrides.model ?? environment.NATLANG_MODEL } : {}),
     ...(environment.NATLANG_CONCURRENCY ? { concurrency: Number(environment.NATLANG_CONCURRENCY) } : {}) }, environment);
   return { name: selected, configPath, profile, choice: resolveModelChoice(profile), nativeSources: config.nativeSources ?? {} };

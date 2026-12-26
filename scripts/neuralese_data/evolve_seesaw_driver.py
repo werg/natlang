@@ -63,6 +63,22 @@ def _first_existing_jsonl(candidates: Sequence[Path]) -> Path | None:
     return None
 
 
+def _existing_jsonl_files(candidates: Sequence[Path]) -> list[Path]:
+    """Resolve the first matching JSONL family across candidates, including rotated ``.part-*.jsonl.gz`` shards."""
+    for cand in candidates:
+        parts = sorted(cand.parent.glob(f"{cand.stem}.part-*.jsonl.gz")) if cand.parent.is_dir() else []
+        found: list[Path] = [p for p in parts if p.is_file()]
+        if cand.is_file():
+            found.append(cand)
+        else:
+            gz = cand.with_name(cand.name + ".gz")
+            if gz.is_file():
+                found.append(gz)
+        if found:
+            return found
+    return []
+
+
 def _discover_run_dirs(run_dirs: Sequence[str | Path], runs_globs: Sequence[str] = ()) -> list[Path]:
     discovered: list[Path] = []
     seen: set[Path] = set()
@@ -105,17 +121,66 @@ def _group_bucket(source_group: str) -> int:
     return int.from_bytes(digest[:4], "big") % 20
 
 
+def _resolve_raw_turns_list(rec: dict[str, Any]) -> list[Any]:
+    """Return the first actual list-valued turn sequence (handling integer ``turns`` counts on raw exports)."""
+    for key in ("turns", "trajectory", "verified_retry_turns"):
+        val = rec.get(key)
+        if isinstance(val, list) and val:
+            return val
+    return []
+
+
+def _serialize_assistant_target(target: Any, max_text_chars: int) -> str:
+    """Serialize string or dict assistant targets (including ``content`` + ``tool_calls`` / ``calls``)."""
+    if target is None:
+        return ""
+    if isinstance(target, str):
+        return target.strip()[:max_text_chars]
+    if isinstance(target, dict):
+        parts: list[str] = []
+        raw_content = target.get("content")
+        if isinstance(raw_content, str) and raw_content.strip():
+            parts.append(raw_content.strip())
+        elif raw_content is not None and not isinstance(raw_content, str):
+            serialized_c = json.dumps(raw_content, ensure_ascii=False).strip()
+            if serialized_c:
+                parts.append(serialized_c)
+        raw_tc = target.get("tool_calls") or target.get("calls")
+        if raw_tc:
+            parts.append(json.dumps({"tool_calls": raw_tc}, ensure_ascii=False))
+        if not parts:
+            raw_reason = target.get("reasoning") or target.get("reasoning_content")
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                parts.append(raw_reason.strip())
+        if parts:
+            return "\n".join(parts)[:max_text_chars]
+    return ""
+
+
+def _serialize_message_content(m: dict[str, Any], max_text_chars: int) -> str:
+    content = m.get("content")
+    parts: list[str] = []
+    if isinstance(content, str) and content.strip():
+        parts.append(content.strip())
+    elif content is not None and not isinstance(content, str):
+        parts.append(json.dumps(content, ensure_ascii=False))
+    raw_tc = m.get("tool_calls") or m.get("calls")
+    if raw_tc:
+        parts.append(json.dumps({"tool_calls": raw_tc}, ensure_ascii=False))
+    return "\n".join(parts)[:max_text_chars] if parts else ""
+
+
 def _extract_messages_from_executor(rec: dict[str, Any], max_text_chars: int) -> list[dict[str, str]]:
     """Extract valid chat `messages` (`role` in system/user/assistant/tool, `content` str) for `load_trajectories`."""
     valid_roles = {"system", "user", "assistant", "tool"}
-    raw_turns = rec.get("turns") or rec.get("trajectory") or []
-    if isinstance(raw_turns, list) and raw_turns:
+    raw_turns = _resolve_raw_turns_list(rec)
+    if raw_turns:
         # Take the richest turn's messages + its assistant target if present
         best_msgs: list[dict[str, str]] = []
         for t in reversed(raw_turns):
             if not isinstance(t, dict):
                 continue
-            msgs = t.get("messages")
+            msgs = t.get("messages") or t.get("context") or t.get("prompt")
             if isinstance(msgs, list) and msgs:
                 cleaned: list[dict[str, str]] = []
                 for m in msgs:
@@ -124,16 +189,19 @@ def _extract_messages_from_executor(rec: dict[str, Any], max_text_chars: int) ->
                     role = str(m.get("role") or "").strip().lower()
                     if role not in valid_roles:
                         continue
-                    content = m.get("content")
-                    if content is None:
-                        continue
-                    if not isinstance(content, str):
-                        content = json.dumps(content, ensure_ascii=False)
-                    if content.strip():
-                        cleaned.append({"role": role, "content": content[:max_text_chars]})
-                target = t.get("target") or t.get("completion") or t.get("response")
-                if isinstance(target, str) and target.strip():
-                    cleaned.append({"role": "assistant", "content": target[:max_text_chars]})
+                    text_c = _serialize_message_content(m, max_text_chars)
+                    if text_c:
+                        cleaned.append({"role": role, "content": text_c})
+                target = (
+                    t.get("target")
+                    or t.get("assistant")
+                    or t.get("assistant_message")
+                    or t.get("completion")
+                    or t.get("response")
+                )
+                target_text = _serialize_assistant_target(target, max_text_chars)
+                if target_text:
+                    cleaned.append({"role": "assistant", "content": target_text})
                 if any(m["role"] == "assistant" for m in cleaned):
                     best_msgs = cleaned
                     break
@@ -141,7 +209,16 @@ def _extract_messages_from_executor(rec: dict[str, Any], max_text_chars: int) ->
             return best_msgs
 
     prompt = str(rec.get("prompt") or "").strip()
-    summary = str(rec.get("summary") or rec.get("finalAnswer") or "").strip()
+    raw_summary = (
+        rec.get("summary")
+        or rec.get("finalAnswer")
+        or rec.get("output")
+        or rec.get("traceSummary")
+        or ""
+    )
+    if not isinstance(raw_summary, str):
+        raw_summary = json.dumps(raw_summary, ensure_ascii=False)
+    summary = raw_summary.strip()
     if not prompt:
         return []
     if not summary:
@@ -248,15 +325,17 @@ def export_evolve_posmem_splits(
                         sources.append(row)
                         kb_ids_by_scope.setdefault(scope, []).append(src_id)
 
-        # 2. Executor trajectories (prefer slimmed/converted rollouts, including .jsonl.gz, for multi-turn messages).
+        # 2. Executor trajectories (prefer slimmed/converted rollouts, including .jsonl.gz and Tinker RL shards).
         exec_candidates = [
             rdir / "converted" / "executor_rollouts.jsonl",
             exp_dir / "executor_trajectories.jsonl",
             rdir / "executor_rollouts.jsonl",
             rdir / "executor_trajectories.jsonl",
+            rdir / "recorded-rollouts.jsonl",
+            rdir / "evolve-opsd-twins.jsonl",
         ]
-        exec_path = _first_existing_jsonl(exec_candidates)
-        if exec_path is not None:
+        exec_paths = _existing_jsonl_files(exec_candidates)
+        for exec_path in exec_paths:
             with _open_jsonl_text(exec_path) as fh:
                 for line in fh:
                     s = line.strip()
@@ -287,10 +366,20 @@ def export_evolve_posmem_splits(
                     messages = _extract_messages_from_executor(rec, max_text_chars=max_text_chars)
                     if not messages:
                         continue
-                    passed = bool(rec.get("passed"))
+                    passed = bool(rec.get("passed")) or (
+                        rec.get("answers_withheld") is True and bool(rec.get("verified_retry_turns"))
+                    )
                     pkgs = [str(p) for p in (rec.get("mountedPackages") or rec.get("mounted_packages") or []) if p]
-                    scope = f"pkg:{pkgs[0]}" if pkgs else f"domain:{rec.get('domain') or 'software-engineering'}"
-                    aid = str(rec.get("attemptId") or rec.get("episode_id") or tid or "")
+                    dom = str(rec.get("domain") or rec.get("evolve_domain") or "software-engineering")
+                    scope = f"pkg:{pkgs[0]}" if pkgs else f"domain:{dom}"
+                    aid = str(
+                        rec.get("attemptId")
+                        or rec.get("episode_id")
+                        or rec.get("full_episode_key")
+                        or rec.get("verified_retry_attempt_id")
+                        or tid
+                        or ""
+                    )
                     dedup_key = f"exec:{tid}:{aid}"
                     if dedup_key in seen_keys:
                         continue
@@ -306,7 +395,7 @@ def export_evolve_posmem_splits(
                     row = {
                         "source_id": src_id,
                         "scope": scope,
-                        "domain": str(rec.get("domain") or "software-engineering"),
+                        "domain": dom,
                         "group_id": sg or tid or src_id,
                         "knowledge_sources": linked if linked else None,
                         "task_ids": [t for t in tids if t],
@@ -749,55 +838,54 @@ def export_variational_kb_rollouts(
             rp / "executor_trajectories.jsonl",
             rp / "converted" / "executor_rollouts.jsonl",
             rp / "executor_rollouts.jsonl",
+            rp / "recorded-rollouts.jsonl",
         ]
-        exec_path = _first_existing_jsonl(exec_candidates)
-        if exec_path is None:
-            continue
-        with _open_jsonl_text(exec_path) as fh:
-            for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except Exception:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                if _record_is_excluded(rec, excl):
-                    dropped_excluded += 1
-                    continue
-                prov = rec.get("provenance") if isinstance(rec.get("provenance"), dict) else {}
-                ret_ids = [
-                    str(x) for x in (
-                        rec.get("retrievedKbIds")
-                        or rec.get("retrieved_kb_ids")
-                        or prov.get("retrievedKbIds")
-                        or ()
-                    ) if x
-                ]
-                app_ids = [
-                    str(x) for x in (
-                        rec.get("appliedKbIds")
-                        or rec.get("applied_kb_ids")
-                        or rec.get("appliedKbRecordIds")
-                        or rec.get("applied_kb_record_ids")
-                        or prov.get("appliedKbIds")
-                        or ()
-                    ) if x
-                ]
-                if not ret_ids and not app_ids:
-                    continue
-                tid = str(rec.get("taskId") or rec.get("task_id") or "").strip()
-                if not tid:
-                    continue
-                attempts_per_task[tid] = attempts_per_task.get(tid, 0) + 1
-                raw_episodes.append({
-                    "rec": rec,
-                    "task_id": tid,
-                    "retrieved_ids": ret_ids,
-                    "applied_ids": app_ids,
-                })
+        for exec_path in _existing_jsonl_files(exec_candidates):
+            with _open_jsonl_text(exec_path) as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    if _record_is_excluded(rec, excl):
+                        dropped_excluded += 1
+                        continue
+                    prov = rec.get("provenance") if isinstance(rec.get("provenance"), dict) else {}
+                    ret_ids = [
+                        str(x) for x in (
+                            rec.get("retrievedKbIds")
+                            or rec.get("retrieved_kb_ids")
+                            or prov.get("retrievedKbIds")
+                            or ()
+                        ) if x
+                    ]
+                    app_ids = [
+                        str(x) for x in (
+                            rec.get("appliedKbIds")
+                            or rec.get("applied_kb_ids")
+                            or rec.get("appliedKbRecordIds")
+                            or rec.get("applied_kb_record_ids")
+                            or prov.get("appliedKbIds")
+                            or ()
+                        ) if x
+                    ]
+                    if not ret_ids and not app_ids:
+                        continue
+                    tid = str(rec.get("taskId") or rec.get("task_id") or "").strip()
+                    if not tid:
+                        continue
+                    attempts_per_task[tid] = attempts_per_task.get(tid, 0) + 1
+                    raw_episodes.append({
+                        "rec": rec,
+                        "task_id": tid,
+                        "retrieved_ids": ret_ids,
+                        "applied_ids": app_ids,
+                    })
 
     rows: list[dict[str, Any]] = []
     seen_rollouts: set[tuple[str, str, str]] = set()
@@ -923,12 +1011,12 @@ def export_variational_kb_rollouts(
 def _extract_steering_turn(rec: dict[str, Any], max_text_chars: int) -> tuple[list[dict[str, str]], list[Any], dict[str, Any]] | None:
     """Extract `(messages, tools, target_assistant_dict)` from a passing executor trajectory."""
     valid_roles = {"system", "user", "assistant", "tool"}
-    raw_turns = rec.get("turns") or rec.get("trajectory") or []
-    if isinstance(raw_turns, list):
+    raw_turns = _resolve_raw_turns_list(rec)
+    if raw_turns:
         for t in reversed(raw_turns):
             if not isinstance(t, dict):
                 continue
-            raw_msgs = t.get("messages") or t.get("context") or []
+            raw_msgs = t.get("messages") or t.get("context") or t.get("prompt") or []
             if not isinstance(raw_msgs, list) or not raw_msgs:
                 continue
             cleaned: list[dict[str, str]] = []
@@ -938,19 +1026,23 @@ def _extract_steering_turn(rec: dict[str, Any], max_text_chars: int) -> tuple[li
                 role = str(m.get("role") or "").strip().lower()
                 if role not in valid_roles:
                     continue
-                content = m.get("content")
-                if content is None:
-                    continue
-                if not isinstance(content, str):
-                    content = json.dumps(content, ensure_ascii=False)
-                if content.strip():
-                    cleaned.append({"role": role, "content": content[:max_text_chars]})
-            raw_tgt = t.get("target") or t.get("assistant") or t.get("completion") or t.get("response")
+                text_c = _serialize_message_content(m, max_text_chars)
+                if text_c:
+                    cleaned.append({"role": role, "content": text_c})
+            raw_tgt = (
+                t.get("target")
+                or t.get("assistant")
+                or t.get("assistant_message")
+                or t.get("completion")
+                or t.get("response")
+            )
             target: dict[str, Any] | None = None
             if isinstance(raw_tgt, dict):
                 c = raw_tgt.get("content")
                 if isinstance(c, str) and c.strip():
                     target = {"role": "assistant", "content": c[:max_text_chars]}
+                    if raw_tgt.get("tool_calls") or raw_tgt.get("calls"):
+                        target["tool_calls"] = raw_tgt.get("tool_calls") or raw_tgt.get("calls")
                 elif raw_tgt.get("tool_calls") or raw_tgt.get("calls"):
                     target = {**raw_tgt, "role": "assistant"}
             elif isinstance(raw_tgt, str) and raw_tgt.strip():
@@ -960,7 +1052,16 @@ def _extract_steering_turn(rec: dict[str, Any], max_text_chars: int) -> tuple[li
                 return cleaned, tools, target
 
     prompt = str(rec.get("prompt") or "").strip()
-    summary = str(rec.get("summary") or rec.get("finalAnswer") or rec.get("output") or "").strip()
+    raw_summary = (
+        rec.get("summary")
+        or rec.get("finalAnswer")
+        or rec.get("output")
+        or rec.get("traceSummary")
+        or ""
+    )
+    if not isinstance(raw_summary, str):
+        raw_summary = json.dumps(raw_summary, ensure_ascii=False)
+    summary = raw_summary.strip()
     if prompt and summary:
         return (
             [{"role": "user", "content": prompt[: max_text_chars // 2]}],
@@ -1062,46 +1163,49 @@ def export_inkling_steering_traces(
             rp / "exports" / "executor_trajectories.jsonl",
             rp / "executor_trajectories.jsonl",
             rp / "executor_rollouts.jsonl",
+            rp / "recorded-rollouts.jsonl",
+            rp / "evolve-opsd-twins.jsonl",
         ]
-        exec_path = _first_existing_jsonl(exec_candidates)
-        if exec_path is None:
-            continue
-        with _open_jsonl_text(exec_path) as fh:
-            for line in fh:
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    rec = json.loads(s)
-                except Exception:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                if _record_is_excluded(rec, excl):
-                    dropped_excluded += 1
-                    continue
-                if not bool(rec.get("passed")) or bool(rec.get("criticalFailure") or rec.get("critical_failure")):
-                    continue
-                tid = str(rec.get("taskId") or rec.get("task_id") or "").strip()
-                sg = str(rec.get("sourceGroup") or rec.get("source_group") or tid).strip()
-                if not tid or tid in excl or sg in excl:
-                    dropped_excluded += 1
-                    continue
-                extracted = _extract_steering_turn(rec, max_text_chars=max_text_chars)
-                if extracted is None:
-                    continue
-                messages, tools, target = extracted
-                pkgs = [str(p) for p in (rec.get("mountedPackages") or rec.get("mounted_packages") or ()) if p]
-                domain = str(rec.get("domain") or "software-engineering")
-                scope = f"pkg:{pkgs[0]}" if pkgs else f"domain:{domain}"
+        for exec_path in _existing_jsonl_files(exec_candidates):
+            with _open_jsonl_text(exec_path) as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    if _record_is_excluded(rec, excl):
+                        dropped_excluded += 1
+                        continue
+                    is_passed = bool(rec.get("passed")) or (
+                        rec.get("answers_withheld") is True and bool(rec.get("verified_retry_turns"))
+                    )
+                    if not is_passed or bool(rec.get("criticalFailure") or rec.get("critical_failure")):
+                        continue
+                    tid = str(rec.get("taskId") or rec.get("task_id") or "").strip()
+                    sg = str(rec.get("sourceGroup") or rec.get("source_group") or tid).strip()
+                    if not tid or tid in excl or sg in excl:
+                        dropped_excluded += 1
+                        continue
+                    extracted = _extract_steering_turn(rec, max_text_chars=max_text_chars)
+                    if extracted is None:
+                        continue
+                    messages, tools, target = extracted
+                    pkgs = [str(p) for p in (rec.get("mountedPackages") or rec.get("mounted_packages") or ()) if p]
+                    domain = str(rec.get("domain") or rec.get("evolve_domain") or "software-engineering")
+                    scope = f"pkg:{pkgs[0]}" if pkgs else f"domain:{domain}"
 
-                # Choose a unique header present in `messages` for `run_t2.Sites` (`init_header_state`).
-                header = ""
-                if messages and messages[0]["role"] == "system" and messages[0]["content"].strip():
-                    header = messages[0]["content"].strip()
-                else:
-                    header = f"You are executing a Natlang {scope} engineering task."
-                    messages = [{"role": "system", "content": header}, *messages]
+                    # Choose a unique header present in `messages` for `run_t2.Sites` (`init_header_state`).
+                    header = ""
+                    if messages and messages[0]["role"] == "system" and messages[0]["content"].strip():
+                        header = messages[0]["content"].strip()
+                    else:
+                        header = f"You are executing a Natlang {scope} engineering task."
+                        messages = [{"role": "system", "content": header}, *messages]
 
                 # Gather genuine privileged KB context distinct from `header` (prefer applied/retrieved KB lessons,
                 # then same-scope high-lift sibling lessons, then verifier/trace diagnostics).

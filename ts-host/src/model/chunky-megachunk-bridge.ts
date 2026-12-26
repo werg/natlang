@@ -78,6 +78,93 @@ export type ChunkyMegachunkBridgeOptions = (
   onKbPromote?: (callId: string, response: ChunkyKbPromoteResponse) => void;
 };
 
+function decodeBase64Bytes(b64: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(b64, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function encodeBase64Bytes(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  }
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]!);
+  return btoa(bin);
+}
+
+function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Merge consecutive compatible `[T_i, K, D]` rolling code packets along axis 0 so multi-turn
+ * children preserve every turn's rolling codes without overwriting earlier turns.
+ */
+function mergeEncodedMegachunks(packets: readonly EncodedMegachunk[]): EncodedMegachunk[] {
+  if (packets.length <= 1) return [...packets];
+  const groups: EncodedMegachunk[][] = [];
+  for (const pkt of packets) {
+    const prevGroup = groups.at(-1);
+    const prev = prevGroup?.[0];
+    const compatible = Boolean(
+      prev
+      && prev.dtype === pkt.dtype
+      && (prev.format ?? 'rolling.codes.v1') === (pkt.format ?? 'rolling.codes.v1')
+      && prev.code_shape.length === 3
+      && pkt.code_shape.length === 3
+      && prev.code_shape[1] === pkt.code_shape[1]
+      && prev.code_shape[2] === pkt.code_shape[2],
+    );
+    if (compatible && prevGroup) {
+      prevGroup.push(pkt);
+    } else {
+      groups.push([pkt]);
+    }
+  }
+  return groups.map(group => {
+    if (group.length === 1) return group[0]!;
+    const first = group[0]!;
+    const codeParts = group.map(p => decodeBase64Bytes(p.code_b64));
+    const mergedCodeBytes = concatBytes(codeParts);
+    const totalT = group.reduce((acc, p) => acc + Number(p.code_shape[0] ?? 0), 0);
+    const allHavePooled = group.every(
+      p => typeof p.pooled_b64 === 'string' && Array.isArray(p.pooled_shape) && p.pooled_shape.length === 2
+        && p.pooled_shape[1] === first.pooled_shape?.[1],
+    );
+    let pooledB64: string | undefined;
+    let pooledShape: [number, number] | undefined;
+    let pooledByteLen = 0;
+    if (allHavePooled) {
+      const pooledBytes = concatBytes(group.map(p => decodeBase64Bytes(p.pooled_b64!)));
+      pooledB64 = encodeBase64Bytes(pooledBytes);
+      pooledShape = [totalT, Number(first.pooled_shape![1])];
+      pooledByteLen = pooledBytes.byteLength;
+    }
+    return {
+      ...(first.format ? { format: first.format } : {}),
+      code_b64: encodeBase64Bytes(mergedCodeBytes),
+      code_shape: [totalT, Number(first.code_shape[1]), Number(first.code_shape[2])],
+      ...(pooledB64 && pooledShape ? { pooled_b64: pooledB64, pooled_shape: pooledShape } : {}),
+      dtype: first.dtype,
+      byte_size: mergedCodeBytes.byteLength + pooledByteLen,
+    };
+  });
+}
+
 function encodedMetaOf(encoded: EncodedMegachunk | undefined): ChunkyEncodedMegachunkMeta | undefined {
   if (!encoded) return undefined;
   return {
@@ -193,8 +280,14 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
   private readonly pendingSessions = new Map<string, Promise<string>>();
   /** invocationId -> formatted goal prompt for query-aware child compression. */
   private readonly invocationGoals = new Map<string, string>();
-  /** Optional latent tensors already encoded by a chunky-backed child invocation. */
-  private readonly childEncodedTensors = new Map<string, EncodedMegachunk>();
+  /** childCallId -> parentCallId recorded at invocation start for deferred KB-only child forks. */
+  private readonly invocationParents = new Map<string, string>();
+  /** invocationId -> task/family metadata recorded at invocation start. */
+  private readonly invocationMeta = new Map<string, { taskId?: string; family?: string }>();
+  /** Invocations whose Chunky session was KB-forked and must reset conversation KV on Turn 1. */
+  private readonly sessionsNeedingConversationReset = new Set<string>();
+  /** Accumulated latent tensors produced across all turns of a chunky-backed child invocation. */
+  private readonly childEncodedTensors = new Map<string, EncodedMegachunk[]>();
   /** Compact megachunk handles accumulated per parent invocation for history & telemetry. */
   private readonly parentMegachunks = new Map<string, ChunkyMegachunkTelemetry[]>();
   /** Sessions created/owned by this bridge (vs externally registered ones). */
@@ -209,6 +302,8 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
   private readonly invocationKbContexts = new Map<string, ChunkyKbStartContext>();
   /** Subscribers notified when an invocation ends (e.g. `ChunkyModelDriver` watermark pruning). */
   private readonly endListeners = new Set<(callId: string) => void>();
+  /** True when a native `ChunkyModelDriver` is bound to this bridge (defers generation session creation to Turn 1). */
+  private nativeDriverAttached = false;
 
   constructor(options: ChunkyMegachunkBridgeOptions) {
     this.client = options.client ?? new ChunkySessionClient({
@@ -252,9 +347,44 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     this.invocationGoals.set(invocationId, goalText);
   }
 
-  /** Register a pre-encoded latent megachunk tensor produced by a `chunky`-backed child invocation. */
+  /** Accumulate a pre-encoded latent megachunk tensor produced by a `chunky`-backed child turn. */
   registerChildEncodedMegachunk(childCallId: string, encoded: EncodedMegachunk): void {
-    this.childEncodedTensors.set(childCallId, encoded);
+    let list = this.childEncodedTensors.get(childCallId);
+    if (!list) {
+      list = [];
+      this.childEncodedTensors.set(childCallId, list);
+    }
+    list.push(encoded);
+  }
+
+  /** Record whether a native `ChunkyModelDriver` owns generation sessions on this bridge. */
+  setNativeDriverAttached(attached = true): void {
+    this.nativeDriverAttached = attached;
+  }
+
+  /** True if a native `ChunkyModelDriver` is attached to this bridge. */
+  hasNativeDriver(): boolean {
+    return this.nativeDriverAttached;
+  }
+
+  /** True if child invocations should inherit parent KB via O(1) session forking. */
+  shouldForkChildSessions(): boolean {
+    return this.forkChildSessions;
+  }
+
+  /** Look up the recorded parent invocation ID for a child invocation, if any. */
+  getParentCallId(invocationId: string): string | undefined {
+    return this.invocationParents.get(invocationId);
+  }
+
+  /** Look up recorded task/family metadata for an invocation, if any. */
+  getInvocationMeta(invocationId: string): { taskId?: string; family?: string } | undefined {
+    return this.invocationMeta.get(invocationId);
+  }
+
+  /** Consume and return whether an invocation's forked session requires a fresh conversation reset on Turn 1. */
+  consumeConversationReset(invocationId: string): boolean {
+    return this.sessionsNeedingConversationReset.delete(invocationId);
   }
 
   /** Inspect all megachunk handles delivered to a given parent invocation so far. */
@@ -322,7 +452,7 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     }
   }
 
-  /** Fork the parent invocation's `chunky` session O(1) for a child invocation, forwarding `task_id` & `family`. */
+  /** Fork the parent invocation's `chunky` session O(1) for a child invocation, forwarding `task_id`, `family`, and `inherit_kv`. */
   async forkChildSession(
     parentCallId: string,
     childCallId: string,
@@ -334,6 +464,7 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     if (inflight) return inflight;
     const effFamily = opts?.family ?? this.family;
     const effTaskId = opts?.task_id ?? opts?.taskId;
+    const effInheritKv = opts?.inherit_kv ?? opts?.inheritKv;
     const promise = (async () => {
       const parentSessionId = await this.ensureSession(parentCallId, {
         ...(effTaskId ? { taskId: effTaskId } : {}),
@@ -343,9 +474,13 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
         ...(effTaskId ? { taskId: effTaskId } : {}),
         ...(effFamily ? { family: effFamily } : {}),
         ...(opts?.sourceId || opts?.source_id ? { sourceId: opts.source_id ?? opts.sourceId } : {}),
+        ...(effInheritKv !== undefined ? { inheritKv: effInheritKv } : {}),
       });
       this.sessions.set(childCallId, forked.session_id);
       this.ownedSessions.add(childCallId);
+      if (effInheritKv === false) {
+        this.sessionsNeedingConversationReset.add(childCallId);
+      }
       return forked.session_id;
     })();
     this.pendingSessions.set(childCallId, promise);
@@ -387,15 +522,29 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
   }
 
   async onInvocationStart(
-    context: ChunkyInvocationStartContext & { queryText?: string; family?: string },
+    context: ChunkyInvocationStartContext & { queryText?: string; family?: string; chunkyNative?: boolean },
   ): Promise<void> {
     const goal = formatParentGoal(context);
     this.invocationGoals.set(context.callId, goal);
     const effFamily = context.family ?? this.family;
+    if (context.parentCallId) {
+      this.invocationParents.set(context.callId, context.parentCallId);
+    }
+    this.invocationMeta.set(context.callId, { taskId: context.taskId, family: effFamily });
+
+    // When a native `ChunkyModelDriver` drives generation, NEVER eagerly create a prompt-less
+    // generation session or eagerly KV-fork a mid-turn parent session here. Defer session
+    // creation / KB-only child forking until Turn 1 has the real systemPrompt + tool schemas.
+    const isNativeDriver = context.chunkyNative === true || this.nativeDriverAttached;
+    if (isNativeDriver) {
+      return;
+    }
+
     if (context.parentCallId && this.forkChildSessions) {
       await this.forkChildSession(context.parentCallId, context.callId, {
         taskId: context.taskId,
         family: effFamily,
+        inheritKv: false,
       });
     } else if (this.kbId || this.queryKbOnStart) {
       await this.ensureSession(context.callId, {
@@ -424,25 +573,74 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
 
   async onChildComplete(context: ChunkyChildCompleteContext): Promise<ChunkyMegachunkTelemetry> {
     const parentSessionId = await this.ensureSession(context.parentCallId);
-    const directEncoded = context.encodedMegachunk ?? this.childEncodedTensors.get(context.callId);
-    if (directEncoded) {
-      this.childEncodedTensors.delete(context.callId);
-    }
+    const queuedEncoded = this.childEncodedTensors.get(context.callId);
+    this.childEncodedTensors.delete(context.callId);
+    const directPackets: EncodedMegachunk[] = context.encodedMegachunk
+      ? [context.encodedMegachunk]
+      : (queuedEncoded && queuedEncoded.length > 0 ? queuedEncoded : []);
 
     let response: PrefillMegachunkResponse;
     let handoffMode: 'trace_encode' | 'encoded_tensor';
     let traceChars: number | undefined;
     let effectiveWriteToKb: boolean;
+    let totalChunksAdded = 0;
+    let finalEncodedPacket: EncodedMegachunk | undefined;
 
-    if (directEncoded) {
+    if (directPackets.length > 0) {
       handoffMode = 'encoded_tensor';
-      // Direct latent packets carry encoded_megachunk without text/tokens; chunky rejects write_to_kb: true with HTTP 400.
+      const mergedPackets = mergeEncodedMegachunks(directPackets);
+      let lastResp: PrefillMegachunkResponse | undefined;
+      for (const pkt of mergedPackets) {
+        const resp = await this.client.prefillMegachunk(parentSessionId, {
+          encodedMegachunk: pkt,
+          writeToKb: false,
+          ...(this.returnTensors ? { returnTensors: true } : {}),
+        });
+        totalChunksAdded += resp.chunks_added;
+        lastResp = resp;
+        finalEncodedPacket = resp.encoded_megachunk ?? pkt;
+      }
+      response = {
+        ...lastResp!,
+        chunks_added: totalChunksAdded,
+      };
+      // Direct latent packets skip trace re-encoding for conversation state, but must NOT
+      // silently disable `writeToKb` / `promoteOnVerified`: attach the structured child trace
+      // into the parent session's local KB via `/kb/attach` whenever `writeToKb` is enabled.
       effectiveWriteToKb = false;
-      response = await this.client.prefillMegachunk(parentSessionId, {
-        encodedMegachunk: directEncoded,
-        writeToKb: false,
-        ...(this.returnTensors ? { returnTensors: true } : {}),
-      });
+      if (this.writeToKb) {
+        const traceText = formatSubagentTraceForMegachunk({
+          name: context.name,
+          definitionId: context.definitionId,
+          callId: context.callId,
+          params: context.params,
+          returns: context.returns,
+          instructions: context.instructions,
+          events: context.events,
+          outcome: context.outcome,
+          detail: context.detail,
+          returnValue: context.returnValue,
+          hasReturnValue: context.hasReturnValue,
+        }, { maxChars: this.maxTraceChars });
+        if (traceText.trim()) {
+          traceChars = traceText.length;
+          const promptText = this.invocationGoals.get(context.parentCallId) ?? '';
+          await this.client.attachLocalKb(
+            parentSessionId,
+            [
+              {
+                text: traceText,
+                sourceId: `child:${context.name}:${context.callId}`,
+                ...(context.taskId ? { taskId: context.taskId } : {}),
+                ...(this.family ? { groupId: this.family } : {}),
+                ...(promptText ? { promptText } : {}),
+              },
+            ],
+            ...(promptText ? [{ taskPrompt: promptText }] : []),
+          );
+          effectiveWriteToKb = true;
+        }
+      }
     } else {
       handoffMode = 'trace_encode';
       effectiveWriteToKb = this.writeToKb;
@@ -469,9 +667,10 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
         ...(context.taskId ? { taskId: context.taskId } : {}),
         ...(this.family ? { groupId: this.family } : {}),
       });
+      finalEncodedPacket = response.encoded_megachunk;
     }
 
-    const encodedMeta = encodedMetaOf(response.encoded_megachunk ?? directEncoded);
+    const encodedMeta = encodedMetaOf(finalEncodedPacket);
     const telemetry: ChunkyMegachunkTelemetry = {
       megachunk_id: response.megachunk_id,
       chunks_added: response.chunks_added,
@@ -506,6 +705,9 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     meta?: ChunkyInvocationEndMeta,
   ): Promise<void> {
     this.invocationGoals.delete(callId);
+    this.invocationParents.delete(callId);
+    this.invocationMeta.delete(callId);
+    this.sessionsNeedingConversationReset.delete(callId);
     this.childEncodedTensors.delete(callId);
     this.invocationKbContexts.delete(callId);
     const markedVerified = this.verifiedInvocations.delete(callId);
@@ -562,6 +764,9 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     const owned = new Set(this.ownedSessions);
     this.ownedSessions.clear();
     this.invocationGoals.clear();
+    this.invocationParents.clear();
+    this.invocationMeta.clear();
+    this.sessionsNeedingConversationReset.clear();
     this.childEncodedTensors.clear();
     this.sessionsWithKbWrites.clear();
     this.sessionsWithSystemPrompt.clear();
