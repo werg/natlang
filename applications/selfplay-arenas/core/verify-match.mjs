@@ -7,10 +7,10 @@
 // the doctrine, runs multi-seed competitive matches against rival factions (comparing against the
 // faction's starting weak_baseline!), and prints structured JSON + exits 0 if the evolved codebase
 // beats baseline and clears the objective threshold (or exits 1 with rich replay diagnosis for the Architect).
-import { existsSync, readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { findWorld } from './registry.mjs'
+import { ENGINE_BY_ID, findWorld } from './registry.mjs'
 import { checkFactionDoctrine, loadFactionWorkspace, runMatch } from './harness.mjs'
 
 function arg(argv, flag, fallback = null) {
@@ -21,20 +21,66 @@ function arg(argv, flag, fallback = null) {
 export async function verifyWorkspace({
   worldId,
   workspaceDir,
+  worldFile = null,
   factionId = null,
   seeds = [11, 29, 47],
   workerMode = 'sim',
   minReward = 0.55,
   requireBeatBaseline = true,
+  reportFile = null,
+  captureDir = null,
 }) {
-  const found = findWorld(worldId)
+  let found = null
+  if (worldFile) {
+    try {
+      const payload = JSON.parse(readFileSync(resolve(worldFile), 'utf8'))
+      const fam = payload.family || payload.world?.family
+      const engine = ENGINE_BY_ID.get(fam)
+      const world = payload.world || payload
+      if (engine && world && world.id) {
+        found = { family: engine.FAMILY_ID, engine, world }
+      }
+    } catch (err) {
+      return { ok: false, reward: 0, error: `Failed to load worldFile ${worldFile}: ${err.message}` }
+    }
+  } else {
+    found = findWorld(worldId)
+  }
   if (!found) {
     return { ok: false, reward: 0, error: `Unknown worldId: ${worldId}` }
   }
   const { engine, world } = found
+  const resolvedWorldId = worldId || world.id
   const targetFaction = factionId || world.factions[0].id
   const weakBase = engine.baselineCodebase(world, targetFaction, 'weak_baseline')
   const candidate = loadFactionWorkspace(workspaceDir, weakBase)
+
+  const finish = (payload) => {
+    if (reportFile) {
+      try {
+        const rp = resolve(reportFile)
+        mkdirSync(dirname(rp), { recursive: true })
+        const tmp = `${rp}.tmp.${process.pid}`
+        writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+        renameSync(tmp, rp)
+      } catch {
+        // never fail verification on report write error
+      }
+    }
+    if (captureDir) {
+      try {
+        const cd = resolve(captureDir)
+        mkdirSync(cd, { recursive: true })
+        for (const fname of ['doctrine.ts', 'worker_directives.json', 'strategy.md']) {
+          const src = join(workspaceDir, fname)
+          if (existsSync(src)) copyFileSync(src, join(cd, fname))
+        }
+      } catch {
+        // best-effort snapshot capture for peer Elo self-play
+      }
+    }
+    return payload
+  }
 
   // 1. Validate worker_directives.json syntax explicitly
   const dirPath = join(workspaceDir, 'worker_directives.json')
@@ -42,35 +88,47 @@ export async function verifyWorkspace({
     try {
       const parsed = JSON.parse(readFileSync(dirPath, 'utf8'))
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return {
+        return finish({
           ok: false,
           reward: 0,
-          worldId,
+          worldId: resolvedWorldId,
+          family: engine.FAMILY_ID,
           factionId: targetFaction,
+          hasTypeOrJsonError: true,
+          totalDelegations: 0,
+          totalRuntimeErrors: 0,
           problems: ['worker_directives.json must be a JSON object mapping role names to concise directive strings.'],
-        }
+        })
       }
     } catch (err) {
-      return {
+      return finish({
         ok: false,
         reward: 0,
-        worldId,
+        worldId: resolvedWorldId,
+        family: engine.FAMILY_ID,
         factionId: targetFaction,
+        hasTypeOrJsonError: true,
+        totalDelegations: 0,
+        totalRuntimeErrors: 0,
         problems: [`Invalid JSON in worker_directives.json: ${err.message}`],
-      }
+      })
     }
   }
 
   // 2. Real TypeScript check of doctrine.ts
   const typeErrors = checkFactionDoctrine(candidate.doctrine)
   if (typeErrors.length) {
-    return {
+    return finish({
       ok: false,
       reward: 0,
-      worldId,
+      worldId: resolvedWorldId,
+      family: engine.FAMILY_ID,
       factionId: targetFaction,
+      hasTypeOrJsonError: true,
+      totalDelegations: 0,
+      totalRuntimeErrors: 0,
       problems: typeErrors,
-    }
+    })
   }
 
   // 3. Run paired matches across seeds: candidate vs rivals AND baseline vs same rivals
@@ -171,12 +229,13 @@ export async function verifyWorkspace({
     problems.push('Doctrine never delegated to weaker worker specialists (ctx.delegate). Combine crisp tactics with worker delegation.')
   }
 
-  return {
+  return finish({
     ok: problems.length === 0,
     reward,
-    worldId,
+    worldId: resolvedWorldId,
     family: engine.FAMILY_ID,
     factionId: targetFaction,
+    hasTypeOrJsonError: false,
     winRate: Number(winRate.toFixed(3)),
     avgCandidateScore: Number(avgCand.toFixed(2)),
     avgBaselineScore: Number(avgBase.toFixed(2)),
@@ -187,12 +246,13 @@ export async function verifyWorkspace({
     totalRuntimeErrors,
     problems,
     matches: matchReports,
-  }
+  })
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const argv = process.argv.slice(2)
   const worldId = arg(argv, '--world')
+  const worldFile = arg(argv, '--world-file', null)
   const workspaceDir = resolve(arg(argv, '--workspace', '.'))
   const factionId = arg(argv, '--faction', null)
   const seeds = arg(argv, '--seeds', '11,29,47')
@@ -202,12 +262,25 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const workerMode = arg(argv, '--worker', 'sim')
   const minReward = Number(arg(argv, '--min-reward', '0.55'))
   const requireBeatBaseline = !argv.includes('--no-beat-baseline')
+  const reportFile = arg(argv, '--report-file', null)
+  const captureDir = arg(argv, '--capture-dir', null)
 
-  if (!worldId) {
-    console.error('Usage: node verify-match.mjs --world <worldId> --workspace <dir> [--faction <id>] [--seeds 11,29,47]')
+  if (!worldId && !worldFile) {
+    console.error('Usage: node verify-match.mjs --world <worldId> [--world-file <json>] --workspace <dir> [--faction <id>] [--seeds 11,29,47]')
     process.exit(2)
   }
-  const result = await verifyWorkspace({ worldId, workspaceDir, factionId, seeds, workerMode, minReward, requireBeatBaseline })
+  const result = await verifyWorkspace({
+    worldId,
+    worldFile,
+    workspaceDir,
+    factionId,
+    seeds,
+    workerMode,
+    minReward,
+    requireBeatBaseline,
+    reportFile,
+    captureDir,
+  })
   console.log(JSON.stringify(result, null, 2))
   process.exit(result.ok ? 0 : 1)
 }

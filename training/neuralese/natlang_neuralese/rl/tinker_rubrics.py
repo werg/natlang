@@ -30,6 +30,7 @@ RUBRIC_FAMILIES = (
     'counterfactual_lift',
     'evolve_swe',
     'evolve_architect',
+    'evolve_game_arena',
 )
 ADVANCED_RUBRIC_FAMILIES = (
     'repo_swe',
@@ -45,6 +46,7 @@ DEFAULT_RUBRIC_MIX: dict[str, float] = {
     'counterfactual_lift': 0.0,
     'evolve_swe': 0.0,
     'evolve_architect': 0.0,
+    'evolve_game_arena': 0.0,
 }
 
 _NL_CALL_RE = re.compile(r'\bnl(?:\.with)?\s*(?:<|`|\()')
@@ -148,6 +150,10 @@ _RUBRIC_ALIASES = {
     'evolve_architect': 'evolve_architect',
     'evolve_e2e': 'evolve_architect',
     'architect': 'evolve_architect',
+    'evolve_game_arena': 'evolve_game_arena',
+    'game_arena': 'evolve_game_arena',
+    'game_arenas': 'evolve_game_arena',
+    'selfplay_arena': 'evolve_game_arena',
 }
 
 
@@ -2150,6 +2156,127 @@ def score_evolve_architect_rubric(
     )
 
 
+# --------------------------------------------------------------------------- Rubric 7: Competitive Multi-Agent Game Arena Self-Play
+
+
+def score_evolve_game_arena_rubric(
+    *,
+    passed: bool,
+    game_reward: float = 0.0,
+    win_rate: float = 0.0,
+    improvement_over_baseline: float = 0.0,
+    legality_rate: float = 0.0,
+    total_delegations: int = 0,
+    total_runtime_errors: int = 0,
+    has_type_or_json_error: bool = False,
+    elo_before: float = 1200.0,
+    elo_after: float = 1200.0,
+    elo_margin_scale: float = 0.12,
+    timed_out: bool = False,
+    truncated: bool = False,
+    critical_failure: bool = False,
+    model_calls: int | None = None,
+    call_budget: int | None = None,
+    completion_tokens: int | None = None,
+    token_budget: int | None = None,
+    efficiency_bonus_cap: float = 0.05,
+    nested_child_calls: int = 0,
+    called_procedures: int = 0,
+    applied_kb_count: int = 0,
+) -> RubricScore:
+    """Rubric 7: Competitive multi-agent game-arena self-play (``domains/game-arenas``).
+
+    Enforces strict reward-hygiene invariants:
+      - Zero reward (``0.0``) for timeouts, truncations, critical failures, TypeScript/JSON errors,
+        simulation runtime errors (``total_runtime_errors > 0``), or zero weak-worker delegation
+        (``total_delegations <= 0``).
+      - Continuous ``[0, 1]`` game-objective reward from ``verify-match.mjs`` provides smooth
+        within-group RL advantage spread across valid delegating doctrines.
+      - Adds bounded Elo self-play margin (from peer + frozen-anchor matches, capped to
+        ``[-0.10, +elo_margin_scale]``) and a verified-pass bonus (``+0.15`` when ``ok=True``)
+        plus pass-only efficiency/nested/KB bonuses so passing doctrines strictly dominate.
+    """
+    is_to = bool(timed_out or truncated)
+    is_crit = bool(critical_failure)
+    has_err = bool(has_type_or_json_error or int(total_runtime_errors) > 0)
+    zero_deleg = int(total_delegations) <= 0
+    if is_to or is_crit or has_err or zero_deleg:
+        return RubricScore(
+            family='evolve_game_arena',
+            reward=0.0,
+            passed=False,
+            timed_out=is_to,
+            components={
+                'game_reward': 0.0,
+                'elo_margin_bonus': 0.0,
+                'pass_bonus': 0.0,
+                'efficiency': 0.0,
+                'nested_proc': 0.0,
+                'kb_used': 0.0,
+                'win_rate': max(0.0, min(1.0, float(win_rate or 0.0))),
+                'improvement_over_baseline': float(improvement_over_baseline or 0.0),
+                'legality_rate': max(0.0, min(1.0, float(legality_rate or 0.0))),
+                'total_delegations': float(max(0, int(total_delegations))),
+                'total_runtime_errors': float(max(0, int(total_runtime_errors))),
+                'has_type_or_json_error': 1.0 if has_type_or_json_error else 0.0,
+                'zero_delegation_gate': 1.0 if zero_deleg else 0.0,
+                'critical_failure': 1.0 if is_crit else 0.0,
+                'elo_before': float(elo_before),
+                'elo_after': float(elo_after),
+                'elo_delta': round(float(elo_after) - float(elo_before), 3),
+            },
+        )
+
+    base_game = _clamp01(float(game_reward))
+    elo_delta = float(elo_after) - float(elo_before)
+    elo_cap = max(0.0, min(0.20, float(elo_margin_scale)))
+    raw_elo_bonus = elo_cap * math.tanh(elo_delta / 24.0) if abs(elo_delta) > 1e-6 else 0.0
+    elo_bonus = max(-0.10, min(elo_cap, raw_elo_bonus))
+    # Never push a valid delegating attempt's continuous score below 0.01 via Elo penalty alone.
+    effective_elo = max(-max(0.0, base_game - 0.01), elo_bonus)
+
+    pass_bonus = 0.15 if bool(passed) else 0.0
+    eff = (
+        _efficiency_bonus(
+            completion_tokens,
+            token_budget,
+            efficiency_bonus_cap,
+            secondary_used=model_calls,
+            secondary_budget=call_budget,
+        )
+        if bool(passed)
+        else 0.0
+    )
+    nested_bonus = 0.04 if (bool(passed) and (int(called_procedures) > 0 or int(nested_child_calls) > 0)) else 0.0
+    kb_bonus = 0.02 if (bool(passed) and int(applied_kb_count) > 0) else 0.0
+    total_reward = max(0.0, base_game + effective_elo + pass_bonus + eff + nested_bonus + kb_bonus)
+    return RubricScore(
+        family='evolve_game_arena',
+        reward=round(total_reward, 6),
+        passed=bool(passed),
+        timed_out=False,
+        components={
+            'game_reward': round(base_game, 6),
+            'elo_margin_bonus': round(effective_elo, 6),
+            'pass_bonus': pass_bonus,
+            'efficiency': round(eff, 6),
+            'nested_proc': nested_bonus,
+            'kb_used': kb_bonus,
+            'win_rate': round(_clamp01(float(win_rate or 0.0)), 4),
+            'improvement_over_baseline': round(float(improvement_over_baseline or 0.0), 4),
+            'legality_rate': round(_clamp01(float(legality_rate or 0.0)), 4),
+            'total_delegations': float(int(total_delegations)),
+            'total_runtime_errors': 0.0,
+            'has_type_or_json_error': 0.0,
+            'zero_delegation_gate': 0.0,
+            'critical_failure': 0.0,
+            'elo_before': round(float(elo_before), 2),
+            'elo_after': round(float(elo_after), 2),
+            'elo_delta': round(elo_delta, 3),
+        },
+    )
+
+
 # --------------------------------------------------------------------------- Unified Rubric Dispatch
 
 
@@ -2222,6 +2349,36 @@ def score_episode_by_rubric(
     eff_comp_tokens = completion_tokens if completion_tokens is not None else inkling_tokens
     eff_tok_budget = token_budget if token_budget is not None else inkling_token_budget
     eff_cap_05 = 0.05 if efficiency_bonus_cap is None else max(0.0, float(efficiency_bonus_cap))
+
+    if canon == 'evolve_game_arena':
+        sc = scored_row or {}
+        crit = bool(sc.get('critical_failure') or sc.get('criticalFailure'))
+        gm = sc.get('game_arena_report') if isinstance(sc.get('game_arena_report'), Mapping) else {}
+        g_reward = gm.get('reward', sc.get('game_reward', graded))
+        score = score_evolve_game_arena_rubric(
+            passed=bool(gm.get('ok', passed)) and bool(passed),
+            game_reward=float(g_reward or 0.0),
+            win_rate=float(gm.get('winRate', sc.get('win_rate', 0.0)) or 0.0),
+            improvement_over_baseline=float(gm.get('improvementOverBaseline', sc.get('improvement_over_baseline', 0.0)) or 0.0),
+            legality_rate=float(gm.get('legalityRate', sc.get('legality_rate', 0.0)) or 0.0),
+            total_delegations=int(gm.get('totalDelegations', sc.get('total_delegations', 0)) or 0),
+            total_runtime_errors=int(gm.get('totalRuntimeErrors', sc.get('total_runtime_errors', 0)) or 0),
+            has_type_or_json_error=bool(gm.get('hasTypeOrJsonError', sc.get('has_type_or_json_error', False))),
+            elo_before=float(sc.get('elo_before', 1200.0) or 1200.0),
+            elo_after=float(sc.get('elo_after', sc.get('elo_before', 1200.0)) or 1200.0),
+            timed_out=is_to,
+            truncated=any_truncated,
+            critical_failure=crit,
+            model_calls=model_calls,
+            call_budget=call_budget,
+            completion_tokens=eff_comp_tokens,
+            token_budget=eff_tok_budget,
+            efficiency_bonus_cap=eff_cap_05,
+            nested_child_calls=int(sc.get('nested_child_calls') or sc.get('nestedChildCalls') or 0),
+            called_procedures=int(sc.get('called_procedures_count') or len(sc.get('calledProcedures') or ())),
+            applied_kb_count=int(sc.get('applied_kb_count') or len(sc.get('appliedKbIds') or ())),
+        )
+        return outcome, score
 
     if canon == 'evolve_swe':
         sc = scored_row or {}

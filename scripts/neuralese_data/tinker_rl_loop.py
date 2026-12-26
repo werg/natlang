@@ -21,6 +21,7 @@ import argparse
 import collections
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -111,6 +112,10 @@ from tinker_natlang import (  # noqa: E402
 
 
 DEFAULT_EVOLVE_DOMAIN = 'domains/software-engineering'
+DEFAULT_GAME_ARENA_DOMAIN = 'domains/game-arenas'
+DEFAULT_GAME_ARENA_TRAIN_TASKS = 'domains/game-arenas/tasks/train.json'
+DEFAULT_GAME_ARENA_HOLDOUT_TASKS = 'domains/game-arenas/tasks/holdout.json'
+DEFAULT_GAME_ARENA_SANITY_TASKS = 'domains/game-arenas/tasks/sanity.json'
 DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
 DEFAULT_EVOLVE_MAX_SECONDS = 240
 DEFAULT_EVOLVE_MAX_EPOCHS = 1
@@ -126,6 +131,7 @@ DEFAULT_WEAKNESS_REPLAY_SHARE = 0.15
 CURRICULUM_V2_BUCKETS = frozenset({
     'evolve_swe',
     'evolve_architect',
+    'evolve_game_arena',
     'natlang_grpo',
     'repo_swe',
     'program_authoring',
@@ -846,6 +852,7 @@ def resolve_rubric_mix(args: argparse.Namespace) -> dict[str, float]:
         return explicit
     pool_to_rubric = (
         ('evolve_tasks', 'evolve_swe'),
+        ('game_arena_tasks', 'evolve_game_arena'),
         ('swe_tasks', 'repo_swe'),
         ('authoring_tasks', 'program_authoring'),
         ('delegation_tasks', 'delegation_steering'),
@@ -2877,6 +2884,525 @@ def load_evolve_tasks(
     return rows
 
 
+def load_game_arena_holdout_exclusions(
+    holdout_path: str | os.PathLike[str] | None = None,
+    *,
+    domain_dir: str | os.PathLike[str] = DEFAULT_GAME_ARENA_DOMAIN,
+    require_holdout_file: bool = True,
+) -> frozenset[str]:
+    """Fail-closed loader for ``domains/game-arenas/tasks/holdout.json`` + domain ``exclusions.json``.
+
+    Returns every holdout task ``id``, ``worldId``, ``game-arena:<worldId>``, and ``sourceGroup`` so
+    holdout worlds can NEVER enter RL training or procedural world mutation.
+    """
+    dom = Path(domain_dir)
+    if not dom.is_absolute():
+        dom = (REPO / dom).resolve()
+    hp = Path(holdout_path) if holdout_path is not None else (dom / 'tasks' / 'holdout.json')
+    if not hp.is_absolute():
+        hp = (REPO / hp).resolve()
+    if require_holdout_file and not hp.is_file():
+        raise FileNotFoundError(
+            f'Fail-closed game-arena holdout file missing: {hp}. '
+            'Run applications/selfplay-arenas/core/build-tasks.mjs or pass --game-arena-holdout.'
+        )
+
+    out: set[str] = set()
+    if hp.is_file():
+        raw_list = json.loads(hp.read_text(encoding='utf-8'))
+        if not isinstance(raw_list, list) or not raw_list:
+            raise ValueError(f'Fail-closed game-arena holdout file {hp} must be a non-empty JSON list.')
+        for row in raw_list:
+            if not isinstance(row, Mapping):
+                continue
+            tid = str(row.get('id') or '').strip()
+            sg = str(row.get('sourceGroup') or row.get('source_group') or '').strip()
+            meta = row.get('metadata') if isinstance(row.get('metadata'), Mapping) else {}
+            wid = str(meta.get('worldId') or row.get('worldId') or '').strip()
+            for tok in (tid, sg, wid, f'game-arena:{wid}' if wid else ''):
+                if tok:
+                    out.add(tok)
+    dom_excl = dom / '.natlang' / 'exclusions.json'
+    if dom_excl.is_file():
+        import convert_evolve_streams as ces
+
+        out.update(ces._load_extra_exclusions(dom_excl))
+    return frozenset(out)
+
+
+def generate_mutated_game_arena_tasks(
+    out_dir: str | os.PathLike[str],
+    *,
+    count: int = 15,
+    epoch: int = 0,
+    seed: int = 42,
+    excluded: frozenset[str] = frozenset(),
+    worker_mode: str = 'sim',
+    intensity: str = 'medium',
+    node_bin: str | None = None,
+) -> list[dict[str, Any]]:
+    """Synthesize fresh unseen mutated worlds across all 15 engine families via ``world-generator.mjs``.
+
+    Strictly excludes any base world whose ``id``, ``game-arena:<id>``, or ``<family>:<id>`` is in
+    ``excluded`` (e.g. ``holdout.json``) or whose split is not ``train``, and materializes self-contained
+    workspaces + ``--world-file`` verifier specs under ``out_dir``.
+    """
+    n_req = max(0, int(count))
+    if n_req <= 0:
+        return []
+    import tinker_game_selfplay as tgs
+
+    node = str(node_bin or tgs.find_dev_node_bin())
+    target_dir = Path(out_dir).resolve() / f'epoch-{int(epoch):04d}'
+    target_dir.mkdir(parents=True, exist_ok=True)
+    excl_json = json.dumps(sorted(excluded))
+    verify_script = str((REPO / 'applications' / 'selfplay-arenas' / 'core' / 'verify-match.mjs').resolve())
+    js_code = r"""
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { ENGINE_FAMILIES } from './applications/selfplay-arenas/core/registry.mjs';
+import { generateNovelBatch } from './applications/selfplay-arenas/core/world-generator.mjs';
+
+const outDir = resolve(process.argv[1]);
+const count = Number(process.argv[2] || 15);
+const seed = Number(process.argv[3] || 42);
+const intensity = process.argv[4] || 'medium';
+const workerMode = process.argv[5] || 'sim';
+const verifyScript = resolve(process.argv[6]);
+const excluded = new Set(JSON.parse(process.argv[7] || '[]'));
+
+const filteredEngines = ENGINE_FAMILIES.map((engine) => ({
+  ...engine,
+  WORLDS: (engine.WORLDS || []).filter((world) => {
+    if ((world.split || 'train') !== 'train') return false;
+    if (excluded.has(world.id) || excluded.has(`game-arena:${world.id}`) || excluded.has(`${engine.FAMILY_ID}:${world.id}`)) return false;
+    return true;
+  }),
+})).filter((e) => e.WORLDS.length > 0);
+if (!filteredEngines.length) {
+  process.stdout.write(JSON.stringify([]));
+  process.exit(0);
+}
+const batch = generateNovelBatch(
+  filteredEngines,
+  count,
+  seed,
+  { intensities: [intensity] },
+);
+const FAMILY_PACKAGES = {
+  'grand-strategy-hex': ['spatial-grand-strategy', 'swarm-delegation'],
+  'guild-markets': ['market-and-colony-economy', 'swarm-delegation'],
+  'fleet-armada': ['spatial-grand-strategy', 'swarm-delegation'],
+  'colony-frontier': ['market-and-colony-economy', 'swarm-delegation'],
+  'syndicate-espionage': ['stealth-and-info-warfare', 'swarm-delegation'],
+  'dungeon-lords': ['asymmetric-coalition-politics', 'swarm-delegation'],
+  'ecological-dominion': ['market-and-colony-economy', 'swarm-delegation'],
+  'maritime-archipelago': ['spatial-grand-strategy', 'swarm-delegation'],
+  'cyber-grid-wars': ['stealth-and-info-warfare', 'swarm-delegation'],
+  'civic-chronicle': ['asymmetric-coalition-politics', 'swarm-delegation'],
+  'rail-barons': ['market-and-colony-economy', 'swarm-delegation'],
+  'arcane-conclave': ['asymmetric-coalition-politics', 'swarm-delegation'],
+  'orbital-megastructure': ['spatial-grand-strategy', 'swarm-delegation'],
+  'nomad-steppe': ['spatial-grand-strategy', 'swarm-delegation'],
+  'bio-lab-crisis': ['asymmetric-coalition-politics', 'swarm-delegation'],
+};
+const specs = [];
+for (const entry of batch) {
+  const { family, engine, world, baseWorldId } = entry;
+  const targetFaction = world.factions[0];
+  const wsDir = join(outDir, 'workspaces', world.id);
+  const worldFile = join(outDir, 'worlds', `${world.id}.json`);
+  mkdirSync(wsDir, { recursive: true });
+  mkdirSync(join(outDir, 'worlds'), { recursive: true });
+  writeFileSync(worldFile, JSON.stringify({ family, world }, null, 2) + '\n', 'utf8');
+  const weakBase = engine.baselineCodebase(world, targetFaction.id, 'weak_baseline');
+  const brief = [
+    `# ${world.title} (${world.id})`,
+    '',
+    `- **Engine Family**: ${engine.FAMILY_META.title} (\`${family}\` · ${engine.FAMILY_META.genre})`,
+    `- **Your Faction**: **${targetFaction.name}** (\`${targetFaction.id}\`) — *${targetFaction.personality}*`,
+    `- **Objective**: ${world.objective}`,
+    `- **Match Length**: ${world.maxTicks} ticks`,
+    `- **Specialist Worker Roles**: ${(engine.FAMILY_META.roles || []).join(', ')}`,
+    '',
+    '## World Lore',
+    world.story,
+    '',
+    '## Your Task',
+    'Edit `doctrine.ts` and `worker_directives.json` so your faction beats `weak_baseline` and outperforms rivals while delegating via `await ctx.delegate(...)`.',
+    '',
+    'Verify anytime by running:',
+    '```sh',
+    `node ${verifyScript} --world ${world.id} --world-file ${worldFile} --workspace . --worker ${workerMode}`,
+    '```',
+  ].join('\n');
+  writeFileSync(join(wsDir, 'BRIEF.md'), brief + '\n', 'utf8');
+  writeFileSync(join(wsDir, 'doctrine.ts'), weakBase.doctrine.trim() + '\n', 'utf8');
+  writeFileSync(join(wsDir, 'worker_directives.json'), JSON.stringify(weakBase.directives || {}, null, 2) + '\n', 'utf8');
+  writeFileSync(join(wsDir, 'strategy.md'), (weakBase.strategy || `# Strategy for ${world.title}\n`) + '\n', 'utf8');
+  specs.push({
+    id: `game-arena:${world.id}`,
+    domain: 'game-arenas',
+    taskFamily: family,
+    sourceGroup: `${family}:${world.id}`,
+    split: 'train',
+    sourceDir: wsDir,
+    packages: FAMILY_PACKAGES[family] || ['swarm-delegation'],
+    tags: [family, 'multi-agent', 'self-play', 'weak-model-delegation', 'mutated'],
+    capabilities: ['diagnose-match-replay', 'evolve-faction-doctrine', 'direct-weak-worker-swarm', 'verify-doctrine-in-match'],
+    sandbox: 'git',
+    verifierCommand: ['node', verifyScript, '--world', world.id, '--world-file', worldFile, '--workspace', '.', '--worker', workerMode],
+    prompt: `You are the Commander Architect for ${targetFaction.name} in "${world.title}" (${engine.FAMILY_META.title}). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: ${world.objective}. Re-run the verifier until ok=true.`,
+    metadata: {
+      worldId: world.id,
+      baseWorldId,
+      worldFile,
+      mutated: true,
+      title: world.title,
+      family,
+      factionId: targetFaction.id,
+      factionCount: world.factions.length,
+      maxTicks: world.maxTicks,
+    },
+  });
+}
+process.stdout.write(JSON.stringify(specs));
+"""
+    proc = subprocess.run(
+        [node, '--input-type=module', '-e', js_code, str(target_dir), str(n_req), str(int(seed) + int(epoch) * 997), str(intensity), str(worker_mode), verify_script, excl_json],
+        cwd=str(REPO),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    raw_specs = json.loads(proc.stdout or '[]')
+    rows: list[dict[str, Any]] = []
+    for raw in raw_specs:
+        if not isinstance(raw, Mapping):
+            continue
+        tid = str(raw['id'])
+        sg = str(raw['sourceGroup'])
+        meta = raw.get('metadata') if isinstance(raw.get('metadata'), Mapping) else {}
+        wid = str(meta.get('worldId') or '')
+        bwid = str(meta.get('baseWorldId') or '')
+        if any(tok and tok in excluded for tok in (tid, sg, wid, bwid, f'game-arena:{bwid}' if bwid else '')):
+            continue
+        rows.append({
+            **dict(raw),
+            'id': tid,
+            'rubric_kind': 'evolve_game_arena',
+            'family': str(raw.get('taskFamily') or 'game-arenas'),
+            'source_groups': sorted({sg, tid, *(x for x in (wid,) if x)}),
+            'evolve_spec': dict(raw),
+            'collection': 'experimental/game-selfplay-arenas',
+        })
+    return rows
+
+
+def load_game_arena_tasks(
+    paths: Sequence[str | os.PathLike[str]] | None,
+    *,
+    excluded: frozenset[str],
+    holdout_path: str | os.PathLike[str] | None = None,
+    domain: str = DEFAULT_GAME_ARENA_DOMAIN,
+    allow_sanity: bool = False,
+    seed: int = 42,
+    mutate_worlds: bool = False,
+    mutated_per_epoch: int = 0,
+    mutate_out_dir: str | os.PathLike[str] | None = None,
+    epoch: int = 0,
+    worker_mode: str = 'sim',
+    node_bin: str | None = None,
+) -> list[dict[str, Any]]:
+    """Load ``evolve_game_arena`` world tasks with fail-closed ``holdout.json`` & split isolation."""
+    if not paths and not (mutate_worlds and int(mutated_per_epoch) > 0):
+        return []
+    holdout_excl = load_game_arena_holdout_exclusions(
+        holdout_path=holdout_path,
+        domain_dir=domain,
+        require_holdout_file=True,
+    )
+    eff_excluded = frozenset(set(str(x) for x in excluded if x) | set(holdout_excl))
+    allowed_splits = {'train', 'sanity'} if bool(allow_sanity) else {'train'}
+
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for src_path, raw in _iter_evolve_task_records(paths or ()):
+        split_val = str(raw.get('split') or 'train').strip().lower()
+        if split_val not in allowed_splits:
+            continue
+        meta = raw.get('metadata') if isinstance(raw.get('metadata'), Mapping) else {}
+        wid = str(meta.get('worldId') or raw.get('worldId') or '').strip()
+        bwid = str(meta.get('baseWorldId') or '').strip()
+        tid = str(raw.get('id') or (f'game-arena:{wid}' if wid else '')).strip()
+        src_group = str(raw.get('sourceGroup') or raw.get('source_group') or tid).strip()
+        check_tokens = {tok for tok in (tid, src_group, wid, bwid, f'game-arena:{wid}' if wid else '', f'game-arena:{bwid}' if bwid else '') if tok}
+        raw_for_held_check = ({**raw, 'split': 'train'} if (bool(allow_sanity) and split_val == 'sanity') else raw)
+        if check_tokens & eff_excluded or _evolve_row_is_held(raw_for_held_check, eff_excluded):
+            continue
+        if not tid or tid in seen_ids:
+            continue
+        seen_ids.add(tid)
+
+        task_family = str(raw.get('taskFamily') or meta.get('family') or 'game-arenas').strip()
+        spec: dict[str, Any] = {
+            k: v
+            for k, v in raw.items()
+            if k not in ('rubric_kind', 'rubric_family', 'evolve_spec', 'source_groups')
+        }
+        spec['id'] = tid
+        spec['domain'] = 'game-arenas'
+        spec['taskFamily'] = task_family
+        spec['sourceGroup'] = src_group
+        spec['split'] = 'train'  # normalized after fail-closed split admission
+        spec['sandbox'] = 'git'
+        src_dir = _resolve_evolve_path_field(spec.get('sourceDir'), src_path.parent)
+        if src_dir is not None:
+            spec['sourceDir'] = src_dir
+        sg_list = sorted({
+            str(g)
+            for g in (
+                *(raw.get('source_groups') or ()),
+                *(raw.get('sourceGroups') or ()),
+                src_group,
+                tid,
+                *(x for x in (wid,) if x),
+            )
+            if g
+        })
+        rows.append({
+            **spec,
+            'id': tid,
+            'rubric_kind': 'evolve_game_arena',
+            'family': task_family,
+            'source_groups': sg_list,
+            'evolve_spec': spec,
+            'original_split': split_val,
+            'collection': 'experimental/game-selfplay-arenas',
+        })
+
+    if mutate_worlds and int(mutated_per_epoch) > 0 and mutate_out_dir is not None:
+        mutated = generate_mutated_game_arena_tasks(
+            mutate_out_dir,
+            count=int(mutated_per_epoch),
+            epoch=int(epoch),
+            seed=int(seed) + 17,
+            excluded=eff_excluded,
+            worker_mode=worker_mode,
+            node_bin=node_bin,
+        )
+        for mrow in mutated:
+            if mrow['id'] not in seen_ids:
+                seen_ids.add(mrow['id'])
+                rows.append(mrow)
+
+    random.Random(int(seed)).shuffle(rows)
+    return rows
+
+
+def _rewrite_game_arena_verifier_cmd(
+    raw_cmd: Any,
+    *,
+    worker_mode: str = 'sim',
+    report_file: Path | None = None,
+    capture_dir: Path | None = None,
+    node_bin: str | None = None,
+) -> list[str] | Any:
+    """Inject ``--worker``, ``--report-file``, and ``--capture-dir`` into a game-arena ``verifierCommand``."""
+    if isinstance(raw_cmd, str):
+        import shlex
+
+        tokens = shlex.split(raw_cmd)
+    elif isinstance(raw_cmd, Sequence) and not isinstance(raw_cmd, (bytes, bytearray)):
+        tokens = [str(x) for x in raw_cmd]
+    else:
+        return raw_cmd
+    if not tokens:
+        return raw_cmd
+    if node_bin and tokens[0] == 'node':
+        tokens[0] = str(node_bin)
+
+    def _set_flag(flag: str, value: str) -> None:
+        if flag in tokens:
+            idx = tokens.index(flag)
+            if idx + 1 < len(tokens):
+                tokens[idx + 1] = value
+                return
+        tokens.extend([flag, value])
+
+    _set_flag('--worker', str(worker_mode or 'sim'))
+    if report_file is not None:
+        _set_flag('--report-file', str(report_file))
+    if capture_dir is not None:
+        _set_flag('--capture-dir', str(capture_dir))
+    return tokens
+
+
+def _run_game_arena_peer_elo_tournament(
+    *,
+    world_id: str,
+    family: str,
+    world_file: str | None,
+    faction_id: str,
+    valid_candidates: Sequence[tuple[str, Path]],
+    league_state_path: Path,
+    worker_mode: str = 'sim',
+    seeds: Sequence[int] = (17, 43),
+    node_bin: str | None = None,
+) -> dict[str, dict[str, float]]:
+    """Run paired peer-vs-peer + frozen-anchor matches across valid doctrines in a group and update Elo."""
+    if not valid_candidates:
+        return {}
+    import tinker_game_selfplay as tgs
+
+    node = str(node_bin or tgs.find_dev_node_bin())
+    league_state = (
+        json.loads(league_state_path.read_text(encoding='utf-8'))
+        if league_state_path.is_file()
+        else {'schema': tgs.SCHEMA_LEAGUE_STATE, 'competitors': {}, 'matches_played': 0}
+    )
+    competitors: dict[str, dict[str, Any]] = dict(league_state.get('competitors') or {})
+
+    # Load frozen baseline anchor + valid peer workspaces into a fast multi-faction match script.
+    cand_payload = [{'id': cid, 'dir': str(cdir)} for cid, cdir in valid_candidates]
+    js_code = r"""
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { ENGINE_BY_ID, findWorld } from './applications/selfplay-arenas/core/registry.mjs';
+import { loadFactionWorkspace, runMatch } from './applications/selfplay-arenas/core/harness.mjs';
+
+const cfg = JSON.parse(process.argv[1]);
+let found = null;
+if (cfg.worldFile) {
+  const payload = JSON.parse(readFileSync(resolve(cfg.worldFile), 'utf8'));
+  const fam = payload.family || payload.world?.family;
+  const engine = ENGINE_BY_ID.get(fam);
+  const world = payload.world || payload;
+  if (engine && world) found = { engine, world };
+} else {
+  found = findWorld(cfg.worldId);
+}
+if (!found) {
+  process.stdout.write(JSON.stringify({ matches: [] }));
+  process.exit(0);
+}
+const { engine, world } = found;
+const factions = world.factions;
+const weakBase = engine.baselineCodebase(world, factions[0].id, 'weak_baseline');
+const loaded = cfg.candidates.map((c) => ({
+  id: c.id,
+  codebase: loadFactionWorkspace(c.dir, weakBase),
+}));
+
+const matchStandings = [];
+for (const seed of cfg.seeds) {
+  // Seat valid evolved candidates head-to-head across faction slots, filling remaining seats with frozen anchors.
+  const nSlots = factions.length;
+  const nCands = loaded.length;
+  const rotCount = Math.max(1, Math.min(nCands, nSlots));
+  for (let offset = 0; offset < rotCount; offset++) {
+    const codebases = {};
+    const slotToCompetitor = {};
+    for (let s = 0; s < nSlots; s++) {
+      const f = factions[s];
+      if (s < nCands) {
+        const cand = loaded[(s + offset) % nCands];
+        codebases[f.id] = cand.codebase;
+        slotToCompetitor[f.id] = cand.id;
+      } else {
+        const anchorStyle = f.style || 'balanced';
+        codebases[f.id] = engine.baselineCodebase(world, f.id, anchorStyle);
+        slotToCompetitor[f.id] = `anchor:${cfg.family}:${anchorStyle}`;
+      }
+    }
+    const res = await runMatch(engine, world, { codebases, seed: Number(seed) + offset * 7, workerMode: cfg.workerMode });
+    matchStandings.push(
+      res.standings.map((row) => ({
+        competitor_id: slotToCompetitor[row.factionId] || row.factionId,
+        score: Number(row.score || 0),
+        rank: Number(row.rank || nSlots),
+      })),
+    );
+  }
+}
+process.stdout.write(JSON.stringify({ matches: matchStandings }));
+"""
+    payload = {
+        'worldId': world_id,
+        'family': family,
+        'worldFile': world_file,
+        'factionId': faction_id,
+        'candidates': cand_payload,
+        'seeds': [int(s) for s in seeds],
+        'workerMode': str(worker_mode or 'sim'),
+    }
+    try:
+        proc = subprocess.run(
+            [node, '--input-type=module', '-e', js_code, json.dumps(payload)],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=True,
+        )
+        parsed = json.loads(proc.stdout or '{}')
+    except Exception:
+        return {
+            cid: {'elo_before': float(tgs.DEFAULT_ELO_RATING), 'elo_after': float(tgs.DEFAULT_ELO_RATING), 'elo_delta': 0.0}
+            for cid, _ in valid_candidates
+        }
+
+    # Initialize policy rating from shared persistent family Elo so every sample starts on equal footing.
+    policy_key = f'rl_policy:{family}'
+    base_elo = float(competitors.get(policy_key, {}).get('elo', tgs.DEFAULT_ELO_RATING))
+    pre_map: dict[str, float] = {cid: base_elo for cid, _ in valid_candidates}
+    cur_map: dict[str, float] = dict(pre_map)
+    for st_rows in parsed.get('matches') or ():
+        if not isinstance(st_rows, list) or len(st_rows) < 2:
+            continue
+        match_pre: dict[str, float] = {}
+        standings_for_elo: list[dict[str, Any]] = []
+        for row in st_rows:
+            cid = str(row.get('competitor_id') or '')
+            if not cid:
+                continue
+            r0 = cur_map.get(cid, float(competitors.get(cid, {}).get('elo', tgs.DEFAULT_ELO_RATING)))
+            match_pre[cid] = r0
+            standings_for_elo.append({'factionId': cid, 'score': float(row.get('score') or 0.0)})
+        if len(standings_for_elo) >= 2:
+            post = tgs.compute_elo_update(match_pre, standings_for_elo, k_factor=tgs.DEFAULT_ELO_K_FACTOR)
+            for cid, val in post.items():
+                cur_map[cid] = float(val)
+                if cid.startswith('anchor:'):
+                    competitors.setdefault(cid, {'elo': tgs.DEFAULT_ELO_RATING, 'matches': 0})
+                    competitors[cid]['elo'] = round(float(val), 2)
+                    competitors[cid]['matches'] = int(competitors[cid].get('matches', 0)) + 1
+
+    out: dict[str, dict[str, float]] = {}
+    post_vals: list[float] = []
+    for cid, _ in valid_candidates:
+        eb = round(pre_map[cid], 2)
+        ea = round(cur_map.get(cid, eb), 2)
+        post_vals.append(ea)
+        out[cid] = {'elo_before': eb, 'elo_after': ea, 'elo_delta': round(ea - eb, 2)}
+
+    if post_vals:
+        mean_post = round(sum(post_vals) / float(len(post_vals)), 2)
+        rec = competitors.setdefault(policy_key, {'elo': tgs.DEFAULT_ELO_RATING, 'matches': 0, 'family': family})
+        rec['elo'] = mean_post
+        rec['matches'] = int(rec.get('matches', 0)) + len(parsed.get('matches') or ())
+        league_state['competitors'] = competitors
+        league_state['matches_played'] = int(league_state.get('matches_played', 0)) + len(parsed.get('matches') or ())
+        league_state['updated_at'] = datetime.now(timezone.utc).isoformat()
+        try:
+            league_state_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_durable(league_state_path, league_state)
+        except Exception:
+            pass
+    return out
+
+
 def validate_rubric_mix_buckets(
     rubric_mix: Mapping[str, float],
     buckets: Mapping[str, Sequence[Any]],
@@ -2911,6 +3437,7 @@ def partition_tasks_by_rubric(
     cognitive_tasks: Sequence[dict[str, Any]] = (),
     evolve_tasks: Sequence[dict[str, Any]] = (),
     evolve_architect_tasks: Sequence[dict[str, Any]] = (),
+    game_arena_tasks: Sequence[dict[str, Any]] = (),
     rubric_mix: Mapping[str, float] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Partition ``base_tasks`` into canonical rubric buckets, prepending any explicit rubric-specific pools."""
@@ -2932,6 +3459,7 @@ def partition_tasks_by_rubric(
         'counterfactual_lift': list(librarian_tasks),
         'evolve_swe': list(evolve_tasks),
         'evolve_architect': arch_pool,
+        'evolve_game_arena': list(game_arena_tasks),
     }
     if cognitive_tasks:
         buckets['cognitive_contrasts'] = list(cognitive_tasks)
@@ -2947,7 +3475,7 @@ def partition_tasks_by_rubric(
             if tid:
                 seen_ids[kind].add(tid)
         # Keep every non-evolve base task available in natlang_grpo as well for mixed pools.
-        if kind not in ('natlang_grpo', 'evolve_swe', 'evolve_architect') and (not tid or tid not in seen_ids['natlang_grpo']):
+        if kind not in ('natlang_grpo', 'evolve_swe', 'evolve_architect', 'evolve_game_arena') and (not tid or tid not in seen_ids['natlang_grpo']):
             buckets['natlang_grpo'].append(row)
             if tid:
                 seen_ids['natlang_grpo'].add(tid)
@@ -5960,26 +6488,35 @@ def run_evolve_swe_group(
     hindsight_opsd_retry: bool = True,
     effort_delegation_conditioning: str = 'delegation',
     collection_steering_ratio: float = 0.75,
+    game_arena_worker: str = 'sim',
+    game_arena_experimental_dir: str | os.PathLike[str] | None = None,
     node_bin: str = 'node',
     evolve_cli_path: str | os.PathLike[str] | None = None,
     subprocess_run_fn: Callable[..., Any] = subprocess.run,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run ``group_size`` live on-policy Docker ``natlang evolve run`` rollouts against ``proxy``.
+    """Run ``group_size`` live on-policy ``natlang evolve run`` rollouts against ``proxy``.
 
-    Supports BOTH:
-      - ``evolve_swe``: Executor-focused Docker SWE rollouts with KB retrieval, nested ``.nl``/crisp-helper
-        telemetry, optional worker child delegation, local weights/JIT compile-site binding, and optional
-        sequential transfer partner task.
-      - ``evolve_architect`` (``enable_architect=True``): True end-to-end ``natlang evolve run --architect``
-        loop capturing exact token IDs + sampling logprobs across initial Executor, Architect KB/codebase
-        curation, retry Executor, and optional transfer task, scored by counterfactual lift + admission +
-        cross-task transfer minus sanity regression.
+    Supports ``evolve_swe``, ``evolve_architect`` (``enable_architect=True``), and ``evolve_game_arena``
+    (180-world multi-agent competitive game arena self-play with continuous ``[0, 1]`` verifier reward,
+    peer+anchor Elo updates, and split-isolated experimental episode export).
     Returns ``(grpo_turn_rows, scored_episode_records)``.
     """
     import convert_evolve_streams as ces
 
-    eff_rubric = 'evolve_architect' if (rubric_kind == 'evolve_architect' or enable_architect) else 'evolve_swe'
+    is_game_arena = (str(rubric_kind) == 'evolve_game_arena')
+    eff_rubric = (
+        'evolve_game_arena'
+        if is_game_arena
+        else ('evolve_architect' if (rubric_kind == 'evolve_architect' or enable_architect) else 'evolve_swe')
+    )
     use_architect = bool(enable_architect or eff_rubric == 'evolve_architect')
+    if is_game_arena and node_bin == 'node':
+        try:
+            import tinker_game_selfplay as tgs
+
+            node_bin = tgs.find_dev_node_bin()
+        except Exception:
+            pass
 
     gdir = work_dir / 'groups' / group_id
     if gdir.exists():
@@ -6114,8 +6651,19 @@ def run_evolve_swe_group(
             dropout_seed=group_anti_burnin_seed,
             tracked_domain_src=domain_src,
         )
+        attempt_specs = [dict(sp) for sp in task_specs_list]
+        game_report_path = attempt_dir / 'game_report.json' if is_game_arena else None
+        game_capture_dir = attempt_dir / 'captured_workspace' if is_game_arena else None
+        if is_game_arena and attempt_specs:
+            attempt_specs[0]['verifierCommand'] = _rewrite_game_arena_verifier_cmd(
+                attempt_specs[0].get('verifierCommand'),
+                worker_mode=game_arena_worker,
+                report_file=game_report_path,
+                capture_dir=game_capture_dir,
+                node_bin=str(node_bin),
+            )
         task_json_path = attempt_dir / 'task.json'
-        task_json_path.write_text(json.dumps(task_specs_list, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
+        task_json_path.write_text(json.dumps(attempt_specs, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
 
         # Multi-phase evolve runs invoke distinct top-level prompts (initial executor, diagnosis,
         # architect, retry executor, transfer task) inside one episode; only explicit child calls
@@ -6269,6 +6817,8 @@ def run_evolve_swe_group(
             'proxy_turns': proxy_turns,
             'worker_turns': worker_turns,
             'model_label': str(model_label),
+            'game_report_path': str(game_report_path) if game_report_path is not None else None,
+            'game_capture_dir': str(game_capture_dir) if game_capture_dir is not None else None,
         }
 
     results_by_idx: dict[int, dict[str, Any]] = {}
@@ -6278,6 +6828,62 @@ def run_evolve_swe_group(
         for fut in as_completed(futs):
             res = fut.result()
             results_by_idx[int(res['sample_idx'])] = res
+
+    # For evolve_game_arena: load structured verify-match.mjs reports and run peer+anchor Elo self-play
+    # across all valid delegating doctrines captured in this group.
+    game_reports_by_idx: dict[int, dict[str, Any]] = {}
+    game_elo_by_ep: dict[str, dict[str, float]] = {}
+    game_exp_dir: Path | None = None
+    if is_game_arena:
+        if game_arena_experimental_dir is not None:
+            game_exp_dir = Path(game_arena_experimental_dir)
+        else:
+            try:
+                import tinker_game_selfplay as tgs
+
+                game_exp_dir = tgs.default_experimental_root()
+            except Exception:
+                game_exp_dir = work_dir / 'experimental' / 'game-selfplay-arenas'
+        valid_cands: list[tuple[str, Path]] = []
+        for s_idx in range(n_samples):
+            r = results_by_idx[s_idx]
+            rp = Path(r['game_report_path']) if r.get('game_report_path') else None
+            rep: dict[str, Any] = {}
+            if rp is not None and rp.is_file():
+                try:
+                    loaded_rep = json.loads(rp.read_text(encoding='utf-8'))
+                    if isinstance(loaded_rep, Mapping):
+                        rep = dict(loaded_rep)
+                except Exception:
+                    rep = {}
+            game_reports_by_idx[s_idx] = rep
+            cap = Path(r['game_capture_dir']) if r.get('game_capture_dir') else None
+            is_valid_cand = (
+                bool(rep)
+                and not bool(rep.get('hasTypeOrJsonError'))
+                and int(rep.get('totalRuntimeErrors') or 0) == 0
+                and int(rep.get('totalDelegations') or 0) > 0
+                and cap is not None
+                and (cap / 'doctrine.ts').is_file()
+            )
+            if is_valid_cand and cap is not None:
+                valid_cands.append((str(r['ep_key']), cap))
+        meta_sp = task_spec.get('metadata') if isinstance(task_spec.get('metadata'), Mapping) else {}
+        wid_sp = str(meta_sp.get('worldId') or task_id.removeprefix('game-arena:'))
+        fam_sp = str(meta_sp.get('family') or task_spec.get('taskFamily') or 'game-arenas')
+        wfile_sp = str(meta_sp.get('worldFile')) if meta_sp.get('worldFile') else None
+        fac_sp = str(meta_sp.get('factionId') or '')
+        if valid_cands and game_exp_dir is not None:
+            game_elo_by_ep = _run_game_arena_peer_elo_tournament(
+                world_id=wid_sp,
+                family=fam_sp,
+                world_file=wfile_sp,
+                faction_id=fac_sp,
+                valid_candidates=valid_cands,
+                league_state_path=game_exp_dir / 'rl_league_state.json',
+                worker_mode=game_arena_worker,
+                node_bin=str(node_bin),
+            )
 
     grpo_turns: list[dict[str, Any]] = []
     episodes_out: list[dict[str, Any]] = []
@@ -6477,6 +7083,11 @@ def run_evolve_swe_group(
                 else ('task_success' if raw_passed else ('high_turn_context_rot' if high_turn_rot else 'task_failure'))
             )
         )
+        game_rep = game_reports_by_idx.get(sample_idx) or {}
+        game_elo = game_elo_by_ep.get(ep_key) or {'elo_before': 1200.0, 'elo_after': 1200.0, 'elo_delta': 0.0}
+        if is_game_arena and game_rep:
+            raw_passed = bool(game_rep.get('ok', raw_passed))
+            raw_reward = float(game_rep.get('reward', raw_reward) or 0.0)
         scored_stub = {
             'outcome': outcome_label,
             'reward': {'quality': 1.0 if (raw_passed and not timed_out_ep and not critical_failure) else 0.0, 'graded': raw_reward},
@@ -6497,6 +7108,11 @@ def run_evolve_swe_group(
             'transfer_architect_admitted': transfer_architect_admitted,
             'evolve_arena': selected_arena_label,
             'evolve_dropout_mode': group_dropout_mode,
+            **({
+                'game_arena_report': game_rep,
+                'elo_before': game_elo['elo_before'],
+                'elo_after': game_elo['elo_after'],
+            } if is_game_arena else {}),
         }
         p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ())) for t in rec_turns)
         c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ())) for t in rec_turns)
@@ -6564,6 +7180,19 @@ def run_evolve_swe_group(
             'evolve_image': str(evolve_image),
             'provenance': provenance,
             'turns': rec_turns,
+            **({
+                'collection': 'experimental/game-selfplay-arenas',
+                'synthetic_game_arena': True,
+                'game_arena_worker': str(game_arena_worker),
+                'game_arena_report': game_rep,
+                'win_rate': float(game_rep.get('winRate') or 0.0),
+                'improvement_over_baseline': float(game_rep.get('improvementOverBaseline') or 0.0),
+                'total_delegations': int(game_rep.get('totalDelegations') or 0),
+                'total_runtime_errors': int(game_rep.get('totalRuntimeErrors') or 0),
+                'elo_before': float(game_elo['elo_before']),
+                'elo_after': float(game_elo['elo_after']),
+                'elo_delta': float(game_elo['elo_delta']),
+            } if is_game_arena else {}),
         }
         if ev_conditioning_regime is not None:
             ep_record['effort_level'] = ev_conditioning_regime['effort']
@@ -6721,6 +7350,42 @@ def run_evolve_swe_group(
                     file=sys.stderr,
                     flush=True,
                 )
+
+    if is_game_arena and game_exp_dir is not None and episodes_out:
+        try:
+            import tinker_game_selfplay as tgs
+
+            exp_rows = []
+            for ep in episodes_out:
+                rep = ep.get('game_arena_report') if isinstance(ep.get('game_arena_report'), Mapping) else {}
+                meta_sp = task_spec.get('metadata') if isinstance(task_spec.get('metadata'), Mapping) else {}
+                exp_rows.append({
+                    'schema': tgs.SCHEMA_SELFPLAY_EPISODE,
+                    'collection': 'experimental/game-selfplay-arenas',
+                    'split': str(task_row.get('original_split') or 'train'),
+                    'step': int(step),
+                    'group_id': group_id,
+                    'episode_id': ep['full_episode_key'],
+                    'task_id': task_id,
+                    'world_id': str(meta_sp.get('worldId') or task_id.removeprefix('game-arena:')),
+                    'family': str(ep.get('task_family') or 'game-arenas'),
+                    'faction_id': str(meta_sp.get('factionId') or ''),
+                    'worker_mode': str(game_arena_worker),
+                    'passed': bool(ep['passed']),
+                    'reward': float(ep['reward']),
+                    'game_reward': float(rep.get('reward') or 0.0),
+                    'win_rate': float(ep.get('win_rate') or 0.0),
+                    'improvement_over_baseline': float(ep.get('improvement_over_baseline') or 0.0),
+                    'total_delegations': int(ep.get('total_delegations') or 0),
+                    'total_runtime_errors': int(ep.get('total_runtime_errors') or 0),
+                    'elo_before': float(ep.get('elo_before') or 1200.0),
+                    'elo_after': float(ep.get('elo_after') or 1200.0),
+                    'elo_delta': float(ep.get('elo_delta') or 0.0),
+                    'timestamp': datetime.now(timezone.utc).isoformat(),
+                })
+            tgs.append_jsonl(game_exp_dir / 'rl_game_arena_episodes.jsonl', exp_rows)
+        except Exception:
+            pass
 
     return grpo_turns, episodes_out
 
@@ -7154,6 +7819,8 @@ def run_task_group(
     hindsight_opsd_retry: bool = True,
     effort_delegation_conditioning: str = 'delegation',
     collection_steering_ratio: float = 0.75,
+    game_arena_worker: str = 'sim',
+    game_arena_experimental_dir: str | os.PathLike[str] | None = None,
     evolve_cli_path: str | os.PathLike[str] | None = None,
     evolve_subprocess_fn: Callable[..., Any] = subprocess.run,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -7161,7 +7828,7 @@ def run_task_group(
 
     Returns ``(grpo_turn_rows, scored_episode_records)``.
     """
-    if rubric_kind in ('evolve_swe', 'evolve_architect'):
+    if rubric_kind in ('evolve_swe', 'evolve_architect', 'evolve_game_arena'):
         return run_evolve_swe_group(
             task_row,
             group_id=group_id,
@@ -7172,7 +7839,7 @@ def run_task_group(
             enable_architect=(rubric_kind == 'evolve_architect'),
             architect_rounds=evolve_architect_rounds,
             transfer_task_row=evolve_transfer_task,
-            evolve_domain=evolve_domain,
+            evolve_domain=(DEFAULT_GAME_ARENA_DOMAIN if rubric_kind == 'evolve_game_arena' else evolve_domain),
             evolve_arena_root=evolve_arena_root,
             evolve_domain_dropout=evolve_domain_dropout,
             evolve_image=evolve_image,
@@ -7197,6 +7864,8 @@ def run_task_group(
             hindsight_opsd_retry=hindsight_opsd_retry,
             effort_delegation_conditioning=effort_delegation_conditioning,
             collection_steering_ratio=collection_steering_ratio,
+            game_arena_worker=game_arena_worker,
+            game_arena_experimental_dir=game_arena_experimental_dir,
             evolve_cli_path=evolve_cli_path,
             subprocess_run_fn=evolve_subprocess_fn,
         )
@@ -7836,6 +8505,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--evolve-tasks', nargs='+', default=None,
                    help='Optional tasks.json / cases.jsonl file(s) (e.g. from ingest_evolve_tasks.py from-hf-terminal-lego) '
                         'for live online Docker evolve_swe RL')
+    p.add_argument('--game-arena-tasks', nargs='+', default=None,
+                   help=f'Optional game-arena tasks.json file(s) for opt-in evolve_game_arena RL '
+                        f'(auto-defaults to {DEFAULT_GAME_ARENA_TRAIN_TASKS} when evolve_game_arena > 0 in --rubric-mix)')
+    p.add_argument('--game-arena-holdout', default=DEFAULT_GAME_ARENA_HOLDOUT_TASKS,
+                   help=f'Fail-closed eval-only holdout world manifest excluded from evolve_game_arena RL '
+                        f'(default {DEFAULT_GAME_ARENA_HOLDOUT_TASKS})')
+    p.add_argument('--game-arena-worker', default='sim', choices=('sim', 'tinker'),
+                   help='Subordinate tactical worker mode passed to verify-match.mjs (--worker sim|tinker; default sim)')
+    p.add_argument('--game-arena-mutate-worlds', action=argparse.BooleanOptionalAction, default=False,
+                   help='Procedurally generate fresh unseen mutated train worlds across all 15 engine families via world-generator.mjs')
+    p.add_argument('--game-arena-mutated-per-epoch', type=int, default=15,
+                   help='Number of mutated worlds generated when --game-arena-mutate-worlds is enabled (default 15)')
+    p.add_argument('--game-arena-allow-sanity', action='store_true', default=False,
+                   help='Explicit opt-in ONLY for sanity.json smoke tests (never use for production training)')
+    p.add_argument('--game-arena-experimental-dir', default=None,
+                   help='Separate experimental output directory for game-arena Elo league & episode JSONL '
+                        '(default: <data_nvme>/experimental/game-selfplay-arenas)')
     p.add_argument('--evolve-domain', default=DEFAULT_EVOLVE_DOMAIN,
                    help=f'Living domain directory for evolve_swe rollouts (default {DEFAULT_EVOLVE_DOMAIN})')
     p.add_argument('--evolve-arena-root', default=None,
@@ -8507,6 +9193,29 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if evolve_audit_receipt:
         write_json_durable(work / 'verifier-audit-receipt.json', evolve_audit_receipt)
 
+    game_arena_extra: list[dict[str, Any]] = []
+    if args.game_arena_tasks or rubric_mix.get('evolve_game_arena', 0.0) > 0.0:
+        ga_holdout_excl = load_game_arena_holdout_exclusions(
+            holdout_path=args.game_arena_holdout,
+            domain_dir=DEFAULT_GAME_ARENA_DOMAIN,
+            require_holdout_file=True,
+        )
+        excluded = frozenset(set(excluded) | set(ga_holdout_excl))
+        ga_paths = args.game_arena_tasks or [str((REPO / DEFAULT_GAME_ARENA_TRAIN_TASKS).resolve())]
+        game_arena_extra = load_game_arena_tasks(
+            ga_paths,
+            excluded=excluded,
+            holdout_path=args.game_arena_holdout,
+            domain=DEFAULT_GAME_ARENA_DOMAIN,
+            allow_sanity=bool(getattr(args, 'game_arena_allow_sanity', False)),
+            seed=int(args.seed) + 11,
+            mutate_worlds=bool(getattr(args, 'game_arena_mutate_worlds', False)),
+            mutated_per_epoch=int(getattr(args, 'game_arena_mutated_per_epoch', 15)),
+            mutate_out_dir=(work / 'mutated-game-arenas'),
+            epoch=int(args.start_step),
+            worker_mode=str(getattr(args, 'game_arena_worker', 'sim')),
+        )
+
     if rubric_mix.get('counterfactual_lift', 0.0) > 0.0 and args.include_memetic_tasks:
         import grpo as grpo_mod
 
@@ -8527,6 +9236,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         librarian_tasks=lib_extra,
         cognitive_tasks=cog_extra,
         evolve_tasks=evolve_extra,
+        game_arena_tasks=game_arena_extra,
         rubric_mix=rubric_mix,
     )
     bucket_max_epochs = (
@@ -8996,6 +9706,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     hindsight_opsd_retry=bool(getattr(args, 'hindsight_opsd_retry', True)),
                     effort_delegation_conditioning=str(getattr(args, 'effort_delegation_conditioning', 'delegation')),
                     collection_steering_ratio=float(getattr(args, 'collection_steering_ratio', 0.75)),
+                    game_arena_worker=str(getattr(args, 'game_arena_worker', 'sim')),
+                    game_arena_experimental_dir=getattr(args, 'game_arena_experimental_dir', None),
                 )
 
             task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
