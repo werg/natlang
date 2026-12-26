@@ -446,7 +446,7 @@ test('Transactional evolution, paired failed+repaired traces, fail-closed eligib
     const pyManifestPath = join(domainCopy, 'packages', 'lang-python', 'natlang.json');
     const pySkillPath = join(domainCopy, 'packages', 'lang-python', 'SKILL.md');
     writeFileSync(pyManifestPath, readFileSync(join(SWE_DOMAIN_ROOT, 'packages', 'lang-python', 'natlang.json'), 'utf8'), 'utf8');
-    const originalSkill = readFileSync(join(SWE_DOMAIN_ROOT, 'packages', 'lang-python', 'SKILL.md'), 'utf8');
+    const originalSkill = readFileSync(join(SWE_DOMAIN_ROOT, 'packages', 'lang-python', 'SKILL.md'), 'utf8').slice(0, 2000);
     writeFileSync(pySkillPath, originalSkill, 'utf8');
 
     // #3: Fail-closed eligibility checks
@@ -611,9 +611,11 @@ test('Transactional evolution, paired failed+repaired traces, fail-closed eligib
       scope: 'pkg:lang-python',
       kind: 'repair',
       text: 'Secret holdout lesson',
-      taskIds: ['sealed-holdout-1', 'sealed-holdout-2'],
-      sourceGroups: ['excluded-group'],
+      taskIds: ['sealed-holdout-1', 'sealed-holdout-2', 'sealed-holdout-3'],
+      sourceGroups: ['excluded-group', 'other-group'],
     });
+    pkgKb.recordOutcome(blockedEntry.recordId, 0.5);
+    pkgKb.recordOutcome(blockedEntry.recordId, 0.5);
     pkgKb.recordOutcome(blockedEntry.recordId, 0.5);
     pkgKb.recordOutcome(blockedEntry.recordId, 0.5);
     const prevSkipped = exporter.counts.skippedIneligible;
@@ -1452,6 +1454,20 @@ test('natlang evolve promote accepts both positional target and --into flag', as
     mkdirSync(join(src, 'packages', 'demo-pkg'), { recursive: true });
     mkdirSync(join(dst1, 'packages', 'demo-pkg'), { recursive: true });
     mkdirSync(join(dst2, 'packages', 'demo-pkg'), { recursive: true });
+    const pkgManifest = JSON.stringify(
+      {
+        schema: 'natlang.package/v2',
+        name: 'demo-pkg',
+        version: '0.1.0',
+        include: ['helper.ts'],
+        domainPackage: { domain: 'demo', provides: ['demo-helper'], matches: { tags: ['demo'] } },
+      },
+      null,
+      2,
+    );
+    for (const root of [src, dst1, dst2]) {
+      writeFileSync(join(root, 'packages', 'demo-pkg', 'natlang.json'), `${pkgManifest}\n`, 'utf8');
+    }
     writeFileSync(join(src, 'packages', 'demo-pkg', 'helper.ts'), 'export const answer = 42;\n', 'utf8');
 
     const cli = resolve(REPO_ROOT, 'ts-host', 'dist', 'cli', 'main.js');

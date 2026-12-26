@@ -1992,6 +1992,34 @@ CREATE TABLE IF NOT EXISTS contributions(
  key BLOB NOT NULL, value BLOB NOT NULL, distance REAL NOT NULL,
  PRIMARY KEY(scope, source_id, position));
 CREATE INDEX IF NOT EXISTS contributions_record ON contributions(scope,record_id);
+CREATE TABLE IF NOT EXISTS record_tasks(
+ record_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
+ task_id TEXT NOT NULL,
+ PRIMARY KEY(record_id, task_id));
+CREATE TABLE IF NOT EXISTS experience_outcomes(
+ scope TEXT NOT NULL, record_id TEXT NOT NULL, injections INTEGER NOT NULL,
+ lift_sum REAL NOT NULL, ema_lift REAL NOT NULL, last_reward REAL NOT NULL,
+ PRIMARY KEY(scope, record_id));
+CREATE TABLE IF NOT EXISTS experience_drift(
+ scope TEXT NOT NULL, record_id TEXT NOT NULL, drift_step INTEGER NOT NULL,
+ reproduced_step INTEGER NOT NULL, drift_norm REAL NOT NULL,
+ PRIMARY KEY(scope, record_id));
+CREATE TABLE IF NOT EXISTS experience_variational(
+ scope TEXT NOT NULL, record_id TEXT NOT NULL, log_sigma BLOB NOT NULL,
+ prior_mu BLOB, prior_log_sigma BLOB,
+ PRIMARY KEY(scope, record_id));
+CREATE TABLE IF NOT EXISTS experience_writer_provenance(
+ scope TEXT NOT NULL, record_id TEXT NOT NULL, writer_identity TEXT NOT NULL,
+ updated_at REAL NOT NULL,
+ PRIMARY KEY(scope, record_id));
+CREATE TABLE IF NOT EXISTS experience_views(
+ scope TEXT NOT NULL, record_id TEXT NOT NULL, view_index INTEGER NOT NULL,
+ task_id TEXT, text TEXT NOT NULL, lift REAL NOT NULL,
+ PRIMARY KEY(scope, record_id, view_index));
+CREATE TABLE IF NOT EXISTS experience_rules(
+ scope TEXT NOT NULL, rule_id TEXT NOT NULL, active_record_id TEXT NOT NULL,
+ revision INTEGER NOT NULL, model_identity TEXT, site_id TEXT, updated_at TEXT NOT NULL,
+ PRIMARY KEY(scope, rule_id));
 """
 
     dst_conn = sqlite3.connect(str(tmp_db))
@@ -2021,6 +2049,7 @@ CREATE INDEX IF NOT EXISTS contributions_record ON contributions(scope,record_id
                         merged_meta[mk] = mv
 
                 rec_id_map: dict[int, int] = {}
+                admitted_scope_rids: set[tuple[str, str]] = set()
                 cur = src_conn.execute(
                     'SELECT id, scope, key, value, density, support, version, metadata FROM records ORDER BY id'
                 )
@@ -2029,14 +2058,26 @@ CREATE INDEX IF NOT EXISTS contributions_record ON contributions(scope,record_id
                         parsed_meta = json.loads(meta_json) if meta_json else {}
                     except Exception:
                         parsed_meta = {}
+                    exp_meta = (
+                        parsed_meta.get('natlang_experience')
+                        if isinstance(parsed_meta.get('natlang_experience'), dict)
+                        else parsed_meta
+                    )
                     rid_key = (
-                        str(parsed_meta.get('record_id') or parsed_meta.get('recordId') or '')
+                        str(
+                            exp_meta.get('record_id')
+                            or exp_meta.get('recordId')
+                            or parsed_meta.get('record_id')
+                            or parsed_meta.get('recordId')
+                            or ''
+                        )
                         or hashlib.sha256(bytes(kblob) + b'\0' + bytes(vblob)).hexdigest()
                     )
                     dkey = (str(scope), rid_key)
                     if dkey in seen_dedup:
                         continue
                     seen_dedup.add(dkey)
+                    admitted_scope_rids.add(dkey)
                     new_id = next_rec_id
                     next_rec_id += 1
                     rec_id_map[int(old_id)] = new_id
@@ -2078,6 +2119,105 @@ CREATE INDEX IF NOT EXISTS contributions_record ON contributions(scope,record_id
                             'VALUES (?, ?, ?, ?, ?, ?, ?)',
                             (str(scope), str(source_id), int(pos), rec_id_map[int(old_rec_id)], kblob, vblob, float(dist)),
                         )
+
+                src_tables = {
+                    str(r[0])
+                    for r in src_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+
+                def _remap_experience_rid(sc: str, raw_rid: Any) -> str | None:
+                    rid_s = str(raw_rid)
+                    if (sc, rid_s) in admitted_scope_rids:
+                        return rid_s
+                    if isinstance(raw_rid, int) and int(raw_rid) in rec_id_map:
+                        return str(rec_id_map[int(raw_rid)])
+                    if rid_s.isdigit() and int(rid_s) in rec_id_map:
+                        return str(rec_id_map[int(rid_s)])
+                    return None
+
+                if 'record_tasks' in src_tables:
+                    for old_rec_id, task_id in src_conn.execute(
+                        'SELECT record_id, task_id FROM record_tasks'
+                    ).fetchall():
+                        if int(old_rec_id) in rec_id_map:
+                            dst_conn.execute(
+                                'INSERT OR IGNORE INTO record_tasks(record_id, task_id) VALUES (?, ?)',
+                                (rec_id_map[int(old_rec_id)], str(task_id)),
+                            )
+
+                if 'experience_variational' in src_tables:
+                    for sc, rid, log_sigma, prior_mu, prior_log_sigma in src_conn.execute(
+                        'SELECT scope, record_id, log_sigma, prior_mu, prior_log_sigma FROM experience_variational'
+                    ).fetchall():
+                        mapped = _remap_experience_rid(str(sc), rid)
+                        if mapped is not None:
+                            dst_conn.execute(
+                                'INSERT OR IGNORE INTO experience_variational '
+                                '(scope, record_id, log_sigma, prior_mu, prior_log_sigma) VALUES (?, ?, ?, ?, ?)',
+                                (str(sc), mapped, log_sigma, prior_mu, prior_log_sigma),
+                            )
+
+                if 'experience_writer_provenance' in src_tables:
+                    for sc, rid, wid, updated_at in src_conn.execute(
+                        'SELECT scope, record_id, writer_identity, updated_at FROM experience_writer_provenance'
+                    ).fetchall():
+                        mapped = _remap_experience_rid(str(sc), rid)
+                        if mapped is not None:
+                            dst_conn.execute(
+                                'INSERT OR IGNORE INTO experience_writer_provenance '
+                                '(scope, record_id, writer_identity, updated_at) VALUES (?, ?, ?, ?)',
+                                (str(sc), mapped, str(wid), float(updated_at)),
+                            )
+
+                if 'experience_outcomes' in src_tables:
+                    for sc, rid, injections, lift_sum, ema_lift, last_reward in src_conn.execute(
+                        'SELECT scope, record_id, injections, lift_sum, ema_lift, last_reward FROM experience_outcomes'
+                    ).fetchall():
+                        mapped = _remap_experience_rid(str(sc), rid)
+                        if mapped is not None:
+                            dst_conn.execute(
+                                'INSERT OR IGNORE INTO experience_outcomes '
+                                '(scope, record_id, injections, lift_sum, ema_lift, last_reward) VALUES (?, ?, ?, ?, ?, ?)',
+                                (str(sc), mapped, int(injections), float(lift_sum), float(ema_lift), float(last_reward)),
+                            )
+
+                if 'experience_drift' in src_tables:
+                    for sc, rid, drift_step, reproduced_step, drift_norm in src_conn.execute(
+                        'SELECT scope, record_id, drift_step, reproduced_step, drift_norm FROM experience_drift'
+                    ).fetchall():
+                        mapped = _remap_experience_rid(str(sc), rid)
+                        if mapped is not None:
+                            dst_conn.execute(
+                                'INSERT OR IGNORE INTO experience_drift '
+                                '(scope, record_id, drift_step, reproduced_step, drift_norm) VALUES (?, ?, ?, ?, ?)',
+                                (str(sc), mapped, int(drift_step), int(reproduced_step), float(drift_norm)),
+                            )
+
+                if 'experience_views' in src_tables:
+                    for sc, rid, view_idx, task_id, text, lift in src_conn.execute(
+                        'SELECT scope, record_id, view_index, task_id, text, lift FROM experience_views'
+                    ).fetchall():
+                        mapped = _remap_experience_rid(str(sc), rid)
+                        if mapped is not None:
+                            dst_conn.execute(
+                                'INSERT OR IGNORE INTO experience_views '
+                                '(scope, record_id, view_index, task_id, text, lift) VALUES (?, ?, ?, ?, ?, ?)',
+                                (str(sc), mapped, int(view_idx), task_id, str(text), float(lift)),
+                            )
+
+                if 'experience_rules' in src_tables:
+                    for sc, rule_id, active_rid, rev, model_id, site_id, updated_at in src_conn.execute(
+                        'SELECT scope, rule_id, active_record_id, revision, model_identity, site_id, updated_at '
+                        'FROM experience_rules'
+                    ).fetchall():
+                        mapped = _remap_experience_rid(str(sc), active_rid)
+                        if mapped is not None:
+                            dst_conn.execute(
+                                'INSERT OR IGNORE INTO experience_rules '
+                                '(scope, rule_id, active_record_id, revision, model_identity, site_id, updated_at) '
+                                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                                (str(sc), str(rule_id), mapped, int(rev), model_id, site_id, str(updated_at)),
+                            )
                 domains_merged.append(dom_name)
             finally:
                 src_conn.close()

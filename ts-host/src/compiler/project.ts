@@ -1082,11 +1082,35 @@ export function checkDomainAndPackages(
       const pkgRoot = join(packagesDir, entry);
       if (!fs.isDirectory(pkgRoot)) continue;
       const manifestPath = join(pkgRoot, 'natlang.json');
-      if (!fs.isFile(manifestPath)) continue;
-      checkedPackages.push(entry);
       const pkgPrefix = `packages/${entry}`;
+      if (!fs.isFile(manifestPath)) {
+        diagnostics.push({
+          file: pkgPrefix,
+          start: 0,
+          end: 0,
+          line: 1,
+          column: 1,
+          code: 'callable-scope',
+          message: `Orphan package directory "${pkgPrefix}" is missing a valid natlang.json manifest.`,
+          severity: 'error',
+        });
+        continue;
+      }
+      checkedPackages.push(entry);
       try {
-        JSON.parse(fs.read(manifestPath));
+        const parsedManifest = JSON.parse(fs.read(manifestPath));
+        if (!parsedManifest || typeof parsedManifest !== 'object' || Array.isArray(parsedManifest)) {
+          diagnostics.push({
+            file: `${pkgPrefix}/natlang.json`,
+            start: 0,
+            end: 0,
+            line: 1,
+            column: 1,
+            code: 'callable-scope',
+            message: 'Invalid package manifest JSON: expected a JSON object.',
+            severity: 'error',
+          });
+        }
       } catch (err) {
         diagnostics.push({
           file: `${pkgPrefix}/natlang.json`,
@@ -1098,6 +1122,27 @@ export function checkDomainAndPackages(
           message: `Invalid package manifest JSON: ${err instanceof Error ? err.message : String(err)}`,
           severity: 'error',
         });
+      }
+      const pkgModules = walkSources(
+        fs,
+        pkgRoot,
+        (fileName) => fileName.endsWith('.nl') || (fileName.endsWith('.ts') && !fileName.endsWith('.d.ts') && !fileName.endsWith('.d.nl.ts')),
+      );
+      if (pkgModules.length === 0) {
+        const skillPath = join(pkgRoot, 'SKILL.md');
+        const skillLen = fs.isFile(skillPath) ? fs.read(skillPath).trim().length : 0;
+        if (skillLen < 250) {
+          diagnostics.push({
+            file: pkgPrefix,
+            start: 0,
+            end: 0,
+            line: 1,
+            column: 1,
+            code: 'callable-scope',
+            message: `Empty stub package "${pkgPrefix}" has 0 .ts/.nl modules and a ${skillLen}-char SKILL.md (<250 chars).`,
+            severity: 'warning',
+          });
+        }
       }
       const pkgCheck = runCheck(pkgRoot);
       for (const d of pkgCheck.diagnostics) {

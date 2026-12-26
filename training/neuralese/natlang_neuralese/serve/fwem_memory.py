@@ -1232,7 +1232,7 @@ class UncertaintyGatedMemoryTokenReader(nn.Module):
         )
         masked_token = torch.where(triggered.unsqueeze(-1), mem_token, torch.zeros_like(mem_token))
         eff_hit = triggered & hit_mask
-        if state is not None:
+        if state is not None and bool(eff_hit.any().item()):
             state.record_read(masked_token.detach())
         return {
             "triggered": triggered,
@@ -1296,6 +1296,8 @@ class UncertaintyGatedMemoryTokenReader(nn.Module):
                 embedding_weight=embedding_weight,
                 target_rms=target_rms,
             )
+            if not bool(hit_mask.any().item()):
+                break
             h_curr = step_fn(h_in, mem_tok, step_idx)
             session.record_read(mem_tok.detach())
             memory_tokens.append(mem_tok)

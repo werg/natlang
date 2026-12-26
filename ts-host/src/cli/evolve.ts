@@ -31,7 +31,12 @@ import {
 } from '../evolution/index.js';
 import { natlangRuntime } from '../configured-runtime.js';
 import { namedModelEnvironment } from '../model/config.js';
-import { retrieveFromProjectKbEntries } from '../memory/project-kb.js';
+import {
+  DEFAULT_MAX_UNUSED_PER_SCOPE,
+  retrieveFromProjectKbEntries,
+  syncProjectKbEmbeddings,
+  type ProjectKbEntry,
+} from '../memory/project-kb.js';
 import { openUnifiedMemory } from '../memory/unified-store.js';
 import {
   discoverDomainPackages,
@@ -43,9 +48,9 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve inspect [DOMAIN_DIR] [--json]
   natlang evolve route [DOMAIN_DIR] [--workspace DIR] [--domain NAME] [--tag TAG] [--text PROMPT] [--json]
   natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
-  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
-  natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--exclusions FILE] [--json]
-  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
+  natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--max-unused-per-scope N] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
+  natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--max-unused-per-scope N] [--exclusions FILE] [--json]
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--max-turns N] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
   const root = resolve(rootDir);
@@ -289,6 +294,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
   if (sub === 'consolidate') {
     const minUsesStr = takeFlag(args, '--min-uses');
     const minLiftStr = takeFlag(args, '--min-lift');
+    const maxUnusedStr = takeFlag(args, '--max-unused-per-scope');
     const exclusionsPath = takeFlag(args, '--exclusions');
     const outDir = takeFlag(args, '--out');
     takeBool(args, '--prune');
@@ -301,6 +307,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const maxSecondsStr = takeFlag(args, '--max-seconds');
     assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
+    const maxUnusedPerScope = maxUnusedStr !== undefined ? Math.max(1, Math.floor(Number(maxUnusedStr))) : DEFAULT_MAX_UNUSED_PER_SCOPE;
     const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
     const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
 
@@ -317,8 +324,11 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         consolidator,
         exporter,
       });
+      const kbRoots = [domainRoot, ...discoverDomainPackages(domainRoot).map((p) => p.root)];
+      const embeddings = await syncProjectKbEmbeddings(kbRoots);
+      const enrichedReport = { ...report, embeddings };
       if (asJson) {
-        output(JSON.stringify(report, null, 2), false);
+        output(JSON.stringify(enrichedReport, null, 2), false);
         return report.admitted ? 0 : 1;
       }
       output(
@@ -333,17 +343,22 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const report = consolidateDomainWorkspace(domainRoot, {
       ...(minUsesStr ? { minUses: Number(minUsesStr) } : {}),
       ...(minLiftStr ? { minLift: Number(minLiftStr) } : {}),
+      maxUnusedPerScope,
       prune,
       exporter,
     });
+    const kbRoots = [domainRoot, ...discoverDomainPackages(domainRoot).map((p) => p.root)];
+    const embeddings = await syncProjectKbEmbeddings(kbRoots);
+    const fullReport = { ...report, embeddings };
     if (asJson) {
-      output(JSON.stringify(report, null, 2), false);
+      output(JSON.stringify(fullReport, null, 2), false);
       return 0;
     }
     const lines = [
       `Consolidated ${report.domainRoot} (${report.packageCount} packages)`,
       `Graduated: ${report.graduated.map((g) => `${g.target}(${g.count})`).join(', ') || 'none'}`,
       `Pruned: ${report.pruned.map((p) => `${p.target}(${p.removedCount})`).join(', ') || 'none'}`,
+      ...(embeddings.embedded > 0 ? [`Embeddings synced: ${embeddings.embedded} entries (${embeddings.model ?? 'default'})`] : []),
     ];
     output(lines.join('\n'), false);
     return 0;
@@ -368,6 +383,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const disableArchitect = takeBool(args, '--no-architect');
     const exclusionsPath = takeFlag(args, '--exclusions');
     const callStoreDir = takeFlag(args, '--call-store');
+    const maxTurnsStr = takeFlag(args, '--max-turns');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
     const architectRoundsStr = takeFlag(args, '--architect-rounds');
     const strategyRaw = takeFlag(args, '--strategy');
@@ -395,6 +411,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const bestOfN = bestOfNStr !== undefined ? Number(bestOfNStr) : 1;
     if (!Number.isInteger(bestOfN) || bestOfN < 1) {
       throw usageError(`--best-of-n must be a positive integer (received "${bestOfNStr}")`);
+    }
+    const maxTurns = maxTurnsStr !== undefined ? Number(maxTurnsStr) : 28;
+    if (!Number.isInteger(maxTurns) || maxTurns < 1) {
+      throw usageError(`--max-turns must be a positive integer (received "${maxTurnsStr}")`);
     }
 
     const rawTasks = JSON.parse(readFileSync(resolve(tasksPath), 'utf8')) as DomainTaskSpec[];
@@ -424,6 +444,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
       ...(callStoreDir ? { callStoreDir } : {}),
+      maxTurns,
       ...(maxSeconds ? { maxSeconds } : {}),
       ...(rlCapture ? { rlCapture: true } : {}),
       ...(typeof executorTemp === 'number' && Number.isFinite(executorTemp) ? { temperature: executorTemp } : {}),
@@ -438,6 +459,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             ...(provider ? { provider } : {}),
             ...(model ? { model } : {}),
             ...(callStoreDir ? { callStoreDir } : {}),
+            maxTurns,
             ...(maxSeconds ? { maxSeconds } : {}),
             ...(rlCapture ? { rlCapture: true } : {}),
             temperature:
@@ -519,6 +541,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
       ...(callStoreDir ? { callStoreDir } : {}),
+      maxTurns,
       ...(maxSeconds ? { maxSeconds } : {}),
       ...(rlCapture ? { rlCapture: true } : {}),
       // Mild non-zero temperature on retry prevents deterministic 4x identical syntax-error loops.
@@ -535,6 +558,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             ...(refProvider ? { provider: refProvider } : !hasExplicitReference && architectProvider ? { provider: architectProvider } : {}),
             ...(refModel ? { model: refModel } : !hasExplicitReference && architectModel ? { model: architectModel } : {}),
             ...(callStoreDir ? { callStoreDir } : {}),
+            maxTurns,
             ...(maxSeconds ? { maxSeconds } : {}),
             temperature: 0.2,
           })
@@ -544,6 +568,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(profile ? { profile } : {}),
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
+      maxTurns: Math.min(maxTurns, 28),
       maxSeconds: Math.min(maxSeconds ?? 60, 60),
       // Sanity regression gating must be deterministic (greedy T=0) so stochastic RL exploration
       // temperature on the training executor does not falsely veto valid playbook evolutions.
@@ -772,8 +797,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       }
       if (consolidateEvery > 0 && results.length % consolidateEvery === 0) {
         consolidateDomainWorkspace(domainRoot, {
-          minUses: 2,
+          minUses: 4,
           minLift: 0.25,
+          maxUnusedPerScope: DEFAULT_MAX_UNUSED_PER_SCOPE,
           prune: true,
           maxLiftToPrune: -0.2,
           exporter,
@@ -796,8 +822,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         consolidations.push(consReport);
       }
       consolidateDomainWorkspace(domainRoot, {
-        minUses: 2,
+        minUses: 4,
         minLift: 0.25,
+        maxUnusedPerScope: DEFAULT_MAX_UNUSED_PER_SCOPE,
         prune: true,
         maxLiftToPrune: -0.2,
         exporter,
@@ -841,6 +868,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const refModel = takeFlag(args, '--reference-model') ?? 'gpt-5.6-terra';
     const exclusionsPath = takeFlag(args, '--exclusions');
     const callStoreDir = takeFlag(args, '--call-store');
+    const maxTurnsStr = takeFlag(args, '--max-turns');
     const maxSecondsStr = takeFlag(args, '--max-seconds');
     const maxTasksStr = takeFlag(args, '--max-tasks');
     const rlCapture = takeBool(args, '--rl-capture');
@@ -897,6 +925,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
   if (sub === 'promote') {
     const intoFlag = takeFlag(args, '--into') ?? takeFlag(args, '--dir');
     const exclusionsFile = takeFlag(args, '--exclusions');
+    const maxUnusedStr = takeFlag(args, '--max-unused-per-scope');
+    const maxUnusedPerScope = maxUnusedStr !== undefined ? Math.max(1, Math.floor(Number(maxUnusedStr))) : DEFAULT_MAX_UNUSED_PER_SCOPE;
     const positionals = args.filter((a) => !a.startsWith('-'));
     const sourceArg = positionals[0];
     const targetArg = intoFlag ?? positionals[1];
@@ -909,6 +939,32 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       throw usageError(`Both source (${sourceRoot}) and target (${targetRoot}) domain directories must exist.`);
     }
     const excludedIds = resolveExclusions(targetRoot, exclusionsFile);
+    const srcMemory = openUnifiedMemory(sourceRoot, { jitStore: false });
+    const dstMemory = openUnifiedMemory(targetRoot);
+    const collectAllKbById = (): Map<string, ProjectKbEntry> => {
+      const map = new Map<string, ProjectKbEntry>();
+      const addAll = (entries: readonly ProjectKbEntry[]) => {
+        for (const e of entries) {
+          const prev = map.get(e.recordId);
+          if (!prev || e.uses > prev.uses) map.set(e.recordId, e);
+        }
+      };
+      addAll(srcMemory.listLessons());
+      addAll(dstMemory.listLessons());
+      for (const pkg of discoverDomainPackages(sourceRoot)) {
+        if (existsSync(join(pkg.root, '.natlang', 'kb', 'store.json'))) {
+          addAll(srcMemory.forSubRoot(pkg.root).listLessons());
+        }
+      }
+      for (const pkg of discoverDomainPackages(targetRoot)) {
+        if (existsSync(join(pkg.root, '.natlang', 'kb', 'store.json'))) {
+          addAll(dstMemory.forSubRoot(pkg.root).listLessons());
+        }
+      }
+      return map;
+    };
+    const kbRecordsById = collectAllKbById();
+    const allKbEntriesForProof = [...kbRecordsById.values()];
 
     // Allowed living-codebase files only (blocks leaked task files like task_file/demo.py or root diary SKILL.md dumps).
     // Includes local adaptation artifacts (.natlang/weights, .natlang/compiled, .natlang/hkb, .natlang/capabilities)
@@ -959,29 +1015,80 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         });
         const tsHelperErrors: string[] = [];
         const skillHygieneErrors: string[] = [];
+        const packageStructureErrors: string[] = [];
         const stagedKernelExports = collectPackageExportedHelpers(join(stageDir, 'kernel'));
         const stagedAllExports = new Set<string>(stagedKernelExports);
         const stagedPkgExports = new Map<string, Set<string>>();
-        for (const pkg of discoverDomainPackages(stageDir)) {
+        const stagedPackages = discoverDomainPackages(stageDir);
+        for (const pkg of stagedPackages) {
           const exps = new Set<string>([...stagedKernelExports, ...collectPackageExportedHelpers(pkg.root)]);
           stagedPkgExports.set(pkg.id, exps);
           for (const h of exps) stagedAllExports.add(h);
         }
+        // Reject orphan package directories (missing valid natlang.json) and empty stub packages
+        // (0 .ts/.nl modules and <250-char SKILL.md).
+        const stagedPackagesDir = join(stageDir, 'packages');
+        if (existsSync(stagedPackagesDir)) {
+          for (const entry of readdirSync(stagedPackagesDir, { withFileTypes: true })) {
+            if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+            const pkgDir = join(stagedPackagesDir, entry.name);
+            const manifestPath = join(pkgDir, 'natlang.json');
+            if (!existsSync(manifestPath)) {
+              packageStructureErrors.push(`packages/${entry.name}: orphan package directory missing valid natlang.json manifest`);
+              continue;
+            }
+            const pkgFiles = listRelativeFiles(pkgDir, 200);
+            const moduleCount = pkgFiles.filter(
+              (f) => f.endsWith('.nl') || (f.endsWith('.ts') && !f.endsWith('.d.ts') && !f.endsWith('.d.nl.ts')),
+            ).length;
+            const skillPath = join(pkgDir, 'SKILL.md');
+            const skillLen = existsSync(skillPath) ? readFileSync(skillPath, 'utf8').trim().length : 0;
+            if (moduleCount === 0 && skillLen < 250) {
+              packageStructureErrors.push(
+                `packages/${entry.name}: empty stub package (0 .ts/.nl modules and ${skillLen}-char SKILL.md < 250 chars)`,
+              );
+            }
+          }
+        }
         for (const rel of changedCodeFiles) {
           if (rel.endsWith('.ts') && !rel.endsWith('.d.ts')) {
-            const v = validateDomainTypeScriptSource(rel, readFileSync(join(stageDir, rel), 'utf8'));
+            const stem = rel.split('/').pop()!.replace(/\.ts$/, '');
+            const provenSourceGroups = allKbEntriesForProof
+              .filter((e) => e.text.includes(stem))
+              .flatMap((e) => e.sourceGroups);
+            const v = validateDomainTypeScriptSource(rel, readFileSync(join(stageDir, rel), 'utf8'), {
+              provenSourceGroups,
+            });
             if (!v.ok) tsHelperErrors.push(v.errors.join(' '));
             continue;
           }
           if (rel === 'SKILL.md' || rel.endsWith('/SKILL.md')) {
             const skillText = readFileSync(join(stageDir, rel), 'utf8');
+            const existingTargetSkill = existsSync(join(targetRoot, rel))
+              ? readFileSync(join(targetRoot, rel), 'utf8')
+              : '';
+            const existingTargetKbIds = new Set(
+              [...existingTargetSkill.matchAll(/<!--\s*kb:([A-Za-z0-9_:-]+)\s*-->/g)].map((m) => m[1]!),
+            );
             const pkgMatch = /^packages\/([^/]+)\/SKILL\.md$/.exec(rel);
             const allowedExports = (pkgMatch && stagedPkgExports.get(pkgMatch[1]!)) || stagedAllExports;
-            // Check every graduated bullet verbatim, and check all non-fenced prose for leaked benchmark headers,
-            // task-specific paths, or calls to nonexistent camelCase helper functions.
+            // Check every graduated bullet verbatim, enforce KB provenance (uses>=4 & observedLift>=0.25)
+            // on NEWLY graduated bullets, and check all non-fenced prose for leaked benchmark headers/paths.
             const gradIdx = skillText.indexOf('## Graduated Experience');
             if (gradIdx >= 0) {
               const gradSection = skillText.slice(gradIdx);
+              for (const m of gradSection.matchAll(/<!--\s*kb:([A-Za-z0-9_:-]+)\s*-->/g)) {
+                const kbId = m[1]!;
+                if (existingTargetKbIds.has(kbId)) continue;
+                const rec = kbRecordsById.get(kbId);
+                if (!rec || rec.uses < 4 || rec.observedLift < 0.25) {
+                  skillHygieneErrors.push(
+                    `${rel}: newly graduated SKILL.md bullet "${kbId}" lacks required KB provenance (requires uses >= 4 and observedLift >= 0.25; found ${
+                      rec ? `uses=${rec.uses}, observedLift=${rec.observedLift.toFixed(2)}` : 'record not found'
+                    })`,
+                  );
+                }
+              }
               for (const line of gradSection.split(/\r?\n/)) {
                 const bullet = line.trim();
                 if (!bullet.startsWith('- ')) continue;
@@ -1003,6 +1110,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         }
         if (
           check.diagnostics.some((d) => d.severity === 'error') ||
+          packageStructureErrors.length > 0 ||
           tsHelperErrors.length > 0 ||
           skillHygieneErrors.length > 0
         ) {
@@ -1011,6 +1119,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
               .filter((d) => d.severity === 'error')
               .slice(0, 5)
               .map((d) => `${d.file ?? ''}: ${d.message}`),
+            ...packageStructureErrors.slice(0, 3),
             ...tsHelperErrors.slice(0, 3),
             ...skillHygieneErrors.slice(0, 3),
           ].join('; ');
@@ -1030,14 +1139,13 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     }
 
     // Merge and compact KB through UnifiedMemoryFacade (mirroring positive-lift lessons & retracting dropped/pruned/deduped rows).
-    const srcMemory = openUnifiedMemory(sourceRoot, { jitStore: false });
-    const dstMemory = openUnifiedMemory(targetRoot);
     const mergedKb = dstMemory.mergeLessonsFrom(srcMemory.listLessons(), {
       excludeTasks: [...excludedIds],
       excludeSourceGroups: [...excludedIds],
       reason: `evolve:promote:${sourceRoot}`,
     });
-    const validPackages = discoverDomainPackages(targetRoot).map((p) => p.id);
+    const targetPackages = discoverDomainPackages(targetRoot);
+    const validPackages = targetPackages.map((p) => p.id);
     const targetManifest = existsSync(join(targetRoot, 'natlang.json'))
       ? (JSON.parse(readFileSync(join(targetRoot, 'natlang.json'), 'utf8')) as {
           name?: string;
@@ -1058,6 +1166,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       pruneNegativeLift: true,
       minUsesToPrune: 2,
       maxLiftToPrune: -0.05,
+      maxUnusedPerScope,
       validPackages,
       domainFallbackScope: `domain:${domainName}`,
     });
@@ -1080,6 +1189,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         pruneNegativeLift: true,
         minUsesToPrune: 2,
         maxLiftToPrune: -0.05,
+        maxUnusedPerScope,
       });
       if (pkgMerge.added > 0 || pkgMerge.updated > 0 || pkgCompact.afterCount > 0) {
         packageKbMerged[srcPkg.id] = {
@@ -1089,6 +1199,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         };
       }
     }
+
+    const kbRootsToEmbed = [targetRoot, ...targetPackages.map((p) => p.root)];
+    const embeddings = await syncProjectKbEmbeddings(kbRootsToEmbed);
 
     // Promote verified local adaptation artifacts (weights/LoRAs, compiled heads, HKB overlays, capability graph).
     const adaptationPromoted: string[] = [];
@@ -1112,6 +1225,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(codeRejectedReason ? { codeRejectedReason } : {}),
       kbMerged: mergedKb,
       kbCompacted: compacted,
+      embeddings,
       ...(Object.keys(packageKbMerged).length ? { packageKbMerged } : {}),
     };
     if (asJson) {

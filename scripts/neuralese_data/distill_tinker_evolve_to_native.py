@@ -93,6 +93,7 @@ DEFAULT_GX10_LEDGER_BUDGET_GB = 48
 _DISCOVERED_RUN_FILES: tuple[tuple[str, str], ...] = (
     ('recorded-rollouts.jsonl', 'rollout'),
     ('evolve-opsd-twins.jsonl', 'opsd_twin'),
+    ('converted/opsd_twins.jsonl', 'opsd_twin'),
     ('converted/executor_rollouts.jsonl', 'rollout'),
     ('converted/executor_teacher_distill_traces.jsonl', 'rollout'),
     ('converted/architect_distill_traces.jsonl', 'rollout'),
@@ -458,6 +459,13 @@ def _discover_inputs(
         label = rd.name
         for rel, kind in _DISCOVERED_RUN_FILES:
             base = rd / rel
+            # Also include rotated gzip shards (e.g. recorded-rollouts.part-001.jsonl.gz) before active file.
+            for part in sorted(base.parent.glob(f'{base.stem}.part-*.jsonl.gz')):
+                if part.is_file():
+                    rp = part.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        found.append((rp, kind, label))
             for cand in (base, Path(f'{base}.gz'), Path(f'{base}.zst')):
                 if cand.is_file():
                     rc = cand.resolve()

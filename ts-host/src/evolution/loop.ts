@@ -110,6 +110,8 @@ export type ExecutorRunOutput = {
   specCriticRan?: boolean;
   specCriticViolations?: readonly SpecViolation[];
   specCriticRepaired?: boolean;
+  /** Latest deterministic post-write auto-check diagnostics per written file. */
+  autoChecks?: Record<string, string>;
   /**
    * Optional post-verification oracle feedback hook attached when JIT site compilation is active.
    * Invoked by `runLivingEvolutionStep` after `env.verify()` completes so T1/T2/T3 JIT receives
@@ -213,6 +215,8 @@ export type EvolutionStepResult = {
   specCriticRan?: boolean;
   specCriticViolations?: readonly SpecViolation[];
   specCriticRepaired?: boolean;
+  /** Latest deterministic post-write auto-check diagnostics per written file. */
+  autoChecks?: Record<string, string>;
   /** Number of parallel candidates generated when `bestOfN > 1` (omitted when 1). */
   bestOfN?: number;
 };
@@ -915,9 +919,19 @@ export async function runLivingEvolutionStep(options: {
         options.maxSeconds > 0 &&
         elapsedAfterC0Sec >= options.maxSeconds * 0.5;
 
-      // Staged/adaptive N=2: skip spawning Candidate 1 whenever Candidate 0 already passed Spec-Critic cleanly
-      // with no failing local tests/builds OR elapsed wall-clock already exceeded 50% of maxSeconds.
-      const shouldSkipExtraCandidates = (c0CriticClean && !c0Signals.hasFailingTestOrBuild) || budgetHalfExhausted;
+      // Staged/adaptive N=2: on coding/SQL tasks, do NOT skip Candidate 2 merely because a read-only
+      // LLM critic returned 0 violations without a passing real project test suite.
+      const isCodingOrSqlTask =
+        task.domain === 'software-engineering' ||
+        task.domain === 'data-analytics' ||
+        bundle.mountedNames.some((p) =>
+          /^(?:lang-|build-|polyglot-|sql-|sys-sql-|dev-git|platform-linux)/.test(p),
+        ) ||
+        workspaceFiles.some((f) => /\.(?:py|ts|tsx|js|jsx|cpp|cc|c|h|hpp|rs|go|java|sql|sqlite|sqlite3|db)$/i.test(f));
+      const c0VerifiedForEarlyExit = isCodingOrSqlTask
+        ? c0CriticClean && !c0Signals.hasFailingTestOrBuild && c0Signals.passedRealTestSuite
+        : c0CriticClean && !c0Signals.hasFailingTestOrBuild;
+      const shouldSkipExtraCandidates = c0VerifiedForEarlyExit || budgetHalfExhausted;
 
       if (!shouldSkipExtraCandidates) {
         for (let i = 1; i < bestOfN; i++) {
@@ -975,6 +989,7 @@ export async function runLivingEvolutionStep(options: {
             env: r.env,
             candidateOutput: r.run.output,
             actions: r.run.actions,
+            ...(r.run.autoChecks ? { autoChecks: r.run.autoChecks } : {}),
             objectivePassed: signals.objectivePassed,
             objectiveScore: signals.objectiveScore,
             ...(r.run.specCriticRan
@@ -2173,8 +2188,11 @@ export function consolidateDomainWorkspace(
   domainRoot: string,
   options: {
     minUses?: number;
+    minDistinctTasks?: number;
+    minDistinctSourceGroups?: number;
     minLift?: number;
     prune?: boolean;
+    minUsesToPrune?: number;
     maxLiftToPrune?: number;
     maxUnusedPerScope?: number;
     exporter?: FourChannelExporter;
@@ -2209,8 +2227,13 @@ export function consolidateDomainWorkspace(
   for (const target of targets) {
     if (!existsSync(target.dir)) continue;
     const targetMemory = domainMemory.forSubRoot(target.dir);
-    const minUses = options.minUses ?? 2;
-    const minLift = options.minLift ?? 0.05;
+    const minUses = options.minUses ?? 4;
+    const minDistinctTasks =
+      options.minDistinctTasks ??
+      (options.minUses !== undefined ? Math.min(3, Math.max(2, Math.floor(options.minUses))) : 3);
+    const minDistinctSourceGroups = options.minDistinctSourceGroups ?? 2;
+    const minLift = options.minLift ?? 0.25;
+    const minUsesToPrune = options.minUsesToPrune ?? 2;
     const maxLift = options.maxLiftToPrune ?? -0.05;
 
     // Compact first through UnifiedMemoryFacade: deduplicate near-identical entries, drop raw task-diary noise,
@@ -2231,16 +2254,16 @@ export function consolidateDomainWorkspace(
     const entries = targetMemory.listLessons();
     if (!entries.length) continue;
 
-    // Only graduate substantive lessons that have proven transfer across DIFFERENT tasks (never single-task
-    // self-graded lessons, raw task solution code, hardcoded task paths, or nonexistent helper calls),
+    // Only graduate substantive lessons that have proven transfer across multiple DISTINCT tasks
+    // and sourceGroups (default uses>=4, distinctTasks>=3, distinctSourceGroups>=2 when sourceGroups present),
     // and route `pkg:<id>` lessons to their owning package's `SKILL.md` rather than dumping into domain root.
     const toGraduate = entries
       .filter((e) => {
         if (e.uses < minUses || e.observedLift < minLift || isTaskDiaryNoise(e.text)) return false;
         const distinctTasks = new Set(e.taskIds.filter(Boolean));
-        // Any task-originated lesson MUST show transfer credit on at least one DIFFERENT task before graduation.
-        if (distinctTasks.size === 1) return false;
-        if (e.kind === 'success' && distinctTasks.size < 2) return false;
+        if (distinctTasks.size < minDistinctTasks) return false;
+        const distinctSourceGroups = new Set(e.sourceGroups.filter(Boolean));
+        if (distinctSourceGroups.size > 0 && distinctSourceGroups.size < minDistinctSourceGroups) return false;
         const pkgId = e.scope.startsWith('pkg:') ? e.scope.slice('pkg:'.length) : undefined;
         const allowedExports = (pkgId && pkgExportsById.get(pkgId)) || allDomainExports;
         return checkLessonGraduationHygiene(e.text, allowedExports).ok;
@@ -2321,7 +2344,7 @@ export function consolidateDomainWorkspace(
     if (options.prune !== false) {
       const currentLessons = targetMemory.listLessons();
       const toPruneNegative = currentLessons.filter(
-        (e) => (e.uses >= minUses && e.observedLift <= maxLift) || (e.uses >= 4 && e.observedLift < 0),
+        (e) => (e.uses >= minUsesToPrune && e.observedLift <= maxLift) || (e.uses >= 4 && e.observedLift < 0),
       );
       const retiredIds = new Set<string>();
       for (const entry of toPruneNegative) {

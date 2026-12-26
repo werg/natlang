@@ -1466,6 +1466,7 @@ def apply_tinker_reward_shaping(
     # 2. Apply idiomatic, concise, pass-only contract verification, and heavy-delegation child-use shaping
     #    with strict caps and RubricScore provenance.
     can_idiomatic = i_cap > 0.0 and (bool(shape_all_pass) or not is_all_pass_group)
+    can_cv = cv_cap > 0.0 and (bool(shape_all_pass) or not is_all_pass_group)
     can_exo = exo_cap > 0.0 and (bool(shape_all_pass) or not is_all_pass_group)
     for ep in episodes:
         passed = bool(ep.get('passed'))
@@ -1482,12 +1483,16 @@ def apply_tinker_reward_shaping(
 
         ib = compute_idiomatic_bonus(sig, passed=passed, timed_out=timed_out, cap=i_cap) if can_idiomatic else 0.0
         explicit_cv = bool(ep.get('contract_verified')) or int(ep.get('contract_verify_checks') or 0) > 0
-        cvb = compute_contract_verify_bonus(
-            sig,
-            passed=passed,
-            timed_out=timed_out,
-            cap=cv_cap,
-            explicit_verified=explicit_cv,
+        cvb = (
+            compute_contract_verify_bonus(
+                sig,
+                passed=passed,
+                timed_out=timed_out,
+                cap=cv_cap,
+                explicit_verified=explicit_cv,
+            )
+            if can_cv
+            else 0.0
         )
         exob = (
             compute_exoskeleton_leverage_bonus(

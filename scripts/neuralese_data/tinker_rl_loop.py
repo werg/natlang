@@ -21,6 +21,7 @@ import argparse
 import collections
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -3377,27 +3378,53 @@ class HindsightHintBank:
             return []
         tid = str(task_row.get('id') or task_row.get('task_id') or task_row.get('taskId') or '')
         fam = _extract_task_family(task_row)
-        if not fam or fam not in self.by_family:
+        if not fam:
             return []
         target_sgs = {str(g) for g in (task_row.get('source_groups') or ()) if g}
         if task_row.get('sourceGroup'):
             target_sgs.add(str(task_row['sourceGroup']))
+
+        def _collect_from_map(fam_map: Mapping[str, Mapping[str, Any]], seen_tids: set[str]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for h in fam_map.values():
+                if not h.get('answers_withheld'):
+                    continue
+                if self._is_excluded(h, eff_excl):
+                    continue
+                h_tid = str(h.get('task_id') or '')
+                if h_tid and h_tid in seen_tids:
+                    continue
+                if not allow_same_task and tid and h_tid == tid:
+                    continue
+                h_sgs = {str(g) for g in (h.get('source_groups') or ()) if g}
+                if not allow_same_task and target_sgs and (target_sgs & h_sgs):
+                    continue
+                if h_tid:
+                    seen_tids.add(h_tid)
+                out.append(dict(h))
+            out.sort(
+                key=lambda h: (-int(h.get('step', 0)), int(h.get('size', 1 << 30)), str(h.get('task_id', ''))),
+            )
+            return out
+
+        seen_tids: set[str] = set()
         candidates: list[dict[str, Any]] = []
-        for h in self.by_family[fam].values():
-            if not h.get('answers_withheld'):
-                continue
-            if self._is_excluded(h, eff_excl):
-                continue
-            h_tid = str(h.get('task_id') or '')
-            if not allow_same_task and tid and h_tid == tid:
-                continue
-            h_sgs = {str(g) for g in (h.get('source_groups') or ()) if g}
-            if not allow_same_task and target_sgs and (target_sgs & h_sgs):
-                continue
-            candidates.append(h)
-        candidates.sort(
-            key=lambda h: (-int(h.get('step', 0)), int(h.get('size', 1 << 30)), str(h.get('task_id', ''))),
-        )
+        if fam in self.by_family:
+            candidates.extend(_collect_from_map(self.by_family[fam], seen_tids))
+        if len(candidates) < int(max_hints):
+            # Parent-family prefix fallback (e.g. `bird_sqlite:*` or `bird_sqlite:soccer` matches `bird_sqlite:hockey`).
+            parent = fam.split(':', 1)[0].strip()
+            if parent:
+                fallback_pool: dict[str, Mapping[str, Any]] = {}
+                prefix = f'{parent}:'
+                for k, fam_map in sorted(self.by_family.items()):
+                    if k == fam:
+                        continue
+                    if k == parent or k.startswith(prefix):
+                        for h_tid, h in fam_map.items():
+                            fallback_pool.setdefault(f'{k}:{h_tid}', h)
+                if fallback_pool:
+                    candidates.extend(_collect_from_map(fallback_pool, seen_tids))
         return [dict(c) for c in candidates[: int(max_hints)]]
 
     def total_hints(self) -> int:
@@ -3567,7 +3594,7 @@ class WeaknessReplayTracker:
         """
         f = max(0.0, min(1.0, float(fail_rate)))
         p = 1.0 - f
-        if p > 0.90:
+        if p > 0.90 or (int(attempts) >= 12 and p > 0.85):
             return 0.0
         if p < 0.10:
             return 0.05 if int(attempts) >= int(min_saturated_attempts) else 0.20
@@ -3586,11 +3613,21 @@ class WeaknessReplayTracker:
         return dict(sorted(scored.items(), key=lambda kv: (-kv[1], kv[0])))
 
     def family_saturation_weight(self, family: str, *, min_attempts: int = 4) -> float:
-        """Return a draw-retention weight in ``(0, 1]`` downweighting ``<10%``-pass and ``>90%``-pass families."""
+        """Return a draw-retention weight in ``(0, 1]`` throttling saturated families.
+
+        - If a family's rolling pass rate over its last ``>= 12`` episodes exceeds ``0.85``,
+          cap its draw weight at ``0.05`` so easy families stop crowding out frontier families.
+        - Otherwise, downweight ``<10%``-pass or ``>90%``-pass families over ``>= min_attempts`` to ``0.15``.
+        """
         hist = self.family_outcomes.get(str(family or ''))
-        if not hist or len(hist) < int(min_attempts):
+        if not hist:
             return 1.0
-        pass_rate = sum(1 for ok in hist if ok) / float(len(hist))
+        n_obs = len(hist)
+        pass_rate = sum(1 for ok in hist if ok) / float(n_obs)
+        if n_obs >= 12 and pass_rate > 0.85:
+            return 0.05
+        if n_obs < int(min_attempts):
+            return 1.0
         if pass_rate < 0.10 or pass_rate > 0.90:
             return 0.15
         return 1.0
@@ -4234,10 +4271,15 @@ class RubricBatchScheduler:
         if int(count) > 0:
             self.next_batch(int(count))
 
-    def state_dict(self, *, step: int = 0) -> dict[str, Any]:
-        """Serialize cursors, Curriculum v2 stats/queues, weakness state, visit counts, and exact RNG state."""
+    def state_dict(
+        self,
+        *,
+        step: int = 0,
+        hindsight_bank: HindsightHintBank | None = None,
+    ) -> dict[str, Any]:
+        """Serialize cursors, Curriculum v2 stats/queues, weakness state, hindsight bank, visit counts, and exact RNG state."""
         ver, internal, gauss = self.rng.getstate()
-        return {
+        out: dict[str, Any] = {
             'schema': 'natlang.tinker-scheduler-state/1',
             'step': int(step),
             'cursors': {k: int(v) for k, v in self.cursors.items()},
@@ -4267,8 +4309,16 @@ class RubricBatchScheduler:
             'retired_saturated_tasks': sorted(self.retired_saturated_tasks),
             'rng_state': [int(ver), [int(x) for x in internal], gauss],
         }
+        if hindsight_bank is not None:
+            out['hindsight_bank'] = hindsight_bank.state_dict()
+        return out
 
-    def load_state_dict(self, state: Mapping[str, Any]) -> int:
+    def load_state_dict(
+        self,
+        state: Mapping[str, Any],
+        *,
+        hindsight_bank: HindsightHintBank | None = None,
+    ) -> int:
         """Restore scheduler state, falling back seamlessly on legacy ``scheduler-state-*.json`` files."""
         if state.get('schema') != 'natlang.tinker-scheduler-state/1':
             raise ValueError(f'Unexpected scheduler state schema: {state.get("schema")!r}')
@@ -4322,6 +4372,10 @@ class RubricBatchScheduler:
         saved_weak = state.get('weakness_state')
         if isinstance(saved_weak, Mapping):
             self.weakness_tracker.load_state_dict(saved_weak)
+        if hindsight_bank is not None:
+            saved_hb = state.get('hindsight_bank')
+            if isinstance(saved_hb, Mapping):
+                hindsight_bank.load_state_dict(saved_hb)
         self.consecutive_all_pass = {}
         saved_cap = state.get('consecutive_all_pass')
         if isinstance(saved_cap, Mapping):
@@ -5442,23 +5496,88 @@ def extract_evolve_exact_id_turns(
     return exact_turns, rec_turns
 
 
+def _seed_missing_tracked_packages(
+    tracked_domain_src: Path,
+    dst_domain_dir: Path,
+) -> list[str]:
+    """Copy any tracked packages from ``tracked_domain_src/packages/*`` missing in ``dst_domain_dir/packages``."""
+    from natlang_neuralese.common.domain_copy import (
+        DEFAULT_IGNORE_PATTERNS,
+        HEAVY_ADAPTATION_SUBDIRS,
+    )
+
+    src_pkgs = tracked_domain_src / 'packages'
+    if not src_pkgs.is_dir():
+        return []
+    dst_pkgs = dst_domain_dir / 'packages'
+    dst_pkgs.mkdir(parents=True, exist_ok=True)
+    seeded: list[str] = []
+    ignore_fn = shutil.ignore_patterns(*DEFAULT_IGNORE_PATTERNS, *HEAVY_ADAPTATION_SUBDIRS)
+    for pkg_src in sorted(src_pkgs.iterdir()):
+        if not pkg_src.is_dir() or pkg_src.name.startswith('.'):
+            continue
+        pkg_dst = dst_pkgs / pkg_src.name
+        if pkg_dst.exists():
+            continue
+        shutil.copytree(pkg_src, pkg_dst, ignore=ignore_fn, symlinks=True)
+        src_nl = pkg_src / '.natlang'
+        if src_nl.is_dir():
+            dst_nl = pkg_dst / '.natlang'
+            for sub in sorted(HEAVY_ADAPTATION_SUBDIRS):
+                heavy_src = src_nl / sub
+                heavy_dst = dst_nl / sub
+                if heavy_src.exists() and not heavy_dst.exists() and not heavy_dst.is_symlink():
+                    dst_nl.mkdir(parents=True, exist_ok=True)
+                    try:
+                        heavy_dst.symlink_to(heavy_src.resolve())
+                    except OSError:
+                        pass
+        seeded.append(pkg_src.name)
+    return seeded
+
+
 def _copy_isolated_evolve_domain(
     domain_src: Path,
     dst_dir: Path,
     *,
     dropout_mode: str = 'full',
     dropout_seed: str = '',
+    tracked_domain_src: Path | None = None,
 ) -> Path:
-    """Create a fresh per-attempt copy of the domain directory so concurrent rollouts never race on ``.natlang/``."""
-    from natlang_neuralese.common.domain_copy import copy_domain_for_ephemeral_run
+    """Create a fresh per-attempt copy of the domain directory so concurrent rollouts never race on ``.natlang/``.
 
-    return copy_domain_for_ephemeral_run(
+    Seeds any missing tracked packages from ``domains/<domain>/packages/*`` into arena copies
+    (without overwriting arena-modified packages) before applying structured externalization dropout.
+    """
+    from natlang_neuralese.common.domain_copy import (
+        apply_externalization_dropout,
+        copy_domain_for_ephemeral_run,
+    )
+
+    copied = copy_domain_for_ephemeral_run(
         domain_src,
         dst_dir,
         include_adaptation=True,
-        dropout_mode=dropout_mode,
+        dropout_mode='full',
         dropout_seed=dropout_seed,
     )
+
+    eff_tracked = tracked_domain_src
+    if eff_tracked is None:
+        inferred = REPO / 'domains' / domain_src.parent.name
+        if (inferred / 'packages').is_dir():
+            eff_tracked = inferred
+    if eff_tracked is not None:
+        try:
+            same_dir = eff_tracked.resolve() == domain_src.resolve()
+        except OSError:
+            same_dir = str(eff_tracked) == str(domain_src)
+        if not same_dir and (eff_tracked / 'packages').is_dir():
+            _seed_missing_tracked_packages(eff_tracked, copied)
+
+    if dropout_mode and dropout_mode != 'full':
+        apply_externalization_dropout(copied, mode=dropout_mode, seed_key=dropout_seed)
+    return copied
 
 
 def _read_evolve_jsonl_rows(export_dir: Path, filename: str, task_id: str | None = None) -> list[dict[str, Any]]:
@@ -5785,6 +5904,7 @@ def run_evolve_swe_group(
             attempt_dir / 'domain',
             dropout_mode=group_dropout_mode,
             dropout_seed=group_anti_burnin_seed,
+            tracked_domain_src=domain_src,
         )
         task_json_path = attempt_dir / 'task.json'
         task_json_path.write_text(json.dumps(task_specs_list, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
@@ -6353,7 +6473,7 @@ def run_evolve_swe_group(
                         'episode_key': str(retry_res['ekey']),
                         'attempt_id': str(retry_res['ep_key']),
                         'rubric_kind': eff_rubric,
-                        'evolve_domain': evolve_domain_name,
+                        'evolve_domain': str(task_spec['domain']),
                         'evolve_image': str(task_spec.get('dockerImage') or evolve_image),
                         'passed': True,
                         'timed_out': False,
@@ -6366,8 +6486,20 @@ def run_evolve_swe_group(
                         'turns': retry_rec_turns,
                         'provenance': {'hindsight_privileged': True},
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                json.dumps(
+                    {
+                        'event': 'hindsight_opsd_retry_failed',
+                        'task_id': task_id,
+                        'group_id': group_id,
+                        'error': f'{type(exc).__name__}: {exc}',
+                    },
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
 
     return grpo_turns, episodes_out
 
@@ -7589,9 +7721,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Per-episode 1/T_e token normalization within each GRPO group so long rambling rollouts '
                         'cannot dominate concise rollouts or inject positive length drift (default: on; '
                         '--no-episode-mean-loss opts out)')
-    p.add_argument('--retire-saturated-after', type=int, default=rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER,
+    p.add_argument('--retire-saturated-after', type=int, default=None,
                    help=f'Auto-retire a task_id after N consecutive 100%% all-pass draws so rollout compute stays '
-                        f'focused on the learning frontier (default {rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER}; 0 disables)')
+                        f'focused on the learning frontier (default: 1 when --max-epochs 1, else '
+                        f'{rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER}; 0 disables)')
     p.add_argument('--audit-task-verifiers', action=argparse.BooleanOptionalAction, default=True,
                    help='Run the 3-check Verifier Admission Gate on newly loaded evolve task specs '
                         '(default: on; --no-audit-task-verifiers opts out)')
@@ -7641,6 +7774,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         p.error('--opsd-action-weight must be finite and in [0, 2]')
     if not math.isfinite(float(args.weakness_replay_share)) or not (0.0 <= float(args.weakness_replay_share) <= 1.0):
         p.error('--weakness-replay-share must be finite and in [0, 1]')
+    if args.retire_saturated_after is None:
+        args.retire_saturated_after = (
+            1 if int(args.max_epochs) == 1 else int(rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER)
+        )
     if int(args.retire_saturated_after) < 0:
         p.error('--retire-saturated-after must be >= 0')
     if getattr(args, 'min_spread_groups', None) is not None and int(args.min_spread_groups) < 0:
@@ -7658,6 +7795,86 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if args.native_state_endpoint and (args.memetic_llama_model or args.memetic_student_checkpoint):
         p.error('Do not combine --native-state-endpoint with --memetic-llama-model or --memetic-student-checkpoint')
     return args
+
+
+_GROUP_STEP_DIR_RE = re.compile(r'^s(\d+)-')
+_ROTATED_PART_RE = re.compile(r'\.part-(\d+)\.jsonl(?:\.gz|\.rotating)$')
+DEFAULT_JSONL_ROTATE_BYTES = 256 * 1024 * 1024  # 256 MiB
+
+
+def _prune_old_group_dirs(
+    work_dir: Path,
+    *,
+    current_step: int,
+    keep_steps: int = 2,
+) -> list[str]:
+    """Prune completed ``<work>/groups/sXXXX-*`` directories older than the last ``keep_steps`` steps."""
+    groups_root = Path(work_dir) / 'groups'
+    if not groups_root.is_dir() or int(keep_steps) < 1:
+        return []
+    cutoff = int(current_step) - int(keep_steps)
+    removed: list[str] = []
+    for child in sorted(groups_root.iterdir()):
+        m = _GROUP_STEP_DIR_RE.match(child.name)
+        if not m:
+            continue
+        old_step = int(m.group(1))
+        if old_step <= cutoff:
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+                removed.append(child.name)
+            except OSError:
+                pass
+    return removed
+
+
+def _rotate_and_gzip_jsonl_if_needed(
+    path: Path,
+    *,
+    max_bytes: int = DEFAULT_JSONL_ROTATE_BYTES,
+) -> Path | None:
+    """Atomically rotate and gzip ``path`` to ``<stem>.part-NNN.jsonl.gz`` once it exceeds ``max_bytes``."""
+    p = Path(path)
+    if int(max_bytes) <= 0 or not p.is_file():
+        return None
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return None
+    if size < int(max_bytes):
+        return None
+
+    stem = p.stem
+    max_part = 0
+    for sibling in p.parent.glob(f'{stem}.part-*.jsonl*'):
+        m = _ROTATED_PART_RE.search(sibling.name)
+        if m:
+            max_part = max(max_part, int(m.group(1)))
+    next_part = max_part + 1
+    rotating = p.with_name(f'{stem}.part-{next_part:03d}.jsonl.rotating')
+    final_gz = p.with_name(f'{stem}.part-{next_part:03d}.jsonl.gz')
+    tmp_gz = p.with_name(f'.{stem}.part-{next_part:03d}.jsonl.gz.{os.getpid()}.tmp')
+
+    os.replace(p, rotating)
+    try:
+        with rotating.open('rb') as src_fh, gzip.open(tmp_gz, 'wb', compresslevel=1) as dst_fh:
+            while True:
+                chunk = src_fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+        os.replace(tmp_gz, final_gz)
+    except Exception:
+        try:
+            tmp_gz.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    rotating.unlink(missing_ok=True)
+    return final_gz
 
 
 def _datum_token_count(datum: Any) -> int:
@@ -8094,11 +8311,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     )
     hindsight_bank = HindsightHintBank(excluded=excluded)
     recorded_rollouts_path = work / 'recorded-rollouts.jsonl'
-    if recorded_rollouts_path.is_file():
-        if bool(getattr(args, 'weakness_replay', True)):
-            scheduler.weakness_tracker.load_from_recorded_rollouts(recorded_rollouts_path, excluded=excluded)
-        if bool(getattr(args, 'hindsight_hints', True)):
-            hindsight_bank.load_from_recorded_rollouts(recorded_rollouts_path, excluded=excluded)
     explicit_sched = Path(args.scheduler_state) if getattr(args, 'scheduler_state', None) else None
     step_sched_path = work / f'scheduler-state-{int(args.start_step):06d}.json'
     latest_sched_path = work / 'scheduler-state.json'
@@ -8111,7 +8323,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         sched_payload = json.loads(cand_sched_path.read_text(encoding='utf-8'))
         saved_sched_step = int(sched_payload.get('step', -1))
         if saved_sched_step == int(args.start_step):
-            scheduler.load_state_dict(sched_payload)
+            scheduler.load_state_dict(sched_payload, hindsight_bank=hindsight_bank)
             scheduler_resumed_from = f'state:{cand_sched_path}'
         else:
             # Never restore a scheduler ahead of (or behind) the resumed optimizer checkpoint!
@@ -8124,11 +8336,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 scheduler_resumed_from = (
                     f'step_mismatch_ignored:saved={saved_sched_step},start={int(args.start_step)}'
                 )
+            # Still recover hindsight_bank hints if persisted in scheduler-state.json.
+            if isinstance(sched_payload.get('hindsight_bank'), Mapping):
+                hindsight_bank.load_state_dict(sched_payload['hindsight_bank'])
     elif int(args.start_step) > 0 and not bool(getattr(args, 'no_advance_scheduler', False)):
         # No saved scheduler state at start_step yet: fast-forward past start_step so resuming with the same seed
         # and pool never replays the opening task schedule.
         scheduler.advance(int(args.start_step) * int(args.tasks_per_step))
         scheduler_resumed_from = f'advanced:{int(args.start_step) * int(args.tasks_per_step)}'
+    if recorded_rollouts_path.is_file():
+        if bool(getattr(args, 'weakness_replay', True)) and not scheduler.weakness_tracker.family_outcomes:
+            scheduler.weakness_tracker.load_from_recorded_rollouts(recorded_rollouts_path, excluded=excluded)
+        if bool(getattr(args, 'hindsight_hints', True)):
+            hindsight_bank.load_from_recorded_rollouts(recorded_rollouts_path, excluded=excluded)
     # Also recover saturated-task streaks/retirements from latest.json if scheduler-state was not restored directly.
     if (
         (args.resume_state or int(args.start_step) > 0)
@@ -8467,7 +8687,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 }
                 with log_path.open('a', encoding='utf-8') as fh:
                     fh.write(json.dumps(exhaust_rec, sort_keys=True) + '\n')
-                write_json_durable(work / 'scheduler-state.json', scheduler.state_dict(step=step - 1))
+                write_json_durable(
+                    work / 'scheduler-state.json',
+                    scheduler.state_dict(step=step - 1, hindsight_bank=hindsight_bank),
+                )
                 step -= 1
                 publish_recovery()
                 print(json.dumps(exhaust_rec, sort_keys=True), flush=True)
@@ -8825,7 +9048,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     sc = recovered_sc
                 updated = True
                 last_updated_step = step
-                last_updated_sched_state = scheduler.state_dict(step=step)
+                last_updated_sched_state = scheduler.state_dict(step=step, hindsight_bank=hindsight_bank)
 
                 # Refresh on-policy sampler weights. Prune only after publishing the recovery pointer.
                 # Retain milestone samplers (at save_state_every steps) on the slower state retention cadence
@@ -8908,6 +9131,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'mean_reward': round(sum(float(e['reward']) for e in all_eps) / n_eps, 4),
                 'mean_concise_bonus': round(sum(float(e.get('concise_pass_bonus') or 0.0) for e in all_eps) / n_eps, 5),
                 'mean_idiomatic_bonus': round(sum(float(e.get('idiomatic_bonus') or 0.0) for e in all_eps) / n_eps, 5),
+                'mean_exoskeleton_leverage_bonus': round(
+                    sum(float(e.get('exoskeleton_leverage_bonus') or 0.0) for e in all_eps) / n_eps, 5
+                ),
                 'mean_budget_exhaustion_penalty': round(
                     sum(float(e.get('budget_exhaustion_penalty') or 0.0) for e in all_eps) / n_eps, 5
                 ),
@@ -8943,7 +9169,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             }
             with log_path.open('a', encoding='utf-8') as fh:
                 fh.write(json.dumps(rec, sort_keys=True) + '\n')
-            write_json_durable(work / 'scheduler-state.json', scheduler.state_dict(step=step))
+            write_json_durable(
+                work / 'scheduler-state.json',
+                scheduler.state_dict(step=step, hindsight_bank=hindsight_bank),
+            )
+            _prune_old_group_dirs(work, current_step=step, keep_steps=2)
+            _rotate_and_gzip_jsonl_if_needed(work / 'recorded-rollouts.jsonl')
+            _rotate_and_gzip_jsonl_if_needed(evolve_opsd_twins_path)
             publish_recovery()
             print(json.dumps(rec, sort_keys=True), flush=True)
 

@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import module from 'node:module';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+// Map TypeScript ESM `.js` relative specifiers to `.ts` sources so Node 24 executes directly against `src/` without `npm run build`.
+module.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && specifier.endsWith('.js') && context.parentURL) {
+      const tsUrl = new URL(specifier.slice(0, -3) + '.ts', context.parentURL);
+      if (existsSync(fileURLToPath(tsUrl))) {
+        return { url: tsUrl.href, shortCircuit: true };
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { chatCompletionModelTurn } = await import('../src/model/chat-completion.ts');
+const { wllamaChatTransport } = await import('../src/browser/local-model.ts');
+
+test('chatCompletionModelTurn forwards x_natlang_position_memory_scope alongside x_natlang_position_memory', async () => {
+  const captured: Record<string, unknown>[] = [];
+  const transport = async (body: Record<string, unknown>) => {
+    captured.push(body);
+    return {
+      id: 'cmpl-1',
+      object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    };
+  };
+
+  const turn = chatCompletionModelTurn(transport, { adapters: true });
+
+  await turn({
+    messages: [{ role: 'user', content: 'hello' }],
+    tools: [],
+    seed: 1,
+    natlang: { position_memory: true, position_memory_scope: 'pkg:alpha' },
+  } as never);
+  assert.equal(captured[0]!.x_natlang_position_memory, true);
+  assert.equal(captured[0]!.x_natlang_position_memory_scope, 'pkg:alpha');
+
+  await turn({
+    messages: [{ role: 'user', content: 'hello 2' }],
+    tools: [],
+    seed: 2,
+    positionMemory: true,
+    positionMemoryScope: ['pkg:alpha', 'pkg:beta'],
+  } as never);
+  assert.equal(captured[1]!.x_natlang_position_memory, true);
+  assert.deepEqual(captured[1]!.x_natlang_position_memory_scope, ['pkg:alpha', 'pkg:beta']);
+});
+
+test('wllamaChatTransport forwards x_natlang_position_memory_scope alongside x_natlang_position_memory', async () => {
+  const received: Record<string, unknown>[] = [];
+  const fakeEngine = {
+    async createChatCompletion(req: Record<string, unknown>) {
+      received.push(req);
+      return {
+        id: 'w-1',
+        object: 'chat.completion',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      };
+    },
+  };
+
+  const transport = wllamaChatTransport(fakeEngine as never);
+  await transport({
+    messages: [{ role: 'user', content: 'hi' }],
+    x_natlang_position_memory: true,
+    x_natlang_position_memory_scope: 'pkg:alpha',
+  });
+  assert.equal(received[0]!.x_natlang_position_memory, true);
+  assert.equal(received[0]!.x_natlang_position_memory_scope, 'pkg:alpha');
+
+  await transport({
+    messages: [{ role: 'user', content: 'hi 2' }],
+    x_natlang_position_memory: true,
+    x_natlang_position_memory_scope: ['pkg:alpha', 'pkg:beta'],
+  });
+  assert.deepEqual(received[1]!.x_natlang_position_memory_scope, ['pkg:alpha', 'pkg:beta']);
+});

@@ -77,6 +77,90 @@ export function batchRecords<T extends ContextRecord>(
   return batches;
 }
 
+export interface ContextRecordsParseResult {
+  readonly format: 'pipe' | 'lines';
+  readonly records: ContextRecord[];
+}
+
+export interface LoadAndBatchContextOptions extends BatchOptions {
+  /** Optional sandbox reader function (pass `read` from eval scope) or env object with `readFile`. */
+  readonly read?: (path: string) => Promise<unknown> | unknown;
+  readonly env?: { readFile: (path: string) => Promise<unknown> | unknown };
+  /** Optional record filter applied after parsing each line/record. */
+  readonly filterLine?: (line: string, fields: Record<string, string>) => boolean;
+  /** Optional line limit to cap records processed when sampling. */
+  readonly maxRecords?: number;
+}
+
+export interface LoadedContextBatches {
+  readonly format: 'pipe' | 'lines';
+  readonly totalRecords: number;
+  readonly records: ContextRecord[];
+  readonly batches: Array<Array<{ readonly id: string; readonly text: string }>>;
+}
+
+/**
+ * Parse BOTH pipe-delimited (`Date: ... || User: ... || Instance: ...`) AND plain line-per-item
+ * formats deterministically in memory with zero bash/python temp files.
+ */
+export function parseContextRecords(
+  rawText: string,
+  filterLine?: (line: string, fields: Record<string, string>) => boolean,
+): ContextRecordsParseResult {
+  const pipeRecords = parsePipeRecords(rawText, filterLine);
+  const rawLines = rawText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const pipeLineCount = rawLines.filter((l) => l.includes('||') && l.includes(':')).length;
+  if (pipeLineCount >= 2 || (pipeLineCount >= 1 && pipeLineCount * 2 >= rawLines.length)) {
+    return { format: 'pipe', records: pipeRecords };
+  }
+  const records: ContextRecord[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i]!;
+    const fields: Record<string, string> = {};
+    if (filterLine && !filterLine(line, fields)) continue;
+    records.push({ id: String(records.length + 1), text: line, fields });
+  }
+  return { format: 'lines', records };
+}
+
+/**
+ * One-call helper that loads `context.txt` (via `opts.read` / `opts.env` or pre-read raw text),
+ * parses BOTH pipe-delimited (`Date: ... || User: ... || Instance: ...`) AND plain line-per-item
+ * formats, and partitions them into balanced coarse batches with zero bash/python temp files.
+ */
+export async function loadAndBatchContext(
+  pathOrRawText: string,
+  opts: LoadAndBatchContextOptions = {},
+): Promise<LoadedContextBatches> {
+  const input = String(pathOrRawText ?? '');
+  const reader = opts.read ?? (opts.env ? (p: string) => opts.env!.readFile(p) : undefined);
+  const looksLikePath = input.length > 0 && input.length <= 260 && !/[\r\n]/.test(input);
+  let rawText = input;
+  if (reader && looksLikePath) {
+    rawText = String((await reader(input)) ?? '');
+  } else if (!reader && looksLikePath && /^[^|\r\n]+\.(?:txt|jsonl|csv|tsv|log|md)$/i.test(input.trim())) {
+    throw new Error(
+      `loadAndBatchContext("${input.trim()}") needs workspace text or a reader; call await chunkRecords.loadAndBatchContext("${input.trim()}", { read }) or pass await read("${input.trim()}").`,
+    );
+  }
+  const parsed = parseContextRecords(rawText, opts.filterLine);
+  const limited =
+    typeof opts.maxRecords === 'number' && Number.isFinite(opts.maxRecords) && opts.maxRecords > 0
+      ? parsed.records.slice(0, Math.floor(opts.maxRecords))
+      : parsed.records;
+  const compactItems = limited.map(({ id, text }) => ({ id, text }));
+  const batches = batchRecords(compactItems, {
+    maxBatches: opts.maxBatches,
+    maxCharsPerBatch: opts.maxCharsPerBatch,
+  });
+  return {
+    format: parsed.format,
+    totalRecords: limited.length,
+    records: limited,
+    batches,
+  };
+}
+
 /** Deterministically tally normalized labels from classified items. */
 export function tallyCounts(labels: readonly string[]): Record<string, number> {
   const counts: Record<string, number> = {};

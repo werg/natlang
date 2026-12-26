@@ -7,7 +7,7 @@
  * sandbox host services (`env.asNatlangService()`).
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import { loadProgramWeights } from '../adaptation/weights/program-weights.js';
@@ -61,8 +61,10 @@ import {
   type SimulatedEnterpriseToolHost,
 } from './simulated-tools.js';
 import {
+  evaluateCandidateActionSignals,
   formatCriticFeedbackForRepair,
   hasWorkspaceChanges,
+  normalizeWorkspaceRelPath,
   reconcileBorderlineConsensus,
   resolveSpecCriticEnabled,
   runAdversarialSpecCritic,
@@ -587,9 +589,11 @@ async function acquireRuntime(
     trace: (tr: InvocationTrace) => void;
     capturedTurns: Record<string, unknown>[];
     onCompaction?: () => void;
+    buildCompactionAnchor?: () => string | null;
   },
 ): Promise<AcquiredRuntime> {
   const callsOption = config.callStoreDir ? openMachineStore(resolve(config.callStoreDir)) : (false as const);
+  let activeCompactionAnchor: string | null = null;
   const attachCapture = (inner: ModelDriver): ModelDriver =>
     wrapDriver(inner, {
       turn: async (request, signal) => {
@@ -610,8 +614,44 @@ async function acquireRuntime(
             : (typeof request.max_tokens === 'number' && request.max_tokens > 0
               ? Math.min(request.max_tokens, turnCap)
               : turnCap);
+        let effMessages = request.messages;
+        if (activeCompactionAnchor && Array.isArray(request.messages) && request.messages.length > 0) {
+          const anchor = activeCompactionAnchor;
+          const msgList = request.messages as Array<Record<string, unknown>>;
+          const alreadyPresent = msgList.some(
+            (m) => m && typeof m === 'object' && typeof m.content === 'string' && m.content.includes(anchor),
+          );
+          if (!alreadyPresent) {
+            let targetIdx = msgList.findIndex(
+              (m) =>
+                m &&
+                typeof m === 'object' &&
+                m.role === 'user' &&
+                typeof m.content === 'string' &&
+                (m.content.startsWith('Your note from compacting this conversation:') ||
+                  m.content.startsWith('This conversation reached its context limit')),
+            );
+            if (targetIdx < 0) {
+              for (let i = msgList.length - 1; i >= 0; i--) {
+                const candidate = msgList[i];
+                if (candidate && typeof candidate === 'object' && candidate.role === 'tool' && typeof candidate.content === 'string') {
+                  targetIdx = i;
+                  break;
+                }
+              }
+            }
+            if (targetIdx >= 0) {
+              effMessages = msgList.map((m, idx) =>
+                idx === targetIdx && m && typeof m === 'object' && typeof m.content === 'string'
+                  ? { ...m, content: `${m.content}\n${anchor}` }
+                  : m,
+              );
+            }
+          }
+        }
         const effReq = {
           ...request,
+          ...(effMessages !== request.messages ? { messages: effMessages } : {}),
           ...(config.rlCapture ? { exact_ids: true as const } : {}),
           ...(typeof config.temperature === 'number' ? { temperature: config.temperature } : {}),
           ...(effTopP !== undefined ? { top_p: effTopP } : {}),
@@ -621,6 +661,7 @@ async function acquireRuntime(
         const response = await inner(effReq, signal);
         if (response.calls?.some(([toolName]) => toolName === 'compact_history')) {
           extra.onCompaction?.();
+          activeCompactionAnchor = extra.buildCompactionAnchor?.() ?? null;
         }
         extra.capturedTurns.push(trajectoryTurn(effReq, response));
         return response;
@@ -1020,10 +1061,94 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       workspaceFiles: string[],
     ) => Promise<string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }>;
 
-    // No-progress loop breaker: stop identical unchanged read/list/failing-exec spin loops on the 3rd repeat,
+    // No-progress loop breaker: stop identical unchanged read/list/failing-exec/piped-inspect spin loops on the 3rd repeat,
     // WITHOUT killing legitimate status polls (where external state/output changes) or post-compaction re-reads.
+    const READ_ONLY_SHELL_VERB_RE =
+      /^(?:ls|cat|head|tail|stat|pwd|id|whoami|find|grep|egrep|fgrep|rg|wc|file|du|df|ps|env|printenv|which|type|test|\[|mkdir|sed|awk|gawk|mawk|cut|sort|uniq|tr|echo|printf|nl|jq|less|more|paste|comm|diff|dirname|basename|realpath|readlink|date|true|false)$/;
+    const SKIPPED_FP_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.natlang', '.pytest_cache']);
+    const computeWorkspaceFingerprint = (): string => {
+      const root = env.workspaceRoot;
+      if (!root || !existsSync(root)) return '';
+      const entries: string[] = [];
+      const walk = (dir: string, depth: number) => {
+        if (depth > 4 || entries.length >= 300) return;
+        let items;
+        try {
+          items = readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const item of items) {
+          if (entries.length >= 300) return;
+          if (SKIPPED_FP_DIRS.has(item.name)) continue;
+          const full = join(dir, item.name);
+          if (item.isDirectory()) {
+            walk(full, depth + 1);
+          } else {
+            try {
+              const st = statSync(full);
+              entries.push(`${relative(root, full)}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+            } catch { /* ignore transient file */ }
+          }
+        }
+      };
+      walk(root, 0);
+      entries.sort();
+      return hexDigest(entries.join('\n'));
+    };
+
+    const classifyShellCommand = (cmd: string): { isReadOnlyOrTmpPipe: boolean; cmdClass: string } => {
+      const segments: string[] = [];
+      let cur = '';
+      let q: '"' | "'" | null = null;
+      let esc = false;
+      for (let i = 0; i < cmd.length; i++) {
+        const ch = cmd[i]!;
+        if (esc) { cur += ch; esc = false; continue; }
+        if (q === "'") { cur += ch; if (ch === "'") q = null; continue; }
+        if (ch === '\\') { cur += ch; esc = true; continue; }
+        if (q === '"') { cur += ch; if (ch === '"') q = null; continue; }
+        if (ch === "'" || ch === '"') { cur += ch; q = ch; continue; }
+        if (ch === '|' || ch === ';' || ch === '&' || ch === '\n') {
+          if (cur.trim()) segments.push(cur.trim());
+          cur = '';
+          if ((ch === '|' || ch === '&') && cmd[i + 1] === ch) i++;
+          continue;
+        }
+        cur += ch;
+      }
+      if (cur.trim()) segments.push(cur.trim());
+      const verbs: string[] = [];
+      let writesWorkspaceTarget = false;
+      for (const seg of segments) {
+        const stripped = seg.replace(/^[A-Za-z_][A-Za-z0-9_]*=\S*\s+/, '').trim();
+        const verb = stripped.split(/\s+/)[0]?.replace(/^.*\//, '') ?? '';
+        if (verb) verbs.push(verb);
+        if ((verb === 'sed' || verb === 'gsed') && /\s-i(?:\b|\S)/.test(stripped)) {
+          writesWorkspaceTarget = true;
+        }
+        for (const m of stripped.matchAll(/(?:^|[^0-9])>{1,2}\s*([^\s;&|]+)/g)) {
+          const target = (m[1] ?? '').replace(/^['"]|['"]$/g, '');
+          if (!target) continue;
+          if (/^(?:\/(?:var\/)?tmp(?:\/|$)|\/dev\/null$|&\d+$)/.test(target)) continue;
+          writesWorkspaceTarget = true;
+        }
+      }
+      const isReadOnlyOrTmpPipe =
+        verbs.length > 0 &&
+        verbs.every((v) => READ_ONLY_SHELL_VERB_RE.test(v)) &&
+        !writesWorkspaceTarget;
+      return { isReadOnlyOrTmpPipe, cmdClass: verbs.join('|') || (cmd.trim().split(/\s+/)[0] ?? '') };
+    };
+
     const repeatState = new Map<string, { count: number; lastSignature: string }>();
-    const resetLoopTracker = () => repeatState.clear();
+    let lastWorkspaceFingerprint = computeWorkspaceFingerprint();
+    let lastNonReadOnlyCmdClass = '';
+    const resetLoopTracker = (refreshWorkspaceFp = true) => {
+      repeatState.clear();
+      lastNonReadOnlyCmdClass = '';
+      if (refreshWorkspaceFp) lastWorkspaceFingerprint = computeWorkspaceFingerprint();
+    };
     const recordRepeat = (key: string, toolLabel: string, outputSignature: string): void => {
       const sigHash = hexDigest(outputSignature);
       const prev = repeatState.get(key);
@@ -1038,6 +1163,388 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       } else {
         // First observation or external state/output changed (e.g. live status poll) — reset counter cleanly.
         repeatState.set(key, { count: 1, lastSignature: sigHash });
+      }
+    };
+
+    const autoChecksByFile = new Map<string, string>();
+    const autoCheckErrorsByFile = new Map<string, boolean>();
+    const shellQuoteSingle = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+
+    const detectSqlTrapsCrisp = (sql: string): Array<{ code: string; message: string }> => {
+      const warnings: Array<{ code: string; message: string }> = [];
+      const trimmed = sql.trim();
+      if (!trimmed) {
+        warnings.push({ code: 'empty_sql', message: 'SQL query is empty.' });
+        return warnings;
+      }
+      if (/^\s*(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|PRAGMA)\b/i.test(trimmed)) {
+        warnings.push({ code: 'mutating_statement', message: 'Only read-only SELECT / WITH queries are permitted.' });
+      }
+      if (/\bSELECT\s+\*/i.test(trimmed)) {
+        warnings.push({ code: 'select_star', message: 'Avoid SELECT *; project only the exact requested columns.' });
+      }
+      const noCommentsOrStrings = trimmed
+        .replace(/--[^\r\n]*/g, ' ')
+        .replace(/\/\*[\s\S]*?\*\//g, ' ')
+        .replace(/'(?:''|[^'])*'/g, "''");
+      if (/\/(?!\*)/.test(noCommentsOrStrings) && !/\b(CAST|1\.0|REAL|FLOAT)\b/i.test(noCommentsOrStrings)) {
+        warnings.push({
+          code: 'possible_integer_division',
+          message: 'Division detected without CAST(... AS REAL) or 1.0 factor; SQLite truncates integer division.',
+        });
+      }
+      if (/\/(?!\*)/.test(noCommentsOrStrings) && !/\bNULLIF\b/i.test(noCommentsOrStrings)) {
+        warnings.push({
+          code: 'unguarded_division',
+          message: 'Division detected without NULLIF(denom, 0); verify denominator cannot be zero.',
+        });
+      }
+      if (/\bLIMIT\b/i.test(noCommentsOrStrings) && !/\bORDER\s+BY\b/i.test(noCommentsOrStrings)) {
+        warnings.push({
+          code: 'limit_without_order',
+          message: 'LIMIT used without ORDER BY produces non-deterministic row selection.',
+        });
+      }
+      return warnings;
+    };
+
+    const runPostWriteAutoCheck = async (
+      normRelPath: string,
+      contentText: string,
+    ): Promise<{ summary: string; hasError: boolean } | null> => {
+      const cleanRel = normalizeWorkspaceRelPath(normRelPath, env.workspaceRoot);
+      if (!cleanRel) return null;
+      const base = basename(cleanRel).toLowerCase();
+      const ext = extname(cleanRel).toLowerCase();
+      const mountedSet = new Set(bundle.mountedNames);
+
+      // 1. SQL auto-check (`answer.sql` / `query.sql` / `solution.sql` or `.sql` when a SQLite DB exists in workspace)
+      if (ext === '.sql' && (base === 'answer.sql' || base === 'query.sql' || base === 'solution.sql' || mountedSet.has('sql-sqlite-analytics') || mountedSet.has('sys-sql-inspect'))) {
+        try {
+          const files = await rawService.listFiles().catch(() => [] as string[]);
+          const dbFile = files.find((f) => /\.(?:sqlite3?|db)$/i.test(f));
+          if (dbFile || base === 'answer.sql' || base === 'query.sql' || base === 'solution.sql') {
+            const traps = detectSqlTrapsCrisp(contentText);
+            const lines: string[] = [];
+            let hasError = traps.some((t) => t.code === 'empty_sql' || t.code === 'mutating_statement');
+            if (traps.length > 0) {
+              lines.push(`[auto-check] SQL traps (${cleanRel}): ${traps.map((t) => `${t.code} (${t.message})`).join(' | ')}`);
+            }
+            if (dbFile && !hasError) {
+              const qDb = shellQuoteSingle(dbFile);
+              const qSql = shellQuoteSingle(cleanRel);
+              let dryRun = await rawService.exec(`sqlite3 -readonly -header -csv ${qDb} < ${qSql}`, { timeoutMs: 3000 });
+              if (dryRun.exitCode !== 0 && /unknown option|unrecognized option/i.test(String(dryRun.stderr ?? ''))) {
+                dryRun = await rawService.exec(`sqlite3 -header -csv -cmd 'PRAGMA query_only = ON;' ${qDb} < ${qSql}`, { timeoutMs: 3000 });
+              }
+              if (dryRun.exitCode === 127) {
+                // sqlite3 unavailable in sandbox; keep trap diagnostics only.
+              } else if (dryRun.timedOut) {
+                hasError = true;
+                lines.push(`[auto-check] SQLite dry-run (${dbFile}): timed out after 3s.`);
+              } else if (dryRun.exitCode !== 0) {
+                hasError = true;
+                const errLine = String(dryRun.stderr ?? '').trim().split(/\r?\n/)[0]?.slice(0, 180) || `exit ${dryRun.exitCode}`;
+                lines.push(`[auto-check] SQLite dry-run ERROR (${dbFile}): ${errLine}`);
+              } else {
+                const outLines = String(dryRun.stdout ?? '')
+                  .split(/\r?\n/)
+                  .filter((l) => l.length > 0);
+                const header = outLines[0] ?? '';
+                const cols = header ? header.split(',').length : 0;
+                const rowCount = Math.max(0, outLines.length - (header ? 1 : 0));
+                const firstRow = outLines[1] ? outLines[1].slice(0, 140) : '(0 rows)';
+                lines.push(
+                  `[auto-check] SQLite dry-run OK (${dbFile}): ${rowCount} row(s), ${cols} col(s) [${header.slice(0, 100)}] | row 1: ${firstRow}`,
+                );
+              }
+            } else if (!lines.length && !dbFile) {
+              return null;
+            }
+            if (lines.length > 0) {
+              return { summary: lines.slice(0, 2).join('\n'), hasError };
+            }
+          }
+        } catch {
+          return null;
+        }
+      }
+
+      // 2. Legal / Evidence JSON auto-check (`audit.json` / `verdicts.json`)
+      const isLegalMounted =
+        mountedSet.has('legal-contract-nda') ||
+        mountedSet.has('research-evidence-synthesis') ||
+        task.domain === 'legal-evidence';
+      if (base === 'audit.json' || base === 'verdicts.json') {
+        try {
+          const files = await rawService.listFiles().catch(() => [] as string[]);
+          const hasLegalFixtures =
+            files.includes('hypotheses.json') ||
+            files.includes('spans.json') ||
+            files.includes('claims.json') ||
+            files.includes('corpus_subset.json');
+          if (!isLegalMounted && !hasLegalFixtures) return null;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(contentText);
+          } catch (err) {
+            return {
+              summary: `[auto-check] ERROR: Invalid JSON in ${cleanRel}: ${(err instanceof Error ? err.message : String(err)).slice(0, 180)}`,
+              hasError: true,
+            };
+          }
+          const errors: string[] = [];
+          if (base === 'audit.json') {
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              errors.push('audit.json must be a JSON object mapping clause_id -> { label, evidence_spans }.');
+            } else {
+              const verdictsObj = parsed as Record<string, { label?: unknown; evidence_spans?: unknown }>;
+              const validLabels = new Set(['entailed', 'contradicted', 'not_mentioned']);
+              let expectedClauseIds: string[] = [];
+              if (files.includes('hypotheses.json')) {
+                try {
+                  const hypRaw = JSON.parse(String(await rawService.readFile('hypotheses.json')));
+                  if (Array.isArray(hypRaw)) {
+                    expectedClauseIds = hypRaw
+                      .map((h) => String((h as Record<string, unknown>)?.clause_id ?? (h as Record<string, unknown>)?.id ?? '').trim())
+                      .filter(Boolean);
+                  } else if (hypRaw && typeof hypRaw === 'object') {
+                    expectedClauseIds = Object.keys(hypRaw as Record<string, unknown>);
+                  }
+                } catch { /* ignore malformed fixture */ }
+              }
+              let validSpanIds: Set<number> | null = null;
+              if (files.includes('spans.json')) {
+                try {
+                  const spansRaw = JSON.parse(String(await rawService.readFile('spans.json')));
+                  if (Array.isArray(spansRaw)) {
+                    validSpanIds = new Set<number>();
+                    spansRaw.forEach((s, idx) => {
+                      const sid = s && typeof s === 'object' && typeof (s as { span_id?: unknown }).span_id === 'number'
+                        ? (s as { span_id: number }).span_id
+                        : idx;
+                      validSpanIds!.add(sid);
+                    });
+                  }
+                } catch { /* ignore malformed fixture */ }
+              }
+              const keysToCheck = expectedClauseIds.length ? expectedClauseIds : Object.keys(verdictsObj);
+              for (const cid of keysToCheck) {
+                const entry = verdictsObj[cid];
+                if (!entry || typeof entry !== 'object') {
+                  errors.push(`Missing verdict for clause "${cid}".`);
+                  continue;
+                }
+                if (typeof entry.label !== 'string' || !validLabels.has(entry.label)) {
+                  errors.push(`Invalid label "${String(entry.label)}" for clause "${cid}" (expected entailed|contradicted|not_mentioned).`);
+                }
+                if (!Array.isArray(entry.evidence_spans)) {
+                  errors.push(`evidence_spans must be an integer array for clause "${cid}".`);
+                } else {
+                  if (entry.label === 'not_mentioned' && entry.evidence_spans.length > 0) {
+                    errors.push(`Clause "${cid}" is not_mentioned so evidence_spans must be [].`);
+                  }
+                  if ((entry.label === 'entailed' || entry.label === 'contradicted') && entry.evidence_spans.length === 0) {
+                    errors.push(`Clause "${cid}" is ${entry.label} and requires at least one span_id.`);
+                  }
+                  for (const sid of entry.evidence_spans) {
+                    if (typeof sid !== 'number' || !Number.isInteger(sid) || (validSpanIds && !validSpanIds.has(sid))) {
+                      errors.push(`Clause "${cid}" cites out-of-bounds/invalid span_id ${String(sid)}.`);
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            // verdicts.json
+            const list = Array.isArray(parsed)
+              ? parsed
+              : parsed && typeof parsed === 'object' && Array.isArray((parsed as { verdicts?: unknown }).verdicts)
+                ? (parsed as { verdicts: unknown[] }).verdicts
+                : null;
+            if (!list) {
+              errors.push('verdicts.json must be a JSON array of { claim_id, label, evidence } entries.');
+            } else {
+              const validLabels = new Set(['SUPPORT', 'CONTRADICT', 'NOT_ENOUGH_INFO']);
+              let expectedClaimIds: string[] = [];
+              if (files.includes('claims.json')) {
+                try {
+                  const claimsRaw = JSON.parse(String(await rawService.readFile('claims.json')));
+                  if (Array.isArray(claimsRaw)) {
+                    expectedClaimIds = claimsRaw
+                      .map((c) => String((c as Record<string, unknown>)?.claim_id ?? (c as Record<string, unknown>)?.id ?? '').trim())
+                      .filter(Boolean);
+                  }
+                } catch { /* ignore */ }
+              }
+              const docLengths = new Map<number, number>();
+              if (files.includes('corpus_subset.json')) {
+                try {
+                  const docsRaw = JSON.parse(String(await rawService.readFile('corpus_subset.json')));
+                  if (Array.isArray(docsRaw)) {
+                    for (const d of docsRaw) {
+                      if (d && typeof d === 'object' && typeof (d as { doc_id?: unknown }).doc_id === 'number') {
+                        const abs = (d as { abstract?: unknown; sentences?: unknown }).abstract ?? (d as { sentences?: unknown }).sentences;
+                        docLengths.set((d as { doc_id: number }).doc_id, Array.isArray(abs) ? abs.length : 0);
+                      }
+                    }
+                  }
+                } catch { /* ignore */ }
+              }
+              const byClaim = new Map<string, Record<string, unknown>>();
+              for (const item of list) {
+                if (item && typeof item === 'object') {
+                  const rec = item as Record<string, unknown>;
+                  if (rec.claim_id !== undefined) byClaim.set(String(rec.claim_id), rec);
+                }
+              }
+              const idsToCheck = expectedClaimIds.length ? expectedClaimIds : [...byClaim.keys()];
+              for (const cid of idsToCheck) {
+                const entry = byClaim.get(cid);
+                if (!entry) {
+                  errors.push(`Missing verdict for claim_id=${cid}.`);
+                  continue;
+                }
+                if (typeof entry.label !== 'string' || !validLabels.has(entry.label)) {
+                  errors.push(`Invalid label "${String(entry.label)}" for claim_id=${cid} (expected SUPPORT|CONTRADICT|NOT_ENOUGH_INFO).`);
+                }
+                if (!Array.isArray(entry.evidence)) {
+                  errors.push(`evidence must be an array for claim_id=${cid}.`);
+                } else {
+                  if (entry.label === 'NOT_ENOUGH_INFO' && entry.evidence.length > 0) {
+                    errors.push(`claim_id=${cid} is NOT_ENOUGH_INFO so evidence must be [].`);
+                  }
+                  if ((entry.label === 'SUPPORT' || entry.label === 'CONTRADICT') && entry.evidence.length === 0) {
+                    errors.push(`claim_id=${cid} is ${entry.label} and requires cited document sentences.`);
+                  }
+                  for (const ev of entry.evidence) {
+                    const evObj = ev as { doc_id?: unknown; sentences?: unknown };
+                    const docId = typeof evObj?.doc_id === 'number' ? evObj.doc_id : NaN;
+                    if (docLengths.size > 0 && !docLengths.has(docId)) {
+                      errors.push(`claim_id=${cid} cites unknown doc_id=${String(evObj?.doc_id)}.`);
+                      continue;
+                    }
+                    const maxSent = docLengths.get(docId);
+                    if (!Array.isArray(evObj?.sentences) || evObj.sentences.length === 0) {
+                      errors.push(`claim_id=${cid} cites doc_id=${String(evObj?.doc_id)} with empty sentences.`);
+                    } else if (maxSent !== undefined) {
+                      for (const sIdx of evObj.sentences) {
+                        if (typeof sIdx !== 'number' || !Number.isInteger(sIdx) || sIdx < 0 || sIdx >= maxSent) {
+                          errors.push(`claim_id=${cid} cites out-of-bounds sentence ${String(sIdx)} in doc_id=${docId} (len=${maxSent}).`);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (errors.length > 0) {
+            return {
+              summary: `[auto-check] ERROR (${cleanRel}): ${errors.length} issue(s): ${errors.slice(0, 4).join(' ; ')}`,
+              hasError: true,
+            };
+          }
+          return {
+            summary: `[auto-check] OK (${cleanRel}): valid JSON, labels, and span/sentence bounds verified.`,
+            hasError: false,
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      // 3. Fast code syntax check (`.py`, `.js`/`.mjs`/`.cjs`, `.cpp`/`.cc`/`.cxx`/`.h`/`.hpp`)
+      try {
+        const qPath = shellQuoteSingle(cleanRel);
+        if (ext === '.py') {
+          const check = await rawService.exec(`python3 -B -m py_compile ${qPath}`, { timeoutMs: 3000 });
+          if (check.exitCode === 127 || check.timedOut) return null;
+          if (check.exitCode !== 0) {
+            const errLine = String(check.stderr || check.stdout || '').trim().split(/\r?\n/).slice(-2).join(' | ').slice(0, 200);
+            return { summary: `[auto-check] ERROR (python syntax in ${cleanRel}): ${errLine}`, hasError: true };
+          }
+          return { summary: `[auto-check] OK (${cleanRel}): passed python3 py_compile.`, hasError: false };
+        }
+        if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+          const check = await rawService.exec(`node --check ${qPath}`, { timeoutMs: 3000 });
+          if (check.exitCode === 127 || check.timedOut) return null;
+          if (check.exitCode !== 0) {
+            const errLine = String(check.stderr || check.stdout || '').trim().split(/\r?\n/).slice(0, 2).join(' | ').slice(0, 200);
+            return { summary: `[auto-check] ERROR (JS syntax in ${cleanRel}): ${errLine}`, hasError: true };
+          }
+          return { summary: `[auto-check] OK (${cleanRel}): passed node --check.`, hasError: false };
+        }
+        if (ext === '.cpp' || ext === '.cc' || ext === '.cxx' || ext === '.h' || ext === '.hpp') {
+          const isHeader = ext === '.h' || ext === '.hpp';
+          const hdrFlag = isHeader ? '-x c++-header ' : '';
+          const check = await rawService.exec(
+            `command -v g++ >/dev/null 2>&1 || exit 127; g++ -fsyntax-only -std=c++17 ${hdrFlag}-I. -Iinclude -Isrc ${qPath}`,
+            { timeoutMs: 3000 },
+          );
+          if (check.exitCode === 127 || check.timedOut) return null;
+          if (check.exitCode !== 0) {
+            const errLines = String(check.stderr || check.stdout || '').trim().split(/\r?\n/);
+            const firstErr = (errLines.find((l) => /\berror:/i.test(l)) ?? errLines[0] ?? '').slice(0, 200);
+            return { summary: `[auto-check] ERROR (C++17 syntax in ${cleanRel}): ${firstErr}`, hasError: true };
+          }
+          return { summary: `[auto-check] OK (${cleanRel}): passed g++ -fsyntax-only -std=c++17.`, hasError: false };
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    };
+
+    const DELIVERABLE_CANDIDATES = [
+      'answer.txt',
+      'answer.sql',
+      'query.sql',
+      'audit.json',
+      'verdicts.json',
+      'answer.json',
+      'solution.py',
+    ];
+    const buildWorkspaceStateAnchor = (): string | null => {
+      try {
+        const writtenSet = new Set<string>(
+          actions
+            .filter((a) => a.tool === 'env.writeFile' && a.ok && typeof (a.args as { relPath?: unknown })?.relPath === 'string')
+            .map((a) => normalizeWorkspaceRelPath(String((a.args as { relPath: string }).relPath), env.workspaceRoot))
+            .filter(Boolean),
+        );
+        const root = env.workspaceRoot;
+        const pendingDeliverables: string[] = [];
+        for (const name of DELIVERABLE_CANDIDATES) {
+          const mentioned = task.prompt.toLowerCase().includes(name);
+          const abs = root ? join(root, name) : '';
+          const existsOnDisk = Boolean(abs && existsSync(abs));
+          if (!mentioned && !existsOnDisk) continue;
+          if (!writtenSet.has(name)) {
+            if (!existsOnDisk) {
+              pendingDeliverables.push(`${name}(missing/TODO)`);
+            } else {
+              try {
+                const raw = readFileSync(abs, 'utf8').trim();
+                if (!raw || /^(?:TODO|TBD|--\s*TODO|#\s*TODO|\{\s*\}|\[\s*\])$/i.test(raw)) {
+                  pendingDeliverables.push(`${name}(TODO/untouched)`);
+                } else {
+                  pendingDeliverables.push(`${name}(untouched)`);
+                }
+              } catch {
+                pendingDeliverables.push(`${name}(untouched)`);
+              }
+            }
+          }
+        }
+        const dirty = [...writtenSet].sort();
+        const dirtyPart = dirty.length ? dirty.slice(0, 10).join(', ') : 'none';
+        const pendingPart = pendingDeliverables.length
+          ? `; still untouched/TODO: ${pendingDeliverables.slice(0, 6).join(', ')}`
+          : '';
+        return `[Workspace state: modified/written=${dirtyPart}${pendingPart}]`;
+      } catch {
+        return null;
       }
     };
 
@@ -1195,6 +1702,18 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           res.stderr = untrusted(stderrText, `env:${env.id}:stderr`);
         }
       }
+      // Teach immediately when bash references an in-memory offloaded eval handle (e.g. `out_1`) as a disk filename.
+      const outHandleMatch = /\b(out_\d+)\b/.exec(resolvedCommand);
+      if (
+        res.exitCode !== 0 &&
+        outHandleMatch &&
+        (offloadedOutputs.has(outHandleMatch[1]!) || /no such file|not found|cannot open|cannot access/i.test(stderrText))
+      ) {
+        const handleId = outHandleMatch[1]!;
+        const handleHint = `[Hint: "${handleId}" is an in-memory eval handle, not a file on disk; use eval: env.searchOutput("${handleId}", "pattern") or env.sliceOutput("${handleId}", 0, 4000).]`;
+        stderrText = stderrText ? `${stderrText}\n${handleHint}` : handleHint;
+        res.stderr = untrusted(stderrText, `env:${env.id}:stderr`);
+      }
       const ok = res.exitCode === 0 && !res.blocked && !res.timedOut;
       const stdoutStr = res.stdout ? String(res.stdout) : '';
       const stderrFull = res.stderr ? String(res.stderr) : '';
@@ -1216,14 +1735,20 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       if (!ok) {
         recordRepeat(`exec:${trimmedCmd}`, `failing env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
       } else {
-        const firstToken = trimmedCmd.split(/\s+/)[0]?.replace(/^.*\//, '') ?? '';
-        const isReadOnlyInspect = /^(ls|cat|head|tail|stat|pwd|id|whoami|find|grep|egrep|fgrep|rg|wc|file|du|df|ps|env|printenv|which|type|test|\[|mkdir)$/.test(
-          firstToken,
-        ) && !/[>|&;]/.test(trimmedCmd);
-        if (isReadOnlyInspect) {
-          recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
-        } else {
+        const nextFp = computeWorkspaceFingerprint();
+        const workspaceChanged = nextFp !== lastWorkspaceFingerprint;
+        if (workspaceChanged) lastWorkspaceFingerprint = nextFp;
+        const { isReadOnlyOrTmpPipe, cmdClass } = classifyShellCommand(trimmedCmd);
+        if (workspaceChanged) {
           resetLoopTracker();
+        } else if (isReadOnlyOrTmpPipe) {
+          // Pipes (`grep ... | ...`) and `/tmp` redirections (`> /tmp/...`) never defeat the loop breaker.
+          recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
+        } else if (cmdClass && cmdClass !== lastNonReadOnlyCmdClass) {
+          resetLoopTracker();
+          lastNonReadOnlyCmdClass = cmdClass;
+        } else {
+          recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
         }
       }
       let outStdout = res.stdout;
@@ -1427,10 +1952,19 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           ? resolvedRelPath
           : String(resolvedRelPath?.path ?? resolvedRelPath?.relPath ?? resolvedRelPath?.file ?? '');
         const rawText = resolvedContent ?? (typeof resolvedRelPath === 'object' && resolvedRelPath ? (resolvedRelPath.content ?? resolvedRelPath.text) : undefined);
-        const bytes = typeof rawText === 'string' ? rawText.length : Array.isArray(rawText) ? rawText.join('\n').length : -1;
+        const contentStr = typeof rawText === 'string' ? rawText : Array.isArray(rawText) ? rawText.join('\n') : '';
+        const bytes = typeof rawText === 'string' ? rawText.length : Array.isArray(rawText) ? contentStr.length : -1;
         try {
           const res = await rawService.writeFile(resolvedRelPath, resolvedContent);
+          resetLoopTracker(true);
           actions.push({ tool: 'env.writeFile', args: { relPath: normPath, bytes }, ok: true });
+          const checkResult = await runPostWriteAutoCheck(normPath, contentStr);
+          if (checkResult) {
+            const keyPath = normalizeWorkspaceRelPath(normPath, env.workspaceRoot) || normPath;
+            autoChecksByFile.set(keyPath, checkResult.summary);
+            autoCheckErrorsByFile.set(keyPath, checkResult.hasError);
+            return { ...res, autoCheck: checkResult.summary };
+          }
           return res;
         } catch (err) {
           actions.push({
@@ -1769,7 +2303,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ...new Set([task.id, ...(task.sourceGroup ? [task.sourceGroup] : [])].filter(Boolean)),
     ];
 
-    const acquired = await acquireRuntime(config, {
+    const effectiveConfig: ModelRunnerConfig = {
+      ...config,
+      ...(config.maxTurns !== undefined ? { maxTurns: config.maxTurns } : !config.driver ? { maxTurns: 28 } : {}),
+    };
+    const acquired = await acquireRuntime(effectiveConfig, {
       programRoot: domainRoot,
       mountedPackages: bundle.mountedNames,
       codebase,
@@ -1789,10 +2327,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       trace: (tr) => {
         traces.push(tr);
         if (tr.events.some((ev) => ev.kind === 'compaction')) {
-          resetLoopTracker();
+          resetLoopTracker(true);
         }
       },
-      onCompaction: resetLoopTracker,
+      onCompaction: () => resetLoopTracker(true),
+      buildCompactionAnchor: buildWorkspaceStateAnchor,
       capturedTurns,
     });
     runtimeRef = acquired.runtime;
@@ -1910,6 +2449,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           candidateOutput: rawOutput,
           editedFiles: writtenFiles,
           actions,
+          ...(autoChecksByFile.size ? { autoChecks: Object.fromEntries(autoChecksByFile) } : {}),
           options: remainingMs !== undefined ? { timeoutMs: Math.min(remainingMs, 45_000) } : undefined,
         });
         specCriticRan = true;
@@ -1941,7 +2481,33 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         ) {
           const feedback = formatCriticFeedbackForRepair(currentVerdict);
           if (!feedback) break;
-          resetLoopTracker();
+          const preRepairSnapId = await env.snapshot(`pre-critic-repair-r${repairRound}`).catch(() => undefined);
+          const preRepairOutput = rawOutput;
+          const preRepairWrittenFiles = [...writtenFiles];
+          const preRepairAutoChecks = new Map(autoChecksByFile);
+          const preRepairAutoCheckErrors = new Map(autoCheckErrorsByFile);
+          const preRepairActionsLen = actions.length;
+          const preRepairSignals = evaluateCandidateActionSignals(actions, failureMode);
+          const preRepairErrorCount = [...autoCheckErrorsByFile.values()].filter(Boolean).length;
+          const preRepairViolationsCount = currentVerdict.violations.length;
+          const restorePreRepair = async (reason: string): Promise<void> => {
+            if (preRepairSnapId) {
+              await env.restore(preRepairSnapId).catch(() => undefined);
+            }
+            rawOutput = preRepairOutput;
+            writtenFiles = preRepairWrittenFiles;
+            autoChecksByFile.clear();
+            for (const [k, v] of preRepairAutoChecks) autoChecksByFile.set(k, v);
+            autoCheckErrorsByFile.clear();
+            for (const [k, v] of preRepairAutoCheckErrors) autoCheckErrorsByFile.set(k, v);
+            actions.push({
+              tool: 'specCritic.rollback',
+              args: { round: repairRound, ...(preRepairSnapId ? { snapshotId: preRepairSnapId } : {}), reason },
+              ok: true,
+            });
+          };
+
+          resetLoopTracker(true);
           const repairPrompt = `${task.prompt}\n\n${feedback}`;
           const latestFiles = await env.listFiles().catch(() => workspaceFiles);
           const repairRemainingMs = maxSeconds
@@ -1962,13 +2528,21 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             rawOutput = repairedOutput;
             writtenFiles = collectWrittenFiles();
           } catch (err) {
+            const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 200);
             actions.push({
               tool: 'specCritic.repair',
-              args: { round: repairRound, error: (err instanceof Error ? err.message : String(err)).slice(0, 200) },
+              args: { round: repairRound, error: errMsg },
               ok: false,
             });
+            await restorePreRepair(`repair_error:${errMsg.slice(0, 120)}`);
             break;
           }
+
+          const postRepairRoundSignals = evaluateCandidateActionSignals(actions.slice(preRepairActionsLen));
+          const postRepairErrorCount = [...autoCheckErrorsByFile.values()].filter(Boolean).length;
+          const worsenedTestsOrChecks =
+            (!preRepairSignals.hasFailingTestOrBuild && postRepairRoundSignals.hasFailingTestOrBuild) ||
+            postRepairErrorCount > preRepairErrorCount;
 
           const postRemainingMs = maxSeconds
             ? Math.max(5_000, maxSeconds * 1000 - (Date.now() - runStartedMs))
@@ -1980,15 +2554,15 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             candidateOutput: rawOutput,
             editedFiles: writtenFiles,
             actions,
+            ...(autoChecksByFile.size ? { autoChecks: Object.fromEntries(autoChecksByFile) } : {}),
             options: postRemainingMs !== undefined ? { timeoutMs: Math.min(postRemainingMs, 45_000) } : undefined,
           });
           specCriticTokens += postCritic.tokens;
           specCriticTurns += postCritic.turns;
-          currentVerdict = postCritic.verdict;
-          currentSkipped = Boolean(postCritic.skipped);
-          if (!postCritic.skipped) {
-            specCriticViolations = postCritic.verdict.violations;
-          }
+          const worsenedViolations =
+            !postCritic.skipped &&
+            !postCritic.verdict.passed &&
+            postCritic.verdict.violations.length > preRepairViolationsCount;
           actions.push({
             tool: 'specCritic.postRepairAudit',
             args: {
@@ -1999,6 +2573,17 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             },
             ok: postCritic.verdict.passed,
           });
+          if (worsenedTestsOrChecks || worsenedViolations) {
+            await restorePreRepair(
+              worsenedTestsOrChecks ? 'worsened_local_tests_or_autocheck' : 'worsened_critic_violations',
+            );
+            break;
+          }
+          currentVerdict = postCritic.verdict;
+          currentSkipped = Boolean(postCritic.skipped);
+          if (!postCritic.skipped) {
+            specCriticViolations = postCritic.verdict.violations;
+          }
           if (!postCritic.skipped && postCritic.verdict.passed) {
             specCriticRepaired = true;
             failureMode = undefined;
@@ -2241,6 +2826,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
               specCriticRepaired,
             }
           : {}),
+        ...(autoChecksByFile.size ? { autoChecks: Object.fromEntries(autoChecksByFile) } : {}),
         actions,
         ...(trajectory.length ? { trajectory } : {}),
         ...(executionGraph.length ? { executionGraph } : {}),
@@ -2281,16 +2867,32 @@ const MAX_KB_ENTRY_CHARS = 750;
 const BACKSLASH_ESCAPE_HINT =
   'Hint: when passing TypeScript code inside a JS string to domainFs.writeFile(...), use String.raw`...` or double backslashes (\\\\s, \\\\d, \\\\w, \\\\n, \\\\r) so regexes and newlines are not stripped by JS string parsing.';
 
+const SINGLE_PUZZLE_SOLVER_NAME_RE =
+  /^(?:find(?:Smallest|Largest|Min|Max|Kth|Nth|Shortest|Longest|All|Missing|Unique)[A-Z]|solve[A-Z]\w*(?:Number|Array|Grid|Matrix|Graph|Tree|String|Subarray|Subsequence|Path|Game|Puzzle|Contest|Board|Sum|Product|Pair|Triple)|min(?:Operations|Steps|Moves|Cost|Swaps|Deletions|Insertions|Jumps|Coins|Cuts|Flips)|max(?:Subarray|Subsequence|Profit|PathSum|Score|Product|Length)|cyc(?:Pattern|lic)|count(?:Ways|Subarrays|Subsequences|Pairs|Triples|Permutations|Combinations|Inversions)|can(?:Partition|Reach|Jump|Split|Form)|is(?:Palindrome|Anagram|Isomorphic|Bipartite|ValidParentheses|HappyNumber|UglyNumber|Prime|Armstrong))/i;
+
+const DOMAIN_PRIMITIVE_TOUCH_RE =
+  /\b(?:from\s+['"]@natlang\/|askBatch|compressOutput|iterateOn|spawnInspector|readFile|writeFile|listFiles|sqlite3?|SELECT\s+|CREATE\s+TABLE|PRAGMA\s+|span_id|evidence_spans|doc_id|claim_id|clause_id|shellQuote|shellArgument|exitCode|stdout|stderr|cmake|pytest|cargo|crontab|tar\b|git\s+|dockerfile|nginx|haproxy|invoice|reconcil|policy|verdict|citation|batchRecords|parsePipeRecords|chunk)/i;
+
 /**
  * Validate a living-domain TypeScript helper before writing or promoting it.
- * Catches both TypeScript syntax errors (e.g. raw newlines inside regex/string literals)
- * and common JS-string double-unescaping bugs in regex literals (e.g. `/s+/` instead of `/\\s+/`).
+ * Catches both TypeScript syntax errors (e.g. raw newlines inside regex/string literals),
+ * common JS-string double-unescaping bugs in regex literals (e.g. `/s+/` instead of `/\\s+/`),
+ * and task-overfit single-puzzle algorithmic solvers touching zero domain primitives.
  */
 export function validateDomainTypeScriptSource(
   relPath: string,
   content: string,
+  options: { provenSourceGroups?: readonly string[] } = {},
 ): { ok: true; errors: [] } | { ok: false; errors: string[] } {
   const errors: string[] = [];
+  const hasMultiGroupProof = new Set((options.provenSourceGroups ?? []).filter(Boolean)).size >= 2;
+  const touchesDomainPrimitives = DOMAIN_PRIMITIVE_TOUCH_RE.test(content);
+  const fileStem = basename(relPath, extname(relPath));
+  if (!hasMultiGroupProof && !touchesDomainPrimitives && SINGLE_PUZZLE_SOLVER_NAME_RE.test(fileStem)) {
+    errors.push(
+      `Helper file "${relPath}" looks like a single-puzzle algorithmic solver touching zero domain primitives (files, SQL, spans, commands, or NatLang primitives); write a reusable domain utility or prove transfer across >=2 distinct sourceGroups.`,
+    );
+  }
   // Detect raw ASCII control characters produced when JS string parsing eats `\b` (\x08), `\f` (\x0c), `\v` (\x0b), or `\0` (\x00).
   const ctrlMatch = /[\x00-\x08\x0b\x0c\x0e-\x1f]/.exec(content);
   if (ctrlMatch) {
@@ -2359,6 +2961,24 @@ export function validateDomainTypeScriptSource(
           errors.push(
             `Exported helper "${fnName}" in "${relPath}" hardcodes single-task puzzle/contest contestant labels; write a reusable domain utility parameterized over its outputs instead.`,
           );
+        }
+        if (!hasMultiGroupProof && !touchesDomainPrimitives && SINGLE_PUZZLE_SOLVER_NAME_RE.test(fnName)) {
+          errors.push(
+            `Exported helper "${fnName}" in "${relPath}" looks like a single-puzzle algorithmic solver touching zero domain primitives (files, SQL, spans, commands, or NatLang primitives); write a reusable domain utility or prove transfer across >=2 distinct sourceGroups.`,
+          );
+        }
+      }
+      if (
+        ts.isVariableStatement(node) &&
+        node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+      ) {
+        for (const decl of node.declarationList.declarations) {
+          const varName = ts.isIdentifier(decl.name) ? decl.name.text : '';
+          if (varName && !hasMultiGroupProof && !touchesDomainPrimitives && SINGLE_PUZZLE_SOLVER_NAME_RE.test(varName)) {
+            errors.push(
+              `Exported helper "${varName}" in "${relPath}" looks like a single-puzzle algorithmic solver touching zero domain primitives (files, SQL, spans, commands, or NatLang primitives); write a reusable domain utility or prove transfer across >=2 distinct sourceGroups.`,
+            );
+          }
         }
       }
       ts.forEachChild(node, visit);

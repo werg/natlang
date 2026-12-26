@@ -26,3 +26,6 @@ For large schemas or verbose query diagnostics, compact with `await compressOutp
 
 <!-- kb:kb_f4ba86454f8e -->
 - **[pkg:sql-sqlite-analytics | lift=0.25]** BIRD-SQL: the real database file is the exact filename listed by ls (e.g. database.sqlite), never a guessed database.sqlite. Run sqlite3 "<exact-filename>" ".tables" and PRAGMA table_info(<table>), then write the single read-only SELECT into query.sql and run it back.
+
+<!-- kb:kb_2ee2bf7b9c01 -->
+- **[pkg:sql-sqlite-analytics | lift=0.25]** SQLite analytics: use sqliteVerifier.inspectSqliteDatabase(sh, dbFile) to inspect schema, then writeAndVerifySqlFile(env, dbFile, "query.sql", sql) to persist and verify.

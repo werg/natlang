@@ -74,6 +74,8 @@ export type CollectCandidateArtifactsInput = {
   workspaceDiff?: string;
   /** Optional recorded executor actions (shell test/build exit codes & tails shown to the read-only critic). */
   actions?: readonly unknown[];
+  /** Optional latest crisp post-write auto-check diagnostics keyed by workspace-relative file path. */
+  autoChecks?: Readonly<Record<string, string>>;
   maxSpecChars?: number;
   maxStarterChars?: number;
   maxArtifactChars?: number;
@@ -105,6 +107,7 @@ export type CandidateForSelection<T = unknown> = {
   editedFiles?: readonly string[];
   workspaceDiff?: string;
   actions?: readonly unknown[];
+  autoChecks?: Readonly<Record<string, string>>;
   payload?: T;
 };
 
@@ -121,6 +124,7 @@ export type CandidateSelectionEvaluation<T = unknown> = {
 export type PairwiseJudgeResult = {
   winner: 'A' | 'B';
   rationale: string;
+  swapped?: boolean;
   tokens: number;
   turns: number;
   skipped?: boolean;
@@ -132,6 +136,8 @@ export type CandidateActionSignals = {
   objectiveScore: number;
   hasFailingTestOrBuild: boolean;
   ranTestOrBuild: boolean;
+  ranRealTestSuite: boolean;
+  passedRealTestSuite: boolean;
   evalErrorCount: number;
   wroteFiles: boolean;
 };
@@ -206,10 +212,11 @@ returns: { passed: boolean; violations: { kind: string; detail: string; fixHint:
 You are an independent adversarial specification critic auditing a candidate solution from scratch with zero prior context.
 
 Verify \`candidateArtifacts\` strictly against every explicit requirement in \`taskSpec\` and \`starterContext\`:
-1. **Public API & Type Contract (\`api_contract\`):** Check exact public/exported symbol names, casing, parameter lists, \`const\` and type qualifiers, numeric zero canonicalization, and exact return types/shapes required by the spec and starter code.
+1. **Public API & Type Contract (\`api_contract\`):** Check exact public/exported symbol names and casing (including C++ Exercism \`snake_case\` namespaces/functions specified in instructions), parameter lists, \`const\` and type qualifiers, numeric zero canonicalization, and exact return container/element types (e.g. Python \`list[tuple]\` vs \`list[list]\`, exact dict keys) required by the spec and starter code.
 2. **External & Mocked Call Contract (\`external_call\`):** Check exact external/library/mocked calls, required flags, headers, keyword arguments, filesystem predicates, and exception types required by the spec or test harness.
-3. **SQL & Data Schema Contract (\`sql_schema\`):** For SQL queries or tabular outputs, check exact output column names, exact column order, \`DISTINCT\` and key uniqueness requirements, filter predicates, and join completeness against the schema and question.
+3. **SQL & Data Schema Contract (\`sql_schema\`):** For SQL queries or tabular outputs, check exact output column names, exact column count and column order, SQLite floating-point division (\`CAST(... AS REAL)\` or \`1.0\` instead of truncated integer division), \`DISTINCT\` and key uniqueness requirements, filter predicates, and join completeness against the schema and question.
 4. **Structured Output, Boundaries & Spans (\`output_format\`):** Check exact output file paths, output serialization format, empty/boundary input handling, and exact span/evidence carve-outs for document verification or extraction tasks.
+5. **Diagnostics & Verification Evidence (\`verification_evidence\`):** Inspect any post-write auto-check diagnostics and shell test/build action results in \`candidateArtifacts\` for syntax errors, SQLite dry-run errors/traps, or invalid JSON/span citations.
 
 Report only concrete, verifiable contract violations grounded in \`taskSpec\`, \`starterContext\`, and \`candidateArtifacts\`.
 For each violation, populate \`kind\`, a precise \`detail\` stating the exact requirement and observed mismatch, and a direct actionable \`fixHint\`.
@@ -354,6 +361,8 @@ const ANSWER_FILENAMES = new Set([
   'query.sql',
   'answer.txt',
   'answer.json',
+  'audit.json',
+  'verdicts.json',
   'output.json',
   'output.txt',
   'result.json',
@@ -462,10 +471,29 @@ function listWorkspaceFilesSync(rootDir: string, maxFiles = MAX_WALK_FILES): str
   return out.sort();
 }
 
+const CONTAINER_WORKDIR_PREFIX_RE = /^\/(?:app|workspace|work|repo|src\/app)\//;
+
+/** Normalize a workspace-relative or container-prefixed path (e.g. `/app/solution.py` -> `solution.py`). */
+export function normalizeWorkspaceRelPath(rawPath: string, workspaceRoot?: string): string {
+  let clean = String(rawPath ?? '').trim().replace(/\\/g, '/');
+  if (!clean) return '';
+  if (workspaceRoot) {
+    const normRoot = resolve(workspaceRoot).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (clean === normRoot) return '';
+    if (clean.startsWith(`${normRoot}/`)) {
+      clean = clean.slice(normRoot.length + 1);
+    }
+  }
+  clean = clean.replace(CONTAINER_WORKDIR_PREFIX_RE, '');
+  clean = clean.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+  return clean;
+}
+
 function safeReadWorkspaceFileSync(rootDir: string, relPath: string): string | null {
-  if (isBinaryPath(relPath)) return null;
+  const normRel = normalizeWorkspaceRelPath(relPath, rootDir);
+  if (!normRel || isBinaryPath(normRel)) return null;
   const root = resolve(rootDir);
-  const abs = resolve(root, relPath);
+  const abs = resolve(root, normRel);
   const rel = relative(root, abs);
   if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\')) return null;
   try {
@@ -543,6 +571,9 @@ function appendSection(sections: string[], remaining: { chars: number }, header:
 const TEST_OR_BUILD_CMD_RE =
   /\b(?:pytest|py\.test|unittest|nosetests|npm\s+(?:run\s+)?(?:test|build|check|typecheck)|pnpm\s+(?:run\s+)?(?:test|build|check)|yarn\s+(?:test|build|check)|vitest|jest|mocha|node\s+--test|cargo\s+(?:test|check|build)|go\s+(?:test|build|vet)|ctest|cmake|make\b|ninja\b|tsc\b|g\+\+|gcc\b|clang(?:\+\+)?\b|javac\b|mvn\s+test|gradle\s+test|sqlite3\b|python3?\s+[^\n]*(?:test|verify|check)|bash\s+[^\n]*(?:test|verify|check))\b/i;
 
+const REAL_TEST_SUITE_CMD_RE =
+  /\b(?:pytest|py\.test|python3?\s+-m\s+(?:pytest|unittest)|nosetests|npm\s+(?:run\s+)?test\b|pnpm\s+(?:run\s+)?test\b|yarn\s+test\b|vitest|jest|mocha|node\s+--test|cargo\s+test\b|go\s+test\b|ctest\b|make\s+(?:test|check)\b|ninja\s+test\b|mvn\s+test\b|gradle\s+test\b|(?:python3?|bash|sh)\s+[^\n]*(?:test_[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+_test\.(?:py|sh))|\.\/(?:run_tests?|test[A-Za-z0-9_.-]*))\b/i;
+
 type NormalizedActionRecord = {
   tool: string;
   args: Record<string, unknown>;
@@ -610,6 +641,15 @@ export function evaluateCandidateActionSignals(
   const shellActions = normalized.filter((a) => a.tool === 'env.exec' || a.tool === 'bash');
   const testOrBuildActions = shellActions.filter((a) => TEST_OR_BUILD_CMD_RE.test(String(a.args.command ?? '')));
   const ranTestOrBuild = testOrBuildActions.length > 0;
+  // Distinguish real project test suites from ad-hoc one-liners (`python3 -c ...`, `sqlite3 ...`).
+  const realTestSuiteActions = shellActions.filter((a) => {
+    const cmd = String(a.args.command ?? '');
+    if (/\bpython3?\s+-c\b/i.test(cmd)) return false;
+    return REAL_TEST_SUITE_CMD_RE.test(cmd);
+  });
+  const ranRealTestSuite = realTestSuiteActions.length > 0;
+  const lastRealTestSuite = ranRealTestSuite ? realTestSuiteActions[realTestSuiteActions.length - 1] : undefined;
+  const passedRealTestSuite = Boolean(lastRealTestSuite && lastRealTestSuite.ok);
   // Track the most recent run of test/build commands: if the agent fixed an earlier test failure and re-ran
   // cleanly, the latest test/build command is passing.
   const lastTestOrBuild = ranTestOrBuild ? testOrBuildActions[testOrBuildActions.length - 1] : undefined;
@@ -622,6 +662,7 @@ export function evaluateCandidateActionSignals(
   if (ranTestOrBuild) {
     score += hasFailingTestOrBuild ? -2 : 2;
   }
+  if (passedRealTestSuite) score += 0.5;
   if (wroteFiles) score += 0.5;
   if (evalErrorCount === 0) score += 0.5;
   else score -= 0.25 * Math.min(4, evalErrorCount);
@@ -631,6 +672,8 @@ export function evaluateCandidateActionSignals(
     objectiveScore: Math.round(score * 1000) / 1000,
     hasFailingTestOrBuild,
     ranTestOrBuild,
+    ranRealTestSuite,
+    passedRealTestSuite,
     evalErrorCount,
     wroteFiles,
   };
@@ -672,7 +715,7 @@ export async function collectCandidateArtifacts(
   }
 
   const readFileText = async (relPath: string): Promise<string | null> => {
-    const cleanRel = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const cleanRel = normalizeWorkspaceRelPath(relPath, workspaceRoot);
     if (!cleanRel || isBinaryPath(cleanRel)) return null;
     if (workspaceRoot) {
       const direct = safeReadWorkspaceFileSync(workspaceRoot, cleanRel);
@@ -741,15 +784,17 @@ export async function collectCandidateArtifacts(
       inspectedFiles.add(rel);
     }
   }
-  // Include original HEAD content of modified tracked source files not already listed above.
+  // Include original HEAD content of modified tracked source AND answer files (e.g. starter `solution.py`, `eigen.py`)
+  // so the critic always sees the exact required starter signatures and imports.
   if (workspaceRoot && starterBudget.chars > 256) {
     for (const rel of gitChanged.modified) {
       if (starterBudget.chars <= 128) break;
-      if (inspectedFiles.has(rel) || isBinaryPath(rel) || isAnswerFile(rel)) continue;
-      const headText = runGitSafe(workspaceRoot, ['show', `HEAD:${rel}`]);
+      const normRel = normalizeWorkspaceRelPath(rel, workspaceRoot);
+      if (!normRel || inspectedFiles.has(normRel) || isBinaryPath(normRel)) continue;
+      const headText = runGitSafe(workspaceRoot, ['show', `HEAD:${normRel}`]);
       if (headText && headText.trim()) {
-        if (appendSection(starterSections, starterBudget, `## Original File (HEAD): ${rel}`, headText)) {
-          inspectedFiles.add(rel);
+        if (appendSection(starterSections, starterBudget, `## Original File (HEAD): ${normRel}`, headText)) {
+          inspectedFiles.add(normRel);
         }
       }
     }
@@ -765,11 +810,13 @@ export async function collectCandidateArtifacts(
   const candidateFileOrder: string[] = [];
   const seenCand = new Set<string>();
   const addCandidatePath = (p: string) => {
-    const clean = p.replace(/\\/g, '/').replace(/^\.\//, '');
+    const clean = normalizeWorkspaceRelPath(p, workspaceRoot);
     if (!clean || seenCand.has(clean) || isBinaryPath(clean)) return;
     seenCand.add(clean);
     candidateFileOrder.push(clean);
   };
+  const modifiedSet = new Set(gitChanged.modified.map((p) => normalizeWorkspaceRelPath(p, workspaceRoot)));
+  const untrackedSet = new Set(gitChanged.untracked.map((p) => normalizeWorkspaceRelPath(p, workspaceRoot)));
 
   // Prioritize explicit answer files, then explicitly edited files, then untracked files, then modified files (if no git diff).
   for (const rel of workspaceFiles) {
@@ -792,12 +839,20 @@ export async function collectCandidateArtifacts(
     const text = await readFileText(rel);
     if (!text || !text.trim()) continue;
     // Skip re-emitting a modified tracked file if the full git diff already covers it and it's not an answer file.
-    if (gitDiff && !isAnswerFile(rel) && gitChanged.modified.includes(rel) && !gitChanged.untracked.includes(rel)) {
+    if (gitDiff && !isAnswerFile(rel) && modifiedSet.has(rel) && !untrackedSet.has(rel)) {
       continue;
     }
     if (appendSection(artifactSections, artifactBudget, `## Candidate File: ${rel}`, text)) {
       inspectedFiles.add(rel);
     }
+  }
+
+  const autoCheckEntries = Object.entries(input.autoChecks ?? {})
+    .map(([file, summary]) => [normalizeWorkspaceRelPath(file, workspaceRoot) || file, String(summary ?? '').trim()] as const)
+    .filter(([, summary]) => summary.length > 0);
+  if (autoCheckEntries.length > 0) {
+    const formattedChecks = autoCheckEntries.map(([file, summary]) => `- ${file}: ${summary}`).join('\n');
+    appendSection(artifactSections, artifactBudget, '## Post-Write Auto-Check Diagnostics', formattedChecks);
   }
 
   const shellSummary = summarizeShellVerificationActions(input.actions);
@@ -918,6 +973,7 @@ export async function runAdversarialSpecCritic(
       editedFiles: input.editedFiles,
       workspaceDiff: input.workspaceDiff,
       actions: input.actions,
+      autoChecks: input.autoChecks,
       maxSpecChars: opts.maxSpecChars,
       maxStarterChars: opts.maxStarterChars,
       maxArtifactChars: opts.maxArtifactChars,
@@ -1096,6 +1152,10 @@ export async function runPairwiseCandidateJudge(input: {
   starterContext: string;
   candidateA: string;
   candidateB: string;
+  /** Randomize A/B presentation order to eliminate positional A-bias (default true). */
+  randomizeOrder?: boolean;
+  /** Optional explicit order override for deterministic testing (`true` swaps A and B before judging). */
+  swapOrder?: boolean;
   options?: SpecCriticOptions;
 }): Promise<PairwiseJudgeResult> {
   const driver = input.driver ?? extractDriverFromRuntime(input.runtime);
@@ -1110,6 +1170,14 @@ export async function runPairwiseCandidateJudge(input: {
     };
   }
   const opts = input.options ?? {};
+  const swapped =
+    typeof input.swapOrder === 'boolean'
+      ? input.swapOrder
+      : input.randomizeOrder !== false
+        ? Math.random() < 0.5
+        : false;
+  const presentedA = swapped ? input.candidateB : input.candidateA;
+  const presentedB = swapped ? input.candidateA : input.candidateB;
   const traces: InvocationTrace[] = [];
   const isolatedRuntime = createNatlangRuntime({
     model: {
@@ -1132,19 +1200,21 @@ export async function runPairwiseCandidateJudge(input: {
         compareCandidates(
           truncateBounded(input.taskSpec, opts.maxSpecChars ?? DEFAULT_MAX_SPEC_CHARS),
           truncateBounded(input.starterContext, opts.maxStarterChars ?? DEFAULT_MAX_STARTER_CHARS),
-          truncateBounded(input.candidateA, opts.maxArtifactChars ?? DEFAULT_MAX_ARTIFACT_CHARS),
-          truncateBounded(input.candidateB, opts.maxArtifactChars ?? DEFAULT_MAX_ARTIFACT_CHARS),
+          truncateBounded(presentedA, opts.maxArtifactChars ?? DEFAULT_MAX_ARTIFACT_CHARS),
+          truncateBounded(presentedB, opts.maxArtifactChars ?? DEFAULT_MAX_ARTIFACT_CHARS),
         ),
       signal ? { signal } : undefined,
     );
     const stats = summarizeCriticTraces(traces);
     const rawWinner = String((raw as { winner?: unknown })?.winner ?? 'A').trim().toUpperCase();
-    const winner: 'A' | 'B' = rawWinner === 'B' ? 'B' : 'A';
+    const presentedWinner: 'A' | 'B' = rawWinner === 'B' ? 'B' : 'A';
+    const winner: 'A' | 'B' = swapped ? (presentedWinner === 'A' ? 'B' : 'A') : presentedWinner;
     const rationale = String((raw as { rationale?: unknown })?.rationale ?? '').trim()
       || `Selected candidate ${winner}.`;
     return {
       winner,
       rationale,
+      swapped,
       tokens: stats.tokens,
       turns: stats.turns,
     };
@@ -1154,6 +1224,7 @@ export async function runPairwiseCandidateJudge(input: {
     return {
       winner: 'A',
       rationale: `Pairwise judge skipped due to error: ${errorMsg.slice(0, 160)}`,
+      swapped,
       tokens: stats.tokens,
       turns: stats.turns,
       skipped: true,
@@ -1215,6 +1286,7 @@ export async function selectBestCandidateWithCritic<T = unknown>(
         editedFiles: candidate.editedFiles,
         workspaceDiff: candidate.workspaceDiff,
         actions: candidate.actions,
+        autoChecks: candidate.autoChecks,
         options: options.criticOptions,
       });
 
@@ -1258,6 +1330,7 @@ export async function selectBestCandidateWithCritic<T = unknown>(
         editedFiles: ev.candidate.editedFiles,
         workspaceDiff: ev.candidate.workspaceDiff,
         actions: ev.candidate.actions,
+        autoChecks: ev.candidate.autoChecks,
         maxSpecChars: options.criticOptions?.maxSpecChars,
         maxStarterChars: options.criticOptions?.maxStarterChars,
         maxArtifactChars: options.criticOptions?.maxArtifactChars,

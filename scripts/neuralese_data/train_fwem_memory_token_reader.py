@@ -121,6 +121,88 @@ def render_messages_with_chat_template(
     return [int(x) for x in ids[: int(max_tokens)]]
 
 
+DEFAULT_INIT_RESIDUAL_SCALE = 0.15
+DEFAULT_MAX_RESIDUAL_SCALE = 0.50
+DEFAULT_QUERY_LR = 5e-4
+DEFAULT_QUERY_ALIGN_WEIGHT = 0.5
+
+
+def select_counterfactual_positions(
+    loss_base: torch.Tensor,
+    *,
+    nll_gap: torch.Tensor | None = None,
+    hit_mask: torch.Tensor | None = None,
+    positions_per_seq: int = 32,
+    min_gap_nats: float = 0.05,
+    start_offset: int | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Select memory-dependent token positions prioritizing positive counterfactual NLL gaps & real KB hits.
+
+    Priority tiers (up to ``positions_per_seq`` unique sorted indices):
+      1. Positions with real KB hit (when ``hit_mask`` supplied) and ``nll_gap >= min_gap_nats``,
+         ranked by descending ``nll_gap``.
+      2. Remaining positions with real KB hit (or positive ``nll_gap``), ranked by descending ``loss_base``.
+      3. Remaining high-uncertainty / entity-token positions in ``[start_offset, seq_len)``, ranked by
+         descending ``loss_base``.
+    """
+    seq_len = int(loss_base.shape[0])
+    device = loss_base.device
+    k = min(seq_len, max(1, int(positions_per_seq)))
+    start = (seq_len // 4) if start_offset is None else max(0, min(seq_len - 1, int(start_offset)))
+
+    lb = loss_base.detach().float()
+    gap = nll_gap.detach().float() if isinstance(nll_gap, torch.Tensor) else None
+    hm = hit_mask.detach().bool() if isinstance(hit_mask, torch.Tensor) else None
+
+    picked: list[int] = []
+    seen: set[int] = set()
+
+    def _add_ranked(mask: torch.Tensor, score: torch.Tensor) -> int:
+        added = 0
+        cand_idx = torch.nonzero(mask, as_tuple=False).reshape(-1)
+        if cand_idx.numel() == 0:
+            return 0
+        order = torch.argsort(score.index_select(0, cand_idx), descending=True)
+        for idx_t in cand_idx.index_select(0, order).tolist():
+            ii = int(idx_t)
+            if ii in seen:
+                continue
+            seen.add(ii)
+            picked.append(ii)
+            added += 1
+            if len(picked) >= k:
+                break
+        return added
+
+    cf_hit_count = 0
+    kb_hit_count = 0
+    if gap is not None:
+        t1_mask = (gap >= float(min_gap_nats)) & (hm if hm is not None else torch.ones_like(gap, dtype=torch.bool))
+        cf_hit_count = _add_ranked(t1_mask, gap)
+    if len(picked) < k and hm is not None:
+        kb_hit_count = _add_ranked(hm, lb)
+    if len(picked) < k and gap is not None:
+        _add_ranked(gap > 0.0, gap)
+    if len(picked) < k:
+        tail_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
+        tail_mask[start:] = True
+        _add_ranked(tail_mask, lb)
+    if len(picked) < k:
+        _add_ranked(torch.ones(seq_len, dtype=torch.bool, device=device), lb)
+
+    sel = torch.tensor(sorted(picked), dtype=torch.long, device=device)
+    mean_gap = float(gap.index_select(0, sel).mean().item()) if (gap is not None and sel.numel() > 0) else 0.0
+    hit_frac = float(hm.index_select(0, sel).float().mean().item()) if (hm is not None and sel.numel() > 0) else 0.0
+    return sel, {
+        "selected": int(sel.numel()),
+        "cf_positive_positions": cf_hit_count,
+        "kb_hit_positions": int(hm.index_select(0, sel).sum().item()) if (hm is not None and sel.numel() > 0) else 0,
+        "kb_hit_rate": round(hit_frac, 4),
+        "mean_nll_gap": round(mean_gap, 5),
+        "mean_base_loss": round(float(lb.index_select(0, sel).mean().item()), 4) if sel.numel() > 0 else 0.0,
+    }
+
+
 def filter_counterfactual_consumer_records(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -202,6 +284,8 @@ def train_memory_token_reader_loop(
     steps: int = 64,
     warmup_fixed_reads: int = 16,
     lr: float = 2e-4,
+    query_lr: float | None = None,
+    query_align_weight: float = DEFAULT_QUERY_ALIGN_WEIGHT,
     gate_loss_weight: float = 0.5,
     read_cost_nats: float = 0.05,
     dual_prior_weight: float = 0.25,
@@ -209,13 +293,18 @@ def train_memory_token_reader_loop(
     lambda_wrong: float = 0.5,
     embedding_weight: torch.Tensor | None = None,
     target_rms: float | None = None,
+    base_hidden_rms: float | None = None,
+    learnable_residual_scale: bool = True,
+    init_residual_scale: float = DEFAULT_INIT_RESIDUAL_SCALE,
+    max_residual_scale: float = DEFAULT_MAX_RESIDUAL_SCALE,
 ) -> dict[str, Any]:
     """Train ``UncertaintyGatedMemoryTokenReader`` with fixed-read warmup + lookahead gate supervision
-    + ``fwem_dual_prior_anchor_loss`` (empty-KB and wrong-KB prior anchoring).
+    + ``fwem_dual_prior_anchor_loss`` + layer-11->layer-24 query alignment + bounded learnable residual scale.
 
     Each item in ``batches`` provides:
       - ``hidden``: ``[N, D]`` pre-read post-``final_norm`` hidden states
       - ``target_ids``: ``[N]`` next-token targets
+      - optional ``target_queries``: ``[N, K]`` detached ``PositionReader.query(h_layer11)`` targets
       - optional ``oracle_logits``: ``[N, V]`` teacher oracle-in-context logits
     """
     if not batches:
@@ -223,14 +312,33 @@ def train_memory_token_reader_loop(
     if steps < 1:
         raise ValueError("steps must be >= 1")
 
+    use_learnable_scale = (
+        bool(learnable_residual_scale)
+        and embedding_weight is None
+        and (base_hidden_rms is not None or target_rms is None)
+    )
+    eff_base_rms: float | None = None
+    residual_scale_param: torch.nn.Parameter | None = None
     eff_target_rms = target_rms
-    if eff_target_rms is None and embedding_weight is None:
-        saved_rms = float(reader.target_embed_rms.item())
-        eff_target_rms = saved_rms if saved_rms >= 0.0 else compute_hidden_rms_norm(batches)
-    if embedding_weight is not None:
-        reader.set_target_embed_rms(embedding_weight=embedding_weight)
-    elif eff_target_rms is not None:
-        reader.set_target_embed_rms(target_rms=eff_target_rms)
+
+    if use_learnable_scale:
+        eff_base_rms = float(base_hidden_rms) if base_hidden_rms is not None else compute_hidden_rms_norm(batches)
+        init_sc = max(0.01, min(float(max_residual_scale), float(init_residual_scale)))
+        first_dev = batches[0]["hidden"].device
+        residual_scale_param = torch.nn.Parameter(
+            torch.tensor(init_sc, device=first_dev, dtype=torch.float32)
+        )
+        reader.set_target_embed_rms(target_rms=init_sc * eff_base_rms)
+    else:
+        if eff_target_rms is None and embedding_weight is None:
+            saved_rms = float(reader.target_embed_rms.item())
+            eff_target_rms = saved_rms if saved_rms >= 0.0 else (
+                float(init_residual_scale) * compute_hidden_rms_norm(batches)
+            )
+        if embedding_weight is not None:
+            reader.set_target_embed_rms(embedding_weight=embedding_weight)
+        elif eff_target_rms is not None:
+            reader.set_target_embed_rms(target_rms=eff_target_rms)
 
     # Never pass post-final_norm layer-24 h_final into a layer-11 MatchVerifier.
     def _clean_lookup(q: torch.Tensor, *, hidden: torch.Tensor | None = None):
@@ -241,7 +349,19 @@ def train_memory_token_reader_loop(
 
     schedule = FixedReadWarmupSchedule(warmup_steps=max(0, int(warmup_fixed_reads)))
     clipper = AdaptiveGradientClipper()
-    optimizer = torch.optim.AdamW(reader.parameters(), lr=float(lr), weight_decay=0.01)
+
+    eff_query_lr = float(query_lr) if query_lr is not None else max(float(lr), DEFAULT_QUERY_LR)
+    query_param_ids = {id(p) for p in reader.query_proj.parameters()}
+    query_params = [p for p in reader.parameters() if id(p) in query_param_ids]
+    other_params = [p for p in reader.parameters() if id(p) not in query_param_ids]
+    if residual_scale_param is not None:
+        other_params.append(residual_scale_param)
+    param_groups = [
+        {"params": query_params, "lr": eff_query_lr, "weight_decay": 0.01},
+        {"params": other_params, "lr": float(lr), "weight_decay": 0.01},
+    ]
+    optimizer = torch.optim.AdamW(param_groups)
+    all_opt_params = query_params + other_params
 
     metrics_history: list[dict[str, float]] = []
     total_steps = int(steps)
@@ -254,6 +374,13 @@ def train_memory_token_reader_loop(
         hidden = batch["hidden"].detach()
         target_ids = batch["target_ids"].detach().long()
         oracle_logits = batch.get("oracle_logits")
+        target_queries = batch.get("target_queries")
+
+        if residual_scale_param is not None and eff_base_rms is not None:
+            cur_scale = residual_scale_param.clamp(0.01, float(max_residual_scale))
+            step_target_rms: float | torch.Tensor | None = cur_scale * eff_base_rms
+        else:
+            step_target_rms = eff_target_rms
 
         with torch.no_grad():
             base_logits = predict_logits_from_hidden(hidden)
@@ -263,7 +390,7 @@ def train_memory_token_reader_loop(
             hidden,
             _clean_lookup,
             embedding_weight=embedding_weight,
-            target_rms=eff_target_rms,
+            target_rms=step_target_rms,
         )
         h_after = advance_with_memory_token(hidden, mem_token)
         read_logits = predict_logits_from_hidden(h_after)
@@ -276,6 +403,18 @@ def train_memory_token_reader_loop(
         else:
             lm_loss = loss_with_read.mean()
 
+        # Layer-11 -> Layer-24 query alignment toward PositionReader.query(h_layer11).detach().
+        query_align_loss = torch.zeros((), device=hidden.device, dtype=torch.float32)
+        if float(query_align_weight) > 0.0 and isinstance(target_queries, torch.Tensor) and target_queries.numel() > 0:
+            q_mtr = reader.encode_query(hidden)
+            q_tgt = F.normalize(
+                target_queries.detach().to(device=hidden.device, dtype=torch.float32),
+                dim=-1,
+                eps=1e-6,
+            )
+            if q_mtr.shape == q_tgt.shape:
+                query_align_loss = (1.0 - (q_mtr * q_tgt).sum(dim=-1)).mean()
+
         # FWEM dual prior-anchor regularizer (empty-KB + wrong/mismatched-KB anchored to frozen base p_0).
         dual_prior_loss = torch.zeros((), device=hidden.device, dtype=torch.float32)
         if float(dual_prior_weight) > 0.0 and (float(lambda_empty) > 0.0 or float(lambda_wrong) > 0.0):
@@ -283,7 +422,7 @@ def train_memory_token_reader_loop(
             mem_empty = reader.project_memory_token(
                 zero_val,
                 embedding_weight=embedding_weight,
-                target_rms=eff_target_rms,
+                target_rms=step_target_rms,
             ).to(hidden.dtype)
             empty_kb_logits = predict_logits_from_hidden(advance_with_memory_token(hidden, mem_empty))
             # Wrong-KB counterfactual: shift memory tokens across positions (irrelevant KB payload)
@@ -327,17 +466,30 @@ def train_memory_token_reader_loop(
                 lm_loss
                 + float(gate_loss_weight) * gate_bce
                 + float(dual_prior_weight) * dual_prior_loss
+                + float(query_align_weight) * query_align_loss
             )
         else:
-            total_loss = lm_loss + float(dual_prior_weight) * dual_prior_loss
+            total_loss = (
+                lm_loss
+                + float(dual_prior_weight) * dual_prior_loss
+                + float(query_align_weight) * query_align_loss
+            )
 
         optimizer.zero_grad(set_to_none=True)
         total_loss.backward()
-        clip_decision = clipper.clip_parameters(reader.parameters())
+        clip_decision = clipper.clip_parameters(all_opt_params)
         if not clip_decision.skipped:
             optimizer.step()
+            if residual_scale_param is not None:
+                with torch.no_grad():
+                    residual_scale_param.clamp_(0.01, float(max_residual_scale))
 
         gain = float((loss_no_read.mean() - loss_with_read.mean()).item())
+        cur_scale_f = (
+            float(residual_scale_param.detach().clamp(0.01, float(max_residual_scale)).item())
+            if residual_scale_param is not None
+            else 1.0
+        )
         metrics_history.append({
             "step": float(step),
             "in_warmup": 1.0 if in_warmup else 0.0,
@@ -346,9 +498,19 @@ def train_memory_token_reader_loop(
             "empty_minus_read_nats": gain,
             "gate_bce": float(gate_bce.item()),
             "dual_prior_loss": float(dual_prior_loss.item()),
+            "query_align_loss": float(query_align_loss.item()),
+            "residual_scale": cur_scale_f,
             "hit_rate": float(hit_f.mean().item()),
             "gate_pos_label_rate": pos_rate,
         })
+
+    # Fold learned residual_scale directly into exported target_embed_rms so all 4 engines match identically.
+    final_residual_scale = 1.0
+    if residual_scale_param is not None and eff_base_rms is not None:
+        final_residual_scale = float(
+            residual_scale_param.detach().clamp(0.01, float(max_residual_scale)).item()
+        )
+        reader.set_target_embed_rms(target_rms=final_residual_scale * eff_base_rms)
 
     # Ensure inference mode leaves warmup off and gate active.
     reader.fixed_read_warmup = False
@@ -358,11 +520,15 @@ def train_memory_token_reader_loop(
         "steps": total_steps,
         "warmup_fixed_reads": int(warmup_fixed_reads),
         "target_rms": float(reader.target_embed_rms.item()),
+        "query_lr": eff_query_lr,
+        "initial_residual_scale": float(init_residual_scale) if use_learnable_scale else 1.0,
+        "final_residual_scale": final_residual_scale,
         "final_loss_no_read": last["loss_no_read"],
         "final_loss_with_read": last["loss_with_read"],
         "final_empty_minus_read_nats": last["empty_minus_read_nats"],
         "final_gate_bce": last["gate_bce"],
         "final_dual_prior_loss": last["dual_prior_loss"],
+        "final_query_align_loss": last["query_align_loss"],
         "final_hit_rate": last["hit_rate"],
         "history_tail": metrics_history[-5:],
     }
@@ -400,33 +566,115 @@ def _collect_backbone_batches(
     max_tokens: int = 1024,
     positions_per_seq: int = 32,
     device: torch.device,
+    pm_runtime: Any = None,
+    use_counterfactual_positions: bool = True,
+    counterfactual_min_gap_nats: float = 0.05,
+    cf_stats_out: dict[str, Any] | None = None,
 ) -> list[dict[str, torch.Tensor]]:
-    """Extract frozen-backbone post-``final_norm`` hidden states and next-token targets using LFM3's real chat template."""
+    """Extract frozen-backbone post-``final_norm`` hidden states, layer-11 target queries, and counterfactual positions."""
     batches: list[dict[str, torch.Tensor]] = []
     port = shared_model.port
+    query_layer = int(pm_runtime.query_layer) if pm_runtime is not None else None
+    embed_dtype = getattr(getattr(port, "embedding_weight", None), "dtype", None)
+    cf_seq_summaries: list[dict[str, Any]] = []
+
+    try:
+        from natlang_neuralese.model.shared_state import native_step as _native_step
+    except Exception:
+        _native_step = None
+
     for msgs in message_lists:
         ids = render_messages_with_chat_template(tokenizer, msgs, max_tokens=max_tokens)
         if len(ids) < 8:
             continue
         input_ids = torch.tensor([ids[:-1]], dtype=torch.long, device=device)
         targets = torch.tensor(ids[1:], dtype=torch.long, device=device)
-        with torch.no_grad():
-            embeds = port.embed(input_ids)
-            out = port.forward_embeddings(embeds)
-            hidden = out["hidden"] if isinstance(out, Mapping) else out
-            if hidden.ndim == 3:
-                hidden = hidden[0]
-            seq_len = int(hidden.shape[0])
-            if seq_len <= positions_per_seq:
-                sel = torch.arange(seq_len, device=device)
-            else:
-                # Sample uniformly across the latter 75% (assistant/action region) for high KB leverage.
-                start = seq_len // 4
-                sel = torch.linspace(start, seq_len - 1, steps=positions_per_seq, device=device).long().unique()
-            batches.append({
-                "hidden": hidden.index_select(0, sel).detach(),
-                "target_ids": targets.index_select(0, sel).detach(),
-            })
+        captured_q_layer: list[torch.Tensor] = []
+        hook_handle = None
+        if (
+            query_layer is not None
+            and hasattr(port, "layers")
+            and 0 <= query_layer < len(port.layers)
+        ):
+            def _capture_pre_hook(_mod, args):
+                if args and isinstance(args[0], torch.Tensor):
+                    captured_q_layer.append(args[0].detach())
+            hook_handle = port.layers[query_layer].register_forward_pre_hook(_capture_pre_hook)
+        try:
+            with torch.no_grad():
+                embeds = port.embed(input_ids)
+                out = port.forward_embeddings(embeds)
+                hidden = out["hidden"] if isinstance(out, Mapping) else out
+                if hidden.ndim == 3:
+                    hidden = hidden[0]
+                seq_len = int(hidden.shape[0])
+
+                h_q_layer: torch.Tensor | None = None
+                target_queries_all: torch.Tensor | None = None
+                kb_hit_mask_all: torch.Tensor | None = None
+                if captured_q_layer and pm_runtime is not None:
+                    hq = captured_q_layer[0]
+                    if hq.ndim == 3:
+                        hq = hq[0]
+                    if int(hq.shape[0]) == seq_len:
+                        h_q_layer = hq
+                        target_queries_all = pm_runtime.reader.query(hq).detach()
+                        _, kb_hit_mask_all = pm_runtime.lookup(target_queries_all, hidden=hq)
+
+                if use_counterfactual_positions and hasattr(port, "lm_head"):
+                    h_for_head = hidden.to(embed_dtype) if embed_dtype is not None else hidden
+                    base_logits = port.lm_head(h_for_head)
+                    loss_base = F.cross_entropy(base_logits.float(), targets, reduction="none")
+                    nll_gap: torch.Tensor | None = None
+                    if pm_runtime is not None and _native_step is not None:
+                        try:
+                            pm_out = _native_step(shared_model, input_ids, position_memory=pm_runtime)
+                            h_pm = pm_out["h_final"]
+                            if h_pm.ndim == 3:
+                                h_pm = h_pm[0]
+                            if int(h_pm.shape[0]) == seq_len:
+                                h_pm_cast = h_pm.to(embed_dtype) if embed_dtype is not None else h_pm
+                                pm_logits = port.lm_head(h_pm_cast)
+                                loss_pm = F.cross_entropy(pm_logits.float(), targets, reduction="none")
+                                nll_gap = loss_base - loss_pm
+                        except Exception:
+                            nll_gap = None
+                    sel, pos_stats = select_counterfactual_positions(
+                        loss_base,
+                        nll_gap=nll_gap,
+                        hit_mask=kb_hit_mask_all,
+                        positions_per_seq=positions_per_seq,
+                        min_gap_nats=counterfactual_min_gap_nats,
+                    )
+                    cf_seq_summaries.append(pos_stats)
+                elif seq_len <= positions_per_seq:
+                    sel = torch.arange(seq_len, device=device)
+                else:
+                    start = seq_len // 4
+                    sel = torch.linspace(start, seq_len - 1, steps=positions_per_seq, device=device).long().unique()
+
+                item: dict[str, torch.Tensor] = {
+                    "hidden": hidden.index_select(0, sel).detach(),
+                    "target_ids": targets.index_select(0, sel).detach(),
+                }
+                if target_queries_all is not None:
+                    item["target_queries"] = target_queries_all.index_select(0, sel).detach()
+                batches.append(item)
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
+
+    if cf_stats_out is not None and cf_seq_summaries:
+        n_s = len(cf_seq_summaries)
+        cf_stats_out.update({
+            "position_counterfactual_applied": True,
+            "sequences_scored": n_s,
+            "total_selected_positions": sum(s["selected"] for s in cf_seq_summaries),
+            "total_cf_positive_positions": sum(s["cf_positive_positions"] for s in cf_seq_summaries),
+            "total_kb_hit_positions": sum(s["kb_hit_positions"] for s in cf_seq_summaries),
+            "mean_selected_kb_hit_rate": round(sum(s["kb_hit_rate"] for s in cf_seq_summaries) / n_s, 4),
+            "mean_selected_nll_gap": round(sum(s["mean_nll_gap"] for s in cf_seq_summaries) / n_s, 5),
+        })
     return batches
 
 
@@ -444,6 +692,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--steps", type=int, default=64, help="Total training steps (default: 64)")
     ap.add_argument("--warmup-fixed-reads", type=int, default=16, help="Fixed-read warmup steps before unlocking uncertainty gate (default: 16)")
     ap.add_argument("--lr", type=float, default=2e-4, help="AdamW learning rate (default: 2e-4)")
+    ap.add_argument("--query-lr", type=float, default=DEFAULT_QUERY_LR, help=f"AdamW learning rate for mtr.query_proj layer-24->layer-11 alignment (default: {DEFAULT_QUERY_LR})")
+    ap.add_argument("--query-align-weight", type=float, default=DEFAULT_QUERY_ALIGN_WEIGHT, help=f"Auxiliary cosine alignment weight toward PositionReader.query(h_layer11) (default: {DEFAULT_QUERY_ALIGN_WEIGHT})")
+    ap.add_argument("--init-residual-scale", type=float, default=DEFAULT_INIT_RESIDUAL_SCALE, help=f"Initial bounded residual scale multiplier on h_final RMS (default: {DEFAULT_INIT_RESIDUAL_SCALE})")
+    ap.add_argument("--max-residual-scale", type=float, default=DEFAULT_MAX_RESIDUAL_SCALE, help=f"Upper clamp on learnable residual scale multiplier (default: {DEFAULT_MAX_RESIDUAL_SCALE})")
     ap.add_argument("--read-cost-nats", type=float, default=0.05, help="Minimum NLL reduction (nats) required for positive gate label (default: 0.05)")
     ap.add_argument("--gate-loss-weight", type=float, default=0.5, help="Weight on lookahead BCE gate supervision loss (default: 0.5)")
     ap.add_argument("--dual-prior-weight", type=float, default=0.25, help="Weight on FWEM dual-prior anchor KL loss (default: 0.25; 0 to disable)")
@@ -540,13 +792,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             message_lists=consumer_msgs,
             max_tokens=int(args.max_tokens),
             device=eff_device,
+            pm_runtime=pm_runtime,
+            use_counterfactual_positions=not bool(args.no_counterfactual_filter),
+            counterfactual_min_gap_nats=float(args.counterfactual_min_gap_nats),
+            cf_stats_out=cf_stats,
         )
         if not batches:
             raise RuntimeError(f"No valid consumer sequences found in {args.consumers}")
 
-        # Match post-final_norm h_final RMS (~1.0) rather than layer-0 input embedding RMS (~0.03),
-        # so additive residual injection `h_final + mem_tok` before `lm_head` is properly scaled across all 4 engines.
+        # Scale initial target_rms to 0.15 * h_final_rms (bounded learnable residual_scale <= 0.5 folded into
+        # exported target_embed_rms) so step-0 memory-token injection never perturbs h_final by 100%.
         h_final_rms = compute_hidden_rms_norm(batches, default_rms=1.0)
+        init_target_rms = float(args.init_residual_scale) * h_final_rms
 
         mtr = UncertaintyGatedMemoryTokenReader(
             hidden_dim=hidden_dim,
@@ -554,7 +811,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             value_dim=value_dim,
             max_consecutive_reads=int(args.max_consecutive_reads),
             max_total_reads=int(args.max_total_reads),
-            target_embed_rms=h_final_rms,
+            target_embed_rms=init_target_rms,
         ).to(eff_device)
         warmstarted = warmstart_reader_from_position_memory(mtr, posmem_dir / "position-memory.pt")
 
@@ -562,7 +819,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return port.lm_head(h.to(embed_weight.dtype))
 
         def _advance_with_mem_tok(h: torch.Tensor, mem_tok: torch.Tensor) -> torch.Tensor:
-            # 1-step post-final_norm additive residual memory-token injection matched to h_final RMS.
+            # 1-step post-final_norm additive residual memory-token injection matched to bounded residual_scale * h_final_rms.
             return h + mem_tok.to(h.dtype)
 
         def _cosine_lookup_no_verifier(q: torch.Tensor, *, hidden: torch.Tensor | None = None):
@@ -578,10 +835,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             steps=int(args.steps),
             warmup_fixed_reads=int(args.warmup_fixed_reads),
             lr=float(args.lr),
+            query_lr=float(args.query_lr),
+            query_align_weight=float(args.query_align_weight),
             gate_loss_weight=float(args.gate_loss_weight),
             read_cost_nats=float(args.read_cost_nats),
             dual_prior_weight=float(args.dual_prior_weight),
-            target_rms=h_final_rms,
+            base_hidden_rms=h_final_rms,
+            learnable_residual_scale=True,
+            init_residual_scale=float(args.init_residual_scale),
+            max_residual_scale=float(args.max_residual_scale),
         )
 
         saved_path = save_memory_token_reader(mtr, out_path)
@@ -597,7 +859,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "value_dim": value_dim,
             "loaded_scopes": list(pm_runtime.loaded_scopes),
             "embedding_rms": round(float(embed_rms), 6),
-            "target_embed_rms": round(float(h_final_rms), 6),
+            "h_final_rms": round(float(h_final_rms), 6),
+            "target_embed_rms": round(float(mtr.target_embed_rms.item()), 6),
             "counterfactual_filter": cf_stats,
             "train_batches": len(batches),
             "train_summary": train_summary,

@@ -41,7 +41,8 @@ import { resolveDecisionHeadFromEnv, type ResolvedDecisionHead } from './runtime
 import { endpointFetch, normalizeEndpointBase } from './model/endpoint-fetch.js';
 import { loadPromptStates } from './model/prompt-states.js';
 import { loadProgramWeights, programWeightsPath } from './adaptation/weights/program-weights.js';
-import { createChunkyMegachunkBridgeFromEnv } from './model/chunky-megachunk-bridge.js';
+import { ChunkyMegachunkBridge, createChunkyMegachunkBridgeFromEnv } from './model/chunky-megachunk-bridge.js';
+import { createChunkyDriver, type ChunkyModelDriver } from './model/chunky-driver.js';
 import { TierEngine, type TierEngineOptions } from './calls/tiers.js';
 import { prepareFusion } from './fusion/prepare.js';
 import { parseFusionSettings, type FusionSettings } from './fusion/settings.js';
@@ -245,11 +246,32 @@ async function escalation(name: string | undefined, selected: LoadedModelConfigu
       const actor = executorIdentityForChoice(profile.choice).id;
       if (actors.has(actor)) throw new Error(`escalation profile ${JSON.stringify(name)} repeats actor ${JSON.stringify(actor)}`);
       actors.add(actor);
-      const session = createResolvedModelSession(profile.choice, fallbackEnvironment, log,
-        { ...(configuration.ensureRuntime ? { ensureRuntime: configuration.ensureRuntime } : {}),
-          ...(configuration.ensureModel ? { ensureModel: configuration.ensureModel } : {}) });
-      closers.push(() => session.close());
-      const loaded = (await runtimeModel(profile.choice, sessionDriver(session))).model!;
+      let fallbackDriver: ModelDriver;
+      if (profile.choice.kind === 'external' && profile.choice.protocol === 'chunky') {
+        const chunkyApiKey = storedApiKey(profile.choice.apiKeyEnv, fallbackEnvironment);
+        const cDriver = createChunkyDriver({
+          endpoint: profile.choice.endpoint,
+          ...(chunkyApiKey ? { apiKey: chunkyApiKey } : {}),
+          ...(profile.choice.headers ? { headers: profile.choice.headers } : {}),
+          ...(profile.choice.chunky?.kbId ? { kbId: profile.choice.chunky.kbId } : {}),
+          ...(profile.choice.chunky?.family ? { family: profile.choice.chunky.family } : {}),
+          ...(profile.choice.chunky?.defaultMaxChunks !== undefined ? { defaultMaxChunks: profile.choice.chunky.defaultMaxChunks } : {}),
+          ...(profile.choice.chunky?.jacobi !== undefined ? { jacobi: profile.choice.chunky.jacobi } : {}),
+          ...(profile.choice.chunky?.jacobiLockProb !== undefined ? { jacobiLockProb: profile.choice.chunky.jacobiLockProb } : {}),
+          ...(profile.choice.chunky?.selfCorrect !== undefined ? { selfCorrect: profile.choice.chunky.selfCorrect } : {}),
+          ...(profile.choice.chunky?.returnTensors !== undefined ? { returnTensors: profile.choice.chunky.returnTensors } : {}),
+          modelId: profile.choice.model,
+        });
+        closers.push(() => cDriver.close());
+        fallbackDriver = cDriver;
+      } else {
+        const session = createResolvedModelSession(profile.choice, fallbackEnvironment, log,
+          { ...(configuration.ensureRuntime ? { ensureRuntime: configuration.ensureRuntime } : {}),
+            ...(configuration.ensureModel ? { ensureModel: configuration.ensureModel } : {}) });
+        closers.push(() => session.close());
+        fallbackDriver = sessionDriver(session);
+      }
+      const loaded = (await runtimeModel(profile.choice, fallbackDriver)).model!;
       models[name] = typeof loaded === 'function' ? { driver: loaded, id: actor } : { ...loaded, id: actor };
       names.push(name);
       name = profile.profile.escalate;
@@ -300,15 +322,17 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
   if (release && choice.kind === 'external' && choice.managedNative) await ensureNativeServer(choice.managedNative, environment, log);
   const tuned = release ? await tunedServing(root!, program, choice, environment) : {};
   if (tuned.notice) log.write(tuned.notice + '\n');
+  const isChunkyChoice = choice.kind === 'external' && choice.protocol === 'chunky';
   const modelEndpoint = choice.kind === 'external' ? choice.endpoint : undefined;
   const modelEndpointBase = modelEndpoint ? normalizeEndpointBase(modelEndpoint) : undefined;
+  const modelApiKey = choice.kind === 'external' ? storedApiKey(choice.apiKeyEnv, environment) : undefined;
   const modelHeaders: Record<string, string> = choice.kind === 'external' ? {
     ...choice.headers,
-    ...(storedApiKey(choice.apiKeyEnv, environment) ? { authorization: 'Bearer ' + storedApiKey(choice.apiKeyEnv, environment) } : {}),
+    ...(modelApiKey ? { authorization: 'Bearer ' + modelApiKey } : {}),
   } : {};
   const compileSiteOptedOut = ['0', 'off', 'false'].includes(environment.NATLANG_COMPILE_SITE?.trim().toLowerCase() ?? '');
-  const decisionEndpoint = configuration.decisionHead?.trim() || environment.NATLANG_DECISION_HEAD_URL?.trim() || modelEndpoint;
-  const compilerEndpoint = compileSiteOptedOut ? undefined : (configuration.compileSiteUrl?.trim() || environment.NATLANG_COMPILE_SITE_URL?.trim() || modelEndpoint);
+  const decisionEndpoint = configuration.decisionHead?.trim() || environment.NATLANG_DECISION_HEAD_URL?.trim() || (isChunkyChoice ? undefined : modelEndpoint);
+  const compilerEndpoint = compileSiteOptedOut ? undefined : (configuration.compileSiteUrl?.trim() || environment.NATLANG_COMPILE_SITE_URL?.trim() || (isChunkyChoice ? undefined : modelEndpoint));
   const compilerEndpointBase = compilerEndpoint && /^https?:\/\//i.test(compilerEndpoint) ? normalizeEndpointBase(compilerEndpoint) : undefined;
   const compilerSharesModel = Boolean(compilerEndpointBase && modelEndpointBase && compilerEndpointBase === modelEndpointBase);
   const compilerHeaders = compilerSharesModel ? modelHeaders : {
@@ -354,11 +378,59 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       return items;
     };
   })();
-  const session = createResolvedModelSession(choice, environment, log, { ...(configuration.ensureRuntime ? { ensureRuntime: configuration.ensureRuntime } : {}),
-    ...(configuration.ensureModel ? { ensureModel: configuration.ensureModel } : {}),
-    ...(mergedLoraAdapters ? { loraAdapters: mergedLoraAdapters } : {}), ...(tuned.nativeStates ? { nativeStates: tuned.nativeStates } : {}),
-  });
-  const closers: (() => Promise<void>)[] = [() => session.close()];
+  const explicitChunkyBridge = configuration.runtime?.chunkyBridge;
+  const envChunkyBridge = explicitChunkyBridge
+    ? undefined
+    : createChunkyMegachunkBridgeFromEnv(
+        environment,
+        isChunkyChoice
+          ? {
+              endpoint: choice.endpoint,
+              ...(modelApiKey ? { apiKey: modelApiKey } : {}),
+              ...(choice.headers ? { headers: choice.headers } : {}),
+              ...(choice.chunky?.kbId ? { kbId: choice.chunky.kbId } : {}),
+              ...(choice.chunky?.family ? { family: choice.chunky.family } : {}),
+              ...(choice.chunky?.returnTensors !== undefined ? { returnTensors: choice.chunky.returnTensors } : {}),
+            }
+          : {},
+      );
+  const sharedChunkyBridge = explicitChunkyBridge instanceof ChunkyMegachunkBridge
+    ? explicitChunkyBridge
+    : envChunkyBridge;
+
+  let session: ManagedModelSession | undefined;
+  let chunkyDriver: ChunkyModelDriver | undefined;
+  const closers: (() => Promise<void>)[] = [];
+  if (envChunkyBridge) {
+    closers.push(() => envChunkyBridge.close());
+    log.write(`natlang: chunky subagent-to-megachunk bridge enabled (${envChunkyBridge.client.endpoint})\n`);
+  }
+  if (isChunkyChoice) {
+    const chunkyKbId = choice.chunky?.kbId ?? (environment.NATLANG_CHUNKY_KB_ID?.trim() || undefined);
+    const chunkyFamily = choice.chunky?.family ?? (environment.NATLANG_CHUNKY_FAMILY?.trim() || undefined);
+    chunkyDriver = createChunkyDriver({
+      endpoint: choice.endpoint,
+      ...(modelApiKey ? { apiKey: modelApiKey } : {}),
+      ...(choice.headers ? { headers: choice.headers } : {}),
+      ...(sharedChunkyBridge ? { bridge: sharedChunkyBridge } : {}),
+      ...(chunkyKbId ? { kbId: chunkyKbId } : {}),
+      ...(chunkyFamily ? { family: chunkyFamily } : {}),
+      ...(choice.chunky?.defaultMaxChunks !== undefined ? { defaultMaxChunks: choice.chunky.defaultMaxChunks } : {}),
+      ...(choice.chunky?.jacobi !== undefined ? { jacobi: choice.chunky.jacobi } : {}),
+      ...(choice.chunky?.jacobiLockProb !== undefined ? { jacobiLockProb: choice.chunky.jacobiLockProb } : {}),
+      ...(choice.chunky?.selfCorrect !== undefined ? { selfCorrect: choice.chunky.selfCorrect } : {}),
+      ...(choice.chunky?.returnTensors !== undefined ? { returnTensors: choice.chunky.returnTensors } : {}),
+      modelId: choice.model,
+    });
+    closers.push(() => chunkyDriver!.close());
+    log.write(`natlang: chunky native driver enabled (${choice.endpoint}, model=${choice.model})\n`);
+  } else {
+    session = createResolvedModelSession(choice, environment, log, { ...(configuration.ensureRuntime ? { ensureRuntime: configuration.ensureRuntime } : {}),
+      ...(configuration.ensureModel ? { ensureModel: configuration.ensureModel } : {}),
+      ...(mergedLoraAdapters ? { loraAdapters: mergedLoraAdapters } : {}), ...(tuned.nativeStates ? { nativeStates: tuned.nativeStates } : {}),
+    });
+    closers.push(() => session!.close());
+  }
   try {
     const expectedRelease = environment.NATLANG_EXPECTED_RELEASE_SHA256;
     if (expectedRelease) {
@@ -375,7 +447,7 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
       await checkRelease(modelEndpointBase, endpointFetch(modelEndpointBase, modelHeaders));
       if (compilerEndpointBase && compilerFetch && !compilerSharesModel) await checkRelease(compilerEndpointBase, compilerFetch);
     }
-    const rawDriver = sessionDriver(session);
+    const rawDriver: ModelDriver = chunkyDriver ?? sessionDriver(session!);
     const driver = configuration.wrapDriver ? configuration.wrapDriver(rawDriver) : rawDriver;
     const student = await runtimeModel(choice, driver);
     const publishedOnly = environment.NATLANG_PREPUBLISHED_WEIGHTS === '1';
@@ -407,7 +479,7 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
     if (decisionHeadApplies && !resolvedDecisionHead) {
       resolvedDecisionHead = await resolveDecisionHeadFromEnv(environment, {
         ...(configuration.decisionHead ? { source: configuration.decisionHead } : {}),
-        ...(modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
+        ...(!isChunkyChoice && modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
         ...(decisionFetch ? { fetchImpl: decisionFetch } : {}),
         loadLocalFile: loadLocalDecisionHead,
       });
@@ -425,7 +497,7 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
     }
     const resolvedJit = configuration.runtime?.compiler?.jit ? undefined : await resolveHttpJitConfigFromEnv(environment, {
       ...(configuration.compileSiteUrl ? { endpoint: configuration.compileSiteUrl } : {}),
-      ...(modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
+      ...(!isChunkyChoice && modelEndpoint ? { fallbackEndpoint: modelEndpoint } : {}),
       ...(configuration.compileSiteScopes ? { scopes: configuration.compileSiteScopes } : {}),
       ...(configuration.compileSiteExcludeTasks ? { excludeTasks: configuration.compileSiteExcludeTasks } : {}),
       ...(compilerFetch ? { fetchImpl: compilerFetch } : {}),
@@ -471,11 +543,6 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
         ];
         log.write(`natlang: loaded project artifacts (${parts.join(', ')}); --no-compiled runs bare\n`);
       }
-    }
-    const envChunkyBridge = configuration.runtime?.chunkyBridge ? undefined : createChunkyMegachunkBridgeFromEnv(environment);
-    if (envChunkyBridge) {
-      closers.push(() => envChunkyBridge.close());
-      log.write(`natlang: chunky subagent-to-megachunk bridge enabled (${envChunkyBridge.client.endpoint})\n`);
     }
     // Tiered execution (`calls/tiers.ts`): explicit `tiers` config or automatic `NATLANG_FAST_SERVER` fast tier.
     const tiersOptedOut = configuration.tiers === false
@@ -639,7 +706,26 @@ export async function natlangRuntime(configuration: NatlangRuntimeConfiguration 
     }
     let closed = false;
     return { runtime, driver, selection, executorIdentity, ...(program ? { program } : {}), adaptation, tuned,
-      prepare: async () => { await session.prepare(); await decision?.prepare(); }, modelStatus: () => session.status(),
+      prepare: async () => {
+        if (chunkyDriver) {
+          await chunkyDriver.client.health();
+        } else {
+          await session!.prepare();
+        }
+        await decision?.prepare();
+      },
+      modelStatus: () => (
+        session
+          ? session.status()
+          : {
+              source: 'external' as const,
+              endpoint: choice.kind === 'external' ? choice.endpoint : null,
+              model: choice.model,
+              executable: null,
+              modelPath: null,
+              running: true,
+            }
+      ),
       close: async () => {
         if (closed) return;
         closed = true;

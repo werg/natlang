@@ -22,6 +22,23 @@ export type BatchingSettings = {
   scoreEndpoint?: string | boolean;
 };
 
+export type ChunkyProfileSettings = {
+  /** Named durable Chunky KB ID attached when creating sessions or scoring decisions. */
+  kbId?: string;
+  /** Optional hierarchical KB family scope. */
+  family?: string;
+  /** Default `max_chunks` when a turn omits `max_tokens`. */
+  defaultMaxChunks?: number;
+  /** Default `jacobi` toggle (default true). */
+  jacobi?: boolean;
+  /** Default `jacobi_lock_prob` (default 0.92). */
+  jacobiLockProb?: number;
+  /** Default `self_correct` toggle. */
+  selfCorrect?: boolean;
+  /** Request `encoded_megachunk` tensors back on turns so child invocations hand off ~9 KB latents directly. */
+  returnTensors?: boolean;
+};
+
 export type ModelProfile = {
   /** Match the prompt rendering declared by the trained weights; unadapted models use full. */
   promptRendering?: import('../native/system-prompts.js').PromptRendering;
@@ -34,6 +51,10 @@ export type ModelProfile = {
   decisionModel?: string;
   /** Native discriminative decision endpoint on an externally managed server. */
   decisionProtocol?: 'systemone';
+  /** Serving wire protocol for an external endpoint (`'chunky'` uses `/v1/chunky/sessions/*` and `/v1/natlang/score`). */
+  protocol?: 'openai' | 'chunky';
+  /** Native Chunky serving settings (or `true` to select the Chunky stateful session protocol on `endpoint`). */
+  chunky?: boolean | ChunkyProfileSettings;
   endpoint?: string; chatCompletionsUrl?: string; provider?: string; model?: string; apiKeyEnv?: string;
   /** The endpoint is a native Neuralese reference server: tuned weights, native state and soft instruction/skill
    * states run through its exact native path (docs/TUNING.md). */
@@ -72,7 +93,8 @@ export type ResolvedModelChoice =
     /** The stock model served (undefined for a configured local.modelPath). */
     release?: LocalModelRelease })
   | (Common & { kind: 'external'; endpoint: string; chatCompletionsUrl?: string; model: string; apiKeyEnv: string; request?: Record<string, unknown>;
-    neuraleseServer?: true; managedNative?: NativeModelSettings })
+    neuraleseServer?: true; managedNative?: NativeModelSettings;
+    protocol?: 'chunky'; chunky?: ChunkyProfileSettings })
   | (Common & { kind: 'pi-provider'; provider: string; model: string; apiKeyEnv?: string;
     piOptions?: Record<string, unknown>; piPayload?: Record<string, unknown>;
     piMode: 'native' | 'simple'; modelOptions?: Record<string, unknown> });
@@ -93,7 +115,7 @@ function mergeRequest(defaults: Record<string, unknown>, request: Record<string,
 /** Model selectors choose the initial executor only; explicitly named roles keep their own model and framing. */
 export function namedModelEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const selected = { ...environment };
-  for (const key of ['NATLANG_PROFILE', 'NATLANG_PROVIDER', 'NATLANG_SERVER', 'NATLANG_MODEL', 'NATLANG_CONCURRENCY',
+  for (const key of ['NATLANG_PROFILE', 'NATLANG_PROVIDER', 'NATLANG_PROTOCOL', 'NATLANG_MODEL_PROTOCOL', 'NATLANG_SERVER', 'NATLANG_MODEL', 'NATLANG_CONCURRENCY',
     'NATLANG_MODEL_PATH', 'NATLANG_TEMPLATE', 'NATLANG_MODEL_CONTEXT_TOKENS', 'NATLANG_DECISION_REPLY']) delete selected[key];
   return selected;
 }
@@ -103,8 +125,18 @@ const executablePath = (value: string): string => /[/\\]/.test(value) ? resolve(
 /** Resolve explicit serving inputs before stock defaults or model identity are computed. */
 function effectiveModelProfile(profile: ModelProfile, environment: NodeJS.ProcessEnv): ModelProfile {
   const decisionReply = decisionReplySetting(profile.decisionReply, environment);
-  const selected = { ...profile, ...(decisionReply !== undefined ? { decisionReply } : {}) };
-  if (profile.provider || profile.endpoint || profile.native) return selected;
+  const envProtocol = (environment.NATLANG_PROTOCOL ?? environment.NATLANG_MODEL_PROTOCOL)?.trim().toLowerCase();
+  const protocol: ModelProfile['protocol'] = profile.protocol
+    ?? (envProtocol === 'chunky' ? 'chunky' : envProtocol === 'openai' ? 'openai' : undefined);
+  const isChunky = protocol === 'chunky' || Boolean(profile.chunky);
+  const chunkyEndpoint = !profile.endpoint && isChunky ? (environment.NATLANG_CHUNKY_URL?.trim() || undefined) : undefined;
+  const selected: ModelProfile = {
+    ...profile,
+    ...(decisionReply !== undefined ? { decisionReply } : {}),
+    ...(protocol !== undefined ? { protocol } : {}),
+    ...(chunkyEndpoint ? { endpoint: chunkyEndpoint } : {}),
+  };
+  if (selected.provider || selected.endpoint || selected.native || isChunky) return selected;
   if (profile.local !== undefined && !plainObject(profile.local)) throw new TypeError('local must be an object');
   const local = { ...profile.local };
   for (const key of ['modelPath', 'template'] as const)
@@ -143,6 +175,46 @@ export function resolveModelChoice(profile: ModelProfile, environment: NodeJS.Pr
     throw new Error('decisionModel must name an existing model profile');
   if (profile.decisionProtocol !== undefined && profile.decisionProtocol !== 'systemone')
     throw new Error('decisionProtocol must be systemone when specified');
+  if (profile.protocol !== undefined && !['openai', 'chunky'].includes(profile.protocol))
+    throw new Error('protocol must be openai or chunky when specified');
+  if (profile.chunky !== undefined && typeof profile.chunky !== 'boolean' && !plainObject(profile.chunky))
+    throw new TypeError('chunky must be a boolean or an object');
+  if (profile.protocol === 'openai' && profile.chunky)
+    throw new Error('protocol openai cannot be combined with chunky settings');
+  const isChunky = profile.protocol === 'chunky' || Boolean(profile.chunky);
+  let chunkySettings: ChunkyProfileSettings | undefined;
+  if (isChunky) {
+    if (!profile.endpoint)
+      throw new Error('a chunky profile requires an endpoint (or NATLANG_CHUNKY_URL)');
+    if (profile.provider || profile.native || profile.neuraleseServer || profile.local || profile.decisionProtocol === 'systemone' || profile.chatCompletionsUrl)
+      throw new Error('a chunky profile cannot also set provider, native, neuraleseServer, local, chatCompletionsUrl or decisionProtocol systemone');
+    if (plainObject(profile.chunky)) {
+      const cfg = profile.chunky as ChunkyProfileSettings;
+      if (cfg.kbId !== undefined && (typeof cfg.kbId !== 'string' || !cfg.kbId.trim()))
+        throw new Error('chunky.kbId must be a nonempty string');
+      if (cfg.family !== undefined && (typeof cfg.family !== 'string' || !cfg.family.trim()))
+        throw new Error('chunky.family must be a nonempty string');
+      if (cfg.defaultMaxChunks !== undefined && (!Number.isSafeInteger(cfg.defaultMaxChunks) || cfg.defaultMaxChunks < 1))
+        throw new Error('chunky.defaultMaxChunks must be an integer >= 1');
+      if (cfg.jacobi !== undefined && typeof cfg.jacobi !== 'boolean')
+        throw new Error('chunky.jacobi must be a boolean');
+      if (cfg.jacobiLockProb !== undefined && (typeof cfg.jacobiLockProb !== 'number' || !Number.isFinite(cfg.jacobiLockProb) || cfg.jacobiLockProb < 0 || cfg.jacobiLockProb > 1))
+        throw new Error('chunky.jacobiLockProb must be a number in [0, 1]');
+      if (cfg.selfCorrect !== undefined && typeof cfg.selfCorrect !== 'boolean')
+        throw new Error('chunky.selfCorrect must be a boolean');
+      if (cfg.returnTensors !== undefined && typeof cfg.returnTensors !== 'boolean')
+        throw new Error('chunky.returnTensors must be a boolean');
+      chunkySettings = {
+        ...(cfg.kbId ? { kbId: cfg.kbId.trim() } : {}),
+        ...(cfg.family ? { family: cfg.family.trim() } : {}),
+        ...(cfg.defaultMaxChunks !== undefined ? { defaultMaxChunks: cfg.defaultMaxChunks } : {}),
+        ...(cfg.jacobi !== undefined ? { jacobi: cfg.jacobi } : {}),
+        ...(cfg.jacobiLockProb !== undefined ? { jacobiLockProb: cfg.jacobiLockProb } : {}),
+        ...(cfg.selfCorrect !== undefined ? { selfCorrect: cfg.selfCorrect } : {}),
+        ...(cfg.returnTensors !== undefined ? { returnTensors: cfg.returnTensors } : {}),
+      };
+    }
+  }
   if (profile.decisionProtocol === 'systemone') {
     if (!profile.endpoint || !profile.model || profile.provider || profile.native || profile.neuraleseServer || profile.local)
       throw new Error('decisionProtocol systemone requires an external endpoint and explicit decision model ID');
@@ -238,8 +310,9 @@ export function resolveModelChoice(profile: ModelProfile, environment: NodeJS.Pr
     apiKeyEnv: profile.apiKeyEnv ?? 'NATLANG_API_KEY', request: profile.request, neuraleseServer: true, managedNative: profile.native };
   if (profile.endpoint) return { ...common, kind: 'external', endpoint: profile.endpoint,
     ...(profile.chatCompletionsUrl ? { chatCompletionsUrl: profile.chatCompletionsUrl } : {}),
-    model: profile.model ?? DEFAULT_LOCAL_MODEL.id, apiKeyEnv: profile.apiKeyEnv ?? 'NATLANG_API_KEY',
-    request: profile.request, ...(profile.neuraleseServer ? { neuraleseServer: true as const } : {}) };
+    model: profile.model ?? (isChunky ? 'chunky' : DEFAULT_LOCAL_MODEL.id), apiKeyEnv: profile.apiKeyEnv ?? 'NATLANG_API_KEY',
+    request: profile.request, ...(profile.neuraleseServer ? { neuraleseServer: true as const } : {}),
+    ...(isChunky ? { protocol: 'chunky' as const, ...(chunkySettings && Object.keys(chunkySettings).length ? { chunky: chunkySettings } : {}) } : {}) };
   if (profile.model) throw new Error('a configured model ID needs an endpoint; omit both to use the managed local default');
   // A stock model's own serving settings (greedy decoding, template arguments) apply when the profile runs it; the
   // profile's request overrides them, field by field inside object fields such as chat_template_kwargs.
@@ -279,9 +352,14 @@ export function loadModelConfiguration(name?: string, overrides: ModelSelectionO
   const configured = declared?.profile ?? config.profiles?.[selected] ?? {};
   const provider = overrides.provider ?? environment.NATLANG_PROVIDER;
   const endpoint = environment.NATLANG_SERVER;
+  const envProtocol = (environment.NATLANG_PROTOCOL ?? environment.NATLANG_MODEL_PROTOCOL)?.trim().toLowerCase();
+  const wantsChunkyProfile = !provider && (
+    envProtocol === 'chunky'
+    || (selected === 'chunky' && !hasConfiguredProfile && Boolean(endpoint || environment.NATLANG_CHUNKY_URL?.trim()))
+  );
   const forceLocal = Boolean(environment.NATLANG_LOCAL && !['0', 'false', 'off'].includes(environment.NATLANG_LOCAL.trim().toLowerCase()));
   const hasExplicitSelector = Boolean(
-    hasConfiguredProfile || Object.keys(configured).length > 0 || name || program ||
+    hasConfiguredProfile || Object.keys(configured).length > 0 || name || program || wantsChunkyProfile ||
     provider || endpoint || overrides.model || environment.NATLANG_PROFILE || environment.NATLANG_MODEL ||
     environment.NATLANG_MODEL_PATH || environment.NATLANG_TEMPLATE || environment.NATLANG_MODEL_CONTEXT_TOKENS || forceLocal,
   );
@@ -290,11 +368,22 @@ export function loadModelConfiguration(name?: string, overrides: ModelSelectionO
     ? { endpoint: autoDetected.baseUrl, model: autoDetected.model, ...(autoDetected.apiKeyEnv ? { apiKeyEnv: autoDetected.apiKeyEnv } : {}) }
     : { provider: autoDetected.provider, model: autoDetected.model, ...(autoDetected.apiKeyEnv ? { apiKeyEnv: autoDetected.apiKeyEnv } : {}) };
   const profile: ModelProfile = effectiveModelProfile({ ...configured, ...autoProfile,
+    ...(wantsChunkyProfile ? {
+      protocol: 'chunky' as const,
+      ...(endpoint || environment.NATLANG_CHUNKY_URL?.trim()
+        ? { endpoint: endpoint ?? environment.NATLANG_CHUNKY_URL?.trim() ?? configured.endpoint }
+        : {}),
+      provider: undefined,
+      native: undefined,
+      local: undefined,
+    } : {}),
     ...(provider ? {
       provider,
       ...(configured.provider !== provider ? { model: undefined } : {}),
       endpoint: undefined,
       chatCompletionsUrl: undefined,
+      protocol: undefined,
+      chunky: undefined,
       local: undefined,
       request: undefined,
       native: undefined,
@@ -354,6 +443,9 @@ export function executorIdentityForChoice(choice: ResolvedModelChoice): import('
   if (Object.keys(behaviorHeaders).length) configuration.headersHash = fingerprint(behaviorHeaders, 'natlang.model-headers/v1');
   if (choice.kind === 'external') {
     const url = new URL(choice.endpoint); configuration.endpoint = url.origin + url.pathname;
+  }
+  if (choice.kind === 'external' && choice.protocol === 'chunky') {
+    return { id: 'chunky:' + choice.model, configuration };
   }
   return { id: choice.kind + ':' + ('provider' in choice ? choice.provider + ':' : '') + choice.model, configuration };
 }

@@ -455,10 +455,19 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
       // - llama.cpp / wllama (`options.sharedBasis` or `options.loraIndex`) receive entries carrying `shared_basis_cores`
       //   in `x_natlang_adapters`, while plain static GGUF LoRAs map through `loraIndex` into per-request `lora` scales.
       const rawNatlang = (request as {
-        natlang?: { shared_basis_cores?: unknown; position_memory?: unknown; positionMemory?: unknown };
+        natlang?: {
+          shared_basis_cores?: unknown;
+          position_memory?: unknown;
+          positionMemory?: unknown;
+          position_memory_scope?: unknown;
+          positionMemoryScope?: unknown;
+        };
         position_memory?: unknown;
         positionMemory?: unknown;
         x_natlang_position_memory?: unknown;
+        position_memory_scope?: unknown;
+        positionMemoryScope?: unknown;
+        x_natlang_position_memory_scope?: unknown;
       });
       const natlangCores = Array.isArray(rawNatlang.natlang?.shared_basis_cores)
         ? rawNatlang.natlang.shared_basis_cores.filter((p): p is string => typeof p === 'string' && p.length > 0)
@@ -527,6 +536,19 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
                 ? rawNatlang.natlang.positionMemory
                 : undefined;
       if (positionMemory !== undefined) wireRequest.x_natlang_position_memory = positionMemory;
+      const rawPmScope = rawNatlang.x_natlang_position_memory_scope
+        ?? rawNatlang.position_memory_scope
+        ?? rawNatlang.positionMemoryScope
+        ?? rawNatlang.natlang?.position_memory_scope
+        ?? rawNatlang.natlang?.positionMemoryScope;
+      if (typeof rawPmScope === 'string' && rawPmScope.trim().length > 0) {
+        wireRequest.x_natlang_position_memory_scope = rawPmScope.trim();
+      } else if (Array.isArray(rawPmScope)) {
+        const scopes = rawPmScope
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map(s => s.trim());
+        if (scopes.length > 0) wireRequest.x_natlang_position_memory_scope = scopes;
+      }
       if (request.guidance) wireRequest.guidance = request.guidance;
       // A call rendered without reasoning (a learned operator's): the template switch, merged into the profile's own.
       if (request.thinking === false && options.adapters)

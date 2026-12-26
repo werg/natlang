@@ -50,7 +50,10 @@ export function resolveWorkspacePath(
   const candidate = isAbsolute(relPath) ? resolve(relPath) : resolve(rootReal, relPath);
   const rel = relative(rootReal, candidate);
   if (isEscapingRel(rel)) {
-    throw new EnvironmentSecurityError('PATH_ESCAPE', `Path "${relPath}" escapes workspace root.`);
+    const guidance = /^\/(?:var\/)?tmp(?:\/|$)/.test(relPath)
+      ? ' Use a workspace-relative path such as ".scratch/..." or read workspace files directly via await read("context.txt").'
+      : ' Use a workspace-relative path such as ".scratch/..." or read workspace files directly via await read("context.txt").';
+    throw new EnvironmentSecurityError('PATH_ESCAPE', `Path "${relPath}" escapes workspace root.${guidance}`);
   }
 
   // Verify both existing ancestors and any dangling symlinks stay strictly inside rootReal
@@ -136,9 +139,230 @@ const HOST_VERIFIER_OR_HOLDOUT_PATTERNS: readonly RegExp[] = [
   /(?:^|[\s"'=:(])\/(?:[^\s"'`]*\/)?(?:verifier|verifiers|heldout|held_out|holdout|test_fixtures|ground_truth|answer_key|answers|exclusions\.json)(?:\/|\.|\s|["'`)]|$)/i,
 ];
 
-function extractAbsolutePaths(command: string): string[] {
-  const matches = command.match(/(?:^|[\s"'=:(])(\/[^\s"'`;|&<>)]+)/g) ?? [];
-  return matches.map((m) => m.replace(/^[\s"'=:(]+/, '').trim()).filter(Boolean);
+type ShellToken = {
+  raw: string;
+  unquoted: string;
+  quoted: boolean;
+};
+
+const DELIMITER_FLAGS = new Set(['-F', '-d', '--delimiter', '--field-separator']);
+const SED_EXPR_FLAGS = new Set(['-e', '--expression']);
+const SED_FILE_FLAGS = new Set(['-f', '--file']);
+const AWK_COMMANDS = new Set(['awk', 'gawk', 'mawk', 'nawk']);
+
+/** Split a shell command into pipeline/statement segments respecting quotes and escapes. */
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let escape = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (escape) {
+      cur += ch;
+      escape = false;
+      continue;
+    }
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '\\') {
+      cur += ch;
+      escape = true;
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      cur += ch;
+      quote = ch;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '&' || ch === '\n') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      if ((ch === '|' || ch === '&') && command[i + 1] === ch) i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+/** Tokenize one simple shell command into argument tokens while preserving quote metadata. */
+function tokenizeShellSegment(segment: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let raw = '';
+  let unquoted = '';
+  let quoted = false;
+  let quote: '"' | "'" | null = null;
+  let escape = false;
+  const flush = () => {
+    if (raw.length > 0) {
+      tokens.push({ raw, unquoted, quoted });
+      raw = '';
+      unquoted = '';
+      quoted = false;
+    }
+  };
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (escape) {
+      raw += ch;
+      unquoted += ch;
+      escape = false;
+      continue;
+    }
+    if (quote === "'") {
+      raw += ch;
+      if (ch === "'") quote = null;
+      else unquoted += ch;
+      continue;
+    }
+    if (ch === '\\') {
+      raw += ch;
+      escape = true;
+      continue;
+    }
+    if (quote === '"') {
+      raw += ch;
+      if (ch === '"') quote = null;
+      else unquoted += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      raw += ch;
+      quote = ch;
+      quoted = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    raw += ch;
+    unquoted += ch;
+  }
+  flush();
+  return tokens;
+}
+
+/** Remove `sed` substitution/transliteration expressions (`s/.../.../`, `y/.../.../`) whose `/` delimiters are not paths. */
+function stripSedSubstitutionDelimiters(expr: string): string {
+  // Strip common slash-delimited `s/pattern/replacement/flags` and `y/src/dst/` clauses, plus `/regex/` addresses.
+  return expr
+    .replace(/(?:^|[;\s{}!])(?:\d+(?:,\d+)?|\/(?:\\.|[^/])*\/)?\s*[sy]\/(?:\\.|[^/])*\/(?:\\.|[^/])*\/[a-zA-Z0-9]*/g, ' ')
+    .replace(/(?:^|[;\s{}!])\/(?:\\.|[^/])+\//g, ' ');
+}
+
+/** Extract real multi-segment absolute paths from an expression or compound token (ignoring bare `/` or `//` and URLs). */
+function extractMultiSegmentAbsPaths(text: string): string[] {
+  const withoutUrls = text.replace(/[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'`;|&<>)]*/g, ' ');
+  const matches = withoutUrls.match(/(?:^|[\s"'=:(<>])(\/+[^\s"'`;|&<>)\/]+(?:\/[^\s"'`;|&<>)]*)*)/g) ?? [];
+  return matches
+    .map((m) => m.replace(/^[\s"'=:(<>]+/, '').trim())
+    .filter((p) => p.length > 1 && !/^\/+$/.test(p));
+}
+
+export function extractAbsolutePaths(command: string): string[] {
+  const out: string[] = [];
+  for (const segment of splitShellSegments(command)) {
+    const tokens = tokenizeShellSegment(segment);
+    if (!tokens.length) continue;
+
+    // Identify the command verb (skipping leading VAR=val env assignments).
+    let cmdIdx = 0;
+    while (cmdIdx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[cmdIdx]!.unquoted)) {
+      const assignVal = tokens[cmdIdx]!.unquoted.slice(tokens[cmdIdx]!.unquoted.indexOf('=') + 1);
+      if (/^\/+$/.test(assignVal)) out.push('/');
+      else out.push(...extractMultiSegmentAbsPaths(assignVal));
+      cmdIdx++;
+    }
+    const cmdName = cmdIdx < tokens.length ? tokens[cmdIdx]!.unquoted.replace(/^.*\//, '') : '';
+    const isSed = cmdName === 'sed' || cmdName === 'gsed';
+    const isAwk = AWK_COMMANDS.has(cmdName);
+    let sedSawScriptFlag = false;
+    let sedConsumedPositionalScript = false;
+    let awkSawFileFlag = false;
+    let awkConsumedPositionalScript = false;
+
+    for (let i = cmdIdx; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      const prev = i > cmdIdx ? tokens[i - 1]!.unquoted : '';
+      const val = tok.unquoted;
+
+      if (i === cmdIdx) {
+        if (val.startsWith('/')) out.push(...extractMultiSegmentAbsPaths(val));
+        continue;
+      }
+
+      if (isSed) {
+        if (SED_EXPR_FLAGS.has(val) || SED_FILE_FLAGS.has(val)) {
+          sedSawScriptFlag = true;
+          continue;
+        }
+        if (SED_EXPR_FLAGS.has(prev)) {
+          out.push(...extractMultiSegmentAbsPaths(stripSedSubstitutionDelimiters(val)));
+          continue;
+        }
+        if (
+          !sedSawScriptFlag &&
+          !sedConsumedPositionalScript &&
+          !val.startsWith('-')
+        ) {
+          sedConsumedPositionalScript = true;
+          out.push(...extractMultiSegmentAbsPaths(stripSedSubstitutionDelimiters(val)));
+          continue;
+        }
+      }
+
+      if (isAwk) {
+        if (val === '-f' || val === '--file') {
+          awkSawFileFlag = true;
+          continue;
+        }
+        if (
+          !awkSawFileFlag &&
+          !awkConsumedPositionalScript &&
+          !val.startsWith('-') &&
+          !DELIMITER_FLAGS.has(prev) &&
+          prev !== '-v'
+        ) {
+          awkConsumedPositionalScript = true;
+          // Inside an awk script, only quoted string literals with real path segments can reference host files.
+          for (const lit of val.matchAll(/"([^"]*)"|'([^']*)'/g)) {
+            const inner = lit[1] ?? lit[2] ?? '';
+            out.push(...extractMultiSegmentAbsPaths(inner));
+          }
+          continue;
+        }
+      }
+
+      // Skip delimiter characters (e.g. `awk -F /`, `cut -d /`, `tr / _`).
+      if (/^\/+$/.test(val)) {
+        if (DELIMITER_FLAGS.has(prev) || cmdName === 'tr') continue;
+        out.push('/');
+        continue;
+      }
+
+      // Handle `--flag=/` or `KEY=/`
+      if (/^[^/\s]+=\/+$/.test(val)) {
+        const flagName = val.slice(0, val.indexOf('='));
+        if (!DELIMITER_FLAGS.has(flagName)) out.push('/');
+        continue;
+      }
+
+      // Normal argument token: extract any real multi-segment absolute paths (skipping URLs and bare `//`).
+      out.push(...extractMultiSegmentAbsPaths(val));
+    }
+  }
+  return out;
 }
 
 function isWithinDirectory(targetPath: string, rootDir: string): boolean {

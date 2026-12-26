@@ -482,8 +482,17 @@ def test_uncertainty_gated_reader_firing_rms_matching_caps_and_rl_trigger() -> N
     assert state.consecutive_reads == 1 and state.total_reads == 1
 
     # 3. <memory> RL trigger token fires even on a confident hidden state!
+    #    On a KB miss, read budget is NOT burned; align entry 1 to h_confident to verify real hits increment caps.
+    out_tok_miss = reader(h_confident, _lookup, state=state, token_id=99, embedding_weight=embed_weight)
+    assert bool(out_tok_miss["triggered"].item()) is True
+    assert bool(out_tok_miss["hit_mask"].item()) is False
+    assert state.consecutive_reads == 1 and state.total_reads == 1
+
+    with torch.no_grad():
+        bank_keys[1] = reader.encode_query(h_confident)[0]
     out_tok = reader(h_confident, _lookup, state=state, token_id=99, embedding_weight=embed_weight)
     assert bool(out_tok["triggered"].item()) is True
+    assert bool(out_tok["hit_mask"].item()) is True
     assert state.consecutive_reads == 2 and state.total_reads == 2
 
     # 4. Consecutive read cap (3) blocks the 4th consecutive read until a text token resets it.
@@ -779,22 +788,52 @@ def test_position_memory_runtime_posmem_v5_compat_and_memory_token_reader_activa
             mem_rms = mem_tok.pow(2).mean(dim=-1).sqrt().item()
             assert mem_rms == pytest.approx(expected_emb_rms, rel=1e-4)
 
-            # Live mid-generation post-final_norm additive residual memory-token reads (exact 4-engine parity)!
+            # Live mid-generation post-final_norm additive residual memory-token reads (exact 4-engine parity):
+            # default burst_per_token=False performs at most 1 read per decode token and tracks consecutive_reads
+            # across tokens (matching SGLang & llama.cpp); explicit burst_per_token=True opts into multi-read bursts.
             state.reset()
-            h_after, cache_after, n_reads = rt_fwem.step_with_memory_reads(
+            h_after1, cache_after, n_reads1 = rt_fwem.step_with_memory_reads(
                 engine.shared_model,
                 prefill["h_final"][:, -1:, :],
                 prefill["cache"],
                 state=state,
             )
-            assert n_reads == 2  # bounded by max_consecutive_reads=2
+            assert n_reads1 == 1
+            assert state.consecutive_reads == 1 and state.total_reads == 1
+            h_after2, _, n_reads2 = rt_fwem.step_with_memory_reads(
+                engine.shared_model,
+                prefill["h_final"][:, -1:, :],
+                prefill["cache"],
+                state=state,
+            )
+            assert n_reads2 == 1
+            assert state.consecutive_reads == 2 and state.total_reads == 2
+            # 3rd consecutive decode token hits max_consecutive_reads=2 cap -> 0 reads and resets consecutive_reads
+            h_after3, _, n_reads3 = rt_fwem.step_with_memory_reads(
+                engine.shared_model,
+                prefill["h_final"][:, -1:, :],
+                prefill["cache"],
+                state=state,
+            )
+            assert n_reads3 == 0 and state.consecutive_reads == 0 and state.total_reads == 2
             assert cache_after.lengths[0] == ids.shape[1]  # post-final_norm additive residual does not pollute KV cache
-            assert torch.isfinite(h_after).all()
-            assert not torch.equal(h_after, prefill["h_final"][:, -1:, :])
+            assert torch.isfinite(h_after2).all()
+            assert not torch.equal(h_after1, prefill["h_final"][:, -1:, :])
 
             health_fwem = rt_fwem.health_payload()
             assert health_fwem["memory_token_reader_active"] is True
-            assert health_fwem["memory_token_reads"] == 3  # 1 direct + 2 in burst
+            assert health_fwem["memory_token_reads"] == 3  # 1 direct + 2 decode-step reads
+
+            # Explicit burst_per_token=True still runs multi-read burst up to max_consecutive_reads=2.
+            state.reset()
+            _, _, n_burst = rt_fwem.step_with_memory_reads(
+                engine.shared_model,
+                prefill["h_final"][:, -1:, :],
+                prefill["cache"],
+                state=state,
+                burst_per_token=True,
+            )
+            assert n_burst == 2
         finally:
             rt_fwem.close()
 

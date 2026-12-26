@@ -11,7 +11,7 @@ export { createManagedModelSession, createResolvedModelSession, localModelPrereq
 export type { LocalModelRelease } from './local-server.js';
 export { loadModelConfiguration, resolveModelChoice } from './config.js';
 export type { ManagedModelSession, ManagedModelStatus, ManagedModelRuntimeOptions } from './local-server.js';
-export type { ModelProfile, ResolvedModelChoice, LoadedModelConfiguration, ModelSelectionOverrides } from './config.js';
+export type { ModelProfile, ChunkyProfileSettings, ResolvedModelChoice, LoadedModelConfiguration, ModelSelectionOverrides } from './config.js';
 export { LLAMA_RUNTIME_RELEASE, defaultNatlangRuntimeDirectory, discoverLlamaRuntime,
   inspectLlamaServer, installManagedLlamaRuntime, buildForkLlamaRuntime, isCompatibleLlamaVersion,
   describeLlamaRuntime } from './llama-runtime.js';
@@ -44,16 +44,30 @@ export type {
   ChunkyHealthResponse,
   ChunkyCreateSessionOptions,
   ChunkyCreateSessionResponse,
+  ChunkyForkSessionOptions,
   ChunkyForkSessionResponse,
   ChunkyDeleteSessionResponse,
   EncodedMegachunk,
+  PrefillMegachunkCommonOptions,
   PrefillMegachunkTraceRequest,
   PrefillMegachunkEncodedRequest,
   PrefillMegachunkRequest,
   PrefillMegachunkResponse,
+  ChunkyToolResponseItem,
   ChunkyGenerateRequest,
   ChunkyGenerateResponse,
+  ChunkyKbTelemetry,
+  ChunkyKbQueryRequest,
+  ChunkyKbQueryHit,
+  ChunkyKbQueryResponse,
+  ChunkyKbPromoteRequest,
+  ChunkyKbPromoteResponse,
+  ChunkyKbCalibrateRequest,
+  ChunkyKbCalibrateResponse,
+  ChunkyScoreOptionsRequest,
+  ChunkyScoreOptionsResponse,
   ChunkyKbDocumentInput,
+  ChunkyKbAttachOptions,
   ChunkyKbAttachResponse,
   ChunkyAdaptLocalRequest,
   ChunkyAdaptLocalResponse,
@@ -63,4 +77,11 @@ export type {
   FormatSubagentTraceOptions,
 } from './chunky-client.js';
 export { ChunkyMegachunkBridge, createChunkyMegachunkBridgeFromEnv } from './chunky-megachunk-bridge.js';
-export type { ChunkyMegachunkBridgeOptions, ChunkyMegachunkBridgeEnvOverrides } from './chunky-megachunk-bridge.js';
+export type {
+  ChunkyKbStartContext,
+  ChunkyInvocationEndMeta,
+  ChunkyMegachunkBridgeOptions,
+  ChunkyMegachunkBridgeEnvOverrides,
+} from './chunky-megachunk-bridge.js';
+export { createChunkyDriver } from './chunky-driver.js';
+export type { ChunkyDriverOptions, ChunkyModelDriver } from './chunky-driver.js';

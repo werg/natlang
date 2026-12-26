@@ -656,8 +656,9 @@ class PositionMemoryRuntime:
             force_read=force_read,
         )
         triggered = bool(out["triggered"].any().item())
+        hit = bool(out["hit_mask"].any().item())
         score = float(out["gate_score"].detach().float().mean().item())
-        if not triggered:
+        if not triggered or not hit:
             return False, None, score
         with self._lock:
             self._total_memory_token_reads += 1
@@ -674,23 +675,28 @@ class PositionMemoryRuntime:
         max_reads: int | None = None,
         force_read: bool = False,
         scope: str | Sequence[str] | None = None,
+        burst_per_token: bool = False,
     ) -> tuple[torch.Tensor, Any, int]:
         """Perform mid-generation post-``final_norm`` additive residual memory-token reads before ``lm_head``.
 
         Aligned across all 4 engines (Python native, SGLang, llama.cpp, and ``train_fwem_memory_token_reader.py``):
-        adds each triggered RMS-matched continuous memory token directly to ``h_final`` (``h_final + mem_tok``)
-        without mutating the KV cache via a mismatched layer-0 ``native_step`` call. Resets ``consecutive_reads``
-        via ``state.record_text_token()`` on non-read decode steps.
+        defaults to at most 1 read per decode step (``burst_per_token=False``), tracking ``consecutive_reads``
+        across decode tokens and only burning budget when ``hit_mask`` is True. Pass ``burst_per_token=True``
+        to opt into multi-read bursts within a single token. Resets ``consecutive_reads`` via
+        ``state.record_text_token()`` on non-read decode steps.
         """
         if self.memory_token_reader is None:
             return hidden_last, cache, 0
 
         session = state if state is not None else MemoryReadSessionState()
-        limit = (
-            min(int(max_reads), self.memory_token_reader.max_consecutive_reads)
-            if max_reads is not None
-            else self.memory_token_reader.max_consecutive_reads
-        )
+        if burst_per_token:
+            limit = (
+                min(int(max_reads), self.memory_token_reader.max_consecutive_reads)
+                if max_reads is not None
+                else self.memory_token_reader.max_consecutive_reads
+            )
+        else:
+            limit = 0 if (max_reads is not None and int(max_reads) <= 0) else 1
         h_curr = hidden_last
         reads = 0
         for step_idx in range(limit):

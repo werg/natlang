@@ -1370,6 +1370,7 @@ def build_kb_only_rl_command(
     query_lr: float = 1e-4,
     query_projector: Path | None = None,
     held_manifest: Path | None = None,
+    held_manifests: Sequence[Path] | None = None,
 ) -> list[str]:
     cmd = [
         sys.executable,
@@ -1391,8 +1392,13 @@ def build_kb_only_rl_command(
     ]
     if query_projector is not None:
         cmd.extend(["--query-projector", str(query_projector)])
-    if held_manifest is not None:
-        cmd.extend(["--held-manifest", str(held_manifest)])
+    all_manifests: list[Path] = []
+    if held_manifests:
+        all_manifests.extend(Path(m) for m in held_manifests)
+    if held_manifest is not None and Path(held_manifest) not in all_manifests:
+        all_manifests.append(Path(held_manifest))
+    for hm in all_manifests:
+        cmd.extend(["--held-manifest", str(hm)])
     return cmd
 
 
@@ -1409,6 +1415,7 @@ def build_inkling_steering_command(
     codebook_size: int = 16,
     min_bank_gain: float = 0.02,
     held_manifest: Path | None = None,
+    held_manifests: Sequence[Path] | None = None,
     writer_warmstart: Path | None = None,
     pplx_revision: str | None = None,
 ) -> list[str]:
@@ -1439,8 +1446,13 @@ def build_inkling_steering_command(
         "--min-bank-gain",
         str(float(min_bank_gain)),
     ]
-    if held_manifest is not None:
-        cmd.extend(["--held-manifest", str(held_manifest)])
+    all_manifests: list[Path] = []
+    if held_manifests:
+        all_manifests.extend(Path(m) for m in held_manifests)
+    if held_manifest is not None and Path(held_manifest) not in all_manifests:
+        all_manifests.append(Path(held_manifest))
+    for hm in all_manifests:
+        cmd.extend(["--held-manifest", str(hm)])
     if writer_warmstart is not None:
         cmd.extend(["--writer-warmstart", str(writer_warmstart)])
     if pplx_revision:
@@ -1577,6 +1589,8 @@ def build_seesaw_plan(
                 out_path=synth_roll,
                 manifests=manifests or None,
                 extra_exclusions=extra_excls or None,
+                warmstart_dir=getattr(args, "hkb_warmstart_dir", None),
+                writer_checkpoint=getattr(args, "hkb_writer_checkpoint", None),
             )
             synthesized["variational_rollouts"] = roll_summary
             if synth_roll.is_file() and roll_summary.get("rows", 0) > 0:
@@ -1643,7 +1657,7 @@ def build_seesaw_plan(
     else:
         plan["skipped_phases"].append({"phase": "A2_fwem_memory_token_reader", "reason": "opted_out"})
 
-    held_manifest = Path(args.manifest[0]).resolve() if getattr(args, "manifest", None) else None
+    held_manifests = [Path(m).resolve() for m in (getattr(args, "manifest", None) or ())]
 
     if not bool(getattr(args, "no_kb_rl", False)):
         kb_ov = discovered["kb_overlay"]
@@ -1654,7 +1668,7 @@ def build_seesaw_plan(
                 rollouts_path=var_roll,
                 out_summary=work_dir / "kb_only_rl_summary.json",
                 query_projector=discovered["query_projector"],
-                held_manifest=held_manifest,
+                held_manifests=held_manifests or None,
             )
             plan["commands"].append({"phase": "B_variational_kb_rl", "cmd": kb_rl_cmd})
         else:
@@ -1688,7 +1702,7 @@ def build_seesaw_plan(
                 num_slots=getattr(args, "steering_num_slots", 4),
                 codebook_size=getattr(args, "steering_codebook_size", 16),
                 min_bank_gain=getattr(args, "steering_min_bank_gain", 0.02),
-                held_manifest=held_manifest,
+                held_manifests=held_manifests or None,
                 writer_warmstart=getattr(args, "steering_writer_warmstart", None),
                 pplx_revision=getattr(args, "steering_pplx_revision", None),
             )
@@ -1721,6 +1735,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--manifest", action="append", default=[])
     ap.add_argument("--exclusions", action="append", default=[])
     ap.add_argument("--kb-overlay", type=Path, default=None, help="Optional ScopedExperienceKB SQLite for Phase B KB-only RL (auto-discovered from --domain-dir if omitted)")
+    ap.add_argument("--hkb-writer-checkpoint", type=Path, default=None, help="Optional Position-Memory / HKB writer checkpoint dir matching --kb-overlay key space")
+    ap.add_argument("--hkb-warmstart-dir", type=Path, default=None, help="Optional PPLX warmstart dir (writer_H.pt/query_Q.pt) matching --kb-overlay key space")
     ap.add_argument("--variational-rollouts", type=Path, default=None, help="Optional variational rollouts JSONL for Phase B KB-only RL (auto-discovered from --work-dir or --domain-dir if omitted)")
     ap.add_argument("--no-kb-rl", action="store_true", help="Opt out of Phase B Variational KB-Only RL")
     ap.add_argument("--inkling-steering-traces", action="append", type=Path, default=[], help="Optional KB-encoding trace JSONL(s) for Phase C Tinker->LFM3 KB Steering Encoder (repeatable)")

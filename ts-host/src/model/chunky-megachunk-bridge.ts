@@ -29,6 +29,8 @@ export type ChunkyKbStartContext = {
   hits: readonly ChunkyKbQueryHit[];
   telemetry: ChunkyKbQueryResponse['telemetry'];
   contextText: string;
+  /** True when at least one hit supplied resolved text/snippet content (safe to inject into non-Chunky LLM prompts). */
+  hasTextSnippets: boolean;
 };
 
 export type ChunkyInvocationEndMeta = {
@@ -60,7 +62,9 @@ export type ChunkyMegachunkBridgeOptions = (
   queryKbOnStart?: boolean;
   /** Top-K hits requested from `queryKb` on invocation start (default 6). */
   kbQueryTopK?: number;
-  /** Promote verified session-local KB records into durable Chunky bank before `deleteSession` (default true). */
+  /** Allow injecting metadata-only KB hit IDs (`[record=...]`) when no resolved text snippets are present (default false). */
+  injectMetadataOnlyKbHits?: boolean;
+  /** Promote explicitly verified session-local KB records into durable Chunky bank before `deleteSession` (default false). */
   promoteOnVerified?: boolean;
   /** Optional target durable KB ID for `promoteKb` (defaults to `kbId`). */
   promoteTargetKbId?: string;
@@ -119,10 +123,32 @@ function parseBoolEnv(raw: string | undefined): boolean | undefined {
   return undefined;
 }
 
-function formatKbHitsForContext(hits: readonly ChunkyKbQueryHit[]): string {
-  if (!hits.length) return '';
+function formatKbHitsForContext(
+  hits: readonly ChunkyKbQueryHit[],
+  options: { includeMetadataOnly?: boolean } = {},
+): { contextText: string; hasTextSnippets: boolean } {
+  if (!hits.length) return { contextText: '', hasTextSnippets: false };
   const admitted = hits.filter(h => h.admitted);
   const chosen = admitted.length > 0 ? admitted : hits.slice(0, 4);
+  const withText = chosen
+    .map(h => ({ hit: h, snippet: (h.text ?? h.snippet ?? '').trim() }))
+    .filter(item => item.snippet.length > 0);
+  if (withText.length > 0) {
+    const lines = withText.map(({ hit: h, snippet }, i) => {
+      const src = h.source_id ? ` source=${h.source_id}` : '';
+      const task = h.task_id ? ` task=${h.task_id}` : '';
+      const grp = h.group_id ? ` group=${h.group_id}` : '';
+      const flag = h.admitted ? 'admitted' : 'candidate';
+      return `${i + 1}. [${flag} score=${h.score.toFixed(3)}${src}${task}${grp}]: ${snippet}`;
+    });
+    return {
+      contextText: `[Chunky Differentiable KB Hits]\n${lines.join('\n')}`,
+      hasTextSnippets: true,
+    };
+  }
+  if (!options.includeMetadataOnly) {
+    return { contextText: '', hasTextSnippets: false };
+  }
   const lines = chosen.map((h, i) => {
     const src = h.source_id ? ` source=${h.source_id}` : '';
     const task = h.task_id ? ` task=${h.task_id}` : '';
@@ -130,7 +156,10 @@ function formatKbHitsForContext(hits: readonly ChunkyKbQueryHit[]): string {
     const flag = h.admitted ? 'admitted' : 'candidate';
     return `${i + 1}. [record=${h.record_id} n=${h.ngram_order} score=${h.score.toFixed(3)} ${flag}${src}${task}${grp}]`;
   });
-  return `[Chunky Differentiable KB Hits]\n${lines.join('\n')}`;
+  return {
+    contextText: `[Chunky Differentiable KB Hits]\n${lines.join('\n')}`,
+    hasTextSnippets: false,
+  };
 }
 
 /**
@@ -150,6 +179,7 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
   private readonly forkChildSessions: boolean;
   private readonly queryKbOnStart: boolean;
   private readonly kbQueryTopK: number;
+  private readonly injectMetadataOnlyKbHits: boolean;
   private readonly promoteOnVerified: boolean;
   private readonly promoteTargetKbId?: string;
   private readonly promotePersistPath?: string;
@@ -171,8 +201,14 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
   private readonly ownedSessions = new Set<string>();
   /** Invocations whose Chunky session received session-local KB writes. */
   private readonly sessionsWithKbWrites = new Set<string>();
+  /** Invocations whose Chunky session was initialized with a systemPrompt at creation time. */
+  private readonly sessionsWithSystemPrompt = new Set<string>();
+  /** Invocations explicitly marked verified by a verifier/caller prior to teardown. */
+  private readonly verifiedInvocations = new Set<string>();
   /** Live Chunky KB query results surfaced on invocation start. */
   private readonly invocationKbContexts = new Map<string, ChunkyKbStartContext>();
+  /** Subscribers notified when an invocation ends (e.g. `ChunkyModelDriver` watermark pruning). */
+  private readonly endListeners = new Set<(callId: string) => void>();
 
   constructor(options: ChunkyMegachunkBridgeOptions) {
     this.client = options.client ?? new ChunkySessionClient({
@@ -191,7 +227,8 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     this.forkChildSessions = options.forkChildSessions !== false;
     this.queryKbOnStart = options.queryKbOnStart ?? (Boolean(options.kbId) || this.writeToKb);
     this.kbQueryTopK = Math.max(1, options.kbQueryTopK ?? 6);
-    this.promoteOnVerified = options.promoteOnVerified !== false;
+    this.injectMetadataOnlyKbHits = options.injectMetadataOnlyKbHits === true;
+    this.promoteOnVerified = options.promoteOnVerified === true;
     this.promoteTargetKbId = options.promoteTargetKbId ?? options.kbId;
     this.promotePersistPath = options.promotePersistPath;
     this.onMegachunk = options.onMegachunk;
@@ -235,6 +272,24 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     this.sessionsWithKbWrites.add(invocationId);
   }
 
+  /** Record an explicit verification receipt for an invocation so `onInvocationEnd` may promote its local KB. */
+  markInvocationVerified(invocationId: string): void {
+    this.verifiedInvocations.add(invocationId);
+  }
+
+  /** Return true if this invocation's Chunky session was created with a non-empty `systemPrompt`. */
+  hasSystemPrompt(invocationId: string): boolean {
+    return this.sessionsWithSystemPrompt.has(invocationId);
+  }
+
+  /** Register a listener invoked when an invocation ends (returns an unsubscribe callback). */
+  addInvocationEndListener(listener: (callId: string) => void): () => void {
+    this.endListeners.add(listener);
+    return () => {
+      this.endListeners.delete(listener);
+    };
+  }
+
   /** Retrieve the live Chunky KB hits surfaced at invocation start, if any. */
   getInvocationKbContext(invocationId: string): ChunkyKbStartContext | undefined {
     return this.invocationKbContexts.get(invocationId);
@@ -251,10 +306,12 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
       ...(this.family ? { family: this.family } : {}),
       ...opts,
     };
+    const hasSys = typeof mergedOpts.systemPrompt === 'string' && mergedOpts.systemPrompt.trim().length > 0;
     const promise = (async () => {
       const created = await this.client.createSession(mergedOpts);
       this.sessions.set(invocationId, created.session_id);
       this.ownedSessions.add(invocationId);
+      if (hasSys) this.sessionsWithSystemPrompt.add(invocationId);
       return created.session_id;
     })();
     this.pendingSessions.set(invocationId, promise);
@@ -315,11 +372,15 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
       ...(opts?.excludeTaskIds ? { excludeTaskIds: opts.excludeTaskIds } : {}),
     });
     this.onKbQuery?.(invocationId, res);
+    const formatted = formatKbHitsForContext(res.hits ?? [], {
+      includeMetadataOnly: this.injectMetadataOnlyKbHits,
+    });
     const ctx: ChunkyKbStartContext = {
       sessionId,
       hits: res.hits ?? [],
       telemetry: res.telemetry,
-      contextText: formatKbHitsForContext(res.hits ?? []),
+      contextText: formatted.contextText,
+      hasTextSnippets: formatted.hasTextSnippets,
     };
     this.invocationKbContexts.set(invocationId, ctx);
     return ctx;
@@ -336,10 +397,10 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
         taskId: context.taskId,
         family: effFamily,
       });
-    } else if (this.kbId) {
+    } else if (this.kbId || this.queryKbOnStart) {
       await this.ensureSession(context.callId, {
-        kbId: this.kbId,
-        family: effFamily,
+        ...(this.kbId ? { kbId: this.kbId } : {}),
+        ...(effFamily ? { family: effFamily } : {}),
         taskId: context.taskId,
       });
     }
@@ -405,6 +466,8 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
         promptText,
         returnTensors: this.returnTensors,
         writeToKb: this.writeToKb,
+        ...(context.taskId ? { taskId: context.taskId } : {}),
+        ...(this.family ? { groupId: this.family } : {}),
       });
     }
 
@@ -445,6 +508,10 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     this.invocationGoals.delete(callId);
     this.childEncodedTensors.delete(callId);
     this.invocationKbContexts.delete(callId);
+    const markedVerified = this.verifiedInvocations.delete(callId);
+    for (const listener of this.endListeners) {
+      try { listener(callId); } catch { /* listener failure never blocks cleanup */ }
+    }
     // Wait for any in-flight creation/fork for this invocation before promoting or deleting.
     const inflight = this.pendingSessions.get(callId);
     if (inflight) {
@@ -452,13 +519,17 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     }
     const sessionId = this.sessions.get(callId);
     const hadKbWrites = this.sessionsWithKbWrites.delete(callId);
+    this.sessionsWithSystemPrompt.delete(callId);
     if (!sessionId) return;
 
-    const isVerified = meta?.verified === true || meta?.outcome === 'done';
+    // Require an explicit verification receipt (`verified === true` from a verifier/caller)
+    // and a non-failed outcome before promoting session-local KB into durable storage.
+    const isVerified = (meta?.verified === true || markedVerified)
+      && (meta?.outcome === undefined || meta.outcome === 'done');
     if (
       isVerified
       && this.promoteOnVerified
-      && (hadKbWrites || this.promoteTargetKbId !== undefined)
+      && hadKbWrites
     ) {
       try {
         const promoted = await this.client.promoteKb(sessionId, {
@@ -493,7 +564,14 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
     this.invocationGoals.clear();
     this.childEncodedTensors.clear();
     this.sessionsWithKbWrites.clear();
+    this.sessionsWithSystemPrompt.clear();
+    this.verifiedInvocations.clear();
     this.invocationKbContexts.clear();
+    for (const [invocationId] of entries) {
+      for (const listener of this.endListeners) {
+        try { listener(invocationId); } catch { /* ignore */ }
+      }
+    }
     await Promise.allSettled(
       entries
         .filter(([invocationId]) => owned.has(invocationId))
@@ -513,6 +591,7 @@ export type ChunkyMegachunkBridgeEnvOverrides = Partial<ChunkyClientOptions> & {
   forkChildSessions?: boolean;
   queryKbOnStart?: boolean;
   kbQueryTopK?: number;
+  injectMetadataOnlyKbHits?: boolean;
   promoteOnVerified?: boolean;
   promoteTargetKbId?: string;
   promotePersistPath?: string;
@@ -545,6 +624,7 @@ export function createChunkyMegachunkBridgeFromEnv(
   const family = overrides.family ?? (env.NATLANG_CHUNKY_FAMILY?.trim() || undefined);
   const promoteTargetKbId = overrides.promoteTargetKbId ?? (env.NATLANG_CHUNKY_PROMOTE_KB_ID?.trim() || kbId);
   const promotePersistPath = overrides.promotePersistPath ?? (env.NATLANG_CHUNKY_PROMOTE_PATH?.trim() || undefined);
+  const promoteOnVerified = overrides.promoteOnVerified ?? parseBoolEnv(env.NATLANG_CHUNKY_PROMOTE_ON_VERIFIED) ?? false;
 
   const sharedOpts = {
     writeToKb,
@@ -556,7 +636,10 @@ export function createChunkyMegachunkBridgeFromEnv(
     ...(overrides.forkChildSessions !== undefined ? { forkChildSessions: overrides.forkChildSessions } : {}),
     ...(overrides.queryKbOnStart !== undefined ? { queryKbOnStart: overrides.queryKbOnStart } : {}),
     ...(overrides.kbQueryTopK !== undefined ? { kbQueryTopK: overrides.kbQueryTopK } : {}),
-    ...(overrides.promoteOnVerified !== undefined ? { promoteOnVerified: overrides.promoteOnVerified } : {}),
+    ...(overrides.injectMetadataOnlyKbHits !== undefined
+      ? { injectMetadataOnlyKbHits: overrides.injectMetadataOnlyKbHits }
+      : {}),
+    promoteOnVerified,
     ...(promoteTargetKbId ? { promoteTargetKbId } : {}),
     ...(promotePersistPath ? { promotePersistPath } : {}),
     onMegachunk: overrides.onMegachunk,

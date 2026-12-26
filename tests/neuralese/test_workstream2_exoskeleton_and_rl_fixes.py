@@ -484,7 +484,8 @@ def test_fwem_consecutive_reads_reset_and_post_final_norm_residual_and_trainer(t
         dual_prior_weight=0.25,
     )
     assert all(h is None for h in seen_hidden_args)
-    assert 0.25 <= summary["target_rms"] <= 4.0
+    assert 0.01 <= summary["target_rms"] <= 2.0
+    assert 0.01 <= summary["final_residual_scale"] <= 0.50
     assert "final_dual_prior_loss" in summary
 
 
@@ -881,7 +882,7 @@ def test_llama_cpp_true_neuralese_default_and_basis_hash_check() -> None:
 
     pm_cpp = (LLAMA_CPP_DIR / "src" / "llama-position-memory.cpp").read_text(encoding="utf-8")
     assert "seq_state->seqs[seq_id].consecutive_reads = 0;" in pm_cpp
-    assert "lookup_single(q_norm.data(), nullptr, retrieved.data(), &hit);" in pm_cpp
+    assert "lookup_single(q_norm.data(), nullptr, retrieved.data(), &hit" in pm_cpp
 
     adapter_cpp = (LLAMA_CPP_DIR / "src" / "llama-adapter.cpp").read_text(encoding="utf-8")
     assert "shared-basis core basis_content_sha256 mismatch" in adapter_cpp

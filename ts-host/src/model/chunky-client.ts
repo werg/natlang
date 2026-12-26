@@ -70,17 +70,28 @@ export type ChunkyDeleteSessionResponse = {
   [key: string]: unknown;
 };
 
-export type PrefillMegachunkTraceRequest = {
-  traceText: string;
-  promptText: string;
+export type PrefillMegachunkCommonOptions = {
   returnTensors?: boolean;
   writeToKb?: boolean;
+  sourceId?: string;
+  source_id?: string;
+  taskId?: string;
+  task_id?: string;
+  groupId?: string;
+  group_id?: string;
+  compressKb?: boolean;
+  compress_kb?: boolean;
+  autoCalibrate?: boolean;
+  auto_calibrate?: boolean;
 };
 
-export type PrefillMegachunkEncodedRequest = {
+export type PrefillMegachunkTraceRequest = PrefillMegachunkCommonOptions & {
+  traceText: string;
+  promptText: string;
+};
+
+export type PrefillMegachunkEncodedRequest = PrefillMegachunkCommonOptions & {
   encodedMegachunk: EncodedMegachunk;
-  returnTensors?: boolean;
-  writeToKb?: boolean;
 };
 
 export type PrefillMegachunkRequest = PrefillMegachunkTraceRequest | PrefillMegachunkEncodedRequest;
@@ -93,10 +104,16 @@ export type PrefillMegachunkResponse = {
   encoded_megachunk?: EncodedMegachunk;
 };
 
+export type ChunkyToolResponseItem = {
+  toolName: string;
+  content: string;
+};
+
 export type ChunkyGenerateRequest = {
   userText?: string;
   toolResponse?: string;
   toolName?: string;
+  toolResponses?: readonly ChunkyToolResponseItem[];
   maxChunks?: number;
   maxTokens?: number;
   temperature?: number;
@@ -154,6 +171,8 @@ export type ChunkyKbQueryHit = {
   task_id: string;
   source_chunk_idx: number;
   content_hash: string;
+  text?: string;
+  snippet?: string;
 };
 
 export type ChunkyKbQueryResponse = {
@@ -233,7 +252,23 @@ export type ChunkyKbDocumentInput = {
   text: string;
   sourceId?: string;
   source_id?: string;
+  taskId?: string;
+  task_id?: string;
+  groupId?: string;
+  group_id?: string;
+  promptText?: string;
+  prompt_text?: string;
   metadata?: Record<string, unknown>;
+};
+
+export type ChunkyKbAttachOptions = {
+  taskPrompt?: string;
+  task_prompt?: string;
+  replace?: boolean;
+  compressKb?: boolean;
+  compress_kb?: boolean;
+  autoCalibrate?: boolean;
+  auto_calibrate?: boolean;
 };
 
 export type ChunkyKbAttachResponse = {
@@ -443,6 +478,18 @@ export class ChunkySessionClient {
     signal?: AbortSignal,
   ): Promise<PrefillMegachunkResponse> {
     if (!sessionId) throw new ChunkyClientError('chunky-invalid-request', 'prefillMegachunk requires a non-empty sessionId');
+    const sourceId = req.source_id ?? req.sourceId;
+    const taskId = req.task_id ?? req.taskId;
+    const groupId = req.group_id ?? req.groupId;
+    const compressKb = req.compress_kb ?? req.compressKb;
+    const autoCalibrate = req.auto_calibrate ?? req.autoCalibrate;
+    const extraFields: Record<string, unknown> = {
+      ...(sourceId !== undefined ? { source_id: sourceId } : {}),
+      ...(taskId !== undefined ? { task_id: taskId } : {}),
+      ...(groupId !== undefined ? { group_id: groupId } : {}),
+      ...(compressKb !== undefined ? { compress_kb: compressKb } : {}),
+      ...(autoCalibrate !== undefined ? { auto_calibrate: autoCalibrate } : {}),
+    };
     let payload: Record<string, unknown>;
     if ('encodedMegachunk' in req && req.encodedMegachunk !== undefined) {
       if (!isEncodedMegachunk(req.encodedMegachunk)) {
@@ -455,6 +502,7 @@ export class ChunkySessionClient {
         encoded_megachunk: req.encodedMegachunk,
         write_to_kb: req.writeToKb === true,
         ...(req.returnTensors !== undefined ? { return_tensors: req.returnTensors } : {}),
+        ...extraFields,
       };
     } else if ('traceText' in req && typeof req.traceText === 'string') {
       payload = {
@@ -462,6 +510,7 @@ export class ChunkySessionClient {
         prompt_text: req.promptText ?? '',
         return_tensors: req.returnTensors === true,
         write_to_kb: req.writeToKb === true,
+        ...extraFields,
       };
     } else {
       throw new ChunkyClientError('chunky-invalid-request', 'prefillMegachunk requires either { traceText, promptText } or { encodedMegachunk }');
@@ -489,6 +538,7 @@ export class ChunkySessionClient {
       userText,
       toolResponse,
       toolName,
+      toolResponses,
       maxChunks,
       maxTokens,
       topP,
@@ -500,14 +550,26 @@ export class ChunkySessionClient {
       useTaskControls,
       ...rest
     } = req;
-    if (userText && toolResponse) {
+    const hasToolList = Array.isArray(toolResponses) && toolResponses.length > 0;
+    if (userText && (toolResponse || hasToolList)) {
       throw new ChunkyClientError('chunky-invalid-request', 'generate accepts either userText or toolResponse, not both');
+    }
+    if (toolResponse && hasToolList) {
+      throw new ChunkyClientError('chunky-invalid-request', 'generate accepts either toolResponse or toolResponses, not both');
     }
     const payload: Record<string, unknown> = {
       ...rest,
       ...(userText !== undefined ? { user_text: userText } : {}),
       ...(toolResponse !== undefined ? { tool_response: toolResponse } : {}),
       ...(toolName !== undefined ? { tool_name: toolName } : {}),
+      ...(hasToolList
+        ? {
+            tool_responses: toolResponses.map(item => ({
+              tool_name: item.toolName || 'tool',
+              content: item.content,
+            })),
+          }
+        : {}),
       ...(maxChunks !== undefined ? { max_chunks: maxChunks } : {}),
       ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
       ...(topP !== undefined ? { top_p: topP } : {}),
@@ -640,22 +702,46 @@ export class ChunkySessionClient {
     return result;
   }
 
-  /** `POST /v1/chunky/sessions/{id}/kb/attach` -> `{"documents": [{"text": ..., "source_id": ...}]}` */
+  /** `POST /v1/chunky/sessions/{id}/kb/attach` -> `{"documents": [{"text": ..., "source_id": ..., "task_id"?: ..., "group_id"?: ..., "prompt_text"?: ...}], "task_prompt"?: ..., "replace"?: ...}` */
   async attachLocalKb(
     sessionId: string,
     documents: readonly ChunkyKbDocumentInput[],
-    signal?: AbortSignal,
+    optsOrSignal?: ChunkyKbAttachOptions | AbortSignal,
+    maybeSignal?: AbortSignal,
   ): Promise<ChunkyKbAttachResponse> {
     if (!sessionId) throw new ChunkyClientError('chunky-invalid-request', 'attachLocalKb requires a non-empty sessionId');
-    const serialized = documents.map((doc, index) => ({
-      text: doc.text,
-      source_id: doc.source_id ?? doc.sourceId ?? `doc-${index + 1}`,
-      ...(doc.metadata ? { metadata: doc.metadata } : {}),
-    }));
+    const isSignal = typeof AbortSignal !== 'undefined' && optsOrSignal instanceof AbortSignal;
+    const opts: ChunkyKbAttachOptions | undefined = isSignal
+      ? undefined
+      : (optsOrSignal as ChunkyKbAttachOptions | undefined);
+    const signal: AbortSignal | undefined = isSignal ? (optsOrSignal as AbortSignal) : maybeSignal;
+    const serialized = documents.map((doc, index) => {
+      const taskId = doc.task_id ?? doc.taskId;
+      const groupId = doc.group_id ?? doc.groupId;
+      const promptText = doc.prompt_text ?? doc.promptText;
+      return {
+        text: doc.text,
+        source_id: doc.source_id ?? doc.sourceId ?? `doc-${index + 1}`,
+        ...(taskId !== undefined ? { task_id: taskId } : {}),
+        ...(groupId !== undefined ? { group_id: groupId } : {}),
+        ...(promptText !== undefined ? { prompt_text: promptText } : {}),
+        ...(doc.metadata ? { metadata: doc.metadata } : {}),
+      };
+    });
+    const taskPrompt = opts?.task_prompt ?? opts?.taskPrompt;
+    const compressKb = opts?.compress_kb ?? opts?.compressKb;
+    const autoCalibrate = opts?.auto_calibrate ?? opts?.autoCalibrate;
+    const payload: Record<string, unknown> = {
+      documents: serialized,
+      ...(taskPrompt !== undefined ? { task_prompt: taskPrompt } : {}),
+      ...(opts?.replace !== undefined ? { replace: opts.replace } : {}),
+      ...(compressKb !== undefined ? { compress_kb: compressKb } : {}),
+      ...(autoCalibrate !== undefined ? { auto_calibrate: autoCalibrate } : {}),
+    };
     return this.requestJson<ChunkyKbAttachResponse>(
       'POST',
       `/v1/chunky/sessions/${encodeURIComponent(sessionId)}/kb/attach`,
-      { documents: serialized },
+      payload,
       signal,
     );
   }

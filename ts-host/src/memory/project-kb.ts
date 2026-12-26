@@ -2191,6 +2191,58 @@ export class ProjectKbStore {
   }
 }
 
+export const DEFAULT_MAX_UNUSED_PER_SCOPE = 64;
+
+/**
+ * Sync dense neural embeddings across one or more project/package KB roots when an embedding
+ * endpoint is configured, persisting freshly computed vectors back into each `.natlang/kb/store.json`.
+ */
+export async function syncProjectKbEmbeddings(
+  projectRoots: readonly string[],
+  explicitConfig?: ProjectKbEmbeddingConfig,
+): Promise<{
+  embedded: number;
+  rootsUpdated: number;
+  model?: string;
+  skipped: boolean;
+  reason?: string;
+}> {
+  const cfg = resolveProjectKbEmbeddingConfig(explicitConfig);
+  if (!cfg) {
+    return { embedded: 0, rootsUpdated: 0, skipped: true, reason: 'no embedding endpoint configured' };
+  }
+  let embedded = 0;
+  let rootsUpdated = 0;
+  let resolvedModel: string | undefined = cfg.model;
+  let lastError: string | undefined;
+  const seenRoots = new Set<string>();
+  for (const rawRoot of projectRoots) {
+    const absRoot = resolve(rawRoot);
+    if (seenRoots.has(absRoot)) continue;
+    seenRoots.add(absRoot);
+    if (!existsSync(projectKbPath(absRoot))) continue;
+    const store = openProjectKb(absRoot, { embedding: cfg });
+    if (store.entries().length === 0) continue;
+    const res = await store.ensureEmbeddings(cfg);
+    if (res.skipped) {
+      lastError = res.reason ?? lastError;
+      continue;
+    }
+    if (res.model) resolvedModel = res.model;
+    if (res.embedded > 0) {
+      embedded += res.embedded;
+      rootsUpdated += 1;
+    }
+  }
+  return {
+    embedded,
+    rootsUpdated,
+    ...(resolvedModel ? { model: resolvedModel } : {}),
+    skipped: Boolean(lastError && embedded === 0),
+    ...(lastError && embedded === 0 ? { reason: lastError } : {}),
+  };
+}
+
 export function openProjectKb(projectRoot: string, options?: ProjectKbStoreOptions): ProjectKbStore {
   return new ProjectKbStore(projectRoot, options);
 }

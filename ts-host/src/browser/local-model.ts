@@ -288,6 +288,14 @@ export function wllamaChatTransport(engine: BrowserInferenceEngine, tuned?: Reco
       if (typeof body.x_natlang_position_memory === 'boolean') {
         request.x_natlang_position_memory = body.x_natlang_position_memory;
       }
+      if (typeof body.x_natlang_position_memory_scope === 'string' && body.x_natlang_position_memory_scope.trim().length > 0) {
+        request.x_natlang_position_memory_scope = body.x_natlang_position_memory_scope.trim();
+      } else if (Array.isArray(body.x_natlang_position_memory_scope)) {
+        const scopes = body.x_natlang_position_memory_scope
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map(s => s.trim());
+        if (scopes.length > 0) request.x_natlang_position_memory_scope = scopes;
+      }
       await beforeRequest?.(request);
       signal?.throwIfAborted();
       return await engine.createChatCompletion({ ...request, cache_prompt: true, stream: true, abortSignal: signal });

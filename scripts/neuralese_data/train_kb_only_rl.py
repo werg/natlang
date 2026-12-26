@@ -395,11 +395,24 @@ def _build_admission(
     rollouts: list[dict],
     admission_rows: Path | None,
     known_tasks: Path | None,
-    held_manifest: Path | None,
+    held_manifest: Path | list[Path] | None,
     unsafe_skip_held_check: bool,
 ) -> HeldAdmission:
+    manifests: list[Path] = (
+        [Path(m) for m in held_manifest if m is not None]
+        if isinstance(held_manifest, (list, tuple))
+        else ([Path(held_manifest)] if held_manifest is not None else [])
+    )
     if admission_rows is not None:
-        return HeldAdmission.from_rows(admission_rows, held_manifest)
+        if len(manifests) <= 1:
+            return HeldAdmission.from_rows(admission_rows, manifests[0] if manifests else None)
+        merged_known: set[str] = set()
+        merged_excl: set[str] = set()
+        for m in manifests:
+            adm = HeldAdmission.from_rows(admission_rows, m)
+            merged_known.update(adm.known)
+            merged_excl.update(adm.excluded)
+        return HeldAdmission(known=frozenset(merged_known), excluded=frozenset(merged_excl))
     import sqlite3
     known: set[str] = set()
     if known_tasks is not None and known_tasks.is_file():
@@ -424,7 +437,10 @@ def _build_admission(
         from natlang_neuralese.rl import held_eval
         rollout_ids = {str(r.get('task_id') or r.get('group') or '') for r in rollouts} - {''}
         cases = [{'id': tid} for tid in sorted(known | rollout_ids)]
-        excluded = frozenset(held_eval.training_exclusion_ids(cases, held_manifest))
+        excl_acc: set[str] = set()
+        for m in (manifests or [None]):
+            excl_acc.update(held_eval.training_exclusion_ids(cases, m))
+        excluded = frozenset(excl_acc)
     return HeldAdmission(known=frozenset(known), excluded=excluded)
 
 
@@ -434,8 +450,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--rollouts', type=Path, required=True, help='JSONL file of variational KB rollout outcomes')
     parser.add_argument('--admission-rows', type=Path, default=None,
                         help='Pool rows JSONL for full fail-closed HeldAdmission.from_rows closure')
-    parser.add_argument('--held-manifest', type=Path, default=None,
-                        help='Optional held-eval manifest.json (defaults to canonical held-v3 exclusion set)')
+    parser.add_argument('--held-manifest', action='append', type=Path, default=None,
+                        help='Optional held-eval manifest.json (repeatable; defaults to canonical held-v3 exclusion set)')
     parser.add_argument('--known-tasks', type=Path, default=None,
                         help='Optional JSONL/txt of admitted task IDs when --admission-rows is omitted')
     parser.add_argument('--unsafe-skip-held-check', action='store_true', default=False,

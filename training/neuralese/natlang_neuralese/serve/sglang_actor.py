@@ -2212,6 +2212,7 @@ class SglangEngine(Engine):
                  **({'vision_embeds': seq.sglang_vision_embeds} if seq.sglang_vision_embeds else {}),
                  **({'has_vision_embeds': True} if seq.has_vision_embeddings else {}),
                  **({'position_memory': pm_override} if pm_override is not None else {}),
+                 **({'position_memory_scope': pm_scope} if pm_scope is not None else {}),
                  **({'open_position': open_position} if open_position is not None else {})}
         try:
             if request.forced_message is not None:
@@ -2513,10 +2514,12 @@ class SglangEngine(Engine):
         if continuations and getattr(self, 'sglang_warm_openings', True) and not seq.has_vision_embeddings:
             opening = self._sglang_opening(item, ids)
             if opening is not None:
+                warm_kwargs = {}
                 if pm_override is not None:
-                    self._sglang_warm_opening(ids[:opening], adapter, position_memory=pm_override)
-                else:
-                    self._sglang_warm_opening(ids[:opening], adapter)
+                    warm_kwargs['position_memory'] = pm_override
+                if pm_scope is not None:
+                    warm_kwargs['position_memory_scope'] = pm_scope
+                self._sglang_warm_opening(ids[:opening], adapter, **warm_kwargs)
 
         def score(continuation):
             if not continuation:
@@ -2592,11 +2595,11 @@ class SglangEngine(Engine):
             return None
         return len(tokens)
 
-    def _sglang_warm_opening(self, opening, adapter, *, position_memory=None):
+    def _sglang_warm_opening(self, opening, adapter, *, position_memory=None, position_memory_scope=None):
         """Prefill `opening` once, so SGLang's radix cache holds its KV and conv state before the items that share it
         score their options; concurrent items with the same opening wait for that one request."""
         key = hashlib.sha256(
-            json.dumps([list(opening), adapter, position_memory], sort_keys=True, default=str).encode()
+            json.dumps([list(opening), adapter, position_memory, position_memory_scope], sort_keys=True, default=str).encode()
         ).hexdigest()
         now = time.monotonic()
         with self._sglang_lock:
@@ -2613,6 +2616,7 @@ class SglangEngine(Engine):
             return
         custom = {**({ADAPTER_KEY: adapter} if adapter else {}),
                   **({POSITION_MEMORY_KEY: position_memory} if position_memory is not None else {}),
+                  **({POSITION_MEMORY_SCOPE_KEY: position_memory_scope} if position_memory_scope is not None else {}),
                   **({TRACK_INPUT_END_KEY: True} if getattr(self, 'sglang_track_input_end', False) else {})}
         try:
             self._sglang_generate({'input_ids': list(opening), 'sampling_params': {
@@ -2803,7 +2807,8 @@ class SglangEngine(Engine):
                                       'imports': seq.sglang_imports,
                                       **({'vision_embeds': state['vision_embeds']} if 'vision_embeds' in state else {}),
                                       **({'has_vision_embeds': True} if state.get('has_vision_embeds') else {}),
-                                      **({'position_memory': state['position_memory']} if 'position_memory' in state else {})}]
+                                      **({'position_memory': state['position_memory']} if 'position_memory' in state else {}),
+                                      **({'position_memory_scope': state['position_memory_scope']} if 'position_memory_scope' in state else {})}]
         self._native_finish_block(seq)
         with self._sglang_lock:
             self.sglang_state_writes += 1
@@ -2836,11 +2841,14 @@ class SglangEngine(Engine):
             adapter_binding=({'schema': ADAPTER_SCHEMA, 'base_native_identity': self.native_identity,
                               'adapters': bindings} if bindings else None), producer_kind=producer_kind)
         pm_cap = capture.get('position_memory')
+        pm_scope_cap = capture.get('position_memory_scope')
         vision_cap = capture.get('vision_embeds')
         has_vision_cap = bool(capture.get('has_vision_embeds', False))
         cap_kwargs = {}
         if pm_cap is not None:
             cap_kwargs['position_memory'] = pm_cap
+        if pm_scope_cap is not None:
+            cap_kwargs['position_memory_scope'] = pm_scope_cap
         if vision_cap:
             cap_kwargs['vision_embeds'] = vision_cap
         if has_vision_cap:
@@ -2892,7 +2900,7 @@ class SglangEngine(Engine):
                 records.popitem(last=False)
 
     def _sglang_capture(self, ids, start, end, metadata, adapter=None, imports=None, *,
-                        position_memory=None, vision_embeds=None, has_vision_embeds=False):
+                        position_memory=None, position_memory_scope=None, vision_embeds=None, has_vision_embeds=False):
         """The path of the native-state file the fork writes for ids[start:end] (`custom_params.natlang_capture`).
 
         One SGLang request recomputes the sequence with the radix match capped below the span (logprob_start_len), so
@@ -2907,7 +2915,8 @@ class SglangEngine(Engine):
                                                       **({VISION_EMBEDS_KEY: vision_embeds} if vision_embeds else {}),
                                                       **({HAS_VISION_EMBEDS_KEY: True} if has_vision_embeds else {}),
                                                       **({ADAPTER_KEY: adapter} if adapter else {}),
-                                                      **({POSITION_MEMORY_KEY: position_memory} if position_memory is not None else {})}}}
+                                                      **({POSITION_MEMORY_KEY: position_memory} if position_memory is not None else {}),
+                                                      **({POSITION_MEMORY_SCOPE_KEY: position_memory_scope} if position_memory_scope is not None else {})}}}
         self._sglang_generate(body)
         return path
 

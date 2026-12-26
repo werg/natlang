@@ -592,8 +592,12 @@ test('3b. Staged/adaptive N=2 early exit + pairwise compareCandidates tie-breake
       const txt = JSON.stringify(req.messages ?? []);
       if (txt.includes('pairwise judge')) {
         pairwiseInvoked = true;
+        const lastContent = String(req.messages?.[req.messages.length - 1]?.content ?? '');
+        const idxGood = lastContent.indexOf('wrote 42 and ran pytest');
+        const idxB = lastContent.indexOf('candidateB:');
+        const winner = idxGood >= 0 && idxB >= 0 && idxGood < idxB ? 'A' : 'B';
         return {
-          calls: [['return_result', { status: 'success', value: { winner: 'B', rationale: 'Candidate B matches 42 and ran tests.' } }]],
+          calls: [['return_result', { status: 'success', value: { winner, rationale: 'Matches 42 and ran tests.' } }]],
           prompt_tokens: 20,
           completion_tokens: 15,
         };

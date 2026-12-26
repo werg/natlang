@@ -41,6 +41,7 @@ import datetime as dt
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -144,13 +145,20 @@ def _default_runs_globs(data_nvme: Path) -> list[str]:
     return globs
 
 
+_TINKER_VERSION_RE = re.compile(r'tinker-online-evolve-rl-v(\d+)\b')
+
+
 def _resolve_distill_tinker_runs(
     raw_specs: Sequence[str],
     *,
     data_nvme: Path,
     fallback_runs: Sequence[str] = (),
 ) -> list[Path]:
-    """Resolve explicit `--distill-tinker-runs` (paths/globs/comma-lists) or auto-discover Tinker RL runs."""
+    """Resolve explicit `--distill-tinker-runs` (paths/globs/comma-lists) or auto-discover Tinker RL runs + stream runs.
+
+    Searches both ``<data_nvme>/lfm3-rl-dgx-20261029/ops`` and ``<data_nvme>`` for ``tinker-online-evolve-rl*``
+    and ``tinker-rl-*``, prioritizing recent high-performing runs (``v13..v17+``) plus stream runs (``fallback_runs``).
+    """
     found: list[Path] = []
     seen: set[Path] = set()
 
@@ -175,12 +183,44 @@ def _resolve_distill_tinker_runs(
                     _add(Path(tok))
         return found
 
-    for pat in ("tinker-online-evolve-rl*", "tinker-rl-*"):
-        for cand in sorted(data_nvme.glob(pat)):
-            if cand.is_dir():
-                _add(cand)
-    if found:
-        return found
+    search_roots = [
+        data_nvme / "lfm3-rl-dgx-20261029" / "ops",
+        data_nvme,
+    ]
+    tinker_cands: list[Path] = []
+    seen_cands: set[Path] = set()
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for pat in ("tinker-online-evolve-rl*", "tinker-rl-*"):
+            for cand in sorted(root.glob(pat)):
+                if not cand.is_dir():
+                    continue
+                rc = cand.expanduser().resolve()
+                if rc not in seen_cands:
+                    seen_cands.add(rc)
+                    tinker_cands.append(rc)
+
+    # Prioritize recent high-performing runs (v13..v17+) in descending version order when present;
+    # fall back to all matched tinker runs if none are versioned >= 13 (e.g., isolated test fixtures).
+    high_ver: list[tuple[int, str, Path]] = []
+    other_tinker: list[Path] = []
+    for cand in tinker_cands:
+        m = _TINKER_VERSION_RE.search(cand.name)
+        if m and int(m.group(1)) >= 13:
+            high_ver.append((int(m.group(1)), cand.name, cand))
+        else:
+            other_tinker.append(cand)
+
+    if high_ver:
+        high_ver.sort(key=lambda item: (-item[0], item[1]))
+        for _, _, cand in high_ver:
+            _add(cand)
+    else:
+        for cand in other_tinker:
+            _add(cand)
+
+    # Also include multidomain stream runs (which carry converted/opsd_twins.jsonl[.gz] & executor_rollouts).
     for fb in fallback_runs:
         fb_p = Path(fb)
         if fb_p.is_dir():
@@ -573,6 +613,12 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         stage_b_inner.extend(["--t2-state", str(inputs["t3_compiler_state"])])
     if effective_t3_kb is not None:
         stage_b_inner.extend(["--kb-overlay", str(effective_t3_kb)])
+    hkb_writer_ckpt = getattr(args, "hkb_writer_checkpoint", None) or inputs["existing_posmem_dir"]
+    if hkb_writer_ckpt is not None:
+        stage_b_inner.extend(["--hkb-writer-checkpoint", str(hkb_writer_ckpt)])
+    hkb_warmstart_dir = getattr(args, "hkb_warmstart_dir", None)
+    if hkb_warmstart_dir is not None:
+        stage_b_inner.extend(["--hkb-warmstart-dir", str(hkb_warmstart_dir)])
     if args.no_inkling_steering_train:
         stage_b_inner.append("--no-inkling-steering")
 
@@ -678,6 +724,13 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
     if inputs["decision_head"] is not None:
         ext_actor_inner.extend(["--decision-head", str(inputs["decision_head"])])
 
+    chunky_endpoint = getattr(args, "chunky_endpoint", None)
+    stage_c_actor_env: dict[str, str] = {"NATLANG_NEURALESE_SPAN_IN_CONTEXT": "0"}
+    stage_c_smoke_env: dict[str, str] | None = None
+    if chunky_endpoint:
+        stage_c_actor_env["NATLANG_CHUNKY_URL"] = str(chunky_endpoint)
+        stage_c_smoke_env = {"NATLANG_CHUNKY_URL": str(chunky_endpoint)}
+
     ext_actor_unit = f"gx10-ext-actor-full-{run_id}"
     ext_actor_cmd = _build_ledger_wrapper(
         python_bin=py,
@@ -685,7 +738,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         budget_gb=float(args.stage_c_actor_budget_gb),
         priority=str(args.priority),
         cmd=ext_actor_inner,
-        extra_env={"NATLANG_NEURALESE_SPAN_IN_CONTEXT": "0"},
+        extra_env=stage_c_actor_env,
         wait_exit=False,
     )
 
@@ -728,6 +781,7 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         budget_gb=float(args.smoke_budget_gb),
         priority="medium",
         cmd=ext_smoke_inner,
+        extra_env=stage_c_smoke_env,
     )
 
     plain_store = out_dir / "stage-c-actor-plain"
@@ -925,6 +979,9 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
             "matched_run_count": inputs["matched_run_count"],
             "suite_dir": str(inputs["suite_dir"]),
             "out_dir": str(out_dir),
+            "hkb_writer_checkpoint": str(hkb_writer_ckpt) if hkb_writer_ckpt else None,
+            "hkb_warmstart_dir": str(hkb_warmstart_dir) if hkb_warmstart_dir else None,
+            "chunky_endpoint": str(chunky_endpoint) if chunky_endpoint else None,
         },
         "pinned_manifest_preview": pinned_manifest,
         "stages": stages,
@@ -1054,6 +1111,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--checkpoint-sha256", default=None, help="Explicit 64-hex SHA256 for --checkpoint")
     ap.add_argument("--base", type=Path, default=None, help="LFM3-1.7B HF base snapshot directory")
     ap.add_argument("--existing-posmem-dir", type=Path, default=None, help="Optional existing Position-Memory dir for Stage A HKB writer or Stage C")
+    ap.add_argument("--hkb-writer-checkpoint", type=Path, default=None, help="Optional HKB writer checkpoint dir forwarded to Stage B variational rollout export (defaults to --existing-posmem-dir)")
+    ap.add_argument("--hkb-warmstart-dir", type=Path, default=None, help="Optional PPLX warmstart dir forwarded to Stage B variational rollout export")
+    ap.add_argument("--chunky-endpoint", default=None, help="Optional live Chunky endpoint URL forwarded into Stage C via NATLANG_CHUNKY_URL")
     ap.add_argument("--t3-compiler-state", type=Path, default=None, help="Optional T3 CompiledSiteHead state (.pt)")
     ap.add_argument("--t3-kb", type=Path, default=None, help="Optional T3 HKB overlay SQLite")
     ap.add_argument("--t3-seed-kb", type=Path, default=None, help="Optional T3 seed KB SQLite")

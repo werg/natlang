@@ -340,7 +340,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--dtype', default='bfloat16', choices=('bfloat16', 'float16', 'float32'))
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--shuffle-buffer', type=int, default=256)
-    p.add_argument('--held-manifest', default=None)
+    p.add_argument('--held-manifest', action='append', default=None,
+                   help='Optional held-eval manifest.json (repeatable)')
     p.add_argument('--allow-unverified-held', action='store_true', default=False)
     p.add_argument('--require-privileged', action=argparse.BooleanOptionalAction, default=True,
                    help='Require genuine privileged context (kb_experience_text/source_text/lesson/document) instead of self-leaking experience_text/header (default: on)')
@@ -367,7 +368,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
     args = parse_args(argv)
     os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
-    excluded = load_held_exclusions(args.held_manifest, allow_unverified=bool(args.allow_unverified_held))
+    raw_manifests = args.held_manifest
+    if isinstance(raw_manifests, (list, tuple)):
+        excl_union: set[str] = set()
+        for m in (raw_manifests or [None]):
+            excl_union.update(load_held_exclusions(m, allow_unverified=bool(args.allow_unverified_held)))
+        excluded = frozenset(excl_union)
+    else:
+        excluded = load_held_exclusions(raw_manifests, allow_unverified=bool(args.allow_unverified_held))
 
     work = Path(args.work)
     work.mkdir(parents=True, exist_ok=True)

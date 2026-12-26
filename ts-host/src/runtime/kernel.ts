@@ -1070,6 +1070,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
   let jitPendingRecorded = false;
   const chunkyBridge = task.runtime.options.chunkyBridge;
   let chunkyParams: Array<{ name: string; type: string; value: unknown }> = [];
+  let verifiedByOracle = false;
   registerTrace(callId, runtime.trace, producerScopeForTrace(runtime.trace));
   const liveCall = task.live && { taskId: task.id, callId, parentCallId: frame.parentCallId ?? null, definitionId: definition.id, name: definition.name };
   if (liveCall) task.live!({ type: 'call_start', ...liveCall });
@@ -1131,13 +1132,15 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           queryText: jitQueryText,
           ...(jitConfig?.sourceGroup ? { family: jitConfig.sourceGroup } : {}),
         });
-        const getKbCtx = (chunkyBridge as { getInvocationKbContext?: (id: string) => { sessionId: string; hits: readonly unknown[]; telemetry: unknown; contextText: string } | undefined }).getInvocationKbContext;
+        const getKbCtx = (chunkyBridge as { getInvocationKbContext?: (id: string) => { sessionId: string; hits: readonly unknown[]; telemetry: unknown; contextText: string; hasTextSnippets?: boolean } | undefined }).getInvocationKbContext;
         const kbCtx = getKbCtx?.call(chunkyBridge, callId);
         if (kbCtx) {
           runtime.trace.emit('chunky_kb_query', {
             call_id: callId, session_id: kbCtx.sessionId, hits: kbCtx.hits, telemetry: kbCtx.telemetry,
           });
-          if (kbCtx.contextText) {
+          const driverFn = typeof model === 'function' ? model : model?.driver;
+          const isChunkyNative = Boolean(driverFn && (driverFn as { chunkyNative?: boolean }).chunkyNative === true);
+          if (kbCtx.contextText && (kbCtx.hasTextSnippets === true || isChunkyNative)) {
             handoff = handoff ? `${handoff}\n\n${kbCtx.contextText}` : kbCtx.contextText;
           }
         }
@@ -1318,6 +1321,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
         outcome = 'failed'; detail = `${failures[0]!.code}: ${failures[0]!.message}`;
         throw new RefinementCallError(failures[0]!.code, definition.name, outcome, detail, callId, runtime.trace.events as Record<string, unknown>[]);
       }
+      verifiedByOracle = Boolean(definition.ensures && definition.ensures.length > 0);
     }
     hostValue = toHost(result.value); hasValue = true;
     if (compilerOpts?.jit) {
@@ -1434,7 +1438,7 @@ async function runDefinitionBody(frame: Frame, definition: CallableDefinition, p
           meta?: { outcome?: string; verified?: boolean; taskId?: string; definitionId?: string },
         ) => void | Promise<void>;
         await endFn.call(chunkyBridge, callId, frame.parentCallId ?? null, {
-          outcome, verified: outcome === 'done', taskId: task.id, definitionId: definition.id,
+          outcome, verified: verifiedByOracle, taskId: task.id, definitionId: definition.id,
         });
       }
       catch { /* chunky session cleanup never fails a call */ }
