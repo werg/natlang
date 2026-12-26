@@ -865,6 +865,17 @@ def resolve_rubric_mix(args: argparse.Namespace) -> dict[str, float]:
     return {rubric: weight for rubric in active}
 
 
+def _rubric_mix_needs_base_pool(rubric_mix: Mapping[str, float] | None) -> bool:
+    """Return True when the active rubric mix requires loading the base ``natlang_grpo`` task queue."""
+    if not rubric_mix:
+        return True
+    standalone_evolve_rubrics = ('evolve_swe', 'evolve_architect', 'evolve_game_arena')
+    return any(
+        k not in standalone_evolve_rubrics and float(w) > 0.0
+        for k, w in rubric_mix.items()
+    )
+
+
 def resolve_joint_selfplay_ratio(
     args: argparse.Namespace,
     rubric_mix: Mapping[str, float] | None = None,
@@ -9137,10 +9148,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     rubric_mix = resolve_rubric_mix(args)
     args.joint_selfplay_ratio = resolve_joint_selfplay_ratio(args, rubric_mix)
     validate_memetic_native_state_args(args, rubric_mix)
-    needs_base_pool = (not rubric_mix) or any(
-        k not in ('evolve_swe', 'evolve_architect') and float(w) > 0.0
-        for k, w in rubric_mix.items()
-    )
+    needs_base_pool = _rubric_mix_needs_base_pool(rubric_mix)
     if needs_base_pool:
         tasks, excluded = load_rl_task_queue(
             student_rates_path=args.student_rates,
@@ -9807,11 +9815,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     meta['collection_steering_stripped'] = bool(ep.get('collection_steering_stripped', False))
                     meta['ask_batch_calls'] = int(ep.get('ask_batch_calls') or 0)
                     meta['spawn_inspector_calls'] = int(ep.get('spawn_inspector_calls') or 0)
-                if ep.get('rubric_kind') in ('evolve_swe', 'evolve_architect'):
+                if ep.get('rubric_kind') in ('evolve_swe', 'evolve_architect', 'evolve_game_arena'):
                     meta['evolve_domain'] = ep.get('evolve_domain')
                     meta['evolve_image'] = ep.get('evolve_image')
                     meta['attempt_id'] = ep.get('attempt_id')
                     meta['exact_id_turns'] = int(ep.get('exact_id_turns') or 0)
+                    if ep.get('game_arena'):
+                        meta['game_arena'] = ep['game_arena']
                     if ep.get('called_procedures'):
                         meta['called_procedures'] = ep['called_procedures']
                     if ep.get('nested_child_calls'):

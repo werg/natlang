@@ -300,3 +300,12 @@ def test_run_evolve_game_arena_group_continuous_spread_elo_and_experimental_expo
     exp_lines = [json.loads(ln) for ln in (exp_dir / "rl_game_arena_episodes.jsonl").read_text().splitlines() if ln.strip()]
     assert len(exp_lines) == 3
     assert all(r["collection"] == "experimental/game-selfplay-arenas" for r in exp_lines)
+
+
+def test_rubric_mix_needs_base_pool_skips_base_pool_for_game_arena_only() -> None:
+    assert trl._rubric_mix_needs_base_pool({"evolve_game_arena": 1.0}) is False
+    assert trl._rubric_mix_needs_base_pool({"evolve_swe": 0.75, "evolve_game_arena": 0.25}) is False
+    assert trl._rubric_mix_needs_base_pool({"evolve_architect": 0.5, "evolve_game_arena": 0.5}) is False
+    assert trl._rubric_mix_needs_base_pool({"natlang_grpo": 0.5, "evolve_game_arena": 0.5}) is True
+    assert trl._rubric_mix_needs_base_pool({}) is True
+
