@@ -616,11 +616,20 @@ export function checkLessonGraduationHygiene(
   }
   // 2. Reject hardcoded task-specific workspace/output/solution paths, benchmark task IDs, and single-task fixture spoilers
   if (
-    /\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/app\/solution\.\w+|\/app\/prompt\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-|\/workspace\/[A-Za-z0-9._-]+/.test(
+    /\/app\/task_file\b|\/app\/output\b|\/app\/input\b|\/app\/solution\.\w+|\/app\/prompt\b|\/app\/[A-Za-z0-9._-]+\.(?:js|mjs|cjs|ts|py|cpp|cc|cxx|h|hpp|rs|go|java|rb|sql|txt|json)\b|\/task_file\/|\/verifier\/|\/tmp\/natlang-|\/workspace\/[A-Za-z0-9._-]+/.test(
       trimmed,
     )
   ) {
     return { ok: false, reason: 'contains hardcoded task-specific path' };
+  }
+  // 2b. Reject single-task episode summaries that leaked into legacy KB records (e.g. "Polyglot ... engineering task (`raindrops`): ... Implemented the raindrops ESM solution in ...")
+  if (
+    /\bengineering\s+task\s*\([`'"]?[A-Za-z0-9._-]+[`'"]?\)/i.test(trimmed) ||
+    /\bImplemented\s+the\s+[A-Za-z0-9._-]+(?:\s+(?:ESM|JS|JavaScript|TypeScript|C\+\+|Python|SQL))?\s+solution\b/i.test(trimmed) ||
+    /\bRead\s+[`'"]?INSTRUCTIONS\b.*\bImplemented\b/i.test(trimmed) ||
+    /\bPattern:\s*rm\s+-f\s+<tmp>/i.test(trimmed)
+  ) {
+    return { ok: false, reason: 'contains single-task episode summary' };
   }
   if (
     /\bOpenThoughts-Agent\b|\btask_\d{3,}\b|\bNo other files modified\b/i.test(trimmed) ||
