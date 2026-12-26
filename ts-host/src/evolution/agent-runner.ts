@@ -1864,8 +1864,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       const initialSolveSeconds =
         specCriticEnabled && maxSeconds !== undefined
           ? (maxSeconds <= 30
-              ? Math.max(1, Math.floor(maxSeconds * 0.72))
-              : Math.max(30, Math.min(Math.floor(maxSeconds * 0.72), maxSeconds - 45)))
+              ? Math.max(1, Math.floor(maxSeconds * 0.75))
+              : Math.max(30, maxSeconds - Math.min(35, Math.max(20, Math.floor(maxSeconds * 0.12)))))
           : maxSeconds;
       const signal = initialSolveSeconds ? AbortSignal.timeout(initialSolveSeconds * 1000) : undefined;
       try {
