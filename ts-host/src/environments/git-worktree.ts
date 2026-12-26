@@ -41,7 +41,11 @@ export type GitWorktreeEnvironmentOptions = {
   security?: Partial<SecurityPolicy>;
 };
 
-const DEFAULT_HOST_CHILD_VMEM_KB = 4 * 1024 * 1024; // 4 GiB per-child virtual memory cap
+// 16 GiB virtual address space cap: high enough for Node.js v24 + V8 pointer compression +
+// WebAssembly guard pages (undici/llhttp reserves an 8 GiB virtual guard region with near-zero RSS),
+// while still making runaway allocations (e.g. `dp = [0] * 10**10`) fail cleanly with MemoryError
+// inside the subprocess instead of OOM-killing the parent RL cgroup.
+const DEFAULT_HOST_CHILD_VMEM_KB = 16 * 1024 * 1024; // 16 GiB per-child virtual memory cap
 
 function hostBoundedBashArgs(command: string): [string, string, string, string] {
   // Enforce a per-child virtual-memory cap so runaway model code (e.g. `dp = [0] * 10**10`)
