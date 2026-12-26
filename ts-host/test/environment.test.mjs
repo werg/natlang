@@ -296,12 +296,14 @@ test('GitWorktreeEnvironment caps runaway child memory so model code raises Memo
     assert.equal(ok.exitCode, 0);
     assert.equal(ok.stdout.trim(), '123');
 
-    // Node.js v24 + undici/llhttp WebAssembly needs >4 GiB virtual address space for Wasm guard pages.
-    const nodeWasm = await env.exec(`${JSON.stringify(process.execPath)} -e "fetch('http://127.0.0.1:1').catch(()=>{}); console.log('WASM_OK')"`);
-    assert.equal(nodeWasm.exitCode, 0, `expected Node Wasm/fetch to succeed under child vmem cap, stderr=${nodeWasm.stderr}`);
+    // Node.js v24 + undici/llhttp + QuickJS-Wasm need >16 GiB virtual address space for 8 GiB Wasm guard pages.
+    const nodeWasm = await env.exec(
+      `${JSON.stringify(process.execPath)} -e "fetch('http://127.0.0.1:1').catch(()=>{}); new WebAssembly.Memory({ initial: 1, maximum: 64 }); console.log('WASM_OK')"`,
+    );
+    assert.equal(nodeWasm.exitCode, 0, `expected Node Wasm/fetch + WebAssembly.Memory to succeed under child vmem cap, stderr=${nodeWasm.stderr}`);
     assert.match(nodeWasm.stdout, /WASM_OK/);
 
-    const oom = await env.exec('python3 -c "x = bytearray(18 * 1024**3)"');
+    const oom = await env.exec('python3 -c "x = bytearray(34 * 1024**3)"');
     assert.notEqual(oom.exitCode, 0);
     assert.match(oom.stderr, /MemoryError|Killed|Cannot allocate/i);
   } finally {
