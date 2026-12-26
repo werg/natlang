@@ -1,0 +1,39 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-asymmetric-coalition-politics",
+  "version": "0.1.0",
+  "description": "Coalition diplomacy via mailbox messaging, leader containment, endgame betrayal timing, civic stability floors, and asymmetric overlord-vs-party adaptation for civic chronicle and dungeon lords arenas.",
+  "include": [
+    "SKILL.md",
+    "planCoalitionStrategy.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "negotiate-multi-agent-coalition",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [],
+      "tags": [
+        "civic-chronicle",
+        "dungeon-lords",
+        "coalition",
+        "diplomacy",
+        "politics",
+        "civic",
+        "stability",
+        "betrayal",
+        "asymmetric",
+        "dungeon",
+        "overlord",
+        "party",
+        "alliance"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

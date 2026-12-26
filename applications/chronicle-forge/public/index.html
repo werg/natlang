@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chronicle Forge — Autonomous Party Dungeon</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="crest" aria-hidden="true">⚔</div>
+        <div>
+          <h1>CHRONICLE FORGE</h1>
+          <div class="subtitle" id="floorSubtitle">Floor 1/5 · Sunken Catacombs</div>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="turn-pill" id="turnPill">
+          <span class="dot"></span>
+          <span id="turnText">Round 1 · Seraphina's Turn</span>
+        </div>
+
+        <button class="btn btn-gold" id="btnStep" title="Execute the next unit's Gambit turn">▶ Step Turn</button>
+        <button class="btn" id="btnRound" title="Execute one full combat round">⏭ Full Round</button>
+        <button class="btn btn-emerald" id="btnAuto" title="Toggle autonomous Gambit battle">⚡ Auto-Run</button>
+        <select class="select-compact" id="speedSelect" title="Auto-Run speed">
+          <option value="1100">0.7×</option>
+          <option value="750" selected>1×</option>
+          <option value="400">2×</option>
+          <option value="220">3×</option>
+        </select>
+        <button class="btn" id="btnOverride" title="Manually command the active hero on the grid">✋ Manual</button>
+        <button class="btn btn-gold hidden" id="btnCrossroads" title="Open Branching Chamber & Generative Relic Forge">🗺 Crossroads &amp; Forge</button>
+        <button class="btn btn-descend hidden" id="btnNextFloor">⬇ Descend Floor</button>
+        <button class="btn btn-ghost" id="btnNew" title="Start a fresh dungeon run">↻ New Run</button>
+        <button class="btn btn-ghost" id="btnMute" title="Toggle procedural audio">🔊</button>
+      </div>
+
+      <div class="tinker-pill" id="tinkerPill" title="Live Tinker API inference health">
+        <span class="tinker-dot" id="tinkerDot"></span>
+        <span id="tinkerStatus">Tinker API</span>
+      </div>
+    </header>
+
+    <!-- Main Tactical Workspace -->
+    <main class="workspace">
+      <!-- Left / Center: Dungeon Board + Override Bar + Campfire Orders + Party Roster -->
+      <section class="arena-column">
+        <div class="board-frame">
+          <canvas id="dungeonCanvas" width="880" height="720"></canvas>
+
+          <!-- Encounter Banner Overlay (Floor Clear / Victory / Defeat) -->
+          <div class="encounter-banner hidden" id="encounterBanner">
+            <div class="banner-card">
+              <h2 id="bannerTitle">Chamber Cleared!</h2>
+              <p id="bannerText">Rest at the campfire, forge improved Gambits, or descend to confront the Dungeon Master's counter-adaptation.</p>
+              <div class="banner-actions">
+                <button class="btn btn-gold" id="btnBannerCrossroads">🗺 Branching Crossroads &amp; Relic Forge</button>
+                <button class="btn btn-emerald" id="btnBannerDescend">⬇ Descend &amp; Trigger DM Adaptation</button>
+                <button class="btn" id="btnBannerDismiss">🔥 Stay at Campfire</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Dramatic Chrono-Shift Phase-2 Boss Banner -->
+          <div class="chrono-banner hidden" id="chronoBanner">
+            ⏳ CHRONO-SHIFT: PHASE II — THE CHRONOMANCER REWROTE ITS MONSTER GAMBIT!
+          </div>
+
+          <!-- Crisp Chain-Domino / Prism / 2-Ply Combo Callout Banner -->
+          <div class="combo-callout-banner hidden" id="comboCalloutBanner">
+            <div class="combo-callout-title" id="comboCalloutTitle">💥 CHAIN-DOMINO COMBO!</div>
+            <div class="combo-callout-sub" id="comboCalloutSub">Alchemical Keg Cascade!</div>
+          </div>
+
+          <!-- Hover Tooltip -->
+          <div class="tile-tooltip hidden" id="tileTooltip"></div>
+        </div>
+
+        <!-- Glowing Party Bond Synergy Ribbon -->
+        <div class="bond-ribbon" id="bondRibbon">
+          <div class="bond-ribbon-head">
+            <span class="bond-title">✦ PARTY SYNERGY BONDS</span>
+            <span class="combo-streak" id="comboStreakBadge">Streak ×0</span>
+          </div>
+          <div class="bond-pills" id="bondPills">
+            <span class="muted">Trigger cross-hero combos (Freeze→Shatter, Acid→Frost Brittle, Bash→Acid) to awaken Bond Perks!</span>
+          </div>
+        </div>
+
+        <!-- Manual Override Action Strip (visible when Manual mode is active) -->
+        <div class="override-bar hidden" id="overrideBar">
+          <div class="override-title" id="overrideLabel">Manual Command: Seraphina</div>
+          <div class="override-buttons" id="overrideButtons"></div>
+          <div class="override-hint" id="overrideHint">Choose an action, then click a highlighted tile or enemy on the board.</div>
+        </div>
+
+        <!-- Campfire Tactical Order Bar -->
+        <div class="campfire-bar">
+          <div class="campfire-head">
+            <span class="campfire-badge">🔥 CAMPFIRE GAMBIT FORGE</span>
+            <select id="orderHeroSelect" class="select-compact">
+              <option value="auto">Auto-Detect Hero</option>
+              <option value="seraphina">Seraphina (Paladin)</option>
+              <option value="orin">Orin (Arcanist)</option>
+              <option value="kira">Kira (Ranger)</option>
+              <option value="bram">Bram (Alchemist)</option>
+              <option value="party">Whole Party</option>
+            </select>
+            <input
+              id="orderInput"
+              type="text"
+              placeholder='Order a hero in plain English, e.g. "Seraphina: always shield bash enemies into lava when adjacent"'
+            />
+            <button class="btn btn-gold" id="btnForgeOrder">⚒ Forge Gambit</button>
+          </div>
+          <div class="preset-chips" id="presetChips">
+            <button class="chip" data-hero="seraphina" data-order="Seraphina: always shield bash enemies into lava or pillars when adjacent, and taunt whenever Orin is below 55% HP">🔥 Lava Bash &amp; Protect Orin</button>
+            <button class="chip" data-hero="bram" data-order="Bram: prioritize healing any ally below 50% HP with healing_elixir before throwing acid_flask">🧪 Strict Triage Healer</button>
+            <button class="chip" data-hero="orin" data-order="Orin: freeze clustered enemies with frost_nova to cancel telegraphs, then shatter frozen foes with arcane_bolt">❄ Freeze &amp; Shatter</button>
+            <button class="chip" data-hero="kira" data-order="Kira: prioritize volley on acid-shredded enemies and grab nearby treasure chests for relics">🏹 Acid Volley &amp; Relics</button>
+            <button class="chip" data-hero="party" data-order="Exploit Alchemical Keg domino blasts, Arcane Prism 90-degree beam deflections around pillars, and coordinate 2-Ply Setup to Finisher combos via ctx.party.declareSetup and ctx.party.setups()">💥 Keg Dominoes &amp; 2-Ply Combos</button>
+          </div>
+          <div class="order-feedback hidden" id="orderFeedback"></div>
+        </div>
+
+        <!-- 4-Hero Party Roster -->
+        <div class="party-grid" id="partyGrid"></div>
+      </section>
+
+      <!-- Right Drawer: Gambit Forge, DM Intel, Chronicle -->
+      <aside class="drawer">
+        <nav class="drawer-tabs">
+          <button class="tab active" data-tab="gambit">⚔ Gambit Forge</button>
+          <button class="tab" data-tab="dm">👁 DM Intel</button>
+          <button class="tab" data-tab="chronicle">📜 Chronicle</button>
+        </nav>
+
+        <!-- Compact Autonomous Live-Coding Pulse Bar -->
+        <div class="coding-pulse-bar" id="codingPulseBar">
+          <div class="coding-pulse-agents" id="codingAgentPills"></div>
+          <div class="coding-pulse-actions">
+            <button class="btn btn-tiny btn-emerald" id="btnToggleAutoCode" title="Toggle continuous autonomous Gambit code-writing">⚡ Auto-Code: ON</button>
+            <button class="btn btn-tiny btn-gold" id="btnTriggerLiveCode" title="Trigger live physics-search Gambit synthesis for selected hero">↻ Evolve</button>
+          </div>
+        </div>
+
+        <!-- Tab 1: Hero Gambit Forge -->
+        <div class="tab-panel active" id="tab-gambit">
+          <div class="hero-inspect-head">
+            <div>
+              <h3 id="inspectHeroName">Seraphina · Dawnshield Paladin</h3>
+              <div class="meta-line" id="inspectHeroMeta">Gambit v1 · starter</div>
+            </div>
+            <div class="inspect-actions">
+              <button class="btn btn-small" id="btnRollback" title="Rollback to previous verified Gambit">↶ Rollback</button>
+              <button class="btn btn-small btn-emerald" id="btnSaveCode" title="Verify in Training Arena & hot-swap">✓ Rehearse &amp; Swap</button>
+            </div>
+          </div>
+
+          <!-- Simulated Physics-Search Best-Chain Readout -->
+          <div class="card sim-preview-card" id="simPreviewCard">
+            <div class="card-title">
+              <span>🔬 Physics-Search Lookahead (`ctx.sim`)</span>
+              <span class="version-tag" id="simScoreTag">ready</span>
+            </div>
+            <div id="simPreviewBody" class="muted">Inspecting 1-ply forward model, elemental clusters, and telegraph-shift vectors...</div>
+          </div>
+
+          <!-- Sleek Live Gambit Coding Stream Feed -->
+          <div class="card coding-stream-card">
+            <div class="card-title">
+              <span>⚡ Live Gambit Coding Stream</span>
+              <span class="version-tag" id="codingStreamCount">0 swaps</span>
+            </div>
+            <div class="coding-stream-list" id="codingStreamList">
+              <div class="muted">Heroes &amp; DM autonomously rewrite search Gambits on AoE damage, missed combos, Miniboss traits, or Library unlocks.</div>
+            </div>
+          </div>
+
+          <!-- Live Tinker Decision Probability Card -->
+          <div class="card decision-card" id="decisionCard">
+            <div class="card-title">🧠 Live Tinker Tactical Cortex (`ctx.decide`)</div>
+            <div id="decisionBody" class="muted">Step combat to inspect calibrated Tinker logprob probabilities for this hero.</div>
+          </div>
+
+          <!-- Training Arena Rehearsal Badges -->
+          <div class="card">
+            <div class="card-title">🏟 Training Arena Rehearsal (5+ Combat Dummies)</div>
+            <div class="rehearsal-badges" id="rehearsalBadges"></div>
+          </div>
+
+          <!-- Live TypeScript Gambit Editor -->
+          <div class="card code-card">
+            <div class="card-title">
+              <span>📜 TypeScript Gambit (`decideTurn(ctx)`)</span>
+              <span class="version-tag" id="codeVersionTag">v1</span>
+            </div>
+            <textarea id="codeEditor" spellcheck="false"></textarea>
+            <div class="code-errors hidden" id="codeErrors"></div>
+          </div>
+
+          <!-- +/- Diff Viewer -->
+          <div class="card">
+            <div class="card-title">± Latest Gambit Evolution Diff</div>
+            <div class="diff-view" id="heroDiffView"></div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Evolving Dungeon Master Intel -->
+        <div class="tab-panel" id="tab-dm">
+          <div class="card dm-taunt-card">
+            <div class="card-title">👁 Evolving Dungeon Master</div>
+            <div class="dm-doctrine-title" id="dmDoctrineTitle">Baseline Chamber Guard</div>
+            <blockquote class="dm-taunt" id="dmTaunt">"Step into the Sunken Catacombs, little pawns."</blockquote>
+            <div class="dm-diagnosis" id="dmDiagnosis">Observing party opening patterns on Floor 1.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">💀 Active Chamber Threats</div>
+            <div class="enemy-list" id="enemyList"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>⚙ Monster AI Doctrine (`decideMonster(ctx)`)</span>
+              <span class="version-tag" id="dmVersionTag">v1</span>
+            </div>
+            <pre class="code-readonly" id="dmCodeView"></pre>
+          </div>
+
+          <div class="card">
+            <div class="card-title">± Dungeon Master Counter-Adaptation Diff</div>
+            <div class="diff-view" id="dmDiffView"></div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Chronicle & Banter -->
+        <div class="tab-panel" id="tab-chronicle">
+          <div class="card">
+            <div class="card-title">💬 Party Combat Banter</div>
+            <div class="banter-list" id="banterList"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">📊 Floor Combo &amp; Hazard Telemetry</div>
+            <div class="stats-grid" id="floorStatsGrid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">📜 Combat Chronicle</div>
+            <div class="log-list" id="combatLogList"></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Between-Floor Branching Chamber & Generative Relic Forge Modal -->
+  <div class="modal-backdrop hidden" id="branchModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="branchModalTitle">🗺 Dungeon Crossroads &amp; Generative Relic Forge</h2>
+          <div class="subtitle" id="branchModalSub">Tinker analyzes your party's Gambits to forge a bespoke Relic &amp; custom Miniboss Trait. Choose your chamber path!</div>
+        </div>
+        <button class="btn btn-ghost btn-small" id="btnCloseBranchModal">✕ Close</button>
+      </div>
+
+      <!-- Tinker Generative Encounter Forge Panel -->
+      <div class="forge-panel">
+        <div class="forge-panel-head">
+          <span class="campfire-badge">⚒ TINKER GENERATIVE RELIC &amp; MINIBOSS FORGE</span>
+          <button class="btn btn-gold btn-small" id="btnRunEncounterForge">✨ Forge via Tinker</button>
+        </div>
+        <div class="forge-grid" id="forgePreviewGrid">
+          <div class="muted">Click "Forge via Tinker" to inspect your party's Gambits and generate a balanced Enchanted Relic + custom Miniboss Counter-Trait.</div>
+        </div>
+      </div>
+
+      <!-- Branch Target Hero Selector -->
+      <div class="branch-target-bar">
+        <label for="branchHeroSelect">Chamber Target Hero:</label>
+        <select id="branchHeroSelect" class="select-compact">
+          <option value="seraphina">Seraphina (Paladin · Unlock: Solar Flare)</option>
+          <option value="orin">Orin (Arcanist · Unlock: Chain Lightning)</option>
+          <option value="kira">Kira (Ranger · Unlock: Frost Arrow)</option>
+          <option value="bram">Bram (Alchemist · Unlock: Alchemist Fire)</option>
+        </select>
+        <span class="branch-status muted" id="branchChosenStatus">No chamber path selected yet.</span>
+      </div>
+
+      <!-- 4 Branching Chamber Cards -->
+      <div class="branch-grid" id="branchCardsGrid"></div>
+
+      <div class="modal-footer">
+        <button class="btn" id="btnBranchStay">🔥 Return to Campfire</button>
+        <button class="btn btn-gold" id="btnBranchDescend">⬇ Descend to Next Floor (DM Adapts)</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

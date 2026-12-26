@@ -289,6 +289,17 @@ export async function hourEnds(s, claiming) {
       emit(s, { at: x, id: 'bell' }, 'bell')
       log(s, 'The bridge bell sounded for ' + (winner === 'blue' ? 'Greykeep' : 'Redhaven') + '.')
     }
+    if (feature(x, 'score')) {
+      s.lastBell = {
+        hour: s.t,
+        clock: s.clock,
+        winner,
+        blue,
+        red,
+        bells: [...s.bells],
+        at: x,
+      }
+    }
     for (const a of bands) {
       a.fatigue = bound(a.fatigue + 2)
       if (side(a) !== winner) {

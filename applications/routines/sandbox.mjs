@@ -123,20 +123,20 @@ function explain(e, interrupted) {
  * library's `semanticRepair` check expects. `accept(value, scene)` returns a problem string or null.
  * A question counts as a valid answer when the scene's `reply` option list allows it to be replayed.
  */
-export async function rehearse(body, scenes, { install, accept, prefix } = {}) {
+export async function rehearse(body, scenes, { install, accept, prefix, name = 'routine', steps = 400, memoryMB = 12 } = {}) {
   const problems = []
   for (const scene of scenes) {
     const replies = []
     try {
-      let out = await run(body, structuredClone(scene.observation), { install, prefix, replies, seed: 7 })
+      let out = await run(body, structuredClone(scene.observation), { install, prefix, name, steps, memoryMB, replies, seed: 7 })
       // A question is answered with its first option, then the body must finish.
       for (let asked = 0; out.kind === 'ask' && asked < 4; asked++) {
         replies.push({ key: out.key, value: out.options[0] })
-        out = await run(body, structuredClone(scene.observation), { install, prefix, replies, seed: 7 })
+        out = await run(body, structuredClone(scene.observation), { install, prefix, name, steps, memoryMB, replies, seed: 7 })
       }
       if (out.kind === 'ask') problems.push(`In "${scene.label}" the routine kept asking questions. Return a job after at most four.`)
       else {
-        const problem = accept(out.value, scene)
+        const problem = accept(out.value, scene, out.state)
         if (problem) problems.push(`In "${scene.label}" ${problem}`)
       }
     } catch (error) {

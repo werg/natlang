@@ -1,0 +1,8 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "starwright",
+  "version": "0.1.0",
+  "description": "Starwright: ISV Meridian — Starship Bridge & Autonomous AI-Officer Crisis Simulator.",
+  "include": ["mind/*.nl", "mind/*.ts", "package.json"],
+  "targets": { "main": { "entry": "mind/doctrine.nl" } }
+}

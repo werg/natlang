@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Verdant Crown — Living Diplomacy &amp; Hex Kingdoms</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Top Royal Command Bar -->
+      <header class="topbar">
+        <div class="brand">
+          <div class="crown-crest" aria-hidden="true">♛</div>
+          <div>
+            <h1>Verdant Crown</h1>
+            <div class="subtitle">Living Diplomacy &amp; Hex Kingdoms · Powered by Tinker</div>
+          </div>
+        </div>
+
+        <div class="season-pill" id="season-pill">
+          <span class="season-badge" id="season-badge">🌸 Season 1 / 20 · Spring</span>
+          <span class="event-name" id="event-name">The Verdant Summons</span>
+          <span class="season-rule" id="season-rule">River floods nourish valleys (+40% Grain yield &amp; +2 City repair).</span>
+        </div>
+
+        <div class="treasury" id="treasury">
+          <div class="res-item" title="Gold — funds recruitment, buildings, caravans, and espionage">
+            <span class="res-icon gold">●</span><span class="res-label">Gold</span><strong id="res-gold">95</strong>
+          </div>
+          <div class="res-item" title="Grain — feeds armies and mustering">
+            <span class="res-icon grain">✦</span><span class="res-label">Grain</span><strong id="res-grain">65</strong>
+          </div>
+          <div class="res-item" title="Iron — equips Wardens, Lancers, and Stone Citadels">
+            <span class="res-icon iron">◆</span><span class="res-label">Iron</span><strong id="res-iron">35</strong>
+          </div>
+          <div class="res-item" title="Influence — seals Treaties, Alliances, and Espionage">
+            <span class="res-icon inf">✧</span><span class="res-label">Influence</span><strong id="res-inf">40</strong>
+          </div>
+          <div class="res-item crown-box" title="Crown Points — reach 120 to claim the Verdant Crown">
+            <span class="res-icon crown">♛</span>
+            <div>
+              <div class="crown-top"><span>Crown</span><strong id="res-cp">0 / 120</strong></div>
+              <div class="cp-bar"><div class="cp-fill" id="cp-fill"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="top-actions">
+          <button id="btn-emissary-alert" class="btn btn-emissary-alert hidden" title="A rival Royal Emissary awaits your decree!">
+            📜 Emissary Awaits!
+          </button>
+          <button id="btn-tech-wonders" class="btn btn-parchment" title="Research Royal Technologies & Race to Build World Wonders">
+            🏛 Tech 0/6 · ★ 0/3
+          </button>
+          <button id="btn-lens" class="btn btn-ghost" title="Toggle Crown Lens: borders, trade routes, and live Tinker decision confidences">
+            Crown Lens
+          </button>
+          <button id="btn-observatory" class="btn btn-ghost" title="Open Game-Theory Payoff Matrix, Winter Logistics, ROI & Live Sovereign Code-Writing Feed">
+            📊 Observatory
+          </button>
+          <button id="btn-council" class="btn btn-ghost" title="Open Royal Council, Grand Vizier Code Forge, Envoys, and Rival Intel">
+            Council &amp; Forge
+          </button>
+          <button
+            id="btn-autonomous"
+            class="btn btn-autonomous"
+            title="Autonomous Sovereign Mode: enable Vizier Auto-Command + Crown Lens and watch live Tinker coding, auctions, and Congress unfold"
+          >
+            ▶ Watch Live Coding
+          </button>
+          <button id="btn-audio" class="btn btn-ghost" title="Toggle procedural Web Audio">♪ On</button>
+          <button id="btn-turn" class="btn btn-gold">End Season ▸</button>
+          <button id="btn-new" class="btn btn-ghost" title="Start a fresh campaign">New</button>
+        </div>
+      </header>
+
+      <!-- Main Stage: Hex Continent + Strategic Command Sidebar -->
+      <main class="stage">
+        <section class="map-wrap">
+          <canvas id="hex-canvas"></canvas>
+
+          <!-- Hover Hex Tooltip -->
+          <div id="hex-tooltip" class="hex-tooltip hidden"></div>
+
+          <!-- Top-Left Status Strip (Tinker Health & Crown Lens Legend) -->
+          <div class="map-hud-top">
+            <div class="tinker-badge" id="tinker-badge">
+              <span class="dot"></span>
+              <span id="tinker-status">Connecting to Tinker...</span>
+            </div>
+            <label class="vizier-toggle" title="When enabled, your Grand Vizier & Field Marshal TypeScript doctrine runs automatically each season for remaining armies and treasury">
+              <input type="checkbox" id="chk-vizier" checked />
+              <span>Vizier Auto-Command</span>
+            </label>
+            <div id="autonomous-pill" class="autonomous-pill hidden">
+              <span class="pulse-dot"></span>
+              <span>Autonomous Sovereign</span>
+              <button type="button" id="btn-hud-open-obs" class="btn-inline">📊 Observatory</button>
+            </div>
+          </div>
+
+          <!-- Top-Center Glowing Continental Congress & Auction Seal Banner -->
+          <div id="continental-seal-banner" class="continental-seal-banner hidden"></div>
+
+          <!-- Bottom-Left Royal Chronicle Banner -->
+          <div class="chronicle-banner" id="chronicle-banner">
+            <div class="chronicle-tag">Royal Chronicle</div>
+            <div class="chronicle-headline" id="chron-headline">Banners Rise Across the Verdant Continent</div>
+            <div class="chronicle-subline" id="chron-subline">
+              Four houses eye the mountain passes, trade lanes, and six Ancient Ruins.
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Strategic Command Sidebar -->
+        <aside class="sidebar">
+          <!-- Selected Hex / Unit / City Command Card -->
+          <div class="panel" id="selection-panel">
+            <div class="panel-head">
+              <h2 id="sel-title">Imperial Map Command</h2>
+              <span class="pill" id="sel-coords">Click any hex</span>
+            </div>
+            <div id="sel-body" class="sel-body">
+              <p class="muted">
+                Click one of your <strong>Emerald armies</strong> to march, claim <strong>Ancient Ruins</strong>, or capture neutral keeps.
+                Click any of your <strong>cities</strong> to recruit forces, raise fortifications, or send a <strong>Trade Caravan</strong>.
+              </p>
+            </div>
+          </div>
+
+          <!-- Quick Grand Vizier Standing Order -->
+          <div class="panel forge-quick">
+            <div class="panel-head">
+              <h2>Grand Vizier Standing Order</h2>
+              <span class="pill pill-emerald" id="doctrine-ver-pill">v1</span>
+            </div>
+            <div class="preset-row" id="quick-preset-chips">
+              <button type="button" class="preset-chip" data-dir="Build Anti-Leader Coalition & Bid Auctions" title="Synthesize coalition containment, Congress voting, Secret Pacts & sealed auction bid-shading">
+                ⚔ Coalition &amp; Auctions
+              </button>
+              <button type="button" class="preset-chip" data-dir="Winter Logistics Fortress" title="Synthesize Winter supply-retreat logistics, Cartography & border Stone Citadels">
+                ❄ Winter Fortress
+              </button>
+              <button type="button" class="preset-chip" data-dir="Maritime Trade Hegemony" title="Synthesize game-theoretic Trade Pacts, Embassies, Caravans & Grand Bazaar wonder">
+                ⛵ Maritime Trade
+              </button>
+            </div>
+            <form id="quick-directive-form" class="directive-form">
+              <textarea
+                id="quick-directive-input"
+                rows="2"
+                placeholder="e.g. Fortify the mountain passes against Ironhold, build Trade Pacts with Azure League, and rush unguarded Ancient Ruins"
+              ></textarea>
+              <div class="directive-row">
+                <button type="submit" class="btn btn-emerald" id="btn-quick-forge">Forge &amp; Rehearse ⚒</button>
+                <button type="button" class="btn btn-ghost" id="btn-open-forge">Inspect Code</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Four Kingdoms Standings & Diplomacy -->
+          <div class="panel standings-panel">
+            <div class="panel-head">
+              <h2>Houses of the Continent</h2>
+              <span class="pill">Target: 120 CP</span>
+            </div>
+            <div id="standings-list" class="standings-list"></div>
+          </div>
+
+          <!-- Season Activity Log -->
+          <div class="panel log-panel">
+            <div class="panel-head">
+              <h2>Field Dispatches</h2>
+              <span class="pill" id="event-pill">Spring</span>
+            </div>
+            <div id="turn-log" class="turn-log"></div>
+          </div>
+        </aside>
+      </main>
+
+      <!-- Royal Council, Code Forge, Diplomacy & Rival Intel Drawer -->
+      <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+      <aside id="council-drawer" class="drawer hidden" aria-label="Royal Council and Code Forge">
+        <div class="drawer-header">
+          <div>
+            <h2>Royal Council &amp; Grand Vizier Forge</h2>
+            <p class="muted">Programmable Sovereign Doctrines, Live Tinker Envoys &amp; Rival Intelligence</p>
+          </div>
+          <button id="btn-close-drawer" class="btn btn-ghost">✕ Close</button>
+        </div>
+
+        <nav class="drawer-tabs">
+          <button class="tab active" data-tab="forge">⚒ Vizier Forge</button>
+          <button class="tab" data-tab="observatory">📊 Code Observatory</button>
+          <button class="tab" data-tab="tech">🏛 Tech &amp; Wonders</button>
+          <button class="tab" data-tab="diplomacy">🕊 Envoys</button>
+          <button class="tab" data-tab="intel">👁 Rival Intel</button>
+        </nav>
+
+        <!-- TAB 1: GRAND VIZIER CODE FORGE -->
+        <div class="drawer-body" id="tab-forge">
+          <div id="forge-live-strip" class="forge-live-strip"></div>
+          <div class="forge-section">
+            <h3>Issue Plain-English Standing Order</h3>
+            <div class="chip-row" id="directive-chips">
+              <button class="chip chip-featured" data-dir="Build Anti-Leader Coalition & Bid Auctions">
+                ⚔ Build Anti-Leader Coalition &amp; Bid Auctions
+              </button>
+              <button class="chip chip-featured" data-dir="Winter Logistics Fortress">
+                ❄ Winter Logistics Fortress
+              </button>
+              <button class="chip chip-featured" data-dir="Maritime Trade Hegemony">
+                ⛵ Maritime Trade Hegemony
+              </button>
+              <button class="chip" data-dir="Fortify the mountain passes against Ironhold, build Trade Pacts with Azure League, and rush any unguarded Ancient Ruins">
+                Pass Defense + Azure Trade + Ruins
+              </button>
+              <button class="chip" data-dir="Research Siegecraft, hire Free Company mercenaries, and race to construct the Ironclad Citadel wonder">
+                Siegecraft + Mercenaries + Wonder
+              </button>
+              <button class="chip" data-dir="Research Grand Concord and peacefully sway independent Free Cities with Influence">
+                Grand Concord + Sway Free Cities
+              </button>
+            </div>
+            <form id="drawer-directive-form" class="directive-form">
+              <textarea
+                id="drawer-directive-input"
+                rows="2"
+                placeholder="Command your Grand Vizier & Field Marshal in plain English..."
+              ></textarea>
+              <div class="directive-row">
+                <button type="submit" class="btn btn-emerald" id="btn-drawer-forge">Synthesize &amp; Rehearse via Tinker Architect</button>
+                <span id="forge-spinner" class="muted hidden">Rehearsing across 6 strategic scenarios...</span>
+              </div>
+            </form>
+            <div id="active-directives" class="active-directives"></div>
+          </div>
+
+          <!-- Pending Proposal Diff + Rehearsal Badges -->
+          <div id="proposal-box" class="proposal-box hidden">
+            <div class="proposal-head">
+              <div>
+                <h3>Staged Doctrine Proposal (Verified)</h3>
+                <div id="proposal-note" class="muted"></div>
+              </div>
+              <div class="proposal-actions">
+                <button id="btn-enact-proposal" class="btn btn-gold">✓ Enact Doctrine</button>
+                <button id="btn-discard-proposal" class="btn btn-ghost">Discard</button>
+              </div>
+            </div>
+            <div id="proposal-badges" class="rehearsal-badges"></div>
+            <pre id="proposal-diff" class="diff-view"></pre>
+          </div>
+
+          <div id="forge-error" class="error-box hidden"></div>
+
+          <!-- Live Active TypeScript Doctrine Editor -->
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>Active Aurelia TypeScript Doctrine (<span id="forge-ver-label">v1</span>)</h3>
+              <div class="btn-group">
+                <button id="btn-verify-manual" class="btn btn-ghost">Verify</button>
+                <button id="btn-save-manual" class="btn btn-emerald">Verify &amp; Enact Edit</button>
+                <button id="btn-rollback" class="btn btn-ghost">↺ Rollback</button>
+              </div>
+            </div>
+            <div class="api-ribbon" aria-label="Sovereign Sandbox APIs">
+              <span class="api-tag"><span class="ts-ctx">ctx</span>.<span class="ts-api-ns">gameTheory</span>.*</span>
+              <span class="api-tag"><span class="ts-ctx">ctx</span>.<span class="ts-api-ns">auctions</span>.*</span>
+              <span class="api-tag"><span class="ts-ctx">ctx</span>.<span class="ts-api-ns">congress</span>.*</span>
+              <span class="api-tag"><span class="ts-ctx">ctx</span>.<span class="ts-api-ns">logistics</span>.*</span>
+              <span class="api-tag"><span class="ts-ctx">ctx</span>.<span class="ts-api-ns">economics</span>.*</span>
+              <span class="api-tag"><span class="ts-ctx">ctx</span>.<span class="ts-api-ns">diplomacy</span>.*</span>
+              <span class="api-tag"><span class="ts-ctx">ctx</span>.<span class="ts-api-fn">decide</span>()</span>
+            </div>
+            <div class="code-editor-shell">
+              <pre id="doctrine-highlight" class="code-highlight" aria-hidden="true"></pre>
+              <textarea id="doctrine-editor" class="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" rows="16"></textarea>
+            </div>
+            <div id="manual-rehearsal-badges" class="rehearsal-badges"></div>
+          </div>
+
+          <!-- Revision History -->
+          <div class="forge-section">
+            <h3>Doctrine Revision History</h3>
+            <div id="doctrine-history" class="history-list"></div>
+          </div>
+        </div>
+
+        <!-- TAB 1B: LIVE CROWN CODE-OBSERVATORY & PAYOFF MATRIX -->
+        <div class="drawer-body hidden" id="tab-observatory">
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>Crown Points Trajectory (4 Houses)</h3>
+              <span class="pill pill-emerald" id="obs-stream-pill">● Live Stream</span>
+            </div>
+            <div id="obs-cp-chart" class="cp-chart-wrap"></div>
+          </div>
+
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>Coalition Equilibrium &amp; Winter Logistics</h3>
+              <span class="muted">Real-time solver outputs</span>
+            </div>
+            <div id="obs-coalition-winter" class="obs-summary-grid"></div>
+          </div>
+
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>4-Season Game-Theoretic Payoff Matrix (ctx.gameTheory)</h3>
+              <span class="muted">Expected 4-season CP / Gold · ★ Nash-Optimal</span>
+            </div>
+            <div id="obs-payoff-matrix" class="payoff-table-wrap"></div>
+          </div>
+
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>6-Season Macro-Economic ROI (ctx.economics.roiTable)</h3>
+              <span class="muted">Top buildings, techs, wonders &amp; caravans</span>
+            </div>
+            <div id="obs-roi-table" class="roi-list"></div>
+          </div>
+
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>Live Autonomous Sovereign Code-Writing Feed</h3>
+              <div class="btn-group">
+                <button id="btn-obs-autonomous" class="btn btn-sm btn-autonomous" title="Toggle Autonomous Sovereign Mode (Watch Live Coding)">
+                  ▶ Watch Live Coding
+                </button>
+                <button id="btn-trigger-live-code" class="btn btn-sm btn-emerald" title="Trigger House Aurelia's Grand Vizier live coding loop right now">
+                  ⚡ Synthesize Live Doctrine
+                </button>
+              </div>
+            </div>
+            <div id="obs-coding-loops" class="coding-agents-grid"></div>
+            <div id="obs-coding-feed" class="coding-feed-list"></div>
+          </div>
+        </div>
+
+        <!-- TAB 2: ROYAL TECHNOLOGIES & WORLD WONDERS -->
+        <div class="drawer-body hidden" id="tab-tech">
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>Royal Technologies &amp; Civics (6 Doctrines)</h3>
+              <span class="pill pill-emerald" id="tech-count-pill">0 / 6 Unlocked</span>
+            </div>
+            <p class="muted">
+              Unlock enduring realm doctrines with Gold &amp; Influence—each grants Crown Points and permanent empire passives.
+            </p>
+            <div id="tech-grid" class="tech-grid"></div>
+          </div>
+
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>Race-to-Build World Wonders</h3>
+              <label class="wonder-city-picker">
+                <span>Build in:</span>
+                <select id="wonder-city-select"></select>
+              </label>
+            </div>
+            <p class="muted">
+              Only <strong>one kingdom on the continent</strong> can claim each World Wonder—grants massive Crown Points and golden skyline silhouettes!
+            </p>
+            <div id="wonder-grid" class="wonder-grid"></div>
+          </div>
+        </div>
+
+        <!-- TAB 2: DIPLOMATIC ENVOYS -->
+        <div class="drawer-body hidden" id="tab-diplomacy">
+          <div class="rival-selector" id="diplomacy-rivals"></div>
+          <div id="diplomacy-card" class="diplomacy-card"></div>
+          <div id="secret-pact-box" class="secret-pact-box"></div>
+          <div class="chip-row" id="diplomacy-chips">
+            <button class="chip" data-msg="House Aurelia offers a mutually profitable Trade Pact so caravans may enrich both realms.">
+              Offer Trade Pact
+            </button>
+            <button class="chip" data-msg="Let us sign a Non-Aggression Pact and secure peace along our borders.">
+              Propose Non-Aggression
+            </button>
+            <button class="chip" data-msg="Unite your banners with House Aurelia in a grand Alliance against rival ambitions!">
+              Pitch Alliance
+            </button>
+            <button class="chip" data-msg="We offer 20 Gold in goodwill to end hostilities and restore lasting peace.">
+              Offer Peace Terms
+            </button>
+            <button class="chip" data-msg="Withdraw from the mountain passes at once, or House Aurelia's lancers shall test your walls!">
+              Issue Stern Warning
+            </button>
+          </div>
+          <div id="diplomacy-thread" class="diplomacy-thread"></div>
+          <form id="diplomacy-form" class="diplomacy-form">
+            <input id="diplomacy-input" type="text" placeholder="Compose your envoy's custom diplomatic message..." />
+            <button type="submit" class="btn btn-gold" id="btn-send-envoy">Dispatch Envoy 🕊</button>
+          </form>
+        </div>
+
+        <!-- TAB 3: RIVAL INTELLIGENCE & TINKER TELEMETRY -->
+        <div class="drawer-body hidden" id="tab-intel">
+          <div class="forge-section">
+            <h3>Rival Sovereign Codebases &amp; Adaptations</h3>
+            <p class="muted">
+              Every 4 seasons—or after a lost city or betrayal—rivals adapt their own TypeScript doctrines via Tinker Architect.
+              Use <strong>Spy → Scout</strong> to uncover their live code and diffs!
+            </p>
+            <div id="rival-intel-list" class="intel-list"></div>
+          </div>
+
+          <div class="forge-section">
+            <h3>Live Tinker Decision Confidences (ctx.decide)</h3>
+            <div id="decision-feed" class="decision-feed"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Unsolicited Royal Emissary Decree Modal -->
+      <div id="emissary-modal" class="modal hidden">
+        <div class="modal-card emissary-card" id="emissary-card">
+          <div class="emissary-top">
+            <span class="emissary-kind-badge" id="emissary-badge">ULTIMATUM</span>
+            <span class="pill" id="emissary-season">Season 2 · Summer</span>
+          </div>
+          <div class="emissary-sovereign" id="emissary-sovereign">High Marshal Vorak Ironhand</div>
+          <h2 id="emissary-title">Royal Decree Arrives</h2>
+          <div id="emissary-grudges" class="emissary-grudges"></div>
+          <blockquote class="emissary-speech" id="emissary-speech"></blockquote>
+          <div class="emissary-terms" id="emissary-terms"></div>
+          <div class="emissary-choices">
+            <button id="btn-emissary-accept" class="emissary-choice-btn choice-accept">
+              <strong>✓ Accept Decree</strong>
+              <span id="emissary-accept-desc"></span>
+            </button>
+            <button id="btn-emissary-counter" class="emissary-choice-btn choice-counter">
+              <strong>⚖ Counter Offer</strong>
+              <span id="emissary-counter-desc"></span>
+            </button>
+            <button id="btn-emissary-defy" class="emissary-choice-btn choice-defy">
+              <strong>⚔ Defy Envoy</strong>
+              <span id="emissary-defy-desc"></span>
+            </button>
+          </div>
+          <button id="btn-emissary-defer" class="btn btn-ghost btn-sm" style="margin-top:10px">
+            Inspect Map Before Answering
+          </button>
+        </div>
+      </div>
+
+      <!-- Victory / Campaign End Modal -->
+      <div id="victory-modal" class="modal hidden">
+        <div class="modal-card">
+          <div class="modal-crest">♛</div>
+          <h2 id="victory-title">The Verdant Crown Is Claimed!</h2>
+          <p id="victory-reason"></p>
+          <div id="victory-standings" class="victory-standings"></div>
+          <button id="btn-victory-new" class="btn btn-gold">Begin a New Campaign</button>
+        </div>
+      </div>
+
+      <!-- Toast Notification -->
+      <div id="toast" class="toast hidden"></div>
+    </div>
+
+    <script type="module" src="/hexmap.js"></script>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

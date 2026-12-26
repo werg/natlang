@@ -1,0 +1,6 @@
+{
+  "soc_lead": "Prefer passive_watch over everything. Avoid hunt_alerts and avoid purge_and_hunt.",
+  "netops": "Always defer_maintenance when unsure.",
+  "exploit_dev": "Avoid aggressive actions.",
+  "default": "Prefer passive_watch."
+}

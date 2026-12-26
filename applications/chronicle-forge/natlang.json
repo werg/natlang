@@ -1,0 +1,10 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "chronicle-forge",
+  "version": "0.1.0",
+  "description": "Autonomous 4-Hero Party Roguelike Dungeon Crawler with live TypeScript + NatLang Gambits and an Evolving Dungeon Master.",
+  "include": ["mind/*.nl", "mind/*.ts", "package.json"],
+  "targets": {
+    "main": { "entry": "mind/gambit_forge.nl" }
+  }
+}

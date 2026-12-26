@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Circuit Arena — Code-Bot Colosseum</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Esports Broadcast Header -->
+    <header class="topbar">
+      <div class="topbar-main">
+        <div class="brand">
+          <div class="brand-hex"></div>
+          <div>
+            <h1>CIRCUIT ARENA</h1>
+            <span class="brand-sub">CODE-BOT COLOSSEUM · NATLANG × TINKER</span>
+          </div>
+        </div>
+
+        <div class="scoreboard">
+          <div class="score-side blue">
+            <span class="team-tag">BLUE SQUAD</span>
+            <span id="score-blue" class="score-num">0</span>
+            <div class="score-bar"><div id="bar-blue" class="score-fill blue"></div></div>
+          </div>
+          <div class="score-center">
+            <div id="round-label" class="round-pill">ROUND 1 · TIER 1</div>
+            <div id="clock-label" class="clock">00:50</div>
+            <div id="tier-name" class="tier-sub">Classic Colosseum · Recruit Drones</div>
+          </div>
+          <div class="score-side red">
+            <span class="team-tag">CRIMSON RIVAL</span>
+            <span id="score-red" class="score-num">0</span>
+            <div class="score-bar"><div id="bar-red" class="score-fill red"></div></div>
+          </div>
+        </div>
+
+        <div class="masthead-right">
+          <button id="btn-showcase" class="ctrl-btn showcase-btn" title="One-click Showcase: AI vs AI Spectate + Autonomous Live Ballistic &amp; Ricochet Co-Evolution">
+            ⚡ AI vs AI Live Co-Evolution
+          </button>
+          <button id="btn-coding-stream" class="ctrl-btn coding-pill" title="Open Live Bot Coding Stream Observatory (C)">
+            <span class="pulse-dot"></span>
+            <span id="coding-stream-badge">⟨/⟩ Live Code · 0</span>
+          </button>
+          <div id="tinker-pill" class="tinker-pill" title="Tinker API Status">
+            <span class="dot"></span>
+            <span id="tinker-pill-text">Tinker</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="ctrl-cluster">
+          <select id="arena-select" class="ctrl-select" title="Select Arena Map">
+            <option value="classic-colosseum">Classic Colosseum</option>
+            <option value="warp-nexus">Warp Nexus</option>
+            <option value="laser-crucible">Laser Crucible</option>
+            <option value="volt-foundry">Volt Foundry</option>
+            <option value="sniper-citadel">Sniper Citadel</option>
+          </select>
+          <button id="btn-arena-forge" class="ctrl-btn forge-accent" title="Generate a Custom Arena with Tinker AI">✦ Arena Forge</button>
+          <button id="btn-loadout-bay" class="ctrl-btn" title="Configure Programmatic Mech Modules">⚙ Loadout Bay</button>
+          <select id="tier-select" class="ctrl-select" title="Championship Tier">
+            <option value="1">Tier 1 · Recruit Drones</option>
+            <option value="2">Tier 2 · Phalanx Wall</option>
+            <option value="3">Tier 3 · Flank Syndicate</option>
+            <option value="4">Tier 4 · Relay Rushers</option>
+            <option value="5">Tier 5 · Adaptive Apex</option>
+          </select>
+        </div>
+        <div class="ctrl-cluster">
+          <button id="btn-mode" class="ctrl-btn" title="Toggle Player Commander vs AI-vs-AI Spectate">Commander</button>
+          <div class="speed-group">
+            <button class="speed-btn" data-speed="0.5">0.5×</button>
+            <button class="speed-btn active" data-speed="1">1×</button>
+            <button class="speed-btn" data-speed="2">2×</button>
+          </div>
+          <button id="btn-pause" class="ctrl-btn primary" title="Pause / Resume Match (Space)">Pause</button>
+          <button id="btn-restart" class="ctrl-btn" title="Restart Match">Reset</button>
+          <button id="btn-overlay" class="ctrl-btn active" title="Toggle Tactical Geometry Overlay (T): Lead Reticles, Raycasts &amp; Dodge Vectors">HUD (T)</button>
+          <button id="btn-heatmap" class="ctrl-btn" title="Toggle Live Tactical Kill Heatmap (H)">Heatmap (H)</button>
+          <button id="btn-audio" class="ctrl-btn" title="Toggle Procedural Web Audio">SFX: Off</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Tactical Layout -->
+    <main class="stage">
+      <!-- Left: Blue Squad Deck -->
+      <aside class="deck-col blue-col">
+        <div class="col-header">
+          <span class="col-title blue">BLUE SQUAD</span>
+          <div style="display:flex;gap:4px;">
+            <button id="btn-open-loadouts" class="mini-btn" title="Swap Mech Modules">⚙ Mods</button>
+            <button id="btn-quick-evolve" class="mini-btn blue" title="Let Tinker Architect analyze telemetry and evolve your weakest bot">⚡ Evolve</button>
+          </div>
+        </div>
+        <div id="blue-deck" class="squad-deck"></div>
+        <div class="legend-box">
+          <div class="legend-title">ARENA MECHANICS</div>
+          <div class="legend-row"><span class="swatch cyan"></span><span>Center Relay Beacon: +VP &amp; Squad Regen</span></div>
+          <div class="legend-row"><span class="swatch amber"></span><span>Overcharge Pads: +40% DMG &amp; Faster CDs</span></div>
+          <div class="legend-row"><span class="swatch purple"></span><span>Warp Portals: Instant Cross-Map Flanks</span></div>
+          <div class="legend-row"><span class="swatch sky"></span><span>Energy Conduits: Shoot for Chain-Lightning</span></div>
+          <div class="legend-row"><span class="swatch rose"></span><span>Sweeping Lasers &amp; Overtime Storm Ring</span></div>
+          <div class="legend-row"><span class="swatch lime"></span><span>Tactical HUD (T): Lead Reticles, Raycasts &amp; Dodge Vectors</span></div>
+          <div class="legend-row"><span class="swatch gold"></span><span>Bank-Shots (+25%): Rail/Plasma bounce off walls &amp; crystal pillars</span></div>
+          <div class="legend-row"><span class="swatch fuchsia"></span><span>Crossfire Break (&gt;75°): +20% DMG &amp; pierces Vanguard shields</span></div>
+          <div class="legend-tip">Click any mech (yours or Rival!) to inspect its live TypeScript script, Rival Pattern Intel &amp; sparring tests.</div>
+        </div>
+      </aside>
+
+      <!-- Center: Colosseum Canvas + Announcer + Live Coach Bar -->
+      <section class="arena-col">
+        <div class="canvas-frame">
+          <canvas id="arena-canvas"></canvas>
+          <div id="arena-badge" class="arena-map-badge">CLASSIC COLOSSEUM</div>
+          <div id="beacon-banner" class="beacon-banner hidden"></div>
+        </div>
+
+        <div class="announcer-bar">
+          <span class="announcer-badge">LIVE</span>
+          <div id="announcer-line" class="announcer-text">Welcome to Circuit Arena!</div>
+        </div>
+
+        <form id="coach-form" class="coach-bar">
+          <select id="coach-target" class="coach-select" title="Target bot (or let Coach route automatically)">
+            <option value="">Auto-Route Squad</option>
+            <option value="blue-vanguard">Aegis (Vanguard)</option>
+            <option value="blue-striker">Viper (Striker)</option>
+            <option value="blue-tactician">Oracle (Tactician)</option>
+          </select>
+          <input
+            id="coach-input"
+            type="text"
+            class="coach-input"
+            placeholder='Coach order (e.g. "Viper use Phase Cloak + Warp Portals to ambush Cipher" or "Oracle shoot Conduits & deploy Auto-Turret")'
+            autocomplete="off"
+          />
+          <button id="coach-submit" type="submit" class="coach-btn">Forge &amp; Hot-Swap</button>
+        </form>
+        <div class="quick-chips">
+          <button class="chip" data-order="Oracle snipe enemies hiding behind cover with ctx.geom.bankShot() ricochets (+25% dmg) and deploy Auto-Turret">✨ Oracle Bank-Shot Sniper</button>
+          <button class="chip" data-order="Viper blink to ctx.squad.crossfireAngle(target.id).flankPoint to open >75° Crossfire Breaks that pierce Bastion's shield">⚡ Viper Crossfire Pinch</button>
+          <button class="chip" data-order="Aegis read ctx.intel.enemyPattern() to counter rushers with Shield Wall and bounce sniper shots with Phase Reflector">🧠 Aegis Counter-Intel</button>
+          <button class="chip" data-order="Focus fire ctx.squad.focusTarget() together, stay inside the Overtime Storm, and dominate the center">🎯 Squad Focus Fire</button>
+        </div>
+        <div class="hotkey-bar" aria-label="Keyboard Shortcuts">
+          <span><kbd>Space</kbd> Pause</span>
+          <span><kbd>T</kbd> Tactical HUD</span>
+          <span><kbd>H</kbd> Heatmap</span>
+          <span><kbd>C</kbd> Live Code Stream</span>
+          <span><kbd>1</kbd>–<kbd>6</kbd> Inspect Bot</span>
+          <span><kbd>Esc</kbd> Close</span>
+        </div>
+      </section>
+
+      <!-- Right: Crimson Rival Deck + Live Tinker Cortex Feed -->
+      <aside class="deck-col red-col">
+        <div class="col-header">
+          <span class="col-title red">CRIMSON RIVAL</span>
+          <button id="btn-rival-evolve" class="mini-btn red" title="Force Rival AI Coach to counter-evolve right now">🧬 Rival Adapt</button>
+        </div>
+        <div id="red-deck" class="squad-deck"></div>
+        <div class="cortex-panel">
+          <div class="cortex-header">
+            <span>TINKER CORTEX &amp; LIVE CODING</span>
+            <button id="btn-open-stream-inline" class="mini-btn" style="padding:1px 6px;font-size:9.5px;">⟨/⟩ Stream</button>
+          </div>
+          <div id="cortex-stats" class="cortex-meta" style="margin-bottom:5px;font-size:10px;">0 calls</div>
+          <div id="cortex-feed" class="cortex-feed"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Live Bot Coding Stream Observatory Drawer -->
+  <div id="coding-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="coding-drawer" class="drawer coding-drawer hidden">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title-row">
+          <span class="pulse-dot lg"></span>
+          <h2>LIVE BOT CODING STREAM</h2>
+          <span id="coding-stream-total" class="ver-badge">0 swaps</span>
+        </div>
+        <div class="drawer-sub">Continuous autonomous geometric combat code synthesis, sparring rehearsal &amp; live hot-swaps for Blue &amp; Crimson squads.</div>
+      </div>
+      <button id="coding-close" class="icon-btn" title="Close Coding Observatory">✕</button>
+    </div>
+
+    <div class="coding-toolbar">
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <button id="btn-toggle-autocode" class="mini-btn green">Auto-Code: ON</button>
+        <button id="btn-drawer-showcase" class="mini-btn showcase-mini" title="Switch to AI vs AI Live Co-Evolution Showcase">⚡ AI vs AI Showcase</button>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button id="btn-spark-blue" class="mini-btn blue">⚡ Spark Blue Geom</button>
+        <button id="btn-spark-red" class="mini-btn red">🧬 Spark Crimson Geom</button>
+      </div>
+    </div>
+
+    <div id="coding-loops-grid" class="coding-loops-grid"></div>
+
+    <div class="coding-stream-label">SYNTHESIS &amp; SPARRING VERDICT STREAM</div>
+    <div id="coding-stream-list" class="coding-stream-list">
+      <div class="evo-placeholder">Autonomous live code syntheses will stream here as bots detect missed shots, incoming fire, portal ambushes, or round shifts...</div>
+    </div>
+  </aside>
+
+  <!-- Slide-Over Code Forge Inspector Drawer -->
+  <div id="inspector-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="inspector-drawer" class="drawer hidden">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title-row">
+          <span id="insp-team-dot" class="team-dot"></span>
+          <h2 id="insp-name">Aegis</h2>
+          <span id="insp-role" class="role-badge">VANGUARD</span>
+          <span id="insp-version" class="ver-badge">v1</span>
+        </div>
+        <div id="insp-kit" class="drawer-sub"></div>
+      </div>
+      <button id="insp-close" class="icon-btn" title="Close Inspector">✕</button>
+    </div>
+
+    <div id="insp-intel-panel" class="intel-panel">
+      <div class="intel-panel-head">
+        <span>LIVE RIVAL PATTERN INTEL (<code>ctx.intel.enemyPattern</code>)</span>
+        <span id="insp-intel-sub" class="cortex-meta">Real-time kinematic classifier</span>
+      </div>
+      <div id="insp-intel-grid" class="intel-grid"></div>
+    </div>
+
+    <div class="drawer-tabs">
+      <button class="tab-btn active" data-tab="code">Live TypeScript</button>
+      <button class="tab-btn" data-tab="diff">Code Diff</button>
+      <button class="tab-btn" data-tab="rehearsal">Sparring Tests</button>
+      <button class="tab-btn" data-tab="history">Versions</button>
+    </div>
+
+    <div id="insp-tab-code" class="tab-pane active">
+      <div class="code-toolbar">
+        <span id="insp-note" class="code-note">Starter doctrine</span>
+        <div class="code-actions">
+          <button id="insp-evolve-btn" class="mini-btn blue">⚡ Tinker Evolve</button>
+          <button id="insp-deploy-btn" class="mini-btn green">✓ Verify &amp; Deploy</button>
+        </div>
+      </div>
+      <div class="code-editor-wrap">
+        <pre id="insp-code-pre" class="code-highlight" aria-hidden="true"><code id="insp-code-highlight"></code></pre>
+        <textarea id="insp-editor" class="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+      </div>
+      <div id="insp-problems" class="problems-box hidden"></div>
+    </div>
+
+    <div id="insp-tab-diff" class="tab-pane">
+      <div id="insp-diff-view" class="diff-view"></div>
+    </div>
+
+    <div id="insp-tab-rehearsal" class="tab-pane">
+      <div id="insp-rehearsal-view" class="rehearsal-view"></div>
+    </div>
+
+    <div id="insp-tab-history" class="tab-pane">
+      <div id="insp-history-view" class="history-view"></div>
+    </div>
+  </aside>
+
+  <!-- Loadout Bay Modal (4 Programmatic Mech Modules) -->
+  <div id="loadout-modal" class="modal-backdrop hidden">
+    <div class="modal-card compact-modal">
+      <div class="modal-header">
+        <div>
+          <div class="modal-winner blue">⚙ MECH LOADOUT BAY</div>
+          <div class="modal-reason">Equip programmatic modules exposed in <code>bot.d.ts</code> — optionally auto-forge your bot's script to master it!</div>
+        </div>
+        <button id="loadout-close" class="icon-btn" title="Close">✕</button>
+      </div>
+      <div id="loadout-grid" class="loadout-grid"></div>
+      <div class="modal-footer">
+        <label class="toggle-check">
+          <input id="loadout-autoforge" type="checkbox" checked />
+          <span>Auto-Forge bot TypeScript when equipping a new module</span>
+        </label>
+        <button id="loadout-done" class="ctrl-btn primary">Back to Arena</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generative Arena Forge Modal -->
+  <div id="arena-forge-modal" class="modal-backdrop hidden">
+    <div class="modal-card compact-modal">
+      <div class="modal-header">
+        <div>
+          <div class="modal-winner" style="color:#c084fc;">✦ GENERATIVE ARENA FORGE</div>
+          <div class="modal-reason">Describe any tactical colosseum concept — Tinker synthesizes, validates, and deploys it live!</div>
+        </div>
+        <button id="arena-forge-close" class="icon-btn" title="Close">✕</button>
+      </div>
+
+      <form id="arena-forge-form" class="arena-forge-form">
+        <input
+          id="arena-forge-input"
+          type="text"
+          class="coach-input"
+          placeholder='e.g. "Twin flanking portals around a central sniper island with sweeping lasers"'
+          autocomplete="off"
+        />
+        <button id="arena-forge-submit" type="submit" class="coach-btn" style="background:linear-gradient(135deg,#9333ea,#2563eb);">✦ Synthesize Arena</button>
+      </form>
+
+      <div class="quick-chips">
+        <button class="arena-chip" data-concept="Twin flanking portals around a central sniper island with sweeping lasers">◎ Sniper Island + Twin Portals</button>
+        <button class="arena-chip" data-concept="High-voltage Tesla killbox with four Energy Conduits surrounding the Relay Beacon">⚡ Quad Volt Killbox</button>
+        <button class="arena-chip" data-concept="Dual crimson sweeping laser crucible with fortified bunkers and early Overtime Storm">🔴 Dual Laser Crucible</button>
+        <button class="arena-chip" data-concept="Cross-map void warp maze with diagonal teleporters and tight pillar choke points">🌀 Void Warp Maze</button>
+      </div>
+
+      <div id="arena-forge-status" class="evo-placeholder">Choose a preset idea or type your own colosseum blueprint.</div>
+    </div>
+  </div>
+
+  <!-- Between-Round Co-Evolution Modal -->
+  <div id="round-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <div id="modal-winner" class="modal-winner">BLUE SQUAD VICTORY</div>
+          <div id="modal-reason" class="modal-reason">Victory Points goal reached</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="modal-open-loadouts" class="mini-btn blue">⚙ Configure Loadouts</button>
+          <button id="modal-close" class="icon-btn" title="Dismiss">✕</button>
+        </div>
+      </div>
+
+      <div id="modal-telemetry" class="telemetry-grid"></div>
+
+      <div class="evo-split">
+        <div class="evo-pane blue">
+          <div class="evo-pane-head">
+            <h3>BLUE CODE FORGE (YOU)</h3>
+            <button id="modal-evolve-blue" class="mini-btn blue">⚡ Auto-Evolve Weakest</button>
+          </div>
+          <form id="modal-coach-form" class="modal-coach-form">
+            <input id="modal-coach-input" type="text" placeholder="Type custom between-round coaching order..." />
+            <button type="submit" class="mini-btn blue">Forge</button>
+          </form>
+          <div id="modal-blue-evo" class="evo-body">
+            <div class="evo-placeholder">Issue a coaching order, swap modules in Loadout Bay, or click Auto-Evolve before the next round.</div>
+          </div>
+        </div>
+
+        <div class="evo-pane red">
+          <div class="evo-pane-head">
+            <h3>CRIMSON RIVAL CO-EVOLUTION</h3>
+            <span id="modal-rival-badge" class="status-pill">Adapting...</span>
+          </div>
+          <div id="modal-rival-taunt" class="rival-taunt hidden"></div>
+          <div id="modal-rival-evo" class="evo-body">
+            <div class="evo-placeholder">Rival Tinker Architect is analyzing match telemetry...</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="modal-next-same" class="ctrl-btn primary">Launch Next Round</button>
+        <button id="modal-next-tier" class="ctrl-btn accent hidden">Advance to Next Tier →</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

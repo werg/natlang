@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NatLang Arcade · Agentic Game Showcase</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="bg-grid" aria-hidden="true"></div>
+    <div class="bg-glow bg-glow-1" aria-hidden="true"></div>
+    <div class="bg-glow bg-glow-2" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 36 36" fill="none">
+            <polygon points="18,2 33,10 33,26 18,34 3,26 3,10" stroke="url(#g)" stroke-width="2.2" fill="rgba(0,240,255,0.08)" />
+            <circle cx="18" cy="18" r="5" fill="url(#g)" />
+            <path d="M18 7v6M18 23v6M8 12.5l5 3M23 20.5l5 3M28 12.5l-5 3M13 20.5l-5 3" stroke="url(#g)" stroke-width="1.6" stroke-linecap="round" />
+            <defs>
+              <linearGradient id="g" x1="0" y1="0" x2="36" y2="36">
+                <stop offset="0%" stop-color="#00f0ff" />
+                <stop offset="50%" stop-color="#ffb84d" />
+                <stop offset="100%" stop-color="#ff4d7d" />
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div>
+          <h1>NatLang Arcade</h1>
+          <p class="tagline">Generalized Agentic Game Engine · Powered by Tinker API</p>
+        </div>
+      </div>
+
+      <div class="tinker-strip" id="tinker-strip">
+        <span class="dot"></span>
+        <span id="tinker-text">Probing Tinker API…</span>
+      </div>
+    </header>
+
+    <main class="shell">
+      <section class="hero">
+        <div class="hero-copy">
+          <span class="eyebrow">Code-Driven Agents · Exact Engine Harnesses · Real Scored Decisions</span>
+          <h2>Ten Living Worlds Where Agents Own &amp; Evolve Their Own Code</h2>
+          <p>
+            Every character, pilot, mech, starship officer, monarch, hero, guildmaster, tribe, and suspect runs a real, typed <strong>NatLang + TypeScript</strong>
+            codebase inside a deterministic QuickJS game harness. Issue directives in plain language — Tinker rewrites their
+            code, type-checks and behaviorally rehearses it on simulated crisis scenarios, and hot-swaps it live.
+            Plus a <strong>180-world generative multi-agent self-play league</strong> wired straight into <code>natlang evolve</code>.
+          </p>
+        </div>
+        <div class="pipeline" aria-label="NatLang Game Engine Loop">
+          <div class="pipe-step"><span>01</span><b>Observe</b><small>Typed Engine Sensors</small></div>
+          <div class="pipe-arrow">→</div>
+          <div class="pipe-step"><span>02</span><b>Decide</b><small>Tinker Scored Choices</small></div>
+          <div class="pipe-arrow">→</div>
+          <div class="pipe-step"><span>03</span><b>Evolve</b><small>Rewrite Agent Code</small></div>
+          <div class="pipe-arrow">→</div>
+          <div class="pipe-step"><span>04</span><b>Rehearse</b><small>Typecheck &amp; Verify</small></div>
+          <div class="pipe-arrow">→</div>
+          <div class="pipe-step"><span>05</span><b>Commit</b><small>Atomic World Effect</small></div>
+        </div>
+      </section>
+
+      <section class="toolbar">
+        <div class="filters" id="filters">
+          <button class="chip active" data-filter="all">All Worlds (10)</button>
+          <button class="chip" data-filter="3d">3D Worlds</button>
+          <button class="chip" data-filter="new">Brand New</button>
+          <button class="chip" data-filter="running">Running</button>
+        </div>
+        <div class="toolbar-actions">
+          <button id="refresh-btn" class="ghost-btn">↻ Refresh</button>
+          <button id="stop-all-btn" class="ghost-btn danger">■ Stop All Managed</button>
+        </div>
+      </section>
+
+      <section class="grid" id="game-grid"></section>
+    </main>
+
+    <aside id="log-modal" class="modal hidden" role="dialog" aria-label="Server Logs">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h3 id="log-title">Server Logs</h3>
+          <button id="log-close" class="icon-close">✕</button>
+        </div>
+        <pre id="log-body"></pre>
+      </div>
+    </aside>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

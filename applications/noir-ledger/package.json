@@ -1,0 +1,10 @@
+{
+  "name": "noir-ledger",
+  "private": true,
+  "type": "module",
+  "description": "Noir Ledger: The Clockwork Syndicate — 1930s Art-Deco Detective Mystery & Living Heist Simulation powered by NatLang & Tinker.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { run, rehearse, compile, createActor } from './sandbox.mjs'
 import { typecheck } from './typecheck.mjs'
 import { createScheduler, URGENT, IDLE } from './scheduler.mjs'
+import { createCodebaseStore, diffLines, verifyBehavior, createTelemetryBus } from './harness.mjs'
+import { probeTinkerHealth } from './tinker.mjs'
 
 const install = (ctx) => {
   ctx.go = (to) => ({ do: 'go', to })
@@ -163,4 +165,91 @@ me.on('boom', () => { throw new Error('bad move') })`,
   assert.equal(startupErrors.length, 1)
   assert.equal(startupErrors[0].event, 'start')
   assert.match(startupErrors[0].message, /ran too long without waiting/)
+})
+
+test('harness codebase store tracks versions, diffs, rejections, and rollback', () => {
+  const store = createCodebaseStore('return ctx.go("hall")', { note: 'v1' })
+  assert.equal(store.current().version, 1)
+  const r2 = store.commit('if (ctx.urgent) return ctx.go("mine")\nreturn ctx.go("hall")', { author: 'tinker', note: 'prioritize mine' })
+  assert.equal(r2.version, 2)
+  assert.ok(r2.diff.some((d) => d.kind === 'add' && d.line.includes('urgent')))
+  const r3 = store.reject('bad code', ['Line 1: syntax'], { author: 'tinker', note: 'broken' })
+  assert.equal(r3.accepted, false)
+  assert.equal(store.current().version, 2)
+  const rolled = store.rollback()
+  assert.equal(rolled.version, 1)
+  assert.equal(store.code(), 'return ctx.go("hall")')
+})
+
+test('verifyBehavior enforces both types and behavioral expectations', async () => {
+  const contract = 'interface Ctx { urgent: boolean; go(to: string): Job }\ninterface Job { do: string; to: string }'
+  const scenarios = [
+    { label: 'normal', observation: { urgent: false } },
+    { label: 'urgent gem', observation: { urgent: true }, expect: (v) => (v?.to === 'mine' ? null : 'must go to mine when urgent.') },
+  ]
+  const fail = await verifyBehavior('return ctx.go("hall")', contract, scenarios, {
+    install,
+    accept: (v) => (v?.to ? null : 'missing destination'),
+    result: 'Job',
+  })
+  assert.equal(fail.ok, false)
+  assert.match(fail.problems[0], /must go to mine/)
+  const pass = await verifyBehavior('if (ctx.urgent) return ctx.go("mine")\nreturn ctx.go("hall")', contract, scenarios, {
+    install,
+    accept: (v) => (v?.to ? null : 'missing destination'),
+    result: 'Job',
+  })
+  assert.equal(pass.ok, true)
+  assert.equal(pass.results.length, 2)
+  assert.ok(pass.results.every((r) => r.ok))
+})
+
+test('telemetry bus keeps bounded recent events and diffLines handles edits', () => {
+  const bus = createTelemetryBus(3)
+  bus.emit('a', { x: 1 })
+  bus.emit('b', { x: 2 })
+  bus.emit('c', { x: 3 })
+  bus.emit('d', { x: 4 })
+  assert.equal(bus.recent().length, 3)
+  assert.equal(bus.recent()[0].type, 'd')
+  const d = diffLines('a\nb', 'a\nc')
+  assert.ok(d.some((x) => x.kind === 'del' && x.line === 'b'))
+  assert.ok(d.some((x) => x.kind === 'add' && x.line === 'c'))
+})
+
+test('probeTinkerHealth returns structured status', async () => {
+  const health = await probeTinkerHealth()
+  assert.equal(health.provider, 'tinker')
+  assert.equal(typeof health.ok, 'boolean')
+  assert.ok(['proxy', 'direct', 'unavailable'].includes(health.mode))
+})
+
+test('createLiveCodingLoop synthesizes, verifies, hot-swaps, and rejects bad drafts asynchronously', async () => {
+  const { createLiveCodingLoop } = await import('./harness.mjs')
+  const store = createCodebaseStore('return 1')
+  const bus = createTelemetryBus(10)
+  let swapped = null
+  const loop = createLiveCodingLoop({
+    agentId: 'bot-alpha',
+    store,
+    telemetryBus: bus,
+    cooldownMs: 0,
+    synthesize: async ({ reason }) =>
+      reason === 'bad' ? { code: 'broken(', note: 'bad draft' } : { code: 'return 2', note: 'upgraded to 2' },
+    verify: async (code) =>
+      code.includes('broken') ? { ok: false, problems: ['Syntax error'], results: [] } : { ok: true, problems: [], results: [{ ok: true }] },
+    onSwap: (rev) => {
+      swapped = rev
+    },
+  })
+  const bad = await loop.trigger('bad')
+  assert.equal(bad.ok, false)
+  assert.equal(store.code(), 'return 1')
+  const good = await loop.trigger('improve')
+  assert.equal(good.ok, true)
+  assert.equal(store.code(), 'return 2')
+  assert.equal(swapped.version, 3)
+  assert.equal(loop.status().acceptedSyntheses, 1)
+  assert.equal(loop.status().rejectedSyntheses, 1)
+  assert.ok(bus.recent().some((e) => e.type === 'live_code_swap'))
 })

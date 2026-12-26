@@ -2,7 +2,10 @@ import { bonds, invitations, meetingAction } from './bonds.mjs'
 import { papers } from './papers.mjs'
 import { chart } from './chart.mjs'
 import { paint } from './scenery.mjs'
+import { createSoundscape } from './audio.mjs'
+import { createInspector } from './inspector.mjs'
 import { centers, gap, route, distanceAlong, ground, shrines } from './paths.mjs'
+
 const $ = (q) => document.querySelector(q),
   input = $('#words'),
   modal = $('dialog'),
@@ -16,11 +19,31 @@ const esc = (v) =>
 const btn = (k, label) => '<button data-op="' + esc(k) + '">' + esc(label) + '</button>'
 const story = (r) => '<p><strong>' + esc(r.who) + '</strong> &nbsp;' + esc(r.text) + '</p>'
 const keys = new Set()
+
+const soundscape = createSoundscape()
 let s = await fetch('/field').then((r) => r.json()),
   mode = 'animus',
   recipient = '',
   scene,
   running = !s.end && localStorage.getItem('greyvale.clock') !== 'paused',
+  mindLens = localStorage.getItem('greyvale.mindLens') === 'on',
+  questCollapsed = localStorage.getItem('greyvale.questCollapsed') === 'on',
+  lastHour = s.t,
+  lastLights = s.lights?.length ?? 0,
+  lastIncidentId = s.latestIncident?.id ?? null,
+  lastVeyId = s.veyLatest?.id ?? null,
+  lastTribunalId = s.latestTribunal?.id ?? null,
+  lastEditionTotal = s.codeLineage?.totalEditions ?? 0,
+  lastCodeEventId = s.liveCoding?.events?.[0]?.id ?? null,
+  cachedSocialArcs = s.socialArcs ?? [],
+  focusedResident = null,
+  showcaseDismissed = localStorage.getItem('greyvale.showcaseDismissed') === '1',
+  showcaseState = {
+    busy: false,
+    launched: false,
+    steps: { lens: mindLens, incident: Boolean(s.latestIncident), code: Boolean(s.liveCoding?.totalSwaps), tribunal: Boolean(s.latestTribunal) },
+  },
+  rafId = 0,
   lastTick = performance.now(),
   last = 0,
   waiting = false,
@@ -30,6 +53,69 @@ let s = await fetch('/field').then((r) => r.json()),
   status = '',
   expiry = 0,
   primed = ''
+
+function focusResident(info) {
+  if (!info?.id || info.id === 'commander') return clearCameraFocus()
+  const visible = s.people.find((p) => p.id === info.id)
+  const fallbackCenter = info.at && centers[info.at] ? centers[info.at] : null
+  const x = Number.isFinite(visible?.x) ? visible.x : Number.isFinite(info.x) ? info.x : fallbackCenter?.x
+  const z = Number.isFinite(visible?.z) ? visible.z : Number.isFinite(info.z) ? info.z : fallbackCenter?.z
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return
+  focusedResident = {
+    id: info.id,
+    name: visible?.name || info.name || info.id,
+    x,
+    z,
+    placeName: info.placeName || (info.at && centers[info.at]?.name) || '',
+  }
+  scene?.focus?.(focusedResident)
+  const pill = $('#focus-pill')
+  if (pill) {
+    pill.hidden = false
+    pill.innerHTML =
+      '<span>◎ Camera · <strong>' +
+      esc(focusedResident.name) +
+      '</strong>' +
+      (focusedResident.placeName ? ' (' + esc(focusedResident.placeName) + ')' : '') +
+      '</span><span class="fp-reset">Recenter ×</span>'
+  }
+}
+
+function clearCameraFocus() {
+  if (!focusedResident) return
+  focusedResident = null
+  scene?.clearFocus?.()
+  const pill = $('#focus-pill')
+  if (pill) pill.hidden = true
+}
+$('#focus-pill').onclick = clearCameraFocus
+
+const inspector = createInspector($('#mind-drawer'), {
+  onTalk: (id) => {
+    setMode('say', id)
+    input.focus()
+  },
+  onOrder: (id) => {
+    setMode('order', id)
+    input.focus()
+  },
+  onFocus: (info) => focusResident(info),
+  onClearFocus: () => clearCameraFocus(),
+  onNotify: (msg) => notify(msg),
+  onApplied: () => {
+    soundscape.parchmentSeal()
+  },
+  onRumorsUpdated: (r) => {
+    if (Array.isArray(r?.edges)) cachedSocialArcs = r.edges
+  },
+})
+
+function updateDrawerBodyClass() {
+  document.body.classList.toggle('drawer-open', inspector.isOpen())
+}
+const drawerObserver = new MutationObserver(updateDrawerBodyClass)
+drawerObserver.observe($('#mind-drawer'), { attributes: true, attributeFilter: ['hidden'] })
+
 function notify(text) {
   status = text
   expiry = Date.now() + 5000
@@ -49,11 +135,14 @@ function show(html) {
   keys.clear()
 }
 $('#close').onclick = () => modal.close()
+
+// Local TTS voice playback (when installed) + procedural ambient soundscape unlock
 let audio,
   heard = s.voices.at(-1)?.audio?.id ?? 0,
   playing = Promise.resolve()
 let muted = localStorage.getItem('muted') === 'true'
 function unlock() {
+  soundscape.unlock()
   if (muted || !window.AudioContext) return
   audio ??= new AudioContext()
   if (audio.state === 'suspended') audio.resume()
@@ -94,9 +183,195 @@ function listen() {
           src.start()
         })
       })
-      .catch(() => notify('Local voices unavailable. Read the journal for dialogue.'))
+      .catch(() => {})
   }
 }
+
+function syncShowcaseUI() {
+  const card = $('#showcase-card')
+  if (!card) return
+  card.hidden = showcaseDismissed
+  const steps = showcaseState.steps
+  for (const key of ['lens', 'incident', 'code', 'tribunal']) {
+    const el = card.querySelector(`[data-step="${key}"]`)
+    if (!el) continue
+    el.classList.toggle('done', Boolean(steps[key]))
+  }
+  const launchBtn = $('#showcase-launch')
+  if (launchBtn) {
+    launchBtn.disabled = showcaseState.busy
+    launchBtn.textContent = showcaseState.busy
+      ? '✧ Running Live Showcase…'
+      : showcaseState.launched
+        ? '✧ Replay Live Rewrite'
+        : '✧ Launch Live Showcase'
+  }
+  const tribBtn = $('#showcase-tribunal')
+  if (tribBtn) {
+    tribBtn.hidden = !showcaseState.launched
+    tribBtn.disabled = showcaseState.busy
+  }
+}
+
+async function launchMindLensShowcase() {
+  if (showcaseState.busy) return
+  showcaseDismissed = false
+  localStorage.removeItem('greyvale.showcaseDismissed')
+  showcaseState.busy = true
+  showcaseState.launched = true
+  syncShowcaseUI()
+  try {
+    // 1. Enable Mind Lens & unpause campaign clock so 3D trust/lineage arcs glow immediately
+    if (!mindLens) {
+      mindLens = true
+      localStorage.setItem('greyvale.mindLens', 'on')
+      soundscape.lensToggle(true)
+    }
+    if (!running && !s.end) {
+      running = true
+      localStorage.setItem('greyvale.clock', 'running')
+      lastTick = performance.now()
+    }
+    showcaseState.steps.lens = true
+    render()
+    syncShowcaseUI()
+
+    // Focus 3D camera smoothly on Mira Vale while loading rumors + Live Code stream
+    const mira = s.people.find((p) => p.id === 'mira')
+    focusResident({
+      id: 'mira',
+      name: mira?.name || 'Mira Vale',
+      x: mira?.x ?? centers.keep.x,
+      z: mira?.z ?? centers.keep.z,
+      at: 'keep',
+      placeName: 'Greykeep',
+    })
+    inspector.openCodingStream()
+
+    // 2. Spark a live Valley Incident so rumors and 3D social arcs animate
+    notify('Showcase · Illuminating 3D arcs & sparking a Valley Incident…')
+    await inspector.triggerValleyAction('/api/incident/trigger', 'Valley incident')
+    showcaseState.steps.incident = true
+    syncShowcaseUI()
+
+    // 3. Watch Mira rewrite & verify epistemic TypeScript live on Tinker
+    notify('Showcase · Watching Mira synthesize & rehearse epistemic TypeScript on Tinker…')
+    await inspector.triggerLiveRewrite('mira')
+    showcaseState.steps.code = true
+    syncShowcaseUI()
+  } finally {
+    showcaseState.busy = false
+    syncShowcaseUI()
+  }
+}
+
+$('#showcase-launch').onclick = launchMindLensShowcase
+$('#showcase-tribunal').onclick = async () => {
+  if (showcaseState.busy) return
+  showcaseState.busy = true
+  syncShowcaseUI()
+  try {
+    inspector.openChronicle()
+    await inspector.conveneOathTribunal({})
+    showcaseState.steps.tribunal = true
+  } finally {
+    showcaseState.busy = false
+    syncShowcaseUI()
+  }
+}
+$('#showcase-dismiss').onclick = () => {
+  showcaseDismissed = true
+  localStorage.setItem('greyvale.showcaseDismissed', '1')
+  syncShowcaseUI()
+}
+syncShowcaseUI()
+
+function toggleMindLens() {
+  mindLens = !mindLens
+  localStorage.setItem('greyvale.mindLens', mindLens ? 'on' : 'off')
+  soundscape.lensToggle(mindLens)
+  if (mindLens) {
+    showcaseState.steps.lens = true
+    syncShowcaseUI()
+    fetch('/api/rumors')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (Array.isArray(r?.edges)) cachedSocialArcs = r.edges
+      })
+      .catch(() => {})
+  }
+  render()
+}
+$('#lens').onclick = toggleMindLens
+$('#coding-btn').onclick = () => inspector.openCodingStream()
+$('#coding-ticker').onclick = () => inspector.openCodingStream()
+$('#rumors-btn').onclick = () => inspector.openChronicle()
+
+function syncSoundButton() {
+  const on = soundscape.isEnabled()
+  $('#ambient').setAttribute('aria-pressed', String(on))
+  $('#ambient').textContent = on ? '♪' : '✕'
+  $('#ambient').title = on ? 'Mute valley soundscape' : 'Enable valley soundscape'
+}
+$('#ambient').onclick = () => {
+  soundscape.toggle()
+  syncSoundButton()
+}
+syncSoundButton()
+
+function syncQuestStrip() {
+  $('#quest').classList.toggle('collapsed', questCollapsed)
+  $('#quest-toggle').setAttribute('aria-expanded', String(!questCollapsed))
+  $('#quest-toggle').textContent = questCollapsed ? '▸' : '▾'
+}
+$('#quest-toggle').onclick = () => {
+  questCollapsed = !questCollapsed
+  localStorage.setItem('greyvale.questCollapsed', questCollapsed ? 'on' : 'off')
+  syncQuestStrip()
+}
+syncQuestStrip()
+
+$('#tinker-pill').onclick = async () => {
+  show('<section class="why"><small>TINKER API</small><h2>Live Inference Telemetry</h2><p class="faint">Probing Tinker tiers…</p></section>')
+  try {
+    const h = await fetch('/api/health?fresh=1').then((r) => r.json())
+    const t = h.tinker ?? {}
+    const tel = h.telemetry ?? {}
+    show(`<section class="why">
+      <small>TINKER API · ${esc(t.mode || 'unknown').toUpperCase()}</small>
+      <h2>Live Inference Telemetry</h2>
+      <p>Fast tier (residents &amp; scored decisions): <strong>${esc(t.fast?.ok ? t.fast.model || 'connected' : t.directConfigured ? t.directModel : 'offline')}</strong>${t.fast?.latencyMs != null ? ' · ' + t.fast.latencyMs + ' ms' : ''}</p>
+      <p>Architect tier (Mira, Vey, Serein, Animus): <strong>${esc(t.architect?.ok ? t.architect.model || 'connected' : t.directConfigured ? t.directModel : 'offline')}</strong>${t.architect?.latencyMs != null ? ' · ' + t.architect.latencyMs + ' ms' : ''}</p>
+      <p>Session calls: <strong>${esc(tel.totals?.calls ?? 0)}</strong> · Scored decisions: <strong>${esc(tel.totals?.decisions ?? 0)}</strong> · Avg latency: <strong>${esc(tel.totals?.avgMs ?? 0)} ms</strong> · In-flight: <strong>${esc(tel.inFlight?.total ?? 0)}</strong></p>
+      ${
+        tel.recent?.length
+          ? '<h3>Recent Tinker Activity</h3>' +
+            tel.recent
+              .slice(0, 8)
+              .map(
+                (e) =>
+                  `<article><small>${esc(e.tier)} · ${esc(e.kind)}${e.owner ? ' · ' + esc(e.owner) : ''} · ${esc(e.ms)} ms</small><p>${
+                    e.ok
+                      ? e.detail?.chosen
+                        ? 'Decided <strong>' +
+                          esc(e.detail.chosen) +
+                          '</strong>' +
+                          (typeof e.detail.confidence === 'number'
+                            ? ' (' + Math.round(e.detail.confidence * 100) + '%)'
+                            : '')
+                        : 'Completed'
+                      : 'Error: ' + esc(e.error)
+                  }</p></article>`,
+              )
+              .join('')
+          : '<p class="faint">No Tinker requests completed yet this session.</p>'
+      }
+    </section>`)
+  } catch (e) {
+    show('<section class="why"><small>TINKER API</small><h2>Status Unavailable</h2><p>' + esc(e.message) + '</p></section>')
+  }
+}
+
 function shelf() {
   const readers = s.people.filter((p) => gap(s.player, p) <= 4)
   return (
@@ -200,11 +475,12 @@ function journal() {
             ' · ' +
             Math.ceil(gap(s.player, p)) +
             ' m' +
+            (p.allegiance?.label ? ' · ' + esc(p.allegiance.label) : '') +
             (p.claiming ? ' · at the bell for ' + (p.claiming === 'red' ? 'Redhaven' : 'Greykeep') : '') +
             '</small></span>' +
             btn('talk:' + p.id, 'Speak') +
             (p.superior === s.player.id ? btn('order:' + p.id, 'Order') : '') +
-            btn('why:' + p.id, 'Why?') +
+            btn('mind:' + p.id, 'Inspect Mind') +
             '</div>',
         )
         .join('') +
@@ -230,10 +506,7 @@ function journal() {
       '<h3>Animus</h3>' +
       (s.goal ? btn('pilgrim', 'Guide me to the next light') : btn('recall', 'Recall to Greykeep')) +
       btn('rest', 'Rest · 1 ration') +
-      (s.code
-        ? '<details><summary>Read the current routine</summary><pre>' + esc(s.code) + '</pre></details>'
-        : '') +
-      btn('sound', muted ? 'Enable voices' : 'Mute voices') +
+      btn('sound', muted ? 'Enable spoken voices' : 'Mute spoken voices') +
       shelf() +
       '<h3>Within earshot</h3>' +
       s.voices
@@ -249,12 +522,11 @@ $('#book').onclick = journal
 $('#help').onclick = () =>
   show(`<h2>The river compact</h2>
 <p>Four days. Two hungry banks. Whoever keeps Crown Bridge sets the toll. Ring six bells for Greykeep or lead after sixteen hours. A tie leaves the river under truce.</p>
-<p>Open your journal to order Captain Alden to the bell. Ask Mira to train a recruit and meet her outside the parade yard to seal the charter. Read the roll there. Carry bread yourself or send it with a friend. Press M to send for a witness. Run the clock to let others act.</p>
-<p>Tap open ground to walk there, or move with WASD or the arrow keys. Mark a place on the field map and ask your Animus to return to it later. Anyone who comes close can take a book you leave outdoors. Drag to turn, scroll to zoom, press E to interact and Tab to read your journal. The compass follows your trail, then points to Crown Bridge. A direction or Escape takes control back from the Animus.</p>
-<p><strong>Animus</strong> is a private conversation. Try “Walk to the first light, kindle it, then whisper to Mira.”</p>
-<p><strong>Speak</strong> broadcasts to anyone in earshot. Select a person’s name for a direct conversation. Others can overhear. Mira can wait or follow. Open the field map with M to send a request. Return together to Greykeep for council, training and workshops.</p>
-<p>The campaign clock runs on its own; pause it at the top right. Walking and actions work while it is paused. A cloud of dots above someone means they are still thinking. Stand near a person and choose <strong>Why?</strong> to read what they weighed.</p>
-<p>The chips above your words are suggestions. Click one to fill it in, click again or press Enter to send.</p>`)
+<p>Every resident lives by a real TypeScript &amp; NatLang program powered by the <strong>Tinker API</strong>. Press <kbd>V</kbd> (or click <strong>Mind Lens</strong>) to illuminate floating decision ribbons &amp; 3D trust/lineage arcs, and click any resident in the valley, Live Code stream, or Rumor Web to focus the camera and inspect their syntax-highlighted code.</p>
+<p>Tap open ground to walk there, or move with WASD / arrow keys. Drag to look, scroll to zoom, press <kbd>E</kbd> to interact, <kbd>K</kbd> for Live Code, <kbd>C</kbd> for Rumors, <kbd>M</kbd> for the field map, and <kbd>Tab</kbd> for your journal.</p>
+<p><strong>Animus</strong> acts on private requests. <strong>Speak</strong> addresses those nearby. <strong>Mira</strong> drafts verified charters at Greykeep.</p>
+<div>${btn('showcase', '✧ Launch Mind Lens Showcase')}</div>`)
+
 function setMode(m, id = '') {
   mode = m
   recipient = m === 'mira' ? 'mira' : id
@@ -278,6 +550,7 @@ for (const el of document.querySelectorAll('[data-mode]'))
   }
 function walkTo(destination) {
   if (s.end || s.player.inside) return notify(s.end || 'Step outside to walk.')
+  clearCameraFocus()
   queue = queue.filter((c) => !c.destination)
   queue.push({ destination })
 }
@@ -348,7 +621,12 @@ function run(k) {
     return enqueue(meeting)
   }
   if (k.startsWith('pin:')) return fieldMap(k.slice(4))
-  if (k.startsWith('why:')) return why(k.slice(4))
+  if (k.startsWith('mind:')) {
+    modal.close()
+    inspector.open(k.slice(5))
+    return
+  }
+  if (k.startsWith('why:')) return inspector.open(k.slice(4))
   if (k === 'petition') return show(papers(s, esc, btn).petition())
   if (k === 'roll')
     return fetch('/roll')
@@ -386,6 +664,11 @@ function run(k) {
   }
   if (k === 'welcome') {
     localStorage.setItem('greyvale.welcomed', '1')
+    return
+  }
+  if (k === 'showcase') {
+    localStorage.setItem('greyvale.welcomed', '1')
+    launchMindLensShowcase()
     return
   }
   if (k.startsWith('commission:') || k.startsWith('report:')) {
@@ -461,16 +744,122 @@ const labels = {
 }
 const nearest = (range) =>
   s.people.filter((p) => gap(s.player, p) < range).sort((x, y) => gap(x, s.player) - gap(y, s.player))[0]
-// The person the context row talks about: the one addressed, else the nearest.
 const focus = () =>
-  s.people.find((p) => p.id === recipient && p.id !== 'mira' && mode !== 'animus') ?? nearest(6)
+  s.people.find((p) => p.id === recipient && p.id !== 'mira' && mode !== 'animus') ?? nearest(7.5)
+
 function render() {
   listen()
+  // Trigger procedural soundscape cues on hour bell, incidents, Vey counter-moves & kindled lantern stones
+  if (s.t > lastHour) {
+    lastHour = s.t
+    soundscape.bellToll()
+  }
+  if ((s.lights?.length ?? 0) > lastLights) {
+    lastLights = s.lights.length
+    soundscape.lanternChime()
+  }
+  if (s.latestIncident?.id && s.latestIncident.id !== lastIncidentId) {
+    lastIncidentId = s.latestIncident.id
+    showcaseState.steps.incident = true
+    syncShowcaseUI()
+    soundscape.lanternChime()
+    notify('Valley Incident · ' + s.latestIncident.title + ' (' + s.latestIncident.siteName + ')')
+  }
+  if (s.veyLatest?.id && s.veyLatest.id !== lastVeyId) {
+    lastVeyId = s.veyLatest.id
+    notify('Redhaven Dispatch · Marshal Vey tasked ' + s.veyLatest.orderTargetName + ' → ' + s.veyLatest.destinationName)
+  }
+  if (s.latestTribunal?.id && s.latestTribunal.id !== lastTribunalId) {
+    lastTribunalId = s.latestTribunal.id
+    showcaseState.steps.tribunal = true
+    syncShowcaseUI()
+    soundscape.bellToll()
+    notify(
+      'Crown Bridge Oath-Tribunal · ' +
+        s.latestTribunal.accused.name +
+        ' censured; ' +
+        (s.latestTribunal.allegianceSwings?.length ?? 0) +
+        ' villagers lean ' +
+        s.latestTribunal.favoredHouseName,
+    )
+  }
+  if ((s.codeLineage?.totalEditions ?? 0) > lastEditionTotal) {
+    lastEditionTotal = s.codeLineage.totalEditions
+    soundscape.parchmentSeal()
+  }
+  const lc = s.liveCoding ?? {}
+  const latestCode = lc.events?.[0] ?? null
+  if (latestCode?.id && latestCode.id !== lastCodeEventId) {
+    lastCodeEventId = latestCode.id
+    if (latestCode.stage === 'swapped') {
+      showcaseState.steps.code = true
+      syncShowcaseUI()
+      soundscape.parchmentSeal()
+      notify('Live Code · ' + latestCode.name + ' hot-swapped epistemic v' + latestCode.version)
+    }
+  }
+  const codeBtn = $('#coding-btn')
+  if (codeBtn) {
+    codeBtn.classList.toggle('coding-active', (lc.activeCount ?? 0) > 0)
+    codeBtn.textContent =
+      (lc.activeCount ?? 0) > 0
+        ? '⌘ Writing (' + lc.activeCount + ')'
+        : (lc.totalSwaps ?? 0) > 0
+          ? '⌘ Live Code · ' + lc.totalSwaps
+          : '⌘ Live Code'
+  }
+  const ticker = $('#coding-ticker')
+  if (ticker) {
+    const activeCoder = (lc.agents ?? []).find((a) => a.active)
+    if (activeCoder) {
+      ticker.hidden = false
+      ticker.classList.add('active')
+      ticker.innerHTML =
+        '<span class="mi-pulse"></span><span><strong>' +
+        esc(activeCoder.name) +
+        '</strong> rewriting epistemic code…</span>'
+    } else if (latestCode) {
+      ticker.hidden = false
+      ticker.classList.remove('active')
+      ticker.innerHTML =
+        '<span>⌘ <strong>' +
+        esc(latestCode.name) +
+        '</strong> v' +
+        esc(latestCode.version) +
+        ' · ' +
+        esc(latestCode.reason || latestCode.note || 'epistemic update') +
+        '</span>'
+    } else {
+      ticker.hidden = true
+    }
+  }
+  if (Array.isArray(s.socialArcs) && s.socialArcs.length) {
+    cachedSocialArcs = s.socialArcs
+  }
+  soundscape.update(s)
+
   const a = s.player
   $('#clock').textContent = s.end ? 'Ended' : running ? 'Ⅱ Pause' : '▶ Run'
   $('#clock').setAttribute('aria-pressed', String(running))
+  $('#lens').setAttribute('aria-pressed', String(mindLens))
+  $('#lens').textContent = mindLens ? '✧ Mind Lens · On' : '✧ Mind Lens'
+
+  // Live Tinker API status pill
+  const tk = s.tinker ?? {}
+  const pill = $('#tinker-pill')
+  pill.classList.toggle('busy', Boolean(tk.inFlight > 0 || s.thinking))
+  pill.classList.toggle('off', Boolean(tk.modelOff))
+  const pillLabel = tk.modelOff
+    ? 'Offline'
+    : tk.inFlight > 0
+      ? 'Tinker · ' + tk.inFlight + ' active'
+      : tk.calls > 0
+        ? 'Tinker · ' + tk.decisions + ' scored'
+        : 'Tinker Ready'
+  pill.querySelector('.label').textContent = pillLabel
+
   $('#campaign').textContent =
-    'Field map　' + s.bells[0] + ' – ' + s.bells[1] + '　·　' + Math.min(16, s.t) + '/16'
+    'Field map  ·  ' + s.bells[0] + ' – ' + s.bells[1] + '  ·  Hour ' + Math.min(16, s.t) + '/16'
   $('#where').textContent =
     (shrines.find((o) => gap(a, o) < 9)?.name ??
       (gap(a, centers[a.at]) > 14 ? 'Beyond ' + centers[a.at].name : centers[a.at].name)) +
@@ -493,7 +882,7 @@ function render() {
     : '<span class="beats">' +
       '●'.repeat(Math.min(4, 1 + Math.floor(((s.hourLength - s.untilBell) / s.hourLength) * 4))) +
       '○'.repeat(Math.max(0, 3 - Math.floor(((s.hourLength - s.untilBell) / s.hourLength) * 4))) +
-      '</span>　' +
+      '</span>  ' +
       (running ? 'Hour ' + s.t + ' · bell in ' + Math.max(0, Math.ceil(s.untilBell)) + ' s' : 'Time paused')
   const guide = s.guide?.text
     ? '<small>First steps' +
@@ -573,11 +962,11 @@ function render() {
       (s.council ? btn('petition', s.petition.draft ? 'Read charter' : 'Counsel with Mira') : '') +
       (s.yard ? btn('roll', 'Muster roll') : '') +
       (asked && !s.route.length
-        ? '<button data-op="why:' +
+        ? '<button data-op="mind:' +
           esc(asked.id) +
-          '" class="why" title="What has ' +
+          '" class="why" title="Inspect ' +
           esc(asked.name) +
-          ' been weighing?">Why? · ' +
+          '’s live TypeScript program, beliefs &amp; Tinker decisions">✧ Inspect Mind · ' +
           esc(asked.name.split(' ')[0]) +
           '</button>'
         : '')
@@ -626,70 +1015,7 @@ input.oninput = () => {
     chips()
   }
 }
-const thought = (h) =>
-  '<article><small>Hour ' +
-  esc(h.hour) +
-  '</small><p>' +
-  esc(h.question) +
-  '</p><ul>' +
-  (h.options ?? [])
-    .map(
-      (o) =>
-        '<li' +
-        (o.value === h.chosen ? ' class="chosen"' : '') +
-        '><span>' +
-        (o.value === h.chosen ? '✓ ' : '') +
-        esc(o.value) +
-        '</span>' +
-        (typeof o.p === 'number'
-          ? '<meter min="0" max="1" value="' +
-            o.p +
-            '" aria-label="Probability"></meter><em>' +
-            Math.round(o.p * 100) +
-            '%</em>'
-          : '') +
-        '</li>',
-    )
-    .join('') +
-  '</ul></article>'
-async function why(id) {
-  const name = s.people.find((p) => p.id === id)?.name ?? 'Them'
-  show(
-    '<section class="why"><small>What they weighed</small><h2>' +
-      esc(name) +
-      '</h2><p class="faint">Reading their thoughts…</p></section>',
-  )
-  try {
-    const r = await fetch('/why/' + encodeURIComponent(id))
-    if (!r.ok)
-      throw Error(
-        r.status === 404
-          ? name + ' is out of sight. Stand where you can see them.'
-          : 'Their thoughts are closed to you.',
-      )
-    const w = await r.json()
-    const list = (w.thoughts ?? []).slice().sort((x, y) => (y.hour ?? 0) - (x.hour ?? 0))
-    show(
-      '<section class="why"><small>What they weighed</small><h2>' +
-        esc(w.name ?? name) +
-        '</h2>' +
-        (list.length
-          ? '<p class="faint">Their recent decisions, newest first. Bars show how strongly each answer was favoured when the choice was scored.</p>' +
-            list.map(thought).join('')
-          : '<p>Nothing weighed yet. They have been following habit and their routine.</p>') +
-        btn('talk:' + id, 'Speak to ' + (w.name ?? name).split(' ')[0]) +
-        '</section>',
-    )
-  } catch (e) {
-    show(
-      '<section class="why"><small>What they weighed</small><h2>' +
-        esc(name) +
-        '</h2><p>' +
-        esc(e.message) +
-        '</p></section>',
-    )
-  }
-}
+
 // Fresh words float above the speaker for a few seconds; the journal keeps the history.
 const spoken = new Map()
 function speakers(now) {
@@ -709,6 +1035,43 @@ function speakers(now) {
   }
   return talking
 }
+
+function renderLensMeta(o) {
+  const side = o.allegiance?.side ?? o.side ?? 'vale'
+  const label = o.allegiance?.label ?? 'Undecided'
+  const goal = o.goal ?? o.rank ?? ''
+  const dec = o.lastDecision
+  const pct = typeof dec?.confidence === 'number' ? Math.round(dec.confidence * 100) : null
+  const codeBadge = o.liveCoding?.active
+    ? ' · ⌘ coding'
+    : o.liveCoding?.version > 1
+      ? ' · ⌘ v' + o.liveCoding.version
+      : ''
+  const lineage = o.codeLineage
+  const spread = o.spreadCount ?? 0
+  const lineagePill =
+    spread > 0
+      ? `<span class="lens-lineage">📖 spread ×${esc(spread)}${lineage?.generation ? ' · G' + esc(lineage.generation) : ''}</span>`
+      : lineage
+        ? `<span class="lens-lineage">📖 ${lineage.authored ? 'Canon' : 'from ' + esc(lineage.authorName.split(' ')[0])} · G${esc(lineage.generation ?? 1)}</span>`
+        : ''
+  const conflictPill =
+    (o.contradictionsCount ?? 0) > 0
+      ? `<span class="lens-conflict">⚖ ${esc(o.contradictionsCount)} conflict${o.contradictionsCount > 1 ? 's' : ''}</span>`
+      : ''
+  return `<div class="lens-head"><span class="lens-badge side-${esc(side)}">${esc(label)}</span><span>${
+    o.tier === 'architect' ? '✦ Arch' : '✧ Fast'
+  }${esc(codeBadge)}</span></div><div class="lens-goal">${esc(goal)}</div>${
+    lineagePill || conflictPill ? `<div class="lens-tags">${lineagePill}${conflictPill}</div>` : ''
+  }${
+    dec
+      ? `<div class="lens-dec"><span>${esc(dec.chosen)}</span><span class="lens-bar"><i style="width:${
+          pct ?? 100
+        }%"></i></span><span>${pct !== null ? pct + '%' : 'gen'}</span></div>`
+      : ''
+  }`
+}
+
 const marks = new Map()
 function markers(talking, now) {
   const target = s.trail[0] ?? centers.bridge
@@ -719,35 +1082,58 @@ function markers(talking, now) {
     ...s.objects.filter((o) => o.kind === 'light' || o.kind === 'shrine' || o.building),
   ]
   const shown = new Set(),
-    // Keep labels clear of the panels drawn over the valley.
-    boxes = ['#quest', '#reports', 'nav', 'header'].flatMap((q) => {
-      const r = $(q)?.getBoundingClientRect()
+    boxes = ['#hud-left', '#hud-right', '#bag', 'footer', 'nav', 'header', '#mind-drawer'].flatMap((q) => {
+      const el = $(q)
+      if (!el || el.hidden) return []
+      const r = el.getBoundingClientRect()
       return r?.width ? [{ l: r.left, r: r.right, t: r.top, b: r.bottom }] : []
     })
   const W = innerWidth,
     H = innerHeight
-  const rank = (o) => (talking.has(o.id) ? -1000 : 0) + gap(o, s.player)
+  const rank = (o) => (talking.has(o.id) ? -1000 : 0) + (mindLens && o.rank ? -200 : 0) + gap(o, s.player)
   for (const o of candidates.sort((a, b) => rank(a) - rank(b))) {
     const dist = gap(o, s.player),
       person = !!o.rank,
-      speaking = person && talking.has(o.id)
-    if (dist > (speaking ? 26 : o.kind === 'light' || o.kind === 'shrine' ? 40 : o.building ? 14 : 11))
-      continue
+      speaking = person && talking.has(o.id),
+      showLens = person && mindLens && !speaking
+    const maxDist = speaking
+      ? 26
+      : showLens
+        ? 38
+        : o.kind === 'light' || o.kind === 'shrine'
+          ? 40
+          : o.building
+            ? 14
+            : 12
+    if (dist > maxDist) continue
     let p
     if (person) p = scene.over(o.id)
     else p = scene.project(o.x, o.z, o.building ? 3.6 : 2.44)
-    if (!p || !p.show || p.x < 6 || p.x > 94 || p.y < 13 || p.y > 77) continue
+    if (!p || !p.show || p.x < 6 || p.x > 94 || p.y < 12 || p.y > 78) continue
     const words = speaking ? spoken.get(o.id) : null
-    // A speech bubble may narrow or slide sideways (its tail still points at the speaker).
     const x = (p.x * W) / 100,
       y = (p.y * H) / 100
-    const widths = words ? [Math.min(270, 46 + words.text.length * 7.3), 190] : [18 + o.name.length * 8.6]
+    const widths = words
+      ? [Math.min(270, 46 + words.text.length * 7.3), 190]
+      : showLens
+        ? [226, 186]
+        : [18 + o.name.length * 8.6]
     const fits = widths
       .flatMap((w) =>
         [0, 1, -1, 2, -2, 3, -3, 4, -4]
           .map((k) => k * 30)
           .filter((k) => Math.abs(k) <= w / 2 - 18)
-          .map((k) => ({ w, k, h: words ? 40 + Math.ceil((words.text.length * 7.3) / (w - 26)) * 20 : 30 })),
+          .map((k) => ({
+            w,
+            k,
+            h: words
+              ? 40 + Math.ceil((words.text.length * 7.3) / (w - 26)) * 20
+              : showLens
+                ? o.lastDecision
+                  ? 82
+                  : 64
+                : 30,
+          })),
       )
       .find(({ w, k, h }) => {
         const l = x + k - w / 2,
@@ -764,11 +1150,14 @@ function markers(talking, now) {
     if (!el) {
       el = document.createElement('button')
       el.className = 'mark'
-      el.innerHTML = '<span class="name"></span><span class="tone"></span><span class="said"></span>'
+      el.innerHTML =
+        '<span class="name"></span><span class="tone"></span><span class="said"></span><div class="lens-meta"></div>'
       el.querySelector('.name').textContent = o.name
       el.onclick = () => {
-        if (o.rank) run('talk:' + o.id)
-        else {
+        if (o.rank) {
+          if (mindLens) inspector.open(o.id)
+          else run('talk:' + o.id)
+        } else {
           const i = commands.findIndex((c) => c.action.id === o.id)
           if (i >= 0) run(String(i))
           else run('way:' + o.id)
@@ -782,7 +1171,22 @@ function markers(talking, now) {
     el.classList.toggle('claim-blue', o.claiming === 'blue')
     el.classList.toggle('claim-red', o.claiming === 'red')
     el.classList.toggle('speaking', !!words)
+    el.classList.toggle('lens-on', showLens)
     el.classList.toggle('leaving', !!words && words.until - now < 700)
+    if (showLens) {
+      const lensKey =
+        (o.goal ?? '') +
+        '|' +
+        (o.allegiance?.label ?? '') +
+        '|' +
+        (o.lastDecision?.chosen ?? '') +
+        '|' +
+        (o.lastDecision?.confidence ?? '')
+      if (el.dataset.lens !== lensKey) {
+        el.dataset.lens = lensKey
+        el.querySelector('.lens-meta').innerHTML = renderLensMeta(o)
+      }
+    }
     if (words && el.dataset.said !== words.key) {
       el.dataset.said = words.key
       el.querySelector('.said').textContent = words.text
@@ -791,16 +1195,20 @@ function markers(talking, now) {
     }
     el.setAttribute(
       'aria-label',
-      o.name + (o.thinking ? ', thinking' : '') + (words ? ': ' + words.text : ''),
+      o.name +
+        (o.thinking ? ', thinking' : '') +
+        (showLens ? ' — click to inspect program and beliefs' : '') +
+        (words ? ': ' + words.text : ''),
     )
     el.style.left = 'calc(' + p.x + '% + ' + slide + 'px)'
     el.style.top = p.y + '%'
     el.style.setProperty('--slide', slide + 'px')
-    el.style.maxWidth = words ? fits.w + 'px' : ''
+    el.style.maxWidth = words || showLens ? fits.w + 'px' : ''
     shown.add(o.id)
   }
   for (const [id, el] of marks) el.hidden = !shown.has(id)
 }
+
 addEventListener('keydown', (e) => {
   if (modal.open) {
     if (['Enter', ' '].includes(e.key) && e.target.matches('g[data-op]')) {
@@ -810,11 +1218,32 @@ addEventListener('keydown', (e) => {
     return
   }
   if (e.key === 'Escape') {
+    if (inspector.isOpen()) {
+      inspector.close()
+      return
+    }
     input.blur()
     queue.push({ cancel: true })
     return
   }
-  if (document.activeElement === input || document.activeElement === volume) return
+  const tag = document.activeElement?.tagName
+  if (document.activeElement === input || document.activeElement === volume || tag === 'TEXTAREA' || tag === 'INPUT')
+    return
+  if (e.code === 'KeyV' && !e.repeat) {
+    e.preventDefault()
+    toggleMindLens()
+    return
+  }
+  if (e.code === 'KeyK' && !e.repeat) {
+    e.preventDefault()
+    inspector.openCodingStream()
+    return
+  }
+  if (e.code === 'KeyC' && !e.repeat) {
+    e.preventDefault()
+    inspector.openChronicle()
+    return
+  }
   if (e.code === 'KeyM') return fieldMap()
   if (e.key === 'Enter' && !e.target.matches('button')) {
     e.preventDefault()
@@ -829,6 +1258,8 @@ addEventListener('keydown', (e) => {
   }
   if (e.code === 'KeyE' && !e.repeat && (s.route.length || commands.length))
     run(s.route.length ? 'cancel' : '0')
+  if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code))
+    clearCameraFocus()
   keys.add(e.code)
 })
 addEventListener('keyup', (e) => keys.delete(e.code))
@@ -849,6 +1280,7 @@ pad.onpointermove = (e) => {
   }
 }
 pad.onpointerup = pad.onpointercancel = () => (joy = [0, 0])
+
 async function sync(now) {
   if (waiting || now - last < 84) return
   const x =
@@ -911,9 +1343,15 @@ async function sync(now) {
     if (cmd.control === 'new') {
       running = false
       queue = []
+      lastHour = s.t
+      lastLights = s.lights?.length ?? 0
+      inspector.close()
       setMode('animus')
     }
-    if (cmd.control === 'seal') notify('Sealed at Greykeep.')
+    if (cmd.control === 'seal') {
+      soundscape.parchmentSeal()
+      notify('Sealed at Greykeep.')
+    }
     render()
   } catch (e) {
     running = false
@@ -926,35 +1364,39 @@ async function sync(now) {
 function frame(time) {
   const now = Date.now(),
     talking = speakers(now)
-  scene.frame(s, time / 1000, { talking })
+  const socialArcs = s.socialArcs?.length ? s.socialArcs : cachedSocialArcs
+  scene.frame(s, time / 1000, { talking, mindLens, socialArcs, drawerOpen: inspector.isOpen() })
   markers(talking, now)
   if (status && Date.now() > expiry) {
     status = ''
     report()
   }
   sync(time)
-  requestAnimationFrame(frame)
+  rafId = requestAnimationFrame(frame)
 }
 setMode('animus')
 render()
 if (!localStorage.getItem('greyvale.welcomed')) {
-  show(`<section class="welcome"><small>Greyvale · 1372</small><h2>Welcome, Commander</h2>
-<p>Crown Bridge decides who can afford bread. Ring its bell six times for Greykeep, or lead when sixteen hours have passed.</p>
+  show(`<section class="welcome"><small>Greyvale · 1372 · Tinker API</small><h2>Welcome, Commander</h2>
+<p>Crown Bridge decides who can afford bread. Every villager and soldier runs a live TypeScript &amp; NatLang program, weighing choices with Tinker logprob scoring and rewriting verified epistemic code live.</p>
 <dl>
 <dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dt><dd>Walk or tap the ground. Drag to look around, scroll to zoom.</dd>
+<dt><kbd>V</kbd></dt><dd>Toggle <strong>Mind Lens</strong> to illuminate 3D trust, gossip &amp; code-lineage arcs and click any resident to focus the camera and inspect their code.</dd>
+<dt><kbd>K</kbd> / <kbd>C</kbd></dt><dd>Open the <strong>Live Code Stream</strong> or <strong>Rumor Web &amp; Oath-Tribunals</strong>.</dd>
 <dt><kbd>E</kbd></dt><dd>Do the first thing offered above your words.</dd>
-<dt><kbd>Enter</kbd></dt><dd>Speak aloud. Click a name above someone to address them.</dd>
-<dt><kbd>Tab</kbd></dt><dd>Your journal: people in sight, your pack, what you heard.</dd>
-<dt><kbd>M</kbd></dt><dd>The field map, to send letters and read reports.</dd>
+<dt><kbd>Tab</kbd> / <kbd>M</kbd></dt><dd>Open your journal or the field map.</dd>
 </dl>
-<p>The <strong>Animus</strong> in your lantern acts on private requests. Time runs on its own; pause it at the top right. Dots above a head mean someone is thinking.</p>
-${btn('welcome', 'Into the valley')}</section>`)
+<div class="welcome-actions">${btn('showcase', '✧ Launch Mind Lens Showcase')}${btn('welcome', 'Into the valley')}</div></section>`)
   modal.addEventListener('close', () => localStorage.setItem('greyvale.welcomed', '1'), { once: true })
-  $('[data-op="welcome"]').focus()
+  $('[data-op="showcase"]').focus()
 }
 try {
   scene = paint($('canvas'), s, walkTo)
-  requestAnimationFrame(frame)
+  rafId = requestAnimationFrame(frame)
+  addEventListener('pagehide', () => {
+    if (rafId) cancelAnimationFrame(rafId)
+    scene?.dispose?.()
+  })
 } catch (e) {
   notify('The valley requires WebGL 2. ' + e.message)
   console.error(e)

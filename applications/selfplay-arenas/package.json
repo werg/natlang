@@ -1,0 +1,10 @@
+{
+  "name": "natlang-selfplay-arenas",
+  "private": true,
+  "type": "module",
+  "description": "120 competitive multi-agent complex world games across 10 distinct engines for NatLang self-play evolution and weak-model delegation training.",
+  "scripts": {
+    "build-tasks": "node core/build-tasks.mjs",
+    "test": "node --test engines/*.test.mjs test.mjs"
+  }
+}

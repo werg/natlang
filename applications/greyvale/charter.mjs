@@ -137,6 +137,24 @@ function guest(me, kind) {
         })
     self.__ctx = ctx
     if (kind === 'person') {
+      const epistemicApi = {
+        query: (filter) => me.__epistemicQuery(filter ?? {}),
+        credibility: (personId) => me.__epistemicCredibility(personId),
+        contradictions: () => me.__epistemicContradictions(),
+        corroborate: (claimOrTopic) => me.__epistemicCorroborate(claimOrTopic),
+        assertBelief: (topic, claim, confidence, reason) =>
+          me.__epistemicAssertBelief(topic, claim, confidence, reason),
+        publishEdition: (title, ruleSummary, opts) =>
+          me.__epistemicPublishEdition(title, ruleSummary, opts ?? {}),
+      }
+      const contractsApi = {
+        active: (opts) => me.__contractsActive(opts ?? {}),
+        verify: (promiseId) => me.__contractsVerify(promiseId),
+      }
+      Object.defineProperty(ctx, 'epistemic', { value: epistemicApi, enumerable: true })
+      Object.defineProperty(ctx, 'contracts', { value: contractsApi, enumerable: true })
+      self.epistemic = epistemicApi
+      self.contracts = contractsApi
       self.look = async () => now().visible
       self.listen = async () => now().voices
       self.surroundings = async () => {
@@ -191,10 +209,10 @@ __start(__methods, __pages)`
 }
 
 export const manual =
-  `Write async TypeScript method BODIES following life.d.ts. Each body runs as async function (this: Me, event: EventData) with ctx: Scene in scope; ctx always shows the present. Act by awaiting this or a reference: await this.travelTo(place), await person.tell(words), await bell.use(), await book.lend(person). Each action resolves with { ok, reason } when it is finished; a new physical action interrupts the one under way. Return when there is nothing more to do. Handing over bread or things and addressed speech need the other person beside you. Keep a ration for yourself; a pack holds ten. Only direct reports who hear and understand this.command(words) take it as their order. Others may overhear. No imports.
+  `Write async TypeScript method BODIES following life.d.ts. Each body runs as async function (this: Me, event: EventData) with ctx: Scene in scope; ctx always shows the present. Act by awaiting this or a reference: await this.travelTo(place), await person.tell(words), await bell.use(), await book.lend(person). Query your private belief-revision database with ctx.epistemic.query(filter), ctx.epistemic.credibility(personId), ctx.epistemic.contradictions(), ctx.epistemic.corroborate(claimOrTopic), ctx.epistemic.assertBelief(topic, claim, confidence, reason), and publish verified Living Script editions with ctx.epistemic.publishEdition(title, ruleSummary). Inspect live social compacts with ctx.contracts.active() and ctx.contracts.verify(promiseId). Each action resolves with { ok, reason } when it is finished; a new physical action interrupts the one under way. Return when there is nothing more to do. Handing over bread or things and addressed speech need the other person beside you. Keep a ration for yourself; a pack holds ten. Only direct reports who hear and understand this.command(words) take it as their order. Others may overhear. No imports.
 ` + contract
 
-export const loopManual = `The routine is a method body that runs whenever the person is free: nothing under way and the routine not already running. Do one stretch of work and return; it runs again soon. It can take as long as it likes: await this.travelTo(ctx.home) walks the whole way. Use ctx.state for private variables. For a semantic choice use await this.decide("trust", "Believe this report?", ["verify", "accept"], ctx.voices); the person thinks while the valley carries on. The day has four hours of 22 seconds (dawn, noon, dusk, night); at the end of each the bell contest at the bridge is decided for whoever is claiming there, and everyone on duty eats a ration.`
+export const loopManual = `The routine is a method body that runs whenever the person is free: nothing under way and the routine not already running. Do one stretch of work and return; it runs again soon. It can take as long as it likes: await this.travelTo(ctx.home) walks the whole way. Use ctx.state for private variables. Use ctx.epistemic.query(), ctx.epistemic.credibility(id), ctx.epistemic.contradictions(), ctx.epistemic.corroborate(claimOrTopic), ctx.epistemic.assertBelief(...), ctx.epistemic.publishEdition(title, ruleSummary), and ctx.contracts.active()/verify(id) to reason programmatically over private observations, defeat credibility-laundering disinformation with strict multi-witness cross-corroboration, and publish verified epistemic routines. For a semantic choice use await this.decide("trust", "Believe this report?", ["verify", "accept"], ctx.voices); the person thinks while the valley carries on. The day has four hours of 22 seconds (dawn, noon, dusk, night); at the end of each the bell contest at the bridge is decided for whoever is claiming there, and everyone on duty eats a ration.`
 
 // The starting programs of the valley's people.
 function route(brief = '') {

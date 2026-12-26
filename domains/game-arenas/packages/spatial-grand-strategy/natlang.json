@@ -1,0 +1,38 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-spatial-grand-strategy",
+  "version": "0.1.0",
+  "description": "Territory chokepoint control, supply-line preservation, fog-of-war scouting and memory, sea-lane dominance, and coordinated multi-unit assaults for hex empires, maritime archipelagos, and fleet armadas.",
+  "include": [
+    "SKILL.md",
+    "planSpatialCampaign.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [],
+      "tags": [
+        "grand-strategy-hex",
+        "maritime-archipelago",
+        "fleet-armada",
+        "spatial",
+        "hex",
+        "territory",
+        "chokepoint",
+        "supply",
+        "fleet",
+        "naval",
+        "armada",
+        "fog-of-war",
+        "scout"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

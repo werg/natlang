@@ -1,0 +1,22 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "domain-game-arenas",
+  "version": "0.1.0",
+  "description": "Living competitive multi-agent world-game superagent kernel and composable tactical, economic, espionage, coalition, and weak-worker swarm delegation packages.",
+  "include": [
+    "SKILL.md",
+    "kernel",
+    "packages"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "skill": "SKILL.md",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "negotiate-multi-agent-coalition",
+      "verify-doctrine-in-match"
+    ]
+  }
+}

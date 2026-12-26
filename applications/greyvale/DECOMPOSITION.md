@@ -62,9 +62,18 @@ with a smaller set of powers.
    (function)
 2. **Speech** in reply to a voice is the resident speech program (`behaviors/company/language`):
    resolve a remembered object, speak, then read the words for any agreement. (function folder)
-3. **Tier** is scenario data. The local profile serves residents; the frontier model serves Mira,
-   Vey, Serein, the Animus and suggestions through the runtime's Codex CLI transport
-   (`codexCliTransport`), one ephemeral read-only session per request.
+3. **Tier** is scenario data. By default both tiers run through the shared Tinker API module
+   (`../routines/tiers.mjs` / `tinker.mjs`): `localTier()` uses `tinkerFastTier()` (local Tinker
+   proxy `:18710` with real `/v1/natlang/score` logprob scoring and direct API fallback) for
+   residents, and `frontierTier()` uses `tinkerArchitectTier()` (local Tinker architect proxy
+   `:18711` with direct API fallback) for Mira, Vey, Serein, the Animus, suggestions, and
+   interactive Mind Inspector evolution. `GREYVALE_MODEL=off` / `NATLANG_GAME_MODEL=off` cleanly
+   disables inference for offline play and tests; `GREYVALE_BACKEND=local` or `codex` remain
+   explicit opt-ins.
+4. **Mind Lens & Program Inspector** (`GET /api/health`, `GET /api/mind/:id`, `POST /api/mind/:id/evolve`)
+   expose live Tinker telemetry, each resident's active TypeScript routine, event listeners, oath,
+   beliefs, memories, promises, and scored `decide()` probability distributions directly in the UI,
+   with sandboxed fictional-yard rehearsal (`rehearse`) and line-diffed (`diffLines`) hot-swap.
 
 A new order interrupts what its hearer is doing, so their routine runs again with the order in hand.
 A sealed charter, a recruit or a learned routine starts after an hour of training in the yard.

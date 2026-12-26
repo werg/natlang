@@ -1,0 +1,10 @@
+{
+  "name": "verdant-crown",
+  "private": true,
+  "type": "module",
+  "description": "Verdant Crown: Living Diplomacy & Hex Kingdoms — 4X hex strategy & programmable sovereign diplomacy powered by NatLang and Tinker API.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

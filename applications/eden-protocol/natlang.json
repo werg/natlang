@@ -1,0 +1,8 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "eden-protocol",
+  "version": "0.1.0",
+  "description": "Eden Protocol: Living Biosphere & Civilization Sandbox powered by NatLang and Tinker API.",
+  "include": ["mind/*.nl", "mind/*.ts", "package.json"],
+  "targets": { "main": { "entry": "mind/evolve_tribe.nl" } }
+}

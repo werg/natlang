@@ -1,0 +1,10 @@
+{
+  "name": "aether-syndicate",
+  "private": true,
+  "type": "module",
+  "description": "Aether Syndicate: Living Clockwork Metropolis — steampunk sky-rail urban economy & programmable guild intrigue powered by NatLang and Tinker API.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

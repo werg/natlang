@@ -1,0 +1,101 @@
+{
+  "schema": "natlang.game-arenas-manifest/v1",
+  "totalWorlds": 180,
+  "families": [
+    {
+      "id": "grand-strategy-hex",
+      "title": "Grand Strategy Hex",
+      "genre": "4X Continental Strategy",
+      "count": 12
+    },
+    {
+      "id": "guild-markets",
+      "title": "Guild Markets",
+      "genre": "Economic Trade & Cartel Strategy",
+      "count": 12
+    },
+    {
+      "id": "fleet-armada",
+      "title": "Fleet Armada: Orbital Logistics, Stealth & Electronic Warfare",
+      "genre": "orbital-fleet-ew-logistics",
+      "count": 12
+    },
+    {
+      "id": "colony-frontier",
+      "title": "Colony Frontier",
+      "genre": "Sci-Fi Frontier Survival, Extraction, Trade & Asymmetric Raiding",
+      "count": 12
+    },
+    {
+      "id": "syndicate-espionage",
+      "title": "Syndicate Espionage",
+      "genre": "Covert Networks & Information Warfare",
+      "count": 12
+    },
+    {
+      "id": "dungeon-lords",
+      "title": "Dungeon Lords: Asymmetric Architects vs Guild Swarms",
+      "genre": "Asymmetric Dungeon Strategy & Multi-Hero Tactics",
+      "count": 12
+    },
+    {
+      "id": "ecological-dominion",
+      "title": "Ecological Dominion",
+      "genre": "Evolutionary Biome Strategy & Food-Web Competition",
+      "count": 12
+    },
+    {
+      "id": "maritime-archipelago",
+      "title": "Maritime Archipelago",
+      "genre": "Age-of-Sail Naval Strategy & Ocean Trade",
+      "count": 12
+    },
+    {
+      "id": "cyber-grid-wars",
+      "title": "Cyber Grid Wars",
+      "genre": "Asymmetric Network Attack/Defense & Incident Response",
+      "count": 12
+    },
+    {
+      "id": "civic-chronicle",
+      "title": "Civic Chronicle",
+      "genre": "Living City-State Politics, Faction Assemblies, Guild Strikes, Epidemics & Crisis Governance",
+      "count": 12
+    },
+    {
+      "id": "rail-barons",
+      "title": "Rail Barons",
+      "genre": "Transcontinental Rail Networks, Auctions & Freight Logistics",
+      "count": 12
+    },
+    {
+      "id": "arcane-conclave",
+      "title": "Arcane Conclave",
+      "genre": "Rival Wizard Academies, Leyline Grids, Spell Research Trees, Forbidden Rituals & Magical Cataclysms",
+      "count": 12
+    },
+    {
+      "id": "orbital-megastructure",
+      "title": "Orbital Megastructure",
+      "genre": "Dyson-Swarm Engineering, Zero-G Supply Chains, Kessler Debris Fields, Treaty Arbitration & Solar-Flare Survival",
+      "count": 12
+    },
+    {
+      "id": "nomad-steppe",
+      "title": "Nomad Steppe",
+      "genre": "Migratory Clan Ecology, Mounted Raiding & Kurultai Diplomacy",
+      "count": 12
+    },
+    {
+      "id": "bio-lab-crisis",
+      "title": "Bio-Lab Crisis",
+      "genre": "Asymmetric Pandemic Bio-Containment & Mutating Pathogen Swarms",
+      "count": 12
+    }
+  ],
+  "splits": {
+    "train": 150,
+    "sanity": 15,
+    "holdout": 15
+  }
+}

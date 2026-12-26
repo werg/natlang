@@ -1,10 +1,52 @@
 import { rememberFact } from './memory.mjs'
+import {
+  queryEpistemic,
+  credibilityOf,
+  detectContradictions,
+  corroborateClaim,
+  assertBelief,
+  publishEdition,
+  adoptEdition,
+  activeContracts,
+  verifyContract,
+  epistemicSnapshot,
+} from './epistemic.mjs'
 import { landmarks, reachable } from './public/paths.mjs'
 import { cast, actorEvents, queue } from './actors.mjs'
 import { transfer } from './possessions.mjs'
 import { learn, reader } from './books.mjs'
 import { reference, compile } from './charter.mjs'
 import { sites, objects, sight } from './public/valley.mjs'
+
+export {
+  queryEpistemic,
+  credibilityOf,
+  detectContradictions,
+  corroborateClaim,
+  assertBelief,
+  publishEdition,
+  adoptEdition,
+  activeContracts,
+  verifyContract,
+  epistemicSnapshot,
+}
+
+export function epistemicApiFor(s, a) {
+  return {
+    epistemic: {
+      query: (filter) => queryEpistemic(s, a, filter ?? {}),
+      credibility: (personId) => credibilityOf(s, a, personId),
+      contradictions: () => detectContradictions(s, a),
+      corroborate: (claimOrTopic) => corroborateClaim(s, a, claimOrTopic),
+      assertBelief: (topic, claim, confidence, reason) => assertBelief(s, a, topic, claim, confidence, reason),
+      publishEdition: (title, ruleSummary, opts) => publishEdition(s, a, title, ruleSummary, opts ?? {}),
+    },
+    contracts: {
+      active: (opts) => activeContracts(s, a, opts ?? {}),
+      verify: (promiseId) => verifyContract(s, a, promiseId),
+    },
+  }
+}
 
 export const buildingEvents = ['onHour', 'onWeatherChanged', 'onEnter', 'onLeave', 'onVisit']
 export const starter = {
@@ -189,6 +231,9 @@ export async function interact(s, a, i) {
   if (i.method === 'study') {
     const book = a.pack.find((b) => b.id === i.id && b.version === i.version && b.kind === 'book')
     if (!book) throw Error('Choose a book still in your pack.')
+    if (book.edition && book.edition.authorId && book.edition.authorId !== a.id) {
+      return adoptEdition(s, a, book)
+    }
     rememberFact(s, a, 'lesson', book.title + ' · ' + book.verse)
     return learn(a, book, s)
   }

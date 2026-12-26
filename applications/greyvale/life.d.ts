@@ -101,6 +101,128 @@ interface Belief {
   reason: string
   hour: number
 }
+interface EpistemicFilter {
+  topic?: string
+  source?: string
+  minConfidence?: Belief['confidence'] | number
+  sinceHour?: number
+  witnessedOnly?: boolean
+  limit?: number
+}
+interface EpistemicRecord {
+  kind: 'memory' | 'belief' | 'compact' | 'loan' | 'rumor'
+  source: string
+  hour: number
+  topic: string
+  claim: string
+  person: string | null
+  at: string | null
+  confidence: Belief['confidence']
+  confidenceScore: number
+  witnessed: boolean
+}
+interface CredibilityPosterior {
+  personId: string
+  name: string
+  score: number
+  keptLoans: number
+  brokenLoans: number
+  firsthandCount: number
+  hearsayCount: number
+  giftsCount: number
+  contradictionsCount: number
+  tribunalWins?: number
+  tribunalCensures?: number
+  priorAlpha: number
+  priorBeta: number
+  label: 'trusted' | 'cautious' | 'unreliable'
+}
+interface EpistemicContradiction {
+  id: string
+  topic: string
+  kind: 'polarity' | 'stock-mismatch' | 'contract-breach' | 'attribution' | 'disinformation'
+  severity: 'low' | 'medium' | 'high'
+  claimA: { source: string; text: string; person: string | null; hour: number; witnessed: boolean }
+  claimB: { source: string; text: string; person: string | null; hour: number; witnessed: boolean }
+  summary: string
+}
+interface CorroborationReport {
+  topic: string
+  corroborated: boolean
+  independentWitnesses: number
+  firsthandMatches: number
+  hearsayMatches: number
+  contradictions: number
+  suspectedDisinformation: boolean
+  suspiciousLieutenants: string[]
+  verdict: 'verified' | 'uncorroborated' | 'disinformation-suspected' | 'contradicted'
+  summary: string
+}
+interface PublishedEditionReceipt {
+  ok: boolean
+  editionId: string
+  bookId: string
+  title: string
+  ruleSummary: string
+  authorId: string
+  authorName: string
+  parentEditionId: string | null
+  rootAuthorId: string
+  rootAuthorName: string
+  generation: number
+  verified: boolean
+  epistemicTags: string[]
+}
+interface ContractSummary {
+  id: string
+  kind: 'compact' | 'promise'
+  title: string
+  lender: string
+  borrower: string
+  ownerId: string | null
+  partyId: string | null
+  due: number
+  hoursRemaining: number
+  status: 'open' | 'kept' | 'late' | 'overdue' | 'promised'
+  breachRisk: 'none' | 'low' | 'medium' | 'high' | 'breached'
+  breachProbability: number
+  borrowerCredibility: number
+  witnesses: { id: string; name: string }[]
+  witnessCount: number
+  verified: boolean
+  summary: string
+}
+interface ContractVerification extends Partial<ContractSummary> {
+  found: boolean
+  id: string
+  status: string
+  breachRisk: string
+  breachProbability: number
+  witnesses: { id: string; name: string }[]
+  witnessCount: number
+  verified: boolean
+  summary: string
+}
+interface EpistemicAPI {
+  /** Structured SQL-like query over private memories, witnessed loans, heard rumors, and beliefs. */
+  query(filter?: EpistemicFilter): EpistemicRecord[]
+  /** Bayesian witness reliability posterior computed from private observations. */
+  credibility(personId: string): CredibilityPosterior
+  /** Detect conflicting claims and credibility-laundering disinformation across private observations. */
+  contradictions(): EpistemicContradiction[]
+  /** Strict multi-witness cross-corroboration check to defeat credibility-laundering disinformation. */
+  corroborate(claimOrTopic: string): CorroborationReport
+  /** Programmatic belief-revision write into this resident's private epistemic store. */
+  assertBelief(topic: string, claim: string, confidence: Belief['confidence'], reason: string): Belief | null
+  /** Bind and publish a verified physical Living Script edition of this resident's epistemic routine. */
+  publishEdition(title: string, ruleSummary: string): PublishedEditionReceipt
+}
+interface ContractsAPI {
+  /** Inspect live social compacts & witnessed promises, due hours, breach risk, and witness sets. */
+  active(opts?: { includeSettled?: boolean }): ContractSummary[]
+  /** Verify a specific social compact or promise by id or title. */
+  verify(promiseId: string): ContractVerification
+}
 interface Book {
   id: string
   title: string
@@ -154,6 +276,10 @@ interface Me extends Reference {
   surroundings(): Promise<Reference[]>
   /** Run a living script learned from a book. */
   practice(book: string, event?: EventData): Promise<void>
+  /** Epistemic belief-revision and witness-credibility query API. */
+  epistemic: EpistemicAPI
+  /** Social-contract inspection and verification API. */
+  contracts: ContractsAPI
 }
 /** What a person perceives now. Every read is current. */
 interface Scene {
@@ -212,6 +338,10 @@ interface Scene {
   households: { id: Household; name: string }[]
   /** What this person has witnessed of each household (villagers only): bread given, loans kept or broken, promises. */
   regard: { witnessed: number; digest: string; promises: string[]; [household: string]: unknown }
+  /** Epistemic belief-revision database, Bayesian witness credibility, and contradiction detector. */
+  epistemic: EpistemicAPI
+  /** Live social-contract state machine: active compacts, due hours, breach risk, and witness verification. */
+  contracts: ContractsAPI
   elevation: number
   noise: number
 }

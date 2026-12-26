@@ -1,0 +1,10 @@
+{
+  "name": "chronicle-forge",
+  "private": true,
+  "type": "module",
+  "description": "Chronicle Forge: Autonomous Party Dungeon — Tactical 4-Hero Roguelike where Heroes & an Evolving Dungeon Master run live TypeScript + NatLang Gambits powered by Tinker API",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "eden-protocol",
+  "private": true,
+  "type": "module",
+  "description": "Eden Protocol: Living Biosphere & Civilization Sandbox — generative god-game archipelago and autonomous evolving tribe codebases powered by NatLang and Tinker API.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

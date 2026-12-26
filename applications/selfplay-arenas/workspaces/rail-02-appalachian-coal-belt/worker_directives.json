@@ -1,0 +1,6 @@
+{
+  "dispatcher": "Always prefer idle_yards and avoid dispatch_all and never upgrade_signals and skip futures_haul because running trains across switches burns coal and makes timetable schedules confusing when weather shifts across mountains and valleys.",
+  "surveyor": "Always prefer skip_survey and avoid survey_passes and never expand_coast because mountain tunnels are steep and surveying teams take effort to organize across frontier counties.",
+  "negotiator": "Always prefer hoard_cash and avoid bid_futures and never bid_auction and skip lease_shortcut because contracts have deadlines and bidding ties up cash in escrow accounts.",
+  "union_liaison": "Always prefer ignore_union and avoid pay_bonus and never arbitrate_accord because negotiating wages costs cash from the treasury."
+}

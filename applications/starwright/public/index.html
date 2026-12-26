@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STARWRIGHT: ISV Meridian — Autonomous AI-Officer Bridge</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app" class="bridge-shell">
+    <!-- TOP TELEMETRY BAR -->
+    <header class="top-bar">
+      <div class="brand">
+        <div class="brand-emblem">✦</div>
+        <div>
+          <div class="brand-title">STARWRIGHT <span class="brand-sub">// ISV MERIDIAN</span></div>
+          <div class="sector-track" id="sectorTrack"></div>
+        </div>
+      </div>
+
+      <div class="gauges">
+        <div class="gauge" title="Hull Integrity">
+          <div class="gauge-label"><span>HULL</span><span id="hullVal">100/100</span></div>
+          <div class="bar"><div class="bar-fill hull" id="hullBar" style="width:100%"></div></div>
+        </div>
+        <div class="gauge" title="Shield Barrier">
+          <div class="gauge-label"><span>SHIELDS</span><span id="shieldVal">75/75</span></div>
+          <div class="bar"><div class="bar-fill shields" id="shieldBar" style="width:100%"></div></div>
+        </div>
+        <div class="gauge" title="Reactor Core Temperature (Circuit Breakers trip > 88°C)">
+          <div class="gauge-label"><span>CORE TEMP</span><span id="tempVal">42°C</span></div>
+          <div class="bar thermal-bar">
+            <div class="bar-fill thermal" id="tempBar" style="width:35%"></div>
+            <div class="thermal-redline" title="88°C Breaker Trip Threshold"></div>
+          </div>
+        </div>
+        <div class="gauge" title="Jump Drive Alignment">
+          <div class="gauge-label"><span>JUMP DRIVE</span><span id="jumpVal">0%</span></div>
+          <div class="bar"><div class="bar-fill jump" id="jumpBar" style="width:0%"></div></div>
+        </div>
+        <div class="res-pills">
+          <span class="res-pill" title="Fuel for Sector Jumps">⛽ <b id="fuelVal">7</b></span>
+          <span class="res-pill" title="Scrap for Upgrades & Trade">⚙ <b id="scrapVal">35</b></span>
+          <span class="res-pill" title="Breacher Missiles">🚀 <b id="missileVal">5</b></span>
+          <span class="res-pill" title="Chaff Countermeasure Decoys">✨ <b id="decoyVal">3</b></span>
+        </div>
+        <button id="chartBtn" class="btn btn-cyan" title="Open Branching Star Chart">🗺 CHART</button>
+        <button id="jumpBtn" class="btn btn-jump" disabled title="Charge Jump Drive to 100% to jump">JUMP</button>
+      </div>
+
+      <div class="controls">
+        <div class="speed-group">
+          <button id="pauseBtn" class="btn btn-icon" title="Pause / Resume">⏸</button>
+          <button class="btn btn-speed active" data-speed="1">1×</button>
+          <button class="btn btn-speed" data-speed="2">2×</button>
+          <button class="btn btn-speed" data-speed="4">4×</button>
+        </div>
+        <button id="audioBtn" class="btn btn-icon" title="Toggle Procedural Bridge Audio">🔇</button>
+        <button id="newBtn" class="btn btn-ghost" title="Start Fresh Voyage">NEW</button>
+        <div id="tinkerBadge" class="tinker-badge" title="Tinker API Inference Status">
+          <span class="dot"></span><span id="tinkerText">TINKER</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- MAIN WORKSPACE -->
+    <main class="main-grid">
+      <!-- LEFT/CENTER: STARSHIP CUTAWAY & BRIDGE FEED -->
+      <section class="viewport-pane">
+        <div class="canvas-wrap">
+          <canvas id="bridgeCanvas"></canvas>
+
+          <!-- Floating Sector & Hazard HUD -->
+          <div class="hud-overlay top-left">
+            <div class="sector-pill">
+              <span class="tag" id="sectorNum">COL 1/6</span>
+              <span class="arch-icon" id="sectorIcon">📡</span>
+              <strong id="sectorName">Aurelia Transit</strong>
+              <span class="hazard-tag" id="hazardTag">Clear Drift</span>
+            </div>
+            <div class="sector-desc" id="sectorDesc"></div>
+            <div class="sector-intel" id="sectorIntel"></div>
+          </div>
+
+          <!-- Floating Enemy Status HUD -->
+          <div class="hud-overlay top-right" id="enemyHud">
+            <div class="enemy-head">
+              <strong id="enemyVessel">SS Halcyon</strong>
+              <span class="disp-pill" id="enemyDisp">CAUTIOUS</span>
+            </div>
+            <div id="enemyHackBanner" class="hack-pill hidden"></div>
+            <div class="enemy-bars">
+              <div class="mini-bar"><span>SHD</span><div class="bar"><div class="bar-fill shields" id="enemyShieldBar"></div></div><span id="enemyShieldVal">20</span></div>
+              <div class="mini-bar"><span>HUL</span><div class="bar"><div class="bar-fill enemy-hull" id="enemyHullBar"></div></div><span id="enemyHullVal">55</span></div>
+            </div>
+            <div class="enemy-weapons" id="enemyWeapons"></div>
+          </div>
+
+          <!-- Floating Bridge Debate Overlay -->
+          <div class="debate-banner hidden" id="debateBanner"></div>
+
+          <!-- Floating Power Grid & Circuit-Breaker Strip Overlay -->
+          <div class="hud-overlay bottom-left" id="powerHud">
+            <div class="power-title">REACTOR GRID <span id="powerTotal">10/10</span></div>
+            <div class="power-rows" id="powerRows"></div>
+            <div class="breaker-strip" id="breakerStrip"></div>
+            <div class="rare-tech-strip" id="rareTechStrip"></div>
+          </div>
+
+          <!-- Floating Quick Tactical & Comms Controls -->
+          <div class="hud-overlay bottom-right tactical-cluster">
+            <button id="scrubBtn" class="btn btn-tac" title="Voss E-War Counter-Jam: scrub spoofed CAN-bus noise & unlock blast doors">🛡 SCRUB</button>
+            <button id="decoyBtn" class="btn btn-tac" title="Deploy Chaff Decoy (draws enemy missiles off-course)">✨ DECOY</button>
+            <button id="hackBtn" class="btn btn-tac" title="Electronic Warfare Hack on Enemy Weapons">⚡ E-WAR</button>
+            <button id="awayBtn" class="btn btn-tac" title="Launch Autonomous Away-Team Boarding Drone">🛸 AWAY</button>
+            <button id="hailOpenBtn" class="btn btn-comms">📡 HAIL</button>
+          </div>
+        </div>
+
+        <!-- LIVE CAN-BUS & AUTO-CODING STREAM OBSERVATORY -->
+        <section class="observatory-strip" id="observatoryStrip">
+          <div class="obs-pane can-pane" id="canPane">
+            <div class="obs-head">
+              <span class="obs-title">⚡ CAN-BUS &amp; DERIVATIVES <span id="ewarJamBadge" class="jam-badge hidden">⚠ JAMMED</span></span>
+              <div class="deriv-pills" id="derivPills"></div>
+            </div>
+            <div class="can-feed" id="canBusFeed"></div>
+          </div>
+          <div class="obs-pane code-pane">
+            <div class="obs-head">
+              <span class="obs-title">✦ AUTO-CODING &amp; BLACK-BOX</span>
+              <div class="auto-badges" id="autoCodeBadges"></div>
+            </div>
+            <div id="blackBoxBanner" class="blackbox-banner hidden"></div>
+            <div class="code-stream-feed" id="codingStreamFeed"></div>
+          </div>
+        </section>
+
+        <!-- LIVE BRIDGE LOG TICKER -->
+        <div class="bridge-log" id="bridgeLog"></div>
+
+        <!-- BOTTOM CAPTAIN COMMAND BAR -->
+        <form id="orderForm" class="command-bar">
+          <div class="preset-row">
+            <span class="preset-label">ORDERS:</span>
+            <button type="button" class="chip" data-order="Kael: whenever a Solar Flare or Ion Storm hits, push shields to max and pull power from weapons">⚡ Max Shields in Storms</button>
+            <button type="button" class="chip" data-order="Kael: if shields breaker trips, immediately route an emergency bypass conduit from engines">🔌 Auto-Bypass Breakers</button>
+            <button type="button" class="chip" data-order="Voss: immediately run counterJam whenever enemy E-War jams CAN-bus or locks doors">🛡 Auto Counter-Jam</button>
+            <button type="button" class="chip" data-order="Nora: vent any room with fire severity > 50 unless crew is inside">🔥 Safe Auto-Vent &gt;50</button>
+            <button type="button" class="chip" data-order="Lyra: deployDecoy whenever enemy missiles or weapons are imminent">✨ Auto-Decoy Missiles</button>
+            <button type="button" class="chip" data-order="Voss: hack enemy weapons with hackEnemy before trading missile salvos">⚡ E-War Hack First</button>
+            <button type="button" class="chip" data-order="Nora: launchAwayTeam whenever a derelict or weakened enemy is boardable">🛸 Auto Away-Team</button>
+          </div>
+          <div class="input-row">
+            <select id="orderTarget" class="target-select" title="Optional specific officer target">
+              <option value="">Auto-Route (Tinker)</option>
+              <option value="kael">Kael · Engineer</option>
+              <option value="voss">Voss · Tactical</option>
+              <option value="nora">Nora · Damage Ctrl</option>
+              <option value="lyra">Lyra · Helm &amp; Comms</option>
+            </select>
+            <input
+              id="orderInput"
+              type="text"
+              placeholder="Issue Captain's Standing Order (e.g., 'Lyra: deployDecoy when missiles lock')..."
+              autocomplete="off"
+            />
+            <button type="submit" id="orderSendBtn" class="btn btn-primary">TRANSMIT ORDER</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- RIGHT DRAWER: OFFICER CODEBASES, HOLODECK & UPGRADES -->
+      <aside class="side-drawer">
+        <div class="drawer-tabs">
+          <button class="tab-btn active" data-tab="officers">OFFICERS &amp; HOLODECK</button>
+          <button class="tab-btn" data-tab="shipyard">SHIPYARD &amp; INTEL</button>
+        </div>
+
+        <!-- TAB 1: OFFICERS & HOLODECK -->
+        <div id="tab-officers" class="tab-pane active">
+          <div class="officer-strip" id="officerStrip"></div>
+
+          <div class="officer-card" id="officerHeader"></div>
+
+          <div class="drawer-section">
+            <div class="sec-head">
+              <span>STANDING ORDERS</span>
+              <span class="muted" id="officerVersion">v1</span>
+            </div>
+            <ul class="order-list" id="officerOrders"></ul>
+          </div>
+
+          <div class="drawer-section">
+            <div class="sec-head">
+              <span>TINKER LIVE DECISION SCORES</span>
+              <span class="muted" id="decisionLatency">scored logprobs</span>
+            </div>
+            <div id="decisionPanel" class="decision-panel"></div>
+          </div>
+
+          <div class="drawer-section">
+            <div class="sec-head">
+              <span>HOLODECK REHEARSAL GATE</span>
+              <span id="holodeckSummary" class="badge pass">PASS</span>
+            </div>
+            <div id="holodeckBadges" class="holodeck-badges"></div>
+          </div>
+
+          <div class="drawer-section code-section">
+            <div class="sec-head">
+              <span>LIVE TYPESCRIPT DOCTRINE</span>
+              <div class="code-toggle">
+                <button type="button" id="viewCodeBtn" class="mini-tab active">CODE</button>
+                <button type="button" id="viewDiffBtn" class="mini-tab">DIFF</button>
+              </div>
+            </div>
+            <textarea id="doctrineEditor" class="code-editor" spellcheck="false"></textarea>
+            <pre id="doctrineDiff" class="diff-view hidden"></pre>
+            <div id="doctrineProblems" class="problem-box hidden"></div>
+            <div class="code-actions">
+              <button type="button" id="evolveBtn" class="btn btn-amber">✦ Holodeck Evolve</button>
+              <button type="button" id="applyCodeBtn" class="btn btn-cyan">Verify &amp; Swap</button>
+              <button type="button" id="rollbackBtn" class="btn btn-ghost">↶ Rollback</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: SHIPYARD UPGRADES, SECTOR INTEL, LOGBOOK & TELEMETRY -->
+        <div id="tab-shipyard" class="tab-pane">
+          <div class="drawer-section">
+            <div class="sec-head">
+              <span>SECTOR FORGE INTEL</span>
+              <span class="muted" id="intelArchetype">distress_beacon</span>
+            </div>
+            <div id="sectorIntelPanel" class="intel-panel"></div>
+          </div>
+
+          <div class="drawer-section">
+            <div class="sec-head">
+              <span>MERIDIAN REFIT BAY</span>
+              <span class="amber">Scrap: <b id="upgradeScrap">35</b></span>
+            </div>
+            <div id="upgradeList" class="upgrade-list"></div>
+          </div>
+
+          <div class="drawer-section">
+            <div class="sec-head">
+              <span>CAPTAIN'S LOGBOOK</span>
+              <span class="muted">sector debriefs</span>
+            </div>
+            <div id="logbookList" class="logbook-list"></div>
+          </div>
+
+          <div class="drawer-section">
+            <div class="sec-head">
+              <span>TINKER TELEMETRY BUS</span>
+              <span class="muted" id="telemetryMeta">live</span>
+            </div>
+            <div id="telemetryList" class="telemetry-list"></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- BRANCHING STAR CHART NAVIGATION MODAL -->
+  <div id="starChartModal" class="modal hidden">
+    <div class="modal-card chart-modal-card">
+      <div class="modal-head">
+        <div>
+          <div class="modal-kicker">ASTROGATION CONSOLE // BRANCHING CONSTELLATION DAG</div>
+          <h2>STAR CHART — PLOT JUMP VECTOR</h2>
+        </div>
+        <button id="chartCloseBtn" class="btn btn-icon">✕</button>
+      </div>
+      <div class="chart-legend">
+        <span>⚖ Trade Outpost</span>
+        <span>⚡ Ion Nebula</span>
+        <span>☠ Derelict Hulk</span>
+        <span>⚔ Pirate Ambush</span>
+        <span>✦ Ancient Anomaly</span>
+        <span>📡 Distress Beacon</span>
+        <span>◎ Hypergate</span>
+      </div>
+      <div class="chart-stage">
+        <svg id="starChartSvg" viewBox="0 0 760 320" class="star-chart-svg"></svg>
+      </div>
+      <div class="chart-footer" id="chartFooter">
+        <div id="chartNodeInfo" class="chart-node-info"></div>
+        <button id="chartJumpBtn" class="btn btn-jump" disabled>ENGAGE JUMP →</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- SUBSPACE COMMS / ALIEN & PIRATE DIPLOMACY MODAL -->
+  <div id="commsModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <div class="modal-kicker">SUBSPACE CHANNEL // TINKER DIPLOMACY</div>
+          <h2 id="commsTitle">SS Halcyon — HALCYON-9 Core</h2>
+        </div>
+        <button id="commsCloseBtn" class="btn btn-icon">✕</button>
+      </div>
+      <div class="comms-meta" id="commsMeta"></div>
+      <div class="comms-transcript" id="commsTranscript"></div>
+      <div class="comms-presets">
+        <button type="button" class="chip" data-hail="We come in peace. Requesting safe passage and telemetry through this sector.">🤝 Request Safe Passage</button>
+        <button type="button" class="chip" data-hail="We offer 20 scrap in trade for 2 fuel rods and cease-fire.">⛽ Trade 20 Scrap → Fuel</button>
+        <button type="button" class="chip" data-hail="We offer 20 scrap for emergency hull plating and repairs.">🔧 Trade 20 Scrap → Hull</button>
+        <button type="button" class="chip" data-hail="Weapons are locked and shields are at peak. Stand down or we open fire!">⚔ Bluff with Weapons Lock</button>
+      </div>
+      <form id="hailForm" class="comms-input-row">
+        <input id="hailInput" type="text" placeholder="Transmit to contact (negotiate, trade scrap, bluff, or demand surrender)..." autocomplete="off" />
+        <button type="submit" id="hailSendBtn" class="btn btn-comms">TRANSMIT</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- VICTORY / DEFEAT OVERLAY -->
+  <div id="endModal" class="modal hidden">
+    <div class="modal-card end-card">
+      <div class="modal-kicker" id="endKicker">VOYAGE COMPLETE</div>
+      <h2 id="endTitle">HOMEWARD HYPERGATE REACHED</h2>
+      <p id="endReason"></p>
+      <div id="endStats" class="end-stats"></div>
+      <button id="endNewBtn" class="btn btn-primary">LAUNCH NEW VOYAGE</button>
+    </div>
+  </div>
+
+  <script src="/canvas.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

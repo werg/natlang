@@ -3,56 +3,146 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Cloudlift · Tiny Machines</title>
+    <title>Cloudlift: Skyward Rescue</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
     <header>
-      <h1>
-        <svg viewBox="0 0 74 50" aria-hidden="true">
-          <path
-            d="M4 13h63L45 42H30L26 35h15l4-5H22l-5-6h23l4-5H10Z"
-            fill="#ffb835"
-            stroke="#17385a"
-            stroke-width="4"
-            stroke-linejoin="round"
-          />
-          <path
-            d="M39 32a9 9 0 0 1 4-17 13 13 0 0 1 25 3 8 8 0 0 1-3 15Z"
-            fill="white"
-            stroke="#17385a"
-            stroke-width="4"
-          /></svg
-        >Cloudlift
-      </h1>
-      <div id="mission"></div>
-      <div class="buttons">
-        <button id="sound" aria-label="Sound" title="Sound" aria-pressed="false">♫</button
-        ><button id="restart" title="Restart mission" aria-label="Restart mission">↻</button
-        ><button id="help" aria-label="How to play">?</button>
+      <div class="brand">
+        <h1>
+          <svg viewBox="0 0 74 50" aria-hidden="true">
+            <path
+              d="M4 13h63L45 42H30L26 35h15l4-5H22l-5-6h23l4-5H10Z"
+              fill="#ffb835"
+              stroke="#17385a"
+              stroke-width="4"
+              stroke-linejoin="round"
+            />
+            <path
+              d="M39 32a9 9 0 0 1 4-17 13 13 0 0 1 25 3 8 8 0 0 1-3 15Z"
+              fill="white"
+              stroke="#17385a"
+              stroke-width="4"
+            /></svg
+          >Cloudlift
+        </h1>
+        <div id="mission-bar">
+          <select id="mission-select" aria-label="Select mission"></select>
+          <button id="endless-btn" class="pill-btn" title="Start seeded Endless Archipelago storm mode">∞ Endless</button>
+          <button id="forge-btn" class="pill-btn forge" title="Generate a custom 3D storm scenario via Tinker">✦ Mission Forge</button>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <button id="tinker-pill" class="status-pill" title="Tinker API inference status">
+          <span class="dot"></span><span id="tinker-text">Connecting Tinker…</span>
+        </button>
+        <button id="showcase-btn" class="pill-btn showcase" title="Auto-Fly Showcase: Watch Pip, Roo & Vex negotiate over radio, ride Jet-Streams & evolve code live">
+          ▶ Auto-Fly Showcase
+        </button>
+        <button id="drawer-toggle" class="pill-btn accent" title="Inspect & evolve pilot TypeScript doctrines (F)">
+          <span id="coding-dot" class="coding-dot" hidden></span>⌘ Flight Computer <kbd class="kbd-hint">F</kbd>
+        </button>
+        <div class="buttons">
+          <button id="sound" aria-label="Sound" title="Toggle aviation audio" aria-pressed="false">♫</button>
+          <button id="restart" title="Restart mission" aria-label="Restart mission">↻</button>
+          <button id="help" aria-label="How to play" title="Mission briefing & shortcuts">?</button>
+        </div>
       </div>
     </header>
+
     <main>
-      <section id="map" aria-label="Rescue map">
+      <section id="map" aria-label="3D Rescue Archipelago">
         <canvas></canvas>
         <div id="markers"></div>
-      </section>
-      <aside>
-        <div id="progress"></div>
-        <div id="radio">
-          <h2><span class="live"></span>Crew radio <small id="round"></small></h2>
-          <div id="crew" aria-live="polite"></div>
-          <p id="tip"></p>
-          <button id="shield"></button>
-          <button id="launch"></button>
+        <div id="aero-badges" hidden></div>
+        <div id="synergy-toast" class="synergy-toast" hidden></div>
+        <div id="showcase-banner" class="showcase-banner" hidden></div>
+        <div class="map-hud-bottom">
+          <div id="weather-strip" class="hud-chip"></div>
+          <div class="map-hud-actions">
+            <div class="cam-presets" role="group" aria-label="Camera presets">
+              <button id="cam-overview" class="hud-chip clickable active" aria-pressed="true" title="Wide archipelago diorama camera (C)">🗺 Overview</button>
+              <button id="cam-follow" class="hud-chip clickable" aria-pressed="false" title="Smooth eased launch chase camera (C)">🎥 Follow Launch</button>
+            </div>
+            <button id="aero-toggle" class="hud-chip clickable" aria-pressed="false" title="Toggle 3D Wind Field streamlines & live Fuel-Integral path badges (A)">🧭 Aero <kbd class="kbd-hint">A</kbd></button>
+            <button id="reset-cam" class="hud-chip clickable" title="Reset camera orbit">⟲ Reset</button>
+          </div>
         </div>
+      </section>
+
+      <aside>
+        <section id="progress" aria-label="Mission progress"></section>
+
+        <section id="radio" aria-label="Rescue wing radio deck">
+          <div class="radio-head">
+            <h2><span class="live"></span>Wing Radio</h2>
+            <small id="round"></small>
+          </div>
+
+          <div id="synergy-preview" class="synergy-preview" hidden></div>
+          <div id="crew" aria-live="polite"></div>
+
+          <div id="quick-presets" class="quick-presets" aria-label="Quick radio directive presets"></div>
+
+          <form id="quick-directive" class="directive-bar">
+            <select id="quick-pilot" aria-label="Target pilot">
+              <option value="vex">Vex</option>
+              <option value="roo">Roo</option>
+              <option value="pip">Pip</option>
+            </select>
+            <input
+              id="quick-input"
+              type="text"
+              placeholder="Radio directive (e.g. ride jet-streams or escort relics)…"
+              autocomplete="off"
+            />
+            <button id="quick-send" type="submit">Teach</button>
+          </form>
+          <div id="directive-status" class="directive-status" aria-live="polite"></div>
+
+          <p id="tip"></p>
+
+          <div class="launch-row">
+            <button id="replan" type="button" title="Run all 3 pilot doctrines again">⟳ Replan</button>
+            <button id="launch" type="button"></button>
+          </div>
+          <div class="shortcut-strip" aria-label="Keyboard shortcuts">
+            <span><kbd>Space</kbd> Launch</span>
+            <span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Pip/Roo/Vex</span>
+            <span><kbd>A</kbd> Aero</span>
+            <span><kbd>F</kbd> Code</span>
+            <span><kbd>C</kbd> Cam</span>
+          </div>
+        </section>
       </aside>
     </main>
-    <dialog>
-      <h2></h2>
-      <p></p>
-      <div></div>
+
+    <!-- Collapsible Flight Computer Drawer (Codebase, Diffs, Rehearsals, Rollback, Proposals, Telemetry) -->
+    <div id="drawer-backdrop" hidden></div>
+    <section id="drawer" aria-label="Flight Computer" aria-hidden="true">
+      <div class="drawer-header">
+        <div>
+          <small>NatLang · QuickJS · Tinker Architect</small>
+          <h2>Flight Computer</h2>
+        </div>
+        <button id="drawer-close" aria-label="Close Flight Computer">✕</button>
+      </div>
+      <nav class="drawer-tabs" role="tablist">
+        <button class="tab active" data-tab="pip" role="tab">Pip</button>
+        <button class="tab" data-tab="roo" role="tab">Roo</button>
+        <button class="tab" data-tab="vex" role="tab">Vex</button>
+        <button class="tab" data-tab="telemetry" role="tab">Telemetry</button>
+      </nav>
+      <div id="drawer-body" class="drawer-body"></div>
+    </section>
+
+    <dialog id="modal">
+      <h2 id="modal-title"></h2>
+      <div id="modal-body"></div>
+      <div id="modal-actions" class="modal-actions"></div>
     </dialog>
+
     <script type="module" src="/app.js"></script>
   </body>
 </html>

@@ -2,7 +2,13 @@
 // routine runs whenever the dwarf is free; a job call starts the job and resolves when it ends; a judgment is a real
 // await on the hold's scheduler, while the rest of the hold works on. Nothing is replayed.
 import { createActor } from '../routines/sandbox.mjs'
-import { assign, observe, speak, cancel } from './world.mjs'
+import {
+  assign, observe, speak, rally, cancel, field,
+  acquireLock, lockHeldBy, releaseLock,
+  analyzeBottleneck, analyzeBottlenecks,
+  flowDistance, flowNearestByKind, flowInstability,
+  boardPost, boardRead,
+} from './world.mjs'
 import { founders, program, METHODS } from './routine.mjs'
 
 const lives = new WeakMap()
@@ -65,9 +71,17 @@ export function createLives(s, { ask }) {
   function host(life, method, args) {
     const d = life.d
     if (actors.get(d.id) !== life) return null
+    const cachedField = () => {
+      const stamp = `${s.t}:${s.version}:${d.x}:${d.y}`
+      if (life.fieldStamp !== stamp) {
+        life.fieldStamp = stamp
+        life.field = field(s, d.x, d.y)
+      }
+      return life.field
+    }
     switch (method) {
       case '__scene': {
-        const o = observe(s, d)
+        const o = observe(s, d, cachedField())
         delete o.state
         return o
       }
@@ -78,6 +92,29 @@ export function createLives(s, { ask }) {
       case 'say':
         speak(s, d, args[0])
         return null
+      case 'rally':
+        rally(s, d, args[0])
+        return null
+      case 'lockAcquire':
+        return acquireLock(s, d, args[0], args[1])
+      case 'lockHeldBy':
+        return lockHeldBy(s, args[0])
+      case 'lockRelease':
+        return releaseLock(s, d, args[0])
+      case 'logisticsBottleneck':
+        return analyzeBottleneck(s)
+      case 'logisticsAll':
+        return analyzeBottlenecks(s)
+      case 'flowDistance':
+        return flowDistance(s, d, args[0], args[1], cachedField())
+      case 'flowNearest':
+        return flowNearestByKind(s, d, args[0], cachedField())
+      case 'flowInstability':
+        return flowInstability(s, d, args[0], args[1], cachedField())
+      case 'boardPost':
+        return boardPost(s, d, args[0], args[1])
+      case 'boardRead':
+        return boardRead(s, args[0])
       case '__done': {
         life.running = false
         d.state = args[1] ?? d.state

@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aether Syndicate — Living Clockwork Metropolis</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Brass Metropolis HUD -->
+    <header class="top-hud">
+      <div class="brand-cluster">
+        <div class="crest" aria-hidden="true">⚙</div>
+        <div>
+          <h1 class="brand-title">AETHER SYNDICATE</h1>
+          <div class="brand-sub">Living Clockwork Metropolis · NatLang + Tinker API</div>
+        </div>
+      </div>
+
+      <div class="clock-cluster">
+        <div class="pill clock-pill">
+          <span class="label">DAY</span>
+          <strong id="hudDay">1 / 16</strong>
+          <span class="shift-tag" id="hudShift">Dawn</span>
+        </div>
+        <div class="pill standing-pill" title="Reach 1,000 Civic Standing or hold the Lord Mayor's Seal at Day 16">
+          <span class="label">STANDING</span>
+          <strong id="hudStanding">140 / 1000</strong>
+          <div class="mini-bar"><div id="hudStandingBar" class="mini-bar-fill"></div></div>
+        </div>
+        <div class="pill crowns-pill">
+          <span class="label">CROWNS</span>
+          <strong id="hudCrowns">280 cr</strong>
+          <span class="heat-tag" id="hudHeat">Heat 6</span>
+        </div>
+      </div>
+
+      <div class="resources-cluster" id="hudResources"></div>
+
+      <div class="controls-cluster">
+        <div class="decree-pill" id="hudDecree" title="Active High Council Decree">
+          <span class="label">COUNCIL</span>
+          <strong id="hudDecreeTitle">Charter of Open Skies</strong>
+          <span id="hudTariff" class="tariff-badge">12%</span>
+        </div>
+
+        <div class="bank-pill" id="hudBank" title="Grand Clockwork Bank Aether-Reserve Margin Rate (adjusts every 4 days)">
+          <span class="label">BANK</span>
+          <strong id="hudBankRate">25%</strong>
+          <span id="hudBankRegime" class="bank-regime-badge">Balanced · D4</span>
+        </div>
+
+        <div class="sim-btns">
+          <button id="btnPause" class="btn brass-btn" title="Pause / Resume simulation (Space)">⏸ Pause</button>
+          <button id="btnStep" class="btn brass-btn" title="Advance one shift immediately (S)">⏭ +Shift</button>
+          <div class="speed-group" role="group" aria-label="Simulation speed">
+            <button class="btn speed-btn active" data-speed="1">1×</button>
+            <button class="btn speed-btn" data-speed="2">2×</button>
+            <button class="btn speed-btn" data-speed="4">4×</button>
+          </div>
+          <button id="btnForge" class="btn accent-btn" title="Open Syndicate Code Forge (F)">⚒ Code Forge</button>
+          <button id="btnGazette" class="btn ghost-btn" title="Read City Gazette Archive">📰 Gazette</button>
+          <button id="btnAudio" class="btn ghost-btn" title="Toggle procedural steampunk audio">🔊</button>
+          <button id="btnNew" class="btn ghost-btn" title="Start a fresh metropolis">↻ New</button>
+        </div>
+
+        <div class="tinker-pill" id="hudTinker" title="Tinker API inference status">
+          <span class="dot"></span>
+          <span id="hudTinkerText">Tinker…</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Live City Gazette Ticker -->
+    <section class="gazette-strip" id="gazetteStrip" title="Click to open full Aether Gazette archive">
+      <span class="gazette-badge">THE AETHER GAZETTE</span>
+      <strong id="tickerHeadline" class="ticker-headline">SKY-RAILS HUM AS FOUR GUILDS VIE FOR THE SEAL</strong>
+      <span class="ticker-sep">✦</span>
+      <span id="tickerRumor" class="ticker-rumor">Dockyard brokers whisper of cheap Underworks aether.</span>
+    </section>
+
+    <!-- Main 3-Column Metropolis View -->
+    <main class="main-grid">
+      <!-- Left Column: 4 Guild Houses & Operatives -->
+      <aside class="panel guilds-panel">
+        <div class="panel-head">
+          <h2>Guild Standings</h2>
+          <span class="seal-tag" id="sealLeaderTag">Seal: Velvet Ledger</span>
+        </div>
+        <div id="guildList" class="guild-list"></div>
+
+        <div class="panel-subhead">
+          <h3>Latest Tinker Logprob Decision</h3>
+          <span id="decisionMeta" class="muted-xs">—</span>
+        </div>
+        <div id="tinkerCard" class="tinker-card">
+          <p class="muted-sm">Awaiting next <code>ctx.decide</code> / <code>ctx.delegate</code> strategic fork…</p>
+        </div>
+
+        <div class="panel-subhead">
+          <h3>Live Guild Coding Stream</h3>
+          <button id="btnTriggerQuant" class="btn ghost-btn small-btn" title="Trigger live quant doctrine synthesis for House Meridian">⚡ Synthesize</button>
+        </div>
+        <div id="codingStatusPills" class="coding-pills"></div>
+        <div id="codingStreamFeed" class="coding-feed">
+          <p class="muted-xs">Watching market regimes for live doctrine hot-swaps…</p>
+        </div>
+      </aside>
+
+      <!-- Center Column: Animated Clockwork Metropolis Canvas + Quick Standing Order Bar -->
+      <section class="canvas-stage">
+        <canvas id="cityCanvas"></canvas>
+        <div id="canvasTooltip" class="canvas-tooltip hidden"></div>
+
+        <!-- Glowing Gold Hostile Takeover Banner -->
+        <div id="takeoverBanner" class="takeover-banner hidden" role="status" aria-live="polite">
+          <span class="takeover-crown" aria-hidden="true">👑</span>
+          <div class="takeover-text">
+            <strong id="takeoverBannerTitle">HOSTILE TAKEOVER</strong>
+            <span id="takeoverBannerSub"></span>
+          </div>
+          <button id="btnDismissTakeover" type="button" class="btn ghost-btn small-btn" title="Dismiss banner">✕</button>
+        </div>
+
+        <div class="canvas-legend">
+          <span><i class="swatch" style="background:#38e8c6"></i>Aether Conduits</span>
+          <span><i class="swatch" style="background:#f2b84b"></i>Sky-Rail / Takeover</span>
+          <span><i class="swatch" style="background:#ff7b47"></i>Congested Rail (3×)</span>
+          <span><i class="swatch" style="background:#ff4d6d"></i>Strike / Squeeze</span>
+          <span class="muted-xs">Click any district to inspect Bourse</span>
+        </div>
+
+        <!-- Animated Live Metropolis Market Ticker Tape -->
+        <div class="ticker-tape-bar" id="tickerTapeBar" title="Live Bourse fills, futures settlements, short-squeeze alerts & sky-rail telemetry (hover to pause)">
+          <span class="ticker-tape-label">BOURSE TAPE</span>
+          <div class="ticker-tape-viewport">
+            <div class="ticker-tape-track" id="tickerTapeTrack"></div>
+          </div>
+        </div>
+
+        <form id="quickOrderForm" class="quick-order-bar">
+          <span class="order-icon">⚒</span>
+          <input
+            id="quickOrderInput"
+            type="text"
+            placeholder="Issue Standing Order to House Meridian (e.g. Buy raw aether in Underworks below 14cr, refine clockwork in Foundry, bribe Council if tariffs > 20%)"
+            autocomplete="off"
+          />
+          <button type="submit" id="quickOrderBtn" class="btn accent-btn">Forge &amp; Hot-Swap</button>
+        </form>
+      </section>
+
+      <!-- Right Column: Selected District Ledger + Dispatch Feed -->
+      <aside class="panel inspector-panel">
+        <div class="panel-head">
+          <h2 id="distTitle">Clockwork Exchange</h2>
+          <span id="distBadge" class="badge">Prosperous</span>
+        </div>
+        <p id="distTagline" class="dist-tagline"></p>
+
+        <div class="dist-metrics">
+          <div class="metric-box">
+            <span class="label">Unrest</span>
+            <strong id="distUnrest">12%</strong>
+          </div>
+          <div class="metric-box">
+            <span class="label">Watchmen</span>
+            <strong id="distWatch">3</strong>
+          </div>
+          <div class="metric-box">
+            <span class="label">Prosperity</span>
+            <strong id="distProsperity">65</strong>
+          </div>
+        </div>
+
+        <div class="panel-subhead">
+          <h3>Live District Bourse</h3>
+          <span class="muted-xs">Click row for Depth · Sparkline</span>
+        </div>
+        <table class="market-table">
+          <thead>
+            <tr><th>Good</th><th>Bid/Ask</th><th>VWAP6</th><th>Trend</th></tr>
+          </thead>
+          <tbody id="distMarketBody"></tbody>
+        </table>
+
+        <div class="panel-subhead">
+          <h3>Order-Book Depth <span id="depthTitle" class="muted-xs">—</span></h3>
+          <span id="depthMeta" class="muted-xs">—</span>
+        </div>
+        <div id="orderBookDepth" class="depth-ladder"></div>
+
+        <div class="panel-subhead">
+          <h3>Quant Backtest &amp; Margin Heatmap</h3>
+          <span id="backtestBankMeta" class="muted-xs">Bank 25% · 6-shift</span>
+        </div>
+        <div id="quantBacktestHeatmap" class="quant-card heatmap-card"></div>
+
+        <div class="panel-subhead">
+          <h3>Active Limit Orders &amp; Arb Spreads</h3>
+          <span id="limitCount" class="muted-xs">0 open</span>
+        </div>
+        <div id="activeLimitOrders" class="quant-card"></div>
+        <div id="quantArbList" class="quant-card"></div>
+
+        <div class="panel-subhead">
+          <h3>Futures &amp; Credit Ledger</h3>
+          <span id="futuresMeta" class="muted-xs">0 open</span>
+        </div>
+        <div id="creditSummary" class="quant-card credit-summary"></div>
+        <div id="futuresLedger" class="quant-card futures-ledger"></div>
+
+        <div class="panel-subhead">
+          <h3>Sky-Rail Corridors &amp; Insurance</h3>
+          <span id="railMeta" class="muted-xs">All clear</span>
+        </div>
+        <div id="railStatusStrip" class="quant-card"></div>
+
+        <div class="panel-subhead">
+          <h3>Factory DAG Margins &amp; Council Forecast</h3>
+          <span id="forecastDays" class="muted-xs">—</span>
+        </div>
+        <div id="quantDagList" class="quant-card"></div>
+        <div id="councilForecastBox" class="quant-card"></div>
+
+        <div class="panel-subhead">
+          <h3>Workshops in District</h3>
+          <span id="distWsCount" class="muted-xs">0</span>
+        </div>
+        <div id="distWorkshops" class="workshop-list"></div>
+
+        <div class="panel-subhead">
+          <h3>Quick District Orders</h3>
+        </div>
+        <div id="distQuickChips" class="chip-row"></div>
+
+        <div class="panel-subhead">
+          <h3>Metropolis Dispatch</h3>
+        </div>
+        <div id="activityFeed" class="activity-feed"></div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Syndicate Code Forge Slide-Over Drawer -->
+  <div id="forgeDrawer" class="drawer hidden" role="dialog" aria-label="Syndicate Code Forge">
+    <div class="drawer-backdrop" id="forgeBackdrop"></div>
+    <div class="drawer-body">
+      <div class="drawer-head">
+        <div>
+          <h2>⚒ Syndicate Code Forge</h2>
+          <p class="muted-sm">Plain-English Standing Orders → Tinker Architect → TypeScript + 5+1 Rehearsals → Hot-Swap</p>
+        </div>
+        <button id="btnCloseForge" class="btn ghost-btn">✕ Close</button>
+      </div>
+
+      <div class="guild-tabs" id="forgeGuildTabs">
+        <button class="tab-btn active" data-guild="meridian">House Meridian (Yours)</button>
+        <button class="tab-btn" data-guild="ironwrights">Ironwrights</button>
+        <button class="tab-btn" data-guild="velvet">Velvet Ledger</button>
+        <button class="tab-btn" data-guild="soot">Soot Syndicate</button>
+      </div>
+
+      <div id="forgePlayerControls" class="forge-section">
+        <label class="field-label" for="forgeOrderInput">Plain-English Standing Order</label>
+        <div class="order-row">
+          <input id="forgeOrderInput" type="text" placeholder="Describe your Guild's strategy in plain English…" />
+          <button id="btnForgeApply" class="btn accent-btn">Forge &amp; Hot-Swap</button>
+          <button id="btnForgePreview" class="btn brass-btn">Preview Diff</button>
+        </div>
+        <div class="chip-row preset-orders">
+          <button class="chip" data-order="Buy raw aether in Underworks whenever below 14 crowns, refine clockwork in Foundry, and bribe the Council if tariffs exceed 20%">⚡ Aether → Foundry → Bribe</button>
+          <button class="chip" data-order="Use backtestSpread mean-reversion quant bands for clockwork limit orders, launch hostileBid on strike-hit rival workshops, and propose a price cartel with friendly rivals">👑 Stat-Arb, Hostile Raid &amp; Cartel</button>
+          <button class="chip" data-order="Write clockwork futures contracts when holding stock, whistleblow on any rival with heat above 25, and insure congested sky-rail corridors">📜 Futures, Whistleblow &amp; Rail Insurance</button>
+          <button class="chip" data-order="Hire guards whenever any district is on strike, dispatch clockwork airships to Spire, and build a Gilded Salon">🛡 Anti-Strike &amp; Spire Salon</button>
+          <button class="chip" data-order="Smuggle elixirs through Underworks when contraband ban is off and bribe the Council if heat exceeds 30">🗝 Covert Elixir Smuggling</button>
+          <button class="chip" data-order="Sabotage Velvet Ledger in Spire if ahead on standing and lobby for Civic Charters whenever crowns exceed 110">💥 Sabotage Leader &amp; Lobby</button>
+        </div>
+        <div id="forgeStatus" class="forge-status hidden"></div>
+      </div>
+
+      <div class="forge-columns">
+        <div class="forge-col">
+          <div class="section-head">
+            <h3>Live TypeScript Doctrine <span id="forgeVersionBadge" class="badge">v1</span></h3>
+            <div class="inline-btns">
+              <button id="btnEnactProposal" class="btn accent-btn hidden">✓ Enact Preview</button>
+              <button id="btnSaveCode" class="btn brass-btn">Verify &amp; Deploy Code</button>
+              <button id="btnRollback" class="btn ghost-btn">↶ Rollback</button>
+            </div>
+          </div>
+          <textarea id="forgeCodeEditor" class="code-editor" spellcheck="false"></textarea>
+
+          <div class="section-head">
+            <h3>Rehearsal Receipts (5 Urban Crises + Order)</h3>
+            <span id="forgeRehearsalSummary" class="muted-xs">—</span>
+          </div>
+          <div id="forgeRehearsals" class="rehearsal-badges"></div>
+        </div>
+
+        <div class="forge-col">
+          <div class="section-head">
+            <h3>Doctrine Diff (+/-)</h3>
+            <span id="forgeDiffNote" class="muted-xs">Latest revision</span>
+          </div>
+          <pre id="forgeDiffView" class="diff-view"></pre>
+
+          <div class="section-head">
+            <h3>Tinker Probability Distribution</h3>
+            <span class="muted-xs">Real logprob scoring</span>
+          </div>
+          <div id="forgeProbBars" class="prob-bars"></div>
+
+          <div class="section-head">
+            <h3>Revision History</h3>
+          </div>
+          <div id="forgeHistory" class="history-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Guildmaster Parley Modal -->
+  <div id="parleyModal" class="modal hidden" role="dialog" aria-label="Guildmaster Parley">
+    <div class="modal-backdrop" id="parleyBackdrop"></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="parleyTitle">Sky-Parlor Parley</h2>
+          <p id="parleySubtitle" class="muted-sm"></p>
+        </div>
+        <button id="btnCloseParley" class="btn ghost-btn">✕</button>
+      </div>
+      <div class="parley-meta">
+        <span id="parleyPactBadge" class="badge">No Pact</span>
+        <span id="parleyRelation" class="muted-sm">Relation: 0</span>
+        <span id="parleyStats" class="muted-sm"></span>
+      </div>
+      <div id="parleyTranscript" class="parley-transcript"></div>
+      <div class="chip-row" id="parleyPresets">
+        <button class="chip" data-msg="Let us form a profitable sky-rail trade cartel and split the Exchange margins.">🤝 Propose Cartel</button>
+        <button class="chip" data-msg="I offer a formal guild truce so we can focus on outbuilding our rivals without sabotage.">🕊 Offer Truce</button>
+        <button class="chip" data-msg="Join us in pressuring the High Council to cut tariffs—I can spare 35 crowns toward a cartel.">♛ Tariff Deal (35cr)</button>
+        <button class="chip" data-msg="Stay out of House Meridian's districts or our fixers will disrupt your workshops.">⚡ Issue Warning</button>
+      </div>
+      <form id="parleyForm" class="parley-form">
+        <input id="parleyInput" type="text" placeholder="Speak to the Guildmaster in your own words…" autocomplete="off" />
+        <button type="submit" id="parleySendBtn" class="btn accent-btn">Send Envoy</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- City Gazette Broadsheet Modal -->
+  <div id="gazetteModal" class="modal hidden" role="dialog" aria-label="The Aether Gazette">
+    <div class="modal-backdrop" id="gazetteBackdrop"></div>
+    <div class="modal-card gazette-card">
+      <div class="modal-head">
+        <div>
+          <h2 class="broadsheet-title">THE AETHER GAZETTE</h2>
+          <p class="muted-sm">Brass-Pressed Morning Broadsheet &amp; Street Rumor Archive</p>
+        </div>
+        <button id="btnCloseGazette" class="btn ghost-btn">✕</button>
+      </div>
+      <div id="gazetteArchive" class="gazette-archive"></div>
+    </div>
+  </div>
+
+  <!-- Victory Modal -->
+  <div id="victoryBanner" class="modal hidden" role="dialog" aria-label="Lord Mayor's Seal Awarded">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card victory-card">
+      <div class="victory-crest">♛</div>
+      <h2 id="victoryTitle">The Lord Mayor’s Seal Has Been Claimed</h2>
+      <p id="victoryReason" class="victory-reason"></p>
+      <div id="victoryStandings" class="victory-standings"></div>
+      <button id="btnVictoryNew" class="btn accent-btn">Launch New Metropolis</button>
+    </div>
+  </div>
+
+  <script type="module" src="/city.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

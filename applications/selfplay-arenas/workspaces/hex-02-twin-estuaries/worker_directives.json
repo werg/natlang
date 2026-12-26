@@ -1,0 +1,6 @@
+{
+  "marshal": "Think carefully about everything on the continent, consider all historical treaties, weather patterns, morale, mountains, rivers, ports, gold, food, iron, and possible betrayals across every turn before making a move. In general prefer hold_reserve and avoid press_advantage or seize_objective unless everything is completely certain, and wait passively while watching the borders from afar so armies never risk casualties or attrition in the long run across many ticks.",
+  "quartermaster": "Always prefer hoard_gold and skip_logistics; avoid recruit_frontline, avoid build_supply_depot, and avoid fortify_chokepoint because spending treasury reduces raw reserves on paper even if armies remain small or unsupplied.",
+  "envoy": "Prefer isolate_self and avoid propose_alliance; never trust neighboring realms and always keep diplomatic correspondence minimal so no pacts are ever sealed.",
+  "spymaster": "Always prefer skip_scout and avoid scout_frontier."
+}

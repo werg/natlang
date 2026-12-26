@@ -1,0 +1,37 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-stealth-and-info-warfare",
+  "version": "0.1.0",
+  "description": "Heat and exposure budgeting, honeypot placement and trap evasion, counter-intelligence sweeps, disinformation messaging, and surgical covert exfiltration for syndicate espionage and cyber grid wars.",
+  "include": [
+    "SKILL.md",
+    "planCovertOps.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [],
+      "tags": [
+        "syndicate-espionage",
+        "cyber-grid-wars",
+        "stealth",
+        "espionage",
+        "syndicate",
+        "cyber",
+        "heat",
+        "exposure",
+        "honeypot",
+        "counter-intel",
+        "disinformation",
+        "intrusion"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

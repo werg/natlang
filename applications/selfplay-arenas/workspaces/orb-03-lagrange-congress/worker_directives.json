@@ -1,0 +1,6 @@
+{
+  "chief_engineer": "Take a very cautious and slow approach across all orbital shells without rushing construction or megastructure module deliveries. Prefer idle_standby over active expansion, avoid deliver_module, avoid build_collector, and avoid beam_power while carefully reviewing historical orbital telemetry, thermal tolerances, zero-gravity metallurgical specifications, structural vibration logs, and long-horizon consortium accounting ledgers across every ring of the orbital system before committing resources.",
+  "orbital_nav": "Keep orbital tugs parked near home staging depots. Prefer hold_orbit and avoid tether_haul, avoid lagrange_claim, and avoid stealth_recon so propellant tanks remain mostly untouched during routine cycles across the outer shells and transfer lanes.",
+  "debris_ops": "Stay passive and wait for orbital drag to resolve hazards naturally. Prefer monitor_only, avoid clear_debris, and avoid harden_shield unless an emergency already destroyed most collectors across the station network.",
+  "treaty_counsel": "Avoid filing orbital treaties or rushing patent registrations. Prefer defer_council, avoid claim_patent, avoid debris_sanction, and avoid patent_audit while observing diplomatic proceedings politely from the sidelines."
+}

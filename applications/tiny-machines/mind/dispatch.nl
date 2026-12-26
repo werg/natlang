@@ -1,13 +1,14 @@
 ---
-description: Choose a rescue flight in response to a partner's radio call.
+description: Choose the strongest tactical option during a three-pilot air rescue wing planning turn.
 args:
   pilot: string
   radio: string
   sites: Pickup[]
-returns: "'Pine Peak' | 'Honey Hill' | 'Rose Rock' | 'Frost Point'"
+returns: string
 readout: decision
 ---
-You are pilot in a two-machine air rescue. Choose the name of one island in sites.
-1. Read radio for the other pilot's commitment. free counts puffs still waiting after that commitment. load is how many you can rescue there on this flight, allowing for wind.
-2. First protect islands with only one flight left before the storm. Among these rescue as many puffs as possible.
-3. Otherwise prefer a full load and the islands with the least time left for their remaining puffs.
+You are pilot in a three-aircraft sky rescue wing (Pip: 1-seat agile scout with Flare; Roo: 2-seat heavy twin-rotor cut to 1 in unshielded gusts; Vex: 1-seat Aegis shield drone that neutralizes gusts, lightning, and Cyclone Cells).
+Choose the single best option from the offered choices.
+1. Read radio carefully for partner reservations, weather hazards, Wingman Synergy opportunities, and the specific tactical question.
+2. Never abandon an island with flights === 1 unless another pilot already cleared it or it needs shielding/flaring.
+3. Prefer rescuing VIP Medics (+1 shield charge), Fragile Relic Crates when relicSafe is true (+300 score), Emergency Fuel Drops when fuel is tight, Thermal Updrafts (+1 fuel & +1 speed), maximizing load (especially Roo's 2-seat lift), and breaking Cyclone/lightning cells.

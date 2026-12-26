@@ -1,0 +1,10 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "circuit-arena",
+  "version": "0.1.0",
+  "description": "Co-Evolutionary Tactical Mech & Drone Arena where both squads evolve TypeScript + NatLang combat codebases.",
+  "include": ["mind/*.nl", "mind/*.ts", "package.json"],
+  "targets": {
+    "main": { "entry": "mind/coach.nl" }
+  }
+}

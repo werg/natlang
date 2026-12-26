@@ -1,0 +1,38 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-market-and-colony-economy",
+  "version": "0.1.0",
+  "description": "Arbitrage timing, inventory and power-grid balancing, crisis reserve buffering, ecological carrying-capacity management, and industrial compounding for guild markets, colony frontier, and ecological dominion arenas.",
+  "include": [
+    "SKILL.md",
+    "balanceEconomyDoctrine.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [],
+      "tags": [
+        "guild-markets",
+        "colony-frontier",
+        "ecological-dominion",
+        "economy",
+        "market",
+        "arbitrage",
+        "colony",
+        "inventory",
+        "power",
+        "trade",
+        "ecology",
+        "resources",
+        "upkeep"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

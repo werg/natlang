@@ -1,11 +1,12 @@
 {
   "schema": "natlang.package/v2",
   "name": "cloudlift",
-  "version": "0.1.0",
-  "description": "Cloudlift sky rescue.",
+  "version": "0.2.0",
+  "description": "Cloudlift: Skyward Rescue — 3-aircraft NatLang tactical air rescue powered by Tinker.",
   "include": [
     "mind/*.nl",
     "mind/*.ts",
+    "pilot.d.ts",
     "package.json"
   ],
   "targets": {

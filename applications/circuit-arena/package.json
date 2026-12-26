@@ -1,0 +1,10 @@
+{
+  "name": "circuit-arena",
+  "private": true,
+  "type": "module",
+  "description": "Circuit Arena: Code-Bot Colosseum — Co-Evolutionary Tactical Mech & Drone Arena powered by NatLang + Tinker API",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

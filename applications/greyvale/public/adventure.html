@@ -12,26 +12,71 @@
     <div id="veil"></div>
     <header>
       <div class="seal">✧</div>
-      <div>
-        <h1>Greyvale</h1>
+      <div class="brand">
+        <div class="brand-row">
+          <h1>Greyvale</h1>
+          <button id="tinker-pill" title="Tinker API live status &amp; telemetry" aria-live="polite">
+            <span class="dot"></span><span class="label">Tinker</span>
+          </button>
+        </div>
         <small id="where">Entering the valley…</small>
       </div>
     </header>
     <nav>
-      <button id="clock" title="Run or pause the campaign clock"></button><button id="zoom" title="Camera scale" aria-label="Camera scale">⤢</button
-      ><button id="book" title="Journal · Tab">Journal</button
-      ><button id="help" aria-label="Controls">?</button>
+      <button id="clock" title="Run or pause the campaign clock"></button>
+      <button id="lens" title="Toggle Mind Lens &amp; Social Web · V" aria-pressed="false">✧ Mind Lens</button>
+      <button id="coding-btn" title="Live Epistemic Code Stream · K">⌘ Live Code</button>
+      <button id="rumors-btn" title="Valley Chronicle &amp; Rumor Web · C">✦ Rumors</button>
+      <button id="ambient" title="Toggle valley soundscape" aria-pressed="true" aria-label="Soundscape">♪</button>
+      <button id="zoom" title="Camera scale" aria-label="Camera scale">⤢</button>
+      <button id="book" title="Journal · Tab">Journal</button>
+      <button id="help" aria-label="Controls">?</button>
     </nav>
-    <section id="quest">
-      <span id="arrow">↑</span><small>CROWN BRIDGE</small><span id="gems"></span>
-      <div id="goal"></div>
-      <div id="watch" aria-live="polite"></div>
-      <button id="campaign" title="Field map · M"></button>
-      <div id="guide" aria-live="polite" hidden></div>
-    </section>
+    <div id="hud-left">
+      <section id="quest">
+        <div class="quest-head">
+          <span id="arrow">↑</span>
+          <div class="quest-title">
+            <small>CROWN BRIDGE</small>
+            <span id="gems"></span>
+          </div>
+          <button id="quest-toggle" title="Collapse or expand objective strip" aria-expanded="true">▾</button>
+        </div>
+        <div class="quest-body">
+          <div id="goal"></div>
+          <div id="watch" aria-live="polite"></div>
+          <button id="campaign" title="Field map · M"></button>
+          <div id="guide" aria-live="polite" hidden></div>
+        </div>
+      </section>
+      <section id="showcase-card" aria-label="Mind Lens Showcase">
+        <div class="sc-head">
+          <span class="sc-title">✧ MIND LENS SHOWCASE</span>
+          <button id="showcase-dismiss" title="Hide showcase banner" aria-label="Hide showcase banner">×</button>
+        </div>
+        <p class="sc-desc">
+          Reveal 3D trust &amp; lineage arcs, spark a Valley Incident, and watch Mira rewrite verified TypeScript live on Tinker.
+        </p>
+        <div class="sc-steps" aria-live="polite">
+          <span class="sc-step" data-step="lens">1 · Mind Lens</span>
+          <span class="sc-step" data-step="incident">2 · Incident</span>
+          <span class="sc-step" data-step="code">3 · Live Code</span>
+          <span class="sc-step" data-step="tribunal">4 · Tribunal</span>
+        </div>
+        <div class="sc-actions">
+          <button id="showcase-launch" class="sc-primary">✧ Launch Live Showcase</button>
+          <button id="showcase-tribunal" class="sc-secondary" hidden>⚖ Convene Tribunal</button>
+        </div>
+      </section>
+    </div>
     <div id="marks"></div>
     <div id="bag"></div>
-    <aside id="reports" aria-live="polite"></aside>
+    <div id="hud-right">
+      <button id="focus-pill" hidden title="Return camera to Commander"></button>
+      <aside id="reports" aria-live="polite"></aside>
+      <button id="coding-ticker" aria-live="polite" hidden></button>
+    </div>
+    <aside id="mind-drawer" aria-label="Program and Belief Inspector" hidden></aside>
     <div id="joy" aria-label="Movement pad">✥</div>
     <footer>
       <div id="context"></div>
@@ -55,8 +100,8 @@
         </form>
       </div>
       <div id="hint">
-        W A S D &nbsp; Move &nbsp; · &nbsp; Drag &nbsp; Look &nbsp; · &nbsp; E &nbsp; Interact &nbsp; · &nbsp;
-        Enter &nbsp; Speak &nbsp; · &nbsp; Tab &nbsp; Journal
+        W A S D &nbsp; Move &nbsp; · &nbsp; Drag &nbsp; Look &nbsp; · &nbsp; V &nbsp; Mind Lens &nbsp; · &nbsp;
+        K &nbsp; Live Code &nbsp; · &nbsp; C &nbsp; Rumors &nbsp; · &nbsp; E &nbsp; Interact &nbsp; · &nbsp; Enter &nbsp; Speak &nbsp; · &nbsp; Tab &nbsp; Journal
       </div>
     </footer>
     <dialog>

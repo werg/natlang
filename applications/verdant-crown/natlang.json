@@ -1,0 +1,8 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "verdant-crown",
+  "version": "0.1.0",
+  "description": "Verdant Crown: Living Diplomacy & Hex Kingdoms — 4X hex strategy and living diplomacy powered by NatLang and Tinker API.",
+  "include": ["mind/*.nl", "mind/*.ts", "package.json"],
+  "targets": { "main": { "entry": "mind/vizier_forge.nl" } }
+}

@@ -1,0 +1,35 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-swarm-delegation",
+  "version": "0.1.0",
+  "description": "Structuring ctx.delegate calls, cleanly tokenized option menus, compact evidence payloads, and concise <360-char worker_directives.json rubrics so weaker tactical worker models stay reliable under fog of war.",
+  "include": [
+    "SKILL.md",
+    "designWorkerDirectives.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "direct-weak-worker-swarm",
+      "evolve-faction-doctrine",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [
+        "worker_directives.json",
+        "doctrine.ts"
+      ],
+      "tags": [
+        "weak-model-delegation",
+        "swarm-delegation",
+        "delegation",
+        "directives",
+        "multi-agent",
+        "self-play",
+        "worker"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 20
+  }
+}

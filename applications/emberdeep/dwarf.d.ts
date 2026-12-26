@@ -28,6 +28,8 @@ interface Ctx {
   /** Private notes kept between calls. Set fields on it to remember things. */
   state: Record<string, any>
   others: Other[]
+  /** Relationships with other living dwarves (positive is friendship/ally, negative is rivalry/feud). */
+  bonds: Bond[]
   /** Items in the stockpile, by kind. */
   stock: Stock
   /** The steward's priorities for today, most important first. */
@@ -52,15 +54,33 @@ interface Ctx {
   threats: Threat[]
   /** Short lines spoken near this dwarf lately, newest last. */
   heard: string[]
+  /** Recent hold-wide rally signals sent via ctx.rally(msg), newest last. */
+  signals: Signal[]
+  /** Visiting subterranean merchant caravan at the surface entrance, or null. */
+  merchant: Merchant | null
+  /** Active emergent underground dilemma awaiting the overseer's decision, or null. */
+  dilemma: ActiveDilemma | null
+  /** Distributed spatial & station claim mutexes for deadlock-free work-stealing and anti-collision. */
+  locks: LocksApi
+  /** Real-time supply-chain bottleneck DAG analyzer across crafting recipes. */
+  logistics: LogisticsApi
+  /** Exact BFS tunnel flow-field distance queries (never Euclidean shortcuts through rock). */
+  flow: FlowApi
+  /** Structured Hold Blackboard for multi-dwarf producer/consumer coordination pipelines. */
+  board: BoardApi
 
   dig(spot: Spot): Promise<Done>
   haul(item: Loose): Promise<Done>
   harvest(spot: Spot): Promise<Done>
   chop(tree: Spot): Promise<Done>
   build(site: Site): Promise<Done>
-  /** Work a station. Without a recipe the first of station.canMake is made. */
+  /** Work a station (reload ballista with 'bolt', brew 'ale' at tavern, forge 'runegear' at enchanter). Without a recipe the first of station.canMake is made. */
   craft(station: Station, recipe?: Recipe): Promise<Done>
-  /** Eat a meal from the stockpile, or a mushroom when there is no meal. */
+  /** Brew Mushroom Ale at a built tavern (shorthand for ctx.craft(tavern, 'ale')). */
+  brew(tavern: Station): Promise<Done>
+  /** Enchant Masterwork Runic Gear at a built enchanter (shorthand for ctx.craft(enchanter, 'runegear')). */
+  enchant(enchanter: Station): Promise<Done>
+  /** Eat a meal, drink mushroom ale, or eat a raw mushroom from the stockpile. */
   eat(): Promise<Done>
   /** Sleep in the bed, or on the floor without one. Sleep lasts until rested. */
   sleep(bed?: Spot): Promise<Done>
@@ -72,11 +92,13 @@ interface Ctx {
   idle(ticks?: number): Promise<Done>
   /** Say a short line aloud now. */
   say(line: string): void
+  /** Broadcast a hold-wide signal to coordinate other dwarves (visible in ctx.signals). */
+  rally(msg: string): void
   /** Ask your own judgment to choose one of options. Use a fixed key for each kind of question. */
   decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
 }
 type Work = 'dig' | 'haul' | 'harvest' | 'chop' | 'build' | 'craft'
-type Recipe = 'meal' | 'ingot' | 'block' | 'jewel'
+type Recipe = 'meal' | 'ingot' | 'block' | 'jewel' | 'bolt' | 'ale' | 'runegear'
 type Skill = 'mining' | 'hauling' | 'farming' | 'building' | 'cooking' | 'smithing' | 'masonry' | 'fighting'
 interface Other {
   name: string
@@ -88,6 +110,25 @@ interface Other {
   hunger: number
   health: number
 }
+interface Bond {
+  with: string
+  /** From -10 (bitter feud) to +10 (sworn ally). */
+  score: number
+  status: 'ally' | 'friend' | 'neutral' | 'rival' | 'feud'
+  lastReason?: string
+}
+interface Merchant {
+  name: string
+  x: number
+  y: number
+  distance: number
+  wares: string[]
+}
+interface ActiveDilemma {
+  title: string
+  kicker: string
+  options: string[]
+}
 interface Stock {
   stone: number
   ore: number
@@ -95,9 +136,12 @@ interface Stock {
   wood: number
   mushroom: number
   meal: number
+  ale: number
   ingot: number
   block: number
   jewel: number
+  relic: number
+  runegear: number
 }
 interface Spot {
   id: string
@@ -110,19 +154,110 @@ interface Loose extends Spot {
   kind: keyof Stock
 }
 interface Site extends Spot {
-  kind: 'bed' | 'kitchen' | 'forge' | 'mason'
+  kind: 'bed' | 'kitchen' | 'forge' | 'mason' | 'brazier' | 'ballista' | 'tavern' | 'enchanter' | 'pillar'
   ready: boolean
 }
 interface Station extends Spot {
-  kind: 'kitchen' | 'forge' | 'mason'
-  /** The recipes whose inputs are in stock now. */
+  kind: 'kitchen' | 'forge' | 'mason' | 'ballista' | 'tavern' | 'enchanter'
+  /** The recipes whose inputs are in stock now. For ballista, 'bolt' reloads ammo. */
   canMake: Recipe[]
+  /** Remaining bolts on a ballista turret. */
+  ammo?: number
 }
 interface Threat extends Spot {
   health: number
+  kind: 'crawler' | 'stalker' | 'skitterer'
+}
+interface Signal {
+  from: string
+  msg: string
+  x: number
+  y: number
+  distance: number
+  age: number
 }
 /** How a job ended: ok, or why it could not be done or was cut short. */
 interface Done {
   ok: boolean
   reason?: string
+}
+interface LocksApi {
+  /** Acquire or renew a distributed mutex on `key` for `ttlTicks` ticks (4–240, default 40). Returns false if another dwarf holds it. */
+  acquire(key: string, ttlTicks?: number): boolean
+  /** Return the name of the dwarf currently holding `key`, or null if free. */
+  heldBy(key: string): string | null
+  /** Release `key` early if held by this dwarf. */
+  release(key: string): boolean
+}
+interface Bottleneck {
+  recipe: Recipe
+  station: 'kitchen' | 'forge' | 'mason' | 'ballista' | 'tavern' | 'enchanter'
+  /** Most starved input resource (e.g. 'ore', 'wood', 'gem', 'ingot', 'mushroom', 'stone'), or null when inputs are stocked. */
+  missingInput: keyof Stock | null
+  /** Net wealth gained per work tick when this recipe runs. */
+  projectedWealthPerTick: number
+  /** Active dwarves currently using or queued on stations for this recipe. */
+  stationQueueDepth: number
+  /** True when at least one built workshop exists for this recipe. */
+  stationBuilt: boolean
+  /** Input starvation ratio from 0 (supplied) to 1 (starved). */
+  starvationRate: number
+}
+interface LogisticsApi {
+  /** Return the highest-priority supply-chain bottleneck across all recipes right now. */
+  bottleneck(): Bottleneck
+  /** Return supply-chain metrics for every recipe, sorted by bottleneck priority. */
+  all(): Bottleneck[]
+}
+interface FlowTarget {
+  id: string
+  kind: string
+  x: number
+  y: number
+  /** Exact BFS tunnel steps to reach or work this target. */
+  distance: number
+  source: 'tile' | 'item' | 'station' | 'landmark'
+}
+interface InstabilitySpot {
+  x: number
+  y: number
+  /** Roof stress at this tile, from 0 (solid) to 1 (imminent cave-in). */
+  stress: number
+  /** Exact flow-field path cost to reach this tile. */
+  distance: number
+}
+interface InstabilityReport {
+  /** Roof stress at the queried tile (or this dwarf's tile), from 0 (solid) to 1 (imminent cave-in). */
+  local: number
+  /** Peak roof stress anywhere across explored tunnels (0 to 1). */
+  max: number
+  /** Highest-stress explored tile needing a support pillar, or null when roofs are safe. */
+  worst: InstabilitySpot | null
+  /** Number of explored floor tiles with dangerous roof stress (>= 0.45). */
+  unstableTiles: number
+  /** Number of explored flooded floor tiles slowing movement right now. */
+  floodedTiles: number
+}
+interface FlowApi {
+  /** Exact weighted tunnel flow-field path cost from this dwarf to (x, y) (flooded tiles cost 3×), or -1 if unreachable. */
+  distance(x: number, y: number): number
+  /** Nearest reachable explored tile, loose item, built station, hazard ('unstable', 'flood'), or landmark ('stockpile', 'hall') of `kind`. */
+  nearestByKind(kind: string): FlowTarget | null
+  /** Query cavern roof stress & flood telemetry at (x, y) or the dwarf's current tile. Build 'pillar' sites to stabilize roofs and drain floods. */
+  instability(x?: number, y?: number): InstabilityReport
+}
+interface BoardEntry {
+  id: string
+  channel: string
+  from: string
+  x: number
+  y: number
+  age: number
+  payload: any
+}
+interface BoardApi {
+  /** Post a structured message onto `channel` (e.g. 'ore-drops', 'forge-queue', 'alerts') for other dwarves to consume. */
+  post(channel: string, payload: Record<string, any> | string | number | boolean): BoardEntry
+  /** Read recent messages on `channel`, oldest first (newest last). */
+  read(channel: string): BoardEntry[]
 }

@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Noir Ledger: The Clockwork Syndicate</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="deco-frame">
+      <!-- Top Art-Deco Masthead -->
+      <header class="masthead">
+        <div class="brand">
+          <div class="brand-emblem" aria-hidden="true">❖</div>
+          <div>
+            <h1>NOIR LEDGER</h1>
+            <p class="subtitle">The Clockwork Syndicate · Grand Obsidian Hotel · 1934</p>
+          </div>
+        </div>
+
+        <div class="clock-cluster">
+          <div class="clock-face">
+            <span class="clock-label">STORM CLOCK</span>
+            <span id="clockTime" class="clock-time">00:00 AM</span>
+            <span id="clockRemaining" class="clock-sub">240m to 04:00 Express</span>
+          </div>
+          <div class="clock-bar-wrap">
+            <div id="clockProgress" class="clock-bar-fill"></div>
+          </div>
+          <div class="clock-controls">
+            <button id="btnPause" class="btn-brass" title="Pause / Resume Clock">❚❚ Pause</button>
+            <button id="btnSpeed" class="btn-brass" title="Toggle 1x / 2x Speed">1×</button>
+            <button id="btnStep" class="btn-brass" title="Advance 10 minutes">+10m</button>
+          </div>
+        </div>
+
+        <div class="top-tools">
+          <div id="tinkerBadge" class="tinker-badge" title="Tinker API status">
+            <span class="dot"></span>
+            <span id="tinkerBadgeText">Tinker Live</span>
+          </div>
+          <button id="btnAudio" class="btn-ghost" title="Toggle Procedural Noir Audio">♪ Noir Audio: Off</button>
+          <button id="btnToggleGuide" class="btn-ghost" title="Show / Hide Case Onboarding Loop & Shortcuts">? Guide</button>
+          <select id="caseSelect" class="select-deco" aria-label="Select Case">
+            <option value="0">Case I · Chronometer Cipher</option>
+            <option value="1">Case II · Obsidian Ledger</option>
+            <option value="2">Case III · Imperial Ruby</option>
+            <option value="random">Random Syndicate Seed</option>
+          </select>
+          <button id="btnNewCase" class="btn-brass">New Case</button>
+          <button id="btnOpenCommission" class="btn-gold" title="Generate a custom mystery from any premise via Tinker">
+            ✦ Commission New Case
+          </button>
+        </div>
+      </header>
+
+      <!-- Case Status & Timed Gala Events Banner -->
+      <div id="caseBanner" class="case-banner">
+        <span id="caseTitle" class="case-pill">Case I: The Chronometer Cipher</span>
+        <span id="caseDispatch" class="case-dispatch">Loading hotel dossier…</span>
+        <div id="eventStrip" class="event-strip"></div>
+      </div>
+
+      <!-- 10-Second Noir Case Onboarding & Shortcut Strip -->
+      <div id="onboardingBanner" class="onboarding-banner" role="region" aria-label="Detective Loop Guide">
+        <div class="onboarding-steps">
+          <span class="onboard-label">DETECTIVE LOOP</span>
+          <span id="stepMove" class="onboard-step current" title="Click any room on the blueprint to walk there"><b>1</b> Move</span>
+          <span class="onboard-arrow">→</span>
+          <span id="stepInspect" class="onboard-step" title="Inspect rooms for clues, wires & secret panels"><b>2</b> Inspect</span>
+          <span class="onboard-arrow">→</span>
+          <span id="stepInterrogate" class="onboard-step" title="Click a suspect to question & record their alibi"><b>3</b> Interrogate</span>
+          <span class="onboard-arrow">→</span>
+          <span id="stepAda" class="onboard-step" title="Open Inspector Ada (key 2) and issue a live TypeScript directive"><b>4</b> Program Ada</span>
+          <span class="onboard-arrow">→</span>
+          <span id="stepConfront" class="onboard-step" title="Slam a CSP proof or dual-alibi clash on the table during interrogation"><b>5</b> Confront</span>
+          <span class="onboard-arrow">→</span>
+          <span id="stepAccuse" class="onboard-step" title="Name Mastermind, Accomplice & Hiding Room before 04:00 AM (key 3)"><b>6</b> Accuse</span>
+        </div>
+        <div class="onboarding-keys">
+          <span class="kbd-hint"><kbd>Space</kbd> Pause</span>
+          <span class="kbd-hint"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Drawers</span>
+          <span class="kbd-hint"><kbd>B</kbd> Bug</span>
+          <span class="kbd-hint"><kbd>Esc</kbd> Close</span>
+          <button id="btnDismissGuide" class="btn-ghost btn-xs" title="Hide guide (re-open via ? Guide)">✕</button>
+        </div>
+      </div>
+
+      <!-- Main Split Workspace -->
+      <main class="workspace">
+        <!-- Left Stage: Illuminated Grand Obsidian Hotel Blueprint -->
+        <section class="stage-panel">
+          <div class="canvas-shell">
+            <div class="corner tl"></div>
+            <div class="corner tr"></div>
+            <div class="corner bl"></div>
+            <div class="corner br"></div>
+            <canvas id="blueprintCanvas" width="900" height="636"></canvas>
+            <div class="blueprint-legend">
+              <span><i class="swatch detective"></i>Detective (You)</span>
+              <span><i class="swatch ada"></i>Inspector Ada</span>
+              <span><i class="swatch clue"></i>Unexamined Clue</span>
+              <span><i class="swatch passage"></i>Secret Passage</span>
+              <span><i class="swatch bug"></i>Listening Bug</span>
+              <span><i class="swatch sting"></i>Counter-Sting</span>
+              <span><i class="swatch nerve"></i>Rattled Suspect</span>
+              <span class="legend-tip">Click room to walk · Move cursor in blackout to aim flashlight</span>
+            </div>
+          </div>
+
+          <!-- Room Action Bar -->
+          <div class="room-bar">
+            <div class="room-info">
+              <div class="room-heading">
+                <span class="eyebrow">CURRENT LOCATION</span>
+                <h2 id="currentRoomName">Grand Lobby</h2>
+              </div>
+              <p id="currentRoomAmbience" class="room-ambience"></p>
+            </div>
+            <div class="room-actions">
+              <button id="btnInspect" class="btn-gold">
+                🔍 Inspect Room <span id="inspectCount" class="count-pill">0</span>
+              </button>
+              <button id="btnSearchPassage" class="btn-brass hidden" title="Tap wall panels & shafts for hidden secret passages">
+                ⚿ Search Secret Panel
+              </button>
+              <button id="btnPlantBug" class="btn-brass" title="Plant or recover a covert brass listening bug in this room (max 2 active · Shortcut: B)">
+                🎙 Plant Bug (0/2)
+              </button>
+              <button id="btnStingBait" class="btn-brass" title="Plant a UV-marked counterfeit artifact in this room to trap conspirators red-handed">
+                🪤 UV Bait Trap
+              </button>
+              <button id="btnStingWire" class="btn-brass" title="Broadcast a false syndicate raid telegraph to flush conspirators to the real hiding room">
+                📡 False Wire Leak
+              </button>
+              <div id="roomSuspects" class="suspect-chips"></div>
+            </div>
+          </div>
+
+          <!-- Live Noir Dispatch Feed -->
+          <div class="dispatch-box">
+            <div class="section-mini-header">
+              <span>LIVE HOTEL DISPATCH &amp; TELEMETRY</span>
+              <span id="statsStrip" class="stats-strip">Clues: 0 · Passages: 0/2 · Contradictions: 0</span>
+            </div>
+            <div id="timelineFeed" class="timeline-feed"></div>
+          </div>
+        </section>
+
+        <!-- Right Drawer: 3 Tabbed Detective Panels -->
+        <aside class="drawer-panel">
+          <nav class="drawer-tabs" role="tablist">
+            <button class="tab-btn active" data-tab="casebook" title="Casebook & Lab (Shortcut: 1)">
+              <span class="tab-key">1</span> Casebook &amp; Lab
+              <span id="tabBadgeContra" class="tab-badge crimson hidden">0</span>
+            </button>
+            <button class="tab-btn" data-tab="ada" title="Inspector Ada Code Workshop (Shortcut: 2)">
+              <span class="tab-key">2</span> Inspector Ada
+              <span id="tabBadgeAda" class="tab-badge cyan">v1</span>
+            </button>
+            <button class="tab-btn" data-tab="accuse" title="Accuse & Behind the Curtain (Shortcut: 3)">
+              <span class="tab-key">3</span> Accuse &amp; Reveal
+            </button>
+          </nav>
+
+          <!-- TAB 1: CASEBOOK, RED-STRING CORKBOARD & FORENSIC LAB -->
+          <section id="tab-casebook" class="tab-pane active">
+            <div class="subcard corkboard-card">
+              <div class="subcard-head">
+                <h3>Red-String Conspiracy Corkboard</h3>
+                <span class="subcard-meta">Crimson = Lie · Brass = Clue · Amber = Blackmail</span>
+              </div>
+              <div class="corkboard-wrap">
+                <svg id="corkboardSvg" viewBox="0 0 540 264" preserveAspectRatio="xMidYMid meet"></svg>
+              </div>
+              <div id="polaroidRack" class="polaroid-rack"></div>
+            </div>
+
+            <!-- Covert Listening Bugs & Counter-Sting Ops -->
+            <div id="opsCard" class="subcard ops-card">
+              <div class="subcard-head">
+                <h3>🎙 Listening Bugs &amp; Counter-Sting Traps</h3>
+                <span id="opsMeta" class="subcard-meta">0/2 bugs · No active sting</span>
+              </div>
+              <div id="opsBugsList" class="ops-pill-row"></div>
+              <div id="opsStingStatus" class="ops-sting-box">
+                No Counter-Sting armed. Plant UV Counterfeit Bait in a room or send a False Telegraph Leak to flush the culprits red-handed.
+              </div>
+              <div id="opsInterceptsList" class="card-list" style="margin-top:6px"></div>
+            </div>
+
+            <!-- Forensic Lab Bench -->
+            <div class="subcard forensic-card">
+              <div class="subcard-head">
+                <h3>🔬 Forensic Lab &amp; Cross-Link Bench</h3>
+                <span id="forensicMeta" class="subcard-meta">Decode · Match · Expose Blackmail</span>
+              </div>
+              <div class="forensic-controls">
+                <button id="btnDecodeCipher" class="btn-brass btn-sm">🔓 Decode Cipher / Wire</button>
+                <button id="btnMatchSample" class="btn-brass btn-sm">🧪 Match Ink / Mud Sample</button>
+              </div>
+              <div class="forensic-cross-row">
+                <select id="forensicSuspectA" class="select-deco" aria-label="Suspect A"></select>
+                <span class="cross-amp">⇄</span>
+                <select id="forensicSuspectB" class="select-deco" aria-label="Suspect B"></select>
+                <button id="btnCrossLink" class="btn-gold btn-sm">Cross-Link</button>
+              </div>
+              <div id="forensicStatus" class="status-msg"></div>
+              <div id="forensicLog" class="card-list"></div>
+            </div>
+
+            <div id="contradictionsCard" class="subcard crimson-card hidden">
+              <div class="subcard-head">
+                <h3>Verified Contradictions</h3>
+                <span id="contraCount" class="subcard-meta">0</span>
+              </div>
+              <div id="contradictionsList" class="card-list"></div>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head">
+                <h3>Collected Physical Evidence &amp; Wires</h3>
+                <span id="clueCount" class="subcard-meta">0 collected</span>
+              </div>
+              <div id="cluesList" class="card-list"></div>
+              <div id="telegraphList" class="card-list wire-list"></div>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head">
+                <h3>Suspect Dossier &amp; Alibis</h3>
+                <span class="subcard-meta">Click suspect to visit or question</span>
+              </div>
+              <div id="suspectDossier" class="dossier-grid"></div>
+            </div>
+          </section>
+
+          <!-- TAB 2: INSPECTOR ADA CODE WORKSHOP -->
+          <section id="tab-ada" class="tab-pane">
+            <div class="subcard ada-status-card">
+              <div class="subcard-head">
+                <h3>Inspector Ada · Autonomous Partner</h3>
+                <span id="adaStatusMeta" class="subcard-meta cyan-text">Grand Lobby</span>
+              </div>
+              <p id="adaLatestAction" class="ada-action-line">Awaiting next clock beat…</p>
+              <div id="adaNotesList" class="ada-notes"></div>
+            </div>
+
+            <!-- Temporal CSP Feasibility Matrix & Cryptanalysis Observatory -->
+            <div class="subcard csp-card">
+              <div class="subcard-head">
+                <h3>⚖ Temporal CSP Feasibility Matrix</h3>
+                <span id="cspSummaryMeta" class="subcard-meta">0 anchors · Zero-peek solver</span>
+              </div>
+              <div class="eyebrow">BAYESIAN CONSTRAINT POSTERIORS (LEGAL EVIDENCE ONLY)</div>
+              <div id="cspPosteriors" class="csp-posteriors"></div>
+              <div class="eyebrow" style="margin-top:8px">ALIBI &amp; GRAPH REACHABILITY PROOFS</div>
+              <div id="cspMatrix" class="csp-matrix"></div>
+              <div id="cspCryptoStrip" class="crypto-strip hidden"></div>
+            </div>
+
+            <!-- Live Autonomous Code-Writing Stream -->
+            <div class="subcard coding-stream-card">
+              <div class="subcard-head">
+                <h3>⚡ Live Autonomous Coding Stream</h3>
+                <span id="codingLoopBadge" class="coding-stage-pill idle">ADA · IDLE</span>
+              </div>
+              <div id="syndicateSignalBar" class="coding-signal-banner">
+                Encrypted Syndicate Counter-Signals: 0 adapted (identities sealed while case active)
+              </div>
+              <div id="codingStreamFeed" class="coding-stream-feed"></div>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head">
+                <h3>Program Ada in Natural Language</h3>
+                <span class="subcard-meta">Tinker Architect + 6 Rehearsal Checks</span>
+              </div>
+              <div class="quick-directives-box">
+                <div class="eyebrow">⚡ 1-CLICK ADA QUICK DIRECTIVES (INSTANT FORGE &amp; DEPLOY)</div>
+                <div class="quick-directive-strip">
+                  <button
+                    class="quick-directive-btn"
+                    data-quick-order="Run Full CSP Alibi Audit & Bug the Vault"
+                  >
+                    ⚖ Run Full CSP Alibi Audit &amp; Bug the Vault
+                  </button>
+                  <button
+                    class="quick-directive-btn"
+                    data-quick-order="Stake Out Telegraph & Crack Ciphers"
+                  >
+                    📡 Stake Out Telegraph &amp; Crack Ciphers
+                  </button>
+                  <button
+                    class="quick-directive-btn"
+                    data-quick-order="Sweep for Secret Passages During Blackout"
+                  >
+                    ⚿ Sweep for Secret Passages During Blackout
+                  </button>
+                </div>
+              </div>
+              <div class="directive-row">
+                <input
+                  id="adaDirectiveInput"
+                  type="text"
+                  class="input-deco"
+                  placeholder="Or write a custom order, e.g. Tail anyone entering the Wine Cellar"
+                />
+                <button id="btnAdaOrder" class="btn-gold">Forge Code</button>
+              </div>
+              <div class="preset-row">
+                <button class="preset-chip" data-order="Run CSP alibi verification and tail the highest posterior suspect">
+                  CSP Rank &amp; Tail Lead
+                </button>
+                <button class="preset-chip" data-order="Tail anyone who enters the Clockwork Vault or Wine Cellar">
+                  Tail Vault/Cellar
+                </button>
+                <button class="preset-chip" data-order="Plant a listening bug in the Wine Cellar and monitor it">
+                  🎙 Bug Wine Cellar
+                </button>
+                <button class="preset-chip" data-order="Cross-check Beatrice's alibi against Library witnesses">
+                  Cross-check Beatrice
+                </button>
+              </div>
+              <div id="adaForgeStatus" class="status-msg"></div>
+            </div>
+
+            <!-- Tinker Decision Probability Bars -->
+            <div class="subcard">
+              <div class="subcard-head">
+                <h3>Live Tinker Decision Probabilities</h3>
+                <span class="subcard-meta">readout: instant</span>
+              </div>
+              <div id="adaProbs" class="probs-box">
+                <p class="muted">No <code>ctx.decide()</code> call yet — advance a beat to watch live logprobs.</p>
+              </div>
+            </div>
+
+            <!-- Rehearsal Verification Badges -->
+            <div class="subcard">
+              <div class="subcard-head">
+                <h3>Rehearsal Verification Receipts</h3>
+                <span id="adaVersionLabel" class="subcard-meta">v1</span>
+              </div>
+              <div id="rehearsalBadges" class="badge-grid"></div>
+            </div>
+
+            <!-- Live TypeScript Editor (Syntax-Highlighted) + Rollback -->
+            <div class="subcard">
+              <div class="subcard-head">
+                <h3>Ada Investigation Routine (TypeScript)</h3>
+                <div class="inline-btns">
+                  <button id="btnAdaDeploy" class="btn-brass btn-sm">Verify &amp; Deploy</button>
+                  <button id="btnAdaRollback" class="btn-ghost btn-sm">↺ Rollback</button>
+                </div>
+              </div>
+              <div class="code-editor-shell">
+                <pre id="adaCodeHighlight" class="code-highlight" aria-hidden="true"></pre>
+                <textarea id="adaCodeEditor" class="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+              </div>
+            </div>
+
+            <!-- Code Diff Viewer -->
+            <div class="subcard">
+              <div class="subcard-head">
+                <h3>Latest Revision Diff</h3>
+                <span id="adaDiffMeta" class="subcard-meta">Initial seed</span>
+              </div>
+              <pre id="adaDiffView" class="diff-view"></pre>
+            </div>
+          </section>
+
+          <!-- TAB 3: ACCUSE & BEHIND THE CURTAIN -->
+          <section id="tab-accuse" class="tab-pane">
+            <div class="subcard accuse-card">
+              <div class="subcard-head">
+                <h3>File Formal Syndicate Accusation</h3>
+                <span class="subcard-meta">Closes the case &amp; unlocks Behind the Curtain</span>
+              </div>
+              <div class="form-grid">
+                <label>
+                  <span>Mastermind</span>
+                  <select id="accuseMastermind" class="select-deco"></select>
+                </label>
+                <label>
+                  <span>Accomplice</span>
+                  <select id="accuseAccomplice" class="select-deco"></select>
+                </label>
+                <label>
+                  <span>Current Hiding Room of Stolen Artifact</span>
+                  <select id="accuseRoom" class="select-deco"></select>
+                </label>
+              </div>
+              <button id="btnSubmitAccuse" class="btn-crimson full-btn">
+                ⚖ Submit Formal Accusation
+              </button>
+            </div>
+
+            <!-- Verdict Newspaper & Behind the Curtain Reveal -->
+            <div id="verdictSection" class="subcard verdict-card hidden">
+              <div class="newspaper-mast">THE MIDNIGHT CHRONICLE · SPECIAL EDITION</div>
+              <h2 id="verdictHeadline" class="verdict-headline"></h2>
+              <div id="verdictScoreStrip" class="verdict-score-strip"></div>
+              <p id="verdictSummation" class="verdict-body"></p>
+              <p id="verdictTurningPoint" class="verdict-turning"></p>
+            </div>
+
+            <div id="curtainSection" class="subcard hidden">
+              <!-- Post-Case 00:00 -> 04:00 AM Temporal Replay Scrubber -->
+              <div id="replayScrubberBox" class="replay-box">
+                <div class="subcard-head">
+                  <h3>📼 00:00 → 04:00 AM Temporal Replay Scrubber</h3>
+                  <span id="replayClockMeta" class="subcard-meta">00:00 AM · Live View</span>
+                </div>
+                <div class="replay-controls">
+                  <button id="btnReplayPrev" class="btn-brass btn-sm" title="Previous 10m Beat">◀</button>
+                  <button id="btnReplayPlay" class="btn-gold btn-sm">▶ Play Replay</button>
+                  <button id="btnReplayNext" class="btn-brass btn-sm" title="Next 10m Beat">▶</button>
+                  <input id="replaySlider" type="range" min="0" max="0" value="0" class="replay-slider" aria-label="Temporal Replay Beat" />
+                  <button id="btnReplayExit" class="btn-ghost btn-sm">Exit Replay</button>
+                </div>
+                <div id="replayBeatLog" class="replay-beat-log"></div>
+              </div>
+
+              <div class="subcard-head" style="margin-top:10px">
+                <h3>Behind the Curtain · Secret Suspect Codebases</h3>
+                <span class="subcard-meta">Live schemes &amp; mid-night mutations</span>
+              </div>
+              <div id="curtainTabs" class="curtain-tabs"></div>
+              <div id="curtainDetail" class="curtain-detail"></div>
+            </div>
+          </section>
+        </aside>
+      </main>
+    </div>
+
+    <!-- Interrogation Studio Modal -->
+    <div id="interrogateModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="corner tl"></div>
+        <div class="corner tr"></div>
+        <div class="corner bl"></div>
+        <div class="corner br"></div>
+        <div class="modal-head">
+          <div>
+            <span class="eyebrow">PRIVATE INTERROGATION</span>
+            <h2 id="intSuspectName">Suspect</h2>
+            <p id="intSuspectRole" class="muted"></p>
+          </div>
+          <div class="pulse-monitor">
+            <div class="pulse-head">
+              <span>POLYGRAPH PULSE</span>
+              <strong id="intPulseBpm" class="pulse-bpm">72 BPM</strong>
+            </div>
+            <canvas id="pulseCanvas" width="152" height="40"></canvas>
+            <div class="nerve-box">
+              <span>Nerve</span>
+              <div class="nerve-bar"><div id="intNerveFill" class="nerve-fill"></div></div>
+              <strong id="intNerveVal">0%</strong>
+            </div>
+          </div>
+          <button id="btnCloseModal" class="btn-ghost">✕ Close</button>
+        </div>
+
+        <div id="intContraFlash" class="contra-flash hidden"></div>
+
+        <div id="intTranscript" class="int-transcript"></div>
+
+        <div class="int-evidence">
+          <div class="eyebrow">PRESENT COLLECTED EVIDENCE (OPTIONAL — CATCH THEM IN A LIE!)</div>
+          <div id="intEvidenceChips" class="evidence-chips"></div>
+        </div>
+
+        <div id="intConfrontBox" class="confront-box">
+          <div class="eyebrow">⚖️ HIGH-DRAMA CONFRONTATION PROOF (FORCE BREAKDOWN OR ACCOMPLICE BETRAYAL)</div>
+          <div class="confront-controls">
+            <button id="btnConfrontCsp" class="btn-crimson btn-sm">⚖️ Confront w/ CSP Proof</button>
+            <select id="confrontSecondSuspect" class="select-deco" aria-label="Second suspect for dual-alibi clash"></select>
+            <button id="btnConfrontDual" class="btn-brass btn-sm">⚔️ Dual-Alibi Confront</button>
+          </div>
+          <div id="intConfrontHint" class="muted" style="font-size:11px;margin-top:3px"></div>
+        </div>
+
+        <div class="int-presets">
+          <button class="preset-chip int-q" data-q="Where exactly were you at 00:00 AM when the lights cut out?">
+            Midnight Alibi?
+          </button>
+          <button class="preset-chip int-q" data-q="Explain how this physical evidence puts you at the scene.">
+            Confront w/ Evidence
+          </button>
+          <button class="preset-chip int-q" data-q="Who is pressuring you—or did you slip through a hidden hotel passage?">
+            Blackmail / Passage?
+          </button>
+        </div>
+
+        <div class="int-input-row">
+          <input
+            id="intQuestionInput"
+            type="text"
+            class="input-deco"
+            placeholder="Ask a sharp question…"
+          />
+          <button id="btnAskSuspect" class="btn-gold">Question</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Commission Custom Mystery Case Modal -->
+    <div id="commissionModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card commission-card">
+        <div class="corner tl"></div>
+        <div class="corner tr"></div>
+        <div class="corner bl"></div>
+        <div class="corner br"></div>
+        <div class="modal-head">
+          <div>
+            <span class="eyebrow">GENERATIVE MYSTERY ARCHITECT · TINKER API</span>
+            <h2>Commission a Bespoke 1934 Case</h2>
+            <p class="muted">
+              Enter any mystery premise. Tinker Architect synthesizes a complete, solvability-verified case with custom motives,
+              blackmail levers, forensic ciphers, secret-passage angles, and fresh suspect TypeScript codebases.
+            </p>
+          </div>
+          <button id="btnCloseCommission" class="btn-ghost">✕ Close</button>
+        </div>
+
+        <div class="commission-body">
+          <label class="eyebrow" for="commissionPremise">YOUR MYSTERY PREMISE</label>
+          <textarea
+            id="commissionPremise"
+            class="premise-input"
+            rows="3"
+            placeholder="e.g. A poisoned diplomat's cipher ring vanished during a masquerade ball while blackmail negatives were swapped in the dark..."
+          ></textarea>
+
+          <div class="preset-row">
+            <button class="preset-chip comm-preset" data-premise="A poisoned diplomat's cipher ring vanished during a midnight masquerade ball">
+              🎭 Masquerade Cipher Ring
+            </button>
+            <button class="preset-chip comm-preset" data-premise="Blackmail negatives stolen from a jazz club syndicate vault during the storm">
+              🎞 Jazz Club Blackmail Negatives
+            </button>
+            <button class="preset-chip comm-preset" data-premise="A priceless Stradivarius cello bow disappeared before a royal opera gala">
+              🎻 Royal Opera Stradivarius Bow
+            </button>
+          </div>
+
+          <div id="commissionStatus" class="status-msg"></div>
+          <div id="commissionChecks" class="badge-grid"></div>
+
+          <button id="btnForgeCustomCase" class="btn-gold full-btn" style="margin-top:10px">
+            ✦ Forge &amp; Launch Custom Mystery
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

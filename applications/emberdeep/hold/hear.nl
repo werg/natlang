@@ -12,4 +12,4 @@ The overseer of a dwarf hold said words. names are the dwarves.
   mentions digging, gems or a workshop.
 - question: ask a dwarf something.
 - dig: mark new rock to be dug out at one place the words name (a tunnel, a room, toward a vein).
-- build: put a new bed, kitchen, forge or mason's bench at one place the words name.
+- build: put a new bed, kitchen, forge, mason's bench, brazier beacon, runic ballista turret, tavern brewery or rune enchanter at one place the words name.

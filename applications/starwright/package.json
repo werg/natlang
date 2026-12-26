@@ -1,0 +1,10 @@
+{
+  "name": "starwright",
+  "private": true,
+  "type": "module",
+  "description": "Starwright: ISV Meridian — Autonomous AI-Officer Starship Bridge & Crisis Simulator powered by NatLang and Tinker API.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

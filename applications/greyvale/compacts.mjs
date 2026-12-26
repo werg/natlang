@@ -32,6 +32,16 @@ export function localStanding(s, a) {
   ].map((row) => row.data)
 }
 export function pledge(s, lender, borrower, item, witnesses = []) {
+  const actualWitnesses = cast(s).filter(
+    (a) =>
+      a !== lender &&
+      a !== borrower &&
+      witnesses.includes(a.id) &&
+      beside(a, lender) &&
+      beside(a, borrower) &&
+      sight(a, borrower, s.t, s.weather) &&
+      sight(a, lender, s.t, s.weather),
+  )
   const p = {
     id: item.id + '-' + item.version,
     item: item.id,
@@ -42,22 +52,10 @@ export function pledge(s, lender, borrower, item, witnesses = []) {
     borrower: borrower.name,
     due: s.t + 4,
     status: 'open',
+    witnesses: actualWitnesses.map((w) => w.id),
   }
   ;(s.compacts ??= []).push(p)
-  record(
-    s,
-    p,
-    cast(s).filter(
-      (a) =>
-        a === lender ||
-        a === borrower ||
-        (witnesses.includes(a.id) &&
-          beside(a, lender) &&
-          beside(a, borrower) &&
-          sight(a, borrower, s.t, s.weather) &&
-          sight(a, lender, s.t, s.weather)),
-    ),
-  )
+  record(s, p, [lender, borrower, ...actualWitnesses])
   return p
 }
 export function returned(s, recipient, item, bearer) {

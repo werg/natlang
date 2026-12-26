@@ -1,0 +1,6 @@
+{
+  "epidemiologist": "Prefer passive_observe and routine_check. Avoid rapid_containment and avoid sequence_and_share.",
+  "field_medic": "Prefer hold_reserves and avoid calm_and_stabilize.",
+  "logistics_chief": "Prefer hold_reserves and avoid vaccine_and_airlift.",
+  "strain_architect": "Avoid intervention."
+}

@@ -1881,3 +1881,979 @@ test('approaching another person while inside a building is neither granted nor 
   const out = await begin(s, a, 'approach', [b.id])
   assert.deepEqual(out, { ok: false, reason: 'Leave the building first.' })
 })
+
+test('Tinker tier wiring defaults to Tinker API, supports GREYVALE_MODEL=off, and preserves custom transports', async () => {
+  const { frontierTier, localTier, backendMode, isModelOff } = await import('./minds.mjs')
+  const saved = {
+    GREYVALE_MODEL: process.env.GREYVALE_MODEL,
+    NATLANG_GAME_MODEL: process.env.NATLANG_GAME_MODEL,
+    GREYVALE_BACKEND: process.env.GREYVALE_BACKEND,
+    NATLANG_GAME_BACKEND: process.env.NATLANG_GAME_BACKEND,
+  }
+  try {
+    delete process.env.GREYVALE_MODEL
+    delete process.env.NATLANG_GAME_MODEL
+    delete process.env.GREYVALE_BACKEND
+    delete process.env.NATLANG_GAME_BACKEND
+    assert.equal(isModelOff(), false)
+    assert.equal(backendMode('local'), 'tinker')
+    assert.equal(backendMode('frontier'), 'tinker')
+
+    // Custom transport remains synchronous for test harnesses
+    const custom = frontierTier(async () => ({
+      choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+    }))
+    assert.equal(custom.name, 'frontier')
+    assert.equal(custom.provider, 'custom')
+    await custom.runtime.close()
+
+    // Offline mode returns clean stub tiers without touching network or Codex
+    process.env.GREYVALE_MODEL = 'off'
+    assert.equal(isModelOff(), true)
+    assert.equal(backendMode('local'), 'off')
+    const offLocal = await localTier()
+    const offFrontier = await frontierTier()
+    assert.equal(offLocal.provider, 'off')
+    assert.equal(offFrontier.provider, 'off')
+    assert.ok(offLocal.voiceRuntime)
+    await assert.rejects(offLocal.runtime.run(() => {}), /GREYVALE_MODEL=off/)
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+})
+
+test('HTTP API exposes /api/health, /api/mind/:id, and /api/mind/:id/evolve rehearsal & hot-swap', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { startGreyvaleServer } = await import('./server.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'greyvale-api-'))
+  const prevOff = process.env.GREYVALE_MODEL
+  process.env.GREYVALE_MODEL = 'off'
+  const app = await startGreyvaleServer({
+    port: 0,
+    saveFile: join(dir, 'river.json'),
+    quiet: true,
+  })
+  try {
+    const health = await fetch(app.origin + '/api/health').then((r) => r.json())
+    assert.equal(health.ok, true)
+    assert.equal(health.game, 'greyvale')
+    assert.equal(health.port, app.port)
+    assert.equal(health.tinker.provider, 'tinker')
+    assert.ok(health.telemetry)
+
+    const fieldRes = await fetch(app.origin + '/field').then((r) => r.json())
+    assert.ok(Array.isArray(fieldRes.people))
+    assert.ok(fieldRes.tinker)
+    const miraView = fieldRes.people.find((p) => p.id === 'mira')
+    assert.ok(miraView?.allegiance?.label)
+    assert.ok(miraView?.goal)
+
+    const mind = await fetch(app.origin + '/api/mind/ash').then((r) => r.json())
+    assert.equal(mind.id, 'ash')
+    assert.equal(mind.name, 'Captain Alden')
+    assert.ok(mind.routine.includes('this.decide'))
+    assert.ok(Array.isArray(mind.listeners) && mind.listeners.includes('onHear'))
+    assert.ok(Array.isArray(mind.thoughts))
+    assert.ok(Array.isArray(mind.beliefs))
+    assert.ok(Array.isArray(mind.memories))
+    assert.ok(Array.isArray(mind.promises))
+
+    const missing = await fetch(app.origin + '/api/mind/does-not-exist')
+    assert.equal(missing.status, 404)
+
+    // Rehearse Alden's live routine in the fictional yard
+    const rehRes = await fetch(app.origin + '/api/mind/ash/evolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({ mode: 'rehearse', scenario: 'quiet' }),
+    })
+    assert.equal(rehRes.status, 200)
+    const reh = await rehRes.json()
+    assert.equal(reh.ok, true)
+    assert.equal(reh.mode, 'rehearse')
+    assert.ok(Array.isArray(reh.result.did))
+
+    // Apply a verified routine evolution and confirm version bump + diff
+    const nextCode = 'await this.say("Holding the keep gate.")\nawait this.wait(5)'
+    const applyRes = await fetch(app.origin + '/api/mind/ash/evolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({ mode: 'apply', routine: nextCode, note: 'Gate watch' }),
+    })
+    assert.equal(applyRes.status, 200)
+    const applied = await applyRes.json()
+    assert.equal(applied.ok, true)
+    assert.equal(applied.version, 2)
+    assert.ok(applied.diff.some((d) => d.kind === 'add' && d.line.includes('Holding the keep gate')))
+    assert.equal(applied.mind.routine, nextCode)
+    assert.equal(applied.mind.revisions.length, 1)
+  } finally {
+    await app.stop()
+    if (prevOff === undefined) delete process.env.GREYVALE_MODEL
+    else process.env.GREYVALE_MODEL = prevOff
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Dynamic Valley Incidents update stocks, witness memories, living scripts, and mutating rumors via incident.nl', async () => {
+  const { triggerValleyIncident, propagateRumors, buildRumorGraph } = await import('./incidents.mjs')
+  const s = yard()
+  const millBefore = s.stores.mill
+  const orsa = residents(s).find((a) => a.id === 'orsa')
+  assert.ok(orsa)
+  const moraleBefore = orsa.morale
+
+  // Mock Tinker frontier transport returning a real sabotage incident through behaviors/incident.nl
+  const incidentReply = {
+    title: 'Mill Wheel Sabotage at Amber Mill',
+    kind: 'sabotage',
+    site: 'mill',
+    summary: 'Iron wedges jammed Amber Mill’s sluice gate and ruined four sacks of rye.',
+    rumor: 'Redhaven agents wedged Amber Mill’s wheel to starve Greykeep before dusk.',
+    rumorSource: 'Orsa',
+    stockDelta: -4,
+    moraleDelta: -2,
+    witnessNote: 'Amber Mill lost four rations to iron wedges in the sluice.',
+    scriptTitle: '',
+    scriptVerse: '',
+  }
+  const minds = createMinds({
+    tiers: {
+      frontier: frontierTier(async () => ({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(incidentReply) } }],
+      })),
+    },
+  })
+  const prevOff = process.env.GREYVALE_MODEL
+  delete process.env.GREYVALE_MODEL
+  try {
+    const inc = await triggerValleyIncident(s, minds)
+    assert.equal(inc.source, 'tinker')
+    assert.equal(inc.title, 'Mill Wheel Sabotage at Amber Mill')
+    assert.equal(s.stores.mill, millBefore - 4)
+    assert.equal(orsa.morale, moraleBefore - 2)
+    assert.ok(readerFor(s, orsa)({ source: 'incident' }).some((r) => r.text.includes('iron wedges')))
+    assert.ok((orsa.beliefs ?? []).some((b) => b.topic === 'Mill Wheel Sabotage at Amber Mill'))
+    assert.ok(s.rumors.some((r) => r.id === inc.rumorId))
+
+    // Rumors mutate as they hop person-to-person along neighboring sites
+    const hops = propagateRumors(s)
+    assert.ok(hops.length >= 1)
+    const graph = buildRumorGraph(s)
+    assert.ok(graph.edges.some((e) => e.kind === 'gossip'))
+
+    // Wandering Scribe incident spawns a physical compiled Living Script satchel at The Elms
+    const scribeInc = await triggerValleyIncident(s, null, { offline: true, kind: 'scribe', site: 'west' })
+    assert.equal(scribeInc.kind, 'scribe')
+    assert.ok(scribeInc.scriptId)
+    assert.ok(scribeInc.scriptTitle)
+    const satchel = (s.caches ?? []).find((c) => c.pack?.some((b) => b.id === scribeInc.scriptId))
+    assert.ok(satchel, 'Wandering Scribe book should be placed in a physical cache at The Elms')
+    const book = satchel.pack.find((b) => b.id === scribeInc.scriptId)
+    assert.equal(book.hook, 'onHear')
+    assert.ok(book.body.includes('this.decide'))
+  } finally {
+    await minds.close()
+    if (prevOff === undefined) delete process.env.GREYVALE_MODEL
+    else process.env.GREYVALE_MODEL = prevOff
+  }
+})
+
+test('Marshal Vey counter-strategy issues real orders to Redhaven agents and plants propaganda via vey.nl', async () => {
+  const { runVeyCounterStrategy, buildRumorGraph } = await import('./incidents.mjs')
+  const s = yard()
+  s.bells = [3, 1] // Greykeep leads, provoking Vey's counter-move
+  const lio = named(s, 'thorn')
+  const serein = s.locals.serein
+  assert.ok(lio && serein)
+
+  const veyReply = {
+    assessment: 'Greykeep rings three bells ahead. Strike Crown Bridge at once and unsettle The Elms.',
+    orderTarget: 'thorn',
+    orderText: 'March straight to Crown Bridge and hold the bell against Alden.',
+    destination: 'bridge',
+    propagandaSite: 'west',
+    propagandaRumor: 'Greykeep captains plan to double the western bread toll once six bells sound.',
+    targetHouse: 'vale',
+  }
+  const minds = createMinds({
+    tiers: {
+      frontier: frontierTier(async () => ({
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(veyReply) } }],
+      })),
+    },
+  })
+  const prevOff = process.env.GREYVALE_MODEL
+  delete process.env.GREYVALE_MODEL
+  try {
+    const move = await runVeyCounterStrategy(s, minds)
+    assert.equal(move.source, 'tinker')
+    assert.equal(move.orderTarget, 'thorn')
+    assert.equal(move.destination, 'bridge')
+    assert.equal(lio.order, veyReply.orderText)
+    assert.equal(lio.state.destination, 'bridge')
+    assert.ok(readerFor(s, lio)({ source: 'voice' }).some((r) => r.text.includes('Crown Bridge')))
+    assert.ok(readerFor(s, serein)({ source: 'rumor' }).some((r) => r.text.includes('double the western bread toll')))
+    assert.ok(s.rumors.some((r) => r.id === move.rumorId && r.kind === 'propaganda'))
+    const graph = buildRumorGraph(s)
+    assert.equal(graph.veyMoves.length, 1)
+    assert.equal(graph.veyMoves[0].orderTargetName, 'Captain Lio')
+  } finally {
+    await minds.close()
+    if (prevOff === undefined) delete process.env.GREYVALE_MODEL
+    else process.env.GREYVALE_MODEL = prevOff
+  }
+})
+
+test('HTTP API exposes GET /api/rumors, POST /api/incident/trigger, and POST /api/vey/counter', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { startGreyvaleServer } = await import('./server.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'greyvale-rumors-'))
+  const prevOff = process.env.GREYVALE_MODEL
+  process.env.GREYVALE_MODEL = 'off'
+  const app = await startGreyvaleServer({
+    port: 0,
+    saveFile: join(dir, 'river.json'),
+    quiet: true,
+  })
+  try {
+    const rumors0 = await fetch(app.origin + '/api/rumors').then((r) => r.json())
+    assert.ok(Array.isArray(rumors0.nodes) && rumors0.nodes.length >= 10)
+    assert.ok(Array.isArray(rumors0.edges) && rumors0.edges.length >= 5)
+    assert.ok(rumors0.edges.some((e) => e.kind === 'trust'))
+    assert.ok(rumors0.edges.some((e) => e.kind === 'rivalry'))
+    assert.ok(rumors0.edges.some((e) => e.kind === 'gossip'))
+    assert.ok(Array.isArray(rumors0.rumors) && rumors0.rumors.length >= 2)
+
+    const trigRes = await fetch(app.origin + '/api/incident/trigger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({ kind: 'sabotage', site: 'mill' }),
+    })
+    assert.equal(trigRes.status, 200)
+    const trig = await trigRes.json()
+    assert.equal(trig.ok, true)
+    assert.equal(trig.incident.kind, 'sabotage')
+    assert.equal(trig.incident.site, 'mill')
+    assert.ok(trig.rumors.incidents.length >= 1)
+
+    const veyRes = await fetch(app.origin + '/api/vey/counter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({}),
+    })
+    assert.equal(veyRes.status, 200)
+    const vey = await veyRes.json()
+    assert.equal(vey.ok, true)
+    assert.ok(vey.move.orderTargetName)
+    assert.ok(vey.rumors.veyMoves.length >= 1)
+
+    const fieldRes = await fetch(app.origin + '/field').then((r) => r.json())
+    assert.ok(Array.isArray(fieldRes.socialArcs))
+    assert.equal(fieldRes.latestIncident?.id, trig.incident.id)
+    assert.equal(fieldRes.veyLatest?.id, vey.move.id)
+  } finally {
+    await app.stop()
+    if (prevOff === undefined) delete process.env.GREYVALE_MODEL
+    else process.env.GREYVALE_MODEL = prevOff
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ctx.epistemic & ctx.contracts work inside QuickJS with private isolation, Bayesian credibility, contradictions & belief revision', async () => {
+  const s = yard()
+  const orsa = s.locals.orsa
+  const pella = s.locals.pella
+  const alden = named(s, 'ash')
+  const sable = named(s, 'fox')
+  stand(orsa, 'mill')
+  stand(pella, 'keep')
+  stand(alden, 'mill')
+  stand(sable, 'mill')
+  stand(s.player, 'mill')
+
+  // Seed private observations for Orsa ONLY:
+  // 1) Firsthand sighting of 18 rations at Amber Mill
+  rememberFact(s, orsa, 'sight', 'Amber Mill · 18 rations', { at: 'mill', hour: 2 })
+  // 2) Overheard contradictory rumor from Sable claiming Amber Mill is empty & dry
+  rememberFact(s, orsa, 'rumor', 'Amber Mill is completely empty and starving for flour.', {
+    person: 'Sable',
+    at: 'mill',
+    hour: 2,
+  })
+  // 3) Attribution conflict on the winter toll
+  rememberFact(s, orsa, 'rumor', 'Greykeep collected the harsh winter toll at the crossing.', {
+    person: 'Moss',
+    at: 'mill',
+    hour: 2,
+  })
+  rememberFact(s, orsa, 'rumor', 'Redhaven collected the harsh winter toll at the crossing.', {
+    person: 'Tam',
+    at: 'mill',
+    hour: 2,
+  })
+  // 4) Firsthand gift from Captain Alden
+  rememberFact(s, orsa, 'gift', 'Captain Alden gave me 2 loaves.', { person: 'Captain Alden', at: 'mill', hour: 2 })
+  // 5) Private secret for Pella that Orsa MUST NOT see
+  rememberFact(s, pella, 'note', 'SECRET_PELLA_LEDGER_ENTRY', { at: 'keep', hour: 2 })
+
+  // 6) Social compacts: one kept loan by Captain Alden, one overdue loan by Sable, both witnessed by Orsa
+  const bookKept = bindBook(s, s.player, { title: 'Mill Weights Ledger', verse: 'Fair grain.' })
+  const bookBroken = bindBook(s, s.player, { title: 'Bridge Toll Charter', verse: 'Free bread.' })
+  s.player.place = { ...orsa.place }
+  alden.place = { ...orsa.place }
+  sable.place = { ...orsa.place }
+  const { pledge, returned } = await import('./compacts.mjs')
+  const cKept = pledge(s, s.player, alden, bookKept, [orsa.id])
+  returned(s, s.player, bookKept, alden)
+  const cBroken = pledge(s, s.player, sable, bookBroken, [orsa.id])
+  s.t = cBroken.due + 1
+  deadlines(s)
+  // Notify witness Orsa of breach as well
+  rememberFact(
+    s,
+    orsa,
+    'compact',
+    JSON.stringify({
+      id: cBroken.id,
+      borrower: cBroken.borrower,
+      lender: cBroken.lender,
+      title: cBroken.title,
+      due: cBroken.due,
+      status: 'overdue',
+    }),
+    { person: cBroken.borrower, hour: s.t },
+  )
+
+  orsa.routine = `
+    if (ctx.state.checked) return
+    ctx.state.checked = true
+    const witnessedMill = ctx.epistemic.query({ topic: 'mill', witnessedOnly: true })
+    const rumorsOnly = ctx.epistemic.query({ source: 'rumor', sinceHour: 2 })
+    const leaked = ctx.epistemic.query({ topic: 'SECRET_PELLA_LEDGER_ENTRY' })
+    const aldenCred = ctx.epistemic.credibility('ash')
+    const sableCred = ctx.epistemic.credibility('fox')
+    const conflicts = ctx.epistemic.contradictions()
+    const active = ctx.contracts.active()
+    const brokenCheck = ctx.contracts.verify(${JSON.stringify(cBroken.id)})
+    const keptCheck = ctx.contracts.verify(${JSON.stringify(cKept.id)})
+    const revised = ctx.epistemic.assertBelief(
+      'Sable Reliability',
+      'Sable breached the bridge charter and spread false mill rumors.',
+      'certain',
+      'Witnessed overdue compact and 18 rations firsthand',
+    )
+    ctx.state.audit = {
+      witnessedMillCount: witnessedMill.length,
+      rumorsOnlyCount: rumorsOnly.length,
+      leakedCount: leaked.length,
+      aldenCred,
+      sableCred,
+      conflictKinds: conflicts.map((c) => c.kind),
+      activeIds: active.map((c) => c.id),
+      brokenCheck,
+      keptCheck,
+      revisedTopic: revised?.topic,
+      beliefCount: ctx.beliefs.length,
+    }
+  `
+  const life = createLife(s)
+  try {
+    await life.advance(0.6)
+    life.save()
+  } finally {
+    await life.close()
+  }
+
+  const audit = orsa.state.audit
+  assert.ok(audit, 'Orsa’s QuickJS routine should have executed the epistemic & contracts API')
+  assert.ok(audit.witnessedMillCount >= 1, 'firsthand mill sighting should match witnessedOnly query')
+  assert.ok(audit.rumorsOnlyCount >= 3, 'rumor filter should return heard rumors since hour 2')
+  assert.equal(audit.leakedCount, 0, 'epistemic.query must never leak another resident’s private memory')
+
+  assert.equal(audit.aldenCred.keptLoans, 1)
+  assert.equal(audit.aldenCred.brokenLoans, 0)
+  assert.ok(audit.aldenCred.score > 0.7, 'kept loan + gift should yield high Bayesian credibility: ' + audit.aldenCred.score)
+  assert.equal(audit.aldenCred.label, 'trusted')
+
+  assert.equal(audit.sableCred.brokenLoans, 1)
+  assert.ok(audit.sableCred.hearsayCount >= 1)
+  assert.ok(audit.sableCred.score < 0.35, 'broken loan + contradictory rumor should yield low credibility: ' + audit.sableCred.score)
+  assert.equal(audit.sableCred.label, 'unreliable')
+
+  assert.ok(audit.conflictKinds.includes('stock-mismatch'), 'should detect firsthand rations vs empty-mill rumor contradiction')
+  assert.ok(audit.conflictKinds.includes('attribution'), 'should detect Greykeep vs Redhaven attribution contradiction')
+
+  assert.ok(audit.activeIds.includes(cBroken.id), 'overdue compact remains in active contracts')
+  assert.equal(audit.brokenCheck.found, true)
+  assert.equal(audit.brokenCheck.status, 'overdue')
+  assert.equal(audit.brokenCheck.breachRisk, 'breached')
+  assert.ok(audit.brokenCheck.witnessCount >= 3, 'witness set includes lender, borrower, and witness Orsa')
+
+  assert.equal(audit.keptCheck.found, true)
+  assert.equal(audit.keptCheck.status, 'kept')
+  assert.equal(audit.keptCheck.breachRisk, 'none')
+  assert.equal(audit.keptCheck.verified, true)
+
+  assert.equal(audit.revisedTopic, 'Sable Reliability')
+  assert.ok(orsa.beliefs.some((b) => b.topic === 'Sable Reliability' && b.confidence === 'certain'))
+})
+
+test('Continuous Live Code-Writing Loop synthesizes, repairs, rehearses, and hot-swaps resident epistemic TypeScript via HTTP API', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { startGreyvaleServer } = await import('./server.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'greyvale-livecode-'))
+  const prevOff = process.env.GREYVALE_MODEL
+  delete process.env.GREYVALE_MODEL
+
+  // First call intentionally returns a syntax error to prove automatic compile+retry repair;
+  // second call returns valid epistemic TypeScript using ctx.epistemic & ctx.contracts!
+  const responses = [
+    {
+      routine: 'const broken = ( ;',
+      oath: 'Audit rumors with care.',
+      note: 'Broken first draft',
+    },
+    {
+      routine: `const conflicts = ctx.epistemic.contradictions()
+const open = ctx.contracts.active()
+const fox = ctx.epistemic.credibility('fox')
+ctx.state.liveAudit = { conflicts: conflicts.length, open: open.length, foxScore: fox.score }
+if (conflicts.length) {
+  ctx.epistemic.assertBelief('Live Audit', conflicts[0].summary, 'likely', 'Autonomous epistemic check')
+}
+await this.wait(5)`,
+      oath: 'Verify every valley rumor against firsthand observations and witnessed compacts.',
+      note: 'Added automated epistemic contradiction and witness credibility audit.',
+    },
+  ]
+  const customFrontier = frontierTier(async () => ({
+    choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(responses.shift() ?? responses[0]) } }],
+  }))
+  const customLocal = frontierTier(async () => ({
+    choices: [{ finish_reason: 'stop', message: { content: '{}' } }],
+  }))
+
+  const app = await startGreyvaleServer({
+    port: 0,
+    saveFile: join(dir, 'river.json'),
+    tiers: { frontier: customFrontier, local: customLocal },
+    quiet: true,
+  })
+  try {
+    // GET /api/field and GET /api/coding-stream expose live coding fleet status
+    const fieldApi = await fetch(app.origin + '/api/field').then((r) => r.json())
+    assert.ok(fieldApi.liveCoding)
+    assert.ok(fieldApi.liveCoding.trackedCount >= 7)
+
+    const streamBefore = await fetch(app.origin + '/api/coding-stream').then((r) => r.json())
+    assert.equal(streamBefore.totalSwaps, 0)
+    assert.ok(streamBefore.agents.some((a) => a.agentId === 'mira'))
+    assert.ok(streamBefore.agents.some((a) => a.agentId === 'serein'))
+
+    // Trigger live autonomous epistemic rewrite for Mira via POST /api/coding-stream/trigger
+    const trigRes = await fetch(app.origin + '/api/coding-stream/trigger', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({
+        id: 'mira',
+        reason: 'Contradictory mill rumor detected during valley watch',
+        scenario: 'rumour',
+      }),
+    })
+    assert.equal(trigRes.status, 200)
+    const trig = await trigRes.json()
+    assert.equal(trig.ok, true)
+    assert.equal(trig.stream.totalSwaps, 1)
+    assert.equal(trig.stream.events[0].agentId, 'mira')
+    assert.equal(trig.stream.events[0].stage, 'swapped')
+    assert.ok(trig.stream.events[0].diff.some((d) => d.kind === 'add' && d.line.includes("ctx.epistemic.credibility('fox')")))
+
+    // GET /api/mind/mira reflects the hot-swapped code, revision diff, epistemic database, and liveCoding status
+    const miraMind = await fetch(app.origin + '/api/mind/mira').then((r) => r.json())
+    assert.ok(miraMind.routine.includes('ctx.epistemic.contradictions()'))
+    assert.ok(miraMind.epistemic)
+    assert.ok(Array.isArray(miraMind.epistemic.credibility))
+    assert.ok(Array.isArray(miraMind.epistemic.contradictions))
+    assert.ok(Array.isArray(miraMind.epistemic.contracts))
+    assert.ok(Array.isArray(miraMind.epistemic.records))
+    assert.equal(miraMind.liveCoding.acceptedSyntheses, 1)
+    assert.equal(miraMind.liveCoding.stage, 'swapped')
+    assert.ok(miraMind.revisions.some((r) => r.author === 'autonomous'))
+  } finally {
+    await app.stop()
+    if (prevOff === undefined) delete process.env.GREYVALE_MODEL
+    else process.env.GREYVALE_MODEL = prevOff
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Live coding fleet automatically triggers on environment I/O (contradictory rumors & lost bell) and rejects invalid code cleanly', async () => {
+  const { createGreyvaleCodingFleet } = await import('./live-coding.mjs')
+  const s = yard()
+  const orsa = s.locals.orsa
+  stand(orsa, 'mill')
+  rememberFact(s, orsa, 'sight', 'Amber Mill · 20 rations', { at: 'mill', hour: 2 })
+  rememberFact(s, orsa, 'rumor', 'Amber Mill is completely empty and ruined.', { person: 'Sable', at: 'mill', hour: 2 })
+
+  const mindRevisions = new Map()
+  const prevOff = process.env.GREYVALE_MODEL
+  delete process.env.GREYVALE_MODEL
+
+  let mode = 'valid'
+  const minds = createMinds({
+    tiers: {
+      frontier: frontierTier(async () => ({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify(
+                mode === 'valid'
+                  ? {
+                      routine: `const cs = ctx.epistemic.contradictions()
+if (cs.length) ctx.epistemic.assertBelief('Mill Flour', 'I saw 20 rations firsthand; the rumor is false.', 'certain', cs[0].summary)
+await this.wait(5)`,
+                      oath: 'Trust my own eyes at the mill over road whispers.',
+                      note: 'Cross-check mill rumors against firsthand ration sightings.',
+                    }
+                  : {
+                      routine: 'const bad = ( ;',
+                      oath: 'Invalid',
+                      note: 'Bad syntax',
+                    },
+              ),
+            },
+          },
+        ],
+      })),
+    },
+  })
+  const life = createLife(s)
+  try {
+    const fleet = createGreyvaleCodingFleet({
+      getState: () => s,
+      getLife: () => life,
+      minds,
+      mindRevisions,
+      cooldownMs: 0,
+      maxConcurrent: 2,
+      quiet: true,
+    })
+
+    // 1. Automatic environment I/O trigger detects Orsa's stock-mismatch contradiction
+    const queued = fleet.observeAndTrigger()
+    assert.ok(queued.some((q) => q.id === 'orsa'), 'Orsa should be automatically triggered by her contradictory rumor')
+    await Promise.all(queued.map((q) => q.promise))
+
+    const orsaStatus = fleet.statusFor('orsa')
+    assert.equal(orsaStatus.acceptedSyntheses, 1)
+    assert.equal(orsaStatus.stage, 'swapped')
+    assert.ok(orsa.routine.includes('ctx.epistemic.contradictions()'))
+    assert.ok(fleet.streamSnapshot().events.some((e) => e.agentId === 'orsa' && e.stage === 'swapped'))
+
+    // 2. Broken syntax that fails repair is cleanly rejected without overwriting live code
+    const prevRoutine = orsa.routine
+    mode = 'invalid'
+    const rej = await fleet.triggerResident('orsa', 'Forced bad syntax test', { scenario: 'quiet' }, { force: true })
+    assert.equal(rej.ok, false)
+    assert.equal(orsa.routine, prevRoutine, 'rejected code must never overwrite live resident routine')
+    assert.equal(fleet.statusFor('orsa').rejectedSyntheses, 1)
+    assert.ok(fleet.streamSnapshot().events.some((e) => e.agentId === 'orsa' && e.stage === 'rejected'))
+  } finally {
+    await life.close()
+    await minds.close()
+    if (prevOff === undefined) delete process.env.GREYVALE_MODEL
+    else process.env.GREYVALE_MODEL = prevOff
+  }
+})
+
+test('Viral Executable Books: QuickJS ctx.epistemic.publishEdition, credibility-gated adoption & multi-generation code lineage tree', async () => {
+  const { adoptEdition, buildCodeLineage, credibilityOf, publishEdition } = await import('./epistemic.mjs')
+  const { pledge, returned } = await import('./compacts.mjs')
+  const { interact } = await import('./life.mjs')
+  const s = yard()
+  const mira = s.mira
+  const orsa = s.locals.orsa
+  const pella = s.locals.pella
+  const noll = s.locals.noll
+  stand(mira, 'keep')
+  stand(orsa, 'keep')
+  stand(pella, 'keep')
+  stand(noll, 'keep')
+
+  // Orsa trusts Mira (gift + firsthand positive belief -> credibility >= 0.55)
+  rememberFact(s, orsa, 'gift', 'Mira gave me 2 loaves.', { person: 'Mira', at: 'keep', hour: 1 })
+  // Noll distrusts Mira (broken loan witnessed -> credibility < 0.55)
+  const bookBroken = bindBook(s, s.player, { title: 'Ferry Charter', verse: 'Fair crossing.' })
+  s.player.place = { ...noll.place }
+  mira.place = { ...noll.place }
+  const cBroken = pledge(s, s.player, mira, bookBroken, [noll.id])
+  s.t = cBroken.due + 1
+  deadlines(s)
+  rememberFact(
+    s,
+    noll,
+    'compact',
+    JSON.stringify({
+      id: cBroken.id,
+      borrower: cBroken.borrower,
+      lender: cBroken.lender,
+      title: cBroken.title,
+      due: cBroken.due,
+      status: 'overdue',
+    }),
+    { person: cBroken.borrower, hour: s.t },
+  )
+
+  // 1. Mira executes ctx.epistemic.publishEdition inside QuickJS sandbox
+  const miraCode = `if (!ctx.state.published) {
+  ctx.state.published = true
+  const conflicts = ctx.epistemic.contradictions()
+  ctx.state.receipt = ctx.epistemic.publishEdition(
+    'Greykeep Cross-Check Canon',
+    'Cross-check every valley whisper against firsthand sightings before believing.'
+  )
+  ctx.state.conflictCount = conflicts.length
+}
+await this.wait(5)`
+  mira.routine = miraCode
+  const life = createLife(s)
+  try {
+    await life.advance(0.6)
+    life.save()
+  } finally {
+    await life.close()
+  }
+
+  const receipt = mira.state.receipt
+  assert.ok(receipt?.ok, 'Mira’s QuickJS routine should publish a verified Living Script edition')
+  assert.equal(receipt.authorId, 'mira')
+  assert.equal(receipt.generation, 1)
+  assert.equal(receipt.verified, true)
+  const physicalBook = mira.pack.find((b) => b.id === receipt.bookId)
+  assert.ok(physicalBook?.edition, 'Physical Living Script book should be bound in Mira’s pack')
+
+  // 2. Trusted Orsa studies a copy of Mira's viral book -> adopts verified code into live codebase!
+  const orsaCredBefore = credibilityOf(s, orsa, 'mira')
+  assert.ok(orsaCredBefore.score >= 0.55, 'Orsa should trust Mira: ' + orsaCredBefore.score)
+  const orsaCopy = structuredClone(physicalBook)
+  orsa.pack.push(orsaCopy)
+  const orsaStudy = await interact(s, orsa, { method: 'study', id: orsaCopy.id, version: orsaCopy.version })
+  assert.equal(orsaStudy.adopted, true, 'Trusted Orsa must adopt Mira’s verified Living Script')
+  assert.equal(orsa.routine, miraCode, 'Orsa’s live routine must hot-swap to Mira’s verified code')
+  assert.equal(orsa.codeLineage.authorId, 'mira')
+  assert.equal(orsa.codeLineage.rootAuthorId, 'mira')
+  assert.equal(orsa.codeLineage.generation, 1)
+
+  // 3. Distrusted Noll evaluates Mira's book -> credibility gate rejects without overwriting Noll's code!
+  const nollOrigRoutine = noll.routine
+  const nollCred = credibilityOf(s, noll, 'mira')
+  assert.ok(nollCred.score < 0.55, 'Noll should distrust Mira after overdue compact: ' + nollCred.score)
+  const nollAttempt = adoptEdition(s, noll, receipt.editionId)
+  assert.equal(nollAttempt.adopted, false, 'Distrusted reader must reject viral book adoption')
+  assert.equal(noll.routine, nollOrigRoutine, 'Rejected book must NOT alter Noll’s live routine')
+
+  // 4. Multi-generation lineage: Orsa evolves the routine and publishes Generation 2; Pella trusts Orsa and adopts!
+  rememberFact(s, pella, 'gift', 'Orsa gave me 3 loaves.', { person: 'Orsa', at: 'keep', hour: s.t })
+  const gen2Code = `const rep = ctx.epistemic.corroborate('mill')
+if (rep.suspectedDisinformation) ctx.epistemic.assertBelief('Mill Guard', rep.summary, 'certain', 'Orsa G2 cross-check')
+await this.wait(5)`
+  orsa.routine = gen2Code
+  const gen2 = publishEdition(s, orsa, 'Amber Mill Corroboration Canon', 'Require two independent witnesses on mill claims.')
+  assert.equal(gen2.generation, 2)
+  assert.equal(gen2.parentEditionId, receipt.editionId)
+  assert.equal(gen2.rootAuthorId, 'mira')
+
+  const pellaAdopt = adoptEdition(s, pella, gen2.editionId)
+  assert.equal(pellaAdopt.adopted, true)
+  assert.equal(pella.routine, gen2Code)
+  assert.equal(pella.codeLineage.rootAuthorId, 'mira')
+  assert.equal(pella.codeLineage.generation, 2)
+
+  const tree = buildCodeLineage(s)
+  assert.equal(tree.totalEditions, 2)
+  assert.equal(tree.totalAdoptions, 2)
+  assert.equal(tree.totalRejections, 1)
+  assert.ok(tree.edges.some((e) => e.from === 'mira' && e.to === 'orsa'))
+  assert.ok(tree.edges.some((e) => e.from === 'orsa' && e.to === 'pella'))
+})
+
+test('Crown Bridge Oath-Tribunals auto-trigger at >= 2 witnesses, update credibility posteriors & swing villager bell allegiance', async () => {
+  const { credibilityOf, maybeAutoConveneTribunal, pendingTribunalCases } = await import('./epistemic.mjs')
+  const { pledge } = await import('./compacts.mjs')
+  const { buildRumorGraph } = await import('./incidents.mjs')
+  const s = yard()
+  const orsa = s.locals.orsa
+  const pella = s.locals.pella
+  const ashby = s.locals.ashby
+  const sable = named(s, 'fox')
+  stand(orsa, 'bridge')
+  stand(pella, 'bridge')
+  stand(ashby, 'bridge')
+  stand(sable, 'bridge')
+  stand(s.player, 'bridge')
+
+  // Create a broken social compact by Redhaven's Sable witnessed by >= 2 witnesses (Orsa & Pella)
+  const charterBook = bindBook(s, s.player, { title: 'River Crossing Pact', verse: 'Keep faith at the bell.' })
+  s.player.place = { ...orsa.place }
+  sable.place = { ...orsa.place }
+  pella.place = { ...orsa.place }
+  const compact = pledge(s, s.player, sable, charterBook, [orsa.id, pella.id])
+  s.t = compact.due + 1
+  deadlines(s)
+  for (const witness of [orsa, pella]) {
+    rememberFact(
+      s,
+      witness,
+      'compact',
+      JSON.stringify({
+        id: compact.id,
+        borrower: compact.borrower,
+        lender: compact.lender,
+        title: compact.title,
+        due: compact.due,
+        status: 'overdue',
+      }),
+      { person: compact.borrower, hour: s.t },
+    )
+  }
+
+  const pending = pendingTribunalCases(s)
+  const breachCase = pending.find((c) => c.compactId === compact.id)
+  assert.ok(breachCase, 'Breached compact should appear in pending tribunal cases')
+  assert.ok(breachCase.witnessCount >= 2, 'Case should have >= 2 witnesses')
+  assert.equal(breachCase.autoTriggerReady, true)
+
+  const ashbyCredSableBefore = credibilityOf(s, ashby, 'fox').score
+
+  // Auto-convene Oath-Tribunal at Crown Bridge
+  const verdict = maybeAutoConveneTribunal(s)
+  assert.ok(verdict, 'Oath-Tribunal should automatically convene at >= 2 witnesses')
+  assert.equal(verdict.auto, true)
+  assert.equal(verdict.accused.id, 'fox')
+  assert.equal(verdict.favoredHouse, 'blue')
+  assert.ok(verdict.presentations.length >= 2)
+  assert.ok(verdict.presentations.some((p) => p.contractsVerified.some((vc) => vc.id === compact.id)))
+
+  // Mechanically updated witness credibility posteriors
+  const ashbyCredSableAfter = credibilityOf(s, ashby, 'fox')
+  assert.ok(
+    ashbyCredSableAfter.score < ashbyCredSableBefore,
+    `Accused credibility must drop after tribunal censure (${ashbyCredSableBefore} -> ${ashbyCredSableAfter.score})`,
+  )
+  assert.ok(ashbyCredSableAfter.tribunalCensures >= 1)
+  assert.ok(verdict.avgAccusedDelta < 0)
+
+  // Visibly swung villager bell allegiance toward Greykeep
+  assert.ok(verdict.allegianceSwings.length >= 3, 'Valley villagers should swing allegiance after Crown Bridge tribunal')
+  assert.equal(ashby.state.standing, 'Greykeep')
+  assert.ok(ashby.thoughts.some((t) => t.chosen === 'Greykeep'))
+
+  // Exposed in /api/rumors graph and Valley Chronicle
+  const graph = buildRumorGraph(s)
+  assert.equal(graph.tribunals.length, 1)
+  assert.equal(graph.latestTribunal.id, verdict.id)
+  assert.ok(graph.edges.some((e) => e.kind === 'tribunal'))
+  assert.ok(graph.chronicle.some((c) => c.text.includes('Crown Bridge Oath-Tribunal')))
+
+  // Calling auto-convene again for the same adjudicated case must not duplicate
+  assert.equal(maybeAutoConveneTribunal(s), null)
+})
+
+test('Adversarial credibility-laundering disinformation vs epistemic immunity, plus HTTP endpoints /publish-book and /tribunal/convene', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { startGreyvaleServer } = await import('./server.mjs')
+  const { runVeyCounterStrategy } = await import('./incidents.mjs')
+  const { corroborateClaim, detectContradictions } = await import('./epistemic.mjs')
+
+  // 1. Unit check: Redhaven lieutenant crafts credibility-laundering disinformation (true anchor + fabricated claim),
+  //    and QuickJS ctx.epistemic.corroborate() catches it!
+  const s = yard()
+  const orsa = s.locals.orsa
+  stand(orsa, 'mill')
+  s.bells = [1, 2] // Redhaven leads -> fallback Vey tasks Courier Bea ('rose') at 'mill'
+  const move = await runVeyCounterStrategy(s, null, { offline: true })
+  assert.equal(move.disinfo.laundered, true)
+  assert.ok(['thorn', 'fox', 'rose'].includes(move.disinfo.lieutenantId))
+  assert.ok(move.disinfo.trueAnchor.length > 5)
+  assert.ok(move.disinfo.fabricatedClaim.length > 5)
+  assert.equal(s.rumors[0].kind, 'propaganda')
+  assert.equal(s.rumors[0].subtype, 'disinformation')
+  assert.equal(s.rumors[0].disinfo.laundered, true)
+
+  const conflicts = detectContradictions(s, orsa)
+  assert.ok(
+    conflicts.some((c) => c.kind === 'disinformation'),
+    'Orsa’s epistemic detector must flag Redhaven’s credibility-laundering whisper as disinformation',
+  )
+  const corrob = corroborateClaim(s, orsa, move.propagandaRumor)
+  assert.equal(corrob.suspectedDisinformation, true)
+  assert.equal(corrob.corroborated, false)
+  assert.equal(corrob.verdict, 'disinformation-suspected')
+
+  // QuickJS execution of ctx.epistemic.corroborate
+  orsa.routine = `if (!ctx.state.checkedDisinfo) {
+  ctx.state.checkedDisinfo = true
+  ctx.state.corrob = ctx.epistemic.corroborate(${JSON.stringify(move.propagandaRumor)})
+}
+await this.wait(5)`
+  const life = createLife(s)
+  try {
+    await life.advance(0.6)
+    life.save()
+  } finally {
+    await life.close()
+  }
+  assert.equal(orsa.state.corrob.verdict, 'disinformation-suspected')
+
+  // 2. HTTP API integration: POST /api/mind/:id/publish-book & POST /api/tribunal/convene
+  const dir = mkdtempSync(join(tmpdir(), 'greyvale-iter4-'))
+  const prevOff = process.env.GREYVALE_MODEL
+  process.env.GREYVALE_MODEL = 'off'
+  const app = await startGreyvaleServer({ port: 0, saveFile: join(dir, 'river.json'), quiet: true })
+  try {
+    // Trigger Vey disinformation via HTTP
+    const veyRes = await fetch(app.origin + '/api/vey/counter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({}),
+    })
+    assert.equal(veyRes.status, 200)
+    const veyOut = await veyRes.json()
+    assert.equal(veyOut.move.disinfo.laundered, true)
+
+    // Publish Mira's verified Living Script edition via HTTP
+    const pubRes = await fetch(app.origin + '/api/mind/mira/publish-book', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({
+        title: 'Mira’s Disinformation Shield',
+        ruleSummary: 'Cross-corroborate rumors against two independent firsthand witnesses.',
+        code: `const cs = ctx.epistemic.contradictions()
+if (cs.length) ctx.epistemic.assertBelief('Disinfo Shield', cs[0].summary, 'likely', 'Published Mira rule')
+await this.wait(6)`,
+        minCredibility: 0.45,
+      }),
+    })
+    assert.equal(pubRes.status, 200)
+    const pubOut = await pubRes.json()
+    assert.equal(pubOut.ok, true)
+    assert.equal(pubOut.edition.title, 'Mira’s Disinformation Shield')
+    assert.ok(pubOut.lineageTree.totalEditions >= 1)
+    assert.ok(pubOut.adoptions.length >= 1, 'Trusted nearby residents should adopt Mira’s Living Script')
+    assert.ok(pubOut.rumors.edges.some((e) => e.kind === 'lineage'))
+
+    // Convene Crown Bridge Oath-Tribunal via HTTP
+    const tribRes = await fetch(app.origin + '/api/tribunal/convene', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({ topic: 'toll' }),
+    })
+    assert.equal(tribRes.status, 200)
+    const tribOut = await tribRes.json()
+    assert.equal(tribOut.ok, true)
+    assert.ok(tribOut.tribunal.id)
+    assert.ok(tribOut.tribunal.allegianceSwings.length >= 1)
+    assert.ok(tribOut.rumors.tribunals.length >= 1)
+
+    const fieldOut = await fetch(app.origin + '/api/field').then((r) => r.json())
+    assert.ok(fieldOut.latestTribunal)
+    assert.ok(fieldOut.codeLineage.totalEditions >= 1)
+  } finally {
+    await app.stop()
+    if (prevOff === undefined) delete process.env.GREYVALE_MODEL
+    else process.env.GREYVALE_MODEL = prevOff
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Iteration 5: TypeScript syntax highlighting, diff rendering, mind coordinates & full HTTP static/API health', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { highlightTS, renderDiff } = await import('./public/inspector.mjs')
+  const { startGreyvaleServer } = await import('./server.mjs')
+
+  // 1. Single-pass TypeScript syntax highlighter handles keywords, ctx.epistemic.*, ctx.contracts.*, strings, comments & numbers without corruption
+  const sample = [
+    "// if 'fake' ctx.epistemic.query() inside comment",
+    "const cs = ctx.epistemic.contradictions()",
+    "const active = ctx.contracts.active()",
+    "if (cs.length > 0) await this.say('Hold the bridge, const 12!')",
+  ].join('\n')
+  const html = highlightTS(sample)
+  assert.ok(html.includes('<span class="tok-com">// if \'fake\' ctx.epistemic.query() inside comment</span>'))
+  assert.ok(html.includes('<span class="tok-api-ep">ctx.epistemic.contradictions</span>'))
+  assert.ok(html.includes('<span class="tok-api-ct">ctx.contracts.active</span>'))
+  assert.ok(html.includes('<span class="tok-kw">const</span>'))
+  assert.ok(html.includes('<span class="tok-kw">await</span>'))
+  assert.ok(html.includes('<span class="tok-str">\'Hold the bridge, const 12!\'</span>'))
+  assert.ok(html.includes('<span class="tok-num">0</span>'))
+  assert.ok(!html.includes('<span class="tok-com">// if <span'), 'Comments must not contain nested highlight spans')
+
+  // Diff renderer applies syntax highlighting per line with crisp diff gutters
+  const diffHtml = renderDiff([
+    { kind: 'same', line: 'const a = 1' },
+    { kind: 'del', line: 'await this.wait(5)' },
+    { kind: 'add', line: 'const rep = ctx.epistemic.corroborate("mill")' },
+  ])
+  assert.ok(diffHtml.includes('class="diff-add"'))
+  assert.ok(diffHtml.includes('class="tok-api-ep">ctx.epistemic.corroborate</span>'))
+  assert.ok(diffHtml.includes('class="diff-del"'))
+
+  // 2. Full HTTP endpoint & static asset verification
+  const dir = mkdtempSync(join(tmpdir(), 'greyvale-iter5-'))
+  const prevOff = process.env.GREYVALE_MODEL
+  process.env.GREYVALE_MODEL = 'off'
+  const app = await startGreyvaleServer({ port: 0, saveFile: join(dir, 'river.json'), quiet: true })
+  try {
+    for (const apiPath of ['/api/health', '/api/field', '/api/rumors', '/api/coding-stream', '/api/mind/mira']) {
+      const res = await fetch(app.origin + apiPath)
+      assert.equal(res.status, 200, apiPath + ' must return 200 OK')
+      const body = await res.json()
+      assert.ok(body && typeof body === 'object', apiPath + ' must return valid JSON')
+      if (apiPath === '/api/health') assert.equal(body.ok, true)
+      if (apiPath === '/api/mind/mira') {
+        assert.equal(body.id, 'mira')
+        assert.equal(typeof body.x, 'number', '/api/mind/:id must expose numeric x for 3D camera focus')
+        assert.equal(typeof body.z, 'number', '/api/mind/:id must expose numeric z for 3D camera focus')
+      }
+    }
+
+    for (const staticPath of [
+      '/',
+      '/adventure.css',
+      '/journey.mjs',
+      '/inspector.mjs',
+      '/scenery.mjs',
+      '/audio.mjs',
+      '/paths.mjs',
+      '/valley.mjs',
+      '/three.module.min.js',
+      '/icons/castle.svg',
+      '/cinzel-600.woff2',
+    ]) {
+      const res = await fetch(app.origin + staticPath)
+      assert.equal(res.status, 200, staticPath + ' must return 200 OK')
+      const buf = await res.arrayBuffer()
+      assert.ok(buf.byteLength > 0, staticPath + ' must be non-empty')
+    }
+  } finally {
+    await app.stop()
+    if (prevOff === undefined) delete process.env.GREYVALE_MODEL
+    else process.env.GREYVALE_MODEL = prevOff
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -1,12 +1,13 @@
-# Emberdeep
+# Emberdeep: Forges of the Deep
 
-A dwarf hold under a mountain, drawn in three.js. Each dwarf lives by TypeScript that a small local model
-wrote for them: a few **habits** that run before the founders' routine. When a day goes badly, or the
-overseer gives an order, the model rewrites that dwarf's habits. The new code runs only after it
-type-checks and survives rehearsal in invented holds. The dwarves talk little: a short line when their
-habits change, an answer when asked, a word now and then that their own code chose to say.
+A subterranean dwarf hold rendered in three.js where every dwarf lives by **live TypeScript habits** authored and
+evolved by the Thinking Machines **Tinker API** (`local` Fast logprob scoring + `frontier` Architect code writing).
+When bottlenecks, claim collisions, roof stress, wounds, or player orders arise, dwarves synthesize new TypeScript
+habits using distributed concurrency and logistics APIs (`ctx.locks`, `ctx.logistics`, `ctx.flow`, `ctx.board`).
+Every rewrite must type-check against `dwarf.d.ts` and pass five invariant rehearsal holds (plus dynamic
+order-verified behavioral rehearsal) before hot-swapping live.
 
-The design, part by part, is in [DECOMPOSITION.md](DECOMPOSITION.md).
+The full architectural decomposition is in [DECOMPOSITION.md](DECOMPOSITION.md).
 
 ## Play
 
@@ -15,41 +16,49 @@ npm install
 node server.mjs            # http://127.0.0.1:4174
 ```
 
-`EMBERDEEP_MODEL=off` runs with no model: routines keep their code and questions take their first option.
-`EMBERDEEP_PROFILE` names another natlang profile, and `EMBERDEEP_CODER=frontier` sends only the code
-writing to the frontier transport. On a shared machine, start it through the memory ledger.
+- `EMBERDEEP_MODEL=off` runs deterministically with no model (the autonomous showcase, tools, Code Forge, and
+  offline barter/dilemma fallbacks still work cleanly).
+- `EMBERDEEP_PROFILE` selects another natlang profile; on a shared machine, start under the memory ledger.
 
-The hold opens paused on a title card. A few first-time hints walk through digging, building and speaking.
+The hold opens paused on a title screen with a 1-click **Watch Autonomous Hold (Live Coding ON)** showcase preset
+(also available from the Pause bar) that immediately lights up workshops, vein digging, mutex claims, blackboard
+pipelines, Tavern Mentorship bonds, and the Live Coding Observatory.
 
-- **Speak** (Enter, or Talk on a dwarf's card) to one dwarf or the whole hold. "Dig a room east of the great
-  hall", "build a kitchen by the stockpile", "Ylva, always keep three meals in stock", "Kesh, what are you
-  doing?" The reply and any rewritten habits appear in the panel.
-- **Tools.** Drag with **Dig** (G) to mark rock; shift-drag unmarks. Mason (M), Forge (F), Kitchen (K) and
-  Bed (B) show their cost and a placement preview; shift-click places several. In **Select** (Q), click a
-  dwarf, or a tile to mark a spot that words can call "the marked spot".
-- **Read a dwarf.** Click a dwarf or their portrait (Tab for the next) to follow them and open their card.
-  The **Notebook** (N) shows their habits, the choices their code asked for (with the model's
-  probabilities), and every rewrite with its reason.
-- **Plan** (O) shows the day's priorities and standing orders; **Chronicle** (L) the hold's log; **?** the
-  controls.
-- **Camera.** Left-drag pans, right-drag turns, the wheel zooms, and WASD or the arrow keys pan. Space
-  pauses, and 1/2/3 set the speed. The hold pauses itself when nobody is watching.
+- **Logistics & Live Coding Observatory (`C`)**: Real-time wealth & bottleneck sparklines, supply-chain starvation
+  diagnostics, Guild Code Lineages, active `ctx.locks` mutexes, `ctx.board` blackboard traffic, and a clickable Live
+  Coding Stream. Click any live coding event to focus the 3D camera on that dwarf and jump straight to their
+  syntax-highlighted `+`/`-` Code Diff!
+- **Dwarf Code Forge (`N`)**: Syntax-highlighted TypeScript habits (highlighting `ctx.locks`, `ctx.logistics`,
+  `ctx.flow`, `ctx.board` calls, keywords, strings, and comments), inline `+`/`-` diffs, 5+1 rehearsal verification
+  badges, Tinker logprob probability bars, direct edit/dry-run rehearsal, 1-click **Evolve via Tinker**, and version
+  rollback.
+- **Cinematic Camera Presets**: Smooth eased transitions to **Great Hall** (`Shift+1`), **Deep Breach** (`Shift+2`),
+  and **Follow Active Coder** (`Shift+3`), plus clickable tactical minimap, drag/WASD pan, right-drag orbit, and
+  scroll zoom.
+- **Speak (`Enter`)**: Give plain-English orders or ask questions to one dwarf or the whole hold; visiting
+  **Caravans** barter in plain English and emergent **Underground Dilemmas** pause the hold for narrative choices.
+- **Tools**: **Select** (`Q`), **Dig** (`G`, shift-drag unmarks), **Mason** (`M`), **Forge** (`F`), **Kitchen**
+  (`K`), **Tavern** (`P` — brews Mushroom Ale & hosts Master-Apprentice Mentorship), **Rune Enchanter** (`E` —
+  crafts +55 wealth Runic Gear), **Support Pillar** (`U` — stabilizes cavern roof stress & drains aquifer floods),
+  **Bed** (`B`), **Brazier** (`R`), and **Runic Ballista** (`T`).
+- **HUD & Drawers**: **Plan** (`O`), **Chronicle** (`L`), **Tinker Brain** (`I`), **Audio** (`V`), **Help** (`?`),
+  **Pause** (`Space`), and **Speed** (`1`/`2`/`3`).
 
-The clan needs 400 wealth by the end of day 12, and only worked goods and built workshops count: raw stone, ore and gems are worth nothing until a dwarf works them. Ore becomes ingots at a forge. Gems become jewels and stone
-becomes blocks at a mason's bench. Food comes from the moss: mushrooms, or meals from a kitchen with wood.
-Crawlers come out of the crack in the north at night, once a tunnel reaches it.
+The clan needs **400 worked wealth by the end of day 12**. Only worked goods (meals, ale, blocks, ingots, jewels,
+runic gear), hauled **Ancient Relics** (+60), and built stations count toward wealth.
 
 ## Files
 
 | File | What it is |
 | --- | --- |
-| `world.mjs` | the exact hold: map, items, stations, jobs, needs, crawlers, the tick |
-| `dwarf.d.ts` | the contract every routine is written and type-checked against |
-| `routine.mjs` | the sandbox helpers, the founders' routine, the manual and the exact check |
-| `hold/*.nl` | the Natlang functions: judgment, hear, whom, mark, charter, review, steward, answer |
-| `hold.mjs` | the scheduler's request kinds, the morning, applying answers between ticks, the overseer's words |
-| `server.mjs` | the tick loop and HTTP |
-| `public/` | the three.js scene and the interface |
-| `../routines/` | the sandbox, type check, rehearsal and scheduler shared with other games |
+| `world.mjs` | exact simulation: 56×40 cavern, items, stations, roof stress & aquifer floods, locks, logistics DAG, flow-field BFS, blackboard, bonds, caravan & dilemmas |
+| `dwarf.d.ts` | TypeScript contract every routine is written and type-checked against |
+| `routine.mjs` | sandbox helpers, founders' routine, manual, 5 invariant holds & dynamic order-verified behavioral rehearsal |
+| `hold/*.nl` | Natlang functions: `judgment`, `hear`, `whom`, `mark`, `charter`, `review`, `steward`, `answer`, `merchant`, `dilemma`, `mentor` |
+| `hold.mjs` | Tinker dual-tier scheduler, autonomous live-coding loop, Tavern Mentorship lineages, barter/dilemma wiring & showcase setup |
+| `server.mjs` | tick loop, HTTP/SSE `/api/coding-stream`, `/api/showcase`, Code Forge & gameplay endpoints |
+| `public/` | three.js atmospheric cutaway scene, procedural Web Audio, Live Coding Observatory, Code Forge & responsive HUD |
+| `../routines/` | shared sandbox, type-check, rehearsal, live-coding harness, Tinker tiers & scheduler |
 
-`node --test test.mjs` covers the mechanics, the checks and the wiring with a scripted model.
+`EMBERDEEP_MODEL=off node --test test.mjs` runs all 41 tests covering simulation mechanics, concurrency/logistics APIs,
+subterranean hazards, mentorship lineages, showcase setup, and model wiring.

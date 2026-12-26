@@ -2,8 +2,10 @@
 
 A single-player, live NatLang campaign in a fictional alpine valley in 1372. You command Greykeep.
 Mira Vale is your lieutenant. Marshal Vey of Redhaven wants the same bridge. Everyone in the
-valley lives by their own program and thinks for themselves: a small local model for the
-villagers and the soldiers, a frontier model for Mira, Vey, Serein and the scribe in your lantern.
+valley lives by their own TypeScript + NatLang program and thinks for themselves via the
+**Tinker API**: the fast Tinker tier (`:18710`, with real `/v1/natlang/score` logprob decision
+scoring) for villagers and soldiers, and the architect Tinker tier (`:18711`) for Mira, Marshal
+Vey, Serein, the Animus and charter authoring.
 
 ![The commander and Mira at Greykeep](adventure.jpg)
 
@@ -20,7 +22,10 @@ only change their minds when they witness something new.
 Open [Greyvale](http://127.0.0.1:4173). The quest panel walks you through the first five steps.
 
 - **Walk** by tapping the ground, using WASD, the arrows or the touch pad. Drag to turn the camera and scroll to zoom.
+- **Mind Lens Showcase** (1-click banner & welcome CTA) immediately turns on **Mind Lens**, illuminates 3D aerial trust, rivalry, gossip, code-lineage, and tribunal arcs across the alpine valley, sparks a live Valley Incident, focuses the camera on Mira Vale, and streams her verified epistemic TypeScript rewrite live on Tinker.
+- **V** toggles **Mind Lens**, illuminating diegetic floating ribbons above every visible character with their goal, allegiance leaning, code-lineage badges, conflict indicators, and Tinker decision confidence %. Click any resident anywhere—in the valley, **Live Code (`K`)**, **Rumor Web (`C`)**, or **Code-Lineage Tree**—to smoothly focus the 3D camera toward them and inspect their syntax-highlighted TypeScript, `ctx.epistemic.*` / `ctx.contracts.*` state, scored probability bars, Bayesian witness credibility, yard rehearsals, and live Tinker Architect diffs.
 - **E** takes the first offered action or stops a walk. **Tab** opens the journal, **M** the field map.
+- **Soundscape (`♪`)** toggles procedural alpine wind, proximity river murmur, Crown Bridge bell tolls, lantern-kindle chimes, and council seal rustle.
 - **Speak** to the room or to one person. Others nearby can overhear.
 - **The Animus** in your lantern is a scribe bound in glass. Tell it privately what to do and it
   moves your body for you: *Walk to the first light, kindle it, then whisper to Mira that the
@@ -97,9 +102,25 @@ Stand beside Mira at Greykeep and choose **Counsel with Mira**. Try this.
 Read the charter, rehearse it at the parade yard, and seal it to pay for training until the hour ends.
 Orders reach only people who can hear them; if someone has left, send a messenger.
 
+## Epistemic observatory, viral Living Scripts & Oath-Tribunals
+
+Greyvale pairs an atmospheric 3D alpine valley (dynamic Dawn/Noon/Dusk/Night sky dome, shimmering river, swaying pines, fireflies, autumn leaves, cyan Animus glow, and Crown Bridge shockwave rings) with a live multi-agent epistemic simulation:
+
+- **Continuous Live Code-Writing (`K`)**: Residents watch private memories, contradictory rumors, and overdue compacts, synthesize epistemic TypeScript via Tinker, verify it through compile + isolated yard rehearsal, and hot-swap their live sandboxed actors—displayed with syntax-highlighted diffs.
+- **Viral Living Scripts & Code Lineage**: Verified routines can be bound into physical Living Books (`ctx.epistemic.publishEdition`) and spread across neighbors gated by Bayesian witness credibility, forming multi-generation lineage trees visualized as cyan 3D arcs.
+- **Rumor Web, Marshal Vey & Crown Bridge Oath-Tribunals (`C`)**: Emergent Valley Incidents and Marshal Vey’s credibility-laundering disinformation campaigns mutate down the valley roads. When a major contradiction or broken compact reaches two witnesses—or when convened directly—a public Crown Bridge Oath-Tribunal cross-examines evidence, updates witness credibility posteriors, and swings villager bell allegiance.
+
 ## Running it
 
-Run `npm ci`, then `npm start` in this directory, with a signed-in Codex CLI for the frontier model
-and a local NatLang model profile. See [DEVELOPING.md](DEVELOPING.md) for setup, the program
-design and the developer workshop. Mira's portrait was generated for Greyvale. Fonts and icons
-are served locally from the locked Fontsource and Lucide packages.
+Run `npm ci`, then `npm start` in this directory (default port `4173`). Both tiers default to the
+**Tinker API** (`tinkerFastTier` on `127.0.0.1:18710` with real logprob decision scoring and
+`tinkerArchitectTier` on `127.0.0.1:18711`, falling back cleanly to the direct Tinker OpenAI API
+via `TINKER_API_KEY` or `~/tinker`).
+
+- Offline / deterministic mode: set `GREYVALE_MODEL=off` (or `NATLANG_GAME_MODEL=off`).
+- Legacy backend opt-in: set `GREYVALE_BACKEND=local` for local GGUF or `GREYVALE_BACKEND=codex` for Codex CLI.
+- Live observability & simulation APIs: `GET /api/health`, `GET /api/field`, `GET /api/telemetry`, `GET /api/rumors`, `GET /api/coding-stream`, `GET /api/mind/:id`, `POST /api/mind/:id/evolve`, `POST /api/mind/:id/publish-book`, `POST /api/coding-stream/trigger`, `POST /api/incident/trigger`, `POST /api/vey/counter`, and `POST /api/tribunal/convene`.
+
+See [DEVELOPING.md](DEVELOPING.md) for setup, the program design and the developer workshop. Mira's
+portrait was generated for Greyvale. Three.js, fonts and icons are served locally from `node_modules`
+with zero external CDN dependencies.

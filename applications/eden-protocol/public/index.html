@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Eden Protocol — Living Biosphere &amp; Civilization Sandbox</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Full-bleed Painterly Living-Planet Canvas -->
+    <canvas id="planet-canvas"></canvas>
+
+    <!-- Floating Hover Tooltip -->
+    <div id="tile-tooltip" class="hidden"></div>
+
+    <!-- Top Floating Status & Control Bar -->
+    <header id="top-bar" class="glass-panel">
+      <div class="brand">
+        <span class="brand-sigil">☉</span>
+        <div>
+          <h1>Eden Protocol</h1>
+          <div class="subtitle">Living Biosphere &amp; Autonomous Civilizations</div>
+        </div>
+      </div>
+
+      <div class="world-pills">
+        <div class="pill" id="epoch-pill">Epoch <strong>1</strong></div>
+        <div class="pill season-pill" id="season-pill">Spring Tide</div>
+        <div class="pill crisis-pill hidden" id="crisis-pill"></div>
+        <div class="pill tinker-pill" id="tinker-pill" title="Tinker API inference status">
+          <span class="dot"></span>
+          <span id="tinker-label">Tinker API</span>
+        </div>
+      </div>
+
+      <div class="top-controls">
+        <button id="btn-pause" class="btn btn-accent" title="Pause or Resume living simulation">Pause</button>
+        <button id="btn-step" class="btn" title="Advance one epoch">+1 Epoch</button>
+        <div class="speed-group" role="group" aria-label="Simulation speed">
+          <button class="speed-btn" data-speed="0.5">0.5×</button>
+          <button class="speed-btn active" data-speed="1">1×</button>
+          <button class="speed-btn" data-speed="2">2×</button>
+          <button class="speed-btn" data-speed="4">4×</button>
+        </div>
+        <button id="btn-lens" class="btn btn-lens" title="Toggle Biosphere vs Culture Lens">Lens: Culture</button>
+        <select id="heatmap-select" class="btn heatmap-select" title="Cellular-Automata Spatial Field Heatmap Overlay" aria-label="Cellular field heatmap layer">
+          <option value="off">Field: Off</option>
+          <option value="fertility">Field: Fertility</option>
+          <option value="moisture">Field: Moisture</option>
+          <option value="temperature">Field: Climate</option>
+          <option value="fauna">Field: Fauna</option>
+          <option value="threat">Field: Threat</option>
+        </select>
+        <button id="btn-audio" class="btn" title="Toggle serene procedural ambient audio">Audio: Off</button>
+        <button id="btn-drawer" class="btn" title="Toggle Tribe Chronicle & Codebase Inspector">Tribes</button>
+        <button id="btn-new" class="btn btn-subtle" title="Generate a brand-new procedural archipelago">New Planet</button>
+      </div>
+    </header>
+
+    <!-- Sleek World Age & Climate Cycle Banner -->
+    <section id="world-cycle-banner" class="glass-panel" aria-label="World Age and Climate Cycle Forecast">
+      <div class="cycle-left">
+        <span class="cycle-sigil" id="cycle-sigil">☉</span>
+        <div class="cycle-title-wrap">
+          <div class="cycle-title-line">
+            <strong id="cycle-name">Temperate Harmony</strong>
+            <span class="cycle-countdown" id="cycle-countdown">8 ep left → Monsoon Age</span>
+          </div>
+          <div class="cycle-bar-track"><div class="cycle-bar-fill" id="cycle-bar-fill" style="width:12%"></div></div>
+        </div>
+      </div>
+      <div class="cycle-badges" id="cycle-badges"></div>
+      <div class="eco-summary" id="eco-summary"></div>
+    </section>
+
+    <!-- Live Autonomous Code-Writing Stream Ticker -->
+    <section id="coding-ticker" class="glass-panel" aria-label="Autonomous Code-Writing Stream">
+      <div class="ticker-head">
+        <span class="ticker-dot" id="ticker-dot"></span>
+        <span class="ticker-title">Live Code Stream</span>
+      </div>
+      <div id="ticker-items" class="ticker-items">
+        <span class="ticker-empty">Listening for ecological shifts, monoliths, and tribal code synthesis…</span>
+      </div>
+    </section>
+
+    <!-- Epoch Biosphere Sparkline HUD -->
+    <section id="biosphere-sparkline" class="glass-panel" aria-label="Epoch Biosphere Sparkline Timeline">
+      <div class="spark-head">
+        <span class="spark-title">Biosphere Timeline</span>
+        <span class="spark-sub" id="spark-meta">Epoch 1</span>
+      </div>
+      <div id="spark-grid" class="spark-grid"></div>
+    </section>
+
+    <!-- Bottom God-Tool Palette + Whisper Inspiration Bar -->
+    <section id="bottom-dock">
+      <div id="whisper-bar" class="glass-panel">
+        <span class="whisper-icon" title="Whisper Inspiration directly into a tribe's NatLang mind">✦</span>
+        <select id="whisper-tribe" aria-label="Target tribe for whisper">
+          <option value="solari">Solari</option>
+          <option value="tideborn">Tideborn</option>
+          <option value="mosskin">Mosskin</option>
+          <option value="ashwalkers">Ashwalkers</option>
+        </select>
+        <input
+          id="whisper-input"
+          type="text"
+          placeholder="Whisper inspiration to rewrite this tribe's TypeScript mind &amp; mythos (e.g. 'Build outrigger canoes and sail to every monolith')..."
+        />
+        <button id="btn-whisper" class="btn btn-whisper">Whisper</button>
+      </div>
+
+      <div id="god-tools" class="glass-panel" role="toolbar" aria-label="God-Player Powers">
+        <button class="tool-btn active" data-tool="inspect" title="Click tiles or settlements to inspect">
+          <span class="tool-icon">◎</span>
+          <span>Inspect</span>
+        </button>
+        <button class="tool-btn" data-tool="sculpt" title="Click to raise islands &amp; sculpt archipelago land">
+          <span class="tool-icon">▲</span>
+          <span>Sculpt Land</span>
+        </button>
+        <button class="tool-btn" data-tool="rain" title="Click to summon Rain &amp; Verdant Bloom">
+          <span class="tool-icon">☂</span>
+          <span>Rain &amp; Bloom</span>
+        </button>
+        <button class="tool-btn" data-tool="lightning" title="Click to strike Skyfire or awaken a Volcano">
+          <span class="tool-icon">⚡</span>
+          <span>Lightning</span>
+        </button>
+        <button class="tool-btn" data-tool="monolith" title="Click to drop a glowing Ancient Monolith">
+          <span class="tool-icon">❖</span>
+          <span>Drop Monolith</span>
+        </button>
+        <div class="whisper-presets">
+          <button class="preset-chip" data-preset="Master Canoes quickly and sail across oceans to discover monoliths and trade with neighbors.">Seafarers</button>
+          <button class="preset-chip" data-preset="Focus on Agriculture, Masonry, and building a radiant Solar Monument in our capital.">Monuments</button>
+          <button class="preset-chip" data-preset="Forge peaceful treaties and trade food and lore with every tribe we meet.">Treaties</button>
+          <button class="preset-chip" data-preset="Become fierce volcanic raiders who claim fertile islands and plunder rivals.">Raiders</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Toast Notification Banner -->
+    <div id="toast" class="hidden"></div>
+
+    <!-- Right Slide-Out Tribe Chronicle & Codebase Inspector -->
+    <aside id="inspector" class="glass-panel">
+      <div class="inspector-header">
+        <div class="tribe-tabs" id="tribe-tabs"></div>
+        <button id="btn-close-inspector" class="icon-btn" title="Collapse Inspector">✕</button>
+      </div>
+
+      <div id="tribe-summary" class="tribe-summary"></div>
+
+      <div class="sub-tabs">
+        <button class="sub-tab active" data-subtab="code">Code &amp; Diffs</button>
+        <button class="sub-tab" data-subtab="genome">Genome &amp; Web</button>
+        <button class="sub-tab" data-subtab="myths">Laws &amp; Myths</button>
+        <button class="sub-tab" data-subtab="telemetry">Live Mind</button>
+      </div>
+
+      <div id="subtab-code" class="subtab-pane active">
+        <div class="code-meta" id="code-meta"></div>
+        <div class="rehearsal-badges" id="rehearsal-badges"></div>
+        <textarea id="code-editor" spellcheck="false" aria-label="Tribe TypeScript Civilization Routine"></textarea>
+        <div class="code-actions">
+          <button id="btn-apply-code" class="btn btn-accent">Verify &amp; Commit Edit</button>
+          <button id="btn-rollback" class="btn">Rollback</button>
+          <span id="code-status" class="code-status"></span>
+        </div>
+        <div class="diff-section">
+          <div class="section-label">Latest Evolution Diff</div>
+          <pre id="code-diff" class="code-diff"></pre>
+        </div>
+        <div class="history-section">
+          <div class="section-label">Revision History</div>
+          <div id="code-history" class="history-list"></div>
+        </div>
+      </div>
+
+      <div id="subtab-genome" class="subtab-pane">
+        <div class="section-label">Evolutionary Phenotype Radar &amp; Metabolic Budget</div>
+        <div class="genome-panel">
+          <div id="genome-radar" class="genome-radar"></div>
+          <div id="genome-bars" class="genome-bars"></div>
+        </div>
+        <div class="section-label">Ecological Symbiosis &amp; Food-Web Telemetry</div>
+        <div id="ecosystem-panel" class="ecosystem-panel"></div>
+        <div class="section-label">Symbolic Dialect &amp; Borrowed Loanwords</div>
+        <div id="tribe-lexicon" class="lexicon-grid"></div>
+      </div>
+
+      <div id="subtab-myths" class="subtab-pane">
+        <div class="section-label">Compiled Tribal Laws (Myth-to-Law Governance)</div>
+        <div id="tribe-laws" class="card-list"></div>
+        <div class="section-label">Syncretic Pacts &amp; Shared Wonders</div>
+        <div id="syncretic-pacts" class="card-list"></div>
+        <div class="section-label">Tribal Mythology</div>
+        <div id="tribe-myths" class="card-list"></div>
+        <div class="section-label">Diplomacy &amp; Treaties</div>
+        <div id="tribe-relations" class="relations-list"></div>
+        <div class="section-label">Archipelago Chronicle</div>
+        <div id="world-chronicle" class="card-list"></div>
+      </div>
+
+      <div id="subtab-telemetry" class="subtab-pane">
+        <div class="section-label">Autonomous Code-Writing Loops</div>
+        <div id="coding-loops-grid" class="loops-grid"></div>
+        <div class="section-label">Autonomous Code-Writing Stream</div>
+        <div id="coding-stream-list" class="card-list"></div>
+        <div class="section-label">Latest Tinker Instinct Decision</div>
+        <div id="latest-instinct" class="instinct-box"></div>
+        <div class="section-label">Live Tinker API Telemetry</div>
+        <div id="telemetry-list" class="card-list"></div>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

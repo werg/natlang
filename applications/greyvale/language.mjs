@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // Build a Natlang program folder with the running SDK instance, so each call sees the right task.
-// The resident speech program keeps the same identity and entry as the local evaluation workers.
+// The resident speech program keeps the same identity and entry across Tinker API and legacy local workers.
 export async function buildFolder(folder, programId, entry) {
   const project = join(import.meta.dirname, folder)
   const outDir = join(project, '.natlang', 'runtime')

@@ -1,0 +1,12 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "noir-ledger",
+  "version": "0.1.0",
+  "description": "Noir Ledger: The Clockwork Syndicate — autonomous suspect heist codebases and programmable partner Inspector Ada.",
+  "include": ["mind/*.nl", "mind/*.ts", "package.json"],
+  "targets": {
+    "main": {
+      "entry": "mind/ada_forge.nl"
+    }
+  }
+}

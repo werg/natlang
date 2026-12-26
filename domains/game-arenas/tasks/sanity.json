@@ -1,0 +1,632 @@
+[
+  {
+    "id": "game-arena:hex-11-ashen-crown-sanity",
+    "domain": "game-arenas",
+    "taskFamily": "grand-strategy-hex",
+    "sourceGroup": "grand-strategy-hex:hex-11-ashen-crown-sanity",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/hex-11-ashen-crown-sanity",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "grand-strategy-hex",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "hex-11-ashen-crown-sanity",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Northwatch in \"The Ashen Crown Crucible\" (Grand Strategy Hex). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Capture the twin Crown Ruins and build an unbroken supplied empire on a symmetric battlefield.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "hex-11-ashen-crown-sanity",
+      "title": "The Ashen Crown Crucible",
+      "family": "grand-strategy-hex",
+      "factionId": "northwatch",
+      "factionCount": 4,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:mkt-11-golden-ring-sanity",
+    "domain": "game-arenas",
+    "taskFamily": "guild-markets",
+    "sourceGroup": "guild-markets:mkt-11-golden-ring-sanity",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/mkt-11-golden-ring-sanity",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "guild-markets",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "mkt-11-golden-ring-sanity",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for House Meridian in \"The Golden Ring\" (Guild Markets). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Verify strong fundamentals: buy cheap at producers, deliver to high-margin consumers, build strategic warehouses, and fulfill contracts cleanly.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "mkt-11-golden-ring-sanity",
+      "title": "The Golden Ring",
+      "family": "guild-markets",
+      "factionId": "ring_alpha",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:flt-01-helios-choke",
+    "domain": "game-arenas",
+    "taskFamily": "fleet-armada",
+    "sourceGroup": "fleet-armada:flt-01-helios-choke",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/flt-01-helios-choke",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "fleet-armada",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "flt-01-helios-choke",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Solaris Armada in \"Helios Gate Chokepoint\" (Fleet Armada: Orbital Logistics, Stealth & Electronic Warfare). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Control the Helios Jump Gate, maintain tanker fuel supply, unmask stealth raiders with active radar, and shatter the rival fleet.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "flt-01-helios-choke",
+      "title": "Helios Gate Chokepoint",
+      "family": "fleet-armada",
+      "factionId": "solaris",
+      "factionCount": 2,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:col-11-frontier-proving-ground",
+    "domain": "game-arenas",
+    "taskFamily": "colony-frontier",
+    "sourceGroup": "colony-frontier:col-11-frontier-proving-ground",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/col-11-frontier-proving-ground",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "colony-frontier",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "col-11-frontier-proving-ground",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Pioneer Core Miners in \"Aurelia Frontier Valley\" (Colony Frontier). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Out-survey, out-build, and out-score rival colonies on a balanced frontier benchmark.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "col-11-frontier-proving-ground",
+      "title": "Aurelia Frontier Valley",
+      "family": "colony-frontier",
+      "factionId": "pioneer_core",
+      "factionCount": 3,
+      "maxTicks": 30
+    }
+  },
+  {
+    "id": "game-arena:spy-11-amsterdam-canals",
+    "domain": "game-arenas",
+    "taskFamily": "syndicate-espionage",
+    "sourceGroup": "syndicate-espionage:spy-11-amsterdam-canals",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spy-11-amsterdam-canals",
+    "packages": [
+      "stealth-and-info-warfare",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "syndicate-espionage",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spy-11-amsterdam-canals",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Shadow Directorate in \"Amsterdam Canals\" (Syndicate Espionage). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Outscore rival networks cleanly across a compact 10-district canal city.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spy-11-amsterdam-canals",
+      "title": "Amsterdam Canals",
+      "family": "syndicate-espionage",
+      "factionId": "shadow_directorate",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:dng-11-citadel-trial",
+    "domain": "game-arenas",
+    "taskFamily": "dungeon-lords",
+    "sourceGroup": "dungeon-lords:dng-11-citadel-trial",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/dng-11-citadel-trial",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "dungeon-lords",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "dng-11-citadel-trial",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Trial Architect Kaelen in \"Sanity Trial: Proving Grounds of Kaelen\" (Dungeon Lords: Asymmetric Architects vs Guild Swarms). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Guilds: cleanly clear traps, seize the Trial Relic or defeat Warden Kaelen. Overlord: hold the compact dungeon against rival delves.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "dng-11-citadel-trial",
+      "title": "Sanity Trial: Proving Grounds of Kaelen",
+      "family": "dungeon-lords",
+      "factionId": "overlord_trial",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:eco-11-sanity-tidepool",
+    "domain": "game-arenas",
+    "taskFamily": "ecological-dominion",
+    "sourceGroup": "ecological-dominion:eco-11-sanity-tidepool",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/eco-11-sanity-tidepool",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "ecological-dominion",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "eco-11-sanity-tidepool",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Alpha Swarm in \"Twin-Basin Tidepool Sanity Trial\" (Ecological Dominion). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Expand biomass, control symmetric basins, and out-evolve rivals in a balanced calibration world.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "eco-11-sanity-tidepool",
+      "title": "Twin-Basin Tidepool Sanity Trial",
+      "family": "ecological-dominion",
+      "factionId": "alpha_hive",
+      "factionCount": 3,
+      "maxTicks": 20
+    }
+  },
+  {
+    "id": "game-arena:sea-11-emerald-lanes",
+    "domain": "game-arenas",
+    "taskFamily": "maritime-archipelago",
+    "sourceGroup": "maritime-archipelago:sea-11-emerald-lanes",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/sea-11-emerald-lanes",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "maritime-archipelago",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "sea-11-emerald-lanes",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Royal Admiralty in \"Emerald Trade Lanes\" (Maritime Archipelago). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Demonstrate crisp trade routing, wind-aware sailing, naval combat, and treasure recovery.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "sea-11-emerald-lanes",
+      "title": "Emerald Trade Lanes",
+      "family": "maritime-archipelago",
+      "factionId": "admiralty",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:cyb-11-canary-grid-sanity",
+    "domain": "game-arenas",
+    "taskFamily": "cyber-grid-wars",
+    "sourceGroup": "cyber-grid-wars:cyb-11-canary-grid-sanity",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/cyb-11-canary-grid-sanity",
+    "packages": [
+      "stealth-and-info-warfare",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "cyber-grid-wars",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "cyb-11-canary-grid-sanity",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Canary SOC in \"Canary Microgrid Calibration\" (Cyber Grid Wars). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Blue: Maintain grid integrity, catch intrusions, and defend data. Red: Discover topology, bypass decoys, and exfiltrate high-value data.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "cyb-11-canary-grid-sanity",
+      "title": "Canary Microgrid Calibration",
+      "family": "cyber-grid-wars",
+      "factionId": "blue_soc",
+      "factionCount": 2,
+      "maxTicks": 16
+    }
+  },
+  {
+    "id": "game-arena:civ-11-citadel-quorum",
+    "domain": "game-arenas",
+    "taskFamily": "civic-chronicle",
+    "sourceGroup": "civic-chronicle:civ-11-citadel-quorum",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/civ-11-citadel-quorum",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "civic-chronicle",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "civ-11-citadel-quorum",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Merchant Senate in \"The Citadel Quorum\" (Civic Chronicle). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Keep stability above collapse, secure Council Quorum seats, complete key Public Works, and outscore rivals.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "civ-11-citadel-quorum",
+      "title": "The Citadel Quorum",
+      "family": "civic-chronicle",
+      "factionId": "merchant_senate",
+      "factionCount": 3,
+      "maxTicks": 16
+    }
+  },
+  {
+    "id": "game-arena:rail-11-piedmont-junction",
+    "domain": "game-arenas",
+    "taskFamily": "rail-barons",
+    "sourceGroup": "rail-barons:rail-11-piedmont-junction",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/rail-11-piedmont-junction",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "rail-barons",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "rail-11-piedmont-junction",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Iron Pacific Syndicate in \"Piedmont Junction\" (Rail Barons). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Outbuild and out-earn two rival syndicates through disciplined track laying, freight futures fulfillment, and steady labor relations.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "rail-11-piedmont-junction",
+      "title": "Piedmont Junction",
+      "family": "rail-barons",
+      "factionId": "iron_pacific",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:arc-11-astral-citadel-trial",
+    "domain": "game-arenas",
+    "taskFamily": "arcane-conclave",
+    "sourceGroup": "arcane-conclave:arc-11-astral-citadel-trial",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/arc-11-astral-citadel-trial",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "arcane-conclave",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "arc-11-astral-citadel-trial",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Spire of Aurelia in \"Trial of the Astral Citadel\" (Arcane Conclave). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Demonstrate complete arcane mastery across leyline routing, spell research, scrying, rituals, and Conclave governance on a symmetric trial realm.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "arc-11-astral-citadel-trial",
+      "title": "Trial of the Astral Citadel",
+      "family": "arcane-conclave",
+      "factionId": "aurelia_spire",
+      "factionCount": 3,
+      "maxTicks": 18
+    }
+  },
+  {
+    "id": "game-arena:orb-11-orbital-proving-ring",
+    "domain": "game-arenas",
+    "taskFamily": "orbital-megastructure",
+    "sourceGroup": "orbital-megastructure:orb-11-orbital-proving-ring",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orb-11-orbital-proving-ring",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "orbital-megastructure",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "orb-11-orbital-proving-ring",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Helios Collective in \"Orbital Proving Ring\" (Orbital Megastructure). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Out-build, out-shield, and out-patent two rival consortia across a balanced 16-shell orbital megastructure ring.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "orb-11-orbital-proving-ring",
+      "title": "Orbital Proving Ring",
+      "family": "orbital-megastructure",
+      "factionId": "helios_collective",
+      "factionCount": 3,
+      "maxTicks": 30
+    }
+  },
+  {
+    "id": "game-arena:stp-11-sanity-emerald-ford",
+    "domain": "game-arenas",
+    "taskFamily": "nomad-steppe",
+    "sourceGroup": "nomad-steppe:stp-11-sanity-emerald-ford",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/stp-11-sanity-emerald-ford",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "nomad-steppe",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "stp-11-sanity-emerald-ford",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Emerald Oath Clan in \"Emerald Ford Calibration Steppe\" (Nomad Steppe). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Demonstrate complete mastery of nomadic migration, herd logistics, diplomacy, and Kurultai supremacy.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "stp-11-sanity-emerald-ford",
+      "title": "Emerald Ford Calibration Steppe",
+      "family": "nomad-steppe",
+      "factionId": "emerald_oath",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:bio-11-canary-outbreak-sanity",
+    "domain": "game-arenas",
+    "taskFamily": "bio-lab-crisis",
+    "sourceGroup": "bio-lab-crisis:bio-11-canary-outbreak-sanity",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bio-11-canary-outbreak-sanity",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bio-lab-crisis",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bio-11-canary-outbreak-sanity",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Global Health Corps in \"Canary Metro Containment Trial\" (Bio-Lab Crisis). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Agencies: Uncover hidden latent hubs, sequence and synthesize vaccines, and save lives without global collapse. Strain Zero: Exploit unguarded hubs and evolve resistance.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bio-11-canary-outbreak-sanity",
+      "title": "Canary Metro Containment Trial",
+      "family": "bio-lab-crisis",
+      "factionId": "global_health",
+      "factionCount": 3,
+      "maxTicks": 20
+    }
+  }
+]

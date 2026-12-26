@@ -1,9 +1,13 @@
 // The model tiers a game's scheduler runs on, and the one way a finite choice is asked of a tier.
-//   local:    a natlang profile (default lfm-latest-gguf), served by natlang's shared server for its model file
-//   frontier: the Codex CLI transport
-// A game passes its own config directory (a machine's own model files) and an environment prefix for overrides.
+// Across the board, games default to the Tinker API (fast Tinker proxy with real logprob decision scoring
+// for tactical/resident choices, and architect Tinker proxy for code-authoring/planning, with automatic
+// fallback to the direct Tinker OpenAI endpoint).
+// Opt-out: set NATLANG_GAME_BACKEND=local (or pass an explicit non-tinker profile) to use a local GGUF profile.
 import { existsSync } from 'node:fs'
 import { createNatlangRuntime, chatCompletionModelTurn, codexCliTransport, natlangRuntime } from '@natlang/node'
+import { tinkerFastTier, tinkerArchitectTier, probeTinkerHealth } from './tinker.mjs'
+
+export { tinkerFastTier, tinkerArchitectTier, probeTinkerHealth }
 
 const MODEL_KEYS = ['NATLANG_MODEL', 'NATLANG_PROFILE', 'NATLANG_SERVER', 'NATLANG_PROVIDER', 'NATLANG_MODEL_PATH', 'NATLANG_DECISION_MODEL']
 
@@ -16,7 +20,16 @@ export function localEnvironment(configDir, profileOverride, environment = { ...
   return environment
 }
 
-export async function localTier({ configDir, profile, options = {} } = {}) {
+function wantsLegacyLocal(profile) {
+  if (process.env.NATLANG_GAME_BACKEND === 'local') return true
+  if (profile && !profile.startsWith('tinker')) return true
+  return false
+}
+
+export async function localTier({ configDir, profile, options = {}, ...tinkerOpts } = {}) {
+  if (!wantsLegacyLocal(profile)) {
+    return tinkerFastTier({ ...tinkerOpts, runtimeOptions: options.runtime || {} })
+  }
   const { runtime, close } = await natlangRuntime({
     profile: profile || 'lfm-latest-gguf',
     escalate: false,
@@ -25,12 +38,18 @@ export async function localTier({ configDir, profile, options = {} } = {}) {
     runtime: { calls: false },
     ...options,
   })
-  return { name: 'local', runtime, scored: true, close }
+  return { name: 'local', provider: 'local', runtime, scored: true, close }
 }
 
-export function frontierTier({ model = 'gpt-6.3-astra', effort = 'low', transport } = {}) {
-  const t = transport ?? codexCliTransport({ model, effort })
-  return { name: 'frontier', runtime: createNatlangRuntime({ model: { driver: chatCompletionModelTurn(t) }, calls: false }), scored: false }
+export async function frontierTier({ model, effort = 'low', transport, ...tinkerOpts } = {}) {
+  if (transport) {
+    return { name: 'frontier', provider: 'custom', runtime: createNatlangRuntime({ model: { driver: chatCompletionModelTurn(transport) }, calls: false }), scored: false }
+  }
+  if (process.env.NATLANG_GAME_BACKEND === 'codex') {
+    const t = codexCliTransport({ model: model || 'gpt-6.3-astra', effort })
+    return { name: 'frontier', provider: 'codex', runtime: createNatlangRuntime({ model: { driver: chatCompletionModelTurn(t) }, calls: false }), scored: false }
+  }
+  return tinkerArchitectTier({ ...(model && model.includes('tinker') ? { model } : {}), ...tinkerOpts })
 }
 
 /**
@@ -38,13 +57,28 @@ export function frontierTier({ model = 'gpt-6.3-astra', effort = 'low', transpor
  * `fn` is a decision function, usually narrowed with fn.among(options).
  */
 export async function decided(tier, fn, args) {
-  if (tier.scored)
-    try {
-      const d = await tier.runtime.run(() => tier.runtime.decide(fn, ...args))
-      return { value: d.value, probabilities: d.probabilities }
-    } catch (error) {
-      if (!String(error?.message).startsWith('decision-model-required')) throw error
-      tier.scored = false
+  const token = tier?.telemetry?.begin('decide')
+  try {
+    if (tier.scored) {
+      try {
+        const d = await tier.runtime.run(() => tier.runtime.decide(fn, ...args))
+        tier?.telemetry?.end(token, {
+          ok: true,
+          kind: 'decision',
+          detail: { value: d.value, confidence: d.confidence ?? null, scored: true },
+        })
+        return { value: d.value, probabilities: d.probabilities }
+      } catch (error) {
+        const msg = String(error?.message || '')
+        if (!msg.startsWith('decision-model-required') && !msg.includes('decision-unsupported')) throw error
+        tier.scored = false
+      }
     }
-  return { value: await tier.runtime.run(() => fn(...args)), probabilities: null }
+    const value = await tier.runtime.run(() => fn(...args))
+    tier?.telemetry?.end(token, { ok: true, kind: 'decision', detail: { value, scored: false } })
+    return { value, probabilities: null }
+  } catch (error) {
+    tier?.telemetry?.end(token, { ok: false, kind: 'decision', error: error?.message || String(error) })
+    throw error
+  }
 }

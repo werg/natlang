@@ -1,0 +1,10 @@
+{
+  "name": "natlang-arcade",
+  "private": true,
+  "type": "module",
+  "description": "Unified launcher and live Tinker telemetry portal for the NatLang agentic game showcase.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

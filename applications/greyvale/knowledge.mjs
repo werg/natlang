@@ -12,9 +12,18 @@ const digest = createHash('sha256')
 if (!readFileSync(join(project, 'knowledge.ts'), 'utf8').split('\n')[0].includes(digest))
   throw Error('Recompile the changed Greyvale lore with compile-lore.py.')
 
+function resolvePython() {
+  if (process.env.NATLANG_PYTHON) return process.env.NATLANG_PYTHON
+  for (const rel of ['../../.venv-neuralese/bin/python', '../../.venv/bin/python']) {
+    const candidate = join(import.meta.dirname, rel)
+    if (existsSync(candidate)) return candidate
+  }
+  return 'python3'
+}
+
 let service
 function open() {
-  const python = process.env.NATLANG_PYTHON || 'python3'
+  const python = resolvePython()
   const source = join(import.meta.dirname, '../../training/neuralese')
   const child = spawn(python, [join(import.meta.dirname, 'compile-lore.py'), '--serve'], {
     env: {

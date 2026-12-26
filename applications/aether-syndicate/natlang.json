@@ -1,0 +1,8 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "aether-syndicate",
+  "version": "0.1.0",
+  "description": "Aether Syndicate: Living Clockwork Metropolis — living steampunk urban economy and programmable guild intrigue powered by NatLang and Tinker API.",
+  "include": ["mind/*.nl", "mind/*.ts", "package.json"],
+  "targets": { "main": { "entry": "mind/doctrine_forge.nl" } }
+}

@@ -11,6 +11,16 @@ import { scene, observeAll, log } from './world.mjs'
 import { readerFor, rememberFact } from './memory.mjs'
 import { revise } from './cognition.mjs'
 import { inquiry, answered, workshopScene, workshopDeed } from './life.mjs'
+import {
+  queryEpistemic,
+  credibilityOf,
+  detectContradictions,
+  corroborateClaim,
+  assertBelief,
+  publishEdition,
+  activeContracts,
+  verifyContract,
+} from './epistemic.mjs'
 import { present } from './public/paths.mjs'
 
 import { attach } from './lives.mjs'
@@ -23,6 +33,14 @@ const PERSON = {
   remember: 'sync',
   believe: 'sync',
   remind: 'sync',
+  __epistemicQuery: 'sync',
+  __epistemicCredibility: 'sync',
+  __epistemicContradictions: 'sync',
+  __epistemicCorroborate: 'sync',
+  __epistemicAssertBelief: 'sync',
+  __epistemicPublishEdition: 'sync',
+  __contractsActive: 'sync',
+  __contractsVerify: 'sync',
   ...Object.fromEntries(
     ['say', 'command', '__tell', 'travelTo', 'follow', 'circuit', 'stop', 'approach', 'rest', 'drill', 'load', 'recruit', 'claim', 'give', 'write', 'bind', 'wait', '__fixture', '__item'].map((m) => [m, 'async']),
   ),
@@ -133,6 +151,22 @@ export function createLife(s, { think = null, log: say = () => {}, onAct = null 
       case 'believe':
         revise(s, o, { topic: args[0], claim: args[1], confidence: args[2], reason: args[3] })
         return null
+      case '__epistemicQuery':
+        return queryEpistemic(s, o, args[0] ?? {})
+      case '__epistemicCredibility':
+        return credibilityOf(s, o, args[0])
+      case '__epistemicContradictions':
+        return detectContradictions(s, o)
+      case '__epistemicCorroborate':
+        return corroborateClaim(s, o, args[0])
+      case '__epistemicAssertBelief':
+        return assertBelief(s, o, args[0], args[1], args[2], args[3])
+      case '__epistemicPublishEdition':
+        return publishEdition(s, o, args[0], args[1], args[2] ?? {})
+      case '__contractsActive':
+        return activeContracts(s, o, args[0] ?? {})
+      case '__contractsVerify':
+        return verifyContract(s, o, args[0])
       case 'remind': {
         const [seconds, text] = args
         if (!Number.isFinite(seconds) || seconds <= 0 || typeof text !== 'string') throw Error('Remind in a positive number of seconds, with words.')

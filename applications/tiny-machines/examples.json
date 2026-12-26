@@ -1,13 +1,13 @@
 [
   {
-    "name": "Closing island needs both seats",
+    "name": "Closing island needs Roo's full two-seat lift",
     "function": "mind/dispatch.nl",
     "inputs": {
       "pilot": "Roo",
-      "radio": "You have first pick.",
+      "radio": "You have first pick. Pine Peak is closing on this flight.",
       "sites": [
-        { "name": "Pine Peak", "free": 2, "load": 2, "flights": 1 },
-        { "name": "Honey Hill", "free": 2, "load": 2, "flights": 3 }
+        { "name": "Pine Peak", "free": 2, "load": 2, "flights": 1, "vip": false, "gust": false, "lightning": false },
+        { "name": "Honey Hill", "free": 2, "load": 2, "flights": 3, "vip": true, "gust": false, "lightning": false }
       ]
     },
     "expected": "Pine Peak"

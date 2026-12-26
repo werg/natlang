@@ -49,3 +49,16 @@ export type Proposal = {
   handlers?: Handler[]
   workshop?: string
 }
+/** Marshal Vey's hourly adaptive counter-order and credibility-laundering disinformation move for Redhaven. */
+export type VeyDirective = {
+  assessment: string
+  orderTarget: 'thorn' | 'rose' | 'fox' | 'ed' | 'hugh'
+  orderText: string
+  destination: 'keep' | 'watch' | 'mill' | 'west' | 'bridge' | 'east' | 'red' | 'ford'
+  propagandaSite: 'keep' | 'watch' | 'mill' | 'west' | 'bridge' | 'east' | 'red' | 'ford'
+  propagandaRumor: string
+  targetHouse: 'blue' | 'vale'
+  disinfoLieutenant?: 'thorn' | 'fox' | 'rose'
+  trueAnchor?: string
+  fabricatedClaim?: string
+}

@@ -12,7 +12,20 @@
   <body>
     <canvas id="view"></canvas>
     <div id="vignette"></div>
+    <svg id="cavern-frame" viewBox="0 0 1600 900" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="stal-grad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#050405" stop-opacity="0.96"/>
+          <stop offset="85%" stop-color="#110d0a" stop-opacity="0.72"/>
+          <stop offset="100%" stop-color="#2c1d13" stop-opacity="0.2"/>
+        </linearGradient>
+      </defs>
+      <path d="M0,0 L1600,0 L1600,72 L1560,34 L1528,96 L1492,28 L1460,64 L1418,18 L1365,42 L1315,12 L1245,26 L1160,8 L960,12 L790,6 L620,16 L430,10 L315,28 L250,14 L205,54 L162,24 L118,86 L74,36 L34,104 L0,62 Z" fill="url(#stal-grad)"/>
+      <path d="M0,0 L42,0 L26,145 L14,240 L22,360 L6,510 L0,640 Z" fill="#070506" opacity="0.65"/>
+      <path d="M1600,0 L1558,0 L1574,155 L1586,255 L1578,380 L1594,520 L1600,640 Z" fill="#070506" opacity="0.65"/>
+    </svg>
     <div id="labels"></div>
+    <div id="popups"></div>
 
     <!-- the HUD: clock, goal, goods, time controls -->
     <header id="hud" class="hidden">
@@ -38,15 +51,43 @@
         <button data-speed="2" title="Double speed (2)">2×</button>
         <button data-speed="4" title="Fast (3)">4×</button>
         <span class="sep"></span>
+        <button id="toggle-observatory" class="obs-pill" title="Toggle Logistics &amp; Live Coding Observatory (C)"></button>
+        <button id="tinker-pill" class="tinker-pill" title="Live Tinker Brain telemetry (I)"></button>
+        <button id="toggle-audio" class="icon-btn" title="Toggle procedural audio (V)"></button>
         <button id="open-orders" class="icon-btn" title="The hold's plan and standing orders (O)"></button>
         <button id="open-chronicle" class="icon-btn" title="Chronicle (L)"></button>
         <button id="open-help" class="icon-btn" title="Controls (?)"></button>
       </div>
     </header>
-    <div id="paused-tag" class="hidden">Paused <small>Space to resume</small></div>
-    <button id="tale" class="plate hidden">The tale is told · <b>Found a new hold</b></button>
+    <div id="center-rail">
+      <nav id="cam-bar" class="plate hidden" aria-label="Cinematic camera presets">
+        <button type="button" class="cam-btn" data-cam="hall" title="Fly to Great Hall (Shift+1)"></button>
+        <button type="button" class="cam-btn" data-cam="breach" title="Fly to Deep Breach (Shift+2)"></button>
+        <button type="button" class="cam-btn" data-cam="coder" title="Follow Active Live Coder (Shift+3)"></button>
+      </nav>
+      <div id="paused-tag" class="hidden">
+        <span class="pause-lbl">Paused <small>Space to resume</small></span>
+        <button type="button" id="pause-resume" class="pause-act primary" title="Resume simulation (Space)">Resume</button>
+        <button type="button" id="pause-showcase" class="pause-act showcase" title="Launch autonomous showcase with live coding ON">Watch Autonomous Hold</button>
+      </div>
+      <div id="event-banners">
+        <div id="siren-banner" class="event-pill siren hidden"></div>
+        <button id="merchant-banner" class="event-pill merchant hidden"></button>
+        <button id="dilemma-banner" class="event-pill dilemma hidden"></button>
+      </div>
+      <button id="tale" class="plate hidden">The tale is told · <b>Found a new hold</b></button>
+      <div id="toasts"></div>
+    </div>
 
-    <div id="toasts"></div>
+    <!-- toggleable Logistics & Live Coding Observatory strip -->
+    <section id="observatory-strip" class="plate hidden" aria-label="Logistics and Live Coding Observatory"></section>
+
+    <!-- tactical minimap -->
+    <div id="minimap-wrap" class="plate hidden" title="Tactical Minimap · click or drag to pan camera">
+      <div class="mini-head"><span>Cavern Map</span><span id="mini-alert"></span></div>
+      <canvas id="minimap" width="196" height="140"></canvas>
+    </div>
+
     <div id="hint" class="hidden"><div id="hint-text"></div><button id="hint-skip" title="Hide tips">Hide tips</button></div>
 
     <!-- bottom: the clan, the tools, the voice -->
@@ -76,10 +117,13 @@
     <!-- on demand -->
     <aside id="chronicle" class="panel drawer hidden"><h2>Chronicle</h2><button class="x" data-close="chronicle"></button><div id="chronicle-list"></div></aside>
     <aside id="orders" class="panel drawer hidden"></aside>
+    <aside id="tinker-drawer" class="panel drawer hidden"></aside>
     <aside id="help" class="panel hidden"></aside>
 
     <!-- moments: a callout that pauses the hold -->
     <div id="moment" class="hidden"><div class="panel"><div id="moment-body"></div><div id="moment-actions"></div></div></div>
+    <div id="dilemma-modal" class="modal-backdrop hidden"><div class="panel dilemma-card" id="dilemma-card"></div></div>
+    <div id="merchant-modal" class="modal-backdrop hidden"><div class="panel merchant-card" id="merchant-card"></div></div>
     <div id="dawn" class="hidden"></div>
 
     <!-- title and end -->
@@ -89,8 +133,8 @@
         <p class="lede">A hold under the mountain. Four dwarves. Twelve days.</p>
         <div class="goal-card">
           <div class="big"><span>400</span> wealth by the end of day 12</div>
-          <p>Mark rock to dig, raise workshops, and turn ore and gems into ingots and jewels.</p>
-          <p>Every dwarf lives by <b>habits they wrote themselves</b>, a few lines of code. <b>Speak</b> to them and they rewrite those habits to follow your word.</p>
+          <p>Mark rock to dig, unearth <b>Ancient Relics</b> (+60), brew <b>Mushroom Ale</b> in a Tavern, enchant <b>Runic Gear</b> (+55), barter with visiting <b>Caravans</b>, and face emergent <b>Underground Dilemmas</b>.</p>
+          <p>Every dwarf lives by <b>TypeScript habits authored &amp; evolved by Tinker</b>, verified against behavioral rehearsals before taking over.</p>
         </div>
         <div id="title-note"></div>
         <div id="title-actions"><div class="loading">Lighting the lanterns…</div></div>

@@ -1,0 +1,7 @@
+{
+  "archmage": "Prefer idle_meditate always. Avoid research_and_ritual and avoid expand_reliquaries.",
+  "wardwright": "Prefer passive conservation. Avoid dispel_threats and avoid ward_and_channel.",
+  "ritualist": "Avoid invoking rituals.",
+  "inquisitor": "Avoid scrying or censure votes.",
+  "default": "Prefer idle_meditate."
+}
