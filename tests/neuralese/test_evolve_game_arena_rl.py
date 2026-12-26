@@ -309,3 +309,112 @@ def test_rubric_mix_needs_base_pool_skips_base_pool_for_game_arena_only() -> Non
     assert trl._rubric_mix_needs_base_pool({"natlang_grpo": 0.5, "evolve_game_arena": 0.5}) is True
     assert trl._rubric_mix_needs_base_pool({}) is True
 
+
+def test_evolve_game_arena_verified_doctrine_not_zeroed_by_intermediate_truncation_or_soft_budget(tmp_path: Path) -> None:
+    """An intermediate length-hit or soft wall-clock turn-limit must not zero out a verified delegating doctrine."""
+    tasks = trl.load_game_arena_tasks(
+        [str(REPO / "domains/game-arenas/tasks/sanity.json")],
+        excluded=frozenset(),
+        allow_sanity=True,
+        seed=11,
+    )
+    task = tasks[0]
+
+    class _FakeProxyWithTrunc:
+        worker_endpoint = None
+
+        def configure_episode(self, ep_key: str, **kwargs):
+            return None
+
+        def get_sampling_client(self):
+            return None, "fake-inkling"
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f"http://127.0.0.1:18999/ep/{ep_key}"
+
+        def pop_episode_captures(self, ep_key: str):
+            # Sample 1 (better doctrine) hit an intermediate turn truncation; sample 0 (weaker) did not.
+            is_trunc = ep_key.endswith("evolve-s01")
+            return (
+                [{
+                    "prompt_ids": [1, 2, 3],
+                    "completion_ids": [4, 5],
+                    "sampling_logprobs": [-0.1, -0.2],
+                    "prompt_tokens": 3,
+                    "completion_tokens": 2,
+                    "truncated": is_trunc,
+                }],
+                [],
+            )
+
+    def _fake_run(cmd, **kwargs):
+        out_idx = cmd.index("--out") + 1
+        out_dir = Path(cmd[out_idx])
+        task_idx = cmd.index("--tasks") + 1
+        t_data = json.loads(Path(cmd[task_idx]).read_text(encoding="utf-8"))[0]
+        vcmd = t_data["verifierCommand"]
+        rep_path = Path(vcmd[vcmd.index("--report-file") + 1])
+        cap_dir = Path(vcmd[vcmd.index("--capture-dir") + 1])
+        is_better = "evolve-s01" in str(out_dir)
+        rep = {
+            "ok": False,
+            "reward": 0.43 if is_better else 0.16,
+            "worldId": t_data["metadata"]["worldId"],
+            "family": t_data["metadata"]["family"],
+            "factionId": t_data["metadata"]["factionId"],
+            "hasTypeOrJsonError": False,
+            "winRate": 0.0,
+            "avgCandidateScore": 470.0 if is_better else 340.0,
+            "avgBaselineScore": 340.0,
+            "improvementOverBaseline": 130.0 if is_better else 0.0,
+            "legalityRate": 0.9,
+            "totalDelegations": 120,
+            "totalRuntimeErrors": 0,
+        }
+        rep_path.parent.mkdir(parents=True, exist_ok=True)
+        rep_path.write_text(json.dumps(rep), encoding="utf-8")
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        src_ws = Path(task["sourceDir"])
+        (cap_dir / "doctrine.ts").write_text((src_ws / "doctrine.ts").read_text(encoding="utf-8"), encoding="utf-8")
+        (cap_dir / "worker_directives.json").write_text(
+            (src_ws / "worker_directives.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "executor_trajectories.jsonl").write_text(
+            json.dumps({
+                "taskId": task["id"],
+                "passed": False,
+                "reward": float(rep["reward"]),
+                "criticalFailure": False,
+                "verifierSummary": "Independent verifier failed (exit 1).",
+                "traceSummary": "Aborted due to timeout after 180s" if is_better else "completed",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"results": [{"taskId": task["id"], "initialPassed": False, "finalPassed": False, "finalScore": 0.0}]}),
+            stderr="",
+        )
+
+    _, episodes = trl.run_task_group(
+        task,
+        group_id="g-trunc-test",
+        group_size=2,
+        work_dir=tmp_path / "work",
+        proxy=_FakeProxyWithTrunc(),
+        step=1,
+        rubric_kind="evolve_game_arena",
+        evolve_domain_dropout=False,
+        hindsight_opsd_retry=False,
+        effort_delegation_conditioning="off",
+        game_arena_worker="sim",
+        game_arena_experimental_dir=tmp_path / "exp",
+        evolve_subprocess_fn=_fake_run,
+    )
+    by_key = {ep["episode_key"]: ep for ep in episodes}
+    assert by_key["evolve-s01"]["timed_out"] is False
+    assert by_key["evolve-s01"]["reward"] > by_key["evolve-s00"]["reward"] > 0.0
+
+

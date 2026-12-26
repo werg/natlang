@@ -7059,6 +7059,11 @@ def run_evolve_swe_group(
         #     must not erase the verified Task-2 repair credit.
         #   - If Task 1 FAILED (and no verified Task-2 repair occurred) and hit truncation, keep
         #     effective_trunc=True so truncated failures strictly score 0.0 (zero partial credit).
+        game_rep = game_reports_by_idx.get(sample_idx) or {}
+        game_elo = game_elo_by_ep.get(ep_key) or {'elo_before': 1200.0, 'elo_after': 1200.0, 'elo_delta': 0.0}
+        if is_game_arena and game_rep:
+            raw_passed = bool(game_rep.get('ok', raw_passed))
+            raw_reward = float(game_rep.get('reward', raw_reward) or 0.0)
         verified_t1_pass = bool(
             raw_passed
             and not critical_failure
@@ -7073,17 +7078,38 @@ def run_evolve_swe_group(
             and not critical_failure
             and not sanity_regressed
         )
-        effective_trunc = bool(any_trunc and not (verified_t1_pass or verified_t2_repair))
+        # For evolve_game_arena, an intermediate recovered length-hit or soft wall-clock turn-limit
+        # MUST NOT zero out a workspace that the independent match verifier actually type-checked
+        # and simulated cleanly with zero runtime errors and positive worker delegation — otherwise
+        # untouched fast baselines beat doctrines that spent real turns improving the code.
+        # Hard subprocess timeouts (proc_timed_out), type/JSON errors, simulation runtime errors,
+        # and zero-delegation doctrines still strictly score 0.0.
+        verified_game_arena = bool(
+            is_game_arena
+            and game_rep
+            and not proc_timed_out
+            and not critical_failure
+            and not bool(game_rep.get('hasTypeOrJsonError'))
+            and int(game_rep.get('totalRuntimeErrors') or 0) == 0
+            and int(game_rep.get('totalDelegations') or 0) > 0
+        )
+        effective_trunc = bool(any_trunc and not (verified_t1_pass or verified_t2_repair or verified_game_arena))
         effective_proc_timeout = bool(proc_timed_out and not verified_t1_pass)
         timed_out_ep = bool(
             effective_proc_timeout
             or effective_trunc
             or (exec_row is None and step_res is None)
-            or (not raw_passed and not verified_t2_repair and bool(re.search(r'aborted due to timeout|timed out|TimeoutError', trace_summary, re.I)))
+            or (
+                not raw_passed
+                and not verified_t2_repair
+                and not verified_game_arena
+                and bool(re.search(r'aborted due to timeout|timed out|TimeoutError', trace_summary, re.I))
+            )
         )
         high_turn_rot = bool(
             not raw_passed
             and not verified_t2_repair
+            and not verified_game_arena
             and not critical_failure
             and len(rec_turns) >= 20
         )
@@ -7094,11 +7120,6 @@ def run_evolve_swe_group(
                 else ('task_success' if raw_passed else ('high_turn_context_rot' if high_turn_rot else 'task_failure'))
             )
         )
-        game_rep = game_reports_by_idx.get(sample_idx) or {}
-        game_elo = game_elo_by_ep.get(ep_key) or {'elo_before': 1200.0, 'elo_after': 1200.0, 'elo_delta': 0.0}
-        if is_game_arena and game_rep:
-            raw_passed = bool(game_rep.get('ok', raw_passed))
-            raw_reward = float(game_rep.get('reward', raw_reward) or 0.0)
         scored_stub = {
             'outcome': outcome_label,
             'reward': {'quality': 1.0 if (raw_passed and not timed_out_ep and not critical_failure) else 0.0, 'graded': raw_reward},
