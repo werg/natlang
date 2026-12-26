@@ -2305,7 +2305,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     const effectiveConfig: ModelRunnerConfig = {
       ...config,
-      ...(config.maxTurns !== undefined ? { maxTurns: config.maxTurns } : !config.driver ? { maxTurns: 28 } : {}),
+      ...(config.maxTurns !== undefined ? { maxTurns: config.maxTurns } : !config.driver ? { maxTurns: 50 } : {}),
     };
     const acquired = await acquireRuntime(effectiveConfig, {
       programRoot: domainRoot,

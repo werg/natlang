@@ -412,7 +412,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     if (!Number.isInteger(bestOfN) || bestOfN < 1) {
       throw usageError(`--best-of-n must be a positive integer (received "${bestOfNStr}")`);
     }
-    const maxTurns = maxTurnsStr !== undefined ? Number(maxTurnsStr) : 28;
+    const maxTurns = maxTurnsStr !== undefined ? Number(maxTurnsStr) : 50;
     if (!Number.isInteger(maxTurns) || maxTurns < 1) {
       throw usageError(`--max-turns must be a positive integer (received "${maxTurnsStr}")`);
     }
@@ -568,7 +568,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(profile ? { profile } : {}),
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
-      maxTurns: Math.min(maxTurns, 28),
+      maxTurns: Math.min(maxTurns, 50),
       maxSeconds: Math.min(maxSeconds ?? 60, 60),
       // Sanity regression gating must be deterministic (greedy T=0) so stochastic RL exploration
       // temperature on the training executor does not falsely veto valid playbook evolutions.
