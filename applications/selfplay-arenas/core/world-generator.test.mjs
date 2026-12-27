@@ -1,6 +1,9 @@
 // Comprehensive test suite for the Generative Infinite World Mutator & Upgraded Swarm Delegation Harness.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { ENGINE_FAMILIES, ENGINE_BY_ID } from './registry.mjs'
 import {
   MUTATOR_CATALOG,
@@ -8,6 +11,7 @@ import {
   TWIST_IDS,
   enrichWorldWithTinker,
   generateNovelBatch,
+  materializeMutatedWorkspace,
   mutateWorldSpec,
 } from './world-generator.mjs'
 import {
@@ -430,4 +434,34 @@ test('exportMatchReplay produces compact JSON summary with actionable diagnostic
   const encoded = JSON.stringify(replay)
   assert.ok(encoded.length < 16000, `Replay should stay compact (<16KB), got ${encoded.length} bytes`)
   assert.deepEqual(JSON.parse(encoded), replay)
+})
+
+test('materializeMutatedWorkspace writes API_REFERENCE.md, types.d.ts, BRIEF.md, and starter codebase', () => {
+  const engine = ENGINE_BY_ID.get('rail-barons')
+  const mutated = mutateWorldSpec(engine.WORLDS[0], 4242, { intensity: 'medium', family: 'rail-barons' })
+  const dir = mkdtempSync(join(tmpdir(), 'arena-mut-ws-'))
+  try {
+    const out = materializeMutatedWorkspace(engine, mutated, dir)
+    assert.deepEqual(out.files, [
+      'BRIEF.md',
+      'API_REFERENCE.md',
+      'types.d.ts',
+      'doctrine.ts',
+      'worker_directives.json',
+      'strategy.md',
+    ])
+    for (const f of out.files) {
+      assert.ok(existsSync(join(dir, f)), `Missing materialized file ${f}`)
+    }
+    const apiMd = readFileSync(join(dir, 'API_REFERENCE.md'), 'utf8')
+    assert.ok(apiMd.includes('ctx.resources'))
+    assert.ok(apiMd.includes('ctx.lib.phase'))
+    assert.ok(apiMd.includes('--inspect-obs'))
+    assert.ok(!/QuickJS/i.test(apiMd))
+    const dts = readFileSync(join(dir, 'types.d.ts'), 'utf8')
+    assert.match(dts, /\btype ActionType\s*=/)
+    assert.match(dts, /\binterface FactionCtx\b/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

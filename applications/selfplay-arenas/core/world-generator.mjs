@@ -2,9 +2,14 @@
 // Procedurally synthesizes novel, richly storied, mechanically valid mutated WorldSpecs
 // from any base world across any engine family so evolving Commander agents in `natlang evolve`
 // can never memorize fixed scenarios. Supports optional Tinker Fast (`readout: json`) lore enrichment.
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { loadVirtualNatlang } from '@natlang/node'
 import { tinkerFastTier } from '../../routines/tiers.mjs'
 import { hashString, makeRng } from './contract.mjs'
+import { introspectEngine, renderApiReferenceMarkdown, renderEngineContractDts } from './introspect-engine.mjs'
+
+export { introspectEngine, renderApiReferenceMarkdown, renderEngineContractDts }
 
 /**
  * Built-in mechanical & narrative mutator catalog.
@@ -129,6 +134,11 @@ const FAMILY_STYLES = {
   'maritime-archipelago': ['armada', 'privateer', 'merchant_prince', 'balanced'],
   'cyber-grid-wars': ['balanced', 'red_blitz', 'blue_zero_trust', 'red_stealth'],
   'civic-chronicle': ['balanced', 'populist', 'authoritarian', 'technocrat'],
+  'rail-barons': ['transcontinental', 'freight_cartel', 'express_monopoly', 'balanced'],
+  'arcane-conclave': ['leyline_architect', 'conclave_warden', 'rift_heretic', 'balanced'],
+  'orbital-megastructure': ['swarm_builder', 'belt_logistics', 'balanced', 'patent_shark'],
+  'nomad-steppe': ['balanced', 'iron_horde', 'silk_broker', 'winter_survivor'],
+  'bio-lab-crisis': ['balanced', 'vaccine_sprint', 'rapid_containment', 'stealth_strain'],
 }
 
 const TITLE_ADJECTIVES = [
@@ -240,6 +250,11 @@ function inferFamily(baseWorld, explicitFamily) {
   if (id.startsWith('mar-') || (baseWorld?.config && 'windShiftPeriod' in baseWorld.config)) return 'maritime-archipelago'
   if (id.startsWith('cyb-') || 'wormSpreadRate' in baseWorld) return 'cyber-grid-wars'
   if (id.startsWith('civ-') || 'wardCount' in baseWorld) return 'civic-chronicle'
+  if (id.startsWith('rail-')) return 'rail-barons'
+  if (id.startsWith('arc-')) return 'arcane-conclave'
+  if (id.startsWith('orb-')) return 'orbital-megastructure'
+  if (id.startsWith('stp-')) return 'nomad-steppe'
+  if (id.startsWith('bio-')) return 'bio-lab-crisis'
   return null
 }
 
@@ -248,6 +263,10 @@ function compatibleStylesForFaction(faction, baseWorld, family, availableStyles)
   if (family === 'cyber-grid-wars' || faction.side === 'blue' || faction.side === 'red') {
     if (faction.side === 'blue') return ['balanced', 'blue_zero_trust']
     if (faction.side === 'red') return ['red_blitz', 'red_stealth', 'balanced']
+  }
+  if (family === 'bio-lab-crisis' || faction.side === 'agency' || faction.side === 'pathogen') {
+    if (faction.side === 'pathogen') return ['stealth_strain', 'balanced']
+    if (faction.side === 'agency') return ['balanced', 'vaccine_sprint', 'rapid_containment']
   }
   if (family === 'dungeon-lords' || faction.role === 'overlord' || faction.role === 'guild') {
     if (faction.role === 'overlord') return ['overlord_attrition', 'balanced']
@@ -1173,5 +1192,85 @@ export async function enrichWorldWithTinker(worldSpec, tier = null, { timeoutMs 
     return enriched
   } finally {
     if (ownedTier) await ownedTier.close?.()
+  }
+}
+
+/**
+ * Materialize a complete starter workspace (including `API_REFERENCE.md`, `BRIEF.md`,
+ * `doctrine.ts`, `worker_directives.json`, and `strategy.md`) for any mutated WorldSpec.
+ */
+export function materializeMutatedWorkspace(
+  engine,
+  worldSpec,
+  workspaceDir,
+  {
+    factionId = null,
+    verifyScript = resolve(import.meta.dirname, 'verify-match.mjs'),
+    worldFile = null,
+    workerMode = 'sim',
+  } = {},
+) {
+  if (!engine || !worldSpec || !workspaceDir) {
+    throw new Error('materializeMutatedWorkspace requires engine, worldSpec, and workspaceDir.')
+  }
+  const targetFaction =
+    (factionId && worldSpec.factions.find((f) => f.id === factionId)) || worldSpec.factions[0]
+  const wsDir = resolve(workspaceDir)
+  mkdirSync(wsDir, { recursive: true })
+
+  const weakBase = engine.baselineCodebase(worldSpec, targetFaction.id, 'weak_baseline')
+  const verifyArgs = worldFile
+    ? `node ${verifyScript} --world ${worldSpec.id} --world-file ${resolve(worldFile)} --workspace . --worker ${workerMode}`
+    : `node ${verifyScript} --world ${worldSpec.id} --workspace . --worker ${workerMode}`
+  const inspectArgs = worldFile
+    ? `node ${verifyScript} --world ${worldSpec.id} --world-file ${resolve(worldFile)} --inspect-obs`
+    : `node ${verifyScript} --world ${worldSpec.id} --inspect-obs`
+
+  const brief = [
+    `# ${worldSpec.title} (${worldSpec.id})`,
+    '',
+    `- **Engine Family**: ${engine.FAMILY_META.title} (\`${engine.FAMILY_ID}\` · ${engine.FAMILY_META.genre})`,
+    `- **Your Faction**: **${targetFaction.name}** (\`${targetFaction.id}\`) — *${targetFaction.personality}*`,
+    `- **Rivals**: ${worldSpec.factions
+      .filter((f) => f.id !== targetFaction.id)
+      .map((f) => `${f.name} (${f.style || 'balanced'}: ${f.personality})`)
+      .join('; ')}`,
+    `- **Objective**: ${worldSpec.objective}`,
+    `- **Match Length**: ${worldSpec.maxTicks} ticks`,
+    `- **Specialist Worker Roles**: ${(engine.FAMILY_META.roles || []).join(', ')}`,
+    '',
+    '## World Lore',
+    worldSpec.story,
+    '',
+    '## Your Task',
+    '1. Read `types.d.ts` and `API_REFERENCE.md` first for the strict per-engine TypeScript contract (`Resources`, `NodeInfo`, `UnitInfo`, `ExtraState`, `WorkerRole`, `ActionType`, `ctx.lib`) and live tick-0 observation/action examples.',
+    '2. Edit `doctrine.ts` (executed per tick in NatLang\'s native TypeScript runtime, using `ctx.lib` helpers + `await ctx.delegate(...)`) and `worker_directives.json` (sharp `<360`-char conditional playbooks) so your faction beats `weak_baseline` and outperforms rivals.',
+    '3. Inspect `rejectionSummary`, `rivalAutopsy`, `regimeDiagnostics`, and `directiveDiagnostics` in the verifier output to eliminate illegal moves, counter winning rival phase mixes, and discover hidden world regimes.',
+    '',
+    'Verify or inspect tick-0 observation anytime:',
+    '```sh',
+    verifyArgs,
+    inspectArgs,
+    '```',
+  ].join('\n')
+
+  const apiRef = renderApiReferenceMarkdown(engine, worldSpec, {
+    factionId: targetFaction.id,
+    verifyScript,
+    worldFile: worldFile ? resolve(worldFile) : null,
+  })
+  const contractDts = renderEngineContractDts(engine, worldSpec, { factionId: targetFaction.id })
+
+  writeFileSync(join(wsDir, 'BRIEF.md'), brief + '\n', 'utf8')
+  writeFileSync(join(wsDir, 'API_REFERENCE.md'), apiRef, 'utf8')
+  writeFileSync(join(wsDir, 'types.d.ts'), contractDts, 'utf8')
+  writeFileSync(join(wsDir, 'doctrine.ts'), weakBase.doctrine.trim() + '\n', 'utf8')
+  writeFileSync(join(wsDir, 'worker_directives.json'), JSON.stringify(weakBase.directives || {}, null, 2) + '\n', 'utf8')
+  writeFileSync(join(wsDir, 'strategy.md'), (weakBase.strategy || `# Strategy for ${worldSpec.title}\n`) + '\n', 'utf8')
+
+  return {
+    workspaceDir: wsDir,
+    factionId: targetFaction.id,
+    files: ['BRIEF.md', 'API_REFERENCE.md', 'types.d.ts', 'doctrine.ts', 'worker_directives.json', 'strategy.md'],
   }
 }

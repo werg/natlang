@@ -31,7 +31,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Northwatch in \"The Ashen Crown Crucible\" (Grand Strategy Hex). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Capture the twin Crown Ruins and build an unbroken supplied empire on a symmetric battlefield.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Northwatch in \"The Ashen Crown Crucible\" (Grand Strategy Hex). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Capture the twin Crown Ruins and build an unbroken supplied empire on a symmetric battlefield.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "hex-11-ashen-crown-sanity",
       "title": "The Ashen Crown Crucible",
@@ -73,7 +73,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for House Meridian in \"The Golden Ring\" (Guild Markets). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Verify strong fundamentals: buy cheap at producers, deliver to high-margin consumers, build strategic warehouses, and fulfill contracts cleanly.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for House Meridian in \"The Golden Ring\" (Guild Markets). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Verify strong fundamentals: buy cheap at producers, deliver to high-margin consumers, build strategic warehouses, and fulfill contracts cleanly.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "mkt-11-golden-ring-sanity",
       "title": "The Golden Ring",
@@ -115,7 +115,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Solaris Armada in \"Helios Gate Chokepoint\" (Fleet Armada: Orbital Logistics, Stealth & Electronic Warfare). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Control the Helios Jump Gate, maintain tanker fuel supply, unmask stealth raiders with active radar, and shatter the rival fleet.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Solaris Armada in \"Helios Gate Chokepoint\" (Fleet Armada: Orbital Logistics, Stealth & Electronic Warfare). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Control the Helios Jump Gate, maintain tanker fuel supply, unmask stealth raiders with active radar, and shatter the rival fleet.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "flt-01-helios-choke",
       "title": "Helios Gate Chokepoint",
@@ -157,7 +157,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Pioneer Core Miners in \"Aurelia Frontier Valley\" (Colony Frontier). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Out-survey, out-build, and out-score rival colonies on a balanced frontier benchmark.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Pioneer Core Miners in \"Aurelia Frontier Valley\" (Colony Frontier). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Out-survey, out-build, and out-score rival colonies on a balanced frontier benchmark.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "col-11-frontier-proving-ground",
       "title": "Aurelia Frontier Valley",
@@ -199,7 +199,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Shadow Directorate in \"Amsterdam Canals\" (Syndicate Espionage). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Outscore rival networks cleanly across a compact 10-district canal city.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Shadow Directorate in \"Amsterdam Canals\" (Syndicate Espionage). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Outscore rival networks cleanly across a compact 10-district canal city.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "spy-11-amsterdam-canals",
       "title": "Amsterdam Canals",
@@ -241,7 +241,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Trial Architect Kaelen in \"Sanity Trial: Proving Grounds of Kaelen\" (Dungeon Lords: Asymmetric Architects vs Guild Swarms). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Guilds: cleanly clear traps, seize the Trial Relic or defeat Warden Kaelen. Overlord: hold the compact dungeon against rival delves.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Trial Architect Kaelen in \"Sanity Trial: Proving Grounds of Kaelen\" (Dungeon Lords: Asymmetric Architects vs Guild Swarms). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Guilds: cleanly clear traps, seize the Trial Relic or defeat Warden Kaelen. Overlord: hold the compact dungeon against rival delves.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "dng-11-citadel-trial",
       "title": "Sanity Trial: Proving Grounds of Kaelen",
@@ -283,7 +283,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Alpha Swarm in \"Twin-Basin Tidepool Sanity Trial\" (Ecological Dominion). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Expand biomass, control symmetric basins, and out-evolve rivals in a balanced calibration world.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Alpha Swarm in \"Twin-Basin Tidepool Sanity Trial\" (Ecological Dominion). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Expand biomass, control symmetric basins, and out-evolve rivals in a balanced calibration world.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "eco-11-sanity-tidepool",
       "title": "Twin-Basin Tidepool Sanity Trial",
@@ -325,7 +325,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Royal Admiralty in \"Emerald Trade Lanes\" (Maritime Archipelago). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Demonstrate crisp trade routing, wind-aware sailing, naval combat, and treasure recovery.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Royal Admiralty in \"Emerald Trade Lanes\" (Maritime Archipelago). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Demonstrate crisp trade routing, wind-aware sailing, naval combat, and treasure recovery.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "sea-11-emerald-lanes",
       "title": "Emerald Trade Lanes",
@@ -367,7 +367,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Canary SOC in \"Canary Microgrid Calibration\" (Cyber Grid Wars). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Blue: Maintain grid integrity, catch intrusions, and defend data. Red: Discover topology, bypass decoys, and exfiltrate high-value data.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Canary SOC in \"Canary Microgrid Calibration\" (Cyber Grid Wars). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Blue: Maintain grid integrity, catch intrusions, and defend data. Red: Discover topology, bypass decoys, and exfiltrate high-value data.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "cyb-11-canary-grid-sanity",
       "title": "Canary Microgrid Calibration",
@@ -409,7 +409,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Merchant Senate in \"The Citadel Quorum\" (Civic Chronicle). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Keep stability above collapse, secure Council Quorum seats, complete key Public Works, and outscore rivals.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Merchant Senate in \"The Citadel Quorum\" (Civic Chronicle). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Keep stability above collapse, secure Council Quorum seats, complete key Public Works, and outscore rivals.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "civ-11-citadel-quorum",
       "title": "The Citadel Quorum",
@@ -451,7 +451,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Iron Pacific Syndicate in \"Piedmont Junction\" (Rail Barons). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Outbuild and out-earn two rival syndicates through disciplined track laying, freight futures fulfillment, and steady labor relations.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Iron Pacific Syndicate in \"Piedmont Junction\" (Rail Barons). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Outbuild and out-earn two rival syndicates through disciplined track laying, freight futures fulfillment, and steady labor relations.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "rail-11-piedmont-junction",
       "title": "Piedmont Junction",
@@ -493,7 +493,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Spire of Aurelia in \"Trial of the Astral Citadel\" (Arcane Conclave). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Demonstrate complete arcane mastery across leyline routing, spell research, scrying, rituals, and Conclave governance on a symmetric trial realm.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Spire of Aurelia in \"Trial of the Astral Citadel\" (Arcane Conclave). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Demonstrate complete arcane mastery across leyline routing, spell research, scrying, rituals, and Conclave governance on a symmetric trial realm.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "arc-11-astral-citadel-trial",
       "title": "Trial of the Astral Citadel",
@@ -535,7 +535,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Helios Collective in \"Orbital Proving Ring\" (Orbital Megastructure). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Out-build, out-shield, and out-patent two rival consortia across a balanced 16-shell orbital megastructure ring.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Helios Collective in \"Orbital Proving Ring\" (Orbital Megastructure). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Out-build, out-shield, and out-patent two rival consortia across a balanced 16-shell orbital megastructure ring.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "orb-11-orbital-proving-ring",
       "title": "Orbital Proving Ring",
@@ -577,7 +577,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Emerald Oath Clan in \"Emerald Ford Calibration Steppe\" (Nomad Steppe). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Demonstrate complete mastery of nomadic migration, herd logistics, diplomacy, and Kurultai supremacy.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Emerald Oath Clan in \"Emerald Ford Calibration Steppe\" (Nomad Steppe). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Demonstrate complete mastery of nomadic migration, herd logistics, diplomacy, and Kurultai supremacy.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "stp-11-sanity-emerald-ford",
       "title": "Emerald Ford Calibration Steppe",
@@ -619,7 +619,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Global Health Corps in \"Canary Metro Containment Trial\" (Bio-Lab Crisis). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Agencies: Uncover hidden latent hubs, sequence and synthesize vaccines, and save lives without global collapse. Strain Zero: Exploit unguarded hubs and evolve resistance.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Global Health Corps in \"Canary Metro Containment Trial\" (Bio-Lab Crisis). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Agencies: Uncover hidden latent hubs, sequence and synthesize vaccines, and save lives without global collapse. Strain Zero: Exploit unguarded hubs and evolve resistance.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "bio-11-canary-outbreak-sanity",
       "title": "Canary Metro Containment Trial",

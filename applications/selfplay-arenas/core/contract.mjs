@@ -11,8 +11,8 @@
 //   - baselineCodebase(worldSpec, factionId, style?): FactionCodebase
 //
 // Each FactionCodebase has:
-//   - doctrine.ts: TypeScript program running inside QuickJS sandbox with access to
-//       `ctx` (fog-of-war observation, private memory, squad state, mailbox) and
+//   - doctrine.ts: TypeScript program running inside a clean native VM realm with access to
+//       `ctx` (fog-of-war observation, private memory, squad state, mailbox, shared `ctx.lib`) and
 //       `ctx.delegate(role, question, options, evidence)` which directs a WEAKER worker model!
 //   - worker_directives.json: Role-specific natural-language rubrics / heuristics authored by
 //       the evolving Commander agent to make weaker tactical worker models play well!
@@ -110,6 +110,7 @@ interface FactionCtx {
   directives: Record<string, string>;
   extra: Record<string, any>;
   state: Record<string, any>;
+  lib?: Record<string, any>;
   act(type: string, params?: Record<string, any>): ActionProposal;
   send(toFactionId: string, text: string, kind?: string): ActionProposal;
   delegate(role: string, question: string, options: string[], evidence?: any): Promise<string>;

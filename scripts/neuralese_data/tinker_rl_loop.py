@@ -115,6 +115,11 @@ DEFAULT_EVOLVE_DOMAIN = 'domains/software-engineering'
 DEFAULT_GAME_ARENA_DOMAIN = 'domains/game-arenas'
 DEFAULT_GAME_ARENA_TRAIN_TASKS = 'domains/game-arenas/tasks/train.json'
 DEFAULT_GAME_ARENA_HOLDOUT_TASKS = 'domains/game-arenas/tasks/holdout.json'
+DEFAULT_GAME_ARENA_HOLDOUT_FAMILIES: tuple[str, ...] = (
+    'bio-lab-crisis',
+    'cyber-grid-wars',
+    'rail-barons',
+)
 DEFAULT_GAME_ARENA_SANITY_TASKS = 'domains/game-arenas/tasks/sanity.json'
 DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
 DEFAULT_EVOLVE_MAX_SECONDS = 240
@@ -2948,15 +2953,16 @@ def generate_mutated_game_arena_tasks(
     epoch: int = 0,
     seed: int = 42,
     excluded: frozenset[str] = frozenset(),
+    holdout_families: Sequence[str] = (),
     worker_mode: str = 'sim',
     intensity: str = 'medium',
     node_bin: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Synthesize fresh unseen mutated worlds across all 15 engine families via ``world-generator.mjs``.
+    """Synthesize fresh unseen mutated worlds across engine families via ``world-generator.mjs``.
 
     Strictly excludes any base world whose ``id``, ``game-arena:<id>``, or ``<family>:<id>`` is in
-    ``excluded`` (e.g. ``holdout.json``) or whose split is not ``train``, and materializes self-contained
-    workspaces + ``--world-file`` verifier specs under ``out_dir``.
+    ``excluded`` (e.g. ``holdout.json``), any engine in ``holdout_families``, or any non-``train``
+    world, and materializes self-contained workspaces with ``types.d.ts`` and ``API_REFERENCE.md``.
     """
     n_req = max(0, int(count))
     if n_req <= 0:
@@ -2966,14 +2972,15 @@ def generate_mutated_game_arena_tasks(
     node = str(node_bin or tgs.find_dev_node_bin())
     target_dir = Path(out_dir).resolve() / f'epoch-{int(epoch):04d}'
     target_dir.mkdir(parents=True, exist_ok=True)
+    held_fams = {str(f).strip() for f in (holdout_families or ()) if str(f).strip()}
     excl_file = target_dir / '_exclusions.json'
-    excl_file.write_text(json.dumps(sorted(excluded)), encoding='utf-8')
+    excl_file.write_text(json.dumps({'excluded': sorted(excluded), 'holdoutFamilies': sorted(held_fams)}), encoding='utf-8')
     verify_script = str((REPO / 'applications' / 'selfplay-arenas' / 'core' / 'verify-match.mjs').resolve())
     js_code = r"""
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ENGINE_FAMILIES } from './applications/selfplay-arenas/core/registry.mjs';
-import { generateNovelBatch } from './applications/selfplay-arenas/core/world-generator.mjs';
+import { generateNovelBatch, renderApiReferenceMarkdown, renderEngineContractDts } from './applications/selfplay-arenas/core/world-generator.mjs';
 
 const outDir = resolve(process.argv[1]);
 const count = Number(process.argv[2] || 15);
@@ -2981,9 +2988,11 @@ const seed = Number(process.argv[3] || 42);
 const intensity = process.argv[4] || 'medium';
 const workerMode = process.argv[5] || 'sim';
 const verifyScript = resolve(process.argv[6]);
-const excluded = new Set(JSON.parse(readFileSync(process.argv[7], 'utf8') || '[]'));
+const exclPayload = JSON.parse(readFileSync(process.argv[7], 'utf8') || '{}');
+const excluded = new Set(Array.isArray(exclPayload) ? exclPayload : (exclPayload.excluded || []));
+const holdoutFamilies = new Set(Array.isArray(exclPayload) ? [] : (exclPayload.holdoutFamilies || []));
 
-const filteredEngines = ENGINE_FAMILIES.map((engine) => ({
+const filteredEngines = ENGINE_FAMILIES.filter((engine) => !holdoutFamilies.has(engine.FAMILY_ID)).map((engine) => ({
   ...engine,
   WORLDS: (engine.WORLDS || []).filter((world) => {
     if ((world.split || 'train') !== 'train') return false;
@@ -3049,6 +3058,8 @@ for (const entry of batch) {
     '```',
   ].join('\n');
   writeFileSync(join(wsDir, 'BRIEF.md'), brief + '\n', 'utf8');
+  writeFileSync(join(wsDir, 'API_REFERENCE.md'), renderApiReferenceMarkdown(engine, world).trim() + '\n', 'utf8');
+  writeFileSync(join(wsDir, 'types.d.ts'), renderEngineContractDts(engine, world).trim() + '\n', 'utf8');
   writeFileSync(join(wsDir, 'doctrine.ts'), weakBase.doctrine.trim() + '\n', 'utf8');
   writeFileSync(join(wsDir, 'worker_directives.json'), JSON.stringify(weakBase.directives || {}, null, 2) + '\n', 'utf8');
   writeFileSync(join(wsDir, 'strategy.md'), (weakBase.strategy || `# Strategy for ${world.title}\n`) + '\n', 'utf8');
@@ -3117,6 +3128,7 @@ def load_game_arena_tasks(
     *,
     excluded: frozenset[str],
     holdout_path: str | os.PathLike[str] | None = None,
+    holdout_families: Sequence[str] = (),
     domain: str = DEFAULT_GAME_ARENA_DOMAIN,
     allow_sanity: bool = False,
     seed: int = 42,
@@ -3127,7 +3139,7 @@ def load_game_arena_tasks(
     worker_mode: str = 'sim',
     node_bin: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Load ``evolve_game_arena`` world tasks with fail-closed ``holdout.json`` & split isolation."""
+    """Load ``evolve_game_arena`` world tasks with fail-closed ``holdout.json``, unseen-family, & split isolation."""
     if not paths and not (mutate_worlds and int(mutated_per_epoch) > 0):
         return []
     holdout_excl = load_game_arena_holdout_exclusions(
@@ -3136,6 +3148,7 @@ def load_game_arena_tasks(
         require_holdout_file=True,
     )
     eff_excluded = frozenset(set(str(x) for x in excluded if x) | set(holdout_excl))
+    held_fams = {str(f).strip() for f in (holdout_families or ()) if str(f).strip()}
     allowed_splits = {'train', 'sanity'} if bool(allow_sanity) else {'train'}
 
     rows: list[dict[str, Any]] = []
@@ -3158,6 +3171,8 @@ def load_game_arena_tasks(
         seen_ids.add(tid)
 
         task_family = str(raw.get('taskFamily') or meta.get('family') or 'game-arenas').strip()
+        if held_fams and task_family in held_fams:
+            continue
         spec: dict[str, Any] = {
             k: v
             for k, v in raw.items()
@@ -3201,6 +3216,7 @@ def load_game_arena_tasks(
             epoch=int(epoch),
             seed=int(seed) + 17,
             excluded=eff_excluded,
+            holdout_families=sorted(held_fams),
             worker_mode=worker_mode,
             node_bin=node_bin,
         )
@@ -8559,6 +8575,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--game-arena-holdout', default=DEFAULT_GAME_ARENA_HOLDOUT_TASKS,
                    help=f'Fail-closed eval-only holdout world manifest excluded from evolve_game_arena RL '
                         f'(default {DEFAULT_GAME_ARENA_HOLDOUT_TASKS})')
+    p.add_argument('--game-arena-holdout-families', default=','.join(DEFAULT_GAME_ARENA_HOLDOUT_FAMILIES),
+                   help='Comma-separated entire unseen engine families excluded from evolve_game_arena RL '
+                        'for zero-shot unseen-game transfer eval (default: bio-lab-crisis,cyber-grid-wars,rail-barons; '
+                        'pass "none" or "" to opt out)')
     p.add_argument('--game-arena-worker', default='sim', choices=('sim', 'tinker'),
                    help='Subordinate tactical worker mode passed to verify-match.mjs (--worker sim|tinker; default sim)')
     p.add_argument('--game-arena-mutate-worlds', action=argparse.BooleanOptionalAction, default=False,
@@ -9246,11 +9266,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             require_holdout_file=True,
         )
         excluded = frozenset(set(excluded) | set(ga_holdout_excl))
+        raw_hf = str(getattr(args, 'game_arena_holdout_families', '') or '').strip()
+        ga_holdout_fams = (
+            []
+            if raw_hf.lower() in ('', 'none', 'off')
+            else [x.strip() for x in raw_hf.split(',') if x.strip()]
+        )
         ga_paths = args.game_arena_tasks or [str((REPO / DEFAULT_GAME_ARENA_TRAIN_TASKS).resolve())]
         game_arena_extra = load_game_arena_tasks(
             ga_paths,
             excluded=excluded,
             holdout_path=args.game_arena_holdout,
+            holdout_families=ga_holdout_fams,
             domain=DEFAULT_GAME_ARENA_DOMAIN,
             allow_sanity=bool(getattr(args, 'game_arena_allow_sanity', False)),
             seed=int(args.seed) + 11,

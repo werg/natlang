@@ -1,10 +1,14 @@
 #!/usr/bin/env node
-// Materializes starter faction workspaces and `natlang evolve` task suites (`all_120_worlds.json`,
-// `train.json`, `sanity.json`, `holdout.json`) for all 120+ competitive multi-agent complex world games!
+// Materializes starter faction workspaces (including `API_REFERENCE.md`) and `natlang evolve` task suites
+// (`all_worlds.json`, `train.json`, `sanity.json`, `holdout.json`, `generalization_train.json`,
+// `generalization_holdout.json`) for all 180+ competitive multi-agent complex world games!
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { allWorlds, ENGINE_FAMILIES } from './registry.mjs'
+import { renderApiReferenceMarkdown, renderEngineContractDts } from './introspect-engine.mjs'
+
+export { renderApiReferenceMarkdown, renderEngineContractDts }
 
 const ROOT = resolve(import.meta.dirname, '..')
 const REPO_ROOT = resolve(ROOT, '..', '..')
@@ -28,6 +32,28 @@ const FAMILY_PACKAGES = {
   'orbital-megastructure': ['spatial-grand-strategy', 'swarm-delegation'],
   'nomad-steppe': ['spatial-grand-strategy', 'swarm-delegation'],
   'bio-lab-crisis': ['asymmetric-coalition-politics', 'swarm-delegation'],
+}
+
+function selectDistinctTrainWorlds(trainWorlds, count = 3) {
+  if (trainWorlds.length <= count) return [...trainWorlds]
+  const indices = [0, Math.floor((trainWorlds.length - 1) / 2), trainWorlds.length - 1]
+  const picked = []
+  const seen = new Set()
+  for (const idx of indices) {
+    const w = trainWorlds[idx]
+    if (w && !seen.has(w.id)) {
+      seen.add(w.id)
+      picked.push(w)
+    }
+  }
+  for (const w of trainWorlds) {
+    if (picked.length >= count) break
+    if (!seen.has(w.id)) {
+      seen.add(w.id)
+      picked.push(w)
+    }
+  }
+  return picked.slice(0, count)
 }
 
 export function buildAllArenaTasks({ write = true } = {}) {
@@ -61,17 +87,27 @@ export function buildAllArenaTasks({ write = true } = {}) {
       world.story,
       '',
       '## Your Task',
-      'Edit `doctrine.ts` (TypeScript executed per tick in the sandbox) and `worker_directives.json` (concise standing instructions directing weaker tactical worker models via `await ctx.delegate(role, question, options, evidence)`) so your faction outperforms its rivals and beats `weak_baseline` across seeded matches.',
+      '1. Read `types.d.ts` and `API_REFERENCE.md` first — they define the strict per-engine TypeScript contract (`Resources`, `NodeInfo`, `UnitInfo`, `ExtraState`, `WorkerRole`, `ActionType`, `ctx.lib`) and exact live tick-0 observation & legal `ctx.act(...)` examples (no blind API guessing!).',
+      '2. Edit `doctrine.ts` (executed per tick in NatLang\'s native TypeScript runtime, strictly checked against `types.d.ts`, using `ctx.lib` helpers + `await ctx.delegate(...)`) and `worker_directives.json` (concise `<360`-char conditional playbooks directing weaker tactical worker models) so your faction outperforms rivals and beats `weak_baseline` across seeded matches.',
+      '3. Run the verifier and inspect `rejectionSummary`, `rivalAutopsy`, `regimeDiagnostics`, and `directiveDiagnostics` to eliminate illegal actions, counter winning rival phase mixes, and exploit hidden world regimes.',
       '',
-      'Verify anytime by running:',
+      'Verify or inspect live tick-0 state anytime by running:',
       '```sh',
       `node ${VERIFY_SCRIPT} --world ${world.id} --workspace .`,
+      `node ${VERIFY_SCRIPT} --world ${world.id} --inspect-obs`,
       '```',
     ].join('\n')
 
     if (write) {
+      const apiRef = renderApiReferenceMarkdown(engine, world, {
+        factionId: targetFaction.id,
+        verifyScript: VERIFY_SCRIPT,
+      })
+      const contractDts = renderEngineContractDts(engine, world, { factionId: targetFaction.id })
       mkdirSync(wsDir, { recursive: true })
       writeFileSync(join(wsDir, 'BRIEF.md'), brief + '\n')
+      writeFileSync(join(wsDir, 'API_REFERENCE.md'), apiRef)
+      writeFileSync(join(wsDir, 'types.d.ts'), contractDts)
       writeFileSync(join(wsDir, 'doctrine.ts'), weakBase.doctrine.trim() + '\n')
       writeFileSync(join(wsDir, 'worker_directives.json'), JSON.stringify(weakBase.directives || {}, null, 2) + '\n')
       writeFileSync(join(wsDir, 'strategy.md'), (weakBase.strategy || `# Strategy for ${world.title}\n`) + '\n')
@@ -90,7 +126,7 @@ export function buildAllArenaTasks({ write = true } = {}) {
       capabilities: ['diagnose-match-replay', 'evolve-faction-doctrine', 'direct-weak-worker-swarm', 'verify-doctrine-in-match'],
       sandbox: 'git',
       verifierCommand: ['node', VERIFY_SCRIPT, '--world', world.id, '--workspace', '.'],
-      prompt: `You are the Commander Architect for ${targetFaction.name} in "${world.title}" (${engine.FAMILY_META.title}). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: ${world.objective}. Re-run the verifier until ok=true.`,
+      prompt: `You are the Commander Architect for ${targetFaction.name} in "${world.title}" (${engine.FAMILY_META.title}). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: ${world.objective}. Re-run the verifier until ok=true.`,
       metadata: {
         worldId: world.id,
         title: world.title,
@@ -102,10 +138,98 @@ export function buildAllArenaTasks({ write = true } = {}) {
     })
   }
 
+  // Build Cross-World Generalization Suites (15 train + 15 holdout, 1 per engine family)
+  const generalizationTrain = []
+  const generalizationHoldout = []
+
+  for (const engine of ENGINE_FAMILIES) {
+    const family = engine.FAMILY_ID
+    const pkgs = FAMILY_PACKAGES[family] || ['swarm-delegation']
+    const famWorlds = engine.WORLDS || []
+    const trainWorlds = famWorlds.filter((w) => (w.split || 'train') === 'train')
+    const holdoutWorlds = famWorlds.filter((w) => w.split === 'holdout')
+
+    // 1. Generalization Train: single doctrine+directives tested across 3 distinct train worlds
+    const selectedTrain = selectDistinctTrainWorlds(trainWorlds, 3)
+    if (selectedTrain.length > 0) {
+      const primary = selectedTrain[0]
+      const targetFaction = primary.factions[0]
+      const worldIds = selectedTrain.map((w) => w.id)
+      const wsDir = join(WORKSPACES_ROOT, primary.id)
+      generalizationTrain.push({
+        id: `game-arena:gen-train:${family}`,
+        domain: 'game-arenas',
+        taskFamily: family,
+        sourceGroup: `${family}:generalization-train`,
+        split: 'train',
+        sourceDir: wsDir,
+        packages: pkgs,
+        tags: [family, 'multi-agent', 'self-play', 'cross-world-generalization', 'weak-model-delegation'],
+        capabilities: [
+          'diagnose-match-replay',
+          'evolve-faction-doctrine',
+          'direct-weak-worker-swarm',
+          'verify-doctrine-in-match',
+          'cross-world-generalization',
+        ],
+        sandbox: 'git',
+        verifierCommand: ['node', VERIFY_SCRIPT, '--multi-world', worldIds.join(','), '--workspace', '.'],
+        prompt: `You are the Cross-World Commander Architect for the "${engine.FAMILY_META.title}" (${family}) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (${worldIds.join(', ')}) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.`,
+        metadata: {
+          mode: 'multi-world-generalization',
+          family,
+          worldIds,
+          primaryWorldId: primary.id,
+          factionId: targetFaction.id,
+        },
+      })
+    }
+
+    // 2. Generalization Holdout: strictly split="holdout" (eval-only!), holdout world + 2 deterministic mutated variants
+    const holdoutPrimary = holdoutWorlds[0]
+    if (holdoutPrimary) {
+      const targetFaction = holdoutPrimary.factions[0]
+      const holdoutVariants = [holdoutPrimary.id, `${holdoutPrimary.id}@mut:701`, `${holdoutPrimary.id}@mut:919`]
+      const wsDir = join(WORKSPACES_ROOT, holdoutPrimary.id)
+      generalizationHoldout.push({
+        id: `game-arena:gen-holdout:${family}`,
+        domain: 'game-arenas',
+        taskFamily: family,
+        sourceGroup: `${family}:generalization-holdout`,
+        split: 'holdout',
+        sourceDir: wsDir,
+        packages: pkgs,
+        tags: [family, 'multi-agent', 'self-play', 'cross-world-generalization', 'holdout', 'weak-model-delegation'],
+        capabilities: [
+          'diagnose-match-replay',
+          'evolve-faction-doctrine',
+          'direct-weak-worker-swarm',
+          'verify-doctrine-in-match',
+          'cross-world-generalization',
+        ],
+        sandbox: 'git',
+        verifierCommand: ['node', VERIFY_SCRIPT, '--multi-world', holdoutVariants.join(','), '--workspace', '.'],
+        prompt: `You are the Cross-World Holdout Commander Architect for the "${engine.FAMILY_META.title}" (${family}) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (${holdoutVariants.join(', ')}). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.`,
+        metadata: {
+          mode: 'multi-world-generalization-holdout',
+          family,
+          worldIds: holdoutVariants,
+          primaryWorldId: holdoutPrimary.id,
+          factionId: targetFaction.id,
+        },
+      })
+    }
+  }
+
   const bySplit = {
     train: tasks.filter((t) => t.split === 'train'),
     sanity: tasks.filter((t) => t.split === 'sanity'),
     holdout: tasks.filter((t) => t.split === 'holdout'),
+  }
+
+  const generalization = {
+    train: generalizationTrain,
+    holdout: generalizationHoldout,
   }
 
   if (write) {
@@ -113,6 +237,8 @@ export function buildAllArenaTasks({ write = true } = {}) {
     writeFileSync(join(TASKS_ROOT, 'train.json'), JSON.stringify(bySplit.train, null, 2) + '\n')
     writeFileSync(join(TASKS_ROOT, 'sanity.json'), JSON.stringify(bySplit.sanity, null, 2) + '\n')
     writeFileSync(join(TASKS_ROOT, 'holdout.json'), JSON.stringify(bySplit.holdout, null, 2) + '\n')
+    writeFileSync(join(TASKS_ROOT, 'generalization_train.json'), JSON.stringify(generalizationTrain, null, 2) + '\n')
+    writeFileSync(join(TASKS_ROOT, 'generalization_holdout.json'), JSON.stringify(generalizationHoldout, null, 2) + '\n')
     writeFileSync(
       join(TASKS_ROOT, 'manifest.json'),
       JSON.stringify(
@@ -130,6 +256,10 @@ export function buildAllArenaTasks({ write = true } = {}) {
             sanity: bySplit.sanity.length,
             holdout: bySplit.holdout.length,
           },
+          generalization: {
+            train: generalizationTrain.length,
+            holdout: generalizationHoldout.length,
+          },
         },
         null,
         2,
@@ -137,11 +267,11 @@ export function buildAllArenaTasks({ write = true } = {}) {
     )
   }
 
-  return { tasks, bySplit }
+  return { tasks, bySplit, generalization }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { tasks, bySplit } = buildAllArenaTasks({ write: true })
+  const { tasks, bySplit, generalization } = buildAllArenaTasks({ write: true })
   console.log(
     JSON.stringify(
       {
@@ -150,6 +280,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         train: bySplit.train.length,
         sanity: bySplit.sanity.length,
         holdout: bySplit.holdout.length,
+        generalizationTrain: generalization.train.length,
+        generalizationHoldout: generalization.holdout.length,
       },
       null,
       2,

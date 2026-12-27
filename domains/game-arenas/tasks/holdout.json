@@ -31,7 +31,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Solar Imperium in \"The Eclipse Imperium\" (Grand Strategy Hex). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Achieve continental hegemony over 36 ticks via twin relic control, maritime supply, intelligence, and timely betrayal.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Solar Imperium in \"The Eclipse Imperium\" (Grand Strategy Hex). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Achieve continental hegemony over 36 ticks via twin relic control, maritime supply, intelligence, and timely betrayal.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "hex-12-eclipse-imperium-holdout",
       "title": "The Eclipse Imperium",
@@ -73,7 +73,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Obsidian Charter Bank in \"The Obsidian League\" (Guild Markets). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Prove full-spectrum economic mastery on an unseen 12-city federation combining arbitrage, monopoly control, futures contracts, embargo warfare, and smuggling risk.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Obsidian Charter Bank in \"The Obsidian League\" (Guild Markets). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Prove full-spectrum economic mastery on an unseen 12-city federation combining arbitrage, monopoly control, futures contracts, embargo warfare, and smuggling risk.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "mkt-12-obsidian-league-holdout",
       "title": "The Obsidian League",
@@ -115,7 +115,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Imperium Grand Fleet in \"Obsidian Bastion\" (Fleet Armada: Orbital Logistics, Stealth & Electronic Warfare). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Master combined-arms orbital warfare—convoys, shipyards, stealth recon, jamming cones, carrier escorts, and coalition diplomacy—to claim Obsidian Bastion.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Imperium Grand Fleet in \"Obsidian Bastion\" (Fleet Armada: Orbital Logistics, Stealth & Electronic Warfare). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Master combined-arms orbital warfare—convoys, shipyards, stealth recon, jamming cones, carrier escorts, and coalition diplomacy—to claim Obsidian Bastion.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "flt-12-obsidian-bastion",
       "title": "Obsidian Bastion",
@@ -157,7 +157,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Umbral Drill Syndicate in \"Eclipse Singularity Vault\" (Colony Frontier). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Survive extreme eclipse cycles, adapt to asymmetric frontier resources, and secure the highest combined expedition rating.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Umbral Drill Syndicate in \"Eclipse Singularity Vault\" (Colony Frontier). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Survive extreme eclipse cycles, adapt to asymmetric frontier resources, and secure the highest combined expedition rating.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "col-12-eclipse-singularity-vault",
       "title": "Eclipse Singularity Vault",
@@ -199,7 +199,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Shadow Directorate in \"Venice Masquerade\" (Syndicate Espionage). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Master fog-of-war intelligence warfare in an unseen 15-district conclave—combining verified dossier extraction, dead-drop hijacks, informant networks, and counter-disinformation.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Shadow Directorate in \"Venice Masquerade\" (Syndicate Espionage). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Master fog-of-war intelligence warfare in an unseen 15-district conclave—combining verified dossier extraction, dead-drop hijacks, informant networks, and counter-disinformation.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "spy-12-venice-masquerade",
       "title": "Venice Masquerade",
@@ -241,7 +241,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Dread Architect Morvath in \"Holdout Finale: The Obsidian Nexus\" (Dungeon Lords: Asymmetric Architects vs Guild Swarms). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Guilds: master every dungeon discipline—scouting, disarming, shrine purification, relic extraction, sabotage, and cooperative boss slaying. Overlord: defend the Nexus against all three guilds.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Dread Architect Morvath in \"Holdout Finale: The Obsidian Nexus\" (Dungeon Lords: Asymmetric Architects vs Guild Swarms). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Guilds: master every dungeon discipline—scouting, disarming, shrine purification, relic extraction, sabotage, and cooperative boss slaying. Overlord: defend the Nexus against all three guilds.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "dng-12-obsidian-nexus",
       "title": "Holdout Finale: The Obsidian Nexus",
@@ -283,7 +283,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Shattered Hive in \"Shattered Biosphere Holdout\" (Ecological Dominion). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Generalize evolutionary adaptation, migration timing, symbiosis, and predation under extreme climate volatility.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Shattered Hive in \"Shattered Biosphere Holdout\" (Ecological Dominion). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Generalize evolutionary adaptation, migration timing, symbiosis, and predation under extreme climate volatility.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "eco-12-holdout-shattered-biosphere",
       "title": "Shattered Biosphere Holdout",
@@ -325,7 +325,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Royal Admiralty in \"The Sovereign Reach\" (Maritime Archipelago). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Achieve grand maritime hegemony across trade, fleet warfare, island politics, and treasure recovery.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Royal Admiralty in \"The Sovereign Reach\" (Maritime Archipelago). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Achieve grand maritime hegemony across trade, fleet warfare, island politics, and treasure recovery.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "sea-12-sovereign-reach",
       "title": "The Sovereign Reach",
@@ -367,7 +367,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Continental Threat SOC in \"Continental Blackstart Convergence\" (Cyber Grid Wars). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Blue Coalition: Prevent cascading continental blackout and data theft under tri-actor assault. Attackers: Dominate control, disruption, and exfiltration.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Continental Threat SOC in \"Continental Blackstart Convergence\" (Cyber Grid Wars). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Blue Coalition: Prevent cascading continental blackout and data theft under tri-actor assault. Attackers: Dominate control, disruption, and exfiltration.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "cyb-12-continental-blackstart-holdout",
       "title": "Continental Blackstart Convergence",
@@ -409,7 +409,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Merchant Senate in \"Eclipse of the Grand Republic\" (Civic Chronicle). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Steer the Grand Republic through multi-crisis peril and triumph in Assembly seats, coalitions, works, and agenda.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Merchant Senate in \"Eclipse of the Grand Republic\" (Civic Chronicle). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Steer the Grand Republic through multi-crisis peril and triumph in Assembly seats, coalitions, works, and agenda.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "civ-12-grand-republic-eclipse",
       "title": "Eclipse of the Grand Republic",
@@ -451,7 +451,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Iron Pacific Syndicate in \"Trans-Frontier Iron Road\" (Rail Barons). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Master unsurveyed mountain tunnels, volatile futures deadlines, labor unrest, and hostile track politics to claim the continental crown.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Iron Pacific Syndicate in \"Trans-Frontier Iron Road\" (Rail Barons). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Master unsurveyed mountain tunnels, volatile futures deadlines, labor unrest, and hostile track politics to claim the continental crown.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "rail-12-trans-frontier-iron-road",
       "title": "Trans-Frontier Iron Road",
@@ -493,7 +493,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Spire of Aurelia in \"Cataclysm of the Grand Conclave\" (Arcane Conclave). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Prevail in the Grand Convergence by uniting leyline engineering, deep 3-tier spell mastery, fog-of-war scrying, ritual timing, and Conclave statecraft.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Spire of Aurelia in \"Cataclysm of the Grand Conclave\" (Arcane Conclave). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Prevail in the Grand Convergence by uniting leyline engineering, deep 3-tier spell mastery, fog-of-war scrying, ritual timing, and Conclave statecraft.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "arc-12-cataclysm-of-the-conclave",
       "title": "Cataclysm of the Grand Conclave",
@@ -535,7 +535,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Helios Collective in \"Hyperion Dyson Crucible\" (Orbital Megastructure). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Prevail over four rival Orbital Consortia across 24 concentric shells while balancing megastructure shares, patents, CME defense, and Kessler containment.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Helios Collective in \"Hyperion Dyson Crucible\" (Orbital Megastructure). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Prevail over four rival Orbital Consortia across 24 concentric shells while balancing megastructure shares, patents, CME defense, and Kessler containment.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "orb-12-hyperion-dyson-crucible",
       "title": "Hyperion Dyson Crucible",
@@ -577,7 +577,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Eternal Sky Clan in \"Under the Eternal Blue Sky\" (Nomad Steppe). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Unite every nomadic discipline—ecology, horse logistics, feigned retreats, Blood Oaths, and Kurultai leadership—to claim the Eternal Banner.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Eternal Sky Clan in \"Under the Eternal Blue Sky\" (Nomad Steppe). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Unite every nomadic discipline—ecology, horse logistics, feigned retreats, Blood Oaths, and Kurultai leadership—to claim the Eternal Banner.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "stp-12-holdout-eternal-sky",
       "title": "Under the Eternal Blue Sky",
@@ -619,7 +619,7 @@
       "--workspace",
       "."
     ],
-    "prompt": "You are the Commander Architect for Global Health Corps in \"Global Nexus Pandemic Finale\" (Bio-Lab Crisis). Read BRIEF.md, doctrine.ts, and worker_directives.json. Run the match verifier to diagnose why the current weak baseline loses, then upgrade doctrine.ts and author sharp, concise worker_directives.json rubrics (<360 chars per role) so weaker worker specialists collaborate effectively to win the game objective: Agencies: Prevent Global Collapse across 24 hubs through coordinated detection, open genome relays, and massive vaccine airlifts while contesting top agency honors. Strain Zero: Collapse the global network.. Re-run the verifier until ok=true.",
+    "prompt": "You are the Commander Architect for Global Health Corps in \"Global Nexus Pandemic Finale\" (Bio-Lab Crisis). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Agencies: Prevent Global Collapse across 24 hubs through coordinated detection, open genome relays, and massive vaccine airlifts while contesting top agency honors. Strain Zero: Collapse the global network.. Re-run the verifier until ok=true.",
     "metadata": {
       "worldId": "bio-12-global-nexus-holdout",
       "title": "Global Nexus Pandemic Finale",

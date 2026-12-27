@@ -97,5 +97,9 @@
     "train": 150,
     "sanity": 15,
     "holdout": 15
+  },
+  "generalization": {
+    "train": 15,
+    "holdout": 15
   }
 }

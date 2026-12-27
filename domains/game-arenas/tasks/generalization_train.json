@@ -1,0 +1,707 @@
+[
+  {
+    "id": "game-arena:gen-train:grand-strategy-hex",
+    "domain": "game-arenas",
+    "taskFamily": "grand-strategy-hex",
+    "sourceGroup": "grand-strategy-hex:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/hex-01-iron-crown-heartland",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "grand-strategy-hex",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "hex-01-iron-crown-heartland,hex-05-crimson-steppe,hex-10-verdant-basin",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Grand Strategy Hex\" (grand-strategy-hex) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (hex-01-iron-crown-heartland, hex-05-crimson-steppe, hex-10-verdant-basin) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "grand-strategy-hex",
+      "worldIds": [
+        "hex-01-iron-crown-heartland",
+        "hex-05-crimson-steppe",
+        "hex-10-verdant-basin"
+      ],
+      "primaryWorldId": "hex-01-iron-crown-heartland",
+      "factionId": "aurelia"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:guild-markets",
+    "domain": "game-arenas",
+    "taskFamily": "guild-markets",
+    "sourceGroup": "guild-markets:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/mkt-01-silk-crescent",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "guild-markets",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "mkt-01-silk-crescent,mkt-05-monsoon-spice-run,mkt-10-frozen-passes",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Guild Markets\" (guild-markets) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (mkt-01-silk-crescent, mkt-05-monsoon-spice-run, mkt-10-frozen-passes) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "guild-markets",
+      "worldIds": [
+        "mkt-01-silk-crescent",
+        "mkt-05-monsoon-spice-run",
+        "mkt-10-frozen-passes"
+      ],
+      "primaryWorldId": "mkt-01-silk-crescent",
+      "factionId": "house_aurelia"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:fleet-armada",
+    "domain": "game-arenas",
+    "taskFamily": "fleet-armada",
+    "sourceGroup": "fleet-armada:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/flt-02-veil-of-carina",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "fleet-armada",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "flt-02-veil-of-carina,flt-06-drydock-siege,flt-11-deuterium-famine",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Fleet Armada: Orbital Logistics, Stealth & Electronic Warfare\" (fleet-armada) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (flt-02-veil-of-carina, flt-06-drydock-siege, flt-11-deuterium-famine) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "fleet-armada",
+      "worldIds": [
+        "flt-02-veil-of-carina",
+        "flt-06-drydock-siege",
+        "flt-11-deuterium-famine"
+      ],
+      "primaryWorldId": "flt-02-veil-of-carina",
+      "factionId": "auriga"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:colony-frontier",
+    "domain": "game-arenas",
+    "taskFamily": "colony-frontier",
+    "sourceGroup": "colony-frontier:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/col-01-kepler-ashfall",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "colony-frontier",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "col-01-kepler-ashfall,col-05-helios-dustbowl,col-10-stormspire-ridge",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Colony Frontier\" (colony-frontier) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (col-01-kepler-ashfall, col-05-helios-dustbowl, col-10-stormspire-ridge) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "colony-frontier",
+      "worldIds": [
+        "col-01-kepler-ashfall",
+        "col-05-helios-dustbowl",
+        "col-10-stormspire-ridge"
+      ],
+      "primaryWorldId": "col-01-kepler-ashfall",
+      "factionId": "iron_bore"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:syndicate-espionage",
+    "domain": "game-arenas",
+    "taskFamily": "syndicate-espionage",
+    "sourceGroup": "syndicate-espionage:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spy-01-vienna-fog",
+    "packages": [
+      "stealth-and-info-warfare",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "syndicate-espionage",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "spy-01-vienna-fog,spy-05-istanbul-bazaar,spy-10-zurich-summit",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Syndicate Espionage\" (syndicate-espionage) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (spy-01-vienna-fog, spy-05-istanbul-bazaar, spy-10-zurich-summit) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "syndicate-espionage",
+      "worldIds": [
+        "spy-01-vienna-fog",
+        "spy-05-istanbul-bazaar",
+        "spy-10-zurich-summit"
+      ],
+      "primaryWorldId": "spy-01-vienna-fog",
+      "factionId": "shadow_directorate"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:dungeon-lords",
+    "domain": "game-arenas",
+    "taskFamily": "dungeon-lords",
+    "sourceGroup": "dungeon-lords:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/dng-01-ironhold-crypt",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "dungeon-lords",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "dng-01-ironhold-crypt,dng-05-shadowveil-catacombs,dng-10-gilded-labyrinth",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Dungeon Lords: Asymmetric Architects vs Guild Swarms\" (dungeon-lords) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (dng-01-ironhold-crypt, dng-05-shadowveil-catacombs, dng-10-gilded-labyrinth) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "dungeon-lords",
+      "worldIds": [
+        "dng-01-ironhold-crypt",
+        "dng-05-shadowveil-catacombs",
+        "dng-10-gilded-labyrinth"
+      ],
+      "primaryWorldId": "dng-01-ironhold-crypt",
+      "factionId": "overlord_crypt"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:ecological-dominion",
+    "domain": "game-arenas",
+    "taskFamily": "ecological-dominion",
+    "sourceGroup": "ecological-dominion:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/eco-01-coral-atoll",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "ecological-dominion",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "eco-01-coral-atoll,eco-05-golden-savanna,eco-10-pangaea-crucible",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Ecological Dominion\" (ecological-dominion) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (eco-01-coral-atoll, eco-05-golden-savanna, eco-10-pangaea-crucible) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "ecological-dominion",
+      "worldIds": [
+        "eco-01-coral-atoll",
+        "eco-05-golden-savanna",
+        "eco-10-pangaea-crucible"
+      ],
+      "primaryWorldId": "eco-01-coral-atoll",
+      "factionId": "reef_colony"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:maritime-archipelago",
+    "domain": "game-arenas",
+    "taskFamily": "maritime-archipelago",
+    "sourceGroup": "maritime-archipelago:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/sea-01-spice-strait",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "maritime-archipelago",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "sea-01-spice-strait,sea-05-blockade-narrows,sea-10-sunken-armada",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Maritime Archipelago\" (maritime-archipelago) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (sea-01-spice-strait, sea-05-blockade-narrows, sea-10-sunken-armada) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "maritime-archipelago",
+      "worldIds": [
+        "sea-01-spice-strait",
+        "sea-05-blockade-narrows",
+        "sea-10-sunken-armada"
+      ],
+      "primaryWorldId": "sea-01-spice-strait",
+      "factionId": "admiralty"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:cyber-grid-wars",
+    "domain": "game-arenas",
+    "taskFamily": "cyber-grid-wars",
+    "sourceGroup": "cyber-grid-wars:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/cyb-01-metro-power-grid",
+    "packages": [
+      "stealth-and-info-warfare",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "cyber-grid-wars",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "cyb-01-metro-power-grid,cyb-05-honeypot-labyrinth,cyb-10-defense-contractor-mesh",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Cyber Grid Wars\" (cyber-grid-wars) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (cyb-01-metro-power-grid, cyb-05-honeypot-labyrinth, cyb-10-defense-contractor-mesh) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "cyber-grid-wars",
+      "worldIds": [
+        "cyb-01-metro-power-grid",
+        "cyb-05-honeypot-labyrinth",
+        "cyb-10-defense-contractor-mesh"
+      ],
+      "primaryWorldId": "cyb-01-metro-power-grid",
+      "factionId": "blue_soc"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:civic-chronicle",
+    "domain": "game-arenas",
+    "taskFamily": "civic-chronicle",
+    "sourceGroup": "civic-chronicle:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/civ-01-harbor-famine",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "civic-chronicle",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "civ-01-harbor-famine,civ-05-iron-ring-siege,civ-10-twin-crises-estuary",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Civic Chronicle\" (civic-chronicle) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (civ-01-harbor-famine, civ-05-iron-ring-siege, civ-10-twin-crises-estuary) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "civic-chronicle",
+      "worldIds": [
+        "civ-01-harbor-famine",
+        "civ-05-iron-ring-siege",
+        "civ-10-twin-crises-estuary"
+      ],
+      "primaryWorldId": "civ-01-harbor-famine",
+      "factionId": "merchant_senate"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:rail-barons",
+    "domain": "game-arenas",
+    "taskFamily": "rail-barons",
+    "sourceGroup": "rail-barons:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/rail-01-golden-spike",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "rail-barons",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "rail-01-golden-spike,rail-05-mississippi-bridge-wars,rail-10-continental-trust-war",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Rail Barons\" (rail-barons) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (rail-01-golden-spike, rail-05-mississippi-bridge-wars, rail-10-continental-trust-war) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "rail-barons",
+      "worldIds": [
+        "rail-01-golden-spike",
+        "rail-05-mississippi-bridge-wars",
+        "rail-10-continental-trust-war"
+      ],
+      "primaryWorldId": "rail-01-golden-spike",
+      "factionId": "iron_pacific"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:arcane-conclave",
+    "domain": "game-arenas",
+    "taskFamily": "arcane-conclave",
+    "sourceGroup": "arcane-conclave:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/arc-01-aether-confluence",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "arcane-conclave",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "arc-01-aether-confluence,arc-05-hall-of-mirrors,arc-10-mana-burn-crucible",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Arcane Conclave\" (arcane-conclave) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (arc-01-aether-confluence, arc-05-hall-of-mirrors, arc-10-mana-burn-crucible) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "arcane-conclave",
+      "worldIds": [
+        "arc-01-aether-confluence",
+        "arc-05-hall-of-mirrors",
+        "arc-10-mana-burn-crucible"
+      ],
+      "primaryWorldId": "arc-01-aether-confluence",
+      "factionId": "aurelia_spire"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:orbital-megastructure",
+    "domain": "game-arenas",
+    "taskFamily": "orbital-megastructure",
+    "sourceGroup": "orbital-megastructure:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orb-01-helios-crown",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "orbital-megastructure",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "orb-01-helios-crown,orb-05-trojan-tether-belt,orb-10-bipolar-dynamo",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Orbital Megastructure\" (orbital-megastructure) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (orb-01-helios-crown, orb-05-trojan-tether-belt, orb-10-bipolar-dynamo) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "orbital-megastructure",
+      "worldIds": [
+        "orb-01-helios-crown",
+        "orb-05-trojan-tether-belt",
+        "orb-10-bipolar-dynamo"
+      ],
+      "primaryWorldId": "orb-01-helios-crown",
+      "factionId": "helios_collective"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:nomad-steppe",
+    "domain": "game-arenas",
+    "taskFamily": "nomad-steppe",
+    "sourceGroup": "nomad-steppe:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/stp-01-orkhon-heartland",
+    "packages": [
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "nomad-steppe",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "stp-01-orkhon-heartland,stp-05-burkhan-sacred-kurultai,stp-10-crimson-caravan-road",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Nomad Steppe\" (nomad-steppe) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (stp-01-orkhon-heartland, stp-05-burkhan-sacred-kurultai, stp-10-crimson-caravan-road) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "nomad-steppe",
+      "worldIds": [
+        "stp-01-orkhon-heartland",
+        "stp-05-burkhan-sacred-kurultai",
+        "stp-10-crimson-caravan-road"
+      ],
+      "primaryWorldId": "stp-01-orkhon-heartland",
+      "factionId": "borjigin_clan"
+    }
+  },
+  {
+    "id": "game-arena:gen-train:bio-lab-crisis",
+    "domain": "game-arenas",
+    "taskFamily": "bio-lab-crisis",
+    "sourceGroup": "bio-lab-crisis:generalization-train",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bio-01-pacific-skybridge",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bio-lab-crisis",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "bio-01-pacific-skybridge,bio-05-megalopolis-triage,bio-10-border-fortress-panic",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Commander Architect for the \"Bio-Lab Crisis\" (bio-lab-crisis) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json must generalize cleanly across 3 distinct worlds (bio-01-pacific-skybridge, bio-05-megalopolis-triage, bio-10-border-fortress-panic) without hardcoding map IDs. Use ctx.lib shared helpers, conditional <360-char directives, and diagnose rejectionSummary, rivalAutopsy, and regimeDiagnostics from verify-match.mjs --multi-world until ok=true across all 3 worlds.",
+    "metadata": {
+      "mode": "multi-world-generalization",
+      "family": "bio-lab-crisis",
+      "worldIds": [
+        "bio-01-pacific-skybridge",
+        "bio-05-megalopolis-triage",
+        "bio-10-border-fortress-panic"
+      ],
+      "primaryWorldId": "bio-01-pacific-skybridge",
+      "factionId": "global_health"
+    }
+  }
+]

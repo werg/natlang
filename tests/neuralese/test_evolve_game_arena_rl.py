@@ -447,4 +447,26 @@ def test_game_arena_mutator_handles_large_exclusion_set_and_duplicate_anchor_elo
     assert (tmp_path / "league.json").is_file()
 
 
+def test_game_arena_holdout_families_exclude_unseen_engines_and_emit_typed_docs(tmp_path: Path) -> None:
+    held_fams = ("bio-lab-crisis", "cyber-grid-wars", "rail-barons")
+    loaded = trl.load_game_arena_tasks(
+        [str(REPO / "domains/game-arenas/tasks/train.json")],
+        excluded=frozenset(),
+        holdout_families=held_fams,
+        mutate_worlds=True,
+        mutated_per_epoch=4,
+        mutate_out_dir=tmp_path / "mut-hf",
+        seed=99,
+    )
+    assert loaded
+    fams = {r["family"] for r in loaded}
+    assert not (fams & set(held_fams)), f"holdout families leaked: {fams & set(held_fams)}"
+    mut_rows = [r for r in loaded if (r.get("metadata") or {}).get("mutated")]
+    assert len(mut_rows) == 4
+    ws = Path(mut_rows[0]["sourceDir"])
+    assert (ws / "API_REFERENCE.md").is_file()
+    assert (ws / "types.d.ts").is_file()
+
+
+
 
