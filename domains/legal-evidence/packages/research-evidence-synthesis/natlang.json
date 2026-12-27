@@ -6,7 +6,8 @@
   "include": [
     "SKILL.md",
     "evidenceIndex.ts",
-    "synthesizeCrossDocEvidence.nl"
+    "synthesizeCrossDocEvidence.nl",
+    "verdictBuilder.ts"
   ],
   "domainPackage": {
     "domain": "legal-evidence",
