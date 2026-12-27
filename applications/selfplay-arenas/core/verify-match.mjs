@@ -1108,6 +1108,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     reportFile,
     captureDir,
   })
-  console.log(JSON.stringify(result, null, 2))
+  console.log(JSON.stringify(compactForCliStdout(result, fullEvents), null, 2))
   process.exit(result.ok ? 0 : 1)
 }

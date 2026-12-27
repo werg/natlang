@@ -585,17 +585,22 @@ export function observeFaction(state, factionId) {
 
 export function applyFactionActions(state, factionId, actions) {
   const f = state.factions[factionId]
-  if (!f || !Array.isArray(actions)) return { applied: 0, rejected: actions?.length || 0, events: [] }
+  if (!f || !Array.isArray(actions)) return { applied: 0, rejected: actions?.length || 0, events: [], rejections: [] }
 
   let applied = 0
   let rejected = 0
   const events = []
+  const rejections = []
+  const reject = (reason) => {
+    rejected++
+    rejections.push(reason)
+  }
   let actionsUsed = 0
   const maxActionsPerTick = 4
 
   for (const act of actions) {
     if (!act || typeof act !== 'object' || typeof act.type !== 'string') {
-      rejected++
+      reject('invalid_action: missing type')
       continue
     }
     const type = act.type
@@ -604,7 +609,7 @@ export function applyFactionActions(state, factionId, actions) {
       const target = String(act.target || act.to || '')
       const text = String(act.message || '').trim().slice(0, 260)
       if (!text || (!state.factions[target] && target !== 'all') || target === factionId) {
-        rejected++
+        reject('message: need non-empty text and rival factionId or "all"')
         continue
       }
       const recipients = target === 'all' ? state.factionOrder.filter((id) => id !== factionId) : [target]
@@ -617,7 +622,7 @@ export function applyFactionActions(state, factionId, actions) {
     }
 
     if (actionsUsed >= maxActionsPerTick) {
-      rejected++
+      reject(`${type}: exceeded maxActionsPerTick (${maxActionsPerTick})`)
       continue
     }
 
@@ -626,14 +631,14 @@ export function applyFactionActions(state, factionId, actions) {
       const m = state.markets.find((x) => x.id === mid && !x.resolved)
       const qty = clamp(Math.round(Number(act.amount ?? 1)), 1, 8)
       if (!m || qty <= 0) {
-        rejected++
+        reject(`${type}: target must be an open marketId with amount >= 1`)
         continue
       }
       const side = type === 'buy_yes' ? 'YES' : 'NO'
       const priceBefore = round4(lmsrPriceYes(m.qYes, m.qNo, m.b))
       const cost = lmsrBuyCost(m.qYes, m.qNo, m.b, side, qty)
       if (f.cash < cost) {
-        rejected++
+        reject(`${type}: insufficient cash`)
         continue
       }
       f.cash = round4(f.cash - cost)
@@ -666,14 +671,14 @@ export function applyFactionActions(state, factionId, actions) {
       const m = state.markets.find((x) => x.id === mid && !x.resolved)
       const pos = m ? f.positions[m.id] : null
       if (!m || !pos) {
-        rejected++
+        reject('hedge_portfolio: target must be an open marketId')
         continue
       }
       const side = pos.yes >= pos.no ? 'YES' : 'NO'
       const held = side === 'YES' ? pos.yes : pos.no
       const qty = clamp(Math.round(Number(act.amount ?? Math.ceil(held / 2))), 1, held)
       if (held <= 0 || qty <= 0) {
-        rejected++
+        reject('hedge_portfolio: no held YES/NO shares on target market')
         continue
       }
       const priceBefore = round4(lmsrPriceYes(m.qYes, m.qNo, m.b))
@@ -705,8 +710,12 @@ export function applyFactionActions(state, factionId, actions) {
     if (type === 'buy_signal') {
       const fid = String(act.target || '')
       const fac = state.factors.find((x) => x.id === fid)
-      if (!fac || f.cash < state.signalCost) {
-        rejected++
+      if (!fac) {
+        reject('buy_signal: target must be a valid factorId')
+        continue
+      }
+      if (f.cash < state.signalCost) {
+        reject('buy_signal: insufficient cash for signalCost')
         continue
       }
       f.cash = round4(f.cash - state.signalCost)
@@ -729,7 +738,7 @@ export function applyFactionActions(state, factionId, actions) {
       const m = state.markets.find((x) => x.id === mid && !x.resolved)
       const prob = clamp(Number(act.amount ?? 0.5), 0.05, 0.95)
       if (!m || !Number.isFinite(prob)) {
-        rejected++
+        reject('submit_forecast: target must be open marketId with probability amount')
         continue
       }
       f.forecasts[m.id] = round4(prob)
@@ -739,10 +748,10 @@ export function applyFactionActions(state, factionId, actions) {
       continue
     }
 
-    rejected++
+    reject(`unknown_action:${type}`)
   }
 
-  return { applied, rejected, events }
+  return { applied, rejected, events, rejections }
 }
 
 export function stepWorld(state) {
