@@ -2966,10 +2966,11 @@ def generate_mutated_game_arena_tasks(
     node = str(node_bin or tgs.find_dev_node_bin())
     target_dir = Path(out_dir).resolve() / f'epoch-{int(epoch):04d}'
     target_dir.mkdir(parents=True, exist_ok=True)
-    excl_json = json.dumps(sorted(excluded))
+    excl_file = target_dir / '_exclusions.json'
+    excl_file.write_text(json.dumps(sorted(excluded)), encoding='utf-8')
     verify_script = str((REPO / 'applications' / 'selfplay-arenas' / 'core' / 'verify-match.mjs').resolve())
     js_code = r"""
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { ENGINE_FAMILIES } from './applications/selfplay-arenas/core/registry.mjs';
 import { generateNovelBatch } from './applications/selfplay-arenas/core/world-generator.mjs';
@@ -2980,7 +2981,7 @@ const seed = Number(process.argv[3] || 42);
 const intensity = process.argv[4] || 'medium';
 const workerMode = process.argv[5] || 'sim';
 const verifyScript = resolve(process.argv[6]);
-const excluded = new Set(JSON.parse(process.argv[7] || '[]'));
+const excluded = new Set(JSON.parse(readFileSync(process.argv[7], 'utf8') || '[]'));
 
 const filteredEngines = ENGINE_FAMILIES.map((engine) => ({
   ...engine,
@@ -3080,7 +3081,7 @@ for (const entry of batch) {
 process.stdout.write(JSON.stringify(specs));
 """
     proc = subprocess.run(
-        [node, '--input-type=module', '-e', js_code, str(target_dir), str(n_req), str(int(seed) + int(epoch) * 997), str(intensity), str(worker_mode), verify_script, excl_json],
+        [node, '--input-type=module', '-e', js_code, str(target_dir), str(n_req), str(int(seed) + int(epoch) * 997), str(intensity), str(worker_mode), verify_script, str(excl_file)],
         cwd=str(REPO),
         capture_output=True,
         text=True,
@@ -3327,7 +3328,8 @@ for (const seed of cfg.seeds) {
         slotToCompetitor[f.id] = `anchor:${cfg.family}:${anchorStyle}`;
       }
     }
-    const res = await runMatch(engine, world, { codebases, seed: Number(seed) + offset * 7, workerMode: cfg.workerMode });
+    // Use the exact same seed across all seat rotations so map/event randomness cancels symmetrically.
+    const res = await runMatch(engine, world, { codebases, seed: Number(seed), workerMode: cfg.workerMode });
     matchStandings.push(
       res.standings.map((row) => ({
         competitor_id: slotToCompetitor[row.factionId] || row.factionId,
@@ -3365,36 +3367,50 @@ process.stdout.write(JSON.stringify({ matches: matchStandings }));
         }
 
     # Initialize policy rating from shared persistent family Elo so every sample starts on equal footing.
+    # Evaluate every match in the group against frozen pre-group ratings (batch Elo update) so two
+    # identical doctrines ALWAYS receive the exact same elo_delta regardless of seat/evaluation order.
     policy_key = f'rl_policy:{family}'
     base_elo = float(competitors.get(policy_key, {}).get('elo', tgs.DEFAULT_ELO_RATING))
     pre_map: dict[str, float] = {cid: base_elo for cid, _ in valid_candidates}
-    cur_map: dict[str, float] = dict(pre_map)
+    delta_accum: dict[str, float] = {cid: 0.0 for cid, _ in valid_candidates}
+    anchor_delta_accum: dict[str, float] = {}
+    anchor_matches_accum: dict[str, int] = {}
     for st_rows in parsed.get('matches') or ():
         if not isinstance(st_rows, list) or len(st_rows) < 2:
             continue
         match_pre: dict[str, float] = {}
         standings_for_elo: list[dict[str, Any]] = []
+        seen_cids: dict[str, int] = {}
         for row in st_rows:
-            cid = str(row.get('competitor_id') or '')
-            if not cid:
+            base_cid = str(row.get('competitor_id') or '')
+            if not base_cid:
                 continue
-            r0 = cur_map.get(cid, float(competitors.get(cid, {}).get('elo', tgs.DEFAULT_ELO_RATING)))
+            occ = seen_cids.get(base_cid, 0)
+            seen_cids[base_cid] = occ + 1
+            cid = base_cid if occ == 0 else f'{base_cid}#{occ + 1}'
+            r0 = pre_map.get(base_cid, float(competitors.get(base_cid, {}).get('elo', tgs.DEFAULT_ELO_RATING)))
             match_pre[cid] = r0
             standings_for_elo.append({'factionId': cid, 'score': float(row.get('score') or 0.0)})
         if len(standings_for_elo) >= 2:
             post = tgs.compute_elo_update(match_pre, standings_for_elo, k_factor=tgs.DEFAULT_ELO_K_FACTOR)
             for cid, val in post.items():
-                cur_map[cid] = float(val)
-                if cid.startswith('anchor:'):
-                    competitors.setdefault(cid, {'elo': tgs.DEFAULT_ELO_RATING, 'matches': 0})
-                    competitors[cid]['elo'] = round(float(val), 2)
-                    competitors[cid]['matches'] = int(competitors[cid].get('matches', 0)) + 1
+                delta = float(val) - float(match_pre[cid])
+                if cid in delta_accum:
+                    delta_accum[cid] += delta
+                elif cid.startswith('anchor:') and '#' not in cid:
+                    anchor_delta_accum[cid] = anchor_delta_accum.get(cid, 0.0) + delta
+                    anchor_matches_accum[cid] = anchor_matches_accum.get(cid, 0) + 1
+
+    for cid, d_sum in anchor_delta_accum.items():
+        rec = competitors.setdefault(cid, {'elo': tgs.DEFAULT_ELO_RATING, 'matches': 0})
+        rec['elo'] = round(float(rec.get('elo', tgs.DEFAULT_ELO_RATING)) + float(d_sum), 2)
+        rec['matches'] = int(rec.get('matches', 0)) + int(anchor_matches_accum.get(cid, 0))
 
     out: dict[str, dict[str, float]] = {}
     post_vals: list[float] = []
     for cid, _ in valid_candidates:
         eb = round(pre_map[cid], 2)
-        ea = round(cur_map.get(cid, eb), 2)
+        ea = round(pre_map[cid] + delta_accum.get(cid, 0.0), 2)
         post_vals.append(ea)
         out[cid] = {'elo_before': eb, 'elo_after': ea, 'elo_delta': round(ea - eb, 2)}
 

@@ -418,3 +418,33 @@ def test_evolve_game_arena_verified_doctrine_not_zeroed_by_intermediate_truncati
     assert by_key["evolve-s01"]["reward"] > by_key["evolve-s00"]["reward"] > 0.0
 
 
+def test_game_arena_mutator_handles_large_exclusion_set_and_duplicate_anchor_elo(tmp_path: Path) -> None:
+    """Verify file-based exclusions avoid ARG_MAX overflow and peer Elo handles duplicate rival archetypes."""
+    # Large exclusion set (>20k synthetic IDs) would overflow Linux ARG_MAX if passed inline on argv.
+    huge_excl = trl.load_game_arena_holdout_exclusions() | frozenset(f"synthetic-excl-{i:06d}" for i in range(25000))
+    mutated = trl.generate_mutated_game_arena_tasks(
+        out_dir=tmp_path / "mut-huge",
+        excluded=huge_excl,
+        count=2,
+        seed=77,
+        epoch=1,
+    )
+    assert len(mutated) == 2
+
+    # mkt-12-obsidian-league-holdout has multiple rival factions sharing the 'arbitrage' archetype.
+    ws = REPO / "applications/selfplay-arenas/workspaces/mkt-12-obsidian-league-holdout"
+    elo_map = trl._run_game_arena_peer_elo_tournament(
+        world_id="mkt-12-obsidian-league-holdout",
+        family="guild-markets",
+        world_file=None,
+        faction_id="amber_syndicate",
+        valid_candidates=[("cand-a", ws), ("cand-b", ws)],
+        league_state_path=tmp_path / "league.json",
+        worker_mode="sim",
+    )
+    assert "cand-a" in elo_map and "cand-b" in elo_map
+    assert elo_map["cand-a"]["elo_delta"] == elo_map["cand-b"]["elo_delta"]
+    assert (tmp_path / "league.json").is_file()
+
+
+
