@@ -28,6 +28,7 @@ export const DEFAULT_SHARED_LIB_DIR = resolve(HERE, '../../../domains/game-arena
 // Optional sibling module providing strict per-engine TypeScript .d.ts contracts
 let buildEngineContractDtsFn = null
 let checkTypedDoctrineFn = null
+let normalizeDoctrineSourceFn = (src) => String(src ?? '')
 const ENGINE_TYPES_PATH = join(HERE, 'engine-types.mjs')
 if (existsSync(ENGINE_TYPES_PATH)) {
   try {
@@ -37,6 +38,9 @@ if (existsSync(ENGINE_TYPES_PATH)) {
     }
     if (typeof mod?.checkTypedDoctrine === 'function') {
       checkTypedDoctrineFn = mod.checkTypedDoctrine
+    }
+    if (typeof mod?.normalizeDoctrineSource === 'function') {
+      normalizeDoctrineSourceFn = mod.normalizeDoctrineSource
     }
   } catch {
     buildEngineContractDtsFn = null
@@ -484,9 +488,10 @@ const compiledDoctrineCache = new Map()
 const DOCTRINE_CACHE_MAX = 512
 
 function compileDoctrineScript(body) {
-  const hit = compiledDoctrineCache.get(body)
+  const normalized = normalizeDoctrineSourceFn(body)
+  const hit = compiledDoctrineCache.get(normalized)
   if (hit) return hit
-  const out = ts.transpileModule(`async function planTurn(ctx) {\n${body}\n}\nplanTurn`, {
+  const out = ts.transpileModule(`async function planTurn(ctx) {\n${normalized}\n}\nplanTurn`, {
     reportDiagnostics: true,
     compilerOptions: {
       target: ts.ScriptTarget.ES2022,
@@ -500,7 +505,7 @@ function compileDoctrineScript(body) {
   if (compiledDoctrineCache.size >= DOCTRINE_CACHE_MAX) {
     compiledDoctrineCache.delete(compiledDoctrineCache.keys().next().value)
   }
-  compiledDoctrineCache.set(body, script)
+  compiledDoctrineCache.set(normalized, script)
   return script
 }
 

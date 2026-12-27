@@ -1055,13 +1055,92 @@ function getCachedContractSourceFile(key, dts) {
  * @param {object} [opts] - Optional `{ limit }` diagnostic cap (default 10).
  * @returns {string[]} Empty array on success, or human-readable TypeScript diagnostic messages.
  */
+/**
+ * Normalize standard TypeScript module-style doctrines (`import type ... from './types'`,
+ * `export default [async] function (ctx) { ... }`, `export [async] function doctrine|planTurn|act(ctx)`)
+ * into a bare `planTurn(ctx)` body so BOTH bare function-body doctrines and standard ES/TS module
+ * idioms strictly type-check against `types.d.ts` and execute natively in `harness.mjs`.
+ */
+export function normalizeDoctrineSource(rawSource) {
+  const src = String(rawSource ?? '')
+  if (!/\b(?:import|export)\b/.test(src)) return src
+
+  const sf = ts.createSourceFile('/doctrine_norm.ts', src, ts.ScriptTarget.ES2022, true)
+  const edits = []
+  let hasDefaultExport = false
+  let namedEntry = null
+  const ENTRY_NAMES = new Set(['planTurn', 'doctrine', 'act', 'decide', 'runTurn', 'step'])
+
+  for (const stmt of sf.statements) {
+    // Strip `import type ...` or `import ... from './types'` (all contract types are ambient)
+    if (ts.isImportDeclaration(stmt)) {
+      const modText = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : ''
+      const isTypeOnly = Boolean(stmt.importClause?.isTypeOnly)
+      if (isTypeOnly || /^\.\/types(?:\.(?:d\.)?ts|js)?$/.test(modText)) {
+        edits.push({ start: stmt.getStart(sf), end: stmt.end, text: '' })
+        continue
+      }
+    }
+
+    // Handle `export default <expr>;` (ExportAssignment)
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      const start = stmt.getStart(sf)
+      const exprStart = stmt.expression.getStart(sf)
+      edits.push({ start, end: exprStart, text: 'const __nl_default_doctrine = ' })
+      hasDefaultExport = true
+      continue
+    }
+
+    // Handle `export default [async] function [name](...) { ... }` or `export [async] function name(...)`
+    const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined
+    if (mods && mods.length > 0) {
+      const expMod = mods.find((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+      const defMod = mods.find((m) => m.kind === ts.SyntaxKind.DefaultKeyword)
+      if (expMod && defMod) {
+        const start = expMod.getStart(sf)
+        const afterDef = defMod.end
+        edits.push({ start, end: afterDef, text: 'const __nl_default_doctrine =' })
+        hasDefaultExport = true
+      } else if (expMod) {
+        edits.push({ start: expMod.getStart(sf), end: expMod.end, text: '' })
+        if (ts.isFunctionDeclaration(stmt) && stmt.name && ENTRY_NAMES.has(stmt.name.text)) {
+          namedEntry = stmt.name.text
+        } else if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name) && ENTRY_NAMES.has(decl.name.text)) {
+              namedEntry = decl.name.text
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (edits.length === 0) return src
+  // Apply source edits in reverse offset order to preserve indices
+  edits.sort((a, b) => b.start - a.start)
+  let out = src
+  for (const e of edits) {
+    out = out.slice(0, e.start) + e.text + out.slice(e.end)
+  }
+
+  if (hasDefaultExport) {
+    return `${out}\nreturn await __nl_default_doctrine(ctx);\n`
+  }
+  if (namedEntry) {
+    return `${out}\nreturn await ${namedEntry}(ctx);\n`
+  }
+  return out
+}
+
 export function checkTypedDoctrine(doctrine, engine, worldSpec = null, { limit = 10 } = {}) {
   const key = cacheKeyFor(engine, worldSpec)
   const contractDts = buildEngineContractDts(engine, worldSpec)
   const contractSf = getCachedContractSourceFile(key, contractDts)
 
   const head = 'async function planTurn(ctx: FactionCtx): Promise<ActionProposal[] | ActionProposal | void> {\n'
-  const routineText = `${head}${String(doctrine ?? '')}\n}\nexport {}\n`
+  const normalizedBody = normalizeDoctrineSource(doctrine)
+  const routineText = `${head}${normalizedBody}\n}\nexport {}\n`
   const routineSf = ts.createSourceFile('/routine.ts', routineText, ts.ScriptTarget.ES2022, true)
 
   const host = {

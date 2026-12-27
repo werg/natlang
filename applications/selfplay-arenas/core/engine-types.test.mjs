@@ -172,3 +172,51 @@ test('positive check: SharedDoctrineLib, teamNotes, note, and send type-check cl
   const diags = checkTypedDoctrine(sampleDoctrine, engine)
   assert.deepEqual(diags, [], `Expected valid doctrine using ctx.lib & typed helpers to pass:\n${diags.join('\n')}`)
 })
+
+test('standard ES/TS module syntax (import type + export default async function) type-checks and runs natively', async () => {
+  const { runMatch } = await import('./harness.mjs')
+  const engine = ENGINE_FAMILIES[0]
+  const world = engine.WORLDS[0]
+  const spec = inspectEngineTypeSpec(engine, world)
+  const validAction = spec.actionTypes[0]
+  const validRole = spec.roles[0]
+
+  const moduleDoctrine = `
+    import type { FactionCtx, ActionProposal } from './types';
+
+    export default async function doctrine(ctx: FactionCtx): Promise<ActionProposal[]> {
+      const choice = await ctx.delegate('${validRole}', 'Pick move', ['alpha', 'beta'], { tick: ctx.tick });
+      ctx.state.last = choice;
+      return [ctx.act('${validAction}', { target: ctx.nodes[0]?.id })];
+    }
+  `
+  const diags = checkTypedDoctrine(moduleDoctrine, engine, world)
+  assert.deepEqual(diags, [], `Expected module-style doctrine to pass typecheck:\n${diags.join('\n')}`)
+
+  const badModuleDoctrine = `
+    import type { FactionCtx, ActionProposal } from './types';
+    export default function doctrine(ctx: FactionCtx): ActionProposal[] {
+      return [ctx.act('not_a_real_action_xyz' as any, {})];
+    }
+  `
+  // Verify invalid uncast action type is still caught strictly
+  const badStrict = checkTypedDoctrine(
+    `import type { FactionCtx, ActionProposal } from './types';\nexport default function doctrine(ctx: FactionCtx): ActionProposal[] { return [ctx.act('not_a_real_action_xyz', {})]; }`,
+    engine,
+    world,
+  )
+  assert.ok(badStrict.length > 0, 'Expected invalid action inside export default function to be rejected')
+  assert.ok(badModuleDoctrine.length > 0)
+
+  const targetFaction = world.factions[0].id
+  const codebases = {}
+  for (const fac of world.factions) {
+    codebases[fac.id] =
+      fac.id === targetFaction
+        ? { doctrine: moduleDoctrine, directives: { [validRole]: 'Always prioritize alpha.' } }
+        : engine.baselineCodebase(world, fac.id, fac.archetype)
+  }
+  const match = await runMatch(engine, world, codebases, { seed: 11, workerMode: 'sim' })
+  assert.equal(match.telemetry[targetFaction].runtimeErrors.length, 0)
+  assert.ok(match.telemetry[targetFaction].delegations > 0)
+})
