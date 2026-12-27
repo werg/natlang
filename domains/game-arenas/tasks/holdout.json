@@ -628,5 +628,215 @@
       "factionCount": 4,
       "maxTicks": 24
     }
+  },
+  {
+    "id": "game-arena:lab-12-azoth-conclave",
+    "domain": "game-arenas",
+    "taskFamily": "causal-alchemy-lab",
+    "sourceGroup": "causal-alchemy-lab:lab-12-azoth-conclave",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-12-azoth-conclave",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "causal-alchemy-lab",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "lab-12-azoth-conclave",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Hermetic Guild in \"Azoth Conclave\" (Causal Alchemy Lab). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Outperform rival institutes on held-out causal discovery, confounder isolation, and target synthesis.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "lab-12-azoth-conclave",
+      "title": "Azoth Conclave",
+      "family": "causal-alchemy-lab",
+      "factionId": "hermetic_guild",
+      "factionCount": 4,
+      "maxTicks": 30
+    }
+  },
+  {
+    "id": "game-arena:for-12-sovereign-clearing",
+    "domain": "game-arenas",
+    "taskFamily": "forensic-syndicate",
+    "sourceGroup": "forensic-syndicate:for-12-sovereign-clearing",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-12-sovereign-clearing",
+    "packages": [
+      "stealth-and-info-warfare",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "forensic-syndicate",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "for-12-sovereign-clearing",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Verdict Bureau in \"Sovereign Clearinghouse\" (Forensic Syndicate). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Crack the unseen crime graph via shortest-path alibi elimination and ledger forensics.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "for-12-sovereign-clearing",
+      "title": "Sovereign Clearinghouse",
+      "family": "forensic-syndicate",
+      "factionId": "verdict_bureau",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:orc-12-babel-exchange",
+    "domain": "game-arenas",
+    "taskFamily": "oracle-exchange",
+    "sourceGroup": "oracle-exchange:orc-12-babel-exchange",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-12-babel-exchange",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "oracle-exchange",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "orc-12-babel-exchange",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kelly Syndicate in \"Babel Exchange\" (Oracle Exchange). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Combine Bayesian factor inference, order-flow reading, and risk discipline on held-out markets.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "orc-12-babel-exchange",
+      "title": "Babel Exchange",
+      "family": "oracle-exchange",
+      "factionId": "kelly_syndicate",
+      "factionCount": 4,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:byz-12-obsidian-consensus",
+    "domain": "game-arenas",
+    "taskFamily": "byzantine-mesh",
+    "sourceGroup": "byzantine-mesh:byz-12-obsidian-consensus",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-12-obsidian-consensus",
+    "packages": [
+      "stealth-and-info-warfare",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "byzantine-mesh",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "byz-12-obsidian-consensus",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Quorum Vanguard in \"Obsidian Consensus\" (Byzantine Mesh). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Prove traitors cryptographically, maintain honest quorum connectivity, and lead clean epoch finality.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "byz-12-obsidian-consensus",
+      "title": "Obsidian Consensus",
+      "family": "byzantine-mesh",
+      "factionId": "quorum_vanguard",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:trt-12-sovereign-tribunal",
+    "domain": "game-arenas",
+    "taskFamily": "treaty-tribunal",
+    "sourceGroup": "treaty-tribunal:trt-12-sovereign-tribunal",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-12-sovereign-tribunal",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "treaty-tribunal",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "trt-12-sovereign-tribunal",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Concord Envoy in \"Sovereign Tribunal\" (Treaty Tribunal). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Lead the grand council via high-surplus coalition logrolling and airtight tribunal deterrence.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "trt-12-sovereign-tribunal",
+      "title": "Sovereign Tribunal",
+      "family": "treaty-tribunal",
+      "factionId": "concord_envoy",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
   }
 ]

@@ -92,7 +92,7 @@ def test_load_game_arena_tasks_fail_closed_holdout_and_sanity(tmp_path: Path) ->
     with pytest.raises(FileNotFoundError):
         trl.load_game_arena_holdout_exclusions(holdout_path=tmp_path / "missing_holdout.json")
 
-    # Train loads all 150 train worlds across all 15 families and excludes holdout + sanity.
+    # Train loads all 200 train worlds across all 20 families and excludes holdout + sanity.
     tasks = trl.load_game_arena_tasks(
         [train_path, holdout_path, sanity_path],
         excluded=frozenset(),
@@ -100,9 +100,9 @@ def test_load_game_arena_tasks_fail_closed_holdout_and_sanity(tmp_path: Path) ->
         allow_sanity=False,
         seed=7,
     )
-    assert len(tasks) == 150
+    assert len(tasks) == 200
     families = {t["family"] for t in tasks}
-    assert len(families) == 15
+    assert len(families) == 20
     assert all(t["rubric_kind"] == "evolve_game_arena" for t in tasks)
     assert all(t["id"] not in holdout_excl for t in tasks)
 
@@ -113,7 +113,7 @@ def test_load_game_arena_tasks_fail_closed_holdout_and_sanity(tmp_path: Path) ->
     forged_path.write_text(json.dumps(forged), encoding="utf-8")
     assert trl.load_game_arena_tasks([forged_path], excluded=frozenset(), holdout_path=holdout_path) == []
 
-    # Explicit allow_sanity=True loads all 15 sanity worlds (still excluding holdout).
+    # Explicit allow_sanity=True loads all 20 sanity worlds (still excluding holdout).
     sanity_tasks = trl.load_game_arena_tasks(
         [sanity_path, holdout_path],
         excluded=frozenset(),
@@ -121,7 +121,7 @@ def test_load_game_arena_tasks_fail_closed_holdout_and_sanity(tmp_path: Path) ->
         allow_sanity=True,
         seed=7,
     )
-    assert len(sanity_tasks) == 15
+    assert len(sanity_tasks) == 20
     assert all(t["original_split"] == "sanity" for t in sanity_tasks)
 
 
@@ -466,6 +466,44 @@ def test_game_arena_holdout_families_exclude_unseen_engines_and_emit_typed_docs(
     ws = Path(mut_rows[0]["sourceDir"])
     assert (ws / "API_REFERENCE.md").is_file()
     assert (ws / "types.d.ts").is_file()
+
+
+def test_game_arena_composed_engines_generate_and_verify_via_cli(tmp_path: Path) -> None:
+    """Verify 1,024-recipe composed engines materialize strictly typed workspaces and run verify-match.mjs end-to-end."""
+    rows = trl.generate_composed_game_arena_tasks(
+        tmp_path / "composed-out",
+        count=1,
+        epoch=0,
+        seed=123,
+        excluded=frozenset(),
+        worker_mode="sim",
+    )
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["rubric_kind"] == "evolve_game_arena"
+    assert (row.get("metadata") or {}).get("composed") is True
+    ws = Path(row["sourceDir"])
+    assert (ws / "world.json").is_file()
+    assert (ws / "types.d.ts").is_file()
+    assert (ws / "API_REFERENCE.md").is_file()
+    assert (ws / "doctrine.ts").is_file()
+
+    # Execute the materialized verifierCommand directly against the workspace
+    proc = subprocess.run(
+        row["evolve_spec"]["verifierCommand"],
+        cwd=str(ws),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    # Weak baseline fails min-reward threshold (rc != 0), yet emits valid compact JSON with zero runtime/type errors
+    payload = json.loads(proc.stdout)
+    assert payload["hasTypeOrJsonError"] is False
+    assert payload["totalRuntimeErrors"] == 0
+    assert payload["totalDelegations"] > 0
+    assert str(payload["family"]).startswith("comp-")
+    assert len(proc.stdout) < 12000
+
 
 
 

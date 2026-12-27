@@ -718,5 +718,245 @@
       "primaryWorldId": "bio-12-global-nexus-holdout",
       "factionId": "global_health"
     }
+  },
+  {
+    "id": "game-arena:gen-holdout:causal-alchemy-lab",
+    "domain": "game-arenas",
+    "taskFamily": "causal-alchemy-lab",
+    "sourceGroup": "causal-alchemy-lab:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-12-azoth-conclave",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "causal-alchemy-lab",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "lab-12-azoth-conclave,lab-12-azoth-conclave@mut:701,lab-12-azoth-conclave@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Causal Alchemy Lab\" (causal-alchemy-lab) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (lab-12-azoth-conclave, lab-12-azoth-conclave@mut:701, lab-12-azoth-conclave@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "causal-alchemy-lab",
+      "worldIds": [
+        "lab-12-azoth-conclave",
+        "lab-12-azoth-conclave@mut:701",
+        "lab-12-azoth-conclave@mut:919"
+      ],
+      "primaryWorldId": "lab-12-azoth-conclave",
+      "factionId": "hermetic_guild"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:forensic-syndicate",
+    "domain": "game-arenas",
+    "taskFamily": "forensic-syndicate",
+    "sourceGroup": "forensic-syndicate:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-12-sovereign-clearing",
+    "packages": [
+      "stealth-and-info-warfare",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "forensic-syndicate",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "for-12-sovereign-clearing,for-12-sovereign-clearing@mut:701,for-12-sovereign-clearing@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Forensic Syndicate\" (forensic-syndicate) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (for-12-sovereign-clearing, for-12-sovereign-clearing@mut:701, for-12-sovereign-clearing@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "forensic-syndicate",
+      "worldIds": [
+        "for-12-sovereign-clearing",
+        "for-12-sovereign-clearing@mut:701",
+        "for-12-sovereign-clearing@mut:919"
+      ],
+      "primaryWorldId": "for-12-sovereign-clearing",
+      "factionId": "verdict_bureau"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:oracle-exchange",
+    "domain": "game-arenas",
+    "taskFamily": "oracle-exchange",
+    "sourceGroup": "oracle-exchange:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-12-babel-exchange",
+    "packages": [
+      "market-and-colony-economy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "oracle-exchange",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "orc-12-babel-exchange,orc-12-babel-exchange@mut:701,orc-12-babel-exchange@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Oracle Exchange\" (oracle-exchange) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (orc-12-babel-exchange, orc-12-babel-exchange@mut:701, orc-12-babel-exchange@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "oracle-exchange",
+      "worldIds": [
+        "orc-12-babel-exchange",
+        "orc-12-babel-exchange@mut:701",
+        "orc-12-babel-exchange@mut:919"
+      ],
+      "primaryWorldId": "orc-12-babel-exchange",
+      "factionId": "kelly_syndicate"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:byzantine-mesh",
+    "domain": "game-arenas",
+    "taskFamily": "byzantine-mesh",
+    "sourceGroup": "byzantine-mesh:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-12-obsidian-consensus",
+    "packages": [
+      "stealth-and-info-warfare",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "byzantine-mesh",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "byz-12-obsidian-consensus,byz-12-obsidian-consensus@mut:701,byz-12-obsidian-consensus@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Byzantine Mesh\" (byzantine-mesh) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (byz-12-obsidian-consensus, byz-12-obsidian-consensus@mut:701, byz-12-obsidian-consensus@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "byzantine-mesh",
+      "worldIds": [
+        "byz-12-obsidian-consensus",
+        "byz-12-obsidian-consensus@mut:701",
+        "byz-12-obsidian-consensus@mut:919"
+      ],
+      "primaryWorldId": "byz-12-obsidian-consensus",
+      "factionId": "quorum_vanguard"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:treaty-tribunal",
+    "domain": "game-arenas",
+    "taskFamily": "treaty-tribunal",
+    "sourceGroup": "treaty-tribunal:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-12-sovereign-tribunal",
+    "packages": [
+      "asymmetric-coalition-politics",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "treaty-tribunal",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "trt-12-sovereign-tribunal,trt-12-sovereign-tribunal@mut:701,trt-12-sovereign-tribunal@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Treaty Tribunal\" (treaty-tribunal) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (trt-12-sovereign-tribunal, trt-12-sovereign-tribunal@mut:701, trt-12-sovereign-tribunal@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "treaty-tribunal",
+      "worldIds": [
+        "trt-12-sovereign-tribunal",
+        "trt-12-sovereign-tribunal@mut:701",
+        "trt-12-sovereign-tribunal@mut:919"
+      ],
+      "primaryWorldId": "trt-12-sovereign-tribunal",
+      "factionId": "concord_envoy"
+    }
   }
 ]

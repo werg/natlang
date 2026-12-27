@@ -32,6 +32,11 @@ const FAMILY_PACKAGES = {
   'orbital-megastructure': ['spatial-grand-strategy', 'swarm-delegation'],
   'nomad-steppe': ['spatial-grand-strategy', 'swarm-delegation'],
   'bio-lab-crisis': ['asymmetric-coalition-politics', 'swarm-delegation'],
+  'causal-alchemy-lab': ['market-and-colony-economy', 'swarm-delegation'],
+  'forensic-syndicate': ['stealth-and-info-warfare', 'swarm-delegation'],
+  'oracle-exchange': ['market-and-colony-economy', 'swarm-delegation'],
+  'byzantine-mesh': ['stealth-and-info-warfare', 'swarm-delegation'],
+  'treaty-tribunal': ['asymmetric-coalition-politics', 'swarm-delegation'],
 }
 
 function selectDistinctTrainWorlds(trainWorlds, count = 3) {

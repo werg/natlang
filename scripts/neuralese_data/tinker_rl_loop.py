@@ -119,6 +119,7 @@ DEFAULT_GAME_ARENA_HOLDOUT_FAMILIES: tuple[str, ...] = (
     'bio-lab-crisis',
     'cyber-grid-wars',
     'rail-barons',
+    'causal-alchemy-lab',
 )
 DEFAULT_GAME_ARENA_SANITY_TASKS = 'domains/game-arenas/tasks/sanity.json'
 DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
@@ -3026,6 +3027,11 @@ const FAMILY_PACKAGES = {
   'orbital-megastructure': ['spatial-grand-strategy', 'swarm-delegation'],
   'nomad-steppe': ['spatial-grand-strategy', 'swarm-delegation'],
   'bio-lab-crisis': ['asymmetric-coalition-politics', 'swarm-delegation'],
+  'causal-alchemy-lab': ['market-and-colony-economy', 'swarm-delegation'],
+  'forensic-syndicate': ['stealth-and-info-warfare', 'swarm-delegation'],
+  'oracle-exchange': ['market-and-colony-economy', 'swarm-delegation'],
+  'byzantine-mesh': ['stealth-and-info-warfare', 'swarm-delegation'],
+  'treaty-tribunal': ['asymmetric-coalition-politics', 'swarm-delegation'],
 };
 const specs = [];
 for (const entry of batch) {
@@ -3123,6 +3129,159 @@ process.stdout.write(JSON.stringify(specs));
     return rows
 
 
+def generate_composed_game_arena_tasks(
+    out_dir: str | os.PathLike[str],
+    *,
+    count: int = 4,
+    epoch: int = 0,
+    seed: int = 42,
+    excluded: frozenset[str] = frozenset(),
+    holdout_recipe_ids: Sequence[str] = (),
+    worker_mode: str = 'sim',
+    node_bin: str | None = None,
+) -> list[dict[str, Any]]:
+    """Synthesize fresh, anti-cheese-audited composed game engines via ``mechanic-composer.mjs``.
+
+    Reserves a deterministic 64-recipe holdout set (plus any explicit ``holdout_recipe_ids``)
+    so RL training can stream from up to 960 genuinely distinct 5-axis rulesets while keeping
+    64 unseen composed rulesets strictly eval-only.
+    """
+    import tinker_game_selfplay as tgs
+
+    n_engines = max(1, int(count))
+    epoch_dir = (Path(out_dir) / f'composed_epoch_{int(epoch):04d}_s{int(seed)}').resolve()
+    epoch_dir.mkdir(parents=True, exist_ok=True)
+    node_exec = str(node_bin or tgs.find_dev_node_bin())
+    verify_script = (REPO / 'applications/selfplay-arenas/core/verify-match.mjs').resolve()
+    excl_json = epoch_dir / 'composed_exclusions.json'
+    excl_json.write_text(
+        json.dumps(
+            {
+                'excluded': sorted(str(x) for x in excluded if x),
+                'holdoutRecipeIds': sorted(str(x) for x in holdout_recipe_ids if x),
+            },
+            sort_keys=True,
+        ),
+        encoding='utf-8',
+    )
+    js_driver = r"""
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { materializeComposedBatch, sampleNovelRecipes } from './applications/selfplay-arenas/core/mechanic-composer.mjs';
+
+const [, outDir, countStr, seedStr, workerMode, verifyScript, exclFile] = process.argv;
+const exclPayload = JSON.parse(readFileSync(exclFile, 'utf8'));
+const excluded = new Set(exclPayload.excluded || []);
+const explicitHoldoutRecipes = new Set(exclPayload.holdoutRecipeIds || []);
+// Deterministic 64-recipe eval-only holdout slice out of the 1,024-recipe space.
+const reservedHoldout = sampleNovelRecipes({ count: 64, seed: 99991 });
+for (const r of reservedHoldout) explicitHoldoutRecipes.add(r.recipeId);
+for (const tok of excluded) {
+  if (typeof tok === 'string' && tok.includes('|')) explicitHoldoutRecipes.add(tok);
+}
+
+const batch = await materializeComposedBatch({
+  count: Math.max(1, Number(countStr) || 4),
+  seed: Number(seedStr) || 42,
+  outDir: resolve(outDir),
+  excludeRecipeIds: [...explicitHoldoutRecipes],
+  worldsCount: 6,
+  maxWorkspacesPerEngine: 1,
+});
+
+const tasks = [];
+for (const eng of batch.engines) {
+  for (const ws of eng.workspaces) {
+    const worldJsonPath = join(ws.workspaceDir, 'world.json');
+    const world = JSON.parse(readFileSync(worldJsonPath, 'utf8'));
+    if (excluded.has(world.id) || excluded.has(`game-arena:${world.id}`) || explicitHoldoutRecipes.has(eng.recipeId)) {
+      continue;
+    }
+    const targetFaction = world.factions[0];
+    tasks.push({
+      id: `game-arena:${world.id}`,
+      domain: 'game-arenas',
+      taskFamily: eng.familyId,
+      sourceGroup: `game-arena:composed:${eng.recipeId}`,
+      split: 'train',
+      sandbox: 'git',
+      sourceDir: ws.workspaceDir,
+      prompt: [
+        `Evolve the faction doctrine and subordinate worker directives for the procedurally composed game world "${world.title}" (${world.id}, family=${eng.familyId}).`,
+        `Your faction is ${targetFaction.name} (${targetFaction.id}). Objective: ${world.objective}`,
+        'Inspect BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Upgrade doctrine.ts and worker_directives.json using ctx.state and await ctx.delegate(...), then run the verifier until ok=true with strong positive improvement over baseline.',
+      ].join('\n\n'),
+      verifierCommand: [
+        process.execPath,
+        verifyScript,
+        '--world-file',
+        worldJsonPath,
+        '--workspace',
+        '.',
+        '--faction',
+        targetFaction.id,
+        '--seeds',
+        '11,29',
+        '--worker',
+        workerMode,
+      ],
+      metadata: {
+        worldId: world.id,
+        recipeId: eng.recipeId,
+        family: eng.familyId,
+        factionId: targetFaction.id,
+        composed: true,
+        epochSeed: Number(seedStr) || 42,
+      },
+    });
+  }
+}
+process.stdout.write(JSON.stringify(tasks));
+"""
+    proc = subprocess.run(
+        [
+            node_exec,
+            '--input-type=module',
+            '-e',
+            js_driver,
+            str(epoch_dir),
+            str(n_engines),
+            str(int(seed) + int(epoch) * 131),
+            str(worker_mode or 'sim'),
+            str(verify_script),
+            str(excl_json),
+        ],
+        cwd=str(REPO),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f'Composed game-arena generation failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:800]}'
+        )
+    raw_list = json.loads(proc.stdout or '[]')
+    rows: list[dict[str, Any]] = []
+    for raw in raw_list:
+        meta = raw.get('metadata') if isinstance(raw.get('metadata'), Mapping) else {}
+        wid = str(meta.get('worldId') or '').strip()
+        rid = str(meta.get('recipeId') or '').strip()
+        tid = str(raw.get('id') or '').strip()
+        sg = str(raw.get('sourceGroup') or tid).strip()
+        if any(tok and tok in excluded for tok in (tid, sg, wid, rid)):
+            continue
+        rows.append({
+            **dict(raw),
+            'id': tid,
+            'rubric_kind': 'evolve_game_arena',
+            'family': str(raw.get('taskFamily') or 'game-arenas'),
+            'source_groups': sorted({sg, tid, *(x for x in (wid, rid) if x)}),
+            'evolve_spec': dict(raw),
+            'collection': 'experimental/game-selfplay-arenas',
+        })
+    return rows
+
+
 def load_game_arena_tasks(
     paths: Sequence[str | os.PathLike[str]] | None,
     *,
@@ -3135,12 +3294,15 @@ def load_game_arena_tasks(
     mutate_worlds: bool = False,
     mutated_per_epoch: int = 0,
     mutate_out_dir: str | os.PathLike[str] | None = None,
+    compose_engines: bool = False,
+    composed_per_epoch: int = 0,
+    compose_out_dir: str | os.PathLike[str] | None = None,
     epoch: int = 0,
     worker_mode: str = 'sim',
     node_bin: str | None = None,
 ) -> list[dict[str, Any]]:
     """Load ``evolve_game_arena`` world tasks with fail-closed ``holdout.json``, unseen-family, & split isolation."""
-    if not paths and not (mutate_worlds and int(mutated_per_epoch) > 0):
+    if not paths and not (mutate_worlds and int(mutated_per_epoch) > 0) and not (compose_engines and int(composed_per_epoch) > 0):
         return []
     holdout_excl = load_game_arena_holdout_exclusions(
         holdout_path=holdout_path,
@@ -3224,6 +3386,21 @@ def load_game_arena_tasks(
             if mrow['id'] not in seen_ids:
                 seen_ids.add(mrow['id'])
                 rows.append(mrow)
+
+    if compose_engines and int(composed_per_epoch) > 0 and (compose_out_dir is not None or mutate_out_dir is not None):
+        composed = generate_composed_game_arena_tasks(
+            compose_out_dir or mutate_out_dir,
+            count=int(composed_per_epoch),
+            epoch=int(epoch),
+            seed=int(seed) + 53,
+            excluded=eff_excluded,
+            worker_mode=worker_mode,
+            node_bin=node_bin,
+        )
+        for crow in composed:
+            if crow['id'] not in seen_ids:
+                seen_ids.add(crow['id'])
+                rows.append(crow)
 
     random.Random(int(seed)).shuffle(rows)
     return rows
@@ -8577,14 +8754,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         f'(default {DEFAULT_GAME_ARENA_HOLDOUT_TASKS})')
     p.add_argument('--game-arena-holdout-families', default=','.join(DEFAULT_GAME_ARENA_HOLDOUT_FAMILIES),
                    help='Comma-separated entire unseen engine families excluded from evolve_game_arena RL '
-                        'for zero-shot unseen-game transfer eval (default: bio-lab-crisis,cyber-grid-wars,rail-barons; '
+                        f'for zero-shot unseen-game transfer eval (default: {",".join(DEFAULT_GAME_ARENA_HOLDOUT_FAMILIES)}; '
                         'pass "none" or "" to opt out)')
     p.add_argument('--game-arena-worker', default='sim', choices=('sim', 'tinker'),
                    help='Subordinate tactical worker mode passed to verify-match.mjs (--worker sim|tinker; default sim)')
     p.add_argument('--game-arena-mutate-worlds', action=argparse.BooleanOptionalAction, default=False,
-                   help='Procedurally generate fresh unseen mutated train worlds across all 15 engine families via world-generator.mjs')
-    p.add_argument('--game-arena-mutated-per-epoch', type=int, default=15,
-                   help='Number of mutated worlds generated when --game-arena-mutate-worlds is enabled (default 15)')
+                   help='Procedurally generate fresh unseen mutated train worlds across all 20 engine families via world-generator.mjs')
+    p.add_argument('--game-arena-mutated-per-epoch', type=int, default=20,
+                   help='Number of mutated worlds generated when --game-arena-mutate-worlds is enabled (default 20)')
+    p.add_argument('--game-arena-compose-engines', action=argparse.BooleanOptionalAction, default=False,
+                   help='Procedurally synthesize fresh anti-cheese-audited 5-axis composed game engines from the 1,024-recipe factory (64 recipes strictly held out)')
+    p.add_argument('--game-arena-composed-per-epoch', type=int, default=4,
+                   help='Number of novel composed engines synthesized when --game-arena-compose-engines is enabled (default 4)')
     p.add_argument('--game-arena-allow-sanity', action='store_true', default=False,
                    help='Explicit opt-in ONLY for sanity.json smoke tests (never use for production training)')
     p.add_argument('--game-arena-experimental-dir', default=None,
@@ -9282,8 +9463,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             allow_sanity=bool(getattr(args, 'game_arena_allow_sanity', False)),
             seed=int(args.seed) + 11,
             mutate_worlds=bool(getattr(args, 'game_arena_mutate_worlds', False)),
-            mutated_per_epoch=int(getattr(args, 'game_arena_mutated_per_epoch', 15)),
+            mutated_per_epoch=int(getattr(args, 'game_arena_mutated_per_epoch', 20)),
             mutate_out_dir=(work / 'mutated-game-arenas'),
+            compose_engines=bool(getattr(args, 'game_arena_compose_engines', False)),
+            composed_per_epoch=int(getattr(args, 'game_arena_composed_per_epoch', 4)),
+            compose_out_dir=(work / 'composed-game-arenas'),
             epoch=int(args.start_step),
             worker_mode=str(getattr(args, 'game_arena_worker', 'sim')),
         )

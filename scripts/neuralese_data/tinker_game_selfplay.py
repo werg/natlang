@@ -87,7 +87,7 @@ DEFAULT_REWARD_WEIGHTS: dict[str, float] = {
     "worker_delegation_efficiency": 0.15,
 }
 
-# Canonical 15 game-engine families matching applications/selfplay-arenas/core/registry.mjs & build-tasks.mjs
+# Canonical 20 game-engine families matching applications/selfplay-arenas/core/registry.mjs & build-tasks.mjs
 FAMILY_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "id": "grand-strategy-hex",
@@ -177,6 +177,36 @@ FAMILY_CATALOG: tuple[dict[str, Any], ...] = (
         "id": "bio-lab-crisis",
         "title": "Bio-Lab Crisis",
         "genre": "Asymmetric Global Bio-Containment vs Pathogen Swarms",
+        "packages": ("asymmetric-coalition-politics", "swarm-delegation"),
+    },
+    {
+        "id": "causal-alchemy-lab",
+        "title": "Causal Alchemy Lab",
+        "genre": "Scientific Discovery & Pearl do()-Intervention SCM",
+        "packages": ("stealth-and-info-warfare", "swarm-delegation"),
+    },
+    {
+        "id": "forensic-syndicate",
+        "title": "Forensic Syndicate",
+        "genre": "Constraint Deduction & Temporal-Spatial Alibi Graphs",
+        "packages": ("stealth-and-info-warfare", "swarm-delegation"),
+    },
+    {
+        "id": "oracle-exchange",
+        "title": "Oracle Exchange",
+        "genre": "LMSR Prediction Markets & Correlated Information Aggregation",
+        "packages": ("market-and-colony-economy", "swarm-delegation"),
+    },
+    {
+        "id": "byzantine-mesh",
+        "title": "Byzantine Mesh",
+        "genre": "Adversarial Distributed BFT Consensus & Equivocation Slashing",
+        "packages": ("spatial-grand-strategy", "swarm-delegation"),
+    },
+    {
+        "id": "treaty-tribunal",
+        "title": "Treaty Tribunal",
+        "genre": "Multi-Issue Logrolling Diplomacy & Escrow Enforcement",
         "packages": ("asymmetric-coalition-politics", "swarm-delegation"),
     },
 )

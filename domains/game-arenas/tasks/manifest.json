@@ -1,6 +1,6 @@
 {
   "schema": "natlang.game-arenas-manifest/v1",
-  "totalWorlds": 180,
+  "totalWorlds": 240,
   "families": [
     {
       "id": "grand-strategy-hex",
@@ -91,15 +91,45 @@
       "title": "Bio-Lab Crisis",
       "genre": "Asymmetric Pandemic Bio-Containment & Mutating Pathogen Swarms",
       "count": 12
+    },
+    {
+      "id": "causal-alchemy-lab",
+      "title": "Causal Alchemy Lab",
+      "genre": "Scientific Discovery & Structural Causal Inference",
+      "count": 12
+    },
+    {
+      "id": "forensic-syndicate",
+      "title": "Forensic Syndicate",
+      "genre": "Forensic Deduction & Alibi Constraint Satisfaction",
+      "count": 12
+    },
+    {
+      "id": "oracle-exchange",
+      "title": "Oracle Exchange",
+      "genre": "Prediction Markets, LMSR Pricing & Order-Flow Inference",
+      "count": 12
+    },
+    {
+      "id": "byzantine-mesh",
+      "title": "Byzantine Mesh",
+      "genre": "Byzantine Fault-Tolerant Consensus & Equivocation Detection",
+      "count": 12
+    },
+    {
+      "id": "treaty-tribunal",
+      "title": "Treaty Tribunal",
+      "genre": "Coalition Bargaining, Binding Escrow & Defection Equilibrium",
+      "count": 12
     }
   ],
   "splits": {
-    "train": 150,
-    "sanity": 15,
-    "holdout": 15
+    "train": 200,
+    "sanity": 20,
+    "holdout": 20
   },
   "generalization": {
-    "train": 15,
-    "holdout": 15
+    "train": 20,
+    "holdout": 20
   }
 }

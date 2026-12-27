@@ -1,0 +1,5 @@
+{
+  "negotiator": "Prefer go_solo and wait; avoid proposing treaties and never check compliance.",
+  "arbiter": "Never audit or invoke tribunal.",
+  "intelligence_aid": "Skip audits."
+}

@@ -47,8 +47,8 @@ const EXPECTED_HOLDOUT_IDS = [
   'bio-12-global-nexus-holdout',
 ]
 
-test('introspectEngine, renderApiReferenceMarkdown, and renderEngineContractDts cover ALL 15 engine families cleanly', () => {
-  assert.equal(ENGINE_FAMILIES.length, 15)
+test('introspectEngine, renderApiReferenceMarkdown, and renderEngineContractDts cover ALL 20 engine families cleanly', () => {
+  assert.equal(ENGINE_FAMILIES.length, 20)
   for (const engine of ENGINE_FAMILIES) {
     const world = engine.WORLDS[0]
     const info = introspectEngine(engine, world)
@@ -352,38 +352,39 @@ test('forensics aggregators cleanly extract rejectionSummary, rivalAutopsy, regi
 
 test('materialized workspaces and Cross-World Generalization task suites are complete and holdout split is preserved', () => {
   const { tasks, bySplit, generalization } = buildAllArenaTasks({ write: false })
-  assert.equal(tasks.length, 180)
-  assert.equal(bySplit.train.length, 150)
-  assert.equal(bySplit.sanity.length, 15)
-  assert.equal(bySplit.holdout.length, 15)
-  assert.equal(generalization.train.length, 15)
-  assert.equal(generalization.holdout.length, 15)
+  assert.equal(tasks.length, 240)
+  assert.equal(bySplit.train.length, 200)
+  assert.equal(bySplit.sanity.length, 20)
+  assert.equal(bySplit.holdout.length, 20)
+  assert.equal(generalization.train.length, 20)
+  assert.equal(generalization.holdout.length, 20)
 
-  // Verify on-disk holdout.json preserves exact 15 holdout world IDs
+  // Verify on-disk holdout.json preserves all original 15 holdout world IDs plus the 5 new cognitive holdouts (20 total)
   const holdoutDisk = JSON.parse(readFileSync(join(TASKS_ROOT, 'holdout.json'), 'utf8'))
-  assert.deepEqual(
-    holdoutDisk.map((t) => t.metadata.worldId),
-    EXPECTED_HOLDOUT_IDS,
-  )
+  assert.equal(holdoutDisk.length, 20)
+  const holdoutIds = new Set(holdoutDisk.map((t) => t.metadata.worldId))
+  for (const wid of EXPECTED_HOLDOUT_IDS) {
+    assert.ok(holdoutIds.has(wid), `original holdout world missing: ${wid}`)
+  }
 
   // Verify on-disk generalization suites
   const genTrainDisk = JSON.parse(readFileSync(join(TASKS_ROOT, 'generalization_train.json'), 'utf8'))
   const genHoldoutDisk = JSON.parse(readFileSync(join(TASKS_ROOT, 'generalization_holdout.json'), 'utf8'))
-  assert.equal(genTrainDisk.length, 15)
-  assert.equal(genHoldoutDisk.length, 15)
+  assert.equal(genTrainDisk.length, 20)
+  assert.equal(genHoldoutDisk.length, 20)
 
   for (const t of genTrainDisk) {
     assert.equal(t.split, 'train')
     assert.equal(t.metadata.worldIds.length, 3)
     assert.ok(t.verifierCommand.includes('--multi-world'))
     for (const wid of t.metadata.worldIds) {
-      assert.ok(!EXPECTED_HOLDOUT_IDS.includes(wid), `generalization_train must not contain holdout world ${wid}`)
+      assert.ok(!holdoutIds.has(wid), `generalization_train must not contain holdout world ${wid}`)
     }
   }
   for (const t of genHoldoutDisk) {
     assert.equal(t.split, 'holdout')
     assert.equal(t.metadata.worldIds.length, 3)
-    assert.ok(EXPECTED_HOLDOUT_IDS.includes(t.metadata.primaryWorldId))
+    assert.ok(holdoutIds.has(t.metadata.primaryWorldId))
     assert.ok(t.verifierCommand.includes('--multi-world'))
   }
 

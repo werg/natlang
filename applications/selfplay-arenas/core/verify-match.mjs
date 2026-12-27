@@ -31,6 +31,7 @@ import {
 } from './harness.mjs'
 import { introspectEngine } from './introspect-engine.mjs'
 import { mutateWorldSpec } from './world-generator.mjs'
+import { composeEngine } from './mechanic-composer.mjs'
 import { hashString } from './contract.mjs'
 
 function arg(argv, flag, fallback = null) {
@@ -93,13 +94,20 @@ export function resolveWorldTarget(worldId = null, worldFile = null) {
   if (fileCandidate) {
     try {
       const payload = JSON.parse(readFileSync(resolve(fileCandidate), 'utf8'))
-      const fam = payload.family || payload.world?.family
-      const engine = ENGINE_BY_ID.get(fam)
       const world = payload.world || payload
+      const fam = payload.family || world?.family
+      const recipe = payload.recipe || world?.recipe
+      let engine = ENGINE_BY_ID.get(fam)
+      if (!engine && recipe && typeof recipe === 'object' && recipe.topology && recipe.victoryRule) {
+        engine = composeEngine(recipe, {
+          worldsCount: Number(payload.worldsCount) || 12,
+          seed: Number(payload.seed ?? world?.params?.seedSalt) || 42,
+        })
+      }
       if (engine && world && world.id) {
         return { ok: true, family: engine.FAMILY_ID, engine, world, resolvedWorldId: worldId || world.id }
       }
-      return { ok: false, error: `Invalid worldFile ${fileCandidate}: missing valid family or world.id` }
+      return { ok: false, error: `Invalid worldFile ${fileCandidate}: missing valid family/recipe or world.id` }
     } catch (err) {
       return { ok: false, error: `Failed to load worldFile ${fileCandidate}: ${err.message}` }
     }

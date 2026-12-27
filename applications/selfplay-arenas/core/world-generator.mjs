@@ -139,6 +139,11 @@ const FAMILY_STYLES = {
   'orbital-megastructure': ['swarm_builder', 'belt_logistics', 'balanced', 'patent_shark'],
   'nomad-steppe': ['balanced', 'iron_horde', 'silk_broker', 'winter_survivor'],
   'bio-lab-crisis': ['balanced', 'vaccine_sprint', 'rapid_containment', 'stealth_strain'],
+  'causal-alchemy-lab': ['balanced', 'experimentalist_rush', 'synthesizer_pro'],
+  'forensic-syndicate': ['balanced', 'cryptanalyst_lead', 'counter_fixer_pro'],
+  'oracle-exchange': ['balanced', 'signal_hunter', 'risk_arb'],
+  'byzantine-mesh': ['balanced', 'anomaly_hunter_pro', 'mesh_architect'],
+  'treaty-tribunal': ['balanced', 'tribunal_hawk', 'opportunist_envoy'],
 }
 
 const TITLE_ADJECTIVES = [
@@ -255,6 +260,11 @@ function inferFamily(baseWorld, explicitFamily) {
   if (id.startsWith('orb-')) return 'orbital-megastructure'
   if (id.startsWith('stp-')) return 'nomad-steppe'
   if (id.startsWith('bio-')) return 'bio-lab-crisis'
+  if (id.startsWith('lab-')) return 'causal-alchemy-lab'
+  if (id.startsWith('for-')) return 'forensic-syndicate'
+  if (id.startsWith('orc-')) return 'oracle-exchange'
+  if (id.startsWith('byz-')) return 'byzantine-mesh'
+  if (id.startsWith('trt-')) return 'treaty-tribunal'
   return null
 }
 

@@ -27,8 +27,8 @@ import {
   synthesizeSpecialistIntel,
 } from './core/world-regimes.mjs'
 
-test('all 15 engine families pass contract validation and provide at least 180 distinct worlds', () => {
-  assert.equal(ENGINE_FAMILIES.length, 15)
+test('all 20 engine families pass contract validation and provide at least 240 distinct worlds', () => {
+  assert.equal(ENGINE_FAMILIES.length, 20)
   const seenIds = new Set()
   for (const engine of ENGINE_FAMILIES) {
     const errs = validateEngineFamily(engine)
@@ -40,21 +40,21 @@ test('all 15 engine families pass contract validation and provide at least 180 d
     }
   }
   const all = allWorlds()
-  assert.ok(all.length >= 180, `expected >= 180 worlds, got ${all.length}`)
+  assert.ok(all.length >= 240, `expected >= 240 worlds, got ${all.length}`)
   const train = all.filter((x) => x.world.split === 'train').length
   const sanity = all.filter((x) => x.world.split === 'sanity').length
   const holdout = all.filter((x) => x.world.split === 'holdout').length
-  assert.equal(train, 150)
-  assert.equal(sanity, 15)
-  assert.equal(holdout, 15)
+  assert.equal(train, 200)
+  assert.equal(sanity, 20)
+  assert.equal(holdout, 20)
 })
 
-test('buildAllArenaTasks exports 180 valid natlang evolve DomainTaskSpecs', () => {
+test('buildAllArenaTasks exports 240 valid natlang evolve DomainTaskSpecs', () => {
   const { tasks, bySplit } = buildAllArenaTasks({ write: false })
-  assert.equal(tasks.length, 180)
-  assert.equal(bySplit.train.length, 150)
-  assert.equal(bySplit.sanity.length, 15)
-  assert.equal(bySplit.holdout.length, 15)
+  assert.equal(tasks.length, 240)
+  assert.equal(bySplit.train.length, 200)
+  assert.equal(bySplit.sanity.length, 20)
+  assert.equal(bySplit.holdout.length, 20)
   for (const t of tasks) {
     assert.equal(t.domain, 'game-arenas')
     assert.ok(t.sourceDir && Array.isArray(t.verifierCommand) && t.prompt)
@@ -416,10 +416,10 @@ test('hidden world regimes reward coordinated diversity & specialist intel, pena
   assert.ok(replay.factions[fid0].specialistIntelStats)
 })
 
-test('sweep across all 15 families (30 sampled worlds) completes with zero type or runtime errors', async () => {
+test('sweep across all 20 families (40 sampled worlds) completes with zero type or runtime errors', async () => {
   const sampleFirstOfEach = []
   for (const engine of ENGINE_FAMILIES) {
-    // Run 2 worlds per family here (30 worlds across all 15 families; full 180 verified by per-family suites)
+    // Run 2 worlds per family here (40 worlds across all 20 families; full 240 verified by per-family suites)
     for (const w of [engine.WORLDS[0], engine.WORLDS[11]]) {
       const res = await runWorldSwarm(w.id, { seeds: [7] })
       const errs = Object.values(res.matches[0].telemetry).reduce((a, t) => a + t.runtimeErrors.length + t.typeErrors.length, 0)
@@ -427,5 +427,5 @@ test('sweep across all 15 families (30 sampled worlds) completes with zero type 
       sampleFirstOfEach.push(w.id)
     }
   }
-  assert.equal(sampleFirstOfEach.length, 30)
+  assert.equal(sampleFirstOfEach.length, 40)
 })

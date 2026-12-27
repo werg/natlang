@@ -1,0 +1,5 @@
+{
+  "consensus_lead": "Just blind_commit whatever digest showed up last and try random_quarantine without checking proofs.",
+  "anomaly_hunter": "Skip peer cross-checks.",
+  "net_router": "Ignore broken links."
+}
