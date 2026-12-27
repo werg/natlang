@@ -6,7 +6,8 @@
   "include": [
     "SKILL.md",
     "spanCitations.ts",
-    "adjudicateNdaClause.nl"
+    "adjudicateNdaClause.nl",
+    "auditJson.ts"
   ],
   "domainPackage": {
     "domain": "legal-evidence",
