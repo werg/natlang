@@ -1,5 +1,5 @@
 // TypeScript contract for every Kingdom Sovereign / Grand Vizier & Field Marshal doctrine.
-// Executed inside an isolated QuickJS sandbox against an exact snapshot of the continent.
+// Executed in the native V8 TypeScript runtime against an exact snapshot of the continent.
 
 type KingdomId = 'aurelia' | 'ironhold' | 'azure' | 'sylvan'
 type Biome = 'plains' | 'forest' | 'hills' | 'mountain' | 'water' | 'ruins'
@@ -134,41 +134,24 @@ interface SeasonalEvent {
   effect: string
 }
 
-interface TurnOrder {
-  type:
-    | 'move'
-    | 'recruit'
-    | 'build'
-    | 'treaty'
-    | 'caravan'
-    | 'spy'
-    | 'research'
-    | 'build_wonder'
-    | 'hire_mercenary'
-    | 'sway_city'
-    | 'bid_auction'
-    | 'vote_congress'
-    | 'secret_pact'
-  armyId?: string
-  q?: number
-  r?: number
-  cityId?: string
-  fromCityId?: string
-  toCityId?: string
-  unitKind?: UnitKind
-  building?: BuildingKind
-  tech?: TechId
-  wonder?: WonderId
-  rivalId?: KingdomId
-  targetId?: KingdomId
-  treatyKind?: TreatyProposalKind
-  spyKind?: SpyKind
-  auctionId?: string
-  goldBid?: number
-  voteChoice?: CongressVoteChoice
-  influenceWeight?: number
-  note?: string
+interface SovereignState {
+  [key: string]: unknown
 }
+
+type TurnOrder =
+  | { type: 'move'; armyId: string; q: number; r: number; note?: string }
+  | { type: 'recruit'; cityId: string; unitKind: 'scout' | 'warden' | 'knight'; note?: string }
+  | { type: 'build'; cityId: string; building: BuildingKind; note?: string }
+  | { type: 'treaty'; rivalId: KingdomId; treatyKind: TreatyProposalKind; note?: string }
+  | { type: 'caravan'; fromCityId: string; toCityId: string; note?: string }
+  | { type: 'spy'; rivalId: KingdomId; spyKind: SpyKind; note?: string }
+  | { type: 'research'; tech: TechId; note?: string }
+  | { type: 'build_wonder'; cityId: string; wonder: WonderId; note?: string }
+  | { type: 'hire_mercenary'; cityId: string; note?: string }
+  | { type: 'sway_city'; cityId: string; note?: string }
+  | { type: 'bid_auction'; auctionId: string; goldBid: number; note?: string }
+  | { type: 'vote_congress'; voteChoice: CongressVoteChoice; influenceWeight: number; note?: string }
+  | { type: 'secret_pact'; rivalId: KingdomId; targetId: KingdomId; note?: string }
 
 interface AuctionView {
   id: string
@@ -405,7 +388,7 @@ interface SovereignCtx {
   wondersBuilt: Record<string, WonderClaim>
   inbox: DiplomaticMessage[]
   directives: string[]
-  state: Record<string, any>
+  state: SovereignState
 
   // Game-theoretic, coalition equilibrium, winter logistics & macro-economic ROI solvers
   gameTheory: GameTheoryApi
@@ -437,7 +420,7 @@ interface SovereignCtx {
   voteCongress(choice: CongressVoteChoice, influenceWeight: number): TurnOrder
 
   // NatLang scored tactical/strategic decision (suspends to Tinker Fast scorer)
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
 
   // Returns all orders issued during this turn
   orders(): TurnOrder[]

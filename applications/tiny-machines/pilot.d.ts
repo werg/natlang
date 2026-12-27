@@ -1,5 +1,8 @@
 // Cloudlift: Skyward Rescue — Typed Pilot Flight Doctrine Contract.
-// Every pilot executes `async function plan(ctx: PilotCtx): Promise<FlightOrder>` inside QuickJS.
+// Every pilot executes `async function plan(ctx: PilotCtx): Promise<FlightOrder>` in the native TypeScript V8 runtime.
+
+type PilotId = 'Pip' | 'Roo' | 'Vex'
+type FlightActionKind = 'pickup' | 'shield' | 'flare' | 'transfer' | 'refuel'
 
 interface IslandInfo {
   /** Stable island slug: 'pine-peak' | 'honey-hill' | 'rose-rock' | 'frost-point' | 'coral-spire' | 'amber-mesa'. */
@@ -57,14 +60,14 @@ interface IslandInfo {
 }
 
 interface PartnerPlan {
-  pilot: 'Pip' | 'Roo' | 'Vex'
-  action: 'pickup' | 'shield' | 'flare' | 'transfer' | 'refuel'
+  pilot: PilotId
+  action: FlightActionKind
   islandId: string | null
   islandName: string | null
   load: number
   fuel: number
   maxFuel: number
-  transferTo?: string
+  transferTo?: PilotId
   transferAmount?: number
 }
 
@@ -192,25 +195,41 @@ interface AeroAPI {
   jetStream(turnOffset?: number): JetStreamCorridor
 }
 
+interface RadioPayload {
+  islandId?: string | null
+  targetId?: string | null
+  pilot?: PilotId
+  amount?: number
+  fuel?: number
+  urgency?: number
+  reason?: string
+  note?: string
+  [key: string]: unknown
+}
+
+interface PilotState {
+  [key: string]: unknown
+}
+
 interface RadioPacket {
-  from: 'Pip' | 'Roo' | 'Vex'
+  from: PilotId
   tag: string
-  payload: Record<string, any>
+  payload: RadioPayload
   turn: number
 }
 
 interface RadioAPI {
   /** Broadcast a structured typed radio packet to wingmates planning later this turn (e.g. 'aegis-lock', 'heavy-claim', 'flare-cover'). */
-  broadcast(tag: string, payload?: Record<string, any>): RadioPacket
+  broadcast(tag: string, payload?: RadioPayload): RadioPacket
   /** Read structured radio packets broadcast by wingmates this turn, optionally filtered by tag. */
   inbox(tag?: string): RadioPacket[]
 }
 
 interface FlightOrder {
-  action: 'pickup' | 'shield' | 'flare' | 'transfer' | 'refuel'
+  action: FlightActionKind
   islandId: string | null
-  assistPartner?: 'Pip' | 'Roo' | 'Vex'
-  transferTo?: 'Pip' | 'Roo' | 'Vex'
+  assistPartner?: PilotId
+  transferTo?: PilotId
   transferAmount?: number
   reason?: string
 }
@@ -238,7 +257,7 @@ interface PilotCtx {
   /** Active standing natural-language Radio Directives issued by the player. */
   directives: string[]
   /** Persistent small JSON state for this pilot across turns. */
-  state: Record<string, any>
+  state: PilotState
   /** 3D Vector Aerodynamics, Multi-Turn Fuel-Integral & Storm Forecast API. */
   aero: AeroAPI
   /** Distributed Inter-Pilot Radio Consensus Protocol API. */
@@ -250,11 +269,11 @@ interface PilotCtx {
   /** Pip only: launch a Rescue Flare at islandId (extends its storm deadline by +1 turn). */
   flareIsland(id: string, reason?: string): FlightOrder
   /** Execute a Mid-Air Wingman Assist on islandId for partner (Vex shields/escorts, Pip flares/supports, Roo heavy-lifts -> +150 Synergy Combo!). */
-  assistPartner(partner: 'Pip' | 'Roo' | 'Vex', id: string, reason?: string): FlightOrder
+  assistPartner(partner: PilotId, id: string, reason?: string): FlightOrder
   /** Mid-Air Fuel Tanker Relay: siphon 1–2 fuel units mid-air to partner along a shared corridor or rendezvous island (+150 Synergy Combo!). */
-  transferFuel(partnerId: 'Pip' | 'Roo' | 'Vex' | 'pip' | 'roo' | 'vex', amount: number, islandId?: string, reason?: string): FlightOrder
+  transferFuel(partnerId: PilotId | 'pip' | 'roo' | 'vex', amount: number, islandId?: string, reason?: string): FlightOrder
   /** Stay at Home Beacon Base and recharge fuel to maxFuel. */
   refuel(reason?: string): FlightOrder
   /** Ask the Tinker fast decision model to choose among 2+ string options using logprob scoring. */
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
 }

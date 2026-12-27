@@ -65,6 +65,10 @@ interface SuspectDeceptionApi {
   fabricateAlibiWindow(): FabricatedAlibiWindow
 }
 
+interface SuspectState {
+  [key: string]: unknown
+}
+
 type SuspectAction =
   | { kind: 'moveTo'; room: RoomId; reason?: string }
   | { kind: 'useSecretPassage'; room: RoomId; reason?: string }
@@ -126,7 +130,7 @@ interface SuspectCtx {
   /** Urgent rumor or telegraph alert tempting a conspirator to check or move the prize, if any. */
   lureAlert: LureAlertView | null
   /** Persistent private memory across beats. */
-  state: Record<string, any>
+  state: SuspectState
   /** Adversarial Counter-Deception & Exposure Analysis Coding API. */
   deception: SuspectDeceptionApi
 
@@ -151,5 +155,5 @@ interface SuspectCtx {
   /** Blend in quietly in the current room without drawing attention. */
   linger(reason?: string): SuspectAction
   /** Ask the fast NatLang model to make a nerve/tactical decision among options. */
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
 }

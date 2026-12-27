@@ -1,9 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { run, rehearse, compile, createActor } from './sandbox.mjs'
-import { typecheck } from './typecheck.mjs'
+import { typecheck, summarizeContractApi } from './typecheck.mjs'
 import { createScheduler, URGENT, IDLE } from './scheduler.mjs'
-import { createCodebaseStore, diffLines, verifyBehavior, createTelemetryBus } from './harness.mjs'
+import {
+  createCodebaseStore,
+  diffLines,
+  verifyBehavior,
+  createTelemetryBus,
+  createKnowledgeLedger,
+  createLiveCodingLoop,
+} from './harness.mjs'
 import { probeTinkerHealth } from './tinker.mjs'
 
 const install = (ctx) => {
@@ -224,20 +233,32 @@ test('probeTinkerHealth returns structured status', async () => {
   assert.ok(['proxy', 'direct', 'unavailable'].includes(health.mode))
 })
 
-test('createLiveCodingLoop synthesizes, verifies, hot-swaps, and rejects bad drafts asynchronously', async () => {
-  const { createLiveCodingLoop } = await import('./harness.mjs')
+test('createLiveCodingLoop synthesizes, verifies, hot-swaps, aggregates knowledge, and rejects bad drafts asynchronously', async () => {
   const store = createCodebaseStore('return 1')
   const bus = createTelemetryBus(10)
+  const ledger = createKnowledgeLedger({ maxEntries: 16 })
+  const seenDigests = []
+  const seenApis = []
+  const contract = 'interface Ctx { target: string; go(to: string): Job }\ninterface Job { do: "go"; to: string }'
   let swapped = null
   const loop = createLiveCodingLoop({
     agentId: 'bot-alpha',
     store,
     telemetryBus: bus,
+    knowledgeLedger: ledger,
+    contract,
     cooldownMs: 0,
-    synthesize: async ({ reason }) =>
-      reason === 'bad' ? { code: 'broken(', note: 'bad draft' } : { code: 'return 2', note: 'upgraded to 2' },
+    synthesize: async ({ reason, knowledgeDigest, apiSummary }) => {
+      seenDigests.push(knowledgeDigest)
+      seenApis.push(apiSummary)
+      return reason === 'bad'
+        ? { code: 'broken(', note: 'bad draft' }
+        : { code: 'return 2', note: 'upgraded to 2', lesson: 'Return 2 after checking target', scoreDelta: 5 }
+    },
     verify: async (code) =>
-      code.includes('broken') ? { ok: false, problems: ['Syntax error'], results: [] } : { ok: true, problems: [], results: [{ ok: true }] },
+      code.includes('broken')
+        ? { ok: false, problems: ['Syntax error'], results: [] }
+        : { ok: true, problems: [], results: [{ ok: true }] },
     onSwap: (rev) => {
       swapped = rev
     },
@@ -245,11 +266,80 @@ test('createLiveCodingLoop synthesizes, verifies, hot-swaps, and rejects bad dra
   const bad = await loop.trigger('bad')
   assert.equal(bad.ok, false)
   assert.equal(store.code(), 'return 1')
+  assert.equal(ledger.size(), 1, 'rejected draft records a pitfall lesson')
+
   const good = await loop.trigger('improve')
   assert.equal(good.ok, true)
   assert.equal(store.code(), 'return 2')
   assert.equal(swapped.version, 3)
   assert.equal(loop.status().acceptedSyntheses, 1)
   assert.equal(loop.status().rejectedSyntheses, 1)
+  assert.equal(loop.status().knowledgeCount, 2)
+  assert.match(seenDigests[1], /Syntax error/, 'second synthesis receives prior pitfall digest')
+  assert.match(seenApis[0], /Ctx\.go\(to: string\): Job/, 'synthesis receives AST contract summary')
+  assert.match(loop.knowledge().digest, /Return 2 after checking target/)
   assert.ok(bus.recent().some((e) => e.type === 'live_code_swap'))
+})
+
+test('createKnowledgeLedger deduplicates, ranks by signal, bounds maxEntries, and formats concise digests', () => {
+  const ledger = createKnowledgeLedger({ maxEntries: 4 })
+  const e1 = ledger.record({
+    key: 'thermal-hop',
+    category: 'routing',
+    rule: 'Ride thermal updrafts before outer islands',
+    evidence: 'Saved 2 fuel',
+    scoreDelta: 12,
+    author: 'Pip',
+  })
+  const e1b = ledger.record({
+    key: 'thermal-hop',
+    category: 'routing',
+    rule: 'Ride thermal updrafts before outer islands',
+    evidence: 'Saved 3 fuel in ch2',
+    scoreDelta: 18,
+    author: 'Roo',
+  })
+  assert.equal(e1b.confirmations, 2)
+  assert.deepEqual(e1b.authors, ['Pip', 'Roo'])
+  assert.equal(e1.id, e1b.id)
+
+  for (let i = 0; i < 6; i++) {
+    ledger.record({ key: `minor-${i}`, category: 'note', rule: `Minor lesson ${i}`, scoreDelta: i - 2, author: 'Vex' })
+  }
+  assert.equal(ledger.size(), 4, 'ledger stays bounded at maxEntries')
+  const snap = ledger.snapshot()
+  assert.equal(snap.entries[0].key, 'thermal-hop', 'highest-signal confirmed entry ranks first')
+  const shortDigest = ledger.digest(140)
+  assert.ok(shortDigest.length <= 140)
+  assert.match(shortDigest, /thermal updrafts/)
+})
+
+test('typecheck enforces noImplicitAny and summarizeContractApi verifies zero any across all 11 showcase contracts', () => {
+  const contract = 'interface Ctx { items: string[]; go(to: string): Job }\ninterface Job { do: "go"; to: string }'
+  const implicitAnyErrs = typecheck('const pick = (x) => x\nreturn ctx.go(pick("mine"))', contract, { result: 'Job' })
+  assert.ok(implicitAnyErrs.length > 0 && /implicitly has an 'any' type/i.test(implicitAnyErrs[0]))
+
+  const appsRoot = resolve(import.meta.dirname, '..')
+  const contracts = [
+    'emberdeep/dwarf.d.ts',
+    'tiny-machines/pilot.d.ts',
+    'greyvale/life.d.ts',
+    'circuit-arena/bot.d.ts',
+    'starwright/officer.d.ts',
+    'noir-ledger/ada.d.ts',
+    'noir-ledger/suspect.d.ts',
+    'verdant-crown/sovereign.d.ts',
+    'chronicle-forge/gambit.d.ts',
+    'aether-syndicate/guild.d.ts',
+    'eden-protocol/tribe.d.ts',
+  ]
+  for (const rel of contracts) {
+    const src = readFileSync(resolve(appsRoot, rel), 'utf8')
+    const summary = summarizeContractApi(src)
+    assert.equal(summary.anyCount, 0, `${rel} must contain zero 'any' keywords`)
+    assert.equal(summary.strictTyped, true, `${rel} must report strictTyped === true`)
+    assert.ok(summary.ctxInterfaces.length >= 1, `${rel} must declare at least one context interface`)
+    assert.ok(summary.methods.length >= 3, `${rel} must declare typed methods`)
+    assert.ok(summary.text.length > 40, `${rel} must produce a non-empty API digest`)
+  }
 })

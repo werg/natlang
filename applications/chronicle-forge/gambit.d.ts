@@ -1,6 +1,12 @@
-// Chronicle Forge — Sandbox Contract for Hero Gambits & Dungeon Master AI Doctrines.
+// Chronicle Forge — Native TypeScript Runtime Contract for Hero Gambits & Dungeon Master AI Doctrines.
 // Every hero Gambit is the body of: async function decideTurn(ctx: GambitCtx): Promise<GambitAction>
 // Every DM doctrine is the body of: async function decideMonster(ctx: DungeonMasterCtx): Promise<MonsterAction>
+
+type HeroId = 'seraphina' | 'orin' | 'kira' | 'bram'
+type HeroRole = 'paladin' | 'arcanist' | 'ranger' | 'alchemist'
+interface GambitState {
+  [key: string]: unknown
+}
 
 type TileKind =
   | 'floor'
@@ -350,7 +356,7 @@ interface GambitCtx {
   /** Current round number (1+). */
   turn: number
   /** Persistent JSON scratchpad kept across turns for this hero. */
-  state: Record<string, any>
+  state: GambitState
 
   /** Deterministic 1-ply forward-model physics simulator for combinatorial search & argmax-utility planning. */
   sim: HeroSimApi
@@ -370,7 +376,7 @@ interface GambitCtx {
   guard(): GambitAction
 
   /** Ask the Tinker Fast tactical cortex to choose among 2+ named options. */
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
 
   // Tactical geometry & query helpers
   dist(a: Pos, b: Pos): number
@@ -467,7 +473,7 @@ interface DungeonMasterCtx {
   /** Active Arcane Reflector Prism coordinates. */
   prisms: Pos[]
   /** Persistent JSON scratchpad for the Dungeon Master. */
-  state: Record<string, any>
+  state: GambitState
 
   /** Deterministic 1-ply forward-model simulator for MonsterAction evaluation. */
   sim: DmSimApi

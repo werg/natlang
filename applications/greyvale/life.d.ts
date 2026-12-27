@@ -3,6 +3,21 @@
 // world at once and resolves with a Done when it is finished. Return when there is nothing more to do.
 type Volume = 'whisper' | 'speak' | 'shout'
 type Household = 'blue' | 'red'
+type Daypart = 'dawn' | 'noon' | 'dusk' | 'night'
+type DoingKind = 'travel' | 'rest' | 'drill' | 'load' | 'recruit' | 'claim' | 'write' | 'bind' | 'wait'
+interface LifeState {
+  destination?: string
+  lastOrder?: string
+  heard?: boolean
+  call?: string
+  briefed?: string
+  ready?: boolean
+  returning?: boolean
+  trips?: number
+  planned?: number
+  done?: boolean
+  [key: string]: unknown
+}
 interface Done {
   ok: boolean
   /** Why the action did not happen or did not finish. */
@@ -234,7 +249,7 @@ type Motion =
   { fixture: string } | { person: string; distance: number; lost: 'last' | 'stop' } | { sites: string[] }
 interface Me extends Reference {
   /** Private variables; they survive a save. */
-  state: Record<string, any>
+  state: LifeState
   // Acting. Each resolves when the action is finished; a new physical action interrupts the one under way.
   say(text: string, volume?: Volume): Promise<Done>
   /** Speak an order: your direct reports who hear and understand it take it as theirs. */
@@ -258,7 +273,7 @@ interface Me extends Reference {
   bind(title: string, verse: string, body?: string, hook?: string): Promise<Done>
   wait(seconds: number): Promise<Done>
   // Thinking and memory.
-  decide<T extends string>(key: string, question: string, options: T[], evidence: unknown): Promise<T>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
   believe(topic: string, claim: string, confidence: Belief['confidence'], reason: string): Promise<void>
   remember(text: string): Promise<void>
   recall(query?: {
@@ -291,7 +306,7 @@ interface Scene {
   inTown: boolean
   motion: Motion | null
   /** What I am doing now, if anything: travel, rest, drill, load, recruit, claim, write, bind, wait. */
-  doing: string | null
+  doing: DoingKind | null
   id: string
   name: string
   side: string
@@ -301,7 +316,7 @@ interface Scene {
   sealed: string
   hour: number
   /** dawn, noon, dusk or night */
-  daypart: string
+  daypart: Daypart
   /** Seconds until this hour's bell contest. */
   untilBell: number
   weather: string
@@ -313,7 +328,7 @@ interface Scene {
   foes: number
   stock: number
   training: boolean
-  state: Record<string, any>
+  state: LifeState
   beliefs: Belief[]
   lessons: string[]
   learned?: Record<string, Book>
@@ -367,7 +382,7 @@ interface Workshop {
   decide: Me['decide']
   id: string
   name: string
-  state: Record<string, any>
+  state: LifeState
   grain: number
   weather: string
   grind(amount: number): Promise<void>

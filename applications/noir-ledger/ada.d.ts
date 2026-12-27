@@ -163,6 +163,10 @@ interface AdaCryptoApi {
   availableCiphers(): CipherSummary[]
 }
 
+interface AdaState {
+  [key: string]: unknown
+}
+
 type AdaAction =
   | { kind: 'moveTo'; room: RoomId; reason?: string }
   | { kind: 'inspectRoom'; reason?: string }
@@ -224,7 +228,7 @@ interface AdaCtx {
   /** Active player directives, newest last. */
   orders: string[]
   /** Persistent private memory across beats (keep small). */
-  state: Record<string, any>
+  state: AdaState
   /** Constraint-Satisfaction (CSP/SAT) Temporal Alibi & Bayesian Suspect Ranking API. */
   csp: AdaCspApi
   /** Cryptanalysis helper for programmatic frequency/substitution cracking of cipher scraps and wires. */
@@ -249,5 +253,5 @@ interface AdaCtx {
   /** File a concise analytical dispatch to the detective's casebook. */
   report(note: string): AdaAction
   /** Ask the fast NatLang decision model to pick among finite options. */
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
 }

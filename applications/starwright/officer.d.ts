@@ -1,6 +1,7 @@
 // TypeScript contract for Starwright: ISV Meridian autonomous officer doctrines.
-// Every officer's doctrine runs inside an isolated QuickJS sandbox against this exact contract.
+// Every officer's doctrine runs in the native V8 TypeScript runtime against this exact contract.
 
+type OfficerId = 'kael' | 'voss' | 'nora' | 'lyra'
 type RoomId = 'Bridge' | 'Reactor' | 'Shields' | 'Weapons' | 'Engines' | 'Medbay' | 'CargoAirlock'
 type PowerSystem = 'shields' | 'weapons' | 'engines' | 'lifeSupport' | 'drones'
 type EnemySystem = 'shields' | 'weapons' | 'engines' | 'hull'
@@ -49,10 +50,26 @@ interface TelemetryDerivatives {
   readonly dJumpChargePerTick: number
 }
 
+interface CanBusPayload {
+  incomingMissileEta?: number | null
+  eta?: number | null
+  spoofed?: boolean
+  authenticated?: boolean
+  room?: RoomId
+  system?: PowerSystem
+  status?: string
+  [key: string]: unknown
+}
+
+interface OfficerState {
+  lastStandingOrder?: string
+  [key: string]: unknown
+}
+
 interface CanBusMessage {
   readonly topic: string
-  readonly payload: any
-  readonly from: 'kael' | 'voss' | 'nora' | 'lyra' | 'bridge' | 'ewar_spoof'
+  readonly payload: CanBusPayload
+  readonly from: OfficerId | 'bridge' | 'ewar_spoof'
   readonly tick: number
   readonly age: number
   readonly spoofed?: boolean
@@ -147,7 +164,7 @@ interface PowerProjection {
 
 interface BaseOfficerCtx {
   readonly now: number
-  readonly officerId: 'kael' | 'voss' | 'nora' | 'lyra'
+  readonly officerId: OfficerId
   readonly crew: {
     readonly morale: number
     readonly stress: number
@@ -254,41 +271,43 @@ interface BaseOfficerCtx {
     lastIncident(): BlackBoxIncident | null
     history(): readonly BlackBoxIncident[]
   }
-  state: Record<string, any>
+  state: OfficerState
   say(line: string): void
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
 }
 
-interface EngineerAction {
-  do: 'routePower' | 'overcharge' | 'coolReactor' | 'resetBreaker' | 'bypass' | 'hold'
-  plan?: PowerPlan
-  system?: PowerSystem
-  fromSystem?: PowerSystem
-  toSystem?: PowerSystem
-  say?: string
-}
+type EngineerAction =
+  | { do: 'routePower'; plan: PowerPlan; say?: string }
+  | { do: 'overcharge'; say?: string }
+  | { do: 'coolReactor'; say?: string }
+  | { do: 'resetBreaker'; system: PowerSystem; say?: string }
+  | { do: 'bypass'; fromSystem: PowerSystem; toSystem: PowerSystem; say?: string }
+  | { do: 'hold'; say?: string }
 
-interface TacticalAction {
-  do: 'fireLaser' | 'fireMissile' | 'targetShields' | 'hackEnemy' | 'counterJam' | 'holdFire'
-  targetRoom?: EnemySystem
-  hackSystem?: HackableSystem
-  say?: string
-}
+type TacticalAction =
+  | { do: 'fireLaser'; targetRoom?: EnemySystem; say?: string }
+  | { do: 'fireMissile'; targetRoom?: EnemySystem; say?: string }
+  | { do: 'targetShields'; say?: string }
+  | { do: 'hackEnemy'; hackSystem: HackableSystem; say?: string }
+  | { do: 'counterJam'; say?: string }
+  | { do: 'holdFire'; say?: string }
 
-interface DamageControlAction {
-  do: 'dispatchDrone' | 'ventRoom' | 'sealRoom' | 'launchAwayTeam' | 'resetBreaker' | 'bypass' | 'standby'
-  room?: RoomId
-  system?: PowerSystem
-  fromSystem?: PowerSystem
-  toSystem?: PowerSystem
-  say?: string
-}
+type DamageControlAction =
+  | { do: 'dispatchDrone'; room: RoomId; say?: string }
+  | { do: 'ventRoom'; room: RoomId; say?: string }
+  | { do: 'sealRoom'; room: RoomId; say?: string }
+  | { do: 'launchAwayTeam'; say?: string }
+  | { do: 'resetBreaker'; system: PowerSystem; say?: string }
+  | { do: 'bypass'; fromSystem: PowerSystem; toSystem: PowerSystem; say?: string }
+  | { do: 'standby'; say?: string }
 
-interface HelmAction {
-  do: 'evade' | 'deployDecoy' | 'chargeJump' | 'salvage' | 'hail' | 'cruise'
-  stance?: HailStance
-  say?: string
-}
+type HelmAction =
+  | { do: 'evade'; say?: string }
+  | { do: 'deployDecoy'; say?: string }
+  | { do: 'chargeJump'; say?: string }
+  | { do: 'salvage'; say?: string }
+  | { do: 'hail'; stance: HailStance; say?: string }
+  | { do: 'cruise'; say?: string }
 
 interface EngineerCtx extends BaseOfficerCtx {
   readonly circuits: {

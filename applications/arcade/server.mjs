@@ -5,7 +5,39 @@ import { existsSync, readFileSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { probeTinkerHealth } from '../routines/tinker.mjs'
+import { summarizeContractApi } from '../routines/typecheck.mjs'
 import { GAMES } from './catalog.mjs'
+
+let cachedContracts = null
+export function getContractInventory() {
+  if (cachedContracts) return cachedContracts
+  cachedContracts = GAMES.map((g) => {
+    const files = (g.contracts || []).map((file) => {
+      const full = join(g.dir, file)
+      if (!existsSync(full)) return { file, missing: true, anyCount: 0, strictTyped: false, methods: [], text: '' }
+      const summary = summarizeContractApi(readFileSync(full, 'utf8'), { maxChars: 1200 })
+      return {
+        file,
+        anyCount: summary.anyCount,
+        strictTyped: summary.strictTyped,
+        ctxInterfaces: summary.ctxInterfaces,
+        actionTypes: summary.actionTypes,
+        apiInterfaces: summary.apiInterfaces,
+        methodCount: summary.methods.length,
+        text: summary.text,
+      }
+    })
+    return {
+      id: g.id,
+      title: g.title,
+      strictTyped: files.length > 0 && files.every((f) => f.strictTyped),
+      anyCount: files.reduce((s, f) => s + (f.anyCount || 0), 0),
+      methodCount: files.reduce((s, f) => s + (f.methodCount || 0), 0),
+      files,
+    }
+  })
+  return cachedContracts
+}
 
 const root = import.meta.dirname
 const port = Number(process.env.PORT || process.env.ARCADE_PORT || 4170)
@@ -129,6 +161,7 @@ export async function getStatus() {
         const probe = await probeGame(g, 800)
         const managed = procs.has(g.id)
         const installed = existsSync(join(g.dir, g.entry))
+        const contractInfo = getContractInventory().find((c) => c.id === g.id) || null
         return {
           ...g,
           installed,
@@ -137,6 +170,9 @@ export async function getStatus() {
           status: probe.running ? 'running' : managed ? 'starting' : installed ? 'stopped' : 'building',
           url: probe.url,
           health: probe.detail || null,
+          contract: contractInfo
+            ? { strictTyped: contractInfo.strictTyped, anyCount: contractInfo.anyCount, methodCount: contractInfo.methodCount }
+            : null,
           logs: (logs.get(g.id) || []).slice(-12),
         }
       }),
@@ -168,6 +204,9 @@ export function createArcadeServer() {
       }
       if (req.method === 'GET' && url.pathname === '/api/status') {
         return sendJson(res, await getStatus())
+      }
+      if (req.method === 'GET' && url.pathname === '/api/contracts') {
+        return sendJson(res, { ok: true, games: getContractInventory() })
       }
       if (req.method === 'POST' && url.pathname.startsWith('/api/launch/')) {
         const id = url.pathname.slice('/api/launch/'.length)

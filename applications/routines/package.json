@@ -7,7 +7,6 @@
     "test": "node --test test.mjs"
   },
   "dependencies": {
-    "quickjs-emscripten": "^0.32.0",
     "typescript": "^5.9.3"
   }
 }

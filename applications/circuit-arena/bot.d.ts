@@ -294,6 +294,13 @@ interface BotIntelAPI {
   allPatterns(): EnemyPattern[]
 }
 
+interface BotState {
+  count?: number
+  mode?: string
+  lastTargetId?: string | null
+  [key: string]: unknown
+}
+
 type BotAction =
   | { kind: 'move'; x: number; y: number; note?: string }
   | { kind: 'fire'; targetId: string; note?: string }
@@ -341,7 +348,7 @@ interface BotCtx {
   /** Recent squad pings from teammates. */
   signals: SignalSnapshot[]
   /** Persistent JSON scratchpad kept across ticks for this bot (keep small). */
-  state: Record<string, any>
+  state: BotState
 
   // --- Action builders (return the result of one of these) ---
   moveTo(x: number, y: number, note?: string): BotAction
@@ -392,5 +399,5 @@ interface BotCtx {
    * Ask the Tinker tactical cortex to choose among 2..5 finite strategy options.
    * Use a short stable key (e.g. "stance") and compact plain-object evidence.
    */
-  decide(key: string, question: string, options: string[], evidence?: Record<string, unknown>): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: Record<string, unknown>): Promise<T>
 }

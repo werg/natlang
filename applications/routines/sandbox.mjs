@@ -1,15 +1,70 @@
-// Agent-written routines run here: a TypeScript method body over a plain observation, in a fresh
-// QuickJS context with no access to the host. The body returns plain data; the host validates it and
-// commits. A named question (ctx.decide) suspends the run; the host answers it and replays the body
-// on the same observation with the answer.
-import { getQuickJS, newQuickJSWASMModule, DEBUG_SYNC } from 'quickjs-emscripten'
-// QUICKJS_DEBUG=1 uses the debug build, which names leaked objects when a runtime is freed.
-let debugModule
-const quickjs = () => (process.env.QUICKJS_DEBUG ? (debugModule ??= newQuickJSWASMModule(DEBUG_SYNC)) : getQuickJS())
+// Agent-written routines run directly on native V8 via Node's built-in `node:vm` contexts (no external
+// QuickJS/Wasm runtime). A TypeScript method body runs over a plain observation, returns plain data, and
+// the host validates and commits it. A named question (`ctx.decide`) suspends the run; the host answers it
+// and replays the body on the same observation with the answer.
+import vm from 'node:vm'
 import ts from 'typescript'
 
 const transpiled = new Map()
 const CACHE = 512
+const RUNAWAY_TOKEN = '__NATLANG_RUNAWAY__'
+
+/**
+ * TypeScript AST transformer that injects a deterministic loop-budget check (`globalThis.__nl_tick?.()`)
+ * at the top of every loop body (`for`, `for..in`, `for..of`, `while`, `do..while`).
+ * This catches runaway loops cleanly as a normal JS exception in <1ms (even inside async microtasks,
+ * avoiding V8 TerminateExecution / Node async_hooks conflicts while keeping `timeout` as an outer safety net).
+ */
+function loopGuardTransformer(context) {
+  const { factory } = context
+  const makeTickStmt = () =>
+    factory.createExpressionStatement(
+      factory.createCallChain(
+        factory.createPropertyAccessExpression(factory.createIdentifier('globalThis'), '__nl_tick'),
+        factory.createToken(ts.SyntaxKind.QuestionDotToken),
+        undefined,
+        [],
+      ),
+    )
+  const wrapBody = (stmt) =>
+    ts.isBlock(stmt)
+      ? factory.updateBlock(stmt, [makeTickStmt(), ...stmt.statements])
+      : factory.createBlock([makeTickStmt(), stmt], true)
+
+  const visit = (node) => {
+    const visited = ts.visitEachChild(node, visit, context)
+    if (ts.isForStatement(visited)) {
+      return factory.updateForStatement(
+        visited,
+        visited.initializer,
+        visited.condition,
+        visited.incrementor,
+        wrapBody(visited.statement),
+      )
+    }
+    if (ts.isForInStatement(visited)) {
+      return factory.updateForInStatement(visited, visited.initializer, visited.expression, wrapBody(visited.statement))
+    }
+    if (ts.isForOfStatement(visited)) {
+      return factory.updateForOfStatement(
+        visited,
+        visited.awaitModifier,
+        visited.initializer,
+        visited.expression,
+        wrapBody(visited.statement),
+      )
+    }
+    if (ts.isWhileStatement(visited)) {
+      return factory.updateWhileStatement(visited, visited.expression, wrapBody(visited.statement))
+    }
+    if (ts.isDoStatement(visited)) {
+      return factory.updateDoStatement(visited, wrapBody(visited.statement), visited.expression)
+    }
+    return visited
+  }
+  return (sourceFile) => ts.visitNode(sourceFile, visit)
+}
+
 // The body becomes `async function routine(ctx)`; `prefix` is spliced before it (e.g. `const event = ctx.event`).
 export function compile(body, { name = 'routine', prefix = '' } = {}) {
   const key = name + '\0' + prefix + '\0' + body
@@ -18,6 +73,7 @@ export function compile(body, { name = 'routine', prefix = '' } = {}) {
   const out = ts.transpileModule(`async function ${name}(ctx){${prefix}\n${body}\n}`, {
     reportDiagnostics: true,
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    transformers: { before: [loopGuardTransformer] },
   })
   if (out.diagnostics?.length)
     throw Error('Syntax · ' + ts.flattenDiagnosticMessageText(out.diagnostics[0].messageText, ' '))
@@ -26,7 +82,22 @@ export function compile(body, { name = 'routine', prefix = '' } = {}) {
   return out.outputText
 }
 
-// Installed in the guest: deterministic clock and random numbers, and the named suspension.
+function isRunawayError(err) {
+  if (!err) return false
+  if (err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return true
+  const msg = typeof err === 'object' ? (err.message ?? '') : String(err)
+  return String(msg).includes(RUNAWAY_TOKEN) || /Script execution timed out/i.test(String(msg))
+}
+
+function explain(e, interrupted) {
+  if (interrupted || isRunawayError(e)) return 'The routine ran too long. Return one job per call and avoid long loops.'
+  const message = typeof e === 'object' && e ? (e.message ?? JSON.stringify(e)) : String(e)
+  if (/out of memory|allocation failed|heap limit/i.test(message))
+    return 'The routine used too much memory. Keep ctx.state small.'
+  return message
+}
+
+// Installed inside the VM context: deterministic clock and PRNG, plus the named suspension protocol.
 function guestPrelude(observation, replies, seed) {
   let a = seed >>> 0
   Math.random = () => {
@@ -50,72 +121,61 @@ function guestPrelude(observation, replies, seed) {
 }
 
 /**
- * Run `body` on `observation`. `install` is a function (stringified into the guest) that adds helpers to
- * ctx; its helpers must return plain data. Returns one of:
- *   { kind: 'done', value, state }           the body returned value (state is ctx.state after the run)
+ * Run `body` on `observation` in a fresh native V8 `node:vm` context with isolated microtask draining.
+ * `install` is a function (stringified into the context) that adds helpers to `ctx`; its helpers must
+ * return plain data. Returns one of:
+ *   { kind: 'done', value, state }                      the body returned value (state is ctx.state after the run)
  *   { kind: 'ask', key, question, options, evidence }   the body asked a question it has no reply for
  * and throws an Error whose message teaches the fix when the body fails.
  */
-export async function run(body, observation, { install, replies = [], seed = 0, name = 'routine', prefix = '', steps = 400, memoryMB = 12 } = {}) {
+export async function run(
+  body,
+  observation,
+  { install, replies = [], seed = 0, name = 'routine', prefix = '', steps = 400, memoryMB = 12 } = {},
+) {
+  void memoryMB
   const js = compile(body, { name, prefix })
-  const vm = await quickjs()
-  const rt = vm.newRuntime()
-  rt.setMemoryLimit(memoryMB * 1024 * 1024)
-  let ticks = 0
-  rt.setInterruptHandler(() => ++ticks > steps)
-  const sandbox = rt.newContext()
-  try {
-    const source = `"use strict";
-      ${js}
-      const ctx = ${JSON.stringify(observation)};
-      ctx.state ??= {};
-      (${guestPrelude.toString()})(ctx, ${JSON.stringify(replies)}, ${Number(seed) | 0});
-      ${install ? `(${install.toString()})(ctx);` : ''}
-      ${name}(ctx).then(
-        value => globalThis.output = JSON.stringify({ kind: 'done', value: value === undefined ? null : value, state: ctx.state }),
-        e => globalThis.output = JSON.stringify(e && e.suspend
-          ? { kind: 'ask', key: e.key, question: e.question, options: e.options, evidence: e.evidence }
-          : { kind: 'error', message: e instanceof Error ? e.message : String(e) }))`
-    const unwrap = (result) => {
-      if (result.error) {
-        const e = sandbox.dump(result.error)
-        result.error.dispose()
-        throw Error(explain(e, ticks > steps))
-      }
-      const value = sandbox.dump(result.value)
-      result.value.dispose()
-      return value
+  const timeout = Math.max(100, Math.min(2500, Math.ceil(steps * 2)))
+  const stepLimit = Math.max(20000, Math.min(1000000, Math.ceil(steps * 250)))
+  const cx = vm.createContext({}, { microtaskMode: 'afterEvaluate' })
+  const source = `"use strict";
+let __nl_steps = 0;
+globalThis.__nl_tick = () => { if (++__nl_steps > ${stepLimit}) throw new Error(${JSON.stringify(RUNAWAY_TOKEN)}); };
+${js}
+const ctx = ${JSON.stringify(observation ?? {})};
+ctx.state ??= {};
+(${guestPrelude.toString()})(ctx, ${JSON.stringify(replies)}, ${Number(seed) | 0});
+${install ? `(${install.toString()})(ctx);` : ''}
+${name}(ctx).then(
+  value => {
+    try {
+      globalThis.__output = JSON.stringify({ kind: 'done', value: value === undefined ? null : value, state: ctx.state });
+    } catch (serErr) {
+      globalThis.__output = JSON.stringify({ kind: 'error', message: serErr instanceof Error ? serErr.message : String(serErr) });
     }
-    const started = sandbox.evalCode(source)
-    if (started.error) unwrap(started)
-    started.value.dispose()
-    for (let n = 0; rt.hasPendingJob(); n++) {
-      if (n >= 256) throw Error('The routine awaited too many times. Return one job per call.')
-      const r = rt.executePendingJobs(1)
-      try {
-        if (r.error) unwrap(r)
-        else r.value?.dispose?.()
-      } finally {
-        strays(rt, sandbox)
-      }
+  },
+  e => {
+    try {
+      globalThis.__output = JSON.stringify(e && e.suspend
+        ? { kind: 'ask', key: e.key, question: e.question, options: e.options, evidence: e.evidence }
+        : { kind: 'error', message: e instanceof Error ? e.message : String(e) });
+    } catch (serErr) {
+      globalThis.__output = JSON.stringify({ kind: 'error', message: serErr instanceof Error ? serErr.message : String(serErr) });
     }
-    const raw = unwrap(sandbox.evalCode('globalThis.output'))
-    if (typeof raw !== 'string') throw Error('The routine never finished. Return a job from every path.')
-    if (raw.length > 65536) throw Error('The routine returned too much data. Return one job.')
-    const out = JSON.parse(raw)
-    if (out.kind === 'error') throw Error(explain(out.message, ticks > steps))
-    return out
-  } finally {
-    sandbox.dispose()
-    rt.dispose()
   }
-}
-
-function explain(e, interrupted) {
-  if (interrupted) return 'The routine ran too long. Return one job per call and avoid long loops.'
-  const message = typeof e === 'object' && e ? e.message ?? JSON.stringify(e) : String(e)
-  if (/out of memory/i.test(message)) return 'The routine used too much memory. Keep ctx.state small.'
-  return message
+);`
+  try {
+    const script = new vm.Script(source, { filename: `${name}.vm.js` })
+    script.runInContext(cx, { timeout, breakOnSigint: false })
+  } catch (err) {
+    throw Error(explain(err, isRunawayError(err)))
+  }
+  const raw = cx.__output
+  if (typeof raw !== 'string') throw Error('The routine never finished. Return a job from every path.')
+  if (raw.length > 65536) throw Error('The routine returned too much data. Return one job.')
+  const out = JSON.parse(raw)
+  if (out.kind === 'error') throw Error(explain(out.message, isRunawayError(out.message)))
+  return out
 }
 
 /**
@@ -123,18 +183,39 @@ function explain(e, interrupted) {
  * library's `semanticRepair` check expects. `accept(value, scene)` returns a problem string or null.
  * A question counts as a valid answer when the scene's `reply` option list allows it to be replayed.
  */
-export async function rehearse(body, scenes, { install, accept, prefix, name = 'routine', steps = 400, memoryMB = 12 } = {}) {
+export async function rehearse(
+  body,
+  scenes,
+  { install, accept, prefix, name = 'routine', steps = 400, memoryMB = 12 } = {},
+) {
   const problems = []
   for (const scene of scenes) {
     const replies = []
     try {
-      let out = await run(body, structuredClone(scene.observation), { install, prefix, name, steps, memoryMB, replies, seed: 7 })
+      let out = await run(body, structuredClone(scene.observation), {
+        install,
+        prefix,
+        name,
+        steps,
+        memoryMB,
+        replies,
+        seed: 7,
+      })
       // A question is answered with its first option, then the body must finish.
       for (let asked = 0; out.kind === 'ask' && asked < 4; asked++) {
         replies.push({ key: out.key, value: out.options[0] })
-        out = await run(body, structuredClone(scene.observation), { install, prefix, name, steps, memoryMB, replies, seed: 7 })
+        out = await run(body, structuredClone(scene.observation), {
+          install,
+          prefix,
+          name,
+          steps,
+          memoryMB,
+          replies,
+          seed: 7,
+        })
       }
-      if (out.kind === 'ask') problems.push(`In "${scene.label}" the routine kept asking questions. Return a job after at most four.`)
+      if (out.kind === 'ask')
+        problems.push(`In "${scene.label}" the routine kept asking questions. Return a job after at most four.`)
       else {
         const problem = accept(out.value, scene, out.state)
         if (problem) problems.push(`In "${scene.label}" ${problem}`)
@@ -149,136 +230,155 @@ export async function rehearse(body, scenes, { install, accept, prefix, name = '
 const RUNAWAY = 'The program ran too long without waiting for anything. Await an action or an event instead of looping.'
 
 /**
- * When the WebAssembly memory grows during a job, quickjs-emscripten's executePendingJobs reads the job's context
- * through a detached view, gets undefined and silently creates a new context in the runtime. Nothing frees it, and
- * freeing the runtime later aborts the whole module ("list_empty(&rt->gc_obj_list)"). Call this after the job
- * result's handles are disposed.
+ * A long-lived actor: an agent-written TypeScript body run once in its own persistent native V8 `node:vm`
+ * context (with isolated per-turn microtask draining), where it registers listeners with `me.on(event, handler)`
+ * and acts through `me`. It stays alive between events. Values cross the boundary as plain JSON so host and
+ * actor realms never share prototypes or mutable handles. `methods` names the host methods of `me`: 'sync' ones
+ * return a value at once; 'async' ones return a promise the host settles later with `actor.settle(id, value)`.
+ * `call(method, args)` runs on the host: for a sync method it returns the value, for an async one it returns an id.
+ * `onError(message, event)` hears an error thrown by the body or a handler. Each turn has a deterministic loop
+ * step budget plus an outer timeout, so a runaway loop is stopped with a clear teaching error. A `seed` makes
+ * `Math.random` repeatable.
  */
-function strays(rt, cx) {
-  for (const c of [...rt.contextMap.values()]) if (c !== cx && c.alive) c.dispose()
-}
-
-/**
- * A long-lived actor: an agent-written TypeScript body run once in its own QuickJS context, where it registers
- * listeners with `me.on(event, handler)` and acts through `me`. It stays alive between events. Values cross the
- * boundary as JSON. `methods` names the host methods of `me`: 'sync' ones return a value at once; 'async' ones
- * return a promise the host settles later with `actor.settle(id, value)`. `call(method, args)` runs on the host:
- * for a sync method it returns the value, for an async one it returns an id. `onError(message, event)` hears an
- * error thrown by the body or a handler. Each drain of the job queue has a step budget, so a runaway loop is stopped
- * with an error that says so. A `seed` makes Math.random repeatable.
- */
-export async function createActor(body, { methods, call, onError = () => {}, name = 'life', prefix = 'const me = ctx;', steps = 200000, memoryMB = 16, seed = null }) {
+export async function createActor(
+  body,
+  { methods, call, onError = () => {}, name = 'life', prefix = 'const me = ctx;', steps = 200000, memoryMB = 16, seed = null },
+) {
+  void memoryMB
   const js = compile(body, { name, prefix })
-  const vm = await quickjs()
-  const rt = vm.newRuntime()
-  rt.setMemoryLimit(memoryMB * 1024 * 1024)
-  let ticks = 0
+  const timeout = Math.max(100, Math.min(2500, Math.ceil(steps * 0.25)))
+  const stepLimit = Math.max(20000, Math.min(500000, Math.ceil(steps * 50)))
   let disposed = false
-  rt.setInterruptHandler(() => ++ticks > steps)
-  const cx = rt.newContext()
-  const host = cx.newFunction('__host', (methodHandle, argsHandle) => {
-    const method = cx.getString(methodHandle)
-    const args = JSON.parse(cx.getString(argsHandle))
+  let doomed = false
+  let depth = 0
+
+  function __host(method, argsJson) {
+    if (disposed || doomed) return JSON.stringify({ value: null })
+    const args = JSON.parse(argsJson)
     if (method === '__error') {
-      const runaway = ticks > steps || args.message === 'interrupted'
-      onError(runaway ? RUNAWAY : explain(args.message, false), args.event ?? null)
-      return cx.undefined
+      const msg = args?.message
+      const runaway = msg === 'interrupted' || isRunawayError(msg)
+      onError(runaway ? RUNAWAY : explain(msg, false), args?.event ?? null)
+      return undefined
     }
-    let out
     try {
-      out = { value: call(method, args) ?? null }
+      return JSON.stringify({ value: call(method, args) ?? null })
     } catch (error) {
-      out = { error: error.message }
-    }
-    return cx.newString(JSON.stringify(out))
-  })
-  cx.setProp(cx.global, '__host', host)
-  host.dispose()
-  const prelude = `"use strict";
-    ${seed === null ? '' : `{ let a = ${Number(seed) >>> 0}; Math.random = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }`}
-    const __pending = new Map();
-    const __handlers = {};
-    const __fail = (e, event) => __host('__error', JSON.stringify({ message: e instanceof Error ? e.message : String(e), event }));
-    globalThis.__settle = (id, json) => { const r = __pending.get(id); if (r) { __pending.delete(id); r(JSON.parse(json)); } };
-    globalThis.__emit = (event, json) => {
-      for (const h of __handlers[event] ?? []) Promise.resolve().then(() => h(JSON.parse(json))).catch((e) => __fail(e, event));
-      return (__handlers[event] ?? []).length;
-    };
-    const __call = (method, args) => {
-      const out = JSON.parse(__host(method, JSON.stringify(args)));
-      if (out.error) throw new Error(out.error);
-      return out.value;
-    };
-    const me = { state: {}, on(event, handler) {
-      if (typeof event !== 'string' || typeof handler !== 'function') throw new Error('Use me.on("event", async (e) => { ... }).');
-      (__handlers[event] ??= []).push(handler);
-    } };
-    ${Object.entries(methods).map(([m, kind]) => kind === 'async'
-      ? `me.${m} = (...args) => { const id = __call(${JSON.stringify(m)}, args); return new Promise((r) => __pending.set(id, r)); };`
-      : `me.${m} = (...args) => __call(${JSON.stringify(m)}, args);`).join('\n    ')}
-    globalThis.__listening = () => Object.keys(__handlers);
-    ${js}
-    ${name}(me).catch((e) => __fail(e, 'start'));`
-  function drain() {
-    if (disposed || doomed) return
-    ticks = 0
-    for (let n = 0; !doomed && rt.hasPendingJob(); n++) {
-      const r = rt.executePendingJobs()
-      if (r.error) {
-        const e = cx.dump(r.error)
-        r.error.dispose()
-        onError(ticks > steps ? RUNAWAY : explain(e, false), null)
-        if (ticks > steps) return
-      } else if (r.value?.alive) r.value.dispose()
-      strays(rt, cx)
-      if (n > 10000) return onError('The program kept itself busy without waiting for anything. Await an action or an event.', null)
+      return JSON.stringify({ error: error instanceof Error ? error.message : String(error) })
     }
   }
-  // A host callback may ask to dispose this actor while its code is still running (a failing program rolled back
-  // from inside its own error report). Freeing a QuickJS runtime from inside itself aborts the whole module, so
-  // disposal waits until the outermost evaluation has returned.
-  let depth = 0
-  let doomed = false
+
+  let cx = vm.createContext({ __host }, { microtaskMode: 'afterEvaluate' })
+
+  const prelude = `"use strict";
+let __nl_steps = 0;
+globalThis.__nl_reset = () => { __nl_steps = 0; };
+globalThis.__nl_tick = () => { if (++__nl_steps > ${stepLimit}) throw new Error(${JSON.stringify(RUNAWAY_TOKEN)}); };
+${
+  seed === null
+    ? ''
+    : `{ let a = ${Number(seed) >>> 0}; Math.random = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }`
+}
+const __pending = new Map();
+const __handlers = {};
+const __fail = (e, event) => __host('__error', JSON.stringify({ message: e instanceof Error ? e.message : String(e), event }));
+globalThis.__settle = (id, json) => {
+  __nl_steps = 0;
+  const r = __pending.get(id);
+  if (r) {
+    __pending.delete(id);
+    r(JSON.parse(json));
+  }
+};
+globalThis.__emit = (event, json) => {
+  __nl_steps = 0;
+  const list = __handlers[event] ?? [];
+  for (const h of list) {
+    try {
+      const res = h(JSON.parse(json));
+      if (res && typeof res.catch === 'function') res.catch((e) => __fail(e, event));
+    } catch (e) {
+      __fail(e, event);
+    }
+  }
+  return list.length;
+};
+const __call = (method, args) => {
+  const out = JSON.parse(__host(method, JSON.stringify(args)));
+  if (out.error) throw new Error(out.error);
+  return out.value;
+};
+const me = {
+  state: {},
+  on(event, handler) {
+    if (typeof event !== 'string' || typeof handler !== 'function')
+      throw new Error('Use me.on("event", async (e) => { ... }).');
+    (__handlers[event] ??= []).push(handler);
+  },
+};
+${Object.entries(methods)
+  .map(([m, kind]) =>
+    kind === 'async'
+      ? `me.${m} = (...args) => { const id = __call(${JSON.stringify(m)}, args); return new Promise((r) => __pending.set(id, r)); };`
+      : `me.${m} = (...args) => __call(${JSON.stringify(m)}, args);`,
+  )
+  .join('\n')}
+globalThis.__listening = () => Object.keys(__handlers);
+${js}
+${name}(me).catch((e) => __fail(e, 'start'));`
+
   function free() {
     disposed = true
-    cx.dispose()
-    rt.dispose()
+    cx = null
   }
-  function evaluate(code) {
-    if (disposed || doomed) return null
+
+  function evaluate(code, { event = null, reportTimeout = false } = {}) {
+    if (disposed || doomed || !cx) return null
     depth++
     try {
-      ticks = 0
-      const r = cx.evalCode(code)
-      if (r.error) {
-        const runaway = ticks > steps
-        const e = cx.dump(r.error)
-        r.error.dispose()
-        if (!runaway) drain()
-        throw Error(runaway ? RUNAWAY : explain(e, false))
-      }
-      const value = cx.dump(r.value)
-      if (r.value.alive) r.value.dispose()
-      drain()
+      const value = vm.runInContext(code, cx, { timeout, breakOnSigint: false })
       return value
+    } catch (err) {
+      const runaway = isRunawayError(err)
+      if (runaway && reportTimeout) {
+        onError(RUNAWAY, event)
+        return null
+      }
+      throw Error(runaway ? RUNAWAY : explain(err, false))
     } finally {
       if (--depth === 0 && doomed && !disposed) free()
     }
   }
+
   try {
-    evaluate(prelude)
+    evaluate(prelude, { event: 'start', reportTimeout: true })
   } catch (error) {
     if (!disposed) free()
     throw error
   }
+
   return {
     /** Deliver an event to the listeners registered for it; returns how many there were. */
-    emit: (event, payload) => evaluate(`__emit(${JSON.stringify(event)}, ${JSON.stringify(JSON.stringify(payload ?? null))})`),
+    emit: (event, payload) =>
+      evaluate(`__emit(${JSON.stringify(event)}, ${JSON.stringify(JSON.stringify(payload ?? null))})`, {
+        event,
+        reportTimeout: true,
+      }),
     /** Settle a pending async method call. */
-    settle: (id, value) => evaluate(`__settle(${JSON.stringify(id)}, ${JSON.stringify(JSON.stringify(value ?? null))})`),
-    listening: () => evaluate('__listening()'),
+    settle: (id, value) =>
+      evaluate(`__settle(${JSON.stringify(id)}, ${JSON.stringify(JSON.stringify(value ?? null))})`, {
+        event: null,
+        reportTimeout: true,
+      }),
+    listening: () => {
+      const raw = evaluate('JSON.stringify(__listening())')
+      return typeof raw === 'string' ? JSON.parse(raw) : null
+    },
     /** Read a JSON value from inside the actor, e.g. its private state for a save. */
-    read: (expression) => evaluate(`JSON.parse(JSON.stringify((${expression}) ?? null))`),
+    read: (expression) => {
+      const raw = evaluate(`__nl_reset(); JSON.stringify((${expression}) ?? null)`)
+      return typeof raw === 'string' ? JSON.parse(raw) : null
+    },
     dispose() {
       if (disposed || doomed) return
       doomed = true

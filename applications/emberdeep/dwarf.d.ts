@@ -22,11 +22,11 @@ interface Ctx {
   /** 10 is whole, 0 is dead. */
   health: number
   /** The kind of item in hand, or null. */
-  carrying: string | null
+  carrying: keyof Stock | null
   /** 0 to 10. Higher works faster. */
   skills: Record<Skill, number>
   /** Private notes kept between calls. Set fields on it to remember things. */
-  state: Record<string, any>
+  state: DwarfState
   others: Other[]
   /** Relationships with other living dwarves (positive is friendship/ally, negative is rivalry/feud). */
   bonds: Bond[]
@@ -95,7 +95,26 @@ interface Ctx {
   /** Broadcast a hold-wide signal to coordinate other dwarves (visible in ctx.signals). */
   rally(msg: string): void
   /** Ask your own judgment to choose one of options. Use a fixed key for each kind of question. */
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
+}
+interface DwarfState {
+  digs?: number
+  posted?: boolean
+  locked?: string
+  holder?: string | null
+  first?: boolean
+  refused?: string
+  [key: string]: unknown
+}
+interface BoardPayload {
+  id?: string
+  kind?: string
+  x?: number
+  y?: number
+  recipe?: Recipe
+  missingInput?: keyof Stock | null
+  note?: string
+  [key: string]: unknown
 }
 type Work = 'dig' | 'haul' | 'harvest' | 'chop' | 'build' | 'craft'
 type Recipe = 'meal' | 'ingot' | 'block' | 'jewel' | 'bolt' | 'ale' | 'runegear'
@@ -253,11 +272,11 @@ interface BoardEntry {
   x: number
   y: number
   age: number
-  payload: any
+  payload: BoardPayload
 }
 interface BoardApi {
   /** Post a structured message onto `channel` (e.g. 'ore-drops', 'forge-queue', 'alerts') for other dwarves to consume. */
-  post(channel: string, payload: Record<string, any> | string | number | boolean): BoardEntry
+  post(channel: string, payload: BoardPayload | string | number | boolean): BoardEntry
   /** Read recent messages on `channel`, oldest first (newest last). */
   read(channel: string): BoardEntry[]
 }

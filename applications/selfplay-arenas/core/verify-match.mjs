@@ -999,6 +999,24 @@ export async function verifyMultiWorld({
   return writeReportAndCapture(payload, { workspaceDir, reportFile, captureDir })
 }
 
+function compactForCliStdout(result, includeFullEvents = false) {
+  if (includeFullEvents || !result || typeof result !== 'object') return result
+  const stripMatches = (matches) =>
+    Array.isArray(matches)
+      ? matches.map(({ sampleEvents, ...rest }) => rest)
+      : matches
+  const out = { ...result }
+  if (Array.isArray(out.matches)) out.matches = stripMatches(out.matches)
+  if (Array.isArray(out.worlds)) {
+    out.worlds = out.worlds.map((w) =>
+      w && typeof w === 'object' && Array.isArray(w.matches)
+        ? { ...w, matches: stripMatches(w.matches) }
+        : w,
+    )
+  }
+  return out
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const argv = process.argv.slice(2)
   const worldId = arg(argv, '--world', null)
@@ -1016,6 +1034,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const enableRegimes = hasFlag(argv, '--no-regimes') ? false : undefined
   const reportFile = arg(argv, '--report-file', null)
   const captureDir = arg(argv, '--capture-dir', null)
+  const fullEvents = hasFlag(argv, '--full-events')
 
   if (inspectObs) {
     if (!worldId && !worldFile) {
@@ -1050,7 +1069,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       reportFile,
       captureDir,
     })
-    console.log(JSON.stringify(result, null, 2))
+    console.log(JSON.stringify(compactForCliStdout(result, fullEvents), null, 2))
     process.exit(result.ok ? 0 : 1)
   }
 

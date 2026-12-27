@@ -1,5 +1,5 @@
 // Contract for live Guild doctrines in Aether Syndicate: Living Clockwork Metropolis.
-// Doctrines run in an isolated QuickJS sandbox as:
+// Doctrines run in the native V8 TypeScript runtime as:
 //   async function routine(ctx: GuildCtx): Promise<GuildAction | GuildAction[] | void>
 
 type DistrictId = 'foundry' | 'exchange' | 'dockyards' | 'spire' | 'underworks' | 'alchemist'
@@ -306,39 +306,47 @@ interface RivalGuildView {
   relation: number
 }
 
-interface GuildAction {
-  type:
-    | 'buy'
-    | 'sell'
-    | 'placeLimitOrder'
-    | 'writeFuture'
-    | 'insureCorridor'
-    | 'whistleblow'
-    | 'hostileBid'
-    | 'proposeCartel'
-    | 'buildWorkshop'
-    | 'dispatchAirship'
-    | 'lobbyCouncil'
-    | 'smuggle'
-    | 'hireGuard'
-    | 'sabotage'
-  role?: OperativeRole
-  districtId?: DistrictId
-  fromDistrict?: DistrictId
-  toDistrict?: DistrictId
-  resource?: ResourceId
-  side?: OrderSide
-  qty?: number
-  limitPrice?: number
-  strikePrice?: number
-  dueDay?: number
-  premiumCrowns?: number
-  kind?: WorkshopKind
-  proposal?: CouncilProposal
-  spend?: number
-  count?: number
-  targetGuildId?: GuildId
+interface GuildState {
+  [key: string]: unknown
 }
+
+type GuildAction =
+  | { type: 'buy'; role?: OperativeRole; districtId: DistrictId; resource: ResourceId; qty: number }
+  | { type: 'sell'; role?: OperativeRole; districtId: DistrictId; resource: ResourceId; qty: number }
+  | {
+      type: 'placeLimitOrder'
+      role?: OperativeRole
+      districtId: DistrictId
+      resource: ResourceId
+      side: OrderSide
+      qty: number
+      limitPrice: number
+    }
+  | {
+      type: 'writeFuture'
+      role?: OperativeRole
+      resource: ResourceId
+      qty: number
+      strikePrice: number
+      dueDay: number
+    }
+  | { type: 'insureCorridor'; role?: OperativeRole; fromDistrict: DistrictId; toDistrict: DistrictId }
+  | { type: 'whistleblow'; role?: OperativeRole; targetGuildId: GuildId }
+  | { type: 'hostileBid'; role?: OperativeRole; targetGuildId: GuildId; districtId: DistrictId; premiumCrowns: number }
+  | { type: 'proposeCartel'; role?: OperativeRole; targetGuildId: GuildId; resource: ResourceId }
+  | { type: 'buildWorkshop'; role?: OperativeRole; districtId: DistrictId; kind: WorkshopKind }
+  | {
+      type: 'dispatchAirship'
+      role?: OperativeRole
+      fromDistrict: DistrictId
+      toDistrict: DistrictId
+      resource: ResourceId
+      qty: number
+    }
+  | { type: 'lobbyCouncil'; role?: OperativeRole; proposal: CouncilProposal; spend?: number }
+  | { type: 'smuggle'; role?: OperativeRole; districtId: DistrictId; resource: ResourceId; qty: number }
+  | { type: 'hireGuard'; role?: OperativeRole; districtId: DistrictId; count?: number }
+  | { type: 'sabotage'; role?: OperativeRole; targetGuildId: GuildId; districtId: DistrictId }
 
 interface GuildCtx {
   now: number
@@ -363,7 +371,7 @@ interface GuildCtx {
   cartelFee: number
   standingOrders: string[]
   latestHeadline: string
-  state: Record<string, any>
+  state: GuildState
 
   // Quantitative Microstructure, Arbitrage & Manufacturing DAG APIs
   market: MarketApi
@@ -389,6 +397,6 @@ interface GuildCtx {
   sabotage(targetGuildId: GuildId, districtId: DistrictId): GuildAction
 
   // NatLang / Tinker scored strategic decisions
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
-  delegate(role: OperativeRole, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
+  delegate<T extends string = string>(role: OperativeRole, question: string, options: readonly T[], evidence?: unknown): Promise<T>
 }

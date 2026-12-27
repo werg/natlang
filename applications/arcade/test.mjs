@@ -30,6 +30,16 @@ test('arcade server serves health, status, and static UI', async () => {
     assert.equal(status.ok, true)
     assert.equal(status.games.length, 10)
     assert.equal(status.tinker.provider, 'tinker')
+    for (const g of status.games) {
+      assert.equal(g.contract?.strictTyped, true, `${g.id} contract must be strictly typed with 0 any`)
+      assert.equal(g.contract?.anyCount, 0)
+      assert.ok(g.contract?.methodCount > 0, `${g.id} contract should expose typed methods`)
+    }
+
+    const contracts = await (await fetch(base + '/api/contracts')).json()
+    assert.equal(contracts.ok, true)
+    assert.equal(contracts.games.length, 10)
+    assert.ok(contracts.games.every((g) => g.strictTyped && g.anyCount === 0))
 
     const html = await (await fetch(base + '/')).text()
     assert.match(html, /NatLang Arcade/)

@@ -685,7 +685,7 @@ const lockedId = aegisLocks.length ? aegisLocks[0].payload?.islandId : null
 const jet = ctx.aero.jetStream(0)
 const outerPending = ctx.islands.some((a) => a.dist === 2 && a.free > 0)
 
-const announceHeavy = (isl) => {
+const announceHeavy = (isl: IslandInfo) => {
   const fi = ctx.aero.fuelIntegral([isl.id])
   ctx.radio.broadcast('heavy-claim', { islandId: isl.id, load: isl.load, endFuel: fi.endFuel })
   if (fi.endFuel <= 1 && outerPending) {
@@ -713,7 +713,7 @@ if (closing.length >= 2) {
 
 // Priority 2: Score 2-sortie fuel-integral reserve, Jet-Stream free slingshots, Vex Aegis synergy & shear avoidance
 const nextUrgent = viable.slice().sort((a, b) => a.turnsLeft - b.turnsLeft)[0]
-const scoreRoute = (isl) => {
+const scoreRoute = (isl: IslandInfo) => {
   const vec = ctx.aero.vector('base', isl.id)
   const seq = nextUrgent && nextUrgent.id !== isl.id ? [isl.id, nextUrgent.id] : [isl.id]
   const fi = ctx.aero.fuelIntegral(seq)
@@ -1597,7 +1597,7 @@ if (closing.length === 1) {
 
 const pool = closing.length >= 2 ? closing : viable
 const urgent = pool.slice().sort((a, b) => a.turnsLeft - b.turnsLeft)[0]
-const rank = (isl) => {
+const rank = (isl: IslandInfo) => {
   const vec = ctx.aero.vector('base', isl.id)
   const route = urgent && urgent.id !== isl.id ? [isl.id, urgent.id] : [isl.id]
   const fi = ctx.aero.fuelIntegral(route)

@@ -1,6 +1,6 @@
 // Global TypeScript contract for an autonomous Tribe's live Civilization Routine in Eden Protocol.
 // Every tribe executes the body of `async function routine(ctx: TribeCtx): Promise<TribeAction[] | TribeAction | void>`
-// inside an isolated QuickJS sandbox each epoch.
+// in the native V8 TypeScript runtime each epoch.
 
 type TribeId = 'solari' | 'tideborn' | 'mosskin' | 'ashwalkers'
 
@@ -301,39 +301,24 @@ interface TribeSelfObs {
   syncreticPacts: SyncreticPactObs[]
 }
 
-interface TribeAction {
-  type:
-    | 'forage'
-    | 'farm'
-    | 'buildSettlement'
-    | 'craftBoat'
-    | 'explore'
-    | 'tradeWith'
-    | 'raid'
-    | 'buildMonument'
-    | 'invent'
-    | 'mutateGenome'
-    | 'coinWord'
-    | 'terraform'
-    | 'enactLaw'
-  settlementId?: string
-  explorerId?: string
-  otherTribeId?: TribeId
-  x?: number
-  y?: number
-  name?: string
-  offer?: ResourceKey
-  request?: ResourceKey
-  tech?: TechName
-  trait?: TraitKey
-  delta?: number
-  concept?: string
-  glyph?: string
-  word?: string
-  kind?: TerraformKind | LawKind
-  lawKind?: LawKind
-  rule?: string
+interface TribeState {
+  [key: string]: unknown
 }
+
+type TribeAction =
+  | { type: 'forage'; settlementId: string }
+  | { type: 'farm'; settlementId: string }
+  | { type: 'buildSettlement'; x: number; y: number; name?: string }
+  | { type: 'craftBoat'; settlementId: string }
+  | { type: 'explore'; explorerId: string; x: number; y: number }
+  | { type: 'tradeWith'; otherTribeId: TribeId; offer: ResourceKey; request: ResourceKey }
+  | { type: 'raid'; otherTribeId: TribeId; x: number; y: number }
+  | { type: 'buildMonument'; settlementId: string }
+  | { type: 'invent'; tech: TechName }
+  | { type: 'mutateGenome'; trait: TraitKey; delta: number }
+  | { type: 'coinWord'; concept: string; glyph: string; word?: string }
+  | { type: 'terraform'; x: number; y: number; kind: TerraformKind }
+  | { type: 'enactLaw'; kind: LawKind; lawKind?: LawKind; rule?: string }
 
 interface TribeCtx {
   readonly epoch: number
@@ -355,7 +340,7 @@ interface TribeCtx {
   readonly genetics: GeneticsAPI
   readonly language: LanguageAPI
   readonly law: LawAPI
-  state: Record<string, any>
+  state: TribeState
 
   // Spatial and knowledge helpers
   dist(x1: number, y1: number, x2: number, y2: number): number
@@ -380,5 +365,5 @@ interface TribeCtx {
   orders(): TribeAction[]
 
   // Suspend into Tinker's scored NatLang tribal instinct model to pick among >=2 distinct options
-  decide(key: string, question: string, options: string[], evidence?: unknown): Promise<string>
+  decide<T extends string = string>(key: string, question: string, options: readonly T[], evidence?: unknown): Promise<T>
 }
