@@ -22,3 +22,6 @@
 
 <!-- kb:kb_87f64f089e0c -->
 - **[pkg:lang-python | lift=0.31]** When the task asks to implement a Python function (e.g. task_func) in solution.py, immediately write the file with the required function via env.writeFile — do NOT run ls or read the missing file first. The file does not exist yet; reading it returns an error. Write the file first, then verify with python3 -c "import solution; print(solution.<exact_name>(...))".
+
+<!-- kb:kb_30090bad16da -->
+- **[pkg:lang-python | lift=0.33]** Python solution.py tasks: write the file FIRST, then verify. Avoid spending the turn reading instruction.md/README or running broad exploration before writing. After writing, run python3 -c "import solution; print(solution.<fn>(<args>))" to confirm the import works and the function runs. A missing solution.py causes ModuleNotFoundError in the verifier.

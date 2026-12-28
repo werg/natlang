@@ -5,7 +5,8 @@
   "description": "Python debugging, pytest reproduction, and minimal patch procedures.",
   "include": [
     "SKILL.md",
-    "reproducePytest.nl"
+    "reproducePytest.nl",
+    "repoPath.ts"
   ],
   "dependencies": {
     "polyglot-build-test": "0.1.0"
