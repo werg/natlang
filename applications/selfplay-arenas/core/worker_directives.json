@@ -1,0 +1,5 @@
+{
+  "handler": "if heat >= 60 prioritize relay_dossiers; when hazard_imminent prioritize lay_low; when pivot_soon prioritize steal_dossiers; prefer relay_dossiers; avoid blind_rush.",
+  "field_agent": "if heat >= 60 prioritize relay_dossiers; when hazard_imminent avoid steal_dossiers; when pivot_soon prioritize steal_dossiers; prefer steal_dossiers; avoid blind_rush.",
+  "counterintel": "if heat >= 60 prioritize surveil_hotspot; when hazard_imminent avoid burn_enemy_cover; when pivot_soon prioritize forge_intel; prefer burn_enemy_cover; avoid forge_intel."
+}
