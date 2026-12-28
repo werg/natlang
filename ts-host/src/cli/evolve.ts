@@ -1064,15 +1064,28 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           }
           if (rel === 'SKILL.md' || rel.endsWith('/SKILL.md')) {
             const skillText = readFileSync(join(stageDir, rel), 'utf8');
+            const existingTargetSkillPath = join(targetRoot, rel);
+            const existingTargetKbIds = new Set<string>();
+            if (existsSync(existingTargetSkillPath)) {
+              const targetSkillText = readFileSync(existingTargetSkillPath, 'utf8');
+              const targetGradIdx = targetSkillText.indexOf('## Graduated Experience');
+              if (targetGradIdx >= 0) {
+                for (const m of targetSkillText.slice(targetGradIdx).matchAll(/<!--\s*kb:([A-Za-z0-9_:-]+)\s*-->/g)) {
+                  existingTargetKbIds.add(m[1]!);
+                }
+              }
+            }
             const pkgMatch = /^packages\/([^/]+)\/SKILL\.md$/.exec(rel);
             const allowedExports = (pkgMatch && stagedPkgExports.get(pkgMatch[1]!)) || stagedAllExports;
-            // Check EVERY graduated bullet verbatim and enforce KB provenance (uses>=4 & observedLift>=0.25)
-            // on all graduated `kb:*` bullets, plus check all non-fenced prose for leaked benchmark headers/paths.
+            // Enforce KB provenance (uses>=4 & observedLift>=0.25) on every newly graduated `kb:*` bullet
+            // (pre-existing target bullets already committed on the target domain are grandfathered so legacy
+            // graduations do not permanently block future promotions), plus check all non-fenced prose.
             const gradIdx = skillText.indexOf('## Graduated Experience');
             if (gradIdx >= 0) {
               const gradSection = skillText.slice(gradIdx);
               for (const m of gradSection.matchAll(/<!--\s*kb:([A-Za-z0-9_:-]+)\s*-->/g)) {
                 const kbId = m[1]!;
+                if (existingTargetKbIds.has(kbId)) continue;
                 const rec = kbRecordsById.get(kbId);
                 if (!rec || rec.uses < 4 || rec.observedLift < 0.25) {
                   skillHygieneErrors.push(

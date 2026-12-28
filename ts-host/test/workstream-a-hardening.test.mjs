@@ -705,6 +705,23 @@ test('5. Hygiene holes closed: orphan dirs, empty stubs, single-puzzle solvers, 
     );
     const promoUnproven = await runEvolveJson(['promote', dom, '--into', dstDom, '--json']);
     assert.match(String(promoUnproven.json.codeRejectedReason ?? ''), /lacks required KB provenance/i);
+
+    // `evolve promote` must succeed outside node_modules when a package helper imports `@natlang/node`,
+    // and must grandfather pre-existing legacy `kb:*` bullets on the target domain while still admitting new proven bullets.
+    const legacySkill = `# good-pkg\n\nReusable playbook guidance.\n\n## Graduated Experience\n\n<!-- kb:${lowUses.recordId} -->\n- **[domain:test-domain | lift=0.50]** Legacy pre-existing graduated bullet.\n`;
+    writeFileSync(join(dstDom, 'packages', 'good-pkg', 'SKILL.md'), legacySkill);
+    writeFileSync(
+      join(dom, 'packages', 'good-pkg', 'SKILL.md'),
+      `${legacySkill}\n<!-- kb:${proven.recordId} -->\n- **[domain:test-domain | lift=0.60]** Always validate schema invariants before writing summaries.\n`,
+    );
+    writeFileSync(
+      join(dom, 'packages', 'good-pkg', 'helper.ts'),
+      "import { compressOutput } from '@natlang/node';\nexport async function summarizeText(p: string): Promise<unknown> { return compressOutput(p.trim(), 'summary'); }\n",
+    );
+    const promoWithRuntimeAndLegacy = await runEvolveJson(['promote', dom, '--into', dstDom, '--json']);
+    assert.equal(promoWithRuntimeAndLegacy.json.codeRejectedReason, undefined, `unexpected reject: ${promoWithRuntimeAndLegacy.json.codeRejectedReason}`);
+    assert.ok(promoWithRuntimeAndLegacy.json.codePromoted.includes('packages/good-pkg/helper.ts'));
+    assert.ok(promoWithRuntimeAndLegacy.json.codePromoted.includes('packages/good-pkg/SKILL.md'));
   } finally {
     rmSync(kbWork, { recursive: true, force: true });
   }
