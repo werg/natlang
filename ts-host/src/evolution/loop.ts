@@ -50,6 +50,7 @@ import {
   matchDomainPackages,
   mountDomainPackages,
   type CapabilityObservation,
+  type DiscoveredDomainPackage,
   type MountedDomainBundle,
   type WeakCapabilitySummary,
 } from '../package/domain-packages.js';
@@ -588,6 +589,55 @@ export function collectPackageExportedHelpers(dirAbs: string): Set<string> {
     } catch { /* ignore */ }
   }
   return out;
+}
+
+/**
+ * Collect exported helper name sets for every package in a domain, including both the domain
+ * `kernel/` exports and the transitive exports of sibling packages listed in `manifest.dependencies`.
+ * Shared by `consolidateDomainWorkspace` and `evolve promote` so cross-package dependency helpers
+ * (e.g. `build-c-cpp` calling `polyglot-build-test`) pass SKILL.md hygiene verification.
+ */
+export function collectDomainPackageExportSets(
+  domainRoot: string,
+  discovered?: readonly DiscoveredDomainPackage[],
+): {
+  kernelExports: Set<string>;
+  pkgExportsById: Map<string, Set<string>>;
+  allDomainExports: Set<string>;
+} {
+  const root = resolve(domainRoot);
+  const packages = discovered ?? discoverDomainPackages(root);
+  const kernelExports = collectPackageExportedHelpers(join(root, 'kernel'));
+  const directById = new Map<string, Set<string>>();
+  const pkgByKey = new Map<string, DiscoveredDomainPackage>();
+  for (const pkg of packages) {
+    directById.set(pkg.id, collectPackageExportedHelpers(pkg.root));
+    pkgByKey.set(pkg.id, pkg);
+    if (pkg.name) pkgByKey.set(pkg.name, pkg);
+  }
+  const pkgExportsById = new Map<string, Set<string>>();
+  const allDomainExports = new Set<string>(kernelExports);
+  for (const pkg of packages) {
+    const merged = new Set<string>(kernelExports);
+    const visited = new Set<string>();
+    const queue: DiscoveredDomainPackage[] = [pkg];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur.id)) continue;
+      visited.add(cur.id);
+      for (const h of directById.get(cur.id) ?? []) merged.add(h);
+      const deps = cur.manifest?.dependencies;
+      if (deps && typeof deps === 'object') {
+        for (const depKey of Object.keys(deps)) {
+          const depPkg = pkgByKey.get(depKey);
+          if (depPkg && !visited.has(depPkg.id)) queue.push(depPkg);
+        }
+      }
+    }
+    pkgExportsById.set(pkg.id, merged);
+    for (const h of merged) allDomainExports.add(h);
+  }
+  return { kernelExports, pkgExportsById, allDomainExports };
 }
 
 /**
@@ -2188,12 +2238,7 @@ export function consolidateDomainWorkspace(
   const pkgSkillById = new Map<string, string>(
     packages.map((p) => [p.id, p.skillPath ?? join(p.root, 'SKILL.md')]),
   );
-  const kernelExports = collectPackageExportedHelpers(join(root, 'kernel'));
-  const pkgExportsById = new Map<string, Set<string>>(
-    packages.map((p) => [p.id, new Set([...kernelExports, ...collectPackageExportedHelpers(p.root)])]),
-  );
-  const allDomainExports = new Set<string>(kernelExports);
-  for (const s of pkgExportsById.values()) for (const h of s) allDomainExports.add(h);
+  const { pkgExportsById, allDomainExports } = collectDomainPackageExportSets(root, packages);
   const domainFallbackScope = options.domain
     ? (`domain:${String(options.domain).replace(/^@[^/]+\//, '').replace(/^domain-/, '')}` as ExperienceScope)
     : undefined;

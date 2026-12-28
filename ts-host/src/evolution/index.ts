@@ -18,6 +18,7 @@ export type {
 export {
   captureWorkspaceDiff,
   checkLessonGraduationHygiene,
+  collectDomainPackageExportSets,
   collectPackageExportedHelpers,
   consolidateDomainWorkspace,
   createTaskEnvironment,

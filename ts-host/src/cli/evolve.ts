@@ -10,7 +10,7 @@ import { checkDomainAndPackages } from '../compiler/project.js';
 import {
   candidatesTieOnRank,
   checkLessonGraduationHygiene,
-  collectPackageExportedHelpers,
+  collectDomainPackageExportSets,
   consolidateDomainWorkspace,
   createNatlangDomainArchitect,
   createNatlangDomainConsolidator,
@@ -1016,15 +1016,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         const tsHelperErrors: string[] = [];
         const skillHygieneErrors: string[] = [];
         const packageStructureErrors: string[] = [];
-        const stagedKernelExports = collectPackageExportedHelpers(join(stageDir, 'kernel'));
-        const stagedAllExports = new Set<string>(stagedKernelExports);
-        const stagedPkgExports = new Map<string, Set<string>>();
         const stagedPackages = discoverDomainPackages(stageDir);
-        for (const pkg of stagedPackages) {
-          const exps = new Set<string>([...stagedKernelExports, ...collectPackageExportedHelpers(pkg.root)]);
-          stagedPkgExports.set(pkg.id, exps);
-          for (const h of exps) stagedAllExports.add(h);
-        }
+        const { pkgExportsById: stagedPkgExports, allDomainExports: stagedAllExports } =
+          collectDomainPackageExportSets(stageDir, stagedPackages);
         // Reject orphan package directories (missing valid natlang.json) and empty stub packages
         // (0 .ts/.nl modules and <250-char SKILL.md).
         const stagedPackagesDir = join(stageDir, 'packages');

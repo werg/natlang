@@ -77,3 +77,15 @@ export function normalizeResultRows(rows: readonly (readonly unknown[])[], decim
     }),
   );
 }
+
+/** Build a percentage-ratio SELECT expression: ROUND(CAST(numerator AS REAL) / NULLIF(denominator, 0) * 100.0, decimals) AS alias. */
+export function buildPercentageRatioSql(numeratorExpr: string, denominatorExpr: string, alias: string, decimals: number = 2): string {
+  if (!numeratorExpr || !denominatorExpr || !alias) {
+    throw new Error('buildPercentageRatioSql requires numeratorExpr, denominatorExpr, and alias');
+  }
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 10) {
+    throw new Error('decimals must be an integer between 0 and 10');
+  }
+  const safeAlias = quoteIdentifier(alias);
+  return `ROUND(CAST(${numeratorExpr} AS REAL) / NULLIF(${denominatorExpr}, 0) * 100.0, ${decimals}) AS ${safeAlias}`;
+}

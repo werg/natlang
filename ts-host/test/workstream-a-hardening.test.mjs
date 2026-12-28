@@ -722,6 +722,31 @@ test('5. Hygiene holes closed: orphan dirs, empty stubs, single-puzzle solvers, 
     assert.equal(promoWithRuntimeAndLegacy.json.codeRejectedReason, undefined, `unexpected reject: ${promoWithRuntimeAndLegacy.json.codeRejectedReason}`);
     assert.ok(promoWithRuntimeAndLegacy.json.codePromoted.includes('packages/good-pkg/helper.ts'));
     assert.ok(promoWithRuntimeAndLegacy.json.codePromoted.includes('packages/good-pkg/SKILL.md'));
+
+    // Cross-package dependency helpers declared in `natlang.json#dependencies` must be allowed in dependent `SKILL.md`
+    for (const root of [dom, dstDom]) {
+      mkdirSync(join(root, 'packages', 'dep-consumer'), { recursive: true });
+      writeFileSync(
+        join(root, 'packages', 'dep-consumer', 'natlang.json'),
+        JSON.stringify({
+          schema: 'natlang.package/v2',
+          name: 'demo-dep-consumer',
+          version: '0.1.0',
+          description: 'Depends on good-pkg.',
+          include: ['SKILL.md'],
+          dependencies: { 'good-pkg': '0.1.0' },
+          domainPackage: { domain: 'test-domain', skill: 'SKILL.md' },
+        }, null, 2) + '\n',
+      );
+      writeFileSync(join(root, 'packages', 'dep-consumer', 'SKILL.md'), '# dep-consumer\n\nUses shared helpers.\n');
+    }
+    writeFileSync(
+      join(dom, 'packages', 'dep-consumer', 'SKILL.md'),
+      '# dep-consumer\n\nReusable playbook for native build diagnostics and bounded log inspection across C/C++ and polyglot workspaces.\n\n1. Call helper.summarizeText(output) from good-pkg to bound noisy build logs before diagnosing compiler or linker errors.\n2. Apply a minimal patch, re-run the targeted failing test first, and verify surrounding suites still pass cleanly.\n',
+    );
+    const promoCrossPkgDep = await runEvolveJson(['promote', dom, '--into', dstDom, '--json']);
+    assert.equal(promoCrossPkgDep.json.codeRejectedReason, undefined, `unexpected cross-pkg dep reject: ${promoCrossPkgDep.json.codeRejectedReason}`);
+    assert.ok(promoCrossPkgDep.json.codePromoted.includes('packages/dep-consumer/SKILL.md'));
   } finally {
     rmSync(kbWork, { recursive: true, force: true });
   }
