@@ -34,7 +34,7 @@ export function titleMatches(leftTitle: string, rightTitle: string): boolean {
   const minLen = Math.min(lTokens.length, rTokens.length);
   if (overlap >= minLen) return true;
   const overlapRatio = overlap / Math.max(lTokens.length, rTokens.length);
-  return overlapRatio >= 0.6;
+  return overlapRatio >= 0.75;
 }
 
 export function manufacturerMatches(leftMfr: string, rightMfr: string): boolean {
