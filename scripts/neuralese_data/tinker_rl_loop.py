@@ -4373,6 +4373,37 @@ class WeaknessReplayTracker:
                 pass
         return list(dict.fromkeys(modes))
 
+    @staticmethod
+    def _episode_effective_passed(ep: Mapping[str, Any]) -> bool:
+        """Compute whether an episode counts as passing for weakness-replay tracking.
+
+        Continuous-reward rubrics such as ``evolve_game_arena`` routinely emit ``passed=False``
+        even on strong positive-Elo / positive-objective rollouts. Treating those as binary
+        failures causes weakness replay to snowball game arenas and starve real-domain tasks.
+        """
+        if bool(ep.get('timed_out')):
+            return False
+        if bool(ep.get('passed')):
+            return True
+        rubric = ep.get('rubric')
+        rubric_fam = str(rubric.get('family') or '') if isinstance(rubric, Mapping) else str(rubric or '')
+        if rubric_fam == 'evolve_game_arena':
+            comps = rubric.get('components') if isinstance(rubric, Mapping) else None
+            if isinstance(comps, Mapping):
+                if float(comps.get('has_type_or_json_error') or 0.0) > 0.0:
+                    return False
+                if float(comps.get('zero_delegation_gate') or 0.0) > 0.0:
+                    return False
+                game_reward = float(comps.get('game_reward') or 0.0)
+                elo_delta = float(comps.get('elo_delta') or 0.0)
+                if game_reward >= 0.35 or elo_delta > 0.0:
+                    return True
+            raw_rew = ep.get('reward')
+            if raw_rew is None and isinstance(rubric, Mapping):
+                raw_rew = rubric.get('reward')
+            return float(raw_rew or 0.0) >= 0.35
+        return False
+
     def record_episodes(
         self,
         episodes: Sequence[Mapping[str, Any]],
@@ -4389,7 +4420,7 @@ class WeaknessReplayTracker:
                 continue
             tid = str(ep.get('task_id') or ep.get('id') or '')
             fam = _extract_task_family(ep, fallback=str(btwr.get_episode_family(ep) or 'unknown')) or 'unknown'
-            passed = bool(ep.get('passed')) and not bool(ep.get('timed_out'))
+            passed = self._episode_effective_passed(ep)
             hist = self.family_outcomes.setdefault(fam, [])
             hist.append(passed)
             if len(hist) > self.window:
@@ -4432,7 +4463,7 @@ class WeaknessReplayTracker:
                 continue
             tid = str(row.get('task_id') or row.get('id') or '')
             fam = _extract_task_family(row, fallback=str(btwr.get_episode_family(row) or 'unknown')) or 'unknown'
-            passed = bool(row.get('passed')) and not bool(row.get('timed_out'))
+            passed = self._episode_effective_passed(row)
             modes = self._classify_failure_modes(row, fam, tid)
             recent.append((tid, fam, passed, modes))
         recorded = 0

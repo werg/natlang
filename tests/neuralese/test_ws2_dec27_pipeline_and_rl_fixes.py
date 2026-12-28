@@ -459,6 +459,35 @@ def test_weakness_replay_micro_family_aggregation_diversified_top_band_and_min_s
     assert "giant_family" in picked_fams
     assert {"bigcodebench_nonhard", "bird_sqlite", "real_repo"} <= picked_fams
 
+    # 3. Continuous-reward game-arena rollouts with positive Elo / game_reward >= 0.35 count as passing
+    #    for weakness-replay accounting (while type/delegation failures still register as failures).
+    tracker3 = trl.WeaknessReplayTracker()
+    tracker3.record_episodes([
+        {
+            "task_id": "ga_ok_1",
+            "task_family": "game_arena_econ",
+            "passed": False,
+            "timed_out": False,
+            "rubric": {
+                "family": "evolve_game_arena",
+                "reward": 0.48,
+                "components": {"game_reward": 0.40, "elo_delta": 24.0, "has_type_or_json_error": 0.0, "zero_delegation_gate": 0.0},
+            },
+        },
+        {
+            "task_id": "ga_err_1",
+            "task_family": "game_arena_econ",
+            "passed": False,
+            "timed_out": False,
+            "rubric": {
+                "family": "evolve_game_arena",
+                "reward": 0.0,
+                "components": {"game_reward": 0.0, "elo_delta": 0.0, "has_type_or_json_error": 1.0, "zero_delegation_gate": 1.0},
+            },
+        },
+    ])
+    assert tracker3.family_outcomes["game_arena_econ"] == [True, False]
+
 
 def test_exoskeleton_leverage_includes_rlm_primitives_and_opsd_defaults() -> None:
     sig_rlm = IdiomaticSignals(rlm_primitive_calls=2)
