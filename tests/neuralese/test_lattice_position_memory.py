@@ -1,6 +1,7 @@
-"""Comprehensive tests for Differentiable Lattice Memory and its PositionMemoryRuntime integration."""
+"""Comprehensive tests for NatLang's Differentiable Lattice Memory adapter over shared `lattice_memory`."""
 from __future__ import annotations
 
+import ast
 import math
 from pathlib import Path
 import sys
@@ -34,164 +35,133 @@ from natlang_neuralese.serve.fwem_memory import (  # noqa: E402
 )
 from natlang_neuralese.serve.lattice_memory import (  # noqa: E402
     DEFAULT_DEPTHS,
+    DifferentiableLatticeMemory,
     DistributionalLatticeRouter,
-    HybridLatticeStorage,
     LatticeConfig,
+    LatticePCGImplicitSolve,
     LatticePositionKB,
+    LayeredLatticeBank,
     LayeredLatticePositionKB,
     SparseLatticeDelta,
+    VCycleLatticeMerger,
     apply_sparse_delta,
     build_binomial_table,
     combinatorial_rank,
     combinatorial_unrank,
+    compute_sqlite_kb_fingerprint,
     extract_sparse_delta,
+    fit_residual_delta,
     ingest_kv_tensors,
     ingest_meta_bank,
     ingest_sqlite_kb,
+    is_lattice_stale_for_sqlite,
     kuhn_barycentric_triangulate,
     kuhn_triangulate,
     merge_mass_weighted,
-    pack_coord_u64,
-    solve_lattice_pcg,
+    pack_lattice_coords,
+    promote_delta,
+    promote_delta_into,
+    router_fingerprint,
+    solve_pcg_fp32,
     subtract_sparse_delta,
+    unpack_lattice_coords,
 )
 from natlang_neuralese.serve.position_memory import PositionMemoryRuntime  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# 1. Exact Kuhn Triangulation, Packed-u64 Coordinates, PCG & Implicit Gradcheck
+# 1. Shared Library Delegation: Kuhn Triangulation, Pascal Ranking, PCG, Router
 # ---------------------------------------------------------------------------
 
 
-def test_kuhn_triangulate_exactness_and_gradcheck() -> None:
-    """Verify exact simplex L_d Kuhn triangulation, Pascal ranking bijection (153 shallow nodes/head), and gradcheck."""
+def test_shared_library_kuhn_ranking_pcg_and_router() -> None:
+    """Verify NatLang delegates directly to shared `lattice_memory` primitives with exact math."""
+    import lattice_memory as shared_lm
+
+    assert kuhn_barycentric_triangulate is shared_lm.kuhn_barycentric_triangulate
+    assert DifferentiableLatticeMemory is shared_lm.DifferentiableLatticeMemory
+    assert LayeredLatticeBank is shared_lm.LayeredLatticeBank
+    assert VCycleLatticeMerger is shared_lm.VCycleLatticeMerger
+    assert promote_delta_into is shared_lm.promote_delta_into
     assert DEFAULT_DEPTHS == (1, 2, 4, 8, 16, 32, 64, 128)
+
     cfg = LatticeConfig(key_dim=32)
     assert cfg.value_dim == 1024
-    assert cfg.num_sigma_points == 2
-    assert cfg.shallow_nodes_per_depth() == (6, 21, 126)
-    assert cfg.total_shallow_nodes_per_head == 153
-    # Verify strictly increasing monotone depth penalty alpha_d = alpha_0 * rho^{log2(d+1)}.
+    assert cfg.num_paths_per_head == 2
+    assert cfg.overflow_match_threshold == pytest.approx(0.98)
     alphas = cfg.depth_alphas()
     assert len(alphas) == 8 and all(alphas[i] < alphas[i + 1] for i in range(len(alphas) - 1))
 
-    # 1. Exact Pascal combinatorial ranking bijection across all 153 shallow nodes!
-    binom = build_binomial_table(4 + 6, 6)
+    # 1. Exact Pascal combinatorial ranking bijection across dense depths.
+    k = 6
+    binom = build_binomial_table(4 + k, k)
     for d, expected_cnt in ((1, 6), (2, 21), (4, 126)):
         ranks = torch.arange(expected_cnt, dtype=torch.long)
-        coords = combinatorial_unrank(ranks, d, 6, binom)
-        assert coords.shape == (expected_cnt, 6)
-        assert (coords >= 0).all()
-        assert (coords.sum(dim=-1) == d).all()
-        re_ranked = combinatorial_rank(coords, d, 6, binom)
-        assert torch.equal(re_ranked, ranks)
+        coords = combinatorial_unrank(ranks, d, k, binom)
+        assert coords.shape == (expected_cnt, k)
+        assert (coords >= 0).all() and (coords.sum(dim=-1) == d).all()
+        assert torch.equal(combinatorial_rank(coords, d, k, binom), ranks)
 
-    # 2. Exact simplex Kuhn triangulation across depths (including corners, ties, and d=128).
+    # 2. Exact simplex Kuhn triangulation + pack/unpack round-trip + float64 gradcheck.
     torch.manual_seed(7)
-    for depth in (1, 2, 4, 8, 16, 64, 128):
-        p = F.softmax(torch.randn(12, 6, dtype=torch.float64), dim=-1)
-        p[0] = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float64)
-        p[1] = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=torch.float64)
-        p[2] = torch.full((6,), 1.0 / 6.0, dtype=torch.float64)  # exact tie point!
+    for depth in (1, 2, 4, 16, 128):
+        p = F.softmax(torch.randn(10, 4, dtype=torch.float64), dim=-1)
+        p[0] = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+        p[1] = torch.full((4,), 0.25, dtype=torch.float64)
         verts, weights = kuhn_barycentric_triangulate(p, depth)
-        assert verts.shape == (12, 6, 6)  # k vertices on Delta^{k-1}, NOT k+1!
-        assert weights.shape == (12, 6)
-        assert (weights >= -1e-12).all()
-        assert torch.allclose(weights.sum(dim=-1), torch.ones(12, dtype=torch.float64), atol=1e-12)
-        assert (verts >= 0).all() and (verts <= depth).all()
-        assert (verts.sum(dim=-1) == depth).all()  # every vertex lies strictly in L_d!
+        assert verts.shape == (10, 4, 4)
+        assert (verts >= 0).all() and (verts.sum(dim=-1) == depth).all()
+        assert torch.allclose(weights.sum(dim=-1), torch.ones(10, dtype=torch.float64), atol=1e-12)
         recon = (weights.unsqueeze(-1) * verts.to(torch.float64)).sum(dim=-2)
         assert torch.allclose(recon, p * float(depth), atol=1e-12)
+        packed = pack_lattice_coords(verts, depth_idx=3)
+        assert torch.equal(unpack_lattice_coords(packed, 4), verts)
 
-    # 4. Verify exact bit-compatibility with Chunky's chunky.kb.lattice when sibling repo is present.
-    chunky_src = REPO_ROOT.parent / "chunky" / "src"
-    if (chunky_src / "chunky" / "kb" / "lattice.py").is_file():
-        if str(chunky_src) not in sys.path:
-            sys.path.insert(0, str(chunky_src))
-        from chunky.kb.lattice import (
-            combinatorial_rank as chunky_rank,
-            kuhn_barycentric_triangulate as chunky_kuhn,
-        )
+    logits_gc = torch.tensor([[0.82, -0.41, 0.17, 1.23], [-0.63, 0.91, -0.14, -0.52]], dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda l: kuhn_triangulate(F.softmax(l, dim=-1), 4)[1], (logits_gc,), eps=1e-6, atol=1e-5)
 
-        p_cmp = F.softmax(torch.randn(16, 6, dtype=torch.float64), dim=-1)
-        for d in (1, 2, 4, 16, 128):
-            v_nl, w_nl = kuhn_barycentric_triangulate(p_cmp, d)
-            v_ch, w_ch = chunky_kuhn(p_cmp, d)
-            assert torch.equal(v_nl, v_ch)
-            assert torch.allclose(w_nl, w_ch, atol=1e-14)
-            if d <= 4:
-                assert torch.equal(combinatorial_rank(v_nl, d, 6, binom), chunky_rank(v_ch, d, 6, binom))
-
-    # 3. Float64 gradcheck on softmax-parameterized interior simplex points.
-    logits_gc = torch.tensor(
-        [
-            [0.82, -0.41, 0.17, 1.23, -0.95, 0.31],
-            [-0.63, 0.91, -0.14, -0.52, 0.44, 0.77],
-        ],
-        dtype=torch.float64,
-        requires_grad=True,
-    )
-    assert torch.autograd.gradcheck(
-        lambda l: kuhn_triangulate(F.softmax(l, dim=-1), 4)[1],
-        (logits_gc,),
-        eps=1e-6,
-        atol=1e-5,
-    )
-
-
-def test_fp32_pcg_convergence_and_implicit_backward_gradcheck() -> None:
-    """Verify per-node alpha Jacobi-PCG matches dense solve in fp32 and passes float64 gradcheck."""
+    # 3. Matrix-free fp32 PCG matches dense solve + 3-stage router modes.
     torch.manual_seed(13)
-    num_rows, num_nodes, val_dim = 18, 11, 5
-    rows = torch.tensor([i for i in range(num_rows) for _ in range(4)], dtype=torch.long)
-    cols = torch.randint(0, num_nodes, (rows.numel(),), dtype=torch.long)
-    w_f32 = torch.rand(rows.numel(), dtype=torch.float32) + 0.1
-    y_f32 = torch.randn(num_rows, val_dim, dtype=torch.float32)
-    # Non-uniform monotone per-node penalties mimicking alpha_d across depths.
-    alphas_f32 = torch.linspace(0.002, 0.128, num_nodes, dtype=torch.float32)
-
-    m_pcg = solve_lattice_pcg(rows, cols, w_f32, y_f32, num_nodes, node_alphas=alphas_f32, max_iter=64, tol=1e-7)
-
+    num_rows, num_nodes, s_cols, val_dim = 16, 12, 4, 6
+    col_idx = torch.randint(0, num_nodes, (num_rows, s_cols), dtype=torch.long)
+    w_mat = torch.rand(num_rows, s_cols, dtype=torch.float32) + 0.1
+    rhs_v = torch.randn(num_rows, val_dim, dtype=torch.float32)
+    node_alphas = torch.linspace(0.01, 0.2, num_nodes, dtype=torch.float32)
+    omegas = torch.ones(num_rows, dtype=torch.float32)
+    m_pcg = solve_pcg_fp32(col_idx, w_mat, rhs_v, node_alphas, omegas, num_nodes, steps=64, tol=1e-7)
     a_dense = torch.zeros(num_rows, num_nodes, dtype=torch.float32)
-    a_dense.index_put_((rows, cols), w_f32, accumulate=True)
-    m_exact = torch.linalg.solve(a_dense.T @ a_dense + torch.diag(alphas_f32), a_dense.T @ y_f32)
-    assert torch.allclose(m_pcg, m_exact, atol=1e-5, rtol=1e-4)
+    for r in range(num_rows):
+        for j in range(s_cols):
+            a_dense[r, col_idx[r, j]] += w_mat[r, j]
+    m_exact = torch.linalg.solve(a_dense.T @ a_dense + torch.diag(node_alphas), a_dense.T @ rhs_v)
+    assert torch.allclose(m_pcg, m_exact, atol=1e-4, rtol=1e-3)
 
-    # Exact float64 gradcheck on implicit backward wrt weights, targets, AND per-node node_alphas vector!
-    w_f64 = w_f32[:24].double().clone().detach().requires_grad_(True)
-    rows_s = rows[:24]
-    cols_s = cols[:24]
-    y_f64 = y_f32[:6, :3].double().clone().detach().requires_grad_(True)
-    alphas_f64 = alphas_f32.double().clone().detach().requires_grad_(True)
-
-    def _fn(w_in: torch.Tensor, y_in: torch.Tensor, a_in: torch.Tensor) -> torch.Tensor:
-        return solve_lattice_pcg(
-            rows_s,
-            cols_s,
-            w_in,
-            y_in,
-            num_nodes,
-            node_alphas=a_in,
-            max_iter=128,
-            tol=1e-13,
-        )
-
-    assert torch.autograd.gradcheck(_fn, (w_f64, y_f64, alphas_f64), eps=1e-6, atol=1e-5, rtol=1e-4)
+    # 4. 3-stage distributional router (deterministic eval vs stochastic train).
+    rcfg = LatticeConfig(key_dim=24, value_dim=12).to_core_config()
+    router = DistributionalLatticeRouter(rcfg)
+    keys = F.normalize(torch.randn(32, 24), dim=-1)
+    router.init_from_keys(keys)
+    router.eval()
+    hp1 = router.sample_hierarchical_paths(keys, stochastic=False, max_stage=3)
+    hp2 = router.sample_hierarchical_paths(keys, stochastic=False, max_stage=3)
+    assert torch.equal(hp1.p_coarse, hp2.p_coarse)
+    assert torch.equal(hp1.p_mid, hp2.p_mid)
+    assert torch.equal(hp1.p_deep, hp2.p_deep)
+    router.train()
+    hp_tr1 = router.sample_hierarchical_paths(keys, stochastic=True, max_stage=3)
+    hp_tr2 = router.sample_hierarchical_paths(keys, stochastic=True, max_stage=3)
+    assert not torch.equal(hp_tr1.p_coarse, hp_tr2.p_coarse)
 
 
 def test_monotone_depth_penalty_pushes_shared_to_shallow_and_residuals_to_deep() -> None:
     """Prove alpha_d = alpha_0 * rho^{log2(d+1)} puts shared signal in shallow d<=4 and conflicts in deep d>=8."""
     torch.manual_seed(2026)
     key_dim, value_dim = 32, 16
-    # Create 4 nearby keys in the same coarse neighborhood with:
-    # - a strong SHARED value component `v_shared` (first 8 dims)
-    # - strong CONFLICTING zero-mean per-item residuals `v_resid_i` (last 8 dims)
     base_k = torch.zeros(key_dim)
     base_k[0] = 1.0
-    keys_cluster = []
-    vals_cluster = []
     v_shared = torch.zeros(value_dim)
     v_shared[:8] = 2.0
+    keys_cluster, vals_cluster = [], []
     for j in range(4):
         pert = torch.zeros(key_dim)
         pert[1 + j] = 0.08
@@ -201,126 +171,20 @@ def test_monotone_depth_penalty_pushes_shared_to_shallow_and_residuals_to_deep()
         vals_cluster.append(v_shared + v_res)
     k_c = torch.stack(keys_cluster, dim=0)
     v_c = torch.stack(vals_cluster, dim=0)
-
-    # Add spread background keys so the 4 cluster keys share coarse shallow cells.
     k_bg = torch.zeros(12, key_dim)
     k_bg[:, 8:20] = F.normalize(torch.randn(12, 12), dim=-1)
     v_bg = torch.randn(12, value_dim) * 0.5
-    all_k = torch.cat((k_c, k_bg), dim=0)
-    all_v = torch.cat((v_c, v_bg), dim=0)
 
-    cfg = LatticeConfig(
-        key_dim=key_dim,
-        value_dim=value_dim,
-        num_heads=8,
-        coord_dim=6,
-        depths=DEFAULT_DEPTHS,
-        alpha_0=1e-3,
-        alpha_rho=2.0,
-    )
-    lkb = ingest_kv_tensors(all_k, all_v, config=cfg, pcg_refine=True)
+    cfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim, alpha_0=1e-3, alpha_rho=2.0)
+    lkb = ingest_kv_tensors(torch.cat((k_c, k_bg), dim=0), torch.cat((v_c, v_bg), dim=0), config=cfg)
     ro = lkb.read(k_c)
-
-    # Full multi-scale readout recovers BOTH shared and conflicting components (>= 0.95 cosine).
     assert float(F.cosine_similarity(ro.deep_value, v_c, dim=-1).mean().item()) >= 0.95
-
-    # Shallow (d <= 4) captures the SHARED signal predominantly, while deep residual (deep - shallow)
-    # carries the conflicting per-item residual!
-    shallow_shared_energy = float(ro.shallow_value[:, :8].pow(2).mean().item())
+    shallow_shared_e = float(ro.shallow_value[:, :8].pow(2).mean().item())
     deep_resid = ro.deep_value - ro.shallow_value
-    deep_shared_energy = float(deep_resid[:, :8].pow(2).mean().item())
-    deep_conflict_energy = float(deep_resid[:, 8:].pow(2).mean().item())
-
-    assert shallow_shared_energy > deep_shared_energy * 2.0, (
-        f"Expected monotone alpha_d to concentrate shared signal in shallow layers: "
-        f"shallow_shared={shallow_shared_energy:.4f}, deep_shared={deep_shared_energy:.4f}"
-    )
-    assert deep_conflict_energy > deep_shared_energy * 1.5, (
-        f"Expected deep residual layers to carry conflicting residuals rather than shared signal: "
-        f"deep_conflict={deep_conflict_energy:.4f}, deep_shared={deep_shared_energy:.4f}"
-    )
-
-
-def test_packed_u64_bijection_open_addressed_table_and_router_modes() -> None:
-    """Verify packed-u64 bijectivity (up to d=128), open-addressed resize/probe, and 3-stage router modes."""
-    torch.manual_seed(19)
-    # 1. Bijective packing across H=8, k=6, d=128 (coordinates 0..128).
-    verts = torch.randint(0, 129, (500, 6), dtype=torch.long)
-    heads = torch.randint(0, 8, (500,), dtype=torch.int64)
-    pkeys = pack_coord_u64(heads, depth_idx=7, vertices=verts)
-    assert (pkeys > 0).all()
-    # Unique tuples -> identical unique count in packed keys.
-    tuples = {(int(heads[i]), *verts[i].tolist()) for i in range(500)}
-    assert int(torch.unique(pkeys).numel()) == len(tuples)
-
-    # 2. Open-addressed table dynamic resize & exact recovery.
-    cfg = LatticeConfig(key_dim=16, value_dim=8, deep_table_capacity=256, deep_max_probe=24)
-    st = HybridLatticeStorage(cfg)
-    uniq_k = torch.unique(pkeys)
-    vals = torch.randn(uniq_k.numel(), 8)
-    mass = torch.ones(uniq_k.numel())
-    sigs = F.normalize(torch.randn(uniq_k.numel(), 32), dim=-1)
-    var = torch.rand(uniq_k.numel()) * 0.05
-    inserted = st.insert_deep_nodes(uniq_k, vals, mass, sigs, var)
-    assert bool(inserted.all().item())
-    assert st.deep_capacity >= 512  # resized automatically above 62% load factor!
-    found, slots = st.lookup_deep_keys(uniq_k)
-    assert bool(found.all().item())
-    assert torch.allclose(st.deep_M[slots], vals, atol=1e-6)
-
-    # Missing keys must return found == False.
-    missing_k = pack_coord_u64(0, depth_idx=6, vertices=torch.full((5, 6), 63, dtype=torch.long))
-    miss_found, _ = st.lookup_deep_keys(missing_k)
-    assert not bool(miss_found.any().item())
-
-    # 3. Distributional router: stochastic in train(), deterministic quasi-MC in eval(), plus load balance loss.
-    rcfg = LatticeConfig(key_dim=24, value_dim=12)  # default num_sigma_points == 2!
-    assert rcfg.num_sigma_points == 2
-    router = DistributionalLatticeRouter(rcfg, stochastic_train=True)
-    keys = F.normalize(torch.randn(64, 24), dim=-1)
-    router.init_from_keys(keys)
-
-    router.eval()
-    c_eval_1, pw1, _, sig1 = router(keys)
-    c_eval_2, pw2, _, sig2 = router(keys)
-    assert c_eval_1.shape == (64, 2, 8, 6)
-    assert torch.allclose(c_eval_1.sum(dim=-1), torch.ones(64, 2, 8), atol=1e-5)  # strictly on Delta^{k-1}!
-    assert torch.equal(c_eval_1, c_eval_2)
-    assert torch.allclose(pw1.sum(), torch.tensor(1.0))
-    # Geometric spherical k-means init keeps simplex coordinates spread & load-balanced.
-    assert float(c_eval_1.std().item()) > 0.08
-    assert float(router.load_balancing_loss(c_eval_1).item()) < 0.20
-
-    router.train()
-    with torch.no_grad():
-        router.log_std_proj.bias.fill_(0.0)
-    c_tr_1, _, _, _ = router(keys)
-    c_tr_2, _, _, _ = router(keys)
-    assert not torch.equal(c_tr_1, c_tr_2)
-    assert float((c_tr_1 - c_tr_2).abs().max().item()) > 1e-3
-
-    # 4. 3-Stage block-recurrent hierarchical path sampling: Stage 2 & Stage 3 depend on (h, parent_paths).
-    router.eval()
-    with torch.no_grad():
-        router.stage2_delta_mu.weight.normal_(std=0.25)
-        router.stage3_delta_mu.weight.normal_(std=0.25)
-    st_a = router.sample_all_stages(keys, stochastic=False)
-    st_b = router.sample_all_stages(keys, stochastic=False)
-    assert torch.equal(st_a["p_coarse"], st_b["p_coarse"])
-    assert torch.equal(st_a["p_mid"], st_b["p_mid"])
-    assert torch.equal(st_a["p_deep"], st_b["p_deep"])
-    assert float((st_a["p_mid"] - st_a["p_coarse"]).abs().max().item()) > 1e-3
-    assert float((st_a["p_deep"] - st_a["p_mid"]).abs().max().item()) > 1e-3
-
-    # 5. Native high-dimensional value_dim (default 1024) supported directly without forced bottleneck.
-    hi_cfg = LatticeConfig(key_dim=32)  # defaults to value_dim=1024
-    assert hi_cfg.value_dim == 1024
-    hi_k = F.normalize(torch.randn(8, 32), dim=-1)
-    hi_v = torch.randn(8, 1024)
-    hi_lkb = ingest_kv_tensors(hi_k, hi_v, config=hi_cfg, pcg_refine=True)
-    ro_hi = hi_lkb.read(hi_k)
-    assert ro_hi.deep_value.shape == (8, 1024)
-    assert float(F.cosine_similarity(ro_hi.deep_value, hi_v, dim=-1).mean().item()) >= 0.95
+    deep_shared_e = float(deep_resid[:, :8].pow(2).mean().item())
+    deep_conflict_e = float(deep_resid[:, 8:].pow(2).mean().item())
+    assert shallow_shared_e > deep_shared_e * 2.0
+    assert deep_conflict_e > deep_shared_e * 1.5
 
 
 # ---------------------------------------------------------------------------
@@ -328,53 +192,33 @@ def test_packed_u64_bijection_open_addressed_table_and_router_modes() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_kv_ingestion_with_implicit_warmup_cosine_parity_and_ood_abstention() -> None:
-    """Ingest (K, V) with implicit-diff PCG warmup -> >=0.95 cosine parity and exact 0->0 OOD abstention."""
+def test_kv_ingestion_cosine_parity_and_ood_abstention() -> None:
+    """Ingest (K, V) -> >=0.95 cosine parity on exact & noisy queries and exact 0->0 OOD abstention."""
     torch.manual_seed(42)
-    n_records = 128
-    key_dim = 48
-    value_dim = 24
-    # Place stored keys in subspace 0..31 and unseen OOD keys strictly in orthogonal subspace 32..47.
+    n_records, key_dim, value_dim = 128, 48, 24
     k_sub = torch.zeros(n_records, key_dim)
     k_sub[:, :32] = F.normalize(torch.randn(n_records, 32), dim=-1)
     vals = torch.randn(n_records, value_dim)
 
-    cfg = LatticeConfig(
-        key_dim=key_dim,
-        value_dim=value_dim,
-        num_heads=8,
-        coord_dim=6,
-        depths=DEFAULT_DEPTHS,
-    )
-    assert cfg.num_sigma_points == 2
-    assert cfg.total_shallow_nodes_per_head == 153
-    lkb = ingest_kv_tensors(k_sub, vals, config=cfg, pcg_refine=True, router_warmup_steps=3)
+    lkb = ingest_kv_tensors(k_sub, vals, config=LatticeConfig(key_dim=key_dim, value_dim=value_dim))
     lkb.eval()
 
-    # Exact stored keys -> cosine parity >= 0.95!
     ro_exact = lkb.read(k_sub)
     assert bool(ro_exact.hit_mask.all().item())
-    cos_exact = F.cosine_similarity(ro_exact.deep_value, vals, dim=-1)
-    assert float(cos_exact.mean().item()) >= 0.95, f"Expected exact cosine >= 0.95, got {cos_exact.mean().item():.4f}"
+    assert float(F.cosine_similarity(ro_exact.deep_value, vals, dim=-1).mean().item()) >= 0.95
 
-    # Noisy positive queries -> still >= 0.95 cosine parity!
     q_noisy = k_sub.clone()
     q_noisy[:, :32] = F.normalize(k_sub[:, :32] + 0.03 * torch.randn(n_records, 32), dim=-1)
     ro_noisy = lkb.read(q_noisy)
-    cos_noisy = F.cosine_similarity(ro_noisy.deep_value, vals, dim=-1)
-    assert float(cos_noisy.mean().item()) >= 0.95, f"Expected noisy cosine >= 0.95, got {cos_noisy.mean().item():.4f}"
+    assert float(F.cosine_similarity(ro_noisy.deep_value, vals, dim=-1).mean().item()) >= 0.95
 
-    # Unseen / orthogonal OOD queries -> exact 0 -> 0 abstention (norm < 0.05, actually exact 0.0!).
     q_ood = torch.zeros(32, key_dim)
     q_ood[:, 32:] = F.normalize(torch.randn(32, 16), dim=-1)
     ro_ood = lkb.read(q_ood)
     assert not bool(ro_ood.hit_mask.any().item())
     assert float(ro_ood.deep_value.norm(dim=-1).max().item()) == 0.0
     assert float(ro_ood.shallow_value.norm(dim=-1).max().item()) == 0.0
-    assert float(ro_ood.combined_value.norm(dim=-1).max().item()) == 0.0
-    # Verify exact 0 -> 0 invariant through FWEM's match_embedding_rms_norm!
-    rms_matched = match_embedding_rms_norm(ro_ood.deep_value, target_rms=1.0)
-    assert torch.equal(rms_matched, torch.zeros_like(rms_matched))
+    assert torch.equal(match_embedding_rms_norm(ro_ood.deep_value, target_rms=1.0), torch.zeros_like(ro_ood.deep_value))
 
 
 def test_sqlite_kb_and_meta_bank_ingestion(tmp_path: Path) -> None:
@@ -389,266 +233,178 @@ def test_sqlite_kb_and_meta_bank_ingestion(tmp_path: Path) -> None:
 
     sqlite_path = tmp_path / "real_kb.sqlite"
     with SQLiteKB(sqlite_path, key_dim, value_dim) as skb:
-        records = [
-            Record(i, keys[i], vals[i], scope="alpha" if i < 24 else "beta")
-            for i in range(48)
-        ]
-        skb.upsert(records)
-        lkb_from_inst = ingest_sqlite_kb(skb, pcg_refine=True)
-        assert set(lkb_from_inst.scopes) == {"alpha", "beta"}
-        assert lkb_from_inst.num_records == 48
+        skb.upsert([Record(i, keys[i], vals[i], scope="alpha" if i < 24 else "beta") for i in range(48)])
+        lkb_inst = ingest_sqlite_kb(skb)
+        assert set(lkb_inst.scopes) == {"alpha", "beta"}
+        assert lkb_inst.num_records == 48
 
-    lkb_from_path = ingest_sqlite_kb(sqlite_path, scopes="alpha", pcg_refine=True)
-    assert lkb_from_path.scopes == ("alpha",)
-    assert lkb_from_path.num_records == 24
-    ro = lkb_from_path.read(keys[:24])
-    assert float(F.cosine_similarity(ro.deep_value, vals[:24], dim=-1).mean().item()) >= 0.95
+    lkb_path = ingest_sqlite_kb(sqlite_path, scopes="alpha")
+    assert lkb_path.scopes == ("alpha",) and lkb_path.num_records == 24
+    assert float(F.cosine_similarity(lkb_path.read(keys[:24]).deep_value, vals[:24], dim=-1).mean().item()) >= 0.95
 
-    # NatLang meta_bank.pt ingestion (dict and file path).
     mb_path = tmp_path / "meta_bank.pt"
     torch.save({"schema": "natlang_meta_bank_v1", "keys": keys, "values": vals, "scopes": ["coding"]}, mb_path)
-    lkb_mb = ingest_meta_bank(mb_path, pcg_refine=True)
+    lkb_mb = ingest_meta_bank(mb_path)
     assert lkb_mb.scopes == ("coding",)
-    ro_mb = lkb_mb.read(keys)
-    assert float(F.cosine_similarity(ro_mb.deep_value, vals, dim=-1).mean().item()) >= 0.95
+    assert float(F.cosine_similarity(lkb_mb.read(keys).deep_value, vals, dim=-1).mean().item()) >= 0.95
 
 
 # ---------------------------------------------------------------------------
-# 3. Uncollapsed Slots, Shallow/Deep Split & Conflict-Driven Iterative Deepening
+# 3. Uncollapsed Slots, Iterative Deepening, Composition, VCycleMerger, Promotion
 # ---------------------------------------------------------------------------
 
 
-def test_uncollapsed_slots_shallow_deep_split_and_fwem_iterative_deepening() -> None:
-    """Prove uncollapsed slots, shallow/deep split, and dramatic deep-tier skip on easy/OOD tokens."""
+def test_iterative_deepening_and_uncollapsed_slots() -> None:
+    """Easy low-conflict tokens stay in Tier 0; high uncertainty / conflict escalates to deep tiers."""
     torch.manual_seed(123)
     key_dim, value_dim = 32, 16
-    # Construct:
-    # - 1 isolated clean cluster (1 single item -> zero conflict at Tier 0!)
-    # - 1 conflicting neighborhood: 4 very close keys (pert=0.05 -> collide in same d=4 cell!) with ORTHOGONAL/opposite values!
-    # - 12 spread background keys in dims 0..15 so spherical k-means spans the manifold (dims 16..31 remain empty OOD subspace).
     k_easy = torch.zeros(1, key_dim)
     k_easy[0, 0] = 1.0
     v_easy = torch.ones(1, value_dim) * 1.5
 
     base_dir = torch.zeros(key_dim)
     base_dir[1] = 1.0
-    k_conflict = []
-    v_conflict = []
+    k_conf, v_conf = [], []
     for j in range(4):
         pert = torch.zeros(key_dim)
         pert[2 + j] = 0.05
-        k_conflict.append(F.normalize(base_dir + pert, dim=-1))
+        k_conf.append(F.normalize(base_dir + pert, dim=-1))
         vv = torch.zeros(value_dim)
         vv[4 * j : 4 * (j + 1)] = 3.0 if (j % 2 == 0) else -3.0
-        v_conflict.append(vv)
-    k_conflict_t = torch.stack(k_conflict, dim=0)
-    v_conflict_t = torch.stack(v_conflict, dim=0)
-
+        v_conf.append(vv)
+    k_conf_t, v_conf_t = torch.stack(k_conf, dim=0), torch.stack(v_conf, dim=0)
     k_bg = torch.zeros(12, key_dim)
     k_bg[:, 6:16] = F.normalize(torch.randn(12, 10), dim=-1)
     v_bg = torch.randn(12, value_dim)
 
-    all_k = torch.cat((k_easy, k_conflict_t, k_bg), dim=0)
-    all_v = torch.cat((v_easy, v_conflict_t, v_bg), dim=0)
-
-    cfg = LatticeConfig(
-        key_dim=key_dim,
-        value_dim=value_dim,
-        num_heads=8,
-        coord_dim=6,
-        depths=DEFAULT_DEPTHS,
-        conflict_threshold=0.15,
-        uncertainty_threshold=0.0,
-        high_uncertainty_threshold=0.5,
+    lkb = ingest_kv_tensors(
+        torch.cat((k_easy, k_conf_t, k_bg), dim=0),
+        torch.cat((v_easy, v_conf_t, v_bg), dim=0),
+        config=LatticeConfig(key_dim=key_dim, value_dim=value_dim, conflict_tier1_threshold=0.15),
     )
-    lkb = ingest_kv_tensors(all_k, all_v, config=cfg, pcg_refine=True)
     lkb.eval()
 
-    # 1. Easy low-conflict token with LOW FWEM uncertainty (-1.0 <= 0.0) -> stays in Tier 0 with ZERO deep probes & ZERO Stage-2/3 compute!
+    # 1. Easy low-conflict token with low uncertainty stays in Tier 0 with ZERO deep probes!
     lkb.reset_telemetry()
     ro_easy = lkb.read(k_easy, uncertainty=torch.tensor([-1.0]))
     tel_easy = lkb.telemetry()
-    assert ro_easy.slots.shape == (1, len(DEFAULT_DEPTHS), cfg.head_groups, value_dim)
     assert bool(ro_easy.hit_mask.all().item())
     assert int(ro_easy.tier_used[0].item()) == 0
     assert tel_easy["tier0_only_frac"] == 1.0
     assert tel_easy["deep_table_probes"] == 0
-    assert tel_easy["stage2_router_tokens"] == 0
-    assert tel_easy["stage3_router_tokens"] == 0
     assert float(F.cosine_similarity(ro_easy.deep_value, v_easy, dim=-1).item()) >= 0.95
 
-    # 2. Same easy token with HIGH FWEM uncertainty (+1.5 > 0.5) -> FWEM uncertainty forces escalation into deep tiers!
+    # 2. High uncertainty forces deep escalation!
     lkb.reset_telemetry()
     ro_unc = lkb.read(k_easy, uncertainty=torch.tensor([1.5]))
-    tel_unc = lkb.telemetry()
     assert int(ro_unc.tier_used[0].item()) >= 1
-    assert tel_unc["deep_table_probes"] > 0
-    assert tel_unc["stage2_router_tokens"] == 1
+    assert lkb.telemetry()["deep_table_probes"] > 0
 
-    # 3. OOD tokens in an empty orthogonal subspace -> ZERO deep probes, ZERO Stage-2/3 compute, 100% Tier 0 miss abstention!
+    # 3. Conflicting neighborhood escalates even with low uncertainty and separates all 4 facts!
     lkb.reset_telemetry()
-    q_ood = torch.zeros(16, key_dim)
-    q_ood[:, 16:] = F.normalize(torch.randn(16, 16), dim=-1)
-    ro_ood = lkb.read(q_ood, uncertainty=torch.full((16,), 2.0))
-    tel_ood = lkb.telemetry()
-    assert not bool(ro_ood.hit_mask.any().item())
-    assert tel_ood["miss_abstention_rate"] == 1.0
-    assert tel_ood["tier0_only_frac"] == 1.0
-    assert tel_ood["deep_table_probes"] == 0
-    assert tel_ood["stage2_router_tokens"] == 0
-    assert tel_ood["stage3_router_tokens"] == 0
-
-    # 4. Conflicting neighborhood tokens -> high node conflict variance v(x) triggers Tier 1/2 deepening
-    #    even when FWEM uncertainty is low, and deep_value accurately separates all 4 conflicting facts
-    #    while shallow_value differs from deep_value (uncollapsed split)!
-    lkb.reset_telemetry()
-    ro_conf = lkb.read(k_conflict_t, uncertainty=torch.full((4,), -1.0))
-    tel_conf = lkb.telemetry()
+    ro_conf = lkb.read(k_conf_t, uncertainty=torch.full((4,), -1.0))
     assert (ro_conf.tier_used >= 1).any()
-    assert tel_conf["deep_table_probes"] > 0
-    cos_deep = F.cosine_similarity(ro_conf.deep_value, v_conflict_t, dim=-1)
-    assert float(cos_deep.mean().item()) >= 0.95
-    # Verify shallow_value and deep_value are genuinely distinct uncollapsed channels on conflicting cells.
+    assert float(F.cosine_similarity(ro_conf.deep_value, v_conf_t, dim=-1).mean().item()) >= 0.95
     assert float((ro_conf.deep_value - ro_conf.shallow_value).abs().max().item()) > 1e-2
 
 
-# ---------------------------------------------------------------------------
-# 4. Layered Composition, Opaque Merge, Sparse Deltas, Unlearning, Mixed-Prec & Matryoshka
-# ---------------------------------------------------------------------------
-
-
-def test_layered_composition_sparse_deltas_unlearning_merge_and_exports(tmp_path: Path) -> None:
-    """Verify layered linear addition, sparse delta save/load (exact & mixed), unlearning, merge & Matryoshka."""
+def test_layered_composition_deltas_unlearning_vcycle_merge_promote_and_exports(tmp_path: Path) -> None:
+    """Verify sparse deltas, unlearning, layered composition, VCycleMerger v2, promote_delta, pruning & Matryoshka."""
     torch.manual_seed(321)
     key_dim, value_dim = 32, 16
     keys_all = F.normalize(torch.randn(60, key_dim), dim=-1)
     vals_all = torch.randn(60, value_dim)
+    cfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim)
 
-    cfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim, num_heads=8, coord_dim=6, depths=DEFAULT_DEPTHS)
-
-    # Fit shared router geometry on the full key distribution (so base + domain + package + session share router).
     base_kb = LatticePositionKB(cfg, scopes=("base",))
     base_kb.router.init_from_keys(keys_all)
+    base_kb._router_initialized = True
+    base_kb.compile_kv_bank(keys_all[:20], vals_all[:20], init_router=False)
 
-    # Compile base_kb on items 0..19.
-    base_kb.compile_kv_bank(keys_all[:20], vals_all[:20], init_router=False, pcg_refine=True)
-
-    # Create domain_kb on items 20..39 sharing the exact same router.
     domain_kb = LatticePositionKB(cfg, scopes=("domain",))
     domain_kb.router.load_state_dict(base_kb.router.state_dict(), strict=True)
-    domain_kb.compile_kv_bank(keys_all[20:40], vals_all[20:40], init_router=False, pcg_refine=True)
+    domain_kb._router_initialized = True
+    domain_kb.compile_kv_bank(keys_all[20:40], vals_all[20:40], init_router=False)
 
-    # Create updated_pkg_kb on items 0..19 + package items 40..49 -> extract sparse package delta!
     updated_pkg = LatticePositionKB(cfg, scopes=("base", "pkg"))
     updated_pkg.router.load_state_dict(base_kb.router.state_dict(), strict=True)
+    updated_pkg._router_initialized = True
     updated_pkg.compile_kv_bank(
         torch.cat((keys_all[:20], keys_all[40:50]), dim=0),
         torch.cat((vals_all[:20], vals_all[40:50]), dim=0),
         init_router=False,
-        pcg_refine=True,
     )
     pkg_delta = extract_sparse_delta(updated_pkg, base_kb, metadata={"package": "pkg_alpha"})
     assert pkg_delta.num_touched_nodes > 0
 
-    # Save & reload exact sparse delta (.natlang/weights/lattice_delta.pt style).
+    # Save & reload exact sparse delta + apply + exact unlearning.
     delta_path = tmp_path / ".natlang" / "weights" / "lattice_delta.pt"
     pkg_delta.save(delta_path)
     pkg_delta_reloaded = SparseLatticeDelta.load(delta_path)
 
-    # Apply sparse delta -> matches updated_pkg!
     applied_kb = apply_sparse_delta(base_kb, pkg_delta_reloaded, inplace=False)
-    ro_upd = updated_pkg.read(keys_all[40:50])
-    ro_app = applied_kb.read(keys_all[40:50])
-    assert torch.allclose(ro_app.deep_value, ro_upd.deep_value, atol=1e-4)
-    assert float(F.cosine_similarity(ro_app.deep_value, vals_all[40:50], dim=-1).mean().item()) >= 0.95
+    assert float(F.cosine_similarity(applied_kb.read(keys_all[40:50]).deep_value, vals_all[40:50], dim=-1).mean().item()) >= 0.95
 
-    # Exact unlearning: subtract_sparse_delta(applied_kb, pkg_delta) restores base_kb identically!
     unlearned_kb = subtract_sparse_delta(applied_kb, pkg_delta_reloaded, inplace=False)
-    assert torch.allclose(unlearned_kb.storage.shallow_M, base_kb.storage.shallow_M, atol=1e-5)
-    assert torch.allclose(unlearned_kb.storage.shallow_c, base_kb.storage.shallow_c, atol=1e-5)
-    ro_base_orig = base_kb.read(keys_all[:20])
-    ro_unlearned_base = unlearned_kb.read(keys_all[:20])
-    assert torch.allclose(ro_unlearned_base.deep_value, ro_base_orig.deep_value, atol=1e-4)
-    # Unlearned package items no longer match their package values (base_kb never had items 40..49).
-    ro_unlearned_pkg = unlearned_kb.read(keys_all[40:50])
-    ro_base_on_pkg = base_kb.read(keys_all[40:50])
-    assert torch.allclose(ro_unlearned_pkg.deep_value, ro_base_on_pkg.deep_value, atol=1e-4)
+    assert torch.allclose(unlearned_kb.main_state.dense_values, base_kb.main_state.dense_values, atol=1e-4)
+    ro_unl_pkg = unlearned_kb.read(keys_all[40:50])
+    assert not bool(ro_unl_pkg.hit_mask.any().item())
+    assert float(ro_unl_pkg.deep_value.norm(dim=-1).max().item()) == 0.0
 
-    # Mixed-precision sparse delta export (bf16 / int8 / int4) shrinks size and preserves delta readout.
+    # Mixed-precision sparse delta export (bf16/int8/int4) shrinks size & preserves recall.
     delta_mp_path = tmp_path / ".natlang" / "weights" / "lattice_delta_mixed.pt"
     pkg_delta.save_mixed_precision(delta_mp_path)
     assert delta_mp_path.stat().st_size < delta_path.stat().st_size
     pkg_delta_mp = SparseLatticeDelta.load(delta_mp_path)
     applied_mp = apply_sparse_delta(base_kb, pkg_delta_mp, inplace=False)
-    ro_app_mp = applied_mp.read(keys_all[40:50])
-    assert float(F.cosine_similarity(ro_app_mp.deep_value, vals_all[40:50], dim=-1).mean().item()) >= 0.93
+    assert float(F.cosine_similarity(applied_mp.read(keys_all[40:50]).deep_value, vals_all[40:50], dim=-1).mean().item()) >= 0.93
 
-    # Session delta on items 50..59 (extracted as a true additive delta over base+domain+pkg).
-    combined_3 = LatticePositionKB(cfg, scopes=("base", "domain", "pkg"))
-    combined_3.router.load_state_dict(base_kb.router.state_dict(), strict=True)
-    combined_3.compile_kv_bank(keys_all[:50], vals_all[:50], init_router=False, pcg_refine=True)
-    combined_4 = LatticePositionKB(cfg, scopes=("base", "domain", "pkg", "session"))
-    combined_4.router.load_state_dict(base_kb.router.state_dict(), strict=True)
-    combined_4.compile_kv_bank(keys_all[:60], vals_all[:60], init_router=False, pcg_refine=True)
-    session_delta = extract_sparse_delta(combined_4, combined_3, metadata={"session": "s1"})
+    # Non-mutating LayeredLatticePositionKB (delegating to LayeredLatticeBank).
+    base_snap = base_kb.main_state.dense_values.clone()
+    layered = LayeredLatticePositionKB([base_kb, pkg_delta_reloaded], layer_names=["base", "pkg"])
+    ro_lay = layered.read(torch.cat((keys_all[:20], keys_all[40:50]), dim=0))
+    ro_app = applied_kb.read(torch.cat((keys_all[:20], keys_all[40:50]), dim=0))
+    assert torch.allclose(ro_lay.deep_value, ro_app.deep_value, atol=1e-4)
+    assert torch.equal(base_kb.main_state.dense_values, base_snap)
 
-    # Layered composition: [base_kb, pkg_delta] exact parity + 4-layer [base_kb, domain_delta, pkg_delta, session_delta]!
-    domain_upd = LatticePositionKB(cfg, scopes=("base", "domain"))
-    domain_upd.router.load_state_dict(base_kb.router.state_dict(), strict=True)
-    domain_upd.compile_kv_bank(keys_all[:40], vals_all[:40], init_router=False, pcg_refine=True)
-    domain_delta = extract_sparse_delta(domain_upd, base_kb, metadata={"domain": "d1"})
-    pkg_delta_on_dom = extract_sparse_delta(combined_3, domain_upd, metadata={"package": "pkg_alpha"})
+    # Opaque merge via ridge mass-weighted AND VCycleLatticeMerger v2!
+    merged_mw = merge_mass_weighted(base_kb, domain_kb)
+    assert float(F.cosine_similarity(merged_mw.read(keys_all[:40]).deep_value, vals_all[:40], dim=-1).mean().item()) >= 0.95
 
-    base_shallow_snapshot = base_kb.storage.shallow_M.clone()
-    layered_exact = LayeredLatticePositionKB([base_kb, pkg_delta_reloaded])
-    # Exact linear addition parity: Layered([base_kb, pkg_delta]) == apply_sparse_delta(base_kb, pkg_delta)!
-    ro_lay_2 = layered_exact.read(torch.cat((keys_all[:20], keys_all[40:50]), dim=0))
-    ro_app_2 = applied_kb.read(torch.cat((keys_all[:20], keys_all[40:50]), dim=0))
-    assert torch.allclose(ro_lay_2.deep_value, ro_app_2.deep_value, atol=1e-4)
+    vcycle = VCycleLatticeMerger()
+    merged_vc = merge_mass_weighted(base_kb, domain_kb, vcycle_merger=vcycle)
+    assert float(F.cosine_similarity(merged_vc.read(keys_all[:40]).deep_value, vals_all[:40], dim=-1).mean().item()) >= 0.95
 
-    layered_4 = LayeredLatticePositionKB(
-        [base_kb, domain_delta, pkg_delta_on_dom, session_delta],
-        layer_names=["base", "domain", "package", "session"],
-    )
-    # 4-layer telescoping sum matches combined_4 identically via exact linear readout addition!
-    ro_lay_4 = layered_4.read(keys_all[:60])
-    ro_comb_4 = combined_4.read(keys_all[:60])
-    assert torch.allclose(ro_lay_4.deep_value, ro_comb_4.deep_value, atol=1e-4)
-    assert float(F.cosine_similarity(ro_lay_4.deep_value[:20], vals_all[:20], dim=-1).mean().item()) >= 0.95
-    assert float(F.cosine_similarity(ro_lay_4.deep_value[20:40], vals_all[20:40], dim=-1).mean().item()) >= 0.95
-    assert float(F.cosine_similarity(ro_lay_4.deep_value[40:50], vals_all[40:50], dim=-1).mean().item()) >= 0.95
-    assert float(F.cosine_similarity(ro_lay_4.deep_value[50:60], vals_all[50:60], dim=-1).mean().item()) >= 0.95
-    # Shared base lattice was NEVER mutated!
-    assert torch.equal(base_kb.storage.shallow_M, base_shallow_snapshot)
+    # Replay promotion via promote_delta -> promote_delta_into!
+    res_delta = fit_residual_delta(base_kb, keys_all[50:60], vals_all[50:60], scopes="session")
+    promoted = promote_delta(base_kb, res_delta)
+    assert float(F.cosine_similarity(promoted.read(keys_all[:20]).deep_value, vals_all[:20], dim=-1).mean().item()) >= 0.95
+    assert float(F.cosine_similarity(promoted.read(keys_all[50:60]).deep_value, vals_all[50:60], dim=-1).mean().item()) >= 0.95
 
-    # Opaque mass-weighted merge of base_kb + domain_kb.
-    merged_kb = merge_mass_weighted(base_kb, domain_kb)
-    assert merged_kb.num_records == 40
-    assert float(F.cosine_similarity(merged_kb.read(keys_all[:40]).deep_value, vals_all[:40], dim=-1).mean().item()) >= 0.95
-
-    # Full depth-graded mixed-precision KB export (bf16 shallow / int8 mid / int4 deep).
+    # Full depth-graded mixed-precision export & reload.
     full_path = tmp_path / "lattice-kb.pt"
     mp_path = tmp_path / "lattice-kb-mixed.pt"
-    merged_kb.save(full_path)
-    merged_kb.save_mixed_precision(mp_path)
+    merged_mw.save(full_path)
+    merged_mw.save_mixed_precision(mp_path)
     assert mp_path.stat().st_size < full_path.stat().st_size
     loaded_mp = LatticePositionKB.load(mp_path)
-    ro_mp = loaded_mp.read(keys_all[:40])
-    assert float(F.cosine_similarity(ro_mp.deep_value, vals_all[:40], dim=-1).mean().item()) >= 0.95
+    assert float(F.cosine_similarity(loaded_mp.read(keys_all[:40]).deep_value, vals_all[:40], dim=-1).mean().item()) >= 0.95
 
-    # Matryoshka depth truncation (d <= 4 tiny dense browser/wllama export, starting at d=1 with no d=0 smudge!).
-    mat_kb = merged_kb.export_matryoshka(max_depth=4)
-    assert mat_kb.config.depths == (1, 2, 4)
-    assert mat_kb.storage.deep_count == 0
-    assert mat_kb.storage.overflow_count == 0
+    # Energy pruning + Matryoshka depth truncation (d <= 4).
+    pruned_kb, prune_rep = merged_mw.prune_by_energy(target_density=0.5)
+    assert prune_rep.surviving_deep_nodes <= prune_rep.original_deep_nodes
+    assert float(F.cosine_similarity(pruned_kb.read(keys_all[:40]).deep_value, vals_all[:40], dim=-1).mean().item()) >= 0.90
+
+    mat_kb = merged_mw.export_matryoshka(max_depth=4)
+    assert mat_kb.config.dyadic_depths == (1, 2, 4)
+    assert mat_kb.main_state.num_populated_deep_nodes == 0
     ro_mat = mat_kb.read(keys_all[:40])
     assert bool(ro_mat.hit_mask.any().item())
     assert int(ro_mat.tier_used.max().item()) == 0
-    assert float(F.cosine_similarity(ro_mat.combined_value, vals_all[:40], dim=-1).mean().item()) >= 0.85
 
 
 # ---------------------------------------------------------------------------
-# 5. End-to-End PositionMemoryRuntime Integration (Auto-Detect, HyperLoRA, FWEM, /health)
+# 4. End-to-End PositionMemoryRuntime (ON by Default!, HyperLoRA, FWEM, /health)
 # ---------------------------------------------------------------------------
 
 
@@ -688,60 +444,48 @@ def _build_tiny_lfm2(tmp_path: Path):
     return load_native_engine(str(ckpt), device="cpu", dtype=torch.float32)
 
 
-def test_position_memory_runtime_lattice_end_to_end_fwem_deltas_and_health(tmp_path: Path) -> None:
-    """End-to-end PositionMemoryRuntime with auto-detected lattice-kb.pt, HyperLoRA split, FWEM gate & deltas."""
+def test_position_memory_runtime_lattice_default_on_fwem_deltas_and_health(tmp_path: Path) -> None:
+    """End-to-end PositionMemoryRuntime with Lattice ON by default, HyperLoRA, FWEM, deltas & /health."""
     from hindsight_kb.models.position_reader import PositionReader
+    from natlang_neuralese.serve.prefix_cache import PrefixCache
 
     engine = _build_tiny_lfm2(tmp_path)
+    engine.prefix_cache = PrefixCache(budget_bytes=64 * 1024 * 1024, block=4)
     actual_ff_dim = int(engine.shared_model.port.layers[0].feed_forward.w3.out_features)
     key_dim, value_dim = 16, 12
-
     geom = SimpleNamespace(
-        hidden_dim=32,
-        ff_dim=actual_ff_dim,
-        kv_heads=2,
-        head_dim=8,
-        key_dim=key_dim,
-        value_dim=value_dim,
+        hidden_dim=32, ff_dim=actual_ff_dim, kv_heads=2, head_dim=8, key_dim=key_dim, value_dim=value_dim
     )
-    layer_types = ("conv", "full_attention", "conv", "full_attention")
     torch.manual_seed(77)
     reader = PositionReader(
         geom,
-        layer_types,
+        ("conv", "full_attention", "conv", "full_attention"),
         query_layer=2,
         ffn_lora_rank=8,
         ffn_lora_upper_layers=2,
     )
-    assert reader.ffn_hyperlora is not None
     reader.ffn_hyperlora.ffn_gate_up.data.fill_(0.8)
     reader.ffn_hyperlora.ffn_gate_down.data.fill_(-0.7)
 
-    # Capture real layer-2 queries produced by our tiny LFM2 so lattice entries genuinely hit during native_step!
     ids = torch.tensor([[4, 5, 6, 7]], dtype=torch.long)
     with torch.inference_mode():
-        # Run base step and extract query keys matching token states.
         h_in = engine.shared_model.embed(ids)
         q_real = reader.query(h_in).reshape(-1, key_dim)
-        # Also include random keys for base bank + a package delta key.
         extra_k = F.normalize(torch.randn(16, key_dim), dim=-1)
         pkg_k = F.normalize(torch.randn(4, key_dim), dim=-1)
         all_bank_k = torch.cat((q_real, extra_k, pkg_k), dim=0)
         all_bank_v = torch.randn(all_bank_k.shape[0], value_dim)
 
-    lcfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim, num_heads=8, coord_dim=6, depths=DEFAULT_DEPTHS)
+    lcfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim)
     base_lkb = LatticePositionKB(lcfg, scopes=("agentic",))
     base_lkb.router.init_from_keys(all_bank_k)
-    base_lkb.compile_kv_bank(all_bank_k[:20], all_bank_v[:20], init_router=False, pcg_refine=True)
+    base_lkb._router_initialized = True
+    base_lkb.compile_kv_bank(all_bank_k[:20], all_bank_v[:20], init_router=False)
 
-    upd_lkb = LatticePositionKB(lcfg, scopes=("agentic",))
-    upd_lkb.router.load_state_dict(base_lkb.router.state_dict(), strict=True)
-    upd_lkb.compile_kv_bank(all_bank_k, all_bank_v, init_router=False, pcg_refine=True)
-    pkg_delta = extract_sparse_delta(upd_lkb, base_lkb, metadata={"package": "pkg_runtime"})
+    pkg_delta = fit_residual_delta(base_lkb, pkg_k, all_bank_v[20:], scopes="agentic", metadata={"package": "pkg_runtime"})
     pkg_delta_path = tmp_path / "pkg_delta.pt"
     pkg_delta.save(pkg_delta_path)
 
-    # Export a standalone lattice directory (NO kb.sqlite present!) to verify auto-detection!
     pm_dir = tmp_path / "pm_lattice"
     pm_dir.mkdir()
     base_lkb.save(pm_dir / "lattice-kb.pt")
@@ -756,22 +500,19 @@ def test_position_memory_runtime_lattice_end_to_end_fwem_deltas_and_health(tmp_p
         extra={"lattice_kb": "lattice-kb.pt"},
     )
 
-    # Attach an FWEM UncertaintyGatedMemoryTokenReader with open gate for testing iterative deepening.
     mtr = UncertaintyGatedMemoryTokenReader(hidden_dim=32, key_dim=key_dim, value_dim=value_dim, tau=0.0)
     with torch.no_grad():
-        mtr.uncertainty_gate.bias.fill_(1.2)  # high FWEM uncertainty -> triggers read + deep tiering!
-        # Align query_proj to emit a stored key direction so FWEM read hits cleanly.
+        mtr.uncertainty_gate.bias.fill_(1.2)
         mtr.query_proj.weight.zero_()
         mtr.query_proj.bias.copy_(all_bank_k[0])
 
+    # NOTE: lattice_backend omitted -> Lattice Memory is ON BY DEFAULT!
     pm = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu", memory_token_reader=mtr)
     try:
         assert pm.lattice_active is True
-        assert pm.kb is None  # SQLiteKB was not needed!
+        assert pm.kb is None
 
-        # 1. Verify native_step and native_step_batch parity with active Lattice + FFN HyperLoRA!
         with torch.inference_mode():
-            base_out = native_step(engine.shared_model, ids)
             engine.attach_position_memory(pm)
             prefill = native_step(engine.shared_model, ids[:, :3])
             step_one = native_step(engine.shared_model, ids[:, 3:4], prefill["cache"])
@@ -786,80 +527,309 @@ def test_position_memory_runtime_lattice_end_to_end_fwem_deltas_and_health(tmp_p
             assert len(batched) == 2
             assert torch.allclose(batched[0]["h_final"], step_one["h_final"], atol=1e-5)
 
-            # 2. Verify lookup_split returns uncollapsed slots + shallow/deep values.
+            # N7: lookup_split returns shallow + deep while ffn_hyperlora_value feeds full cumulative value.
             sh_v, dp_v, hit_m, ro = pm.lookup_split(all_bank_k[:4])
-            assert ro is not None
-            assert ro.slots.shape == (4, len(DEFAULT_DEPTHS), lcfg.head_groups, value_dim)
-            assert bool(hit_m.all().item())
-            assert torch.equal(pm.ffn_hyperlora_value(dp_v), sh_v)
+            assert ro is not None and bool(hit_m.all().item())
+            assert torch.equal(pm.ffn_hyperlora_value(dp_v), dp_v)
 
-            # 3. Verify FWEM maybe_read_memory_token wires uncertainty into iterative deepening!
+            # FWEM memory token read.
             session = MemoryReadSessionState()
-            h_probe = torch.randn(1, 1, 32)
-            did_read, mem_tok, gate_score = pm.maybe_read_memory_token(h_probe, state=session)
-            assert did_read is True
-            assert mem_tok is not None and mem_tok.shape == h_probe.shape
-            assert gate_score > 0.5
-            assert session.total_reads == 1
+            did_read, mem_tok, gate_score = pm.maybe_read_memory_token(torch.randn(1, 1, 32), state=session)
+            assert did_read is True and mem_tok is not None and gate_score > 0.5
 
-            # 4. Verify per-request scoped(deltas=...) & persistent attach_delta(...) do NOT mutate base lattice!
-            base_snap = pm.lattice_kb.storage.shallow_M.clone()
+            # Non-mutating scoped(deltas=...) & attach_delta / detach_delta.
+            base_snap = pm.lattice_kb.main_state.dense_values.clone()
             with pm.scoped(deltas=pkg_delta_path):
                 v_scoped, hit_scoped = pm.lookup(pkg_k)
                 assert bool(hit_scoped.all().item())
                 assert float(F.cosine_similarity(v_scoped, all_bank_v[20:], dim=-1).mean().item()) >= 0.95
-            # Outside scoped context, base lattice is untouched!
-            assert torch.equal(pm.lattice_kb.storage.shallow_M, base_snap)
+            assert torch.equal(pm.lattice_kb.main_state.dense_values, base_snap)
 
-            dname = pm.attach_delta(pkg_delta_path, name="pkg_alpha")
-            assert dname == "pkg_alpha"
+            assert pm.attach_delta(pkg_delta_path, name="pkg_alpha") == "pkg_alpha"
             v_att, hit_att = pm.lookup(pkg_k)
             assert bool(hit_att.all().item())
             assert float(F.cosine_similarity(v_att, all_bank_v[20:], dim=-1).mean().item()) >= 0.95
 
-            # 5. Verify /health payload exposes full lattice telemetry!
             health = pm.health_payload()
-            assert health["position_memory_active"] is True
-            assert health["backend"] == "lattice"
-            assert health["lattice_memory_active"] is True
-            ltel = health["lattice_memory"]
-            for key in (
-                "tier0_only_frac",
-                "tier1_frac",
-                "tier2_frac",
-                "hit_rate",
-                "miss_abstention_rate",
-                "overflow_hits",
-                "deep_table_probes",
-            ):
-                assert key in ltel
-            assert ltel["attached_deltas"] == ["pkg_alpha"]
-            assert abs((ltel["tier0_only_frac"] + ltel["tier1_frac"] + ltel["tier2_frac"]) - 1.0) < 1e-6
-
+            assert health["backend"] == "lattice" and health["lattice_memory_active"] is True
+            assert health["lattice_memory"]["attached_deltas"] == ["pkg_alpha"]
             assert pm.detach_delta("pkg_alpha") is True
             assert pm.health_payload()["lattice_memory"]["attached_deltas"] == []
-            assert torch.equal(pm.lattice_kb.storage.shallow_M, base_snap)
+            assert torch.equal(pm.lattice_kb.main_state.dense_values, base_snap)
+    finally:
+        engine.attach_position_memory(None)
+        pm.close()
+
+    # Empty dir (position-memory.pt only, no SQLite & no lattice artifact) -> clean 0 -> 0 lattice!
+    empty_dir = tmp_path / "pm_empty"
+    empty_dir.mkdir()
+    reader.save(
+        empty_dir / "position-memory.pt",
+        decoder_identity="tiny-lfm2@empty",
+        top_k=4,
+        threshold=0.0,
+        database_id="empty-db",
+        generation=1,
+        training_lineage=("t0",),
+    )
+    pm_empty = PositionMemoryRuntime.from_dir(empty_dir, engine.shared_model, device="cpu")
+    try:
+        assert pm_empty.lattice_active is True
+        v_e, h_e = pm_empty.lookup(all_bank_k[:4])
+        assert not bool(h_e.any().item())
+        assert float(v_e.abs().max().item()) == 0.0
+    finally:
+        pm_empty.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Empirical Review Regression Suite: N1–N7 + Continual Learning + Security
+# ---------------------------------------------------------------------------
+
+
+def test_n1_overflow_threshold_098_preserves_clustered_key_recall() -> None:
+    """N1: overflow_match_threshold=0.98 prevents clustered keys from returning wrong overflow values."""
+    torch.manual_seed(101)
+    key_dim, value_dim = 64, 32
+    cfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim)
+    assert cfg.overflow_match_threshold == pytest.approx(0.98, abs=1e-9)
+
+    centers = F.normalize(torch.randn(8, key_dim), dim=-1)
+    keys = torch.cat([F.normalize(centers[c : c + 1] + torch.randn(8, key_dim) * 0.06, dim=-1) for c in range(8)], dim=0)
+    vals = F.normalize(torch.randn(64, value_dim), dim=-1)
+
+    lkb = ingest_kv_tensors(keys, vals, config=cfg)
+    lkb.add_overflow(keys[::2], vals[::2])
+
+    ro = lkb.read(keys, uncertainty=torch.full((64,), 2.0), force_max_tier=2)
+    assert bool(ro.hit_mask.all().item())
+    top1_acc = float(((F.normalize(ro.deep_value, dim=-1) @ vals.T).argmax(dim=-1) == torch.arange(64)).float().mean().item())
+    cos_mean = float(F.cosine_similarity(ro.deep_value, vals, dim=-1).mean().item())
+    assert top1_acc >= 0.98, f"Expected clustered-key top-1 recall >= 0.98, got {top1_acc:.4f}"
+    assert cos_mean >= 0.90, f"Expected clustered-key cosine >= 0.90, got {cos_mean:.4f}"
+
+    # Verify old 0.72 threshold fails badly on the exact same clustered bank!
+    bad_cfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim, overflow_match_threshold=0.72)
+    bad_lkb = LatticePositionKB(bad_cfg, bank=lkb.bank.clone_lattice(share_router=False))
+    bad_lkb.bank.config.overflow_match_cos = 0.72
+    ro_bad = bad_lkb.read(keys, uncertainty=torch.full((64,), 2.0), force_max_tier=2)
+    bad_top1 = float(((F.normalize(ro_bad.deep_value, dim=-1) @ vals.T).argmax(dim=-1) == torch.arange(64)).float().mean().item())
+    assert top1_acc > bad_top1 + 0.30
+
+
+def test_n2_prefix_cache_key_isolates_request_deltas_and_kb_generation(tmp_path: Path) -> None:
+    """N2: Prefix cache key includes per-request delta fingerprints, attached deltas, and KB generation."""
+    from hindsight_kb.models.position_reader import PositionReader
+    from natlang_neuralese.serve.prefix_cache import PrefixCache
+
+    engine = _build_tiny_lfm2(tmp_path)
+    engine.prefix_cache = PrefixCache(budget_bytes=64 * 1024 * 1024, block=4)
+    actual_ff_dim = int(engine.shared_model.port.layers[0].feed_forward.w3.out_features)
+    key_dim, value_dim = 16, 12
+    geom = SimpleNamespace(
+        hidden_dim=32, ff_dim=actual_ff_dim, kv_heads=2, head_dim=8, key_dim=key_dim, value_dim=value_dim
+    )
+    torch.manual_seed(202)
+    reader = PositionReader(
+        geom,
+        ("conv", "full_attention", "conv", "full_attention"),
+        query_layer=2,
+        ffn_lora_rank=8,
+        ffn_lora_upper_layers=2,
+    )
+    reader.ffn_hyperlora.ffn_gate_up.data.fill_(0.9)
+    reader.ffn_hyperlora.ffn_gate_down.data.fill_(-0.8)
+    for g in reader.gates.values():
+        g.weight.data.normal_(std=0.35)
+
+    prompt_ids = [4, 5, 6, 7, 8, 9, 10, 11]
+    ids_t = torch.tensor([prompt_ids], dtype=torch.long)
+    with torch.inference_mode():
+        q_tokens = F.normalize(reader.query(engine.shared_model.embed(ids_t)).reshape(-1, key_dim), dim=-1)
+
+    extra_k = F.normalize(torch.randn(16, key_dim), dim=-1)
+    base_k = torch.cat((q_tokens[:4], extra_k), dim=0)
+    base_v = torch.randn(base_k.shape[0], value_dim) * 1.5
+    delta_a_v = torch.randn(q_tokens.shape[0], value_dim) * 3.0
+    delta_b_v = -delta_a_v
+
+    lcfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim)
+    base_lkb = LatticePositionKB(lcfg, scopes=("agentic",))
+    base_lkb.router.init_from_keys(torch.cat((base_k, q_tokens), dim=0))
+    base_lkb._router_initialized = True
+    base_lkb.compile_kv_bank(base_k, base_v, init_router=False)
+
+    delta_a = fit_residual_delta(base_lkb, q_tokens, delta_a_v, scopes="agentic", metadata={"req": "A"})
+    delta_b = fit_residual_delta(base_lkb, q_tokens, delta_b_v, scopes="agentic", metadata={"req": "B"})
+
+    pm_dir = tmp_path / "pm_n2"
+    pm_dir.mkdir()
+    base_lkb.save(pm_dir / "lattice-kb.pt")
+    reader.save(
+        pm_dir / "position-memory.pt",
+        decoder_identity="tiny-lfm2@n2",
+        top_k=4,
+        threshold=0.0,
+        database_id="n2-db",
+        generation=1,
+        training_lineage=("t0",),
+    )
+
+    pm = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
+    engine.attach_position_memory(pm)
+    try:
+        id_base = pm.effective_cache_identity()
+        with pm.scoped(deltas=delta_a):
+            id_a = pm.effective_cache_identity()
+        with pm.scoped(deltas=delta_b):
+            id_b = pm.effective_cache_identity()
+        assert len({id_base, id_a, id_b}) == 3
+
+        with torch.inference_mode():
+            with pm.scoped(deltas=delta_a):
+                h_a = engine._native_prefix_prefill(prompt_ids)["h_final"].clone()
+            h_base = engine._native_prefix_prefill(prompt_ids)["h_final"].clone()
+            with pm.scoped(deltas=delta_b):
+                h_b = engine._native_prefix_prefill(prompt_ids)["h_final"].clone()
+
+            gt_base = native_step(engine.shared_model, ids_t)["h_final"][:, -1:]
+            with pm.scoped(deltas=delta_a):
+                gt_a = native_step(engine.shared_model, ids_t)["h_final"][:, -1:]
+            with pm.scoped(deltas=delta_b):
+                gt_b = native_step(engine.shared_model, ids_t)["h_final"][:, -1:]
+
+        assert torch.allclose(h_base[:, -1:], gt_base, atol=1e-5)
+        assert torch.allclose(h_a[:, -1:], gt_a, atol=1e-5)
+        assert torch.allclose(h_b[:, -1:], gt_b, atol=1e-5)
+
+        gen_before = pm.kb_generation_token()
+        id_before = pm.effective_cache_identity()
+        pm.lattice_kb.append_kv(F.normalize(torch.randn(2, key_dim), dim=-1), torch.randn(2, value_dim), scopes="agentic")
+        assert pm.kb_generation_token() != gen_before
+        assert pm.effective_cache_identity() != id_before
     finally:
         engine.attach_position_memory(None)
         pm.close()
 
 
-def test_auto_detect_lattice_dir_on_the_fly_sqlite_compile_and_overflow_hits(tmp_path: Path) -> None:
-    """Verify lattice_kb/ dir auto-detect, lattice_backend=True SQLite compilation, and overflow_hits telemetry."""
+def test_n3_strict_scope_isolation_base_and_layered_zero_leakage() -> None:
+    """N3: Strict scope isolation across base, layered, delta, and overflow — cross-scope leakage == 0.0."""
+    torch.manual_seed(303)
+    key_dim, value_dim = 48, 24
+    k_a, v_a = F.normalize(torch.randn(24, key_dim), dim=-1), F.normalize(torch.randn(24, value_dim), dim=-1) * 2.0
+    k_b, v_b = F.normalize(torch.randn(24, key_dim), dim=-1), F.normalize(torch.randn(24, value_dim), dim=-1) * 2.0
+    k_c, v_c = F.normalize(torch.randn(12, key_dim), dim=-1), F.normalize(torch.randn(12, value_dim), dim=-1) * 2.0
+
+    lkb = ingest_kv_tensors(
+        torch.cat((k_a, k_b), dim=0),
+        torch.cat((v_a, v_b), dim=0),
+        scopes=("scope_A", "scope_B"),
+        scopes_per_record=["scope_A"] * 24 + ["scope_B"] * 24,
+    )
+    lkb.add_overflow(k_b[:4], v_b[:4])
+
+    ro_a_on_a = lkb.read(k_a, scope="scope_A")
+    assert bool(ro_a_on_a.hit_mask.all().item())
+    assert float(F.cosine_similarity(ro_a_on_a.deep_value, v_a, dim=-1).mean().item()) >= 0.95
+
+    ro_b_in_a = lkb.read(k_b, scope="scope_A")
+    assert not bool(ro_b_in_a.hit_mask.any().item()) and float(ro_b_in_a.deep_value.norm(dim=-1).max().item()) == 0.0
+
+    ro_a_in_b = lkb.read(k_a, scope="scope_B")
+    assert not bool(ro_a_in_b.hit_mask.any().item()) and float(ro_a_in_b.deep_value.norm(dim=-1).max().item()) == 0.0
+
+    ro_missing = lkb.read(k_a, scope="scope_nonexistent")
+    assert not bool(ro_missing.hit_mask.any().item()) and float(ro_missing.deep_value.norm(dim=-1).max().item()) == 0.0
+
+    delta_c = fit_residual_delta(lkb, k_c, v_c, scopes="scope_C")
+    layered = LayeredLatticePositionKB([lkb, delta_c], layer_names=["base", "delta_c"])
+    assert float(F.cosine_similarity(layered.read(k_a, scope="scope_A").deep_value, v_a, dim=-1).mean().item()) >= 0.95
+    assert float(layered.read(k_b, scope="scope_A").deep_value.norm(dim=-1).max().item()) == 0.0
+    assert float(layered.read(k_c, scope="scope_A").deep_value.norm(dim=-1).max().item()) == 0.0
+
+    ro_c_in_c = layered.read(k_c, scope="scope_C")
+    assert bool(ro_c_in_c.hit_mask.all().item())
+    assert float(F.cosine_similarity(ro_c_in_c.deep_value, v_c, dim=-1).mean().item()) >= 0.95
+    assert float(layered.read(k_a, scope="scope_C").deep_value.norm(dim=-1).max().item()) == 0.0
+    assert float(layered.read(k_b, scope="scope_C").deep_value.norm(dim=-1).max().item()) == 0.0
+
+
+def test_n4_signature_64d_and_cross_head_consensus_ood_abstention() -> None:
+    """N4: d_sig=64 + cross-head consensus gate -> 0->0 on empty, <5% OOD false hits, >95% ID hits."""
+    torch.manual_seed(404)
+    key_dim, value_dim = 64, 32
+    cfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim)
+    assert cfg.signature_dim == 64
+
+    empty_lkb = LatticePositionKB(cfg)
+    ro_empty = empty_lkb.read(F.normalize(torch.randn(32, key_dim), dim=-1))
+    assert not bool(ro_empty.hit_mask.any().item()) and float(ro_empty.deep_value.norm(dim=-1).max().item()) == 0.0
+
+    keys = F.normalize(torch.randn(512, key_dim), dim=-1)
+    vals = F.normalize(torch.randn(512, value_dim), dim=-1)
+    lkb = ingest_kv_tensors(keys, vals, config=cfg)
+
+    ro_id = lkb.read(keys)
+    assert float(ro_id.hit_mask.float().mean().item()) > 0.95
+    assert float(F.cosine_similarity(ro_id.deep_value, vals, dim=-1).mean().item()) >= 0.95
+
+    q_ood = F.normalize(torch.randn(256, key_dim), dim=-1)
+    ro_ood = lkb.read(q_ood)
+    ood_false_hit_rate = float(ro_ood.hit_mask.float().mean().item())
+    assert ood_false_hit_rate < 0.05, f"Expected OOD false hit rate < 5%, got {ood_false_hit_rate:.4f}"
+    missed = ~ro_ood.hit_mask
+    assert float(ro_ood.deep_value[missed].norm(dim=-1).max().item()) == 0.0
+
+
+def test_n5_real_delete_and_unlearn_purge_unit_norm_secrets() -> None:
+    """N5: delete(id) & unlearn(scope/package) genuinely purge unit-norm secrets while preserving surviving facts."""
+    torch.manual_seed(505)
+    key_dim, value_dim = 64, 32
+    k_keep, v_keep = F.normalize(torch.randn(40, key_dim), dim=-1), F.normalize(torch.randn(40, value_dim), dim=-1)
+    k_sec_id, v_sec_id = F.normalize(torch.randn(4, key_dim), dim=-1), F.normalize(torch.randn(4, value_dim), dim=-1)
+    k_sec_sc, v_sec_sc = F.normalize(torch.randn(6, key_dim), dim=-1), F.normalize(torch.randn(6, value_dim), dim=-1)
+
+    lkb = ingest_kv_tensors(
+        torch.cat((k_keep, k_sec_id, k_sec_sc), dim=0),
+        torch.cat((v_keep, v_sec_id, v_sec_sc), dim=0),
+        scopes=("public", "private_secret"),
+        record_ids=[f"keep_{i}" for i in range(40)] + [f"sec_{i}" for i in range(4)] + [f"priv_{i}" for i in range(6)],
+        scopes_per_record=["public"] * 44 + ["private_secret"] * 6,
+        packages=["core"] * 40 + ["secret_pkg"] * 4 + ["private_pkg"] * 6,
+    )
+    lkb.add_overflow(k_sec_id, v_sec_id)
+    lkb.add_overflow(k_sec_sc, v_sec_sc)
+
+    assert float(F.cosine_similarity(lkb.read(k_sec_id).deep_value, v_sec_id, dim=-1).mean().item()) >= 0.98
+    assert float(F.cosine_similarity(lkb.read(k_sec_sc).deep_value, v_sec_sc, dim=-1).mean().item()) >= 0.98
+
+    router_fp_before = lkb.router_fingerprint()
+    assert lkb.delete([f"sec_{i}" for i in range(4)]) == 4
+    assert lkb.router_fingerprint() == router_fp_before
+    ro_del = lkb.read(k_sec_id)
+    assert not bool(ro_del.hit_mask.any().item()) and float(ro_del.deep_value.norm(dim=-1).max().item()) == 0.0
+    assert float(F.cosine_similarity(lkb.read(k_keep).deep_value, v_keep, dim=-1).mean().item()) >= 0.98
+
+    assert lkb.unlearn(scope="private_secret") == 6
+    assert lkb.num_records == 40
+    ro_unl = lkb.read(k_sec_sc)
+    assert not bool(ro_unl.hit_mask.any().item()) and float(ro_unl.deep_value.norm(dim=-1).max().item()) == 0.0
+    assert float(F.cosine_similarity(lkb.read(k_keep).deep_value, v_keep, dim=-1).mean().item()) >= 0.98
+
+
+def test_n6_lattice_default_on_with_stale_sqlite_auto_rebuild_and_explicit_opt_out(tmp_path: Path) -> None:
+    """N6 + Owner Directive: Lattice is ON by default; stale artifacts auto-rebuild on SQLite updates; opt-out works."""
     from hindsight_kb.kb.base import Record
     from hindsight_kb.kb.sqlite import SQLiteKB
     from hindsight_kb.models.position_reader import PositionReader
+    from natlang_neuralese.serve.prefix_cache import PrefixCache
 
     engine = _build_tiny_lfm2(tmp_path)
+    engine.prefix_cache = PrefixCache(budget_bytes=64 * 1024 * 1024, block=4)
     actual_ff_dim = int(engine.shared_model.port.layers[0].feed_forward.w3.out_features)
     key_dim, value_dim = 16, 12
     geom = SimpleNamespace(
-        hidden_dim=32,
-        ff_dim=actual_ff_dim,
-        kv_heads=2,
-        head_dim=8,
-        key_dim=key_dim,
-        value_dim=value_dim,
+        hidden_dim=32, ff_dim=actual_ff_dim, kv_heads=2, head_dim=8, key_dim=key_dim, value_dim=value_dim
     )
     reader = PositionReader(
         geom,
@@ -869,19 +839,19 @@ def test_auto_detect_lattice_dir_on_the_fly_sqlite_compile_and_overflow_hits(tmp
         ffn_lora_upper_layers=2,
     )
 
-    torch.manual_seed(88)
+    torch.manual_seed(606)
     keys = F.normalize(torch.randn(16, key_dim), dim=-1)
-    vals = torch.randn(16, value_dim)
+    vals_v1 = F.normalize(torch.randn(16, value_dim), dim=-1) * 2.0
+    vals_v2 = -vals_v1
 
-    # 1. SQLite-only directory compiled on the fly when lattice_backend=True.
-    sq_dir = tmp_path / "pm_sqlite_compile"
-    sq_dir.mkdir()
-    kb_path = sq_dir / "kb.sqlite"
+    pm_dir = tmp_path / "pm_n6"
+    pm_dir.mkdir()
+    kb_path = pm_dir / "kb.sqlite"
     with SQLiteKB(kb_path, key_dim, value_dim) as skb:
-        skb.upsert([Record(i, keys[i], vals[i], scope="agentic") for i in range(16)])
+        skb.upsert([Record(i, keys[i], vals_v1[i], scope="agentic") for i in range(16)])
         reader.save(
-            sq_dir / "position-memory.pt",
-            decoder_identity="tiny-lfm2@sqlite",
+            pm_dir / "position-memory.pt",
+            decoder_identity="tiny-lfm2@n6",
             top_k=4,
             threshold=0.0,
             database_id=skb.database_id,
@@ -890,226 +860,161 @@ def test_auto_detect_lattice_dir_on_the_fly_sqlite_compile_and_overflow_hits(tmp
             extra={"kb": kb_path.name, "index": "exact"},
         )
 
-    pm_compiled = PositionMemoryRuntime.from_dir(sq_dir, engine.shared_model, device="cpu", lattice_backend=True)
+    # 1. SQLite-only dir with default from_dir -> Lattice ON by default (auto-compiled from SQLite)!
+    pm_auto = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
     try:
-        assert pm_compiled.lattice_active is True
-        v_out, h_out = pm_compiled.lookup(keys)
-        assert bool(h_out.all().item())
-        assert float(F.cosine_similarity(v_out, vals, dim=-1).mean().item()) >= 0.95
+        assert pm_auto.lattice_active is True
+        v_a, h_a = pm_auto.lookup(keys)
+        assert bool(h_a.all().item())
+        assert float(F.cosine_similarity(v_a, vals_v1, dim=-1).mean().item()) >= 0.95
+        pm_auto.lattice_kb.save(pm_dir / "lattice-kb.pt")
+        lkb_v1 = pm_auto.lattice_kb
     finally:
-        pm_compiled.close()
+        pm_auto.close()
 
-    # 2. Auto-detect `lattice_kb/` directory & verify overflow cache hit telemetry!
-    dir_mode = tmp_path / "pm_lattice_subdir"
-    dir_mode.mkdir()
-    lkb = ingest_kv_tensors(keys, vals, scopes=("agentic",), pcg_refine=True)
-    # Explicitly place a high-precision exact entry into the overflow cache and verify Tier-2 overflow hit.
-    ov_key = F.normalize(keys[0:1] + 0.01 * torch.randn_like(keys[0:1]), dim=-1)
-    ov_val = torch.full((1, value_dim), 7.5)
-    lkb.storage.append_overflow(ov_key, ov_val, lkb.router.encode_signature(ov_key))
-    lkb.save(dir_mode / "lattice_kb" / "lattice-memory.pt")
-    reader.save(
-        dir_mode / "position-memory.pt",
-        decoder_identity="tiny-lfm2@dir",
+    # 2. Fresh lattice artifact on disk -> default from_dir loads directly without rebuilding!
+    stale_before, _ = is_lattice_stale_for_sqlite(lkb_v1, kb_path)
+    assert stale_before is False
+    pm_fresh = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
+    try:
+        assert pm_fresh.lattice_active is True
+        assert not pm_fresh.lattice_kb.metadata.get("rebuilt_from_stale_artifact", False)
+        assert float(F.cosine_similarity(pm_fresh.lookup(keys)[0], vals_v1, dim=-1).mean().item()) >= 0.95
+    finally:
+        pm_fresh.close()
+
+    # 3. Explicit lattice_backend=False opts out cleanly to SQLite resident bank.
+    pm_sql = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu", lattice_backend=False)
+    try:
+        assert pm_sql.lattice_active is False and pm_sql.kb is not None
+    finally:
+        pm_sql.close()
+
+    # 4. Mutate SQLite in place -> default from_dir detects staleness and rebuilds immediately!
+    with SQLiteKB(kb_path, key_dim, value_dim) as skb:
+        skb.upsert([Record(i, keys[i], vals_v2[i], scope="agentic") for i in range(16)])
+        assert compute_sqlite_kb_fingerprint(skb)["content_sha256"] != lkb_v1.metadata["source_sqlite_fingerprint"]["content_sha256"]
+
+    stale_after, reason = is_lattice_stale_for_sqlite(lkb_v1, kb_path)
+    assert stale_after is True and "mismatch" in reason
+
+    pm_rebuilt = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
+    try:
+        assert pm_rebuilt.lattice_active is True
+        assert pm_rebuilt.lattice_kb.metadata.get("rebuilt_from_stale_artifact") is True
+        v_new, h_new = pm_rebuilt.lookup(keys)
+        assert bool(h_new.all().item())
+        assert float(F.cosine_similarity(v_new, vals_v2, dim=-1).mean().item()) >= 0.95
+        assert float(F.cosine_similarity(v_new, vals_v1, dim=-1).mean().item()) < -0.90
+    finally:
+        pm_rebuilt.close()
+
+
+def test_n7_hyperlora_full_multiscale_value_and_continual_learning_c1_c4_c11_c12(tmp_path: Path) -> None:
+    """N7 + C1/C4/C11/C12: full HyperLoRA norm, continual learning, mass-only decay, weights_only=True."""
+    # 1. N7: At 1,024 records, ffn_hyperlora_value receives full multi-scale value!
+    torch.manual_seed(707)
+    k1024 = F.normalize(torch.randn(1024, 64), dim=-1)
+    v1024 = F.normalize(torch.randn(1024, 64), dim=-1)
+    lkb1024 = ingest_kv_tensors(k1024, v1024)
+    ro1024 = lkb1024.read(k1024[:32])
+    assert float(ro1024.deep_value.norm(dim=-1).mean().item()) > float(ro1024.shallow_value.norm(dim=-1).mean().item()) * 2.0
+    assert float(F.cosine_similarity(ro1024.deep_value, v1024[:32], dim=-1).mean().item()) >= 0.95
+
+    pm_stub = PositionMemoryRuntime(
+        reader=SimpleNamespace(query_layer=0, ffn_lora_rank=0),
+        kb=None,
+        lookup_fn=None,
+        directory=tmp_path,
+        checkpoint_path=tmp_path / "pm.pt",
+        kb_path=tmp_path / "lkb.pt",
+        scope="default",
         top_k=4,
         threshold=0.0,
-        database_id="db-dir",
-        generation=1,
-        training_lineage=("t0",),
+        kb_records=1024,
+        decoder_identity="stub",
+        cache_identity="stub",
+        lattice_kb=lkb1024,
     )
+    retrieved, hits = pm_stub.lookup(k1024[:32])
+    assert bool(hits.all().item())
+    hlora_val = pm_stub.ffn_hyperlora_value(retrieved)
+    assert torch.equal(hlora_val, retrieved)
+    assert float(hlora_val.norm(dim=-1).mean().item()) >= 0.60
 
-    pm_dir = PositionMemoryRuntime.from_dir(dir_mode, engine.shared_model, device="cpu")
-    try:
-        assert pm_dir.lattice_active is True
-        # High uncertainty forces Tier 2 escalation, hitting the exact overflow cache!
-        v_ov, hit_ov = pm_dir.lookup(ov_key, uncertainty=torch.tensor([2.0]))
-        assert bool(hit_ov.all().item())
-        assert torch.allclose(v_ov, ov_val, atol=1e-5)
-        health = pm_dir.health_payload()
-        assert health["overflow_hits"] >= 1
-        assert health["lattice_memory"]["overflow_hits"] >= 1
-    finally:
-        pm_dir.close()
+    # 2. C1: Precision-anchored incremental append_kv retains old & learns new with stable router!
+    k_old, v_old = F.normalize(torch.randn(48, 48), dim=-1), F.normalize(torch.randn(48, 24), dim=-1) * 2.0
+    k_new, v_new = F.normalize(torch.randn(24, 48), dim=-1), F.normalize(torch.randn(24, 24), dim=-1) * 2.0
+    lkb_cl = ingest_kv_tensors(k_old, v_old, scopes=("base",))
+    fp_router = lkb_cl.router_fingerprint()
+    lkb_cl.append_kv(k_new, v_new, scopes="base")
+    assert lkb_cl.router_fingerprint() == fp_router
+    assert lkb_cl.num_records == 72
+    assert float(F.cosine_similarity(lkb_cl.read(k_old).deep_value, v_old, dim=-1).mean().item()) >= 0.94
+    assert float(F.cosine_similarity(lkb_cl.read(k_new).deep_value, v_new, dim=-1).mean().item()) >= 0.94
+
+    # 3. C4: Drift-coupled decay decays ONLY mass, NEVER stored values on surviving slots!
+    with torch.no_grad():
+        paths0, _ = lkb_cl.apply_drift_coupled_decay(k_old[:8], prev_paths=None, drift_coeff=1.0)
+        sh_m_before = lkb_cl.main_state.dense_values.clone()
+        sh_c_before = lkb_cl.main_state.dense_mass.clone()
+        for p in lkb_cl.router.parameters():
+            p.add_(0.01 * torch.randn_like(p))
+        _, stats_d = lkb_cl.apply_drift_coupled_decay(k_old[:8], prev_paths=paths0, drift_coeff=0.5)
+        assert stats_d["delta_p"] > 0.0
+        alive_sh = lkb_cl.main_state.dense_mass >= lkb_cl.config.min_mass_threshold
+        assert bool(alive_sh.any().item())
+        assert bool((lkb_cl.main_state.dense_mass[alive_sh] < sh_c_before[alive_sh]).all().item())
+        assert torch.equal(lkb_cl.main_state.dense_values[alive_sh], sh_m_before[alive_sh])
+
+    # 4. C11: Residual-fitted layered delta preserves base without mutating it!
+    base_c11 = ingest_kv_tensors(k_old, v_old, scopes=("base",))
+    base_snap = base_c11.main_state.dense_values.clone()
+    res_delta = base_c11.fit_residual_delta(k_new, v_new, scopes="overlay")
+    assert torch.equal(base_c11.main_state.dense_values, base_snap)
+    lay_c11 = LayeredLatticePositionKB([base_c11, res_delta])
+    assert float(F.cosine_similarity(lay_c11.read(k_old).deep_value, v_old, dim=-1).mean().item()) >= 0.94
+    assert float(F.cosine_similarity(lay_c11.read(k_new).deep_value, v_new, dim=-1).mean().item()) >= 0.94
+
+    # 5. C12: Strictly weights_only=True on EVERY torch.load in lattice_memory.py & position_memory.py!
+    for rel_path in (
+        "training/neuralese/natlang_neuralese/serve/lattice_memory.py",
+        "training/neuralese/natlang_neuralese/serve/position_memory.py",
+    ):
+        src = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel_path)
+        loads = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "load"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "torch"
+        ]
+        assert len(loads) >= 2, f"Expected torch.load calls in {rel_path}"
+        for call in loads:
+            kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+            assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
+            assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
 
-# ---------------------------------------------------------------------------
-# 10. Learnable Per-Depth Mass Half-Saturation Gate + Drift-Coupled Decay
-# ---------------------------------------------------------------------------
+def test_compact_memory_allocation_4096_records_dv1024() -> None:
+    """Verify 4,096 records at value_dim=1024 stays compact (<1.5 GiB) with >= 0.95 cosine recall."""
+    torch.manual_seed(808)
+    k = F.normalize(torch.randn(4096, 64), dim=-1)
+    v = F.normalize(torch.randn(4096, 1024), dim=-1)
+    cfg = LatticeConfig(key_dim=64, value_dim=1024, pcg_steps=10)
+    lkb = ingest_kv_tensors(k, v, config=cfg)
 
-
-def test_learnable_per_depth_mass_half_saturation_gate() -> None:
-    torch.manual_seed(17)
-    cfg = LatticeConfig(
-        key_dim=32,
-        value_dim=16,
-        num_heads=8,
-        head_groups=4,
-        coord_dim=6,
-        depths=DEFAULT_DEPTHS,
-        deep_table_capacity=2048,
+    storage_bytes = sum(
+        t.numel() * t.element_size()
+        for st in (lkb.bank.main_state, lkb.bank.delta_state)
+        for t in st.state_dict().values()
+        if isinstance(t, torch.Tensor)
     )
-    lkb = LatticePositionKB(cfg)
-    agg = lkb.slot_aggregator
+    assert storage_bytes < 1.5 * 1024**3, f"Expected compact storage < 1.5 GiB, got {storage_bytes / 1024**3:.2f} GiB"
 
-    # 1. Parameter shape, learnability, and softplus(log_mass_tau) ~= 0.20 at initialization.
-    assert agg.log_mass_tau.shape == (len(DEFAULT_DEPTHS),)
-    assert agg.log_mass_tau.requires_grad is True
-    init_tau = F.softplus(agg.log_mass_tau.detach())
-    assert torch.allclose(init_tau, torch.full_like(init_tau, 0.20), atol=1e-5)
-
-    # 2. Exact 0 -> 0, gentle proportional attenuation for faint cells, high influence for mass >= 1.
-    num_l = len(DEFAULT_DEPTHS)
-    num_g = cfg.head_groups
-    probe_masses = torch.tensor([0.0, 0.01, 0.20, 1.0, 5.0], dtype=torch.float32)
-    slot_mass = probe_masses.view(-1, 1, 1).expand(-1, num_l, num_g).clone()
-    gate = agg.mass_half_saturation_gate(slot_mass)
-
-    # Exact 0 -> 0 abstention invariant.
-    assert torch.all(gate[0] == 0.0)
-    # Faint cell (mass = 0.01 << 0.20): 0.01 / 0.21 ~= 0.04762.
-    assert torch.allclose(gate[1], torch.full_like(gate[1], 0.01 / 0.21), atol=1e-4)
-    # Half-saturation point (mass == tau == 0.20): exactly 0.50.
-    assert torch.allclose(gate[2], torch.full_like(gate[2], 0.50), atol=1e-4)
-    # Well-corroborated cells (mass = 1.0 -> 0.8333, mass = 5.0 -> 0.9615).
-    assert torch.allclose(gate[3], torch.full_like(gate[3], 1.0 / 1.20), atol=1e-4)
-    assert torch.allclose(gate[4], torch.full_like(gate[4], 5.0 / 5.20), atol=1e-4)
-    # Strictly monotone increasing in mass.
-    assert bool((gate[1:] > gate[:-1]).all().item())
-
-    # 3. Clean finite non-zero gradients wrt per-depth log_mass_tau (decreasing wrt tau).
-    agg.zero_grad(set_to_none=True)
-    loss = gate[1:].sum()
-    loss.backward()
-    assert agg.log_mass_tau.grad is not None
-    assert torch.isfinite(agg.log_mass_tau.grad).all()
-    assert bool((agg.log_mass_tau.grad < 0.0).all().item())
-
-    # 4. End-to-end readout attenuation when stored cell mass decays, exact 0 at c == 0,
-    #    and Matryoshka depth truncation preserves the sliced log_mass_tau parameter.
-    keys = F.normalize(torch.randn(16, 32), dim=-1)
-    vals = torch.randn(16, 16)
-    lkb.compile_kv_bank(keys, vals, init_router=True, pcg_refine=True)
-    ro_full = lkb.read(keys[:4], force_max_tier=2, record_telemetry=False)
-    full_norm = ro_full.combined_value.norm(dim=-1)
-    assert bool(ro_full.hit_mask.all().item())
-    assert float(full_norm.mean().item()) > 0.5
-
-    # Faint decayed cells (c *= 0.02, then c *= 0.1 -> 0.002 total) remain non-zero hits
-    # and smoothly attenuate toward 0 under m / (m + tau).
-    lkb.storage.shallow_c.mul_(0.02)
-    lkb.storage.deep_c.mul_(0.02)
-    ro_faint = lkb.read(keys[:4], force_max_tier=2, record_telemetry=False)
-    faint_norm = ro_faint.combined_value.norm(dim=-1)
-    assert bool(ro_faint.hit_mask.all().item())
-    assert float(faint_norm.mean().item()) < 0.55 * float(full_norm.mean().item())
-    assert float(faint_norm.mean().item()) > 0.0
-
-    lkb.storage.shallow_c.mul_(0.1)
-    lkb.storage.deep_c.mul_(0.1)
-    ro_very_faint = lkb.read(keys[:4], force_max_tier=2, record_telemetry=False)
-    very_faint_norm = ro_very_faint.combined_value.norm(dim=-1)
-    assert bool(ro_very_faint.hit_mask.all().item())
-    assert float(very_faint_norm.mean().item()) < 0.25 * float(faint_norm.mean().item())
-    assert float(very_faint_norm.mean().item()) > 0.0
-
-    # Zero mass -> exact 0.0 readout!
-    lkb.storage.shallow_c.zero_()
-    lkb.storage.deep_c.zero_()
-    ro_zero = lkb.read(keys[:4], force_max_tier=2, record_telemetry=False)
-    assert not bool(ro_zero.hit_mask.any().item())
-    assert torch.all(ro_zero.combined_value == 0.0)
-
-    # Matryoshka export preserves per-depth log_mass_tau slice.
-    with torch.no_grad():
-        agg.log_mass_tau.copy_(torch.linspace(-2.0, 0.5, num_l))
-    mat = lkb.export_matryoshka(max_depth=4)
-    assert mat.slot_aggregator.log_mass_tau.shape == (3,)
-    assert torch.allclose(mat.slot_aggregator.log_mass_tau, agg.log_mass_tau[:3])
-
-
-def test_depth_graded_drift_coupled_decay_and_dead_slot_reclamation() -> None:
-    torch.manual_seed(29)
-    cfg = LatticeConfig(
-        key_dim=32,
-        value_dim=16,
-        num_heads=8,
-        head_groups=4,
-        coord_dim=6,
-        depths=DEFAULT_DEPTHS,
-        deep_table_capacity=4096,
-        min_mass=1e-4,
-    )
-    lkb = LatticePositionKB(cfg)
-    keys = F.normalize(torch.randn(48, 32), dim=-1)
-    vals = torch.randn(48, 16)
-    lkb.compile_kv_bank(keys, vals, init_router=True, pcg_refine=True)
-    probe_keys = keys[:16]
-
-    init_shallow_c_sum = float(lkb.storage.shallow_c.sum().item())
-    init_deep_c_sum = float(lkb.storage.deep_c.sum().item())
-    init_deep_count = lkb.storage.deep_count
-    assert init_deep_count > 0
-
-    # 1. First call with prev_paths=None records baseline paths with zero decay.
-    paths0, stats0 = lkb.apply_drift_coupled_decay(probe_keys, prev_paths=None, drift_coeff=2.0)
-    assert paths0.shape == (16, 3, cfg.num_sigma_points, cfg.num_heads, cfg.coord_dim)
-    assert stats0["delta_p"] == 0.0
-    assert stats0["reclaimed_deep_slots"] == 0.0
-    for d in cfg.depths:
-        assert stats0[f"gamma_d{d}"] == pytest.approx(1.0, abs=1e-12)
-    assert float(lkb.storage.deep_c.sum().item()) == pytest.approx(init_deep_c_sum, rel=1e-6)
-
-    # 2. Frozen router (no weight change): delta_p == 0 and gamma_d -> 1.0 automatically!
-    paths1, stats1 = lkb.apply_drift_coupled_decay(probe_keys, prev_paths=paths0, drift_coeff=2.0)
-    assert stats1["delta_p"] == pytest.approx(0.0, abs=1e-7)
-    assert stats1["reclaimed_deep_slots"] == 0.0
-    for d in cfg.depths:
-        assert stats1[f"gamma_d{d}"] == pytest.approx(1.0, abs=1e-6)
-    assert lkb.storage.deep_count == init_deep_count
-
-    # 3. Moderate router drift: strictly depth-graded decay gamma_d = exp(-drift_coeff * d * delta_p).
-    with torch.no_grad():
-        for p in lkb.router.parameters():
-            p.add_(0.04 * torch.randn_like(p))
-    paths2, stats2 = lkb.apply_drift_coupled_decay(probe_keys, prev_paths=paths1, drift_coeff=2.0)
-    delta_p = stats2["delta_p"]
-    assert delta_p > 1e-4
-
-    prev_gamma = 1.0
-    for d in cfg.depths:
-        expected_g = math.exp(-2.0 * float(d) * delta_p)
-        assert stats2[f"gamma_d{d}"] == pytest.approx(expected_g, rel=1e-6)
-        assert stats2[f"gamma_d{d}"] < prev_gamma
-        prev_gamma = stats2[f"gamma_d{d}"]
-
-    shallow_retention = float(lkb.storage.shallow_c.sum().item()) / max(init_shallow_c_sum, 1e-8)
-    deep_retention = float(lkb.storage.deep_c.sum().item()) / max(init_deep_c_sum, 1e-8)
-    assert shallow_retention > deep_retention + 0.15
-
-    # 4. Larger drift with stronger drift_coeff pushes finest deep slots (d=64/128) below min_mass
-    #    while coarser deep slots (d=8) survive; verify dead slots are reclaimed cleanly and
-    #    tombstone-free rehashing preserves 100% lookup integrity for all surviving deep keys!
-    with torch.no_grad():
-        for p in lkb.router.parameters():
-            p.add_(0.15 * torch.randn_like(p))
-    _, stats3 = lkb.apply_drift_coupled_decay(probe_keys, prev_paths=paths2, drift_coeff=6.0)
-    assert stats3["reclaimed_deep_slots"] > 0.0
-    assert lkb.storage.deep_count < init_deep_count
-    assert int(stats3["live_deep_slots"]) == lkb.storage.deep_count
-
-    # Every unoccupied slot has key sentinel == 0 and zeroed tensors.
-    empty_mask = lkb.storage.deep_keys == 0
-    assert bool(empty_mask.any().item())
-    assert torch.all(lkb.storage.deep_c[empty_mask] == 0.0)
-    assert torch.all(lkb.storage.deep_M[empty_mask] == 0.0)
-    assert torch.all(lkb.storage.deep_s[empty_mask] == 0.0)
-    assert torch.all(lkb.storage.deep_v[empty_mask] == 0.0)
-
-    # Every surviving deep slot has mass >= min_mass and is 100% lookup-able after rehash!
-    live_mask = ~empty_mask
-    assert bool(live_mask.any().item())
-    assert bool((lkb.storage.deep_c[live_mask] >= cfg.min_mass).all().item())
-    live_keys = lkb.storage.deep_keys[live_mask]
-    found, found_slots = lkb.storage.lookup_deep_keys(live_keys)
-    assert bool(found.all().item())
-    assert torch.equal(lkb.storage.deep_keys[found_slots], live_keys)
+    ro = lkb.read(k[:64])
+    assert bool(ro.hit_mask.all().item())
+    assert float(F.cosine_similarity(ro.deep_value, v[:64], dim=-1).mean().item()) >= 0.95

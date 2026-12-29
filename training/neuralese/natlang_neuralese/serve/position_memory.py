@@ -38,6 +38,7 @@ from .lattice_memory import (
     SparseLatticeDelta,
     discover_lattice_artifact,
     ingest_sqlite_kb,
+    is_lattice_stale_for_sqlite,
 )
 
 
@@ -208,7 +209,7 @@ class PositionMemoryRuntime:
         self.threshold = float(threshold)
         self.kb_records = int(kb_records)
         self.decoder_identity = decoder_identity
-        self.cache_identity = cache_identity
+        self._base_cache_identity = str(cache_identity)
         self.embedding_rms = None if embedding_rms is None else float(embedding_rms)
         self.memory_token_reader = memory_token_reader
         if self.memory_token_reader is not None and self.embedding_rms is not None:
@@ -232,11 +233,76 @@ class PositionMemoryRuntime:
     def lattice_active(self) -> bool:
         return self.lattice_kb is not None
 
+    @property
+    def key_dim(self) -> int:
+        if self.lattice_kb is not None:
+            return int(self.lattice_kb.config.key_dim)
+        if self._bank_keys is not None:
+            return int(self._bank_keys.shape[1])
+        if self.kb is not None:
+            return int(self.kb.key_dim)
+        return int(self.reader.address.weight.shape[0])
+
+    @property
+    def value_dim(self) -> int:
+        if self.lattice_kb is not None:
+            return int(self.lattice_kb.config.value_dim)
+        if self._bank_values is not None:
+            return int(self._bank_values.shape[1])
+        if self.kb is not None:
+            return int(self.kb.value_dim)
+        raise ValueError("Cannot infer value_dim without an active lattice_kb or SQLiteKB")
+
+    @staticmethod
+    def _overlay_fingerprint(overlay: LatticePositionKB | SparseLatticeDelta) -> str:
+        if hasattr(overlay, "state_fingerprint"):
+            return str(overlay.state_fingerprint())
+        if hasattr(overlay, "fingerprint"):
+            return str(overlay.fingerprint())
+        return str(id(overlay))
+
+    def active_delta_fingerprints(self) -> list[str]:
+        """Return deterministic fingerprints for all active persistent and per-request delta overlays (N2)."""
+        with self._lock:
+            attached = list(self._attached_deltas)
+        fps: list[str] = [f"attached:{name}:{self._overlay_fingerprint(d)}" for name, d in attached]
+        req_deltas = _ACTIVE_PM_DELTAS.get()
+        for idx, d in enumerate(req_deltas):
+            fps.append(f"req:{idx}:{self._overlay_fingerprint(d)}")
+        return fps
+
+    def kb_generation_token(self) -> str:
+        """Return a deterministic live KB generation/revision token for prefix-cache invalidation (N2)."""
+        if self.lattice_kb is not None:
+            if hasattr(self.lattice_kb, "kb_generation_token"):
+                return str(self.lattice_kb.kb_generation_token())
+            return self._overlay_fingerprint(self.lattice_kb)
+        if self.kb is not None:
+            return f"sqlite:{getattr(self.kb, 'database_id', None)}:{getattr(self.kb, 'generation', None)}:{self.kb_records}"
+        return "none"
+
+    def effective_cache_identity(self) -> str:
+        """Live prefix-cache identity combining base config, KB generation/revision, and active deltas (N2)."""
+        delta_fps = self.active_delta_fingerprints()
+        if self.lattice_kb is None and not delta_fps:
+            return self._base_cache_identity
+        from ..common.hashing import canonical_json_sha256_hex
+
+        return canonical_json_sha256_hex(
+            {
+                "base_cache_identity": self._base_cache_identity,
+                "kb_generation": self.kb_generation_token(),
+                "active_deltas": delta_fps,
+            }
+        )
+
+    @property
+    def cache_identity(self) -> str:
+        return self.effective_cache_identity()
+
     def _lattice_device(self) -> torch.device | None:
-        if isinstance(self.lattice_kb, LatticePositionKB):
-            return self.lattice_kb.storage.shallow_M.device
-        if isinstance(self.lattice_kb, LayeredLatticePositionKB):
-            return self.lattice_kb.base_kb.storage.shallow_M.device
+        if self.lattice_kb is not None:
+            return self.lattice_kb.device
         return None
 
     def _rebuild_layered_view_unlocked(self) -> None:
@@ -361,16 +427,21 @@ class PositionMemoryRuntime:
         expected_checkpoint_sha256: str | None = None,
         strict_identity: bool = False,
         memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
-        lattice_backend: bool | None = None,
+        lattice_backend: bool = True,
         lattice_kb_path: str | Path | None = None,
         lattice_config: LatticeConfig | None = None,
     ) -> "PositionMemoryRuntime":
         """Load an exported `train_position_memory.py` directory (or `position-memory.pt`) onto `shared_model`.
 
-        Automatically detects and activates a Differentiable Lattice Memory artifact
-        (``lattice-kb.pt``, ``lattice-memory.pt``, or ``lattice_kb/``) alongside or replacing
-        ``SQLiteKB`` unless ``lattice_backend=False``. Passing ``lattice_backend=True`` without
-        a precompiled lattice artifact compiles the directory's ``SQLiteKB`` on the fly.
+        Differentiable Lattice Memory is **ON by default** (``lattice_backend=True``) with SQLite
+        preserved as the lossless source-of-truth log (D2):
+        - If a precompiled lattice artifact exists and is fresh relative to any sibling live SQLite KB,
+          loads it safely (``weights_only=True``).
+        - If no lattice artifact exists yet or the on-disk artifact is stale relative to SQLite (N6),
+          automatically compiles/refreshes the lattice index from the live SQLite KB.
+        - If neither artifact nor SQLite KB exists, initializes cleanly with an empty ``0 -> 0``
+          abstaining lattice state.
+        Pass ``lattice_backend=False`` explicitly to opt out to the legacy SQLite resident bank.
         """
         _ensure_hindsight_kb_importable()
         from hindsight_kb.kb.sqlite import SQLiteKB
@@ -424,15 +495,15 @@ class PositionMemoryRuntime:
         if value_dim is None:
             raise ValueError(f"Could not infer value_dim from {ckpt_path} reader state_dict")
 
-        # Determine whether to use Differentiable Lattice Memory or legacy SQLiteKB.
+        # Differentiable Lattice Memory is ON by default (lattice_backend=True).
+        # Pass lattice_backend=False explicitly to use the legacy SQLite resident bank.
+        use_lattice = (lattice_backend is not False) or (lattice_kb_path is not None)
         found_lattice_path: Path | None = None
-        if lattice_backend is not False:
+        if use_lattice:
             if lattice_kb_path is not None:
                 found_lattice_path = Path(lattice_kb_path).resolve(strict=True)
             else:
                 found_lattice_path = discover_lattice_artifact(directory, saved_meta=saved)
-
-        use_lattice = (found_lattice_path is not None and lattice_backend is not False) or bool(lattice_backend)
 
         if use_lattice:
             geometry, raw_layer_types = _decoder_geometry_from_shared_model(
@@ -454,32 +525,84 @@ class PositionMemoryRuntime:
             reader = reader.to(target_device).requires_grad_(False).eval()
             embed_rms = compute_embedding_rms_norm(embed_weight) if embed_weight is not None else None
 
+            # Locate any sibling live SQLite KB (D2 lossless source-of-truth log).
+            sibling_sqlite_path: Path | None = None
+            kb_name = saved.get("kb") or "kb.sqlite"
+            cand_primary = (directory / kb_name).resolve()
+            if cand_primary.is_file():
+                sibling_sqlite_path = cand_primary
+            else:
+                for cand_name in ("knowledge-best.sqlite", "kb.sqlite"):
+                    cand = directory / cand_name
+                    if cand.is_file():
+                        sibling_sqlite_path = cand.resolve()
+                        break
+
+            eff_top_k = int(saved.get("top_k", 4)) if top_k is None else int(top_k)
+            eff_threshold = float(saved.get("threshold", 0.0)) if threshold is None else float(threshold)
+            eff_lattice_cfg = lattice_config
+            if eff_lattice_cfg is None and eff_threshold < 0.0:
+                eff_lattice_cfg = LatticeConfig(
+                    key_dim=key_dim,
+                    value_dim=value_dim,
+                    signature_cos_threshold=eff_threshold,
+                )
+
             if found_lattice_path is not None:
                 lkb = LatticePositionKB.load(found_lattice_path, device=target_device)
                 eff_kb_path = found_lattice_path
-            else:
-                # Compile from SQLiteKB on the fly when lattice_backend=True and no lattice-kb.pt exists yet.
-                kb_name = saved.get("kb") or "kb.sqlite"
-                sqlite_path = (directory / kb_name).resolve()
-                if not sqlite_path.is_file():
-                    for cand_name in ("knowledge-best.sqlite", "kb.sqlite"):
-                        cand = directory / cand_name
-                        if cand.is_file():
-                            sqlite_path = cand.resolve()
-                            break
-                    else:
-                        raise FileNotFoundError(
-                            f"lattice_backend=True requested but neither lattice-kb.pt nor SQLite KB found in {directory}"
+                if sibling_sqlite_path is not None:
+                    stale, stale_reason = is_lattice_stale_for_sqlite(lkb, sibling_sqlite_path, scopes=scope)
+                    if stale:
+                        # Reject stale artifact and cleanly rebuild from live SQLite KB (N6).
+                        lkb = ingest_sqlite_kb(
+                            sibling_sqlite_path,
+                            key_dim=key_dim,
+                            value_dim=value_dim,
+                            scopes=scope,
+                            config=eff_lattice_cfg,
+                            device=target_device,
                         )
+                        lkb.metadata["rebuilt_from_stale_artifact"] = True
+                        lkb.metadata["stale_reason"] = stale_reason
+                        eff_kb_path = sibling_sqlite_path
+                else:
+                    saved_db_id = saved.get("database_id")
+                    saved_gen = saved.get("generation")
+                    art_db_id = lkb.metadata.get("database_id")
+                    art_gen = lkb.metadata.get("generation")
+                    if (
+                        saved_db_id is not None
+                        and saved_gen is not None
+                        and art_db_id is not None
+                        and art_gen is not None
+                        and (art_db_id, art_gen) != (saved_db_id, saved_gen)
+                    ):
+                        raise ValueError(
+                            f"Stale lattice artifact mismatch: checkpoint expects {(saved_db_id, saved_gen)!r}, "
+                            f"got {(art_db_id, art_gen)!r}"
+                        )
+            elif sibling_sqlite_path is not None:
+                # Auto-compile from the live SQLite source-of-truth log (D2).
                 lkb = ingest_sqlite_kb(
-                    sqlite_path,
+                    sibling_sqlite_path,
                     key_dim=key_dim,
                     value_dim=value_dim,
                     scopes=scope,
-                    config=lattice_config,
+                    config=eff_lattice_cfg,
                     device=target_device,
                 )
-                eff_kb_path = sqlite_path
+                eff_kb_path = sibling_sqlite_path
+            else:
+                # Clean empty 0 -> 0 abstaining lattice state when neither artifact nor SQLite KB exists.
+                empty_cfg = eff_lattice_cfg or LatticeConfig(key_dim=key_dim, value_dim=value_dim)
+                empty_scopes = _normalize_scope_filter(scope) or ("default",)
+                lkb = LatticePositionKB(empty_cfg, scopes=empty_scopes, device=target_device)
+                eff_kb_path = directory / "lattice-kb.pt"
+
+            if eff_threshold < 0.0 and lattice_config is None:
+                lkb.config.signature_cos_threshold = eff_threshold
+                lkb._sync_threshold_to_bank(lkb.bank)
 
             lkb = lkb.to(target_device).requires_grad_(False).eval()
             if lkb.config.key_dim != key_dim or lkb.config.value_dim != value_dim:
@@ -495,9 +618,6 @@ class PositionMemoryRuntime:
             else:
                 selected_scopes = tuple(req_scopes)
                 chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else ",".join(selected_scopes)
-
-            eff_top_k = int(saved.get("top_k", 4)) if top_k is None else int(top_k)
-            eff_threshold = float(saved.get("threshold", 0.0)) if threshold is None else float(threshold)
 
             mtr = memory_token_reader
             if mtr is None:
@@ -516,7 +636,9 @@ class PositionMemoryRuntime:
                 "backend": "lattice",
                 "checkpoint_path": str(ckpt_path),
                 "lattice_kb_path": str(eff_kb_path),
-                "lattice_router_fingerprint": lkb.router.fingerprint(),
+                "lattice_router_fingerprint": lkb.router_fingerprint(),
+                "lattice_kb_generation": lkb.kb_generation_token(),
+                "source_sqlite_fingerprint": lkb.metadata.get("source_sqlite_fingerprint"),
                 "scope": chosen_scope,
                 "loaded_scopes": list(selected_scopes),
                 "top_k": eff_top_k,
@@ -908,17 +1030,18 @@ class PositionMemoryRuntime:
         return None if ro is None else ro.deep_value
 
     def ffn_hyperlora_value(self, retrieved: torch.Tensor) -> torch.Tensor:
-        """Select the value routed to ``PositionMemoryFFNHyperLoRA``.
+        """Select the value routed to ``PositionMemoryFFNHyperLoRA`` (N7).
 
-        On Differentiable Lattice Memory backends, returns the uncollapsed shallow-depth
-        (``d <= 4``) behavioral readout while deep factual slots flow into residual/KV edits.
-        On legacy SQLiteKB backends, returns ``retrieved`` unchanged.
+        Feeds the **full cumulative multi-scale value** (``deep_value`` / ``combined_value``,
+        matching the full retrieved value norm on which ``PositionMemoryFFNHyperLoRA`` was trained)
+        instead of a shallow-only shard that loses ~90% of norm at scale. Scale-separated features
+        remain accessible via ``last_shallow_value()``, ``last_deep_value()``, and ``lookup_split()``.
         """
         if self.lattice_kb is None:
             return retrieved
         ro = self.last_lattice_readout()
-        if ro is not None and ro.shallow_value.shape == retrieved.shape:
-            return ro.shallow_value.to(device=retrieved.device, dtype=retrieved.dtype)
+        if ro is not None and ro.deep_value.shape == retrieved.shape:
+            return ro.deep_value.to(device=retrieved.device, dtype=retrieved.dtype)
         return retrieved
 
     def lookup(

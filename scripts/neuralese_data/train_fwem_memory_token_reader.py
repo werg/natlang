@@ -914,7 +914,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         embed_rms = compute_embedding_rms_norm(embed_weight)
         hidden_dim = int(embed_weight.shape[1])
         key_dim = int(pm_runtime.reader.address.weight.shape[0])
-        value_dim = int(pm_runtime.kb.value_dim)
+        value_dim = int(pm_runtime.value_dim)
 
         consumer_records = _load_jsonl_records(args.consumers.expanduser().resolve(), max_rows=int(args.max_seqs))
         if args.no_counterfactual_filter:

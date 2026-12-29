@@ -1011,11 +1011,30 @@ class Engine:
         if self._visual_lora_is_active():
             cache_key['visual_lora'] = True
         if getattr(self, 'position_memory', None) is not None:
-            cache_key['position_memory'] = self.position_memory.cache_identity
-            from .position_memory import _ACTIVE_PM_SCOPE
+            pm = self.position_memory
+            cache_key['position_memory'] = (
+                pm.effective_cache_identity()
+                if hasattr(pm, 'effective_cache_identity')
+                else pm.cache_identity
+            )
+            from .position_memory import _ACTIVE_PM_DELTAS, _ACTIVE_PM_SCOPE
             active_scope = _ACTIVE_PM_SCOPE.get()
             if active_scope is not None:
                 cache_key['position_memory_scope'] = list(active_scope)
+            if hasattr(pm, 'active_delta_fingerprints'):
+                delta_fps = pm.active_delta_fingerprints()
+                if delta_fps:
+                    cache_key['position_memory_deltas'] = delta_fps
+            else:
+                active_deltas = _ACTIVE_PM_DELTAS.get()
+                if active_deltas:
+                    cache_key['position_memory_deltas'] = [
+                        d.state_fingerprint() if hasattr(d, 'state_fingerprint')
+                        else (d.fingerprint() if hasattr(d, 'fingerprint') else str(id(d)))
+                        for d in active_deltas
+                    ]
+            if hasattr(pm, 'kb_generation_token'):
+                cache_key['position_memory_kb_generation'] = pm.kb_generation_token()
         digests = prefix.digests(cache_key, ids)
         start, cache, output = 0, None, None
         pm_hits = 0
