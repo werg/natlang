@@ -54,6 +54,58 @@ export function formatNumberedSentences(doc: CorpusDocument): string {
   return lines.join('\n');
 }
 
+export interface ClaimInputRecord {
+  claim_id?: string | number;
+  id?: string | number;
+  claim?: string;
+  text?: string;
+}
+
+export interface ClaimEvidencePacket {
+  claimCount: number;
+  documentCount: number;
+  candidatesByClaim: Record<string, Array<{ doc_id: number; score: number; title: string }>>;
+  summaryText: string;
+}
+
+/**
+ * Build a compact, 0-based numbered evidence packet ranking top-K candidate documents per claim
+ * in ONE in-memory call inside `eval` so large corpus JSON files never bloat bash stdout.
+ */
+export function buildClaimEvidencePacket(
+  claims: readonly ClaimInputRecord[],
+  documents: readonly CorpusDocument[],
+  options: { topK?: number; maxChars?: number } = {},
+): ClaimEvidencePacket {
+  const topK = Math.max(1, Math.min(8, Math.floor(options.topK ?? 3)));
+  const maxChars = Math.max(1_000, Math.floor(options.maxChars ?? 7_500));
+  const docById = new Map<number, CorpusDocument>(documents.map((d) => [d.doc_id, d]));
+  const candidatesByClaim: Record<string, Array<{ doc_id: number; score: number; title: string }>> = {};
+  const lines: string[] = [`Evidence packet (${claims.length} claims, ${documents.length} documents):`];
+
+  for (const raw of claims) {
+    const cid = String(raw.claim_id ?? raw.id ?? '').trim();
+    const claimText = String(raw.claim ?? raw.text ?? '').trim();
+    if (!cid) continue;
+    const ranked = rankCandidateDocuments(claimText, documents, topK);
+    candidatesByClaim[cid] = ranked;
+    lines.push(`\n[claim_id=${cid}] ${claimText}`);
+    for (const hit of ranked) {
+      const doc = docById.get(hit.doc_id);
+      if (!doc) continue;
+      lines.push(`  (score=${hit.score.toFixed(2)}) ${formatNumberedSentences(doc).replace(/\n/g, '\n  ')}`);
+    }
+  }
+  const full = lines.join('\n');
+  const summaryText = full.length > maxChars ? `${full.slice(0, Math.max(0, maxChars - 32))}\n... [truncated]` : full;
+  return {
+    claimCount: claims.length,
+    documentCount: documents.length,
+    candidatesByClaim,
+    summaryText,
+  };
+}
+
 /** Validate claim verdicts and verify every cited (doc_id, sentence_index) is in-bounds. */
 export function validateClaimVerdicts(
   verdicts: readonly ClaimVerdictEntry[],

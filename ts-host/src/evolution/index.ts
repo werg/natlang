@@ -18,6 +18,7 @@ export type {
 export {
   captureWorkspaceDiff,
   checkLessonGraduationHygiene,
+  checkSkillGraduationPolicy,
   collectDomainPackageExportSets,
   collectPackageExportedHelpers,
   consolidateDomainWorkspace,

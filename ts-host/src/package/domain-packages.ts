@@ -457,6 +457,7 @@ export function mountDomainPackages(
       experienceKb: buildExperienceKbSource(mergedKbEntries, {
         domain: options.domain,
         activePackages: mountedContext.packages,
+        projectRoot: root,
       }),
       counts: {
         decisions: mergedDecisionArtifacts.size,

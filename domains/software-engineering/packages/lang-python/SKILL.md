@@ -1,27 +1,7 @@
 # Python Software Maintenance Playbook
 
-1. Reproduce the failing behavior first with a targeted `pytest -q <test_path>::<test_name>` or `python3 -m unittest` command before editing any source file.
-2. Check for virtual environments or editable installs (`python3 -c "import <pkg>; print(<pkg>.__file__)"`) so you edit the code actually being imported.
-3. Keep patches minimal and typed; add or update a focused regression test covering the reported edge case.
-4. Re-run the targeted failing test first, then the surrounding module test suite to verify existing behavior was preserved.
-5. Syntax checks (`py_compile`) do not catch runtime `NameError`s or missing executables: run generated scripts end-to-end, verify external binaries with `shutil.which` (providing a `/proc` fallback when `ps` is absent in minimal containers), and inspect exact `subprocess.run(..., check=False)` exit codes (e.g. `grep` status 1 means no matches, not an error).
-
-## Graduated Experience
-
-<!-- kb:kb_cf860cc6ba14 -->
-- **[pkg:lang-python | lift=0.50]** Plot pre-computed histogram data using Matplotlib: creating a histogram visualization from bin centers and counts requires a working Matplotlib interpreter before saving the figure as PNG. Check python3 -c "import matplotlib" and existing virtualenvs/local wheels. Try pip install matplotlib only once; DNS failure is not repaired by --user. If no working interpreter or local dependency exists, report execution blocked, but still write the complete script with bin edges, bars, labels and title. Never repeat missing-image reads or fabricate output.
-
-<!-- kb:kb_d5b565693b88 -->
-- **[pkg:lang-python | lift=0.50]** Python stdout buffering with tee: use python3 -u client.py | tee logfile for the command solution; use print(..., flush=True) on every print for the code solution. Pipes normally block-buffer stdout; tee cannot flush the producer. PYTHONUNBUFFERED=1 is another option. flush is not a valid reconfigure or TextIOWrapper keyword; reconfigure(line_buffering=True) is valid. Test a bounded run and inspect both captured output and logfile.
-
-<!-- kb:kb_a00c0ef414ca -->
-- **[pkg:lang-python | lift=0.50]** For summing one signed integer per line, use Python arbitrary-precision int with a streaming reduction: with open(input_path) as source: total = sum(int(line) for line in source). Bind input_path and output_path to the actual task paths first; create the output parent with pathlib.Path(output_path).parent.mkdir(parents=True, exist_ok=True), then write str(total) + "\n". Execute this against the complete file, not a tool preview. Avoid shell per-line loops and floating-point or fixed-width accumulators for unrestricted integers. Independently recompute from the source and compare with int(saved_output); reading back a written value does not verify its sum.
-
-<!-- kb:kb_8eed623fe4d1 -->
-- **[pkg:lang-python | lift=0.38]** When implementing a Python function, read the exact function name and signature from the task prompt (e.g. calculate_ewma(data, window)) and define EXACTLY that name in solution.py — do not rename it. After writing, verify with: python3 -c "import solution; print(solution.<exact_name>([1,2,3], 2))". If the verifier reports NameError, the function name in solution.py does not match the prompt.
-
-<!-- kb:kb_87f64f089e0c -->
-- **[pkg:lang-python | lift=0.31]** When the task asks to implement a Python function (e.g. task_func) in solution.py, immediately write the file with the required function via env.writeFile — do NOT run ls or read the missing file first. The file does not exist yet; reading it returns an error. Write the file first, then verify with python3 -c "import solution; print(solution.<exact_name>(...))".
-
-<!-- kb:kb_30090bad16da -->
-- **[pkg:lang-python | lift=0.33]** Python solution.py tasks: write the file FIRST, then verify. Avoid spending the turn reading instruction.md/README or running broad exploration before writing. After writing, run python3 -c "import solution; print(solution.<fn>(<args>))" to confirm the import works and the function runs. A missing solution.py causes ModuleNotFoundError in the verifier.
+1. Read the full specification and starter file completely before writing code: verify exact function/class names, parameter defaults, return container types (e.g. `tuple` vs `list`, `dict` keys, numeric precision), timezone/ISO timestamp conventions, and required exception types (`TypeError`, `ValueError`, `FileNotFoundError`).
+2. When a test suite exists, reproduce first with `polyglotBuildTest.runPolyglotBuildTest(sh, await ls())` or targeted `pytest -q <test_path>::<test_name>` before editing source files. Check for virtual environments or editable installs (`python3 -c "import <pkg>; print(<pkg>.__file__)"`) so you edit the imported module.
+3. When no local test suite is provided, run `polyglotBuildTest.runPythonContractCheck(sh, targetFile, snippet)` inside `eval` to verify syntax (`py_compile`), exact return types (`isinstance(..., tuple)` vs `list`), empty/boundary inputs, mockable stdlib/network/filesystem calls, and every documented error condition in ONE call.
+4. Keep patches minimal and typed; verify no stray scratch files remain (`polyglotBuildTest.checkWorkspaceCleanliness(sh)`).
+5. Syntax checks (`py_compile`) do not catch runtime `NameError`s, wrong return types, or missing executables: always execute real behavioral assertions end-to-end, verify external binaries with `shutil.which`, and inspect exact `subprocess.run(..., check=False)` exit codes.

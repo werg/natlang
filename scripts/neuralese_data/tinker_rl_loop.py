@@ -66,7 +66,9 @@ from natlang_neuralese.rl import curriculum as rl_curriculum  # noqa: E402
 from natlang_neuralese.rl import hindsight as rl_hindsight  # noqa: E402
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
     COLLECTION_STEERING_OPEN,
+    DEFAULT_BLOATED_PASS_PENALTY,
     DEFAULT_RUBRIC_MIX,
+    HIGH_TOKEN_ROT_TOKENS,
     RubricScore,
     TrajectoryRecorder,
     apply_tinker_reward_shaping,
@@ -124,10 +126,13 @@ DEFAULT_GAME_ARENA_HOLDOUT_FAMILIES: tuple[str, ...] = (
 DEFAULT_GAME_ARENA_SANITY_TASKS = 'domains/game-arenas/tasks/sanity.json'
 DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
 DEFAULT_EVOLVE_MAX_SECONDS = 240
+DEFAULT_EVOLVE_MAX_TURNS = 24
+DEFAULT_GAME_ARENA_MAX_TURNS = 18
 DEFAULT_EVOLVE_MAX_EPOCHS = 1
 DEFAULT_OPSD_MAX_DATUMS_PER_STEP = 8
 DEFAULT_OPSD_ACTION_WEIGHT = 0.12
-DEFAULT_OPSD_MAX_EPISODE_TURNS = 32
+DEFAULT_OPSD_MAX_EPISODE_TURNS = 16
+DEFAULT_OPSD_MAX_EPISODE_TOTAL_TOKENS = 220_000
 DEFAULT_OPSD_MAX_DATUMS_PER_TWIN = 2
 DEFAULT_KL_COEF = 0.02
 DEFAULT_KL_LOG_RATIO_CLIP = 5.0
@@ -4210,11 +4215,20 @@ _MICRO_FAMILY_PARENT_PREFIXES = (
     'bird_sql',
     'real_repo',
     'aider_polyglot',
+    'polyglot_js',
+    'polyglot_cpp',
     'polyglot',
     'terminal_bench',
+    'terminal_lego',
     'oolong',
     'contractnli',
     'scifact',
+    'synth_long_context',
+    'dolci_rl',
+    'openthoughts_rl',
+    'context_folding',
+    'deep_research',
+    'strict_multidoc',
 )
 _TRAILING_ID_SUFFIX_RE = re.compile(r'[-_]\d+$')
 _DIAGNOSTIC_ERROR_LINE_RE = re.compile(
@@ -4535,8 +4549,18 @@ class WeaknessReplayTracker:
           cap its draw weight at ``0.05`` so easy families stop crowding out frontier families.
         - Otherwise, downweight ``<10%``-pass or ``>90%``-pass families over ``>= min_attempts``
           (default 12) to ``0.15``.
+        - When a micro-family has fewer than ``min_attempts`` observations, rolls up to its
+          canonical parent family (e.g., ``synth_long_context:*``) so split easy families cannot
+          evade saturation throttling.
         """
-        hist = self.family_outcomes.get(str(family or ''))
+        fam_str = str(family or '')
+        hist = self.family_outcomes.get(fam_str)
+        if not hist or len(hist) < int(min_attempts):
+            parent = _canonical_parent_family(fam_str)
+            if parent and parent != fam_str:
+                parent_hist = self._parent_family_outcomes().get(parent)
+                if parent_hist and len(parent_hist) >= int(min_attempts):
+                    hist = parent_hist
         if not hist:
             return 1.0
         n_obs = len(hist)
@@ -4767,6 +4791,8 @@ class RubricBatchScheduler:
         weakness_replay: bool = True,
         weakness_replay_share: float = DEFAULT_WEAKNESS_REPLAY_SHARE,
         retire_saturated_after: int = rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER,
+        adaptive_bucket_weights: bool = True,
+        bucket_outcome_window: int = 8,
         excluded: frozenset[str] = frozenset(),
     ) -> None:
         from natlang_neuralese.rl.cognitive_contrasts import extract_contrast_meta
@@ -4808,6 +4834,12 @@ class RubricBatchScheduler:
         self.retire_saturated_after: int = max(0, int(retire_saturated_after))
         self.consecutive_all_pass: dict[str, int] = {}
         self.retired_saturated_tasks: set[str] = set()
+
+        # Bucket-level adaptive saturation throttling: downweights buckets whose recent groups are
+        # mostly 100% all-pass (saturated easy) or ~0% pass (dead-end) without zeroing coverage.
+        self.adaptive_bucket_weights: bool = bool(adaptive_bucket_weights)
+        self.bucket_outcome_window: int = max(4, int(bucket_outcome_window))
+        self.bucket_group_history: dict[str, list[dict[str, bool]]] = {k: [] for k in self.buckets}
 
         # Index all tasks and contrast partners across buckets.
         self._row_by_id: dict[str, dict[str, Any]] = {}
@@ -4881,6 +4913,35 @@ class RubricBatchScheduler:
     def exhausted_buckets(self) -> set[str]:
         return {k for k in self.active_mix if self.bucket_exhausted(k)}
 
+    def effective_bucket_weight(self, kind: str) -> float:
+        """Return effective draw weight for ``kind`` with rolling bucket-level saturation throttling."""
+        base_w = float(self.active_mix.get(kind, 0.0))
+        if base_w <= 0.0 or not self.adaptive_bucket_weights:
+            return base_w
+        hist = self.bucket_group_history.get(kind) or []
+        if len(hist) < 4:
+            return base_w
+        n = float(len(hist))
+        all_pass_rate = sum(1 for h in hist if h.get('all_pass')) / n
+        any_pass_rate = sum(1 for h in hist if h.get('any_pass')) / n
+        if all_pass_rate >= 0.75:
+            return base_w * 0.25
+        if any_pass_rate <= 0.125:
+            return base_w * 0.35
+        return base_w
+
+    def effective_mix(self) -> dict[str, float]:
+        """Return normalized active rubric sampling weights after bucket saturation throttling."""
+        raw = {
+            k: self.effective_bucket_weight(k)
+            for k in sorted(self.active_mix)
+            if not self.bucket_exhausted(k)
+        }
+        tot = sum(raw.values())
+        if tot <= 0.0:
+            return dict(self.active_mix)
+        return {k: round(v / tot, 4) for k, v in raw.items()}
+
     def remaining_draws(self, kind: str) -> int | None:
         cap = self.bucket_max_epochs.get(kind)
         if cap is None:
@@ -4953,6 +5014,14 @@ class RubricBatchScheduler:
                 self.retired_saturated_tasks.add(tid)
             else:
                 self.retired_saturated_tasks.discard(tid)
+            bhist = self.bucket_group_history.setdefault(bkind, [])
+            bhist.append({
+                'all_pass': bool(all_passed),
+                'any_pass': bool(any(p >= 1.0 for p in passes)),
+                'mixed': bool(0.0 < mean_val < 1.0),
+            })
+            if len(bhist) > self.bucket_outcome_window:
+                del bhist[:-self.bucket_outcome_window]
             touched_buckets.add(bkind)
 
         # Invalidate buffered practice selections so next draw immediately reflects updated family frontiers.
@@ -5196,7 +5265,9 @@ class RubricBatchScheduler:
             elig_kinds = [k for k in all_kinds if not self.bucket_exhausted(k)]
             if not elig_kinds:
                 break
-            elig_weights = [self.active_mix[k] for k in elig_kinds]
+            elig_weights = [self.effective_bucket_weight(k) for k in elig_kinds]
+            if sum(elig_weights) <= 0.0:
+                elig_weights = [self.active_mix[k] for k in elig_kinds]
             kind = elig_kinds[0] if len(elig_kinds) == 1 else self.rng.choices(elig_kinds, weights=elig_weights, k=1)[0]
             if (
                 kind == 'natlang_grpo'
@@ -5289,6 +5360,12 @@ class RubricBatchScheduler:
                 str(tid): int(cnt) for tid, cnt in sorted(self.consecutive_all_pass.items()) if int(cnt) > 0
             },
             'retired_saturated_tasks': sorted(self.retired_saturated_tasks),
+            'adaptive_bucket_weights': bool(self.adaptive_bucket_weights),
+            'bucket_group_history': {
+                k: list(v[-self.bucket_outcome_window:])
+                for k, v in sorted(self.bucket_group_history.items())
+                if v
+            },
             'rng_state': [int(ver), [int(x) for x in internal], gauss],
         }
         if hindsight_bank is not None:
@@ -5380,6 +5457,21 @@ class RubricBatchScheduler:
             for tid, cnt in self.consecutive_all_pass.items():
                 if cnt >= self.retire_saturated_after:
                     self.retired_saturated_tasks.add(tid)
+        self.bucket_group_history = {k: [] for k in self.buckets}
+        saved_bgh = state.get('bucket_group_history')
+        if isinstance(saved_bgh, Mapping):
+            for k in self.buckets:
+                raw_bh = saved_bgh.get(k)
+                if isinstance(raw_bh, list):
+                    self.bucket_group_history[k] = [
+                        {
+                            'all_pass': bool(item.get('all_pass')),
+                            'any_pass': bool(item.get('any_pass')),
+                            'mixed': bool(item.get('mixed')),
+                        }
+                        for item in raw_bh[-self.bucket_outcome_window:]
+                        if isinstance(item, Mapping)
+                    ]
         rs = state.get('rng_state')
         if isinstance(rs, (list, tuple)) and len(rs) == 3:
             self.rng.setstate((int(rs[0]), tuple(int(x) for x in rs[1]), rs[2]))
@@ -6719,6 +6811,8 @@ def run_evolve_swe_group(
     evolve_domain_dropout: bool = True,
     evolve_image: str = DEFAULT_EVOLVE_IMAGE,
     evolve_max_seconds: int = DEFAULT_EVOLVE_MAX_SECONDS,
+    evolve_max_turns: int = DEFAULT_EVOLVE_MAX_TURNS,
+    game_arena_max_turns: int = DEFAULT_GAME_ARENA_MAX_TURNS,
     evolve_exclusions: str | os.PathLike[str] | None = None,
     evolve_weights: str | os.PathLike[str] | None = None,
     evolve_compile_site_url: str | None = None,
@@ -6733,6 +6827,7 @@ def run_evolve_swe_group(
     idiomatic_bonus: float = 0.0,
     concise_all_pass: bool = False,
     budget_exhaustion_penalty: float = 0.10,
+    bloated_pass_penalty: float = 0.0,
     max_model_requests: int = 30,
     inkling_token_budget: int = 12000,
     hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
@@ -6906,13 +7001,42 @@ def run_evolve_swe_group(
         game_report_path = attempt_dir / 'game_report.json' if is_game_arena else None
         game_capture_dir = attempt_dir / 'captured_workspace' if is_game_arena else None
         if is_game_arena and attempt_specs:
-            attempt_specs[0]['verifierCommand'] = _rewrite_game_arena_verifier_cmd(
-                attempt_specs[0].get('verifierCommand'),
+            orig_vcmd = attempt_specs[0].get('verifierCommand')
+            rewritten_vcmd = _rewrite_game_arena_verifier_cmd(
+                orig_vcmd,
                 worker_mode=game_arena_worker,
                 report_file=game_report_path,
                 capture_dir=game_capture_dir,
                 node_bin=str(node_bin),
             )
+            attempt_specs[0]['verifierCommand'] = rewritten_vcmd
+            # Build clean agent-callable verifier command (with --world-file, without internal report/capture flags)
+            # and attach a concise contract reminder so the model never thrashes on Unknown worldId, top-level
+            # `import` syntax errors inside vm-body `doctrine.ts`, or reading outside workspace root.
+            agent_vcmd_parts: list[str] = []
+            skip_next = False
+            for tok in rewritten_vcmd:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok in ('--report-file', '--capture-dir'):
+                    skip_next = True
+                    continue
+                agent_vcmd_parts.append(str(tok))
+            agent_vcmd_str = ' '.join(agent_vcmd_parts)
+            cur_prompt = str(attempt_specs[0].get('prompt') or '')
+            if 'DO NOT use top-level import/export' not in cur_prompt:
+                attempt_specs[0]['prompt'] = (
+                    f'{cur_prompt}\n\n'
+                    f'Execution contract (strict):\n'
+                    f'1. Run this EXACT verifier command from workspace root (do NOT omit --world-file):\n'
+                    f'   {agent_vcmd_str}\n'
+                    f'2. `doctrine.ts` executes as an async function body: DO NOT use top-level import/export statements, '
+                    f'do NOT reassign `const` variables, and stay strictly inside workspace-relative files '
+                    f'(`BRIEF.md`, `types.d.ts`, `API_REFERENCE.md`, `doctrine.ts`, `worker_directives.json`).\n'
+                    f'3. Always modify `doctrine.ts` and `worker_directives.json` using `await ctx.delegate(...)` '
+                    f'and iterate crisply (diagnose -> edit -> verify -> finish cleanly).'
+                )
         task_json_path = attempt_dir / 'task.json'
         task_json_path.write_text(json.dumps(attempt_specs, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
 
@@ -6987,6 +7111,11 @@ def run_evolve_swe_group(
         eff_sandbox = str(task_spec.get('sandbox') or ('docker' if evolve_image else 'git')).strip() or (
             'docker' if evolve_image else 'git'
         )
+        eff_max_turns = (
+            min(max(1, int(evolve_max_turns)), max(1, int(game_arena_max_turns)))
+            if is_game_arena
+            else max(1, int(evolve_max_turns))
+        )
         cmd = [
             str(node_bin),
             str(cli_js),
@@ -6999,6 +7128,7 @@ def run_evolve_swe_group(
             '--consolidate-every', '0',
             '--sandbox', eff_sandbox,
             '--image', str(task_spec.get('dockerImage') or evolve_image),
+            '--max-turns', str(eff_max_turns),
             '--max-seconds', str(int(evolve_max_seconds)),
             '--executor-temperature', f'{eff_temp:.4f}',
             '--exclusions', str(merged_excl_path),
@@ -7109,8 +7239,55 @@ def run_evolve_swe_group(
                     rep = {}
             game_reports_by_idx[s_idx] = rep
             cap = Path(r['game_capture_dir']) if r.get('game_capture_dir') else None
+            # Detect untouched weak baseline (agent left doctrine.ts & worker_directives.json identical
+            # with <= 0 improvement and 0 wins). Handled right after collecting all attempts in the group:
+            # zeroed completely if no sibling improved (so giving up never beats genuine upgrade attempts),
+            # or discounted 0.25x if a sibling improved (sharpening advantage for genuine upgrades).
+            src_ws_dir = Path(str(task_spec.get('sourceDir') or '')) if task_spec.get('sourceDir') else None
+            if (
+                rep
+                and not bool(rep.get('ok'))
+                and float(rep.get('winRate') or 0.0) <= 0.0
+                and float(rep.get('improvementOverBaseline') or 0.0) <= 0.0
+                and src_ws_dir is not None
+                and src_ws_dir.is_dir()
+                and cap is not None
+                and (cap / 'doctrine.ts').is_file()
+                and (src_ws_dir / 'doctrine.ts').is_file()
+            ):
+                try:
+                    doc_same = (cap / 'doctrine.ts').read_bytes() == (src_ws_dir / 'doctrine.ts').read_bytes()
+                    wd_src = src_ws_dir / 'worker_directives.json'
+                    wd_cap = cap / 'worker_directives.json'
+                    wd_same = (
+                        wd_src.read_bytes() == wd_cap.read_bytes()
+                        if (wd_src.is_file() and wd_cap.is_file())
+                        else True
+                    )
+                    if doc_same and wd_same:
+                        rep = dict(rep)
+                        rep['untouchedBaseline'] = True
+                        game_reports_by_idx[s_idx] = rep
+                except OSError:
+                    pass
+        any_game_improved = any(
+            bool(gr.get('ok'))
+            or float(gr.get('winRate') or 0.0) > 0.0
+            or float(gr.get('improvementOverBaseline') or 0.0) > 0.0
+            for gr in game_reports_by_idx.values()
+        )
+        for s_idx in range(n_samples):
+            r = results_by_idx[s_idx]
+            rep = game_reports_by_idx[s_idx]
+            if rep.get('untouchedBaseline'):
+                rep = dict(rep)
+                rep['reward'] = (float(rep.get('reward') or 0.0) * 0.25) if any_game_improved else 0.0
+                rep['untouchedZeroed'] = not any_game_improved
+                game_reports_by_idx[s_idx] = rep
+            cap = Path(r['game_capture_dir']) if r.get('game_capture_dir') else None
             is_valid_cand = (
                 bool(rep)
+                and not bool(rep.get('untouchedZeroed'))
                 and not bool(rep.get('hasTypeOrJsonError'))
                 and int(rep.get('totalRuntimeErrors') or 0) == 0
                 and int(rep.get('totalDelegations') or 0) > 0
@@ -7327,6 +7504,7 @@ def run_evolve_swe_group(
         verified_game_arena = bool(
             is_game_arena
             and game_rep
+            and not bool(game_rep.get('untouchedZeroed'))
             and not proc_timed_out
             and not critical_failure
             and not bool(game_rep.get('hasTypeOrJsonError'))
@@ -7346,12 +7524,14 @@ def run_evolve_swe_group(
                 and bool(re.search(r'aborted due to timeout|timed out|TimeoutError', trace_summary, re.I))
             )
         )
+        p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ())) for t in rec_turns)
+        c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ())) for t in rec_turns)
         high_turn_rot = bool(
             not raw_passed
             and not verified_t2_repair
             and not verified_game_arena
             and not critical_failure
-            and len(rec_turns) >= 20
+            and (len(rec_turns) >= 20 or (p_toks + c_toks) >= HIGH_TOKEN_ROT_TOKENS)
         )
         outcome_label = (
             'timeout' if timed_out_ep
@@ -7386,8 +7566,6 @@ def run_evolve_swe_group(
                 'elo_after': game_elo['elo_after'],
             } if is_game_arena else {}),
         }
-        p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ())) for t in rec_turns)
-        c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ())) for t in rec_turns)
         outcome, rubric_score = score_episode_by_rubric(
             eff_rubric,
             scored_row=scored_stub,
@@ -7533,6 +7711,7 @@ def run_evolve_swe_group(
         idiomatic_bonus=float(idiomatic_bonus),
         concise_all_pass=bool(concise_all_pass),
         budget_exhaustion_penalty=float(budget_exhaustion_penalty),
+        bloated_pass_penalty=float(bloated_pass_penalty),
     )
     reward_by_ep = {ep['full_episode_key']: float(ep['reward']) for ep in episodes_out}
     for gt in grpo_turns:
@@ -7829,6 +8008,7 @@ def build_opsd_twin_ce_datums(
     max_datums: int = DEFAULT_OPSD_MAX_DATUMS_PER_STEP,
     action_weight: float = DEFAULT_OPSD_ACTION_WEIGHT,
     max_episode_turns: int = DEFAULT_OPSD_MAX_EPISODE_TURNS,
+    max_episode_total_tokens: int = DEFAULT_OPSD_MAX_EPISODE_TOTAL_TOKENS,
     max_datums_per_twin: int = DEFAULT_OPSD_MAX_DATUMS_PER_TWIN,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     tinker_mod: Any | None = None,
@@ -7893,6 +8073,16 @@ def build_opsd_twin_ce_datums(
         if max_ep_turns > 0 and len(raw_retry) > max_ep_turns:
             stats['skipped_bloated_twins'] += 1
             continue
+        if int(max_episode_total_tokens) > 0:
+            est_twin_toks = sum(
+                int(rt.get('prompt_tokens') or len(rt.get('prompt_token_ids') or ()))
+                + int(rt.get('completion_tokens') or len(rt.get('completion_token_ids') or ()))
+                for rt in raw_retry
+                if isinstance(rt, Mapping)
+            )
+            if est_twin_toks > int(max_episode_total_tokens):
+                stats['skipped_bloated_twins'] += 1
+                continue
         verified_turns: list[dict[str, Any]] = []
         for rt in raw_retry:
             if not isinstance(rt, Mapping) or rt.get('verified') is not True:
@@ -8067,6 +8257,7 @@ def run_task_group(
     idiomatic_bonus: float = 0.0,
     concise_all_pass: bool = False,
     budget_exhaustion_penalty: float = 0.10,
+    bloated_pass_penalty: float = 0.0,
     inkling_token_budget: int = 12000,
     authoring_char_budget: int = 4000,
     native_state_endpoint: str | None = None,
@@ -8080,6 +8271,8 @@ def run_task_group(
     evolve_domain_dropout: bool = True,
     evolve_image: str = DEFAULT_EVOLVE_IMAGE,
     evolve_max_seconds: int = DEFAULT_EVOLVE_MAX_SECONDS,
+    evolve_max_turns: int = DEFAULT_EVOLVE_MAX_TURNS,
+    game_arena_max_turns: int = DEFAULT_GAME_ARENA_MAX_TURNS,
     evolve_exclusions: str | os.PathLike[str] | None = None,
     evolve_architect_rounds: int = 1,
     evolve_transfer_task: Mapping[str, Any] | None = None,
@@ -8116,6 +8309,8 @@ def run_task_group(
             evolve_domain_dropout=evolve_domain_dropout,
             evolve_image=evolve_image,
             evolve_max_seconds=evolve_max_seconds,
+            evolve_max_turns=evolve_max_turns,
+            game_arena_max_turns=game_arena_max_turns,
             evolve_exclusions=evolve_exclusions,
             evolve_weights=evolve_weights,
             evolve_compile_site_url=evolve_compile_site_url,
@@ -8130,6 +8325,7 @@ def run_task_group(
             idiomatic_bonus=idiomatic_bonus,
             concise_all_pass=concise_all_pass,
             budget_exhaustion_penalty=budget_exhaustion_penalty,
+            bloated_pass_penalty=bloated_pass_penalty,
             max_model_requests=max_model_requests,
             inkling_token_budget=int(inkling_token_budget),
             hindsight_hints=hindsight_hints,
@@ -8583,6 +8779,7 @@ def run_task_group(
         idiomatic_bonus=float(idiomatic_bonus),
         concise_all_pass=bool(concise_all_pass),
         budget_exhaustion_penalty=float(budget_exhaustion_penalty),
+        bloated_pass_penalty=float(bloated_pass_penalty),
     )
     reward_by_ep = {ep['full_episode_key']: float(ep['reward']) for ep in episodes_out}
     for gt in grpo_turns:
@@ -8693,6 +8890,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         '(default 0.20, 1.0 opts out; validated in [0.0, 1.0])')
     p.add_argument('--lora-rank', type=int, default=64)
     p.add_argument('--lr', type=float, default=1e-5)
+    p.add_argument('--lr-schedule', default='constant', choices=('constant', 'cosine', 'linear'),
+                   help='Learning-rate cooldown schedule across --max-steps (default constant; cosine/linear decay to --lr * --lr-min-ratio)')
+    p.add_argument('--lr-min-ratio', type=float, default=0.25,
+                   help='Minimum LR floor as a fraction of --lr for cosine/linear --lr-schedule (default 0.25)')
     p.add_argument('--weight-decay', type=float, default=DEFAULT_WEIGHT_DECAY,
                    help=f'AdamW weight decay on LoRA parameters (default {DEFAULT_WEIGHT_DECAY}; 0.0 opts out)')
     p.add_argument('--kl-coef', type=float, default=DEFAULT_KL_COEF,
@@ -8758,6 +8959,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         'non-exhausted episode (default 0.10; 0.0 opts out)')
     p.add_argument('--no-budget-exhaustion-penalty', action='store_true', default=False,
                    help='Explicit opt-out switch forcing budget-exhaustion-penalty to 0.0')
+    p.add_argument('--bloated-pass-penalty', type=float, default=DEFAULT_BLOATED_PASS_PENALTY,
+                   help=f'Context-rot discount on rambling passing rollouts (>16 turns or >250k tokens; floor 0.85 '
+                        f'so pass strictly dominates fail; default {DEFAULT_BLOATED_PASS_PENALTY}; 0.0 opts out)')
+    p.add_argument('--no-bloated-pass-penalty', action='store_true', default=False,
+                   help='Explicit opt-out switch forcing bloated-pass-penalty to 0.0')
 
     # Rubric mix & specialized task pools (default-safe: unset = legacy natlang_grpo; evolve_swe weight 0.0 by default)
     p.add_argument('--rubric-mix', default=None,
@@ -8814,6 +9020,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help=f'Docker image for evolve_swe rollouts (default {DEFAULT_EVOLVE_IMAGE})')
     p.add_argument('--evolve-max-seconds', type=int, default=DEFAULT_EVOLVE_MAX_SECONDS,
                    help=f'Per-attempt wall-clock cap in seconds for evolve_swe rollouts (default {DEFAULT_EVOLVE_MAX_SECONDS})')
+    p.add_argument('--evolve-max-turns', type=int, default=DEFAULT_EVOLVE_MAX_TURNS,
+                   help=f'Hard per-attempt turn budget passed via --max-turns to natlang evolve run (default {DEFAULT_EVOLVE_MAX_TURNS})')
+    p.add_argument('--game-arena-max-turns', type=int, default=DEFAULT_GAME_ARENA_MAX_TURNS,
+                   help=f'Hard per-attempt turn cap for evolve_game_arena rollouts (default {DEFAULT_GAME_ARENA_MAX_TURNS})')
     p.add_argument('--evolve-exclusions', default=None,
                    help='Optional extra exclusions.json for evolve_swe (defaults to <evolve-domain>/.natlang/exclusions.json '
                         'merged with held-v2/v3/v4 manifests)')
@@ -8904,6 +9114,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--opsd-action-weight', type=float, default=DEFAULT_OPSD_ACTION_WEIGHT,
                    help=f'Per-token CE weight applied to verified OPSD retry action tokens '
                         f'(default {DEFAULT_OPSD_ACTION_WEIGHT}; 0.0 disables)')
+    p.add_argument('--opsd-max-episode-turns', type=int, default=DEFAULT_OPSD_MAX_EPISODE_TURNS,
+                   help=f'Maximum retry turn count eligible for OPSD CE training (default {DEFAULT_OPSD_MAX_EPISODE_TURNS}; '
+                        f'skips bloated context-rot retries)')
+    p.add_argument('--adaptive-bucket-weights', action=argparse.BooleanOptionalAction, default=True,
+                   help='Dynamically throttle rubric buckets whose recent groups are >=75%% all-pass saturated or '
+                        '<=12.5%% any-pass dead ends (default: on; --no-adaptive-bucket-weights opts out)')
     p.add_argument('--hindsight-hints', action=argparse.BooleanOptionalAction, default=True,
                    help='Extract concise answer-withheld procedural hints from recently solved same-family tasks '
                         'and inject them as privileged guidance on teacher/architect retries, stripped on student '
@@ -8955,12 +9171,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.idiomatic_bonus = 0.0
     if args.no_budget_exhaustion_penalty:
         args.budget_exhaustion_penalty = 0.0
+    if args.no_bloated_pass_penalty:
+        args.bloated_pass_penalty = 0.0
     if float(args.concise_pass_bonus) < 0.0:
         p.error('--concise-pass-bonus must be >= 0')
     if float(args.idiomatic_bonus) < 0.0:
         p.error('--idiomatic-bonus must be >= 0')
     if float(args.budget_exhaustion_penalty) < 0.0:
         p.error('--budget-exhaustion-penalty must be >= 0')
+    if float(args.bloated_pass_penalty) < 0.0:
+        p.error('--bloated-pass-penalty must be >= 0')
+    if not (0.0 <= float(args.lr_min_ratio) <= 1.0):
+        p.error('--lr-min-ratio must be in [0, 1]')
+    if int(args.evolve_max_turns) <= 0:
+        p.error('--evolve-max-turns must be > 0')
+    if int(args.game_arena_max_turns) <= 0:
+        p.error('--game-arena-max-turns must be > 0')
+    if int(args.opsd_max_episode_turns) < 0:
+        p.error('--opsd-max-episode-turns must be >= 0')
     # Validate --rubric-mix and resolve auto defaults (balanced specialized pools, joint self-play ratio).
     resolved_mix = resolve_rubric_mix(args)
     args.joint_selfplay_ratio = resolve_joint_selfplay_ratio(args, resolved_mix)
@@ -9264,19 +9492,50 @@ def _count_jsonl_lines(path: Path) -> int:
         return 0
 
 
+def compute_scheduled_lr(
+    base_lr: float,
+    *,
+    step_idx: int,
+    total_steps: int,
+    schedule: str = 'constant',
+    min_ratio: float = 0.25,
+) -> float:
+    """Compute step learning rate under ``constant``, ``cosine``, or ``linear`` cooldown schedules."""
+    lr0 = float(base_lr)
+    sched = str(schedule or 'constant').strip().lower()
+    if sched == 'constant' or int(total_steps) <= 1:
+        return lr0
+    floor_ratio = max(0.0, min(1.0, float(min_ratio)))
+    prog = max(0.0, min(1.0, float(step_idx) / float(max(1, int(total_steps) - 1))))
+    if sched == 'linear':
+        factor = 1.0 - prog * (1.0 - floor_ratio)
+    else:
+        # Smooth cosine annealing from 1.0 -> floor_ratio.
+        factor = floor_ratio + 0.5 * (1.0 - floor_ratio) * (1.0 + math.cos(math.pi * prog))
+    return lr0 * factor
+
+
 def _count_spread_groups_in_episodes(
     episodes: Sequence[Mapping[str, Any]],
     *,
     min_spread: float = 1e-4,
     all_pass_min_spread: float = 0.05,
+    require_any_pass_for_continuous: bool = False,
 ) -> int:
-    """Count distinct ``(task_id, group_id)`` groups in ``episodes`` that exhibit non-trivial reward spread."""
+    """Count distinct ``(task_id, group_id)`` groups in ``episodes`` that exhibit non-trivial reward spread.
+
+    When ``require_any_pass_for_continuous=True`` (used during DAPO backfill), ``0/N``-failing
+    continuous-reward ``evolve_game_arena`` groups do not satisfy the backfill target so they cannot
+    starve real multi-domain ``evolve_swe`` frontier groups.
+    """
     by_g: dict[tuple[str, str], list[float]] = {}
     by_p: dict[tuple[str, str], list[bool]] = {}
+    by_rk: dict[tuple[str, str], set[str]] = {}
     for ep in episodes:
         gkey = (str(ep.get('task_id') or ''), str(ep.get('group_id') or '0'))
         by_g.setdefault(gkey, []).append(float(ep.get('reward') or 0.0))
         by_p.setdefault(gkey, []).append(bool(ep.get('passed')) and not bool(ep.get('timed_out')))
+        by_rk.setdefault(gkey, set()).add(str(ep.get('rubric_kind') or ''))
     spread_cnt = 0
     for gkey, rews in by_g.items():
         if len(rews) < 2:
@@ -9286,6 +9545,13 @@ def _count_spread_groups_in_episodes(
             continue
         pvals = by_p.get(gkey) or []
         if pvals and all(pvals) and sp < float(all_pass_min_spread):
+            continue
+        if (
+            require_any_pass_for_continuous
+            and pvals
+            and (not any(pvals))
+            and 'evolve_game_arena' in (by_rk.get(gkey) or ())
+        ):
             continue
         spread_cnt += 1
     return spread_cnt
@@ -9337,7 +9603,7 @@ def collect_step_with_spread_backfill(
     while target_spread > 0 and total_run < cap_total:
         if not all_turns:
             break
-        spread_now = _count_spread_groups_in_episodes(all_eps)
+        spread_now = _count_spread_groups_in_episodes(all_eps, require_any_pass_for_continuous=True)
         if spread_now >= target_spread:
             break
         need = min(target_spread - spread_now, cap_total - total_run)
@@ -9542,6 +9808,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         weakness_replay=bool(getattr(args, 'weakness_replay', True)),
         weakness_replay_share=float(getattr(args, 'weakness_replay_share', DEFAULT_WEAKNESS_REPLAY_SHARE)),
         retire_saturated_after=int(getattr(args, 'retire_saturated_after', rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER)),
+        adaptive_bucket_weights=bool(getattr(args, 'adaptive_bucket_weights', True)),
         excluded=excluded,
     )
     hindsight_bank = HindsightHintBank(excluded=excluded)
@@ -9963,6 +10230,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     idiomatic_bonus=float(args.idiomatic_bonus),
                     concise_all_pass=bool(args.concise_all_pass),
                     budget_exhaustion_penalty=float(args.budget_exhaustion_penalty),
+                    bloated_pass_penalty=float(getattr(args, 'bloated_pass_penalty', DEFAULT_BLOATED_PASS_PENALTY)),
                     inkling_token_budget=int(args.inkling_token_budget),
                     authoring_char_budget=int(args.authoring_char_budget),
                     native_state_endpoint=effective_native_state_endpoint,
@@ -9974,6 +10242,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     evolve_domain_dropout=bool(getattr(args, 'evolve_domain_dropout', True)),
                     evolve_image=args.evolve_image,
                     evolve_max_seconds=int(args.evolve_max_seconds),
+                    evolve_max_turns=int(getattr(args, 'evolve_max_turns', DEFAULT_EVOLVE_MAX_TURNS)),
+                    game_arena_max_turns=int(getattr(args, 'game_arena_max_turns', DEFAULT_GAME_ARENA_MAX_TURNS)),
                     evolve_exclusions=evolve_excl_path,
                     evolve_architect_rounds=int(getattr(args, 'evolve_architect_rounds', 1)),
                     evolve_transfer_task=(
@@ -10162,6 +10432,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     excluded=excluded,
                     max_datums=int(getattr(args, 'opsd_max_datums_per_step', DEFAULT_OPSD_MAX_DATUMS_PER_STEP)),
                     action_weight=float(getattr(args, 'opsd_action_weight', DEFAULT_OPSD_ACTION_WEIGHT)),
+                    max_episode_turns=int(getattr(args, 'opsd_max_episode_turns', DEFAULT_OPSD_MAX_EPISODE_TURNS)),
                     max_seq_len=DEFAULT_MAX_SEQ_LEN,
                     tinker_mod=tinker,
                 )
@@ -10269,12 +10540,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
                     recover_tc_fn = _recover_tc
 
+                step_lr = compute_scheduled_lr(
+                    float(args.lr),
+                    step_idx=max(0, step - int(args.start_step) - 1),
+                    total_steps=max(1, int(args.max_steps)),
+                    schedule=str(getattr(args, 'lr_schedule', 'constant')),
+                    min_ratio=float(getattr(args, 'lr_min_ratio', 0.25)),
+                )
                 tc, recovered_sc, fb_metrics = _execute_tinker_fb_and_optim(
                     tc,
                     chunks,
                     loss_fn=str(args.loss_fn),
                     adam_params=tinker.AdamParams(
-                        learning_rate=float(args.lr),
+                        learning_rate=step_lr,
                         weight_decay=float(getattr(args, 'weight_decay', DEFAULT_WEIGHT_DECAY)),
                         grad_clip_norm=float(args.grad_clip_norm),
                     ),
@@ -10376,6 +10654,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'mean_budget_exhaustion_penalty': round(
                     sum(float(e.get('budget_exhaustion_penalty') or 0.0) for e in all_eps) / n_eps, 5
                 ),
+                'mean_bloated_pass_penalty': round(
+                    sum(float(e.get('bloated_pass_penalty') or 0.0) for e in all_eps) / n_eps, 5
+                ),
+                'lr': compute_scheduled_lr(
+                    float(args.lr),
+                    step_idx=max(0, step - int(args.start_step) - 1),
+                    total_steps=max(1, int(args.max_steps)),
+                    schedule=str(getattr(args, 'lr_schedule', 'constant')),
+                    min_ratio=float(getattr(args, 'lr_min_ratio', 0.25)),
+                ),
+                'effective_rubric_mix': scheduler.effective_mix(),
                 'worker_fallback_count': proxy.consume_worker_fallback_count(),
                 'reanchor_failed_count': (
                     proxy.consume_reanchor_failed_count() + int(stats.get('reanchor_failed_count', 0))

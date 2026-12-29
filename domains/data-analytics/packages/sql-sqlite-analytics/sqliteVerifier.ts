@@ -83,9 +83,42 @@ export interface SqliteQueryVerificationResult {
   error: string | null;
   columns: string[];
   rowCount: number;
+  duplicateRowCount: number;
   columnDiagnostics: SqliteColumnDiagnostic[];
   sampleRows: Record<string, unknown>[];
   sanityWarnings: string[];
+  compactSummary: string;
+}
+
+export interface SqliteRowSanityOptions {
+  sampleLimit?: number;
+  expectedColumns?: number;
+  expectedMinRows?: number;
+  expectedMaxRows?: number;
+  checkDuplicateRows?: boolean;
+  checkOrdering?: { column: string; direction: 'asc' | 'desc' };
+}
+
+export interface SqliteProfileTableSummary extends SqliteCompactTableSchema {
+  rowCount: number | null;
+}
+
+export interface SqliteDatabaseProfile {
+  dbFile: string;
+  tables: SqliteProfileTableSummary[];
+  summaryText: string;
+}
+
+export interface SqliteColumnProbeResult {
+  table: string;
+  columns: Array<{
+    column: string;
+    totalRows: number;
+    nullCount: number;
+    distinctCount: number;
+    topValues: Array<{ value: unknown; count: number }>;
+  }>;
+  summaryText: string;
 }
 
 export interface SqliteWriteVerifyResult extends SqliteQueryVerificationResult {
@@ -183,19 +216,24 @@ function valueTypeLabel(value: unknown): string {
   return typeof value;
 }
 
-/** Compute row-count, null-rate, distinct-count, and value-type sanity diagnostics for query result rows. */
+/** Compute row-count, null-rate, distinct-count, duplicate-row, ordering, and value-type sanity diagnostics for query result rows. */
 export function analyzeQueryRows(
   rows: readonly Record<string, unknown>[],
-  sampleLimit: number = 5,
+  sampleLimitOrOptions: number | SqliteRowSanityOptions = 5,
 ): {
   columns: string[];
   rowCount: number;
+  duplicateRowCount: number;
   columnDiagnostics: SqliteColumnDiagnostic[];
   sampleRows: Record<string, unknown>[];
   sanityWarnings: string[];
 } {
+  const opts: SqliteRowSanityOptions =
+    typeof sampleLimitOrOptions === 'number'
+      ? { sampleLimit: sampleLimitOrOptions }
+      : sampleLimitOrOptions ?? {};
   const rowCount = rows.length;
-  const sampleCap = Math.max(1, Math.floor(sampleLimit));
+  const sampleCap = Math.max(1, Math.floor(opts.sampleLimit ?? 5));
   const sanityWarnings: string[] = [];
 
   if (rowCount === 0) {
@@ -203,6 +241,7 @@ export function analyzeQueryRows(
     return {
       columns: [],
       rowCount: 0,
+      duplicateRowCount: 0,
       columnDiagnostics: [],
       sampleRows: [],
       sanityWarnings,
@@ -210,6 +249,55 @@ export function analyzeQueryRows(
   }
 
   const columns = Object.keys(rows[0] ?? {});
+  if (typeof opts.expectedColumns === 'number' && columns.length !== opts.expectedColumns) {
+    sanityWarnings.push(`column_count_mismatch: returned ${columns.length} col(s) [${columns.join(', ')}], expected ${opts.expectedColumns}.`);
+  }
+  if (typeof opts.expectedMinRows === 'number' && rowCount < opts.expectedMinRows) {
+    sanityWarnings.push(`row_count_below_min: returned ${rowCount} row(s), expected at least ${opts.expectedMinRows}.`);
+  }
+  if (typeof opts.expectedMaxRows === 'number' && rowCount > opts.expectedMaxRows) {
+    sanityWarnings.push(`row_count_above_max: returned ${rowCount} row(s), expected at most ${opts.expectedMaxRows}.`);
+  }
+
+  let duplicateRowCount = 0;
+  if (opts.checkDuplicateRows !== false && rowCount > 1 && rowCount <= 20_000) {
+    const seenRows = new Set<string>();
+    for (const row of rows) {
+      const key = JSON.stringify(columns.map((c) => row[c]));
+      if (seenRows.has(key)) duplicateRowCount += 1;
+      else seenRows.add(key);
+    }
+    if (duplicateRowCount > 0) {
+      sanityWarnings.push(
+        `duplicate_rows: ${duplicateRowCount} duplicate row(s) out of ${rowCount}; verify whether DISTINCT or pre-aggregation is needed.`,
+      );
+    }
+  }
+
+  if (opts.checkOrdering) {
+    const { column, direction } = opts.checkOrdering;
+    if (!columns.includes(column)) {
+      sanityWarnings.push(`ordering_column_missing: column "${column}" not found in result columns.`);
+    } else {
+      let prev: unknown = undefined;
+      for (const row of rows) {
+        const cur = row[column];
+        if (cur === null || cur === undefined) continue;
+        if (prev !== undefined) {
+          const cmp =
+            typeof prev === 'number' && typeof cur === 'number'
+              ? prev - cur
+              : String(prev).localeCompare(String(cur));
+          if ((direction === 'asc' && cmp > 0) || (direction === 'desc' && cmp < 0)) {
+            sanityWarnings.push(`ordering_mismatch: column "${column}" is not sorted ${direction.toUpperCase()}.`);
+            break;
+          }
+        }
+        prev = cur;
+      }
+    }
+  }
+
   const columnDiagnostics: SqliteColumnDiagnostic[] = [];
 
   for (const col of columns) {
@@ -261,6 +349,7 @@ export function analyzeQueryRows(
   return {
     columns,
     rowCount,
+    duplicateRowCount,
     columnDiagnostics,
     sampleRows: rows.slice(0, sampleCap),
     sanityWarnings,
@@ -332,6 +421,120 @@ export async function inspectSqliteSchemaCompact(
     ? `${fullSummary.slice(0, Math.max(0, maxChars - 32))}\n... [truncated]`
     : fullSummary;
   return { dbFile, tables, summaryText };
+}
+
+/**
+ * High-leverage 2-query SQLite profiler: combines `inspectSqliteSchemaCompact` with a single
+ * batched `UNION ALL` row-count query across all user tables so the caller learns every table's
+ * columns, PKs, FKs, and exact row count in ONE bounded summary (<5 KB) without 10+ shell turns.
+ */
+export async function profileSqliteDatabase(
+  exec: ShellExecOrEnv,
+  dbFile: string,
+  options: { maxTables?: number; maxChars?: number } = {},
+): Promise<SqliteDatabaseProfile> {
+  const runExec = resolveShellExec(exec);
+  const maxChars = Math.max(512, Math.floor(options.maxChars ?? 5_000));
+  const compact = await inspectSqliteSchemaCompact(runExec, dbFile, {
+    maxTables: options.maxTables ?? 40,
+    maxChars: Math.max(maxChars, 12_000),
+  });
+
+  const rowCounts = new Map<string, number>();
+  if (compact.tables.length > 0) {
+    const unionParts = compact.tables.map(
+      (t) => `SELECT '${t.name.replace(/'/g, "''")}' AS t, COUNT(*) AS n FROM ${quoteIdentifier(t.name)}`,
+    );
+    const countRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, `${unionParts.join(' UNION ALL ')};`)));
+    if (countRes.exitCode === 0) {
+      try {
+        for (const r of parseSqliteJsonRows(countRes.stdout)) {
+          const tName = String(r.t ?? '');
+          const n = Number(r.n);
+          if (tName && Number.isFinite(n)) rowCounts.set(tName, n);
+        }
+      } catch { /* keep null counts on parse fallback */ }
+    }
+  }
+
+  const tables: SqliteProfileTableSummary[] = [];
+  const lines: string[] = [`Database: ${dbFile} (${compact.tables.length} tables)`];
+  for (const t of compact.tables) {
+    const rc = rowCounts.has(t.name) ? rowCounts.get(t.name)! : null;
+    tables.push({ ...t, rowCount: rc });
+    const countPart = rc !== null ? ` (${rc} rows)` : '';
+    const colPart = t.columns.length ? t.columns.join(', ') : t.ddl.replace(/\s+/g, ' ').slice(0, 200);
+    const fkPart = t.foreignKeys.length ? ` | FKs: ${t.foreignKeys.join(', ')}` : '';
+    lines.push(`- ${t.name}${countPart}: ${colPart}${fkPart}`);
+  }
+  const full = lines.join('\n');
+  const summaryText = full.length > maxChars ? `${full.slice(0, Math.max(0, maxChars - 32))}\n... [truncated]` : full;
+  return { dbFile, tables, summaryText };
+}
+
+/**
+ * Inspect distinct categorical values, null counts, and frequencies for 1-8 filter columns of a
+ * table in a single read-only SQLite call, returning a compact bounded summary.
+ */
+export async function probeColumnValues(
+  exec: ShellExecOrEnv,
+  dbFile: string,
+  table: string,
+  columns: readonly string[],
+  options: { topK?: number; maxChars?: number } = {},
+): Promise<SqliteColumnProbeResult> {
+  const runExec = resolveShellExec(exec);
+  assertSafeRelativePath(dbFile, 'dbFile');
+  const qTable = quoteIdentifier(table);
+  const topK = Math.max(1, Math.min(30, Math.floor(options.topK ?? 10)));
+  const maxChars = Math.max(512, Math.floor(options.maxChars ?? 3_500));
+  const cleanCols = columns.map((c) => String(c ?? '').trim()).filter(Boolean).slice(0, 8);
+  if (cleanCols.length === 0) {
+    throw new Error('probeColumnValues requires at least one column name.');
+  }
+
+  const statParts = cleanCols.map((col) => {
+    const qc = quoteIdentifier(col);
+    const lit = `'${col.replace(/'/g, "''")}'`;
+    return `SELECT ${lit} AS col, COUNT(*) AS total_rows, COUNT(*) - COUNT(${qc}) AS null_count, COUNT(DISTINCT ${qc}) AS distinct_count FROM ${qTable}`;
+  });
+  const valParts = cleanCols.map((col) => {
+    const qc = quoteIdentifier(col);
+    const lit = `'${col.replace(/'/g, "''")}'`;
+    return `SELECT col, val, n FROM (SELECT ${lit} AS col, ${qc} AS val, COUNT(*) AS n FROM ${qTable} GROUP BY ${qc} ORDER BY n DESC LIMIT ${topK})`;
+  });
+
+  const statsRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, `${statParts.join(' UNION ALL ')};`)));
+  const valsRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, `${valParts.join(' UNION ALL ')};`)));
+  const statsRows = statsRes.exitCode === 0 ? parseSqliteJsonRows(statsRes.stdout) : [];
+  const valRows = valsRes.exitCode === 0 ? parseSqliteJsonRows(valsRes.stdout) : [];
+
+  const byCol = new Map<string, Array<{ value: unknown; count: number }>>();
+  for (const r of valRows) {
+    const c = String(r.col ?? '');
+    if (!c) continue;
+    const list = byCol.get(c) ?? [];
+    list.push({ value: r.val ?? null, count: Number(r.n ?? 0) });
+    byCol.set(c, list);
+  }
+
+  const results: SqliteColumnProbeResult['columns'] = [];
+  const lines: string[] = [`Column probes on ${table}:`];
+  for (const col of cleanCols) {
+    const st = statsRows.find((r) => String(r.col ?? '') === col);
+    const totalRows = Number(st?.total_rows ?? 0);
+    const nullCount = Number(st?.null_count ?? 0);
+    const distinctCount = Number(st?.distinct_count ?? 0);
+    const topValues = byCol.get(col) ?? [];
+    results.push({ column: col, totalRows, nullCount, distinctCount, topValues });
+    const valsFmt = topValues
+      .map((tv) => `${tv.value === null ? 'NULL' : JSON.stringify(tv.value)}(${tv.count})`)
+      .join(', ');
+    lines.push(`- ${col}: distinct=${distinctCount}, nulls=${nullCount}/${totalRows} | top: ${valsFmt}`);
+  }
+  const full = lines.join('\n');
+  const summaryText = full.length > maxChars ? `${full.slice(0, Math.max(0, maxChars - 32))}\n... [truncated]` : full;
+  return { table, columns: results, summaryText };
 }
 
 /**
@@ -411,13 +614,13 @@ export async function inspectSqliteDatabase(
 
 /**
  * Execute a candidate read-only SQL query against SQLite and return static trap warnings,
- * execution status, column null/type diagnostics, and sample rows.
+ * execution status, column null/type/duplicate/ordering diagnostics, sample rows, and a compact summary.
  */
 export async function verifySqliteQuery(
   exec: ShellExecOrEnv,
   dbFile: string,
   candidateSql: string,
-  options: { sampleLimit?: number } = {},
+  options: SqliteRowSanityOptions = {},
 ): Promise<SqliteQueryVerificationResult> {
   const runExec = resolveShellExec(exec);
   assertSafeRelativePath(dbFile, 'dbFile');
@@ -426,6 +629,7 @@ export async function verifySqliteQuery(
   const readOnly = isReadOnlySql(cleanSql);
 
   if (!readOnly) {
+    const err = 'Refused non-read-only or multi-statement SQL; only a single SELECT or WITH ... SELECT statement is allowed.';
     return {
       ok: false,
       dbFile,
@@ -433,17 +637,20 @@ export async function verifySqliteQuery(
       readOnly: false,
       trapWarnings,
       exitCode: 1,
-      error: 'Refused non-read-only or multi-statement SQL; only a single SELECT or WITH ... SELECT statement is allowed.',
+      error: err,
       columns: [],
       rowCount: 0,
+      duplicateRowCount: 0,
       columnDiagnostics: [],
       sampleRows: [],
       sanityWarnings: ['non_read_only_sql'],
+      compactSummary: `ERROR (${dbFile}): ${err}`,
     };
   }
 
   const execRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, cleanSql)));
   if (execRes.exitCode !== 0) {
+    const err = (execRes.stderr || execRes.stdout || 'sqlite3 exited with non-zero status').trim();
     return {
       ok: false,
       dbFile,
@@ -451,12 +658,14 @@ export async function verifySqliteQuery(
       readOnly: true,
       trapWarnings,
       exitCode: execRes.exitCode,
-      error: (execRes.stderr || execRes.stdout || 'sqlite3 exited with non-zero status').trim(),
+      error: err,
       columns: [],
       rowCount: 0,
+      duplicateRowCount: 0,
       columnDiagnostics: [],
       sampleRows: [],
       sanityWarnings: ['sqlite_execution_error'],
+      compactSummary: `ERROR (${dbFile}): ${err.slice(0, 220)}`,
     };
   }
 
@@ -464,6 +673,7 @@ export async function verifySqliteQuery(
   try {
     rows = parseSqliteJsonRows(execRes.stdout);
   } catch (err) {
+    const msg = `Failed to parse sqlite3 JSON output: ${err instanceof Error ? err.message : String(err)}`;
     return {
       ok: false,
       dbFile,
@@ -471,16 +681,39 @@ export async function verifySqliteQuery(
       readOnly: true,
       trapWarnings,
       exitCode: 1,
-      error: `Failed to parse sqlite3 JSON output: ${err instanceof Error ? err.message : String(err)}`,
+      error: msg,
       columns: [],
       rowCount: 0,
+      duplicateRowCount: 0,
       columnDiagnostics: [],
       sampleRows: [],
       sanityWarnings: ['json_parse_error'],
+      compactSummary: `ERROR (${dbFile}): ${msg.slice(0, 220)}`,
     };
   }
 
-  const analyzed = analyzeQueryRows(rows, options.sampleLimit ?? 5);
+  const analyzed = analyzeQueryRows(rows, options);
+  const allSanityWarnings = [...analyzed.sanityWarnings];
+  // Flag suspicious exact 1.0 scalar result when static analysis also flagged cross_table_count_ratio.
+  if (
+    analyzed.rowCount === 1 &&
+    analyzed.columns.length === 1 &&
+    trapWarnings.some((t) => t.code === 'cross_table_count_ratio')
+  ) {
+    const singleVal = rows[0]?.[analyzed.columns[0]!];
+    if (singleVal === 1 || singleVal === '1' || singleVal === '1.0') {
+      allSanityWarnings.push(
+        'suspicious_unit_ratio: query returned exactly 1.0 while dividing COUNT(...) across joined tables; likely join fanout.',
+      );
+    }
+  }
+  const firstRowPreview = analyzed.sampleRows[0] ? JSON.stringify(analyzed.sampleRows[0]).slice(0, 160) : '(0 rows)';
+  const allWarns = [...trapWarnings.map((t) => t.code), ...allSanityWarnings];
+  const compactSummary =
+    `OK (${dbFile}): ${analyzed.rowCount} row(s), ${analyzed.columns.length} col(s) [${analyzed.columns.join(', ')}]` +
+    ` | row1=${firstRowPreview}` +
+    (allWarns.length ? ` | warnings=[${allWarns.slice(0, 4).join('; ')}]` : '');
+
   return {
     ok: true,
     dbFile,
@@ -491,9 +724,11 @@ export async function verifySqliteQuery(
     error: null,
     columns: analyzed.columns,
     rowCount: analyzed.rowCount,
+    duplicateRowCount: analyzed.duplicateRowCount,
     columnDiagnostics: analyzed.columnDiagnostics,
     sampleRows: analyzed.sampleRows,
-    sanityWarnings: analyzed.sanityWarnings,
+    sanityWarnings: allSanityWarnings,
+    compactSummary,
   };
 }
 

@@ -505,6 +505,85 @@ def test_game_arena_composed_engines_generate_and_verify_via_cli(tmp_path: Path)
     assert len(proc.stdout) < 12000
 
 
+def test_evolve_game_arena_untouched_baseline_zeroed_when_no_sibling_improves_and_prompt_contract(tmp_path: Path) -> None:
+    """When no sibling improves over weak_baseline, an untouched workspace is zeroed (0.0) so giving up never wins GRPO."""
+    tasks = trl.load_game_arena_tasks(
+        [str(REPO / "domains/game-arenas/tasks/sanity.json")],
+        excluded=frozenset(),
+        allow_sanity=True,
+        seed=13,
+    )
+    task = tasks[0]
+
+    class _FakeProxy:
+        worker_endpoint = None
+        native_state_endpoint = None
+
+        def configure_episode(self, *args, **kwargs):
+            return None
+
+        def get_sampling_client(self):
+            return None, "fake-inkling"
+
+        def episode_server_root(self, ep_key: str) -> str:
+            return f"http://127.0.0.1:18999/ep/{ep_key}"
+
+        def pop_episode_captures(self, ep_key: str):
+            return ([{"prompt_ids": [1, 2], "completion_ids": [3, 4], "sampling_logprobs": [-0.1, -0.1], "truncated": False}], [])
+
+    seen_cmds: list[list[str]] = []
+    seen_prompts: list[str] = []
+
+    def _fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        task_json = Path(cmd[cmd.index("--tasks") + 1])
+        out_dir = Path(cmd[cmd.index("--out") + 1])
+        spec = json.loads(task_json.read_text(encoding="utf-8"))[0]
+        seen_prompts.append(str(spec.get("prompt") or ""))
+        vcmd = spec["verifierCommand"]
+        rep_path = Path(vcmd[vcmd.index("--report-file") + 1])
+        cap_dir = Path(vcmd[vcmd.index("--capture-dir") + 1])
+        ekey = task_json.parent.name
+        # s00 tried to edit and hit a TS error; s01 gave up and left baseline untouched (free 0.15 legality reward).
+        rep = (
+            {"ok": False, "reward": 0.0, "winRate": 0.0, "improvementOverBaseline": 0.0, "totalDelegations": 0, "totalRuntimeErrors": 0, "hasTypeOrJsonError": True}
+            if ekey == "evolve-s00"
+            else {"ok": False, "reward": 0.15, "winRate": 0.0, "improvementOverBaseline": 0.0, "legalityRate": 1.0, "totalDelegations": 72, "totalRuntimeErrors": 0, "hasTypeOrJsonError": False}
+        )
+        rep_path.write_text(json.dumps(rep), encoding="utf-8")
+        cap_dir.mkdir(parents=True, exist_ok=True)
+        src_ws = Path(task["sourceDir"])
+        (cap_dir / "doctrine.ts").write_text((src_ws / "doctrine.ts").read_text(encoding="utf-8"), encoding="utf-8")
+        (cap_dir / "worker_directives.json").write_text((src_ws / "worker_directives.json").read_text(encoding="utf-8"), encoding="utf-8")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "executor_trajectories.jsonl").write_text(
+            json.dumps({"taskId": task["id"], "passed": False, "reward": rep["reward"], "criticalFailure": False}) + "\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"results": [{"taskId": task["id"], "initialPassed": False, "finalPassed": False, "finalScore": rep["reward"]}]}), stderr="")
+
+    _, episodes = trl.run_task_group(
+        task,
+        group_id="g-untouched-zero",
+        group_size=2,
+        work_dir=tmp_path / "work",
+        proxy=_FakeProxy(),
+        step=1,
+        rubric_kind="evolve_game_arena",
+        evolve_domain_dropout=False,
+        hindsight_opsd_retry=False,
+        effort_delegation_conditioning="off",
+        game_arena_worker="sim",
+        game_arena_max_turns=18,
+        game_arena_experimental_dir=tmp_path / "exp",
+        evolve_subprocess_fn=_fake_run,
+    )
+    assert all("--max-turns" in c and c[c.index("--max-turns") + 1] == "18" for c in seen_cmds)
+    assert all("DO NOT use top-level import/export" in p and "verify-match.mjs" in p for p in seen_prompts)
+    assert [ep["reward"] for ep in episodes] == [0.0, 0.0]
+
+
+
 
 
 

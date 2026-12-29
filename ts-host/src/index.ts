@@ -223,7 +223,38 @@ export {
   openProjectKb,
   projectKbPath,
   retrieveFromProjectKbEntries,
+  retrieveFromProjectKbEntriesAsync,
 } from './memory/project-kb.js';
+export {
+  DEFAULT_LATTICE_KB_URL,
+  LATTICE_STATE_RELATIVE_PATH,
+  LatticeKbSidecarClient,
+  createLatticeKbClient,
+  isLatticeKbConfiguredOrMaybeLive,
+  latticeStatePath,
+  mergeArenaLattices,
+  resetLatticeKbProbeCache,
+  resolveActiveLatticeKbClient,
+  resolveLatticeKbConfig,
+} from './memory/lattice-sidecar-client.js';
+export type {
+  ArenaLatticeMergeReport,
+  LatticeKbConfig,
+  LatticeKbEntryPayload,
+  LatticeKbHealthResult,
+  LatticeKbHit,
+  LatticeKbLoadResult,
+  LatticeKbMergeRequest,
+  LatticeKbMergeResult,
+  LatticeKbQueryRequest,
+  LatticeKbQueryResult,
+  LatticeKbSaveResult,
+  LatticeKbStatsResult,
+  LatticeKbTelemetry,
+  LatticeKbWriteRequest,
+  LatticeKbWriteResult,
+  LatticeVCycleDiagnostics,
+} from './memory/lattice-sidecar-client.js';
 export type {
   GraduateSkillOptions,
   GraduateSkillResult,

@@ -27,6 +27,10 @@ import {
   type ProjectKbEmbeddingConfig,
   type ProjectKbEntry,
 } from '../memory/project-kb.js';
+import {
+  isLatticeKbConfiguredOrMaybeLive,
+  type LatticeKbConfig,
+} from '../memory/lattice-sidecar-client.js';
 import type { ExperienceScope } from '../memory/experience-kb.js';
 import type { CrispFastPathFn } from '../tune/crisp-promote.js';
 import { COMPILED_DECISION_SCHEMA, type CompiledDecisionArtifact } from '../tune/decision-compile.js';
@@ -249,6 +253,9 @@ export type ExperienceKbContextFilter = {
   excludeTasks?: readonly string[];
   excludeSourceGroups?: readonly string[];
   embedding?: ProjectKbEmbeddingConfig;
+  lattice?: LatticeKbConfig;
+  projectRoot?: string;
+  namespace?: string;
 };
 
 export function buildExperienceKbSource(
@@ -273,8 +280,11 @@ export function buildExperienceKbSource(
         excludeSourceGroups: context.excludeSourceGroups,
         topK: query.topK ?? 4,
         ...(context.embedding ? { embedding: context.embedding } : {}),
+        ...(context.lattice ? { lattice: context.lattice } : {}),
+        ...(context.projectRoot ? { projectRoot: context.projectRoot } : {}),
+        ...(context.namespace ? { namespace: context.namespace } : {}),
       };
-      if (resolveProjectKbEmbeddingConfig(context.embedding)) {
+      if (isLatticeKbConfiguredOrMaybeLive(context.lattice) || resolveProjectKbEmbeddingConfig(context.embedding)) {
         return retrieveFromProjectKbEntriesAsync(eligible, retrieveOpts).then((res) => res.hits);
       }
       return retrieveFromProjectKbEntries(eligible, retrieveOpts);
@@ -459,7 +469,7 @@ export function loadProjectCompiledArtifacts(projectRoot: string): LoadedProject
   try {
     const kb = loadProjectKb(root);
     if (kb?.entries.length) {
-      loaded.experienceKb = buildExperienceKbSource(kb.entries);
+      loaded.experienceKb = buildExperienceKbSource(kb.entries, { projectRoot: root });
       loaded.counts.kbEntries = kb.entries.length;
     }
   } catch (err) {

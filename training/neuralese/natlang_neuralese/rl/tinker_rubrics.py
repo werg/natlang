@@ -55,6 +55,7 @@ _AWAIT_SUBCALL_RE = re.compile(r'\bawait\s+[A-Za-z_][A-Za-z0-9_]*\s*\(')
 _RLM_PRIMITIVE_RE = re.compile(r'\b(?:spawnInspector|askBatch|compressOutput|iterateOn)\s*\(')
 _ASK_BATCH_RE = re.compile(r'\baskBatch\s*\(')
 _SPAWN_INSPECTOR_RE = re.compile(r'\bspawnInspector\s*\(')
+_COMPRESS_OUTPUT_RE = re.compile(r'\bcompressOutput\s*\(')
 _CONTRACT_VERIFIER_NAME_RE = re.compile(
     r'\b(?:sqliteVerifier|polyglotBuildTest|verifyResponse|verifyContract|verifySolution|runVerifier|checkContract|verify_contract|check_contract)\b'
 )
@@ -185,6 +186,7 @@ class IdiomaticSignals:
     mounted_proc_calls: int = 0
     ask_batch_calls: int = 0
     spawn_inspector_calls: int = 0
+    compress_output_calls: int = 0
     contract_verify_checks: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -761,6 +763,7 @@ def extract_idiomatic_signals(
     rlm_primitive_calls = 0
     ask_batch_calls = 0
     spawn_inspector_calls = 0
+    compress_output_calls = 0
     contract_verify_checks = 0
     uses_parallel = False
     uses_finish_eval = False
@@ -818,6 +821,8 @@ def extract_idiomatic_signals(
                     uses_parallel = True
                 elif name == 'spawnInspector':
                     spawn_inspector_calls += 1
+                elif name == 'compressOutput':
+                    compress_output_calls += 1
             elif name == 'eval':
                 eval_calls += 1
                 body_text = str(args.get('code') or '')
@@ -838,8 +843,10 @@ def extract_idiomatic_signals(
                         rlm_primitive_calls += len(rlm_hits)
                         ab_hits = len(_ASK_BATCH_RE.findall(body_text))
                         si_hits = len(_SPAWN_INSPECTOR_RE.findall(body_text))
+                        co_hits = len(_COMPRESS_OUTPUT_RE.findall(body_text))
                         ask_batch_calls += ab_hits
                         spawn_inspector_calls += si_hits
+                        compress_output_calls += co_hits
                         if ab_hits > 0:
                             uses_parallel = True
                     if _PARALLEL_RE.search(body_text):
@@ -957,6 +964,7 @@ def extract_idiomatic_signals(
         mounted_proc_calls=mounted_proc_calls,
         ask_batch_calls=ask_batch_calls,
         spawn_inspector_calls=spawn_inspector_calls,
+        compress_output_calls=compress_output_calls,
         contract_verify_checks=contract_verify_checks,
     )
 
@@ -1253,6 +1261,13 @@ BUDGET_EXHAUSTION_OUTCOMES = frozenset((
 ))
 LOOPING_FAILURE_REPEATED_ACTIONS = 4
 HIGH_TURN_ROT_TURNS = 20
+HIGH_TOKEN_ROT_TOKENS = 250_000
+BLOATED_PASS_TURNS = 16
+BLOATED_PASS_MAX_TURNS = 30
+BLOATED_PASS_TOKENS = 250_000
+BLOATED_PASS_MAX_TOKENS = 500_000
+BLOATED_PASS_REWARD_FLOOR = 0.85
+DEFAULT_BLOATED_PASS_PENALTY = 0.08
 ALL_PASS_GATED_RUBRIC_BONUSES = (
     'efficiency',
     'compactness',
@@ -1261,6 +1276,32 @@ ALL_PASS_GATED_RUBRIC_BONUSES = (
     'nested_proc',
     'kb_used',
 )
+
+
+def _episode_bloat_fraction(
+    ep: Mapping[str, Any],
+    *,
+    soft_turns: int = BLOATED_PASS_TURNS,
+    soft_tokens: int = BLOATED_PASS_TOKENS,
+) -> float:
+    """Compute smooth context-rot bloat severity in ``[0.0, 1.0]`` for a passing episode.
+
+    Uses ``2x`` thresholds on ``evolve_architect`` (which runs Task 1 + Architect + retry + Task 2 transfer)
+    so multi-stage living-domain episodes are judged fairly against their actual budget.
+    """
+    sc = ep.get('rubric_score')
+    rk = str(ep.get('rubric_kind') or (sc.family if isinstance(sc, RubricScore) else '') or '').strip().lower()
+    mult = 2.0 if rk == 'evolve_architect' else 1.0
+    eff_soft_turns = max(4.0, float(soft_turns) * mult)
+    turn_span = max(4.0, float(max(BLOATED_PASS_MAX_TURNS - BLOATED_PASS_TURNS, 4)) * mult)
+    eff_soft_tokens = max(10_000.0, float(soft_tokens) * mult)
+    tok_span = max(10_000.0, float(max(BLOATED_PASS_MAX_TOKENS - BLOATED_PASS_TOKENS, 50_000)) * mult)
+
+    n_turns = float(_episode_turn_count(ep))
+    tot_tokens = float(_episode_total_tokens(ep))
+    turn_frac = _clamp01((n_turns - eff_soft_turns) / turn_span) if n_turns > eff_soft_turns else 0.0
+    tok_frac = _clamp01((tot_tokens - eff_soft_tokens) / tok_span) if tot_tokens > eff_soft_tokens else 0.0
+    return max(turn_frac, tok_frac)
 
 
 def apply_tinker_reward_shaping(
@@ -1273,6 +1314,9 @@ def apply_tinker_reward_shaping(
     max_total_shaping_bonus: float = 0.15,
     gate_redundant_delegation: bool = True,
     budget_exhaustion_penalty: float = 0.10,
+    bloated_pass_penalty: float = 0.0,
+    bloated_pass_turns: int = BLOATED_PASS_TURNS,
+    bloated_pass_tokens: int = BLOATED_PASS_TOKENS,
     contract_verify_bonus: float = 0.03,
     exoskeleton_leverage_bonus: float = 0.04,
     delegation_heavy_child_bonus: float = 0.03,
@@ -1401,6 +1445,7 @@ def apply_tinker_reward_shaping(
                 or bool(ep.get('timed_out'))
                 or _episode_repeated_actions(ep) >= LOOPING_FAILURE_REPEATED_ACTIONS
                 or _episode_turn_count(ep) >= HIGH_TURN_ROT_TURNS
+                or _episode_total_tokens(ep) >= HIGH_TOKEN_ROT_TOKENS
             )
         ]
         if exhausted and len(exhausted) < len(episodes):
@@ -1429,13 +1474,44 @@ def apply_tinker_reward_shaping(
     exo_cap = min(MAX_EXOSKELETON_LEVERAGE_CAP, max(0.0, float(exoskeleton_leverage_bonus or 0.0)))
     dh_cap = max(0.0, float(delegation_heavy_child_bonus or 0.0))
     bloat_cap = max(0.0, float(undelegated_bloat_cap or 0.0))
+    bp_cap = max(0.0, float(bloated_pass_penalty or 0.0))
     total_cap = max(0.0, float(max_total_shaping_bonus or 0.0))
-    if (c_cap <= 0.0 and i_cap <= 0.0 and cv_cap <= 0.0 and exo_cap <= 0.0 and dh_cap <= 0.0 and bloat_cap <= 0.0) or (
-        total_cap <= 0.0 and bloat_cap <= 0.0
-    ):
+    if (
+        c_cap <= 0.0
+        and i_cap <= 0.0
+        and cv_cap <= 0.0
+        and exo_cap <= 0.0
+        and dh_cap <= 0.0
+        and bloat_cap <= 0.0
+        and bp_cap <= 0.0
+    ) or (total_cap <= 0.0 and bloat_cap <= 0.0 and bp_cap <= 0.0):
+        for ep in episodes:
+            ep.setdefault('bloated_pass_penalty', 0.0)
         return list(episodes)
 
-    # 1. Concise pass bonus (INTELLECT-4 Sec. 3.4.2 serving-cost tokens `n_out + 0.5 * n_new_in` + fewer model calls).
+    # Pre-compute per-episode bloat fractions for passing episodes so all-pass groups ONLY apply
+    # bloated_pass_penalty when there is a genuine crisp-vs-bloated contrast (>=1 crisp pass AND >=1 bloated pass).
+    bloat_frac_by_id: dict[int, float] = {}
+    if bp_cap > 0.0 and passing:
+        for ep in passing:
+            bloat_frac_by_id[id(ep)] = _episode_bloat_fraction(
+                ep,
+                soft_turns=int(bloated_pass_turns),
+                soft_tokens=int(bloated_pass_tokens),
+            )
+    can_bloated_pass = False
+    if bp_cap > 0.0 and passing:
+        if failing:
+            can_bloated_pass = any(bf > 0.0 for bf in bloat_frac_by_id.values())
+        elif is_all_pass_group:
+            has_crisp = any(bf <= 0.0 for bf in bloat_frac_by_id.values())
+            max_bf = max(bloat_frac_by_id.values(), default=0.0)
+            # Only fire on all-pass groups when a crisp sibling proves the task does not need bloated turns/context
+            # and the resulting contrast is material (>= 0.05 or full bp_cap if smaller).
+            can_bloated_pass = bool(has_crisp and max_bf > 0.0 and (bp_cap * max_bf) >= min(0.05, bp_cap * 0.5))
+
+    # 1. Concise pass bonus (INTELLECT-4 Sec. 3.4.2 serving-cost tokens `n_out + 0.5 * n_new_in`, falling back
+    #    to `n_out + 0.05 * prompt_tokens` when cache splits are absent, + fewer model calls).
     concise_map: dict[int, float] = {}
     can_concise = (
         c_cap > 0.0
@@ -1450,7 +1526,12 @@ def apply_tinker_reward_shaping(
                 new_in = ep.get('uncached_input_tokens')
             if new_in is None and ep.get('prompt_tokens') is not None and ep.get('cached_prompt_tokens') is not None:
                 new_in = max(0.0, float(ep['prompt_tokens']) - float(ep['cached_prompt_tokens']))
-            return out_toks + 0.5 * max(0.0, float(new_in or 0.0))
+            if new_in is not None:
+                return out_toks + 0.5 * max(0.0, float(new_in or 0.0))
+            prompt_toks = float(ep.get('prompt_tokens') or 0.0)
+            if prompt_toks <= 0.0 and ep.get('total_tokens') is not None and ep.get('completion_tokens') is not None:
+                prompt_toks = max(0.0, float(ep['total_tokens']) - float(ep['completion_tokens']))
+            return out_toks + 0.05 * max(0.0, prompt_toks)
 
         toks = [_serving_cost_tokens(ep) for ep in passing]
         calls = [int(ep.get('model_calls') or len(ep.get('turns') or ())) for ep in passing]
@@ -1515,6 +1596,7 @@ def apply_tinker_reward_shaping(
         # Heavy-delegation child-use shaping on long-context / multi-item (e.g. >=12k chars or OOLONG/map-reduce) tasks.
         dhb = 0.0
         bloat_pen = 0.0
+        bp_pen = 0.0
         is_heavy_lc = (
             _episode_delegation_mode(ep) == 'heavy'
             and is_heavy_long_context_or_multi_item(ep, min_chars=heavy_long_context_chars)
@@ -1529,6 +1611,17 @@ def apply_tinker_reward_shaping(
                 cb = 0.0
                 ib = 0.0
                 bloat_pen = min(bloat_cap, max(0.0, float(ep['reward']) - 0.95))
+
+        # General bloated-pass context-rot discount: penalize rambling high-turn/high-token passes
+        # while strictly preserving pass dominance (floor >= BLOATED_PASS_REWARD_FLOOR = 0.85 >> fail).
+        if can_bloated_pass and passed and not timed_out:
+            bf = bloat_frac_by_id.get(id(ep), 0.0)
+            if bf > 0.0:
+                cb = 0.0
+                bp_pen = min(
+                    bp_cap * bf,
+                    max(0.0, float(ep['reward']) - bloat_pen - BLOATED_PASS_REWARD_FLOOR),
+                )
 
         raw_total = cb + ib + cvb + exob + dhb
         if total_cap > 0.0 and raw_total > total_cap and raw_total > 0.0:
@@ -1570,7 +1663,8 @@ def apply_tinker_reward_shaping(
         ep['exoskeleton_leverage_bonus'] = round(exob, 6)
         ep['delegation_heavy_child_bonus'] = round(dhb, 6)
         ep['undelegated_bloat_penalty'] = round(bloat_pen, 6)
-        net_delta = added - bloat_pen
+        ep['bloated_pass_penalty'] = round(bp_pen, 6)
+        net_delta = added - bloat_pen - bp_pen
         if net_delta != 0.0:
             ep['reward'] = float(ep['reward']) + net_delta
         if isinstance(sc, RubricScore):
@@ -1581,6 +1675,7 @@ def apply_tinker_reward_shaping(
             new_comps['exoskeleton_leverage_bonus'] = round(exob, 6)
             new_comps['delegation_heavy_child_bonus'] = round(dhb, 6)
             new_comps['undelegated_bloat_penalty'] = round(bloat_pen, 6)
+            new_comps['bloated_pass_penalty'] = round(bp_pen, 6)
             ep['rubric_score'] = RubricScore(
                 family=sc.family,
                 reward=float(ep['reward']),

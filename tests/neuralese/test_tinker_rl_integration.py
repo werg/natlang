@@ -1492,3 +1492,103 @@ def test_capture_topk_logprobs_defaults_false_with_cli_opt_in(tmp_path: Path):
     proxy = trl.TinkerSamplingProxy(object(), object(), object())
     assert proxy.capture_topk_logprobs == 0
 
+
+def test_v23_parent_family_saturation_adaptive_buckets_backfill_and_lr_schedule(tmp_path: Path):
+    # 1. Parent-family rollup throttles split easy micro-families (e.g. synth_long_context:*).
+    tracker = trl.WeaknessReplayTracker()
+    eps = []
+    for sub in ('support_tickets:group_argmax', 'transaction_ledger:group_argmin', 'sensor_logs:count'):
+        for i in range(4):
+            eps.append({'task_id': f'ko_syn_{sub}_{i}', 'task_family': f'synth_long_context:{sub}', 'passed': True, 'timed_out': False})
+    tracker.record_episodes(eps)
+    # Each raw micro-family has only 4 obs (<12), yet parent `synth_long_context` has 12 obs at 100% pass -> 0.05!
+    assert tracker.family_saturation_weight('synth_long_context:support_tickets:group_argmax') == pytest.approx(0.05)
+    assert tracker.family_saturation_weight('synth_long_context:unseen_variant') == pytest.approx(0.05)
+
+    # 2. Adaptive bucket weights throttle >=75% all-pass buckets and ~0% dead-end buckets, and persist across save/load.
+    sched = trl.RubricBatchScheduler(
+        {
+            'evolve_swe': [{'id': f'swe_{i}', 'family': 'da_bird'} for i in range(20)],
+            'program_authoring': [{'id': f'pa_{i}', 'family': 'inv'} for i in range(20)],
+            'evolve_game_arena': [{'id': f'ga_{i}', 'family': 'fleet'} for i in range(20)],
+        },
+        {'evolve_swe': 0.6, 'program_authoring': 0.2, 'evolve_game_arena': 0.2},
+        seed=5,
+        curriculum_v2=False,
+        weakness_replay=False,
+        adaptive_bucket_weights=True,
+    )
+    for step in range(4):
+        sched.record_step_outcomes([
+            {'task_id': f'pa_{step}', 'rubric_kind': 'program_authoring', 'passed': True, 'timed_out': False, 'reward': 1.0},
+            {'task_id': f'pa_{step}', 'rubric_kind': 'program_authoring', 'passed': True, 'timed_out': False, 'reward': 1.0},
+            {'task_id': f'ga_{step}', 'rubric_kind': 'evolve_game_arena', 'passed': False, 'timed_out': False, 'reward': 0.1},
+            {'task_id': f'ga_{step}', 'rubric_kind': 'evolve_game_arena', 'passed': False, 'timed_out': False, 'reward': 0.2},
+            {'task_id': f'swe_{step}', 'rubric_kind': 'evolve_swe', 'passed': True, 'timed_out': False, 'reward': 1.0},
+            {'task_id': f'swe_{step}', 'rubric_kind': 'evolve_swe', 'passed': False, 'timed_out': False, 'reward': 0.0},
+        ], step=step + 1)
+    assert sched.effective_bucket_weight('evolve_swe') == pytest.approx(0.6)
+    assert sched.effective_bucket_weight('program_authoring') == pytest.approx(0.2 * 0.25)
+    assert sched.effective_bucket_weight('evolve_game_arena') == pytest.approx(0.2 * 0.35)
+    saved = sched.state_dict(step=4)
+    sched2 = trl.RubricBatchScheduler(
+        sched.buckets, sched.active_mix, seed=5, curriculum_v2=False, weakness_replay=False, adaptive_bucket_weights=True,
+    )
+    sched2.load_state_dict(saved)
+    assert sched2.effective_bucket_weight('program_authoring') == pytest.approx(0.2 * 0.25)
+    assert sched2.effective_bucket_weight('evolve_game_arena') == pytest.approx(0.2 * 0.35)
+
+    # 3. 0/N-fail continuous evolve_game_arena groups do NOT satisfy DAPO backfill spread target.
+    ga_all_fail = [
+        {'task_id': 'ga_0', 'group_id': 'g0', 'rubric_kind': 'evolve_game_arena', 'reward': 0.10, 'passed': False, 'timed_out': False},
+        {'task_id': 'ga_0', 'group_id': 'g0', 'rubric_kind': 'evolve_game_arena', 'reward': 0.25, 'passed': False, 'timed_out': False},
+    ]
+    assert trl._count_spread_groups_in_episodes(ga_all_fail) == 1
+    assert trl._count_spread_groups_in_episodes(ga_all_fail, require_any_pass_for_continuous=True) == 0
+
+    # 4. Cosine / linear LR cooldown schedule and CLI parsing.
+    assert trl.compute_scheduled_lr(1e-6, step_idx=0, total_steps=10, schedule='cosine', min_ratio=0.25) == pytest.approx(1e-6)
+    assert trl.compute_scheduled_lr(1e-6, step_idx=9, total_steps=10, schedule='cosine', min_ratio=0.25) == pytest.approx(2.5e-7)
+    assert trl.compute_scheduled_lr(1e-6, step_idx=5, total_steps=11, schedule='linear', min_ratio=0.20) == pytest.approx(6e-7)
+    assert trl.DEFAULT_OPSD_MAX_EPISODE_TURNS == 16
+    args = trl.parse_args(['--work', str(tmp_path), '--lr-schedule', 'cosine', '--bloated-pass-penalty', '0.08'])
+    assert args.lr_schedule == 'cosine'
+    assert args.bloated_pass_penalty == pytest.approx(0.08)
+    assert args.opsd_max_episode_turns == 16
+    assert args.evolve_max_turns == 24
+    assert args.game_arena_max_turns == 18
+
+    # 5. OPSD CE builder filters bloated high-token twins even when turn count <= 16.
+    tok = _WordTokenizer()
+    fake_tinker = _FakeTinkerMod()
+    bloated_tok_twin = {
+        'task_id': 'bloated_tok',
+        'verified_retry_attempt_id': 'r_bt',
+        'source_group': 'sg_bt',
+        'split': 'train',
+        'answers_withheld': True,
+        'student_turns': [],
+        'verified_retry_turns': [
+            {
+                'verified': True,
+                'prompt_tokens': 130_000,
+                'completion_tokens': 500,
+                'prompt': [{'role': 'user', 'content': 'Solve'}],
+                'target': {'role': 'assistant', 'content': 'answer'},
+            },
+            {
+                'verified': True,
+                'prompt_tokens': 130_000,
+                'completion_tokens': 500,
+                'prompt': [{'role': 'user', 'content': 'Verify'}],
+                'target': {'role': 'assistant', 'content': 'done'},
+            },
+        ],
+    }
+    ce_d, ce_st = trl.build_opsd_twin_ce_datums(
+        [bloated_tok_twin], renderer=None, tokenizer=tok, max_episode_total_tokens=220_000, tinker_mod=fake_tinker,
+    )
+    assert ce_d == []
+    assert ce_st['skipped_bloated_twins'] == 1
+
+

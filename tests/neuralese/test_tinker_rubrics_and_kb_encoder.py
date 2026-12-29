@@ -764,3 +764,80 @@ def test_efficiency_bonus_cap_zero_disables_shortening_pressure_in_evolve_rubric
             token_budget=30000,
         )
         assert short_default.components['efficiency'] > 0.0
+
+
+def test_v23_bloated_pass_penalty_token_rot_and_prompt_serving_cost():
+    # 1. Failing episode with <20 turns but >=250k total_tokens triggers budget_exhaustion_penalty in mixed group,
+    #    and NEVER in a 0-pass group (no reward hole).
+    mixed_rot = [
+        {'passed': True, 'timed_out': False, 'outcome': 'task_success', 'reward': 1.0, 'model_calls': 6, 'total_tokens': 80_000, 'turns': []},
+        {'passed': False, 'timed_out': False, 'outcome': 'task_failure', 'reward': 0.0, 'model_calls': 15, 'total_tokens': 340_000, 'turns': []},
+        {'passed': False, 'timed_out': False, 'outcome': 'task_failure', 'reward': 0.0, 'model_calls': 7, 'total_tokens': 90_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(mixed_rot, budget_exhaustion_penalty=0.10)
+    assert mixed_rot[1]['reward'] == pytest.approx(-0.10)
+    assert mixed_rot[2]['reward'] == pytest.approx(0.0)
+
+    zero_pass_rot = [
+        {'passed': False, 'timed_out': False, 'outcome': 'task_failure', 'reward': 0.0, 'model_calls': 15, 'total_tokens': 340_000, 'turns': []},
+        {'passed': False, 'timed_out': False, 'outcome': 'task_failure', 'reward': 0.0, 'model_calls': 7, 'total_tokens': 90_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(zero_pass_rot, budget_exhaustion_penalty=0.10)
+    assert [e['reward'] for e in zero_pass_rot] == [0.0, 0.0]
+
+    # 2. Mixed group bloated_pass_penalty: crisp pass beats bloated pass, bloated pass stays >= 0.85 >> fail.
+    mixed_bloat = [
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 6, 'prompt_tokens': 60_000, 'completion_tokens': 2_000, 'total_tokens': 62_000, 'turns': []},
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 28, 'prompt_tokens': 460_000, 'completion_tokens': 2_000, 'total_tokens': 462_000, 'turns': []},
+        {'passed': False, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 0.4, 'model_calls': 8, 'total_tokens': 90_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(mixed_bloat, concise_pass_bonus=0.05, bloated_pass_penalty=0.08)
+    assert mixed_bloat[0]['concise_pass_bonus'] == pytest.approx(0.05)
+    assert mixed_bloat[1]['concise_pass_bonus'] == pytest.approx(0.0)
+    assert mixed_bloat[1]['bloated_pass_penalty'] > 0.05
+    assert mixed_bloat[0]['reward'] > mixed_bloat[1]['reward'] >= 0.85 > mixed_bloat[2]['reward']
+
+    # 3. All-pass group: all-crisp stays flat [1.0, 1.0]; all-bloated stays flat [1.0, 1.0];
+    #    crisp-vs-bloated penalizes ONLY the bloated sibling.
+    all_crisp = [
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 5, 'total_tokens': 50_000, 'turns': []},
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 9, 'total_tokens': 110_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(all_crisp, bloated_pass_penalty=0.08)
+    assert [e['reward'] for e in all_crisp] == pytest.approx([1.0, 1.0])
+
+    all_bloated = [
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 24, 'total_tokens': 380_000, 'turns': []},
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 28, 'total_tokens': 450_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(all_bloated, bloated_pass_penalty=0.08)
+    assert [e['reward'] for e in all_bloated] == pytest.approx([1.0, 1.0])
+
+    crisp_vs_bloated = [
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 6, 'total_tokens': 70_000, 'turns': []},
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 30, 'total_tokens': 500_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(crisp_vs_bloated, bloated_pass_penalty=0.08)
+    assert crisp_vs_bloated[0]['reward'] == pytest.approx(1.0)
+    assert crisp_vs_bloated[1]['reward'] == pytest.approx(0.92)
+    assert crisp_vs_bloated[1]['bloated_pass_penalty'] == pytest.approx(0.08)
+
+    # 4. Serving-cost prompt fallback differentiates equal-completion passes when new_input_tokens is absent.
+    prompt_diff = [
+        {'passed': True, 'timed_out': False, 'reward': 1.0, 'model_calls': 5, 'completion_tokens': 1_000, 'prompt_tokens': 40_000, 'turns': []},
+        {'passed': True, 'timed_out': False, 'reward': 1.0, 'model_calls': 5, 'completion_tokens': 1_000, 'prompt_tokens': 240_000, 'turns': []},
+        {'passed': False, 'timed_out': False, 'reward': 0.0, 'model_calls': 5, 'completion_tokens': 1_000, 'prompt_tokens': 100_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(prompt_diff, concise_pass_bonus=0.05)
+    assert prompt_diff[0]['concise_pass_bonus'] == pytest.approx(0.05)
+    assert prompt_diff[1]['concise_pass_bonus'] == pytest.approx(0.0)
+
+    # 5. compressOutput is tracked explicitly on IdiomaticSignals.
+    sig = extract_idiomatic_signals([
+        {'invocation_role': 'root', 'target': {'tool_calls': [
+            {'function': {'name': 'eval', 'arguments': json.dumps({'code': 'return await compressOutput(bigLog, "summary");'})}},
+        ]}},
+    ])
+    assert sig.compress_output_calls == 1
+    assert sig.rlm_primitive_calls == 1
+

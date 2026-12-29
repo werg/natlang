@@ -573,28 +573,45 @@ export async function runPolyglotBuildTest(
   let lastExit = 0;
   const outputChunks: string[] = [];
 
-  if (plan.buildCommand) {
-    stage = 'build';
-    commandsRun.push(plan.buildCommand);
-    const res = normalizeExecResult(await exec(plan.buildCommand));
-    lastExit = res.exitCode;
-    if (res.combined) outputChunks.push(`$ ${plan.buildCommand}\n${res.combined}`);
-  }
+  // Chain build + test in a single shell invocation when both reference `/tmp/` so ephemeral
+  // per-command containers do not lose `/tmp` build outputs between separate `exec()` calls.
+  const sharesTmpBuildDir =
+    Boolean(plan.buildCommand && plan.testCommand) &&
+    !plan.typecheckCommand &&
+    /\/tmp\//.test(plan.buildCommand!) &&
+    /\/tmp\//.test(plan.testCommand!);
 
-  if (lastExit === 0 && options.runTypecheck !== false && plan.typecheckCommand && plan.typecheckCommand !== plan.testCommand) {
-    stage = 'typecheck';
-    commandsRun.push(plan.typecheckCommand);
-    const res = normalizeExecResult(await exec(plan.typecheckCommand));
-    lastExit = res.exitCode;
-    if (res.combined) outputChunks.push(`$ ${plan.typecheckCommand}\n${res.combined}`);
-  }
-
-  if (lastExit === 0 && plan.testCommand) {
+  if (sharesTmpBuildDir) {
     stage = 'test';
-    commandsRun.push(plan.testCommand);
-    const res = normalizeExecResult(await exec(plan.testCommand));
+    const chained = `${plan.buildCommand} && ${plan.testCommand}`;
+    commandsRun.push(plan.buildCommand!, plan.testCommand);
+    const res = normalizeExecResult(await exec(chained));
     lastExit = res.exitCode;
-    if (res.combined) outputChunks.push(`$ ${plan.testCommand}\n${res.combined}`);
+    if (res.combined) outputChunks.push(`$ ${chained}\n${res.combined}`);
+  } else {
+    if (plan.buildCommand) {
+      stage = 'build';
+      commandsRun.push(plan.buildCommand);
+      const res = normalizeExecResult(await exec(plan.buildCommand));
+      lastExit = res.exitCode;
+      if (res.combined) outputChunks.push(`$ ${plan.buildCommand}\n${res.combined}`);
+    }
+
+    if (lastExit === 0 && options.runTypecheck !== false && plan.typecheckCommand && plan.typecheckCommand !== plan.testCommand) {
+      stage = 'typecheck';
+      commandsRun.push(plan.typecheckCommand);
+      const res = normalizeExecResult(await exec(plan.typecheckCommand));
+      lastExit = res.exitCode;
+      if (res.combined) outputChunks.push(`$ ${plan.typecheckCommand}\n${res.combined}`);
+    }
+
+    if (lastExit === 0 && plan.testCommand) {
+      stage = 'test';
+      commandsRun.push(plan.testCommand);
+      const res = normalizeExecResult(await exec(plan.testCommand));
+      lastExit = res.exitCode;
+      if (res.combined) outputChunks.push(`$ ${plan.testCommand}\n${res.combined}`);
+    }
   }
 
   const combinedOutput = outputChunks.join('\n\n');
@@ -708,4 +725,147 @@ export async function compileAndRunCppSmoke(
       `./${binPath}; rc=$?; rm -f ${binPath}; exit $rc`;
   const res = normalizeExecResult(await exec(cmd));
   return parseBuildTestOutput(res.combined, res.exitCode, 'cpp17', 'gpp-cpp17', options.maxOutputChars ?? 4000);
+}
+
+export interface CompactDiagnosticDigest {
+  errorCount: number;
+  uniqueErrors: string[];
+  compactText: string;
+  truncated: boolean;
+}
+
+/**
+ * Deterministically deduplicate verbose compiler, linker, pytest, Node, or Python traceback logs
+ * into a compact high-signal diagnostic digest so debugging never bloats context across turns.
+ */
+export function summarizeDiagnostics(
+  rawOutput: string,
+  options: { maxErrors?: number; maxChars?: number } = {},
+): CompactDiagnosticDigest {
+  const maxErrors = Math.max(1, Math.min(30, Math.floor(options.maxErrors ?? 10)));
+  const maxChars = Math.max(400, Math.floor(options.maxChars ?? 2_400));
+  const clean = String(rawOutput ?? '').replace(/\u001b\[[0-9;]*[A-Za-z]/g, '');
+  const lines = clean.split(/\r?\n/);
+  const diagRe =
+    /(?:error\s+TS\d+:|:\d+(?::\d+)?:\s*(?:fatal\s+)?error:|undefined reference to|^E\s+|^(?:FAIL|FAILED|AssertionError|TypeError|ValueError|ReferenceError|SyntaxError|RangeError|RuntimeError|AttributeError|KeyError|NameError|ImportError|ModuleNotFoundError)\b|File "[^"]+", line \d+|terminate called after throwing)/i;
+
+  const uniqueErrors: string[] = [];
+  const seen = new Set<string>();
+  let errorCount = 0;
+
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (!diagRe.test(trimmed)) continue;
+    errorCount += 1;
+    const clipped = trimmed.length > 220 ? `${trimmed.slice(0, 217)}...` : trimmed;
+    const normKey = clipped.replace(/0x[0-9a-f]+/gi, '0xADDR');
+    if (!seen.has(normKey)) {
+      seen.add(normKey);
+      if (uniqueErrors.length < maxErrors) uniqueErrors.push(clipped);
+    }
+  }
+
+  const body = uniqueErrors.length
+    ? `Unique diagnostics (${uniqueErrors.length} shown of ${errorCount} error lines):\n` +
+      uniqueErrors.map((e, i) => `${i + 1}. ${e}`).join('\n')
+    : boundLogOutput(clean, maxChars).text;
+  const bounded = boundLogOutput(body, maxChars);
+  return {
+    errorCount,
+    uniqueErrors,
+    compactText: bounded.text,
+    truncated: bounded.truncated || errorCount > uniqueErrors.length,
+  };
+}
+
+function shellQuoteMultiline(value: string): string {
+  if (value.includes('\u0000')) {
+    throw new Error('Shell snippet must not contain NUL bytes.');
+  }
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * Run a single-call Python pre-submit contract check: compiles the workspace-relative module with
+ * `py_compile`, ensures workspace root is on `sys.path`, and executes an inline contract assertion
+ * suite (checking return types, edge/empty inputs, formatting, and expected exceptions) with zero
+ * leftover scratch files.
+ */
+export async function runPythonContractCheck(
+  exec: ShellExecLike,
+  filePath: string,
+  contractSnippet: string,
+  options: { maxOutputChars?: number } = {},
+): Promise<ParsedTestSummary> {
+  const rel = assertWorkspaceRelativeSmokePath(filePath, 'filePath');
+  if (!contractSnippet || !contractSnippet.trim()) {
+    throw new Error('runPythonContractCheck requires a non-empty Python assertion snippet.');
+  }
+  const wrapped = `import sys; sys.path.insert(0, '.')\n${contractSnippet}`;
+  const qRel = shellQuoteArg(rel);
+  const cmd = `python3 -B -m py_compile ${qRel} && python3 -B -c ${shellQuoteMultiline(wrapped)}`;
+  const res = normalizeExecResult(await exec(cmd));
+  return parseBuildTestOutput(res.combined, res.exitCode, 'python', 'unittest', options.maxOutputChars ?? 3_500);
+}
+
+/**
+ * Run a single-call Node ESM pre-submit contract check from the workspace root (never `/tmp`, so
+ * relative `./module.js` imports resolve cleanly and no scratch files are left behind).
+ */
+export async function runNodeEsmContractCheck(
+  exec: ShellExecLike,
+  filePath: string,
+  contractSnippet: string,
+  options: { maxOutputChars?: number } = {},
+): Promise<ParsedTestSummary> {
+  const rel = assertWorkspaceRelativeSmokePath(filePath, 'filePath');
+  if (!contractSnippet || !contractSnippet.trim()) {
+    throw new Error('runNodeEsmContractCheck requires a non-empty JS ESM assertion snippet.');
+  }
+  const qRel = shellQuoteArg(rel);
+  const cmd = `node --check ${qRel} && node --input-type=module -e ${shellQuoteMultiline(contractSnippet)}`;
+  const res = normalizeExecResult(await exec(cmd));
+  return parseBuildTestOutput(res.combined, res.exitCode, 'node-ts', 'node-check', options.maxOutputChars ?? 3_500);
+}
+
+export interface WorkspaceCleanlinessReport {
+  clean: boolean;
+  modifiedFiles: string[];
+  untrackedFiles: string[];
+  strayScratchFiles: string[];
+  summaryText: string;
+}
+
+const STRAY_SCRATCH_RE =
+  /(?:^\.scratch\/|(^|\/)(?:verify|smoke|tmp_test|test_driver|mini\d+)\.(?:py|mjs|cjs|js|ts|cpp|c)$|\.(?:o|obj|out|pyc)$|(^|\/)a\.out$)/i;
+
+/**
+ * Inspect `git status --short` before final submission to catch leftover scratch test drivers,
+ * compiled binaries, or unintended untracked artifacts.
+ */
+export async function checkWorkspaceCleanliness(exec: ShellExecLike): Promise<WorkspaceCleanlinessReport> {
+  const res = normalizeExecResult(await exec('git status --short 2>/dev/null || true'));
+  const modifiedFiles: string[] = [];
+  const untrackedFiles: string[] = [];
+  const strayScratchFiles: string[] = [];
+
+  for (const raw of res.combined.split(/\r?\n/)) {
+    if (raw.length < 4) continue;
+    const code = raw.slice(0, 2);
+    const file = raw.slice(3).trim();
+    if (!file) continue;
+    if (code === '??') {
+      untrackedFiles.push(file);
+      if (STRAY_SCRATCH_RE.test(file)) strayScratchFiles.push(file);
+    } else {
+      modifiedFiles.push(file);
+    }
+  }
+
+  const clean = strayScratchFiles.length === 0;
+  const summaryText = clean
+    ? `Workspace clean: ${modifiedFiles.length} modified, ${untrackedFiles.length} untracked, 0 stray scratch files.`
+    : `Stray scratch files detected (${strayScratchFiles.join(', ')}); remove before finishing.`;
+  return { clean, modifiedFiles, untrackedFiles, strayScratchFiles, summaryText };
 }

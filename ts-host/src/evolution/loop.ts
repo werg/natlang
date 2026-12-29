@@ -640,6 +640,52 @@ export function collectDomainPackageExportSets(
   return { kernelExports, pkgExportsById, allDomainExports };
 }
 
+const NARROW_TASK_HARNESS_PROSE_RE =
+  /\b(?:read\s+[`'"]?BRIEF\.md[`'"]?\s*(?:\+|and)\s*[`'"]?corpus\/index\.json[`'"]?|read\s+[`'"]?problem\.md[`'"]?\s*,|Plot\s+pre-computed\s+histogram\s+data|For\s+summing\s+one\s+signed\s+integer\s+per\s+line|Python\s+stdout\s+buffering\s+with\s+tee|write\s+the\s+file\s+FIRST,\s+then\s+verify|immediately\s+write\s+the\s+file\s+with\s+the\s+required\s+function)/i;
+
+const MAX_GRADUATED_PROSE_BULLET_CHARS = 360;
+const MAX_GRADUATED_BULLETS_PER_SKILL = 6;
+
+/**
+ * Stricter graduation gate applied to newly graduated `SKILL.md` bullets (used by both
+ * `consolidateDomainWorkspace` and `evolve promote`). Rejects narrow single-task harness prose
+ * recipes and overly verbose prose bullets (>360 chars) that do not reference an exported helper
+ * function — pushing recurring deterministic mechanics into crisp `.ts` helpers instead of prose bloat.
+ */
+export function checkSkillGraduationPolicy(
+  text: string,
+  exportedHelpers?: ReadonlySet<string>,
+): { ok: true } | { ok: false; reason: string } {
+  const base = checkLessonGraduationHygiene(text, exportedHelpers);
+  if (!base.ok) return base;
+  const trimmed = text.trim();
+  if (NARROW_TASK_HARNESS_PROSE_RE.test(trimmed)) {
+    return {
+      ok: false,
+      reason: 'contains narrow single-task harness filename recipe or micro-task prose; encode reusable mechanics as a crisp .ts helper instead of graduating to SKILL.md',
+    };
+  }
+  const bodyWithoutPrefix = trimmed.replace(/^-\s*\*\*\[[^\]]+\]\*\*\s*/, '').trim();
+  if (bodyWithoutPrefix.length > MAX_GRADUATED_PROSE_BULLET_CHARS) {
+    let referencesExportedHelper = false;
+    if (exportedHelpers && exportedHelpers.size > 0) {
+      for (const h of exportedHelpers) {
+        if (h.length >= 4 && bodyWithoutPrefix.includes(h)) {
+          referencesExportedHelper = true;
+          break;
+        }
+      }
+    }
+    if (!referencesExportedHelper) {
+      return {
+        ok: false,
+        reason: `graduated prose bullet is ${bodyWithoutPrefix.length} chars (>${MAX_GRADUATED_PROSE_BULLET_CHARS}) and references zero exported package helpers; extract deterministic mechanics into a crisp .ts helper instead`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
 /**
  * Hygiene gate for graduating a KB lesson into a durable `SKILL.md` playbook.
  * Rejects raw task solution code, hardcoded task-specific paths, and calls to camelCase helper
@@ -2287,7 +2333,7 @@ export function consolidateDomainWorkspace(
         if (minDistinctSourceGroups > 0 && distinctSourceGroups.size < minDistinctSourceGroups) return false;
         const pkgId = e.scope.startsWith('pkg:') ? e.scope.slice('pkg:'.length) : undefined;
         const allowedExports = (pkgId && pkgExportsById.get(pkgId)) || allDomainExports;
-        return checkLessonGraduationHygiene(e.text, allowedExports).ok;
+        return checkSkillGraduationPolicy(e.text, allowedExports).ok;
       })
       .sort((a, b) => b.observedLift * Math.log2(b.uses + 1) - a.observedLift * Math.log2(a.uses + 1))
       .slice(0, 6);
@@ -2327,12 +2373,21 @@ export function consolidateDomainWorkspace(
       const acceptedItems: ProjectKbEntry[] = [];
       const acceptedAdditions: string[] = [];
       let totalChars = header.length;
+      const existingGraduatedCount = hasGraduatedHeader
+        ? existingSkill
+            .slice(existingSkill.indexOf('## Graduated Experience'))
+            .split(/\r?\n/)
+            .filter((line) => line.trim().startsWith('- ')).length
+        : 0;
+      let graduatedCount = existingGraduatedCount;
       for (const e of bucket.items) {
+        if (graduatedCount >= MAX_GRADUATED_BULLETS_PER_SKILL) break;
         const block = `\n<!-- kb:${e.recordId} -->\n- **[${e.scope} | lift=${e.observedLift.toFixed(2)}]** ${e.text}\n`;
         if (totalChars + block.length > MAX_SKILL_CHARS) continue;
         acceptedItems.push(e);
         acceptedAdditions.push(block);
         totalChars += block.length;
+        graduatedCount += 1;
       }
       if (!acceptedItems.length) continue;
       mkdirSync(dirname(skillPath), { recursive: true });

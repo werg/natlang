@@ -269,6 +269,41 @@ function formatFindingLine(item: ChunkMapResult): string {
 }
 
 /**
+ * Deterministically deduplicate and budget-cap extracted evidence strings before synthesis or
+ * console logging so long-context aggregation never bloats chat history with repeated lines.
+ */
+export function compactEvidenceLines(
+  lines: readonly string[],
+  options: { maxChars?: number; maxLines?: number } = {},
+): { text: string; keptCount: number; droppedCount: number; truncated: boolean } {
+  const maxChars = Math.max(256, Math.floor(options.maxChars ?? 6_000));
+  const maxLines = Math.max(1, Math.floor(options.maxLines ?? 120));
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  let charTotal = 0;
+  let truncated = false;
+
+  for (const raw of lines) {
+    const clean = String(raw ?? '').trim();
+    if (!clean) continue;
+    const normKey = clean.toLowerCase().replace(/\s+/g, ' ');
+    if (seen.has(normKey)) continue;
+    seen.add(normKey);
+    if (kept.length >= maxLines || charTotal + clean.length + 1 > maxChars) {
+      truncated = true;
+      break;
+    }
+    kept.push(clean);
+    charTotal += clean.length + 1;
+  }
+  const droppedCount = Math.max(0, lines.filter((l) => String(l ?? '').trim().length > 0).length - kept.length);
+  const text = truncated
+    ? `${kept.join('\n')}\n... [${droppedCount} additional/duplicate line(s) omitted]`
+    : kept.join('\n');
+  return { text, keptCount: kept.length, droppedCount, truncated };
+}
+
+/**
  * Reduce non-empty mapped chunk findings hierarchically via `askBatch` + `compressOutput`
  * so large multi-chunk extractions synthesize cleanly without context rot.
  */

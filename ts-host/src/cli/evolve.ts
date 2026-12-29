@@ -10,6 +10,7 @@ import { checkDomainAndPackages } from '../compiler/project.js';
 import {
   candidatesTieOnRank,
   checkLessonGraduationHygiene,
+  checkSkillGraduationPolicy,
   collectDomainPackageExportSets,
   consolidateDomainWorkspace,
   createNatlangDomainArchitect,
@@ -37,6 +38,10 @@ import {
   syncProjectKbEmbeddings,
   type ProjectKbEntry,
 } from '../memory/project-kb.js';
+import {
+  mergeArenaLattices,
+  type ArenaLatticeMergeReport,
+} from '../memory/lattice-sidecar-client.js';
 import { openUnifiedMemory } from '../memory/unified-store.js';
 import {
   discoverDomainPackages,
@@ -927,6 +932,12 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const exclusionsFile = takeFlag(args, '--exclusions');
     const maxUnusedStr = takeFlag(args, '--max-unused-per-scope');
     const maxUnusedPerScope = maxUnusedStr !== undefined ? Math.max(1, Math.floor(Number(maxUnusedStr))) : DEFAULT_MAX_UNUSED_PER_SCOPE;
+    const extraArenaDirs: string[] = [];
+    while (true) {
+      const extra = takeFlag(args, '--extra-arena');
+      if (!extra) break;
+      extraArenaDirs.push(resolve(extra));
+    }
     const positionals = args.filter((a) => !a.startsWith('-'));
     const sourceArg = positionals[0];
     const targetArg = intoFlag ?? positionals[1];
@@ -1071,28 +1082,46 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             }
             const pkgMatch = /^packages\/([^/]+)\/SKILL\.md$/.exec(rel);
             const allowedExports = (pkgMatch && stagedPkgExports.get(pkgMatch[1]!)) || stagedAllExports;
-            // Enforce KB provenance (uses>=4 & observedLift>=0.25) on every newly graduated `kb:*` bullet
+            // Enforce KB provenance (uses>=4, observedLift>=0.25, distinctTasks>=3, distinctSourceGroups>=2)
+            // and stricter anti-narrow-prose graduation policy on every newly graduated `kb:*` bullet
             // (pre-existing target bullets already committed on the target domain are grandfathered so legacy
             // graduations do not permanently block future promotions), plus check all non-fenced prose.
             const gradIdx = skillText.indexOf('## Graduated Experience');
             if (gradIdx >= 0) {
               const gradSection = skillText.slice(gradIdx);
-              for (const m of gradSection.matchAll(/<!--\s*kb:([A-Za-z0-9_:-]+)\s*-->/g)) {
-                const kbId = m[1]!;
-                if (existingTargetKbIds.has(kbId)) continue;
-                const rec = kbRecordsById.get(kbId);
-                if (!rec || rec.uses < 4 || rec.observedLift < 0.25) {
-                  skillHygieneErrors.push(
-                    `${rel}: graduated SKILL.md bullet "${kbId}" lacks required KB provenance (requires uses >= 4 and observedLift >= 0.25; found ${
-                      rec ? `uses=${rec.uses}, observedLift=${rec.observedLift.toFixed(2)}` : 'record not found'
-                    })`,
-                  );
+              const gradLines = gradSection.split(/\r?\n/);
+              let activeKbId: string | undefined;
+              for (const rawLine of gradLines) {
+                const kbMarker = /<!--\s*kb:([A-Za-z0-9_:-]+)\s*-->/.exec(rawLine);
+                if (kbMarker) {
+                  activeKbId = kbMarker[1]!;
+                  if (existingTargetKbIds.has(activeKbId)) continue;
+                  const rec = kbRecordsById.get(activeKbId);
+                  const distinctTasks = rec ? new Set(rec.taskIds.filter(Boolean)).size : 0;
+                  const distinctGroups = rec ? new Set(rec.sourceGroups.filter(Boolean)).size : 0;
+                  if (
+                    !rec ||
+                    rec.uses < 4 ||
+                    rec.observedLift < 0.25 ||
+                    distinctTasks < 3 ||
+                    distinctGroups < 2
+                  ) {
+                    skillHygieneErrors.push(
+                      `${rel}: graduated SKILL.md bullet "${activeKbId}" lacks required KB provenance (requires uses >= 4, observedLift >= 0.25, distinctTasks >= 3, distinctSourceGroups >= 2; found ${
+                        rec
+                          ? `uses=${rec.uses}, observedLift=${rec.observedLift.toFixed(2)}, tasks=${distinctTasks}, groups=${distinctGroups}`
+                          : 'record not found'
+                      })`,
+                    );
+                  }
+                  continue;
                 }
-              }
-              for (const line of gradSection.split(/\r?\n/)) {
-                const bullet = line.trim();
+                const bullet = rawLine.trim();
                 if (!bullet.startsWith('- ')) continue;
-                const checkBullet = checkLessonGraduationHygiene(bullet, allowedExports);
+                const isLegacyGrandfathered = Boolean(activeKbId && existingTargetKbIds.has(activeKbId));
+                const checkBullet = isLegacyGrandfathered
+                  ? checkLessonGraduationHygiene(bullet, allowedExports)
+                  : checkSkillGraduationPolicy(bullet, allowedExports);
                 if (!checkBullet.ok) {
                   skillHygieneErrors.push(`${rel}: ${checkBullet.reason}`);
                 }
@@ -1169,12 +1198,66 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       skipped: true,
       ...(codeRejectedReason ? { reason: `code promotion rejected: ${codeRejectedReason}` } : {}),
     };
+    let latticeMerge: ArenaLatticeMergeReport = {
+      skipped: true,
+      reason: codeRejectedReason ? `code promotion rejected: ${codeRejectedReason}` : 'not run',
+    };
+    const packageLatticeMerged: Record<string, ArenaLatticeMergeReport> = {};
     if (!codeRejectedReason) {
+      // Merge arena DifferentiableLatticeMemory state(s) into target via VCycleLatticeMerger BEFORE
+      // mutating target store.json so cold-start hydration merges distinct target and source lattices.
+      const allArenaSources = [sourceRoot, ...extraArenaDirs];
+      latticeMerge = await mergeArenaLattices({
+        targetRoot,
+        sourceRoots: allArenaSources,
+        excludeTasks: [...excludedIds],
+        excludeSourceGroups: [...excludedIds],
+        mergeMode: 'vcycle',
+        persist: true,
+      });
+      if (!latticeMerge.skipped) {
+        for (const srcPkg of discoverDomainPackages(sourceRoot)) {
+          const srcPkgKbPath = join(srcPkg.root, '.natlang', 'kb', 'store.json');
+          const dstPkgRoot = join(targetRoot, 'packages', srcPkg.id);
+          if (!existsSync(srcPkgKbPath) || !existsSync(dstPkgRoot)) continue;
+          const extraPkgSources = extraArenaDirs
+            .map((dir) => join(dir, 'packages', srcPkg.id))
+            .filter((dir) => existsSync(join(dir, '.natlang', 'kb', 'store.json')));
+          const pkgLatticeRes = await mergeArenaLattices({
+            targetRoot: dstPkgRoot,
+            sourceRoots: [srcPkg.root, ...extraPkgSources],
+            excludeTasks: [...excludedIds],
+            excludeSourceGroups: [...excludedIds],
+            mergeMode: 'vcycle',
+            persist: true,
+          });
+          if (!pkgLatticeRes.skipped) {
+            packageLatticeMerged[srcPkg.id] = pkgLatticeRes;
+          }
+        }
+      }
+
       mergedKb = dstMemory.mergeLessonsFrom(srcMemory.listLessons(), {
         excludeTasks: [...excludedIds],
         excludeSourceGroups: [...excludedIds],
         reason: `evolve:promote:${sourceRoot}`,
       });
+      for (const extraArena of extraArenaDirs) {
+        if (!existsSync(extraArena)) continue;
+        const extraMem = openUnifiedMemory(extraArena, { jitStore: false });
+        const extraRes = dstMemory.mergeLessonsFrom(extraMem.listLessons(), {
+          excludeTasks: [...excludedIds],
+          excludeSourceGroups: [...excludedIds],
+          reason: `evolve:promote:${extraArena}`,
+        });
+        mergedKb = {
+          ...extraRes,
+          added: mergedKb.added + extraRes.added,
+          updated: mergedKb.updated + extraRes.updated,
+          skippedExcluded: mergedKb.skippedExcluded + extraRes.skippedExcluded,
+          mirroredToJit: mergedKb.mirroredToJit + extraRes.mirroredToJit,
+        };
+      }
       const targetPackages = discoverDomainPackages(targetRoot);
       const validPackages = targetPackages.map((p) => p.id);
       const targetManifest = existsSync(join(targetRoot, 'natlang.json'))
@@ -1257,7 +1340,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       kbMerged: mergedKb,
       kbCompacted: compacted,
       embeddings,
+      latticeMerge,
       ...(Object.keys(packageKbMerged).length ? { packageKbMerged } : {}),
+      ...(Object.keys(packageLatticeMerged).length ? { packageLatticeMerged } : {}),
     };
     if (asJson) {
       output(JSON.stringify(report, null, 2), false);
@@ -1266,7 +1351,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     output(
       `Promoted into ${targetRoot}: ${codePromoted.length} codebase files` +
         (codeRejectedReason ? ` (code skipped: ${codeRejectedReason})` : '') +
-        `, KB +${mergedKb.added}/~${mergedKb.updated} -> ${compacted.afterCount} clean entries.`,
+        `, KB +${mergedKb.added}/~${mergedKb.updated} -> ${compacted.afterCount} clean entries` +
+        (!latticeMerge.skipped
+          ? `, Lattice V-Cycle merged (${latticeMerge.activeNodes} active nodes, err=${latticeMerge.vcycleDiagnostics.maxConservationError.toExponential(2)}).`
+          : '.'),
       false,
     );
     return 0;

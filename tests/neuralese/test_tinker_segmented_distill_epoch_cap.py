@@ -284,3 +284,89 @@ def test_segmented_distill_blocks_held_disambiguates_group_keys_and_saves_final_
     assert len(hist) == 2  # 2 segments * 2 epochs / 2 per step -> exhausts at step 3 < save_every(10)
     assert saved_states == ['seg-state-000002']
     assert hist[-1]['state_path'] == 'tinker://run/weights/seg-state-000002'
+
+
+def test_segmented_distill_gz_opsd_twins_max_turns_and_prefix_balance(tmp_path: Path):
+    import gzip
+
+    gz_path = tmp_path / 'opsd_twins.jsonl.gz'
+    rows = [
+        # Valid concise OPSD twin (with privileged hindsight tag that MUST be stripped)
+        {
+            'schema': 'natlang.opsd-evolve-twin/1',
+            'task_id': 'da_bird_001',
+            'source_group': 'sg_bird_1',
+            'split': 'train',
+            'answers_withheld': True,
+            'verified_retry_attempt_id': 'att_bird_1',
+            'student_turns': [{'verified': False, 'prompt': [{'role': 'user', 'content': 'BAD'}], 'target': {'role': 'assistant', 'content': 'BAD'}}],
+            'verified_retry_turns': [
+                {
+                    'verified': True,
+                    'prompt': [{'role': 'system', 'content': 'Solve\n<|natlang_privileged_hindsight|>SECRET HINT</|natlang_privileged_hindsight|>'}],
+                    'target': {'role': 'assistant', 'content': 'SELECT 1;'},
+                },
+                {
+                    'verified': True,
+                    'prompt': [{'role': 'user', 'content': 'Check'}],
+                    'target': {'role': 'assistant', 'content': 'Done'},
+                },
+            ],
+        },
+        # Held-out twin MUST be excluded fail-closed
+        {
+            'schema': 'natlang.opsd-evolve-twin/1',
+            'task_id': 'held_bird_999',
+            'source_group': 'sg_held',
+            'split': 'train',
+            'answers_withheld': True,
+            'verified_retry_attempt_id': 'att_held',
+            'verified_retry_turns': [
+                {'verified': True, 'prompt': [{'role': 'user', 'content': 'Held'}], 'target': {'role': 'assistant', 'content': 'Nope'}},
+            ],
+        },
+        # Bloated 20-turn twin MUST be filtered when max_episode_turns=16
+        {
+            'schema': 'natlang.opsd-evolve-twin/1',
+            'task_id': 'da_bird_bloated',
+            'source_group': 'sg_bloated',
+            'split': 'train',
+            'answers_withheld': True,
+            'verified_retry_attempt_id': 'att_bloated',
+            'verified_retry_turns': [
+                {'verified': True, 'prompt': [{'role': 'user', 'content': f'T{i}'}], 'target': {'role': 'assistant', 'content': f'A{i}'}}
+                for i in range(20)
+            ],
+        },
+        # answers_withheld=False twin MUST be rejected
+        {
+            'schema': 'natlang.opsd-evolve-twin/1',
+            'task_id': 'le_nda_unsafe',
+            'source_group': 'sg_unsafe',
+            'split': 'train',
+            'answers_withheld': False,
+            'verified_retry_attempt_id': 'att_unsafe',
+            'verified_retry_turns': [
+                {'verified': True, 'prompt': [{'role': 'user', 'content': 'X'}], 'target': {'role': 'assistant', 'content': 'Y'}},
+            ],
+        },
+    ]
+    with gzip.open(gz_path, 'wt', encoding='utf-8') as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + '\n')
+
+    segs = TSD.load_segments_from_jsonl(
+        [gz_path],
+        excluded=frozenset({'held_bird_999'}),
+        max_episode_turns=16,
+        target_prefixes=['da_bird', 'le_nda'],
+        max_segments_per_prefix=1,
+        seed=7,
+    )
+    assert len(segs) == 1
+    assert segs[0].workflow_id == 'da_bird_001'
+    assert segs[0].is_repair_turn is True
+    # Confirm privileged hindsight tag was stripped!
+    for m in segs[0].history_messages:
+        assert 'SECRET HINT' not in str(m.get('content') or '')
+

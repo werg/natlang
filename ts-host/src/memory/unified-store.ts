@@ -32,9 +32,11 @@ import {
   type ProjectKbEntry,
   type ProjectKbMergeOptions,
   type ProjectKbMergeResult,
+  type ProjectKbRetrieveAsyncResult,
   type ProjectKbRetrieveOptions,
   type ProjectKbStore,
 } from './project-kb.js';
+import type { LatticeKbConfig } from './lattice-sidecar-client.js';
 import {
   capabilityGraphPath,
   loadCapabilityGraph,
@@ -76,6 +78,8 @@ export type UnifiedMemoryOptions = {
   /** Optional pluggable policy settings for `whichScopes` / `worthRemembering`. */
   scopePolicyMode?: PluggableSetting;
   admissionPolicyMode?: PluggableSetting;
+  /** Optional Differentiable Lattice Memory KB sidecar config forwarded to `ProjectKbStore`. */
+  lattice?: LatticeKbConfig;
 };
 
 export type UnifiedCurateRequest = ProjectKbCurateRequest & {
@@ -257,7 +261,7 @@ export class UnifiedMemoryFacade {
 
   constructor(projectRoot: string, options: UnifiedMemoryOptions = {}) {
     this.root = resolve(projectRoot);
-    this.projectKb = openProjectKb(this.root);
+    this.projectKb = openProjectKb(this.root, options.lattice ? { lattice: options.lattice } : undefined);
     this.modelIdentity = options.modelIdentity?.trim() ?? '';
     this.whichScopesFn = createWhichScopesPolicy({ mode: options.scopePolicyMode });
     this.worthRememberingFn = createWorthRememberingPolicy({ mode: options.admissionPolicyMode });
@@ -320,6 +324,29 @@ export class UnifiedMemoryFacade {
         })
       : [];
     return { kbHits, jitRecords };
+  }
+
+  /**
+   * Async lattice-first / neural-second retrieval across Layer-1 `ProjectKbStore`
+   * (Differentiable Lattice Memory sidecar when active, else `/v1/embeddings` or hybrid fallback)
+   * paired with verified `DurableJitSupportStore` rules.
+   */
+  async retrieveAsync(
+    options: UnifiedRetrieveOptions,
+  ): Promise<UnifiedRetrieveResult & { kbResult: ProjectKbRetrieveAsyncResult }> {
+    const kbResult = await this.projectKb.retrieveAsync(options);
+    const jitRecords = this.jitStore
+      ? this.jitStore.loadVerified({
+          siteId: options.siteId?.trim() || '*',
+          ...(options.modelIdentity ?? this.modelIdentity
+            ? { modelIdentity: options.modelIdentity ?? this.modelIdentity }
+            : {}),
+          ...(options.excludeTasks?.length ? { excludeTaskIds: options.excludeTasks } : {}),
+          ...(options.excludeSourceGroups?.length ? { excludeSourceGroups: options.excludeSourceGroups } : {}),
+          limit: options.jitLimit ?? options.topK ?? 8,
+        })
+      : [];
+    return { kbHits: kbResult.hits, jitRecords, kbResult };
   }
 
   /**

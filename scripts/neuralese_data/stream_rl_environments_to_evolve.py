@@ -69,6 +69,7 @@ import allenai_rl_adapters as allenai  # noqa: E402
 import ingest_broad_domains as broad  # noqa: E402
 import ingest_evolve_tasks as evolve_ingest  # noqa: E402
 import v14_stream_adapters as v14  # noqa: E402
+import v23_stream_adapters as v23  # noqa: E402
 from natlang_neuralese.common.paths import resolve as resolve_logical_path  # noqa: E402
 
 DEFAULT_STREAM_ROOT = resolve_logical_path("data_nvme", "evolve-single-epoch-stream")
@@ -100,6 +101,44 @@ DEFAULT_QUOTAS: dict[str, int] = {
     "strict_multidoc": 15,
     "entity_matching": 20,
     "allenai_if_multi": 28,
+}
+V23_LARGE_QUOTAS: dict[str, int] = {
+    # Software Engineering (~550)
+    "repo_impact_triage": 20,
+    "real_repo_tracing": 10,
+    "terminal_lego": 0,
+    "openthoughts_pymethods2test": 70,
+    "openthoughts_nl2bash": 55,
+    "bigcodebench_nonhard": 45,
+    "dolci_instruct_code": 50,
+    "polyglot_js": 0,
+    "polyglot_cpp": 0,
+    "seta_harbor": 35,
+    "kodcode_v1": 150,
+    "prime_verifiable_code": 120,
+    # Data Analytics (~530)
+    "bird_sql_train": 115,
+    "dolci_think_math": 65,
+    "gretel_sql_exec": 150,
+    "finqa_train": 110,
+    "tatqa_train": 90,
+    # Legal & Scientific Evidence (~540)
+    "contractnli_train": 40,
+    "scifact_train": 0,
+    "cuad_audit": 110,
+    "lexglue_ecthr": 100,
+    "lexglue_unfair_tos": 80,
+    "lexglue_casehold": 60,
+    "healthver_train": 75,
+    "pubmedqa_train": 75,
+    # Knowledge Operations (~520)
+    "synth_long_context": 115,
+    "allenai_if_multi": 75,
+    "entity_matching": 45,
+    "deep_research": 20,
+    "strict_multidoc": 20,
+    "musique_multihop": 130,
+    "hotpotqa_multihop": 115,
 }
 DISALLOWED_BENCHMARK_SOURCES: frozenset[str] = frozenset({
     "oolong_val",
@@ -313,13 +352,33 @@ class ExclusionIndex:
                 self.scifact_dev_doc_ids.add(int(m_sf.group(1)))
 
         # Fail-closed domain exclusions.json & materialized software-engineering / multi-domain holdout pools.
-        dom_excl_path = REPO_ROOT / "domains" / "software-engineering" / ".natlang" / "exclusions.json"
-        if dom_excl_path.is_file():
-            dom_data = json.loads(dom_excl_path.read_text(encoding="utf-8"))
-            if not isinstance(dom_data, dict) or not isinstance(dom_data.get("excludedIds"), list):
-                raise ValueError(f"Corrupt domain exclusions JSON: {dom_excl_path}")
-            self.ids.update(str(x).strip() for x in dom_data["excludedIds"] if str(x or "").strip())
-            self.sources.append(str(dom_excl_path))
+        for dom_excl_path in (
+            REPO_ROOT / "domains" / "software-engineering" / ".natlang" / "exclusions.json",
+            REPO_ROOT / "domains" / "game-arenas" / ".natlang" / "exclusions.json",
+        ):
+            if dom_excl_path.is_file():
+                dom_data = json.loads(dom_excl_path.read_text(encoding="utf-8"))
+                if not isinstance(dom_data, dict) or not isinstance(dom_data.get("excludedIds"), list):
+                    raise ValueError(f"Corrupt domain exclusions JSON: {dom_excl_path}")
+                self.ids.update(str(x).strip() for x in dom_data["excludedIds"] if str(x or "").strip())
+                self.sources.append(str(dom_excl_path))
+
+        # Explicitly include held-v2 (alongside held-v3/v4/inv) fail-closed if present under data_nvme/lfm3-rl-dgx-20261029/ops.
+        try:
+            ops_root = resolve_logical_path("data_nvme", "lfm3-rl-dgx-20261029", "ops")
+            for hv2_file in (ops_root / "held-v2" / "exclusion-ids.json", ops_root / "held-v2" / "manifest.json"):
+                if hv2_file.is_file():
+                    raw_hv2 = json.loads(hv2_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_hv2, list):
+                        self.ids.update(str(x).strip() for x in raw_hv2 if str(x or "").strip())
+                    elif isinstance(raw_hv2, dict):
+                        for k in ("excluded_ids", "exclusion_ids", "ids", "task_ids", "source_groups"):
+                            vals = raw_hv2.get(k)
+                            if isinstance(vals, list):
+                                self.ids.update(str(x).strip() for x in vals if str(x or "").strip())
+                    self.sources.append(str(hv2_file))
+        except Exception:
+            pass
 
         self._load_evolve_holdout_pools()
         self._load_benchmark_prompt_fingerprints()
@@ -341,9 +400,14 @@ class ExclusionIndex:
             *sorted((data_nvme / "evolve-terminal-lego-20261215").glob("batch*/tasks*.json")),
             *sorted((data_nvme / "evolve-terminal-lego-20261215").glob("online-rl-pool-*/tasks*.json")),
             data_nvme / "evolve-broad-domains-20261220" / "tasks_holdout.json",
+            data_nvme / "evolve-broad-domains-20261220" / "data-analytics" / "tasks_holdout.json",
+            data_nvme / "evolve-broad-domains-20261220" / "legal-evidence" / "tasks_holdout.json",
             data_nvme / "evolve-context-folding-20261220" / "tasks_holdout.json",
             data_nvme / "evolve-knowledge-ops-20261220" / "tasks_holdout_20.json",
             data_nvme / "evolve-knowledge-ops-20261220" / "tasks_all.json",
+            REPO_ROOT / "domains" / "game-arenas" / "tasks" / "holdout.json",
+            REPO_ROOT / "domains" / "game-arenas" / "tasks" / "generalization_holdout.json",
+            REPO_ROOT / "domains" / "game-arenas" / "tasks" / "sanity.json",
         ]
         seen_files: set[Path] = set()
         for tf in holdout_globs:
@@ -1148,6 +1212,7 @@ def _write_shared_verifiers(verifiers_dir: Path) -> dict[str, Path]:
         out[key] = p
     out.update(allenai.write_allenai_verifiers(verifiers_dir))
     out.update(v14.write_v14_verifiers(verifiers_dir))
+    out.update(v23.write_v23_verifiers(verifiers_dir))
     return out
 
 
@@ -3258,7 +3323,11 @@ def run_preflight_sample(
         # Keep distinct subfamilies like openthoughts_rl:nl2bash vs openthoughts_rl:pymethods2test separate!
         fam_bucket = (
             ":".join(parts[:2])
-            if parts[0] in ("openthoughts_rl", "real_repo", "deep_research", "dolci_rl", "polyglot_js", "polyglot_cpp", "synth_long_context")
+            if parts[0] in (
+                "openthoughts_rl", "real_repo", "deep_research", "dolci_rl",
+                "polyglot_js", "polyglot_cpp", "synth_long_context",
+                "prime_code", "lexglue", "tatqa", "musique_multihop", "hotpotqa_multihop",
+            )
             else parts[0]
         )
         by_family[fam_bucket].append(t)
@@ -3335,6 +3404,7 @@ def materialize_next_batch(
     prior_pool_paths: list[Path] | None = None,
     preflight_per_family: int = 1,
     terminal_lego_min_difficulty: str = "medium",
+    game_arenas_mutated_count: int = 0,
 ) -> dict[str, Any]:
     stream_root = stream_root.resolve()
     stream_root.mkdir(parents=True, exist_ok=True)
@@ -3658,6 +3728,243 @@ def materialize_next_batch(
         source_stats["synth_long_context"] = st
         print(f"[stream] synth_long_context: {len(t)} tasks ({st.get('by_scenario', {})})", flush=True)
 
+        # 19. Wave 8 (v23) — camel-ai/seta-env-harbor (2026 Harbor Linux/CLI tasks, Docker gold+cold verified!)
+        t, l, st = v23.stream_seta_harbor(
+            quota=q.get("seta_harbor", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            excl=excl,
+            seen=seen,
+            docker_image=docker_image,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["seta_harbor"] = st
+        print(f"[stream] seta_harbor: {len(t)} tasks", flush=True)
+
+        # 20. Wave 8 (v23) — KodCode/KodCode-V1 (hard/medium Python pytest suites, sim<0.60, Docker gold+cold verified!)
+        t, l, st = v23.stream_kodcode_v1(
+            quota=q.get("kodcode_v1", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            excl=excl,
+            seen=seen,
+            docker_image=docker_image,
+            rng=rng,
+            hf_tmp=hf_tmp,
+            shard_idx=max(0, next_seq - 8),
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["kodcode_v1"] = st
+        print(f"[stream] kodcode_v1: {len(t)} tasks ({st.get('by_subset', {})})", flush=True)
+
+        # 21. Wave 8 (v23) — PrimeIntellect/verifiable-coding-problems (Python + JS + C++17 stdin/stdout, Docker verified!)
+        t, l, st = v23.stream_prime_verifiable_code(
+            quota=q.get("prime_verifiable_code", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_stdin_py=verifiers["stdin_code"],
+            excl=excl,
+            seen=seen,
+            docker_image=docker_image,
+            rng=rng,
+            hf_tmp=hf_tmp,
+            shard_indices=(max(0, next_seq - 8) % 20, (max(0, next_seq - 8) + 1) % 20),
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["prime_verifiable_code"] = st
+        print(f"[stream] prime_verifiable_code: {len(t)} tasks ({st.get('by_lang', {})})", flush=True)
+
+        # 22. Wave 8 (v23) — gretelai/synthetic_text_to_sql (100+ domains, live SQLite DB built & gold SQL verified!)
+        t, l, st = v23.stream_gretel_sql_exec(
+            quota=q.get("gretel_sql_exec", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_bird_py=verifiers["bird_sql"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["gretel_sql_exec"] = st
+        print(f"[stream] gretel_sql_exec: {len(t)} tasks ({st.get('distinct_domains', 0)} domains)", flush=True)
+
+        # 23. Wave 8 (v23) — bevaya/FinQA (SEC filing table + narrative numerical analytics)
+        t, l, st = v23.stream_finqa_train(
+            quota=q.get("finqa_train", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_finqa_py=verifiers["finqa"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["finqa_train"] = st
+        print(f"[stream] finqa_train: {len(t)} tasks", flush=True)
+
+        # 24. Wave 8 (v23) — next-tat/TAT-QA (hybrid financial table + text arithmetic/count/span)
+        t, l, st = v23.stream_tatqa_train(
+            quota=q.get("tatqa_train", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_tatqa_py=verifiers["tatqa"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["tatqa_train"] = st
+        print(f"[stream] tatqa_train: {len(t)} tasks ({st.get('by_type', {})})", flush=True)
+
+        # 25. Wave 8 (v23) — theatticusproject/cuad (commercial SEC contract multi-clause audit with verbatim citations)
+        t, l, st = v23.stream_cuad_audit(
+            quota=q.get("cuad_audit", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_cuad_py=verifiers["cuad_audit"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["cuad_audit"] = st
+        print(f"[stream] cuad_audit: {len(t)} tasks", flush=True)
+
+        # 26. Wave 8 (v23) — coastalcph/lex_glue (ecthr_a, unfair_tos, case_hold)
+        t, l, st = v23.stream_lexglue_ecthr(
+            quota=q.get("lexglue_ecthr", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_multilabel_py=verifiers["multilabel_json"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["lexglue_ecthr"] = st
+        print(f"[stream] lexglue_ecthr: {len(t)} tasks", flush=True)
+
+        t, l, st = v23.stream_lexglue_unfair_tos(
+            quota=q.get("lexglue_unfair_tos", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_tos_py=verifiers["unfair_tos"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["lexglue_unfair_tos"] = st
+        print(f"[stream] lexglue_unfair_tos: {len(t)} tasks", flush=True)
+
+        t, l, st = v23.stream_lexglue_casehold(
+            quota=q.get("lexglue_casehold", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_casehold_py=verifiers["casehold"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["lexglue_casehold"] = st
+        print(f"[stream] lexglue_casehold: {len(t)} tasks", flush=True)
+
+        # 27. Wave 8 (v23) — jpd459/healthver_resplit & qiaojin/PubMedQA (biomedical/clinical evidence packets)
+        t, l, st = v23.stream_healthver_train(
+            quota=q.get("healthver_train", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_claim_py=verifiers["claim_packet"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["healthver_train"] = st
+        print(f"[stream] healthver_train: {len(t)} tasks", flush=True)
+
+        t, l, st = v23.stream_pubmedqa_train(
+            quota=q.get("pubmedqa_train", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_claim_py=verifiers["claim_packet"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["pubmedqa_train"] = st
+        print(f"[stream] pubmedqa_train: {len(t)} tasks", flush=True)
+
+        # 28. Wave 8 (v23) — bdsaglam/musique & hotpotqa/hotpot_qa (multi-hop multi-doc QA + citations)
+        t, l, st = v23.stream_musique_multihop(
+            quota=q.get("musique_multihop", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_mh_py=verifiers["multihop_citations"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["musique_multihop"] = st
+        print(f"[stream] musique_multihop: {len(t)} tasks ({st.get('by_hop', {})})", flush=True)
+
+        t, l, st = v23.stream_hotpotqa_multihop(
+            quota=q.get("hotpotqa_multihop", 0),
+            ws_root=ws_root,
+            oracle_dir=oracle_dir,
+            verify_mh_py=verifiers["multihop_citations"],
+            excl=excl,
+            seen=seen,
+            rng=rng,
+            hf_tmp=hf_tmp,
+            shard_idx=max(0, next_seq - 8),
+        )
+        all_tasks.extend(t)
+        all_ledger.extend(l)
+        source_stats["hotpotqa_multihop"] = st
+        print(f"[stream] hotpotqa_multihop: {len(t)} tasks ({st.get('by_type', {})})", flush=True)
+
+        # 29. Bonus: Procedural mutated game-arenas across all 20 engine families (saved under by_domain/game-arenas/tasks.json)
+        if game_arenas_mutated_count > 0:
+            ga_tasks, ga_ledger, ga_st = v23.stream_game_arenas_mutated(
+                count=game_arenas_mutated_count,
+                out_dir=batch_dir / "by_domain" / "game-arenas",
+                seed=seed + next_seq * 9973,
+                excl=excl,
+                seen=seen,
+            )
+            all_ledger.extend(ga_ledger)
+            source_stats["game_arenas_mutated"] = ga_st
+            print(f"[stream] game_arenas_mutated: {len(ga_tasks)} worlds ({ga_st.get('distinct_families', 0)} families)", flush=True)
+
     # Final hard invariants before writing & advancing ledger!
     seen_in_batch: set[str] = set()
     for task in all_tasks:
@@ -3763,10 +4070,12 @@ def main() -> int:
     ap.add_argument("--no-seed-prior-pools", action="store_true")
     ap.add_argument("--preflight-per-family", type=int, default=1)
     ap.add_argument("--terminal-lego-min-difficulty", choices=["easy", "medium", "hard"], default="medium")
+    ap.add_argument("--preset", choices=["default", "v23-large"], default="default", help="Quota preset (default or v23-large ~2,100 tasks)")
+    ap.add_argument("--game-arenas-mutated", type=int, default=0, help="Optional bonus mutated game-arenas worlds written to by_domain/game-arenas/tasks.json")
     ap.add_argument("--quota", action="append", default=[], help="Override source quota as source=N (repeatable)")
     args = ap.parse_args()
 
-    quota_overrides: dict[str, int] = {}
+    quota_overrides: dict[str, int] = dict(V23_LARGE_QUOTAS) if args.preset == "v23-large" else {}
     for item in args.quota:
         if "=" not in item:
             raise SystemExit(f"Invalid --quota {item!r}; expected source=N")
@@ -3782,6 +4091,7 @@ def main() -> int:
         seed_prior_pools=not args.no_seed_prior_pools,
         preflight_per_family=args.preflight_per_family,
         terminal_lego_min_difficulty=args.terminal_lego_min_difficulty,
+        game_arenas_mutated_count=args.game_arenas_mutated,
     )
     print(
         json.dumps(

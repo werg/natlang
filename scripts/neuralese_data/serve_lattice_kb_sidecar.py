@@ -1,0 +1,1840 @@
+#!/usr/bin/env python3
+"""Live Differentiable Lattice Memory KB Sidecar for NatLang (`ts-host`).
+
+Provides a fast, bounded-RAM CPU HTTP+JSON sidecar backed by our real
+``werg/lattice-memory`` library (``DifferentiableLatticeMemory`` +
+``VCycleLatticeMerger``) so even Tinker-backed ``natlang evolve`` runs and
+pulse evals store, retrieve, persist, and multi-arena-merge domain KB memory
+through a genuine differentiable dyadic lattice.
+
+Endpoints:
+  GET  /health         — liveness, RSS MB, loaded banks, active nodes, kb_hit_rate
+  POST /v1/kb/write    — write/upsert/replace KB entries into a domain's lattice
+  POST /v1/kb/query    — query a domain's lattice with pre-top-k hygiene + telemetry
+  POST /v1/kb/merge    — merge 1+ arena lattices into target via VCycleLatticeMerger
+  GET  /v1/kb/stats    — global or per-namespace lattice telemetry & byte accounting
+  POST /v1/kb/stats    — same as GET /v1/kb/stats with JSON body
+  POST /v1/kb/save     — atomically persist `<domain>/.natlang/kb/lattice_state.pt`
+  POST /v1/kb/load     — load `<domain>/.natlang/kb/lattice_state.pt` or hydrate `store.json`
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import resource
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import torch
+import torch.nn.functional as F
+from lattice_memory import (
+    DifferentiableLatticeMemory,
+    DistributionalLatticeRouter,
+    LatticeConfig,
+    LatticeState,
+    MergeDiagnostics,
+    VCycleLatticeMerger,
+    from_lattice_memory_state,
+    merge_mass_weighted,
+    to_lattice_memory_state,
+)
+
+SIDECAR_VERSION = "1.0.0"
+LATTICE_STATE_SCHEMA = "natlang.lattice-kb-state/1"
+LATTICE_STATE_RELATIVE_PATH = Path(".natlang") / "kb" / "lattice_state.pt"
+STORE_JSON_RELATIVE_PATH = Path(".natlang") / "kb" / "store.json"
+DEFAULT_BROAD_SCOPE_MIN_SIMILARITY = 0.14
+DEFAULT_ROUTER_SEED = 1337
+DEFAULT_MERGER_SEED = 2026
+DEFAULT_EMBEDDER_SEED = 4242
+
+_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "their",
+        "then",
+        "this",
+        "to",
+        "was",
+        "were",
+        "will",
+        "with",
+    }
+)
+
+_STEM_RULES: tuple[tuple[str, str, int], ...] = (
+    ("ational", "ate", 3),
+    ("tional", "tion", 3),
+    ("ization", "ize", 3),
+    ("iveness", "ive", 3),
+    ("fulness", "ful", 3),
+    ("ousness", "ous", 3),
+    ("ities", "y", 3),
+    ("ments", "", 4),
+    ("ment", "", 4),
+    ("ness", "", 4),
+    ("able", "", 4),
+    ("ible", "", 4),
+    ("ings", "", 4),
+    ("ing", "", 3),
+    ("ies", "y", 3),
+    ("ied", "y", 3),
+    ("ed", "", 3),
+    ("es", "", 3),
+    ("ly", "", 3),
+    ("s", "", 4),
+)
+
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9_./:-]+")
+_CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
+_EXPERIENCE_SCOPE_RE = re.compile(r"^(?:natlang:global|(?:domain|pkg|group|repo|fn):[^\s\0]+)$")
+
+
+def _rss_mb() -> float:
+    """Return current resident set size in MiB on Linux (fallback to ru_maxrss)."""
+    try:
+        with open("/proc/self/statm", "r", encoding="utf-8") as f:
+            parts = f.read().strip().split()
+            if len(parts) >= 2:
+                pages = int(parts[1])
+                page_size = os.sysconf("SC_PAGE_SIZE")
+                return round((pages * page_size) / (1024.0 * 1024.0), 2)
+    except Exception:
+        pass
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return round(float(usage.ru_maxrss) / 1024.0, 2)
+
+
+def _stem_word(word: str) -> str:
+    w = word.lower()
+    if len(w) <= 3:
+        return w
+    for suffix, repl, min_stem in _STEM_RULES:
+        if w.endswith(suffix) and len(w) - len(suffix) >= min_stem:
+            return w[: -len(suffix)] + repl
+    return w
+
+
+def _tokenize_for_idf(text: str) -> list[str]:
+    """Tokenize text into stemmed content tokens (matching ts-host project-kb semantics)."""
+    out: list[str] = []
+    for raw in _TOKEN_RE.findall(text or ""):
+        split_camel = _CAMEL_RE.sub(r"\1 \2", raw)
+        for part in re.split(r"[^a-zA-Z0-9]+", split_camel):
+            tok = part.lower().strip()
+            if len(tok) < 2 or tok in _STOPWORDS:
+                continue
+            out.append(_stem_word(tok))
+    return out
+
+
+def _is_valid_scope(scope: Any) -> bool:
+    return isinstance(scope, str) and bool(_EXPERIENCE_SCOPE_RE.match(scope))
+
+
+def _is_broad_scope(scope: str) -> bool:
+    return scope == "natlang:global" or scope.startswith("domain:") or scope.startswith("pkg:")
+
+
+def _entry_matches_mounted_context(
+    scope: str,
+    *,
+    domain: str | None = None,
+    active_packages: Sequence[str] | None = None,
+) -> bool:
+    if scope.startswith("domain:"):
+        if not domain:
+            return True
+        target = scope[len("domain:") :].strip().lower()
+        return target == domain.strip().lower()
+    if scope.startswith("pkg:"):
+        if active_packages is None:
+            return True
+        pkg_set = {str(p).strip().lower() for p in active_packages if str(p).strip()}
+        target = scope[len("pkg:") :].strip().lower()
+        return target in pkg_set
+    return True
+
+
+def _normalize_namespace(raw: str | None, domain_root: str | None = None) -> str:
+    candidate = (raw or domain_root or "default").strip()
+    if not candidate:
+        return "default"
+    if candidate.startswith("/") or candidate.startswith("./") or candidate.startswith("../"):
+        return str(Path(candidate).resolve())
+    return candidate
+
+
+def _resolve_domain_root(namespace: str, domain_root: str | None = None) -> Path | None:
+    if domain_root and str(domain_root).strip():
+        return Path(str(domain_root).strip()).resolve()
+    if namespace.startswith("/"):
+        return Path(namespace).resolve()
+    return None
+
+
+def _default_state_path(domain_root: Path | None) -> Path | None:
+    if domain_root is None:
+        return None
+    return domain_root / LATTICE_STATE_RELATIVE_PATH
+
+
+def _default_store_json_path(domain_root: Path | None) -> Path | None:
+    if domain_root is None:
+        return None
+    return domain_root / STORE_JSON_RELATIVE_PATH
+
+
+def _compute_entries_digest(entries: Sequence[Mapping[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for e in sorted(entries, key=lambda x: str(x.get("recordId", ""))):
+        h.update(str(e.get("recordId", "")).encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(e.get("scope", "")).encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(e.get("text", "")).encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(e.get("updatedAt", "")).encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()[:24]
+
+
+def _normalize_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    scope = str(raw.get("scope", "")).strip()
+    text = str(raw.get("text", "")).strip()
+    if not _is_valid_scope(scope) or not text:
+        return None
+    kind = str(raw.get("kind", "repair")).strip()
+    if kind not in ("success", "repair", "doc", "guidance"):
+        kind = "repair"
+    record_id = str(raw.get("recordId") or raw.get("record_id") or "").strip()
+    if not record_id:
+        digest = hashlib.sha256(f"{scope}\0{kind}\0{text.lower()}".encode("utf-8")).hexdigest()[:12]
+        record_id = f"kb_{digest}"
+    task_ids = list(
+        dict.fromkeys(
+            str(x).strip()
+            for x in (raw.get("taskIds") or raw.get("task_ids") or [])
+            if str(x).strip()
+        )
+    )
+    source_groups = list(
+        dict.fromkeys(
+            str(x).strip()
+            for x in (raw.get("sourceGroups") or raw.get("source_groups") or [])
+            if str(x).strip()
+        )
+    )
+    try:
+        weight = float(raw.get("weight", 1.0))
+        if not math.isfinite(weight) or weight <= 0.0:
+            weight = 1.0
+    except (TypeError, ValueError):
+        weight = 1.0
+    try:
+        uses = max(0, int(raw.get("uses", 0)))
+    except (TypeError, ValueError):
+        uses = 0
+    try:
+        observed_lift = float(raw.get("observedLift", raw.get("observed_lift", 0.0)))
+        if not math.isfinite(observed_lift):
+            observed_lift = 0.0
+    except (TypeError, ValueError):
+        observed_lift = 0.0
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    created_at = str(raw.get("createdAt") or raw.get("created_at") or now_iso)
+    updated_at = str(raw.get("updatedAt") or raw.get("updated_at") or now_iso)
+    entry: dict[str, Any] = {
+        "recordId": record_id,
+        "scope": scope,
+        "kind": kind,
+        "text": text,
+        "taskIds": task_ids,
+        "sourceGroups": source_groups,
+        "weight": weight,
+        "uses": uses,
+        "observedLift": observed_lift,
+        "createdAt": created_at,
+        "updatedAt": updated_at,
+    }
+    emb = raw.get("embedding")
+    if isinstance(emb, list) and len(emb) >= 8 and all(isinstance(v, (int, float)) and math.isfinite(v) for v in emb):
+        entry["embedding"] = [float(v) for v in emb]
+    return entry
+
+
+class HashOrthogonalEmbedder:
+    """Fast (<0.5 ms), deterministic CPU text embedder producing unit-L2 vectors.
+
+    Extracts stemmed unigrams, identifier subtokens, word bigrams, and technical
+    character 3-4grams, projects via signed feature hashing into ``vocab_buckets``
+    followed by a fixed QR-orthogonal projection into ``dim`` (Johnson-Lindenstrauss
+    inner-product preservation). Optionally projects external dense vectors if
+    supplied by callers or an OpenAI-compatible ``--embedding-url``.
+    """
+
+    def __init__(
+        self,
+        dim: int = 128,
+        *,
+        vocab_buckets: int = 2048,
+        seed: int = DEFAULT_EMBEDDER_SEED,
+        embedding_url: str | None = None,
+        embedding_model: str = "text-embedding-3-small",
+        embedding_api_key: str | None = None,
+        embedding_timeout_s: float = 5.0,
+    ) -> None:
+        self.dim = int(dim)
+        self.vocab_buckets = int(vocab_buckets)
+        self.seed = int(seed)
+        self.version = f"hash_orth_v1_d{self.dim}_b{self.vocab_buckets}_s{self.seed}"
+        self.embedding_url = embedding_url.strip() if embedding_url else None
+        self.embedding_model = embedding_model
+        self.embedding_api_key = embedding_api_key
+        self.embedding_timeout_s = float(embedding_timeout_s)
+
+        gen = torch.Generator(device="cpu").manual_seed(self.seed)
+        raw = torch.randn(self.vocab_buckets, self.dim, generator=gen, dtype=torch.float32)
+        q, _ = torch.linalg.qr(raw, mode="reduced")
+        self._proj: torch.Tensor = q.contiguous()  # (vocab_buckets, dim)
+        self._ext_proj_cache: dict[int, torch.Tensor] = {}
+        self._ext_lock = threading.Lock()
+
+    def _project_external(self, vec: torch.Tensor) -> torch.Tensor:
+        src_dim = int(vec.shape[-1])
+        if src_dim == self.dim:
+            return F.normalize(vec.to(torch.float32), dim=-1, eps=1e-8)
+        with self._ext_lock:
+            proj = self._ext_proj_cache.get(src_dim)
+            if proj is None:
+                gen = torch.Generator(device="cpu").manual_seed(self.seed ^ (src_dim * 2654435761 & 0xFFFFFFFF))
+                if src_dim >= self.dim:
+                    q, _ = torch.linalg.qr(torch.randn(src_dim, self.dim, generator=gen), mode="reduced")
+                    proj = q.contiguous()
+                else:
+                    q, _ = torch.linalg.qr(torch.randn(self.dim, src_dim, generator=gen), mode="reduced")
+                    proj = q.t().contiguous()
+                self._ext_proj_cache[src_dim] = proj
+        return F.normalize(vec.to(torch.float32) @ proj, dim=-1, eps=1e-8)
+
+    @staticmethod
+    def _hash_feature(feat: str, buckets: int) -> tuple[int, float]:
+        digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+        val = int.from_bytes(digest, "little")
+        bucket = val % buckets
+        sign = 1.0 if ((val >> 63) & 1) == 0 else -1.0
+        return bucket, sign
+
+    def _featurize_single(self, text: str) -> torch.Tensor:
+        counts: dict[str, float] = {}
+        raw_tokens = _TOKEN_RE.findall(text or "")
+        stems: list[str] = []
+        for raw in raw_tokens:
+            low = raw.lower()
+            if len(low) >= 2 and low not in _STOPWORDS:
+                counts[f"r:{low}"] = counts.get(f"r:{low}", 0.0) + 1.0
+            split_camel = _CAMEL_RE.sub(r"\1 \2", raw)
+            parts = [p.lower() for p in re.split(r"[^a-zA-Z0-9]+", split_camel) if p]
+            for part in parts:
+                if len(part) < 2 or part in _STOPWORDS:
+                    continue
+                st = _stem_word(part)
+                stems.append(st)
+                counts[f"w:{st}"] = counts.get(f"w:{st}", 0.0) + 1.0
+                if len(part) >= 4:
+                    padded = f"<{part[:18]}>"
+                    for i in range(len(padded) - 2):
+                        g3 = padded[i : i + 3]
+                        counts[f"c3:{g3}"] = counts.get(f"c3:{g3}", 0.0) + 0.35
+                    for i in range(len(padded) - 3):
+                        g4 = padded[i : i + 4]
+                        counts[f"c4:{g4}"] = counts.get(f"c4:{g4}", 0.0) + 0.45
+
+        for i in range(len(stems) - 1):
+            bg = f"b:{stems[i]}_{stems[i + 1]}"
+            counts[bg] = counts.get(bg, 0.0) + 0.75
+
+        bag = torch.zeros(self.vocab_buckets, dtype=torch.float32)
+        if not counts:
+            bag[0] = 1.0
+            return bag
+
+        buckets = self.vocab_buckets
+        for feat, w in counts.items():
+            idx, sign = self._hash_feature(feat, buckets)
+            tf = 1.0 + math.log(max(w, 1e-6)) if w > 1.0 else w
+            bag[idx] += sign * tf
+        return bag
+
+    def _try_remote_embed(self, texts: Sequence[str]) -> torch.Tensor | None:
+        if not self.embedding_url or not texts:
+            return None
+        url = self.embedding_url.rstrip("/")
+        if not url.endswith("/embeddings"):
+            url = f"{url}/embeddings" if url.endswith("/v1") else f"{url}/v1/embeddings"
+        payload = json.dumps({"model": self.embedding_model, "input": list(texts)}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.embedding_api_key:
+            headers["Authorization"] = f"Bearer {self.embedding_api_key}"
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.embedding_timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            rows = sorted(data.get("data", []), key=lambda item: int(item.get("index", 0)))
+            if len(rows) != len(texts):
+                return None
+            mat = torch.tensor([row["embedding"] for row in rows], dtype=torch.float32)
+            return self._project_external(mat)
+        except Exception:
+            return None
+
+    def embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        precomputed: Sequence[Sequence[float] | None] | None = None,
+    ) -> torch.Tensor:
+        if not texts:
+            return torch.empty((0, self.dim), dtype=torch.float32)
+        with torch.no_grad():
+            out = torch.empty((len(texts), self.dim), dtype=torch.float32)
+            missing_idx: list[int] = []
+            for i, text in enumerate(texts):
+                ext = precomputed[i] if (precomputed is not None and i < len(precomputed)) else None
+                if ext is not None and len(ext) >= 8:
+                    out[i] = self._project_external(torch.tensor(ext, dtype=torch.float32))
+                else:
+                    missing_idx.append(i)
+            if missing_idx:
+                missing_texts = [texts[i] for i in missing_idx]
+                remote = self._try_remote_embed(missing_texts)
+                if remote is not None:
+                    for j, idx in enumerate(missing_idx):
+                        out[idx] = remote[j]
+                else:
+                    bags = torch.stack([self._featurize_single(t) for t in missing_texts], dim=0)
+                    vecs = F.normalize(bags @ self._proj, dim=-1, eps=1e-8)
+                    for j, idx in enumerate(missing_idx):
+                        out[idx] = vecs[j]
+            return out
+
+    def embed_scope(self, scope: str) -> torch.Tensor:
+        return self.embed_texts([f"scope {scope}"])[0]
+
+
+def _entry_omega(entry: Mapping[str, Any]) -> float:
+    weight = float(entry.get("weight", 1.0))
+    uses = int(entry.get("uses", 0))
+    lift = float(entry.get("observedLift", 0.0))
+    if uses > 0:
+        lift_factor = max(0.2, 1.0 + lift * 4.0) if lift < 0.0 else max(0.5, 1.0 + lift * 0.5)
+    else:
+        lift_factor = 1.0
+    return float(min(8.0, max(0.1, weight * lift_factor)))
+
+
+def _build_idf_scores(
+    query: str,
+    eligible: Sequence[Mapping[str, Any]],
+    *,
+    token_cache: dict[str, frozenset[str]] | None = None,
+) -> list[float]:
+    q_tokens = _tokenize_for_idf(query)
+    if not q_tokens or not eligible:
+        return [0.0] * len(eligible)
+    doc_token_sets: list[frozenset[str]] = []
+    df: dict[str, int] = {}
+    for entry in eligible:
+        rid = str(entry.get("recordId", ""))
+        toks = token_cache.get(rid) if (token_cache is not None and rid) else None
+        if toks is None:
+            toks = frozenset(_tokenize_for_idf(str(entry.get("text", ""))))
+            if token_cache is not None and rid:
+                token_cache[rid] = toks
+        doc_token_sets.append(toks)
+        for tok in toks:
+            df[tok] = df.get(tok, 0) + 1
+    n_docs = len(eligible)
+
+    def _idf(tok: str) -> float:
+        if n_docs <= 1:
+            return 1.0
+        return math.log((n_docs + 1.0) / (df.get(tok, 0) + 1.0)) + 1.0
+
+    q_set = frozenset(q_tokens)
+    q_norm_sq = sum(_idf(t) ** 2 for t in q_set)
+    if q_norm_sq <= 0.0:
+        return [0.0] * len(eligible)
+    q_norm = math.sqrt(q_norm_sq)
+
+    scores: list[float] = []
+    for d_set in doc_token_sets:
+        if not d_set:
+            scores.append(0.0)
+            continue
+        inter = q_set.intersection(d_set)
+        if not inter:
+            scores.append(0.0)
+            continue
+        dot = sum(_idf(t) ** 2 for t in inter)
+        d_norm = math.sqrt(sum(_idf(t) ** 2 for t in d_set))
+        scores.append(dot / max(q_norm * d_norm, 1e-8))
+    return scores
+
+
+def _serialize_diagnostics(diag: MergeDiagnostics) -> dict[str, Any]:
+    return {
+        "max_conservation_error": float(diag.max_conservation_error),
+        "total_nodes": int(diag.total_nodes),
+        "overlap_nodes": int(diag.overlap_nodes),
+        "guarded_active_nodes": int(diag.guarded_active_nodes),
+        "disjoint_untouched_nodes": int(diag.disjoint_untouched_nodes),
+        "max_disjoint_residual": float(diag.max_disjoint_residual),
+        "pushdown_norm_by_depth": {str(k): float(v) for k, v in diag.pushdown_norm_by_depth.items()},
+    }
+
+
+def _count_sparse_nodes(state: LatticeState) -> int:
+    return sum(int(lvl.coords.shape[0]) for head in state.heads for lvl in head.levels.values())
+
+
+@dataclass
+class LatticeDomainBank:
+    """In-memory DifferentiableLatticeMemory + KB entry registry for one domain/arena."""
+
+    namespace: str
+    domain_root: Path | None
+    mem: DifferentiableLatticeMemory
+    entries: dict[str, dict[str, Any]] = field(default_factory=dict)
+    record_order: list[str] = field(default_factory=list)
+    token_sets: dict[str, frozenset[str]] = field(default_factory=dict)
+    key_matrix: torch.Tensor = field(default_factory=lambda: torch.empty((0, 128), dtype=torch.float32))
+    value_matrix: torch.Tensor = field(default_factory=lambda: torch.empty((0, 128), dtype=torch.float32))
+    entries_digest: str = ""
+    store_json_mtime: float = 0.0
+    total_queries: int = 0
+    lattice_hits: int = 0
+    total_writes: int = 0
+    total_merges: int = 0
+    cumulative_conflict: float = 0.0
+    cumulative_query_ms: float = 0.0
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def active_nodes_summary(self) -> dict[str, Any]:
+        tel = self.mem.table_telemetry()
+        dense_pop = int(round(tel.get("dense_populated_nodes", 0.0)))
+        deep_pop = int(round(tel.get("deep_populated_nodes", 0.0)))
+        delta_pop = int(round(tel.get("delta_deep_populated_nodes", 0.0)))
+        overflow = int(round(tel.get("overflow_count", 0.0)))
+        return {
+            "active_nodes": dense_pop + deep_pop + delta_pop,
+            "dense_populated_nodes": dense_pop,
+            "deep_populated_nodes": deep_pop,
+            "delta_deep_populated_nodes": delta_pop,
+            "overflow_count": overflow,
+            "dense_load_factor": float(tel.get("dense_load_factor", 0.0)),
+            "deep_load_factor": float(tel.get("deep_load_factor", 0.0)),
+            "collision_evictions": int(round(tel.get("collision_evictions", 0.0))),
+        }
+
+    def kb_hit_rate(self) -> float:
+        return (self.lattice_hits / self.total_queries) if self.total_queries > 0 else 0.0
+
+    def avg_conflict_score(self) -> float:
+        return (self.cumulative_conflict / self.total_queries) if self.total_queries > 0 else 0.0
+
+    def avg_query_ms(self) -> float:
+        return (self.cumulative_query_ms / self.total_queries) if self.total_queries > 0 else 0.0
+
+
+class LatticeKbSidecarEngine:
+    """Thread-safe LRU-bounded engine managing DifferentiableLatticeMemory banks + VCycleLatticeMerger."""
+
+    def __init__(
+        self,
+        *,
+        config: LatticeConfig | None = None,
+        max_banks: int = 32,
+        router_seed: int = DEFAULT_ROUTER_SEED,
+        merger_seed: int = DEFAULT_MERGER_SEED,
+        embedding_url: str | None = None,
+        embedding_model: str = "text-embedding-3-small",
+        embedding_api_key: str | None = None,
+        torch_threads: int = 1,
+    ) -> None:
+        torch.set_num_threads(max(1, int(torch_threads)))
+        self.started_at = time.time()
+        self.max_banks = max(2, int(max_banks))
+        self.config = config or LatticeConfig(
+            key_dim=128,
+            value_dim=128,
+            shared_payload_dim=128,
+            num_heads=4,
+            simplex_dim=4,
+            dyadic_depths=(1, 2, 4, 8, 16),
+            dense_max_depth=4,
+            deep_table_size=8192,
+            delta_table_size=4096,
+            signature_dim=64,
+            signature_cos_threshold=-0.1,
+            num_paths_per_head=2,
+            pcg_steps=6,
+            overflow_capacity=1024,
+        )
+        self.embedder = HashOrthogonalEmbedder(
+            dim=self.config.key_dim,
+            embedding_url=embedding_url,
+            embedding_model=embedding_model,
+            embedding_api_key=embedding_api_key,
+        )
+
+        # Canonical shared DistributionalLatticeRouter so all domain/arena lattices share identical
+        # dyadic cell coordinates for exact VCycleLatticeMerger alignment.
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(router_seed))
+            self.shared_router = DistributionalLatticeRouter(self.config).to(device="cpu").eval()
+        self.router_fingerprint = self._compute_router_fingerprint(self.shared_router)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(merger_seed))
+            self.merger = VCycleLatticeMerger(value_dim=self.config.value_dim, num_vcycles=2).to(device="cpu").eval()
+
+        self._banks: OrderedDict[str, LatticeDomainBank] = OrderedDict()
+        self._registry_lock = threading.RLock()
+        self._global_queries = 0
+        self._global_hits = 0
+        self._global_writes = 0
+        self._global_merges = 0
+
+    @staticmethod
+    def _compute_router_fingerprint(router: DistributionalLatticeRouter) -> str:
+        h = hashlib.sha256()
+        for name, param in sorted(router.state_dict().items()):
+            h.update(name.encode("utf-8"))
+            h.update(param.detach().cpu().contiguous().numpy().tobytes())
+        return h.hexdigest()[:24]
+
+    def _new_memory(self) -> DifferentiableLatticeMemory:
+        return DifferentiableLatticeMemory(
+            self.config,
+            router=self.shared_router,
+            device="cpu",
+            dtype=torch.float32,
+            allocate_state=True,
+        ).eval()
+
+    def _get_or_create_bank(self, namespace: str, domain_root: Path | None) -> LatticeDomainBank:
+        with self._registry_lock:
+            bank = self._banks.get(namespace)
+            if bank is not None:
+                self._banks.move_to_end(namespace)
+                if domain_root is not None and bank.domain_root is None:
+                    bank.domain_root = domain_root
+                return bank
+            while len(self._banks) >= self.max_banks:
+                self._banks.popitem(last=False)
+            bank = LatticeDomainBank(
+                namespace=namespace,
+                domain_root=domain_root,
+                mem=self._new_memory(),
+                key_matrix=torch.empty((0, self.config.key_dim), dtype=torch.float32),
+                value_matrix=torch.empty((0, self.config.value_dim), dtype=torch.float32),
+            )
+            self._banks[namespace] = bank
+            return bank
+
+    def _embed_entries(self, entries: Sequence[Mapping[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not entries:
+            return (
+                torch.empty((0, self.config.key_dim), dtype=torch.float32),
+                torch.empty((0, self.config.value_dim), dtype=torch.float32),
+                torch.empty((0,), dtype=torch.float32),
+            )
+        texts = [str(e["text"]) for e in entries]
+        precomputed = [e.get("embedding") for e in entries]
+        keys = self.embedder.embed_texts(texts, precomputed=precomputed)
+        # Value vector encodes the entry text + subtle scope anchor so lattice readout separates scopes
+        # while maintaining high cosine alignment with query embeddings.
+        unique_scopes = list(dict.fromkeys(str(e["scope"]) for e in entries))
+        scope_vecs = {s: self.embedder.embed_scope(s) for s in unique_scopes}
+        scope_mat = torch.stack([scope_vecs[str(e["scope"])] for e in entries], dim=0)
+        values = F.normalize(0.92 * keys + 0.08 * scope_mat, dim=-1, eps=1e-8)
+        omegas = torch.tensor([_entry_omega(e) for e in entries], dtype=torch.float32)
+        return keys, values, omegas
+
+    def _rebuild_bank_from_entries_locked(self, bank: LatticeDomainBank, entries: Sequence[dict[str, Any]]) -> None:
+        bank.mem = self._new_memory()
+        bank.entries.clear()
+        bank.record_order.clear()
+        bank.token_sets.clear()
+        if not entries:
+            bank.key_matrix = torch.empty((0, self.config.key_dim), dtype=torch.float32)
+            bank.value_matrix = torch.empty((0, self.config.value_dim), dtype=torch.float32)
+            bank.entries_digest = _compute_entries_digest([])
+            bank.updated_at = time.time()
+            return
+        keys, values, omegas = self._embed_entries(entries)
+        record_ids = [e["recordId"] for e in entries]
+        with torch.no_grad():
+            bank.mem.write_delta(keys, values, omegas=omegas, source_ids=record_ids)
+            bank.mem.compact_delta()
+        for e in entries:
+            rid = e["recordId"]
+            bank.entries[rid] = e
+            bank.record_order.append(rid)
+            bank.token_sets[rid] = frozenset(_tokenize_for_idf(e["text"]))
+        bank.key_matrix = keys
+        bank.value_matrix = values
+        bank.entries_digest = _compute_entries_digest(entries)
+        bank.updated_at = time.time()
+
+    def _ensure_hydrated_locked(
+        self,
+        bank: LatticeDomainBank,
+        *,
+        entries_override: Sequence[Mapping[str, Any]] | None = None,
+        entries_digest: str | None = None,
+        allow_disk_hydrate: bool = True,
+        sync_newer_store_json: bool = True,
+    ) -> None:
+        # 1. If caller sent explicit entries and our digest doesn't match, sync them.
+        if entries_override is not None:
+            normalized = [n for raw in entries_override if (n := _normalize_entry(raw)) is not None]
+            incoming_digest = entries_digest or _compute_entries_digest(normalized)
+            if incoming_digest != bank.entries_digest or (normalized and not bank.entries):
+                self._rebuild_bank_from_entries_locked(bank, normalized)
+            return
+
+        # 2. If bank is empty on first access, try loading lattice_state.pt from disk.
+        if allow_disk_hydrate and not bank.entries and bank.domain_root is not None:
+            state_path = _default_state_path(bank.domain_root)
+            if state_path is not None and state_path.is_file():
+                try:
+                    self._load_state_file_locked(bank, state_path)
+                except Exception:
+                    pass
+
+        # 3. Check if store.json exists on disk and is newer (or bank still empty).
+        if allow_disk_hydrate and bank.domain_root is not None:
+            store_path = _default_store_json_path(bank.domain_root)
+            if store_path is not None and store_path.is_file():
+                try:
+                    mtime = store_path.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                needs_store_sync = (not bank.entries) or (
+                    sync_newer_store_json
+                    and (
+                        (entries_digest is not None and entries_digest != bank.entries_digest)
+                        or (mtime > bank.store_json_mtime + 1e-6 and mtime > bank.updated_at)
+                    )
+                )
+                if needs_store_sync:
+                    try:
+                        raw_store = json.loads(store_path.read_text(encoding="utf-8"))
+                        raw_entries = raw_store.get("entries", []) if isinstance(raw_store, dict) else []
+                        normalized = [n for raw in raw_entries if (n := _normalize_entry(raw)) is not None]
+                        disk_digest = _compute_entries_digest(normalized)
+                        if disk_digest != bank.entries_digest or not bank.entries:
+                            self._rebuild_bank_from_entries_locked(bank, normalized)
+                        bank.store_json_mtime = mtime
+                    except Exception:
+                        pass
+
+    def _save_state_file_locked(self, bank: LatticeDomainBank, path: Path) -> str:
+        path = path.resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with torch.no_grad():
+            if bank.mem.delta_state.has_writes:
+                bank.mem.compact_delta()
+            sparse_state = from_lattice_memory_state(
+                bank.mem.main_state,
+                self.config,
+                router_fingerprint=self.router_fingerprint,
+            )
+            ordered_entries = [
+                {k: v for k, v in bank.entries[rid].items() if k != "embedding"}
+                for rid in bank.record_order
+                if rid in bank.entries
+            ]
+            payload = {
+                "schema": LATTICE_STATE_SCHEMA,
+                "version": SIDECAR_VERSION,
+                "namespace": bank.namespace,
+                "router_fingerprint": self.router_fingerprint,
+                "embedder_version": self.embedder.version,
+                "entries_digest": bank.entries_digest,
+                "saved_at": time.time(),
+                "config": {
+                    "key_dim": self.config.key_dim,
+                    "value_dim": self.config.value_dim,
+                    "shared_payload_dim": self.config.shared_payload_dim,
+                    "num_heads": self.config.num_heads,
+                    "simplex_dim": self.config.simplex_dim,
+                    "dyadic_depths": tuple(self.config.dyadic_depths),
+                    "dense_max_depth": self.config.dense_max_depth,
+                    "deep_table_size": self.config.deep_table_size,
+                    "delta_table_size": self.config.delta_table_size,
+                    "signature_dim": self.config.signature_dim,
+                    "num_paths_per_head": self.config.num_paths_per_head,
+                    "pcg_steps": self.config.pcg_steps,
+                    "overflow_capacity": self.config.overflow_capacity,
+                },
+                "sparse_state": sparse_state,
+                "entries": ordered_entries,
+                "key_matrix_fp16": bank.key_matrix.to(torch.float16).cpu(),
+                "value_matrix_fp16": bank.value_matrix.to(torch.float16).cpu(),
+                "stats": {
+                    "total_writes": bank.total_writes,
+                    "total_merges": bank.total_merges,
+                    "total_queries": bank.total_queries,
+                    "lattice_hits": bank.lattice_hits,
+                },
+            }
+        tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "wb") as f:
+                torch.save(payload, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return str(path)
+
+    def _load_state_file_locked(self, bank: LatticeDomainBank, path: Path) -> dict[str, Any]:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        if not isinstance(payload, dict) or payload.get("schema") != LATTICE_STATE_SCHEMA:
+            raise ValueError(f"Unsupported lattice_state schema in {path}")
+        if payload.get("router_fingerprint") != self.router_fingerprint:
+            # Router geometry mismatch: fall back to rebuilding lattice from persisted entries.
+            entries = [n for raw in payload.get("entries", []) if (n := _normalize_entry(raw)) is not None]
+            self._rebuild_bank_from_entries_locked(bank, entries)
+            return {"loaded_from": str(path), "rebuilt_for_router": True, "entry_count": len(entries)}
+
+        sparse_state: LatticeState = payload["sparse_state"]
+        mem = self._new_memory()
+        with torch.no_grad():
+            mem.main_state = to_lattice_memory_state(sparse_state, self.config, template=mem.main_state)
+        bank.mem = mem
+        bank.entries.clear()
+        bank.record_order.clear()
+        bank.token_sets.clear()
+        entries = [n for raw in payload.get("entries", []) if (n := _normalize_entry(raw)) is not None]
+        for e in entries:
+            bank.entries[e["recordId"]] = e
+            bank.record_order.append(e["recordId"])
+            bank.token_sets[e["recordId"]] = frozenset(_tokenize_for_idf(e["text"]))
+        key_mat = payload.get("key_matrix_fp16")
+        val_mat = payload.get("value_matrix_fp16")
+        if (
+            isinstance(key_mat, torch.Tensor)
+            and isinstance(val_mat, torch.Tensor)
+            and key_mat.shape == (len(entries), self.config.key_dim)
+            and val_mat.shape == (len(entries), self.config.value_dim)
+        ):
+            bank.key_matrix = key_mat.to(torch.float32)
+            bank.value_matrix = val_mat.to(torch.float32)
+        else:
+            k, v, _ = self._embed_entries(entries)
+            bank.key_matrix = k
+            bank.value_matrix = v
+        bank.entries_digest = str(payload.get("entries_digest") or _compute_entries_digest(entries))
+        stats = payload.get("stats") or {}
+        bank.total_writes = int(stats.get("total_writes", bank.total_writes))
+        bank.total_merges = int(stats.get("total_merges", bank.total_merges))
+        bank.updated_at = time.time()
+        return {"loaded_from": str(path), "rebuilt_for_router": False, "entry_count": len(entries)}
+
+    # ------------------------------------------------------------------
+    # Public API Operations
+    # ------------------------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        with self._registry_lock:
+            banks = list(self._banks.values())
+            total_queries = self._global_queries
+            total_hits = self._global_hits
+        active_nodes_total = 0
+        for bank in banks:
+            with bank.lock:
+                active_nodes_total += bank.active_nodes_summary()["active_nodes"]
+        return {
+            "ok": True,
+            "status": "ok",
+            "version": SIDECAR_VERSION,
+            "pid": os.getpid(),
+            "rss_mb": _rss_mb(),
+            "loaded_banks": len(banks),
+            "max_banks": self.max_banks,
+            "active_nodes_total": active_nodes_total,
+            "kb_hit_rate": round(total_hits / total_queries, 4) if total_queries > 0 else 0.0,
+            "total_queries": total_queries,
+            "total_writes": self._global_writes,
+            "total_merges": self._global_merges,
+            "router_fingerprint": self.router_fingerprint,
+            "embedder_version": self.embedder.version,
+            "uptime_s": round(time.time() - self.started_at, 2),
+        }
+
+    def write(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        domain_root_raw = body.get("domain_root") or body.get("domainRoot") or body.get("project_root") or body.get("projectRoot")
+        namespace = _normalize_namespace(body.get("namespace"), domain_root_raw)
+        domain_root = _resolve_domain_root(namespace, domain_root_raw)
+        bank = self._get_or_create_bank(namespace, domain_root)
+
+        replace_all = bool(body.get("replace_all", body.get("replaceAll", False)))
+        compact = bool(body.get("compact", True))
+        persist = bool(body.get("persist", domain_root is not None or bool(body.get("save_path") or body.get("savePath"))))
+        remove_ids = {
+            str(x).strip()
+            for x in (body.get("remove_ids") or body.get("removeIds") or [])
+            if str(x).strip()
+        }
+        raw_entries = body.get("entries")
+        if raw_entries is None and body.get("entry") is not None:
+            raw_entries = [body["entry"]]
+        raw_entries = raw_entries or []
+        incoming = [n for raw in raw_entries if (n := _normalize_entry(raw)) is not None]
+
+        with bank.lock:
+            if not replace_all:
+                self._ensure_hydrated_locked(bank, allow_disk_hydrate=True)
+
+            if replace_all or remove_ids:
+                merged_map: dict[str, dict[str, Any]] = {} if replace_all else dict(bank.entries)
+                for rid in remove_ids:
+                    merged_map.pop(rid, None)
+                for entry in incoming:
+                    merged_map[entry["recordId"]] = entry
+                self._rebuild_bank_from_entries_locked(bank, list(merged_map.values()))
+                written_count = len(incoming)
+            elif incoming:
+                keys, values, omegas = self._embed_entries(incoming)
+                record_ids = [e["recordId"] for e in incoming]
+                with torch.no_grad():
+                    bank.mem.write_delta(keys, values, omegas=omegas, source_ids=record_ids)
+                    if compact:
+                        bank.mem.compact_delta()
+
+                id_to_idx = {rid: idx for idx, rid in enumerate(bank.record_order)}
+                append_keys: list[torch.Tensor] = []
+                append_vals: list[torch.Tensor] = []
+                for j, entry in enumerate(incoming):
+                    rid = entry["recordId"]
+                    bank.entries[rid] = entry
+                    bank.token_sets[rid] = frozenset(_tokenize_for_idf(entry["text"]))
+                    if rid in id_to_idx:
+                        idx = id_to_idx[rid]
+                        bank.key_matrix[idx] = keys[j]
+                        bank.value_matrix[idx] = values[j]
+                    else:
+                        id_to_idx[rid] = len(bank.record_order)
+                        bank.record_order.append(rid)
+                        append_keys.append(keys[j])
+                        append_vals.append(values[j])
+                if append_keys:
+                    new_k = torch.stack(append_keys, dim=0)
+                    new_v = torch.stack(append_vals, dim=0)
+                    bank.key_matrix = torch.cat([bank.key_matrix, new_k], dim=0) if bank.key_matrix.numel() else new_k
+                    bank.value_matrix = torch.cat([bank.value_matrix, new_v], dim=0) if bank.value_matrix.numel() else new_v
+                bank.entries_digest = _compute_entries_digest([bank.entries[rid] for rid in bank.record_order])
+                bank.updated_at = time.time()
+                written_count = len(incoming)
+            else:
+                written_count = 0
+
+            bank.total_writes += written_count
+            with self._registry_lock:
+                self._global_writes += written_count
+
+            saved_path: str | None = None
+            if persist:
+                explicit_save = body.get("save_path") or body.get("savePath")
+                target_path = Path(str(explicit_save)).resolve() if explicit_save else _default_state_path(bank.domain_root)
+                if target_path is not None:
+                    saved_path = self._save_state_file_locked(bank, target_path)
+
+            nodes = bank.active_nodes_summary()
+            entry_count = len(bank.entries)
+            entries_digest = bank.entries_digest
+
+        write_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "namespace": namespace,
+            "written": written_count,
+            "removed": len(remove_ids),
+            "entry_count": entry_count,
+            "entries_digest": entries_digest,
+            "write_ms": write_ms,
+            "saved_path": saved_path,
+            **nodes,
+        }
+
+    def query(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        domain_root_raw = body.get("domain_root") or body.get("domainRoot") or body.get("project_root") or body.get("projectRoot")
+        namespace = _normalize_namespace(body.get("namespace"), domain_root_raw)
+        domain_root = _resolve_domain_root(namespace, domain_root_raw)
+        query_text = str(body.get("query", "")).strip()
+        if not query_text:
+            raise ValueError("query must be a non-empty string")
+
+        scopes_raw = body.get("scopes")
+        scope_set = {str(s).strip() for s in scopes_raw if str(s).strip()} if scopes_raw else None
+        domain = body.get("domain")
+        active_packages = body.get("activePackages")
+        if active_packages is None:
+            active_packages = body.get("active_packages")
+        repo_sha = body.get("repoSha") or body.get("repo_sha")
+        exclude_tasks = {
+            str(x).strip()
+            for x in (body.get("excludeTasks") or body.get("exclude_tasks") or [])
+            if str(x).strip()
+        }
+        exclude_groups = {
+            str(x).strip()
+            for x in (body.get("excludeSourceGroups") or body.get("exclude_source_groups") or [])
+            if str(x).strip()
+        }
+        top_k = max(1, min(32, int(body.get("topK", body.get("top_k", 6)))))
+        min_sim_override = body.get("minSimilarity", body.get("min_similarity"))
+        min_sim_override_val = (
+            max(0.0, float(min_sim_override))
+            if min_sim_override is not None and math.isfinite(float(min_sim_override))
+            else None
+        )
+        entries_override = body.get("entries")
+        entries_digest = body.get("entriesDigest") or body.get("entries_digest")
+        allow_disk_hydrate = bool(body.get("auto_hydrate", body.get("autoHydrate", True)))
+
+        bank = self._get_or_create_bank(namespace, domain_root)
+        with bank.lock:
+            self._ensure_hydrated_locked(
+                bank,
+                entries_override=entries_override,
+                entries_digest=entries_digest,
+                allow_disk_hydrate=allow_disk_hydrate,
+            )
+
+            # 1. Embed query & execute real DifferentiableLatticeMemory.forward()
+            q_emb_raw = body.get("queryEmbedding") or body.get("query_embedding")
+            q_vec = self.embedder.embed_texts([query_text], precomputed=[q_emb_raw] if q_emb_raw else None)  # (1, D)
+            with torch.no_grad():
+                ro = bank.mem(q_vec)
+                valid_mask = ro.valid_mask[0]
+                valid_slots = int(valid_mask.sum().item())
+                if valid_slots > 0:
+                    lattice_confidence = float(ro.scores[0][valid_mask].mean().item())
+                    conflict_score = float(ro.conflict_scores[0][valid_mask].mean().item())
+                    depth_idx = ro.depth_indices[0] if ro.depth_indices.ndim > 1 else ro.depth_indices
+                    mean_depth = float(depth_idx[valid_mask].to(torch.float32).mean().item())
+                else:
+                    lattice_confidence = 0.0
+                    conflict_score = 0.0
+                    mean_depth = 0.0
+                rec_norm = float(ro.reconstructed[0].norm().item())
+                lattice_hit = bool(valid_slots > 0 and lattice_confidence > 0.0 and rec_norm > 1e-6)
+                rec_unit = F.normalize(ro.reconstructed[0], dim=-1, eps=1e-8) if lattice_hit else q_vec[0]
+
+            # 2. Strict pre-top-k scope & held-out exclusion filtering
+            eligible_indices: list[int] = []
+            eligible_entries: list[dict[str, Any]] = []
+            for idx, rid in enumerate(bank.record_order):
+                entry = bank.entries.get(rid)
+                if entry is None:
+                    continue
+                scope = entry["scope"]
+                if scope_set is not None:
+                    if scope not in scope_set:
+                        continue
+                else:
+                    if not _entry_matches_mounted_context(scope, domain=domain, active_packages=active_packages):
+                        continue
+                    if repo_sha and scope.startswith("repo:") and scope != f"repo:{repo_sha}":
+                        continue
+                if exclude_tasks and any(t in exclude_tasks for t in entry["taskIds"]):
+                    continue
+                if exclude_groups and any(g in exclude_groups for g in entry["sourceGroups"]):
+                    continue
+                eligible_indices.append(idx)
+                eligible_entries.append(entry)
+
+            # 3. Vectorized lattice-readout + direct-embedding + IDF scoring
+            scored_hits: list[dict[str, Any]] = []
+            if eligible_indices:
+                idx_tensor = torch.tensor(eligible_indices, dtype=torch.long)
+                with torch.no_grad():
+                    elig_vals = bank.value_matrix.index_select(0, idx_tensor)
+                    elig_keys = bank.key_matrix.index_select(0, idx_tensor)
+                    lattice_cos_vec = torch.clamp(elig_vals @ rec_unit, min=0.0).tolist()
+                    embed_cos_vec = torch.clamp(elig_keys @ q_vec[0], min=0.0).tolist()
+                idf_vec = _build_idf_scores(query_text, eligible_entries, token_cache=bank.token_sets)
+
+                for i, entry in enumerate(eligible_entries):
+                    l_cos = float(lattice_cos_vec[i])
+                    e_cos = float(embed_cos_vec[i])
+                    idf_s = float(idf_vec[i])
+                    direct_sim = max(0.55 * e_cos + 0.45 * idf_s, idf_s)
+                    if lattice_hit:
+                        # Gate lattice manifold readout by direct query alignment so coarse-cell
+                        # neighbors with zero query overlap cannot displace true domain matches,
+                        # while lattice-supported entries get strong multi-scale manifold lift.
+                        anchor = max(e_cos, idf_s)
+                        rel_gate = min(1.0, anchor / 0.18) if anchor > 0.0 else 0.0
+                        l_gated = l_cos * rel_gate
+                        blended = 0.35 * l_gated + 0.35 * e_cos + 0.30 * idf_s
+                        sim = min(1.0, max(blended, direct_sim * (0.85 + 0.25 * l_cos)))
+                    else:
+                        sim = min(1.0, direct_sim)
+
+                    min_sim = (
+                        min_sim_override_val
+                        if min_sim_override_val is not None
+                        else (DEFAULT_BROAD_SCOPE_MIN_SIMILARITY if _is_broad_scope(entry["scope"]) else 0.0)
+                    )
+                    if sim < min_sim:
+                        continue
+
+                    scope = entry["scope"]
+                    scope_boost = (
+                        1.15
+                        if scope.startswith("fn:")
+                        else 1.10
+                        if scope.startswith("repo:")
+                        else 1.08
+                        if scope.startswith("pkg:")
+                        else 1.04
+                        if scope.startswith("domain:")
+                        else 1.0
+                    )
+                    uses = int(entry.get("uses", 0))
+                    obs_lift = float(entry.get("observedLift", 0.0))
+                    if uses > 0:
+                        lift_boost = max(0.2, 1.0 + obs_lift * 4.0) if obs_lift < 0.0 else max(0.5, 1.0 + obs_lift * 0.25)
+                    else:
+                        lift_boost = 1.0
+                    weight = max(0.05, float(entry.get("weight", 1.0)) * scope_boost * lift_boost)
+                    lattice_score = l_cos * (0.5 + 0.5 * lattice_confidence) if lattice_hit else 0.0
+                    scored_hits.append(
+                        {
+                            "recordId": entry["recordId"],
+                            "scope": scope,
+                            "kind": entry["kind"],
+                            "text": entry["text"],
+                            "taskIds": list(entry["taskIds"]),
+                            "similarity": round(sim, 4),
+                            "weight": round(weight, 4),
+                            "latticeScore": round(lattice_score, 4),
+                            "latticeCosine": round(l_cos, 4),
+                            "embedCosine": round(e_cos, 4),
+                            "lexicalScore": round(idf_s, 4),
+                        }
+                    )
+
+                scored_hits.sort(key=lambda h: (-(h["similarity"] * h["weight"]), h["recordId"]))
+                scored_hits = scored_hits[:top_k]
+
+            query_ms = (time.perf_counter() - t0) * 1000.0
+            bank.total_queries += 1
+            if lattice_hit and len(scored_hits) > 0:
+                bank.lattice_hits += 1
+            bank.cumulative_conflict += conflict_score
+            bank.cumulative_query_ms += query_ms
+            with self._registry_lock:
+                self._global_queries += 1
+                if lattice_hit and len(scored_hits) > 0:
+                    self._global_hits += 1
+
+            nodes = bank.active_nodes_summary()
+            telemetry = {
+                "kb_hit_rate": round(bank.kb_hit_rate(), 4),
+                "conflict_score": round(conflict_score, 4),
+                "lattice_confidence": round(lattice_confidence, 4),
+                "mean_depth": round(mean_depth, 3),
+                "valid_slots": valid_slots,
+                "lattice_hit": lattice_hit,
+                "dense_table_lookups": int(ro.dense_table_lookups),
+                "deep_table_lookups": int(ro.deep_table_lookups),
+                "early_exit_fraction": round(float(ro.early_exit_fraction), 4),
+                "query_ms": round(query_ms, 2),
+                "entry_count": len(bank.entries),
+                "eligible_count": len(eligible_entries),
+                **nodes,
+            }
+
+        return {
+            "ok": True,
+            "namespace": namespace,
+            "retrievalMode": "lattice",
+            "hits": scored_hits,
+            "telemetry": telemetry,
+        }
+
+    def merge(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Merge 1+ source arena lattices into target via real VCycleLatticeMerger."""
+        t0 = time.perf_counter()
+        target_raw = body.get("target") or body.get("target_root") or body.get("targetRoot") or body.get("namespace")
+        if not target_raw:
+            raise ValueError("merge requires 'target' (target domain root or namespace)")
+        sources_raw = body.get("sources") or body.get("source_roots") or body.get("sourceRoots")
+        if not sources_raw and body.get("source"):
+            sources_raw = [body["source"]]
+        if not sources_raw or not isinstance(sources_raw, list):
+            raise ValueError("merge requires non-empty 'sources' list (or 'source')")
+
+        merge_mode = str(body.get("merge_mode") or body.get("mergeMode") or "vcycle").strip().lower()
+        if merge_mode not in ("vcycle", "mass_weighted"):
+            raise ValueError(f"Unsupported merge_mode={merge_mode!r}; use 'vcycle' or 'mass_weighted'")
+
+        exclude_tasks = {
+            str(x).strip()
+            for x in (body.get("excludeTasks") or body.get("exclude_tasks") or [])
+            if str(x).strip()
+        }
+        exclude_groups = {
+            str(x).strip()
+            for x in (body.get("excludeSourceGroups") or body.get("exclude_source_groups") or [])
+            if str(x).strip()
+        }
+        target_entries_override = body.get("target_entries") or body.get("targetEntries")
+        source_entries_map = body.get("source_entries_map") or body.get("sourceEntriesMap") or {}
+        persist = bool(body.get("persist", True))
+
+        target_ns = _normalize_namespace(str(target_raw), str(target_raw) if str(target_raw).startswith("/") else None)
+        target_root = _resolve_domain_root(target_ns, str(target_raw) if str(target_raw).startswith("/") else None)
+        target_bank = self._get_or_create_bank(target_ns, target_root)
+
+        source_specs: list[tuple[str, str, LatticeDomainBank]] = []
+        for raw_src in sources_raw:
+            src_str = str(raw_src).strip()
+            if not src_str:
+                continue
+            src_ns = _normalize_namespace(src_str, src_str if src_str.startswith("/") else None)
+            src_root = _resolve_domain_root(src_ns, src_str if src_str.startswith("/") else None)
+            if src_ns == target_ns:
+                continue
+            source_specs.append((src_str, src_ns, self._get_or_create_bank(src_ns, src_root)))
+
+        if not source_specs:
+            raise ValueError("merge requires at least one source distinct from target")
+
+        # Snapshot source states and entries under each source lock before taking target lock
+        # (avoids lock-order deadlocks).
+        source_snapshots: list[tuple[str, LatticeState, list[dict[str, Any]], int]] = []
+        for orig_key, src_ns, src_bank in source_specs:
+            with src_bank.lock:
+                src_override = source_entries_map.get(orig_key) or source_entries_map.get(src_ns)
+                self._ensure_hydrated_locked(
+                    src_bank,
+                    entries_override=src_override,
+                    allow_disk_hydrate=True,
+                    sync_newer_store_json=False,
+                )
+                with torch.no_grad():
+                    if src_bank.mem.delta_state.has_writes:
+                        src_bank.mem.compact_delta()
+                    src_sparse = from_lattice_memory_state(
+                        src_bank.mem.main_state,
+                        self.config,
+                        router_fingerprint=self.router_fingerprint,
+                    )
+                src_entries = [dict(src_bank.entries[rid]) for rid in src_bank.record_order if rid in src_bank.entries]
+                source_snapshots.append((src_ns, src_sparse, src_entries, _count_sparse_nodes(src_sparse)))
+
+        per_merge_diags: list[dict[str, Any]] = []
+        entries_added = 0
+        entries_updated = 0
+        skipped_excluded = 0
+
+        with target_bank.lock:
+            self._ensure_hydrated_locked(
+                target_bank,
+                entries_override=target_entries_override,
+                allow_disk_hydrate=True,
+                sync_newer_store_json=False,
+            )
+            with torch.no_grad():
+                if target_bank.mem.delta_state.has_writes:
+                    target_bank.mem.compact_delta()
+                acc_state = from_lattice_memory_state(
+                    target_bank.mem.main_state,
+                    self.config,
+                    router_fingerprint=self.router_fingerprint,
+                )
+                acc_nodes = _count_sparse_nodes(acc_state)
+
+                for src_ns, src_sparse, src_entries, src_nodes in source_snapshots:
+                    if src_nodes == 0:
+                        per_merge_diags.append(
+                            {
+                                "source": src_ns,
+                                "skipped_empty_lattice": True,
+                                "total_nodes": acc_nodes,
+                                "overlap_nodes": 0,
+                                "guarded_active_nodes": acc_nodes,
+                                "disjoint_untouched_nodes": acc_nodes,
+                                "max_conservation_error": 0.0,
+                                "max_disjoint_residual": 0.0,
+                            }
+                        )
+                    elif acc_nodes == 0:
+                        acc_state = src_sparse
+                        acc_nodes = src_nodes
+                        per_merge_diags.append(
+                            {
+                                "source": src_ns,
+                                "adopted_into_empty_target": True,
+                                "total_nodes": acc_nodes,
+                                "overlap_nodes": 0,
+                                "guarded_active_nodes": acc_nodes,
+                                "disjoint_untouched_nodes": acc_nodes,
+                                "max_conservation_error": 0.0,
+                                "max_disjoint_residual": 0.0,
+                            }
+                        )
+                    else:
+                        if merge_mode == "vcycle":
+                            acc_state, diag = self.merger.merge(acc_state, src_sparse)
+                            acc_nodes = int(diag.total_nodes)
+                            per_merge_diags.append({"source": src_ns, **_serialize_diagnostics(diag)})
+                        else:
+                            acc_state = merge_mass_weighted(acc_state, src_sparse)
+                            acc_nodes = _count_sparse_nodes(acc_state)
+                            per_merge_diags.append(
+                                {
+                                    "source": src_ns,
+                                    "total_nodes": acc_nodes,
+                                    "overlap_nodes": 0,
+                                    "guarded_active_nodes": acc_nodes,
+                                    "disjoint_untouched_nodes": 0,
+                                    "max_conservation_error": 0.0,
+                                    "max_disjoint_residual": 0.0,
+                                }
+                            )
+
+                    # Merge entry metadata registry with exclusion hygiene & dedup
+                    norm_index = {
+                        (e["scope"], re.sub(r"\s+", " ", e["text"]).strip().lower()): rid
+                        for rid, e in target_bank.entries.items()
+                    }
+                    new_entries_to_embed: list[dict[str, Any]] = []
+                    updated_rids: list[str] = []
+                    for raw_e in src_entries:
+                        if exclude_tasks and any(t in exclude_tasks for t in raw_e["taskIds"]):
+                            skipped_excluded += 1
+                            continue
+                        if exclude_groups and any(g in exclude_groups for g in raw_e["sourceGroups"]):
+                            skipped_excluded += 1
+                            continue
+                        norm_k = (raw_e["scope"], re.sub(r"\s+", " ", raw_e["text"]).strip().lower())
+                        existing_rid = (
+                            raw_e["recordId"]
+                            if raw_e["recordId"] in target_bank.entries
+                            and target_bank.entries[raw_e["recordId"]]["scope"] == raw_e["scope"]
+                            else norm_index.get(norm_k)
+                        )
+                        if existing_rid is not None:
+                            prev = target_bank.entries[existing_rid]
+                            merged_tasks = list(dict.fromkeys([*prev["taskIds"], *raw_e["taskIds"]]))
+                            merged_groups = list(dict.fromkeys([*prev["sourceGroups"], *raw_e["sourceGroups"]]))
+                            raw_newer = str(raw_e.get("updatedAt", "")) > str(prev.get("updatedAt", ""))
+                            next_text = raw_e["text"] if (len(raw_e["text"]) > len(prev["text"]) and raw_newer) else prev["text"]
+                            next_weight = max(float(prev["weight"]), float(raw_e["weight"]))
+                            next_uses = max(int(prev["uses"]), int(raw_e["uses"]))
+                            next_lift = (
+                                float(raw_e["observedLift"])
+                                if (int(raw_e["uses"]) > int(prev["uses"]) or (int(raw_e["uses"]) == int(prev["uses"]) and raw_newer))
+                                else float(prev["observedLift"])
+                            )
+                            changed = (
+                                len(merged_tasks) != len(prev["taskIds"])
+                                or len(merged_groups) != len(prev["sourceGroups"])
+                                or next_text != prev["text"]
+                                or next_weight != float(prev["weight"])
+                                or next_uses != int(prev["uses"])
+                                or next_lift != float(prev["observedLift"])
+                            )
+                            if changed:
+                                text_changed = next_text != prev["text"]
+                                target_bank.entries[existing_rid] = {
+                                    **prev,
+                                    "text": next_text,
+                                    "taskIds": merged_tasks,
+                                    "sourceGroups": merged_groups,
+                                    "weight": next_weight,
+                                    "uses": next_uses,
+                                    "observedLift": next_lift,
+                                    "updatedAt": raw_e["updatedAt"] if raw_newer else prev["updatedAt"],
+                                }
+                                if text_changed:
+                                    updated_rids.append(existing_rid)
+                                    target_bank.token_sets[existing_rid] = frozenset(_tokenize_for_idf(next_text))
+                                entries_updated += 1
+                        else:
+                            rid = raw_e["recordId"]
+                            target_bank.entries[rid] = dict(raw_e)
+                            target_bank.token_sets[rid] = frozenset(_tokenize_for_idf(raw_e["text"]))
+                            norm_index[norm_k] = rid
+                            new_entries_to_embed.append(target_bank.entries[rid])
+                            entries_added += 1
+
+                    # Update key/value matrices for newly added or text-updated entries
+                    if updated_rids:
+                        id_to_idx = {rid: idx for idx, rid in enumerate(target_bank.record_order)}
+                        upd_entries = [target_bank.entries[rid] for rid in updated_rids]
+                        uk, uv, _ = self._embed_entries(upd_entries)
+                        for j, rid in enumerate(updated_rids):
+                            idx = id_to_idx[rid]
+                            target_bank.key_matrix[idx] = uk[j]
+                            target_bank.value_matrix[idx] = uv[j]
+                    if new_entries_to_embed:
+                        nk, nv, _ = self._embed_entries(new_entries_to_embed)
+                        for e in new_entries_to_embed:
+                            target_bank.record_order.append(e["recordId"])
+                        target_bank.key_matrix = (
+                            torch.cat([target_bank.key_matrix, nk], dim=0) if target_bank.key_matrix.numel() else nk
+                        )
+                        target_bank.value_matrix = (
+                            torch.cat([target_bank.value_matrix, nv], dim=0) if target_bank.value_matrix.numel() else nv
+                        )
+
+                # Commit merged LatticeState back into target's DifferentiableLatticeMemory!
+                target_bank.mem.main_state = to_lattice_memory_state(
+                    acc_state,
+                    self.config,
+                    template=target_bank.mem.main_state,
+                )
+                target_bank.mem.delta_state = self._new_memory().delta_state
+
+            target_bank.entries_digest = _compute_entries_digest(
+                [target_bank.entries[rid] for rid in target_bank.record_order]
+            )
+            target_bank.total_merges += len(source_snapshots)
+            target_bank.updated_at = time.time()
+            with self._registry_lock:
+                self._global_merges += len(source_snapshots)
+
+            saved_path: str | None = None
+            if persist:
+                explicit_save = body.get("save_path") or body.get("savePath")
+                target_path = Path(str(explicit_save)).resolve() if explicit_save else _default_state_path(target_bank.domain_root)
+                if target_path is not None:
+                    saved_path = self._save_state_file_locked(target_bank, target_path)
+
+            nodes = target_bank.active_nodes_summary()
+            entry_count = len(target_bank.entries)
+
+        # Aggregate summary diagnostics across all pairwise V-cycle merges
+        agg_diag = {
+            "total_nodes": per_merge_diags[-1]["total_nodes"] if per_merge_diags else nodes["active_nodes"],
+            "overlap_nodes": sum(int(d.get("overlap_nodes", 0)) for d in per_merge_diags),
+            "guarded_active_nodes": per_merge_diags[-1]["guarded_active_nodes"] if per_merge_diags else nodes["active_nodes"],
+            "disjoint_untouched_nodes": sum(int(d.get("disjoint_untouched_nodes", 0)) for d in per_merge_diags),
+            "max_conservation_error": max((float(d.get("max_conservation_error", 0.0)) for d in per_merge_diags), default=0.0),
+            "max_disjoint_residual": max((float(d.get("max_disjoint_residual", 0.0)) for d in per_merge_diags), default=0.0),
+            "pushdown_norm_by_depth": per_merge_diags[-1].get("pushdown_norm_by_depth", {}) if per_merge_diags else {},
+        }
+        merge_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "target": target_ns,
+            "sources_merged": [s[0] for s in source_snapshots],
+            "merge_mode": merge_mode,
+            "entries_added": entries_added,
+            "entries_updated": entries_updated,
+            "skipped_excluded": skipped_excluded,
+            "entry_count": entry_count,
+            "merge_ms": merge_ms,
+            "saved_path": saved_path,
+            "vcycle_diagnostics": agg_diag,
+            "per_merge_diagnostics": per_merge_diags,
+            **nodes,
+        }
+
+    def save(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        domain_root_raw = body.get("domain_root") or body.get("domainRoot") or body.get("project_root") or body.get("projectRoot")
+        namespace = _normalize_namespace(body.get("namespace"), domain_root_raw)
+        domain_root = _resolve_domain_root(namespace, domain_root_raw)
+        explicit_path = body.get("path") or body.get("save_path") or body.get("savePath")
+        target_path = Path(str(explicit_path)).resolve() if explicit_path else _default_state_path(domain_root)
+        if target_path is None:
+            raise ValueError("save requires 'path' or a filesystem 'domain_root'/'namespace'")
+        bank = self._get_or_create_bank(namespace, domain_root)
+        with bank.lock:
+            saved_path = self._save_state_file_locked(bank, target_path)
+            size_bytes = os.path.getsize(saved_path)
+            nodes = bank.active_nodes_summary()
+            entry_count = len(bank.entries)
+        return {
+            "ok": True,
+            "namespace": namespace,
+            "saved_path": saved_path,
+            "size_bytes": size_bytes,
+            "entry_count": entry_count,
+            **nodes,
+        }
+
+    def load(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        domain_root_raw = body.get("domain_root") or body.get("domainRoot") or body.get("project_root") or body.get("projectRoot")
+        namespace = _normalize_namespace(body.get("namespace"), domain_root_raw)
+        domain_root = _resolve_domain_root(namespace, domain_root_raw)
+        explicit_path = body.get("path") or body.get("state_path") or body.get("statePath")
+        state_path = Path(str(explicit_path)).resolve() if explicit_path else _default_state_path(domain_root)
+        hydrate_store_json = bool(body.get("hydrate_store_json", body.get("hydrateStoreJson", True)))
+        persist_if_hydrated = bool(body.get("persist_if_hydrated", body.get("persistIfHydrated", False)))
+
+        bank = self._get_or_create_bank(namespace, domain_root)
+        loaded_from: str | None = None
+        hydrated_from_store = False
+        rebuilt_for_router = False
+        with bank.lock:
+            if state_path is not None and state_path.is_file():
+                info = self._load_state_file_locked(bank, state_path)
+                loaded_from = info["loaded_from"]
+                rebuilt_for_router = bool(info["rebuilt_for_router"])
+            elif hydrate_store_json and domain_root is not None:
+                store_path = _default_store_json_path(domain_root)
+                if store_path is None or not store_path.is_file():
+                    raise FileNotFoundError(f"Neither {state_path} nor {store_path} exists")
+                raw_store = json.loads(store_path.read_text(encoding="utf-8"))
+                raw_entries = raw_store.get("entries", []) if isinstance(raw_store, dict) else []
+                normalized = [n for raw in raw_entries if (n := _normalize_entry(raw)) is not None]
+                self._rebuild_bank_from_entries_locked(bank, normalized)
+                bank.store_json_mtime = store_path.stat().st_mtime
+                loaded_from = str(store_path)
+                hydrated_from_store = True
+                if persist_if_hydrated and state_path is not None:
+                    self._save_state_file_locked(bank, state_path)
+            else:
+                raise FileNotFoundError(f"Lattice state file not found: {state_path}")
+            nodes = bank.active_nodes_summary()
+            entry_count = len(bank.entries)
+            entries_digest = bank.entries_digest
+
+        return {
+            "ok": True,
+            "namespace": namespace,
+            "loaded_from": loaded_from,
+            "hydrated_from_store": hydrated_from_store,
+            "rebuilt_for_router": rebuilt_for_router,
+            "entry_count": entry_count,
+            "entries_digest": entries_digest,
+            "load_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            **nodes,
+        }
+
+    def stats(self, namespace: str | None = None) -> dict[str, Any]:
+        if namespace:
+            norm_ns = _normalize_namespace(namespace, namespace if namespace.startswith("/") else None)
+            with self._registry_lock:
+                bank = self._banks.get(norm_ns)
+            if bank is None:
+                return {"ok": True, "namespace": norm_ns, "loaded": False}
+            with bank.lock:
+                acct = bank.mem.byte_accounting()
+                nodes = bank.active_nodes_summary()
+                return {
+                    "ok": True,
+                    "namespace": norm_ns,
+                    "loaded": True,
+                    "entry_count": len(bank.entries),
+                    "entries_digest": bank.entries_digest,
+                    "kb_hit_rate": round(bank.kb_hit_rate(), 4),
+                    "conflict_score": round(bank.avg_conflict_score(), 4),
+                    "avg_query_ms": round(bank.avg_query_ms(), 2),
+                    "total_queries": bank.total_queries,
+                    "lattice_hits": bank.lattice_hits,
+                    "total_writes": bank.total_writes,
+                    "total_merges": bank.total_merges,
+                    "byte_accounting": {
+                        "total_bytes": int(acct.total_bytes),
+                        "total_megabytes": round(float(acct.total_megabytes), 3),
+                        "num_records": int(acct.num_records),
+                    },
+                    **nodes,
+                }
+
+        with self._registry_lock:
+            items = list(self._banks.items())
+        banks_summary: dict[str, Any] = {}
+        active_nodes_total = 0
+        for ns, bank in items:
+            with bank.lock:
+                nodes = bank.active_nodes_summary()
+                active_nodes_total += nodes["active_nodes"]
+                banks_summary[ns] = {
+                    "entry_count": len(bank.entries),
+                    "kb_hit_rate": round(bank.kb_hit_rate(), 4),
+                    "conflict_score": round(bank.avg_conflict_score(), 4),
+                    "avg_query_ms": round(bank.avg_query_ms(), 2),
+                    "total_queries": bank.total_queries,
+                    "total_writes": bank.total_writes,
+                    "total_merges": bank.total_merges,
+                    **nodes,
+                }
+        return {
+            "ok": True,
+            "rss_mb": _rss_mb(),
+            "loaded_banks": len(banks_summary),
+            "max_banks": self.max_banks,
+            "active_nodes_total": active_nodes_total,
+            "kb_hit_rate": round(self._global_hits / self._global_queries, 4) if self._global_queries > 0 else 0.0,
+            "total_queries": self._global_queries,
+            "total_writes": self._global_writes,
+            "total_merges": self._global_merges,
+            "banks": banks_summary,
+        }
+
+
+class LatticeKbHttpServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int], engine: LatticeKbSidecarEngine) -> None:
+        self.engine = engine
+        super().__init__(server_address, _LatticeKbRequestHandler)
+
+
+class _LatticeKbRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        # Keep stdout clean unless NATLANG_LATTICE_KB_VERBOSE=1
+        if os.environ.get("NATLANG_LATTICE_KB_VERBOSE") == "1":
+            sys.stderr.write(f"[lattice-kb] {self.address_string()} - {format % args}\n")
+
+    def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length_str = self.headers.get("Content-Length", "0")
+        try:
+            length = int(length_str)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if length < 0 or length > 64 * 1024 * 1024:
+            raise ValueError(f"Request body too large ({length} bytes)")
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON request body must be an object")
+        return data
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        engine: LatticeKbSidecarEngine = self.server.engine  # type: ignore[attr-defined]
+        try:
+            if parsed.path in ("/health", "/v1/health"):
+                self._send_json(HTTPStatus.OK, engine.health())
+                return
+            if parsed.path == "/v1/kb/stats":
+                qs = urllib.parse.parse_qs(parsed.query)
+                ns = qs.get("namespace", [None])[0]
+                self._send_json(HTTPStatus.OK, engine.stats(ns))
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {parsed.path}"})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        engine: LatticeKbSidecarEngine = self.server.engine  # type: ignore[attr-defined]
+        try:
+            body = self._read_json_body()
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {exc}"})
+            return
+
+        try:
+            if parsed.path == "/v1/kb/write":
+                self._send_json(HTTPStatus.OK, engine.write(body))
+                return
+            if parsed.path == "/v1/kb/query":
+                self._send_json(HTTPStatus.OK, engine.query(body))
+                return
+            if parsed.path == "/v1/kb/merge":
+                self._send_json(HTTPStatus.OK, engine.merge(body))
+                return
+            if parsed.path == "/v1/kb/save":
+                self._send_json(HTTPStatus.OK, engine.save(body))
+                return
+            if parsed.path == "/v1/kb/load":
+                self._send_json(HTTPStatus.OK, engine.load(body))
+                return
+            if parsed.path == "/v1/kb/stats":
+                self._send_json(HTTPStatus.OK, engine.stats(body.get("namespace")))
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown endpoint: {parsed.path}"})
+        except FileNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": str(exc)})
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+
+
+def start_sidecar_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    engine: LatticeKbSidecarEngine | None = None,
+) -> tuple[LatticeKbHttpServer, threading.Thread, str]:
+    """Start the HTTP server on a background daemon thread (useful for tests & embedding)."""
+    eng = engine or LatticeKbSidecarEngine()
+    httpd = LatticeKbHttpServer((host, int(port)), eng)
+    actual_host, actual_port = httpd.server_address[:2]
+    url = f"http://{actual_host}:{actual_port}"
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread.start()
+    return httpd, thread, url
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Live Differentiable Lattice Memory KB Sidecar for NatLang")
+    p.add_argument("--host", default=os.environ.get("NATLANG_LATTICE_KB_HOST", "127.0.0.1"))
+    p.add_argument("--port", type=int, default=int(os.environ.get("NATLANG_LATTICE_KB_PORT", "8765")))
+    p.add_argument("--max-banks", type=int, default=32, help="Max LRU-cached domain lattice banks in RAM")
+    p.add_argument("--torch-threads", type=int, default=1, help="PyTorch CPU intra-op threads (default 1 for <10ms latency)")
+    p.add_argument("--key-dim", type=int, default=128)
+    p.add_argument("--num-heads", type=int, default=4)
+    p.add_argument("--simplex-dim", type=int, default=4)
+    p.add_argument("--embedding-url", default=os.environ.get("NATLANG_EMBEDDING_URL") or None)
+    p.add_argument("--embedding-model", default=os.environ.get("NATLANG_EMBEDDING_MODEL", "text-embedding-3-small"))
+    p.add_argument(
+        "--preload-domain",
+        action="append",
+        default=[],
+        help="Optional domain directory to preload/hydrate at startup (repeatable; read-only unless --persist-preload)",
+    )
+    p.add_argument("--persist-preload", action="store_true", help="Save lattice_state.pt after preloading from store.json")
+    return p.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    cfg = LatticeConfig(
+        key_dim=args.key_dim,
+        value_dim=args.key_dim,
+        shared_payload_dim=args.key_dim,
+        num_heads=args.num_heads,
+        simplex_dim=args.simplex_dim,
+        dyadic_depths=(1, 2, 4, 8, 16),
+        dense_max_depth=4,
+        deep_table_size=8192,
+        delta_table_size=4096,
+        signature_dim=64,
+        signature_cos_threshold=-0.1,
+        num_paths_per_head=2,
+        pcg_steps=6,
+        overflow_capacity=1024,
+    )
+    engine = LatticeKbSidecarEngine(
+        config=cfg,
+        max_banks=args.max_banks,
+        embedding_url=args.embedding_url,
+        embedding_model=args.embedding_model,
+        embedding_api_key=os.environ.get("NATLANG_EMBEDDING_API_KEY") or os.environ.get("OPENAI_API_KEY"),
+        torch_threads=args.torch_threads,
+    )
+    for dom in args.preload_domain:
+        dom_path = str(Path(dom).resolve())
+        try:
+            res = engine.load(
+                {
+                    "namespace": dom_path,
+                    "domain_root": dom_path,
+                    "hydrate_store_json": True,
+                    "persist_if_hydrated": bool(args.persist_preload),
+                }
+            )
+            print(
+                f"[lattice-kb] preloaded {dom_path}: entries={res['entry_count']} "
+                f"active_nodes={res['active_nodes']} ({res['load_ms']} ms)",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[lattice-kb] warning: failed to preload {dom_path}: {exc}", file=sys.stderr, flush=True)
+
+    httpd = LatticeKbHttpServer((args.host, args.port), engine)
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    h = engine.health()
+    print(
+        f"[lattice-kb] listening on http://{args.host}:{args.port} "
+        f"(pid={h['pid']} rss={h['rss_mb']}MB router={h['router_fingerprint']} "
+        f"embedder={h['embedder_version']})",
+        flush=True,
+    )
+    try:
+        httpd.serve_forever(poll_interval=0.25)
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

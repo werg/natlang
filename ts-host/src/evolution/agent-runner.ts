@@ -972,12 +972,12 @@ returns: { actionKind: "shared_package_edit" | "refactor" | "compile" | "retire"
 You are the Architect growing a modular, NatLang-native living domain codebase for a small local executor.
 
 1. Pinpoint the exact root cause first: read \`verifierOutput\`, \`executorActions\`, \`traceSummary\`, and \`previousRoundFeedback\` (if non-empty), AND inspect the student's actual failed workspace using read-only \`await workspace.listFiles(dir?)\` / \`await workspace.readFile(path)\` so you see the exact broken script or missing output instead of guessing.
-2. Choose the right architectural tier (policy is natural language; exact mechanism is crisp TypeScript):
-   - **Crisp TS helper (\`packages/<pkg>/<name>.ts\`):** Whenever the failure stems from exact deterministic mechanics a small model keeps bungling (script formatting/escaping, crontab builders/validators, tar/find command builders, config/regex/path/permission checks), write a clean exported TypeScript helper module in the mounted package (no Node fs imports needed for pure string/command builders; exported functions are automatically bound in the Executor's \`eval\` scope!) AND pair it with a 1-sentence scoped KB pointer telling the student to call that helper! Call \`domainFs.checkDomain()\` to confirm zero diagnostics.
+2. Prefer **executable crisp TypeScript helpers** over prose bullets whenever the failure involves deterministic mechanics (schema/file profiling, SQL/query trap validation, JSON/output schema validation, chunking/filtering/batching, command/test runners, diagnostic compaction, escaping, or path/permission checks):
+   - **Crisp TS helper (\`packages/<pkg>/<name>.ts\`, PRIMARY DEFAULT):** Add or strengthen a parameterized, domain-general exported TypeScript helper in the mounted package (no task-specific filenames or single-puzzle solvers; exported functions are automatically bound in the Executor's \`eval\` scope!) AND pair it with a 1-sentence scoped \`kb.add\` pointer naming the helper function so the student discovers and calls it! Call \`domainFs.checkDomain()\` to confirm zero diagnostics.
    - **Callable \`.nl\` folder (\`packages/<pkg>/<name>.nl\` + \`<name>/<child>.{nl,ts}\`):** For recurring multi-step reasoning workflows that combine natural-language judgment with crisp helper steps.
    - **New composable sub-package (\`domainFs.scaffoldPackage({ id, description, tags, provides })\`):** When a distinct sub-domain emerges (e.g. \`sys-archives\`, \`sys-cron-services\`, \`net-http-tls\`, \`build-c-cmake\`, \`data-text-cli\`) so packages stay focused and mount ONLY on matching tasks.
-   - **Scoped KB lesson (\`kb.add({ scope: "pkg:<mounted>", text, kind: "repair" })\`):** For narrow topic/flag/syntax quirks (~200-650 chars, concrete working pattern, NO task-specific filenames). Check the returned \`willRetrieveOnTask\`: if false, immediately \`REPLACE\` with stronger topic/tool keywords until \`willRetrieveOnTask\` is true!
-   - **\`SKILL.md\` (hard cap 4,500 chars):** Edit ONLY for truly universal cross-task mechanics; never bloat \`SKILL.md\` or hardcode task-specific paths.
+   - **Scoped KB lesson (\`kb.add({ scope: "pkg:<mounted>", text, kind: "repair" })\`):** Use ONLY for genuinely non-mechanizable judgment or as a short pointer to a crisp \`.ts\` helper (~150-320 chars, NO benchmark harness filenames like \`BRIEF.md\`/\`corpus/index.json\`/\`problem.md\`, NO single-task recipes, NO advice telling the student to skip reading instructions or rush output). Check the returned \`willRetrieveOnTask\`: if false, immediately \`REPLACE\` with stronger domain/tool keywords until \`willRetrieveOnTask\` is true!
+   - **\`SKILL.md\` (hard cap 4,500 chars, LAST RESORT):** Edit ONLY to wire a newly added reusable \`.ts\` helper or fix a truly universal cross-task playbook flaw; NEVER dump single-task prose bullets or task-harness filename checklists into \`SKILL.md\`.
 3. If \`previousRoundFeedback\` reports a sanity regression after editing \`SKILL.md\`, revert the \`SKILL.md\` edit and isolate the fix inside a crisp \`.ts\` helper, a tightly-tagged sub-package, or a scoped \`kb.add\` lesson. If it reports a failed retry, inspect the student's latest workspace with \`workspace\` and sharpen the exact missing detail.
 4. Keep every helper, procedure, and lesson general, concise, and directly executable for a small 1.7B model.
 5. You MUST actually persist your edit via \`kb.add(...)\`, \`kb.remove(...)\`, \`domainFs.writeFile(...)\`, or \`domainFs.scaffoldPackage(...)\` BEFORE calling \`return_result\` (merely describing a fix in \`decisionSummary\` writes nothing and rejects the round). Return \`{ actionKind, decisionSummary }\` summarizing the concrete improvement you wrote.
@@ -994,13 +994,13 @@ returns: { refactored: boolean; summary: string; retiredRecordIds: string[]; cre
 ---
 You are performing a structural consolidation ("sleep/refactor") pass on a living NatLang domain codebase.
 
-1. Inspect \`candidateFiles\`, \`kbSummary\`, and \`weakCapabilities\`. Look for clusters of 2+ related KB lessons or recurring exact mechanics currently trapped as prose.
-2. Refactor high-leverage clusters into clean, reusable NatLang architecture:
-   - Scaffold focused sub-packages with \`domainFs.scaffoldPackage({ id, description, tags, provides })\` when 2+ lessons belong to a coherent sub-domain (e.g. \`sys-archives\`, \`sys-cron-services\`, \`net-http-tls\`, \`build-c-cmake\`, \`text-cli\`), giving tight \`tags\` so they mount only when relevant.
-   - Extract exact deterministic mechanics into clean crisp TypeScript modules (\`packages/<pkg>/<name>.ts\`) with typed exports and JSDoc one-liners so the local Executor can call them directly in \`eval\`.
+1. Inspect \`candidateFiles\`, \`kbSummary\`, and \`weakCapabilities\`. Look for clusters of 2+ related KB lessons or recurring deterministic mechanics currently trapped as prose.
+2. Refactor high-leverage clusters into reusable executable NatLang architecture (do NOT inflate \`SKILL.md\` with single-task prose bullets):
+   - Extract exact deterministic mechanics (parsing, validation, schema inspection, batching, command runners, diagnostic compaction) into clean crisp TypeScript modules (\`packages/<pkg>/<name>.ts\`) with typed exports and JSDoc one-liners so the local Executor calls them directly in \`eval\`.
+   - Scaffold focused sub-packages with \`domainFs.scaffoldPackage({ id, description, tags, provides })\` when 2+ lessons belong to a coherent sub-domain, giving tight \`tags\` so they mount only when relevant.
    - Extract multi-step reasoning procedures into callable \`.nl\` folders (\`packages/<pkg>/<name>.nl\` + \`<name>/<step>.{nl,ts}\`).
-   - Keep each package's \`SKILL.md\` compact (<= 4,500 chars), pointing to its crisp helpers and callable folders.
-3. For every KB entry whose knowledge has been cleanly promoted into a crisp \`.ts\` helper, callable \`.nl\` folder, or focused sub-package, retire the redundant raw note with \`kb.remove(recordId)\` (keep concise 1-sentence pointer KB entries if helpful for retrieval).
+   - Keep each package's \`SKILL.md\` compact (<= 4,500 chars), surfacing its crisp helpers and callable folders rather than accumulating raw prose rules.
+3. For every KB entry whose knowledge has been promoted into a crisp \`.ts\` helper, callable \`.nl\` folder, or focused sub-package — or any narrow single-task prose recipe — retire the redundant note with \`kb.remove(recordId)\` (keep concise 1-sentence helper-pointer KB entries if helpful for retrieval).
 4. Always run \`domainFs.checkDomain()\` after all edits and fix any diagnostics before returning \`{ refactored, summary, retiredRecordIds, createdFiles }\`.
 `;
 
@@ -1261,6 +1261,45 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         .replace(/--[^\r\n]*/g, ' ')
         .replace(/\/\*[\s\S]*?\*\//g, ' ')
         .replace(/'(?:''|[^'])*'/g, "''");
+      // Detect implicit Cartesian comma-join in FROM clause at paren depth 0.
+      let hasImplicitCrossJoin = false;
+      const fromRe = /\bFROM\b/gi;
+      let fromMatch: RegExpExecArray | null;
+      while ((fromMatch = fromRe.exec(noCommentsOrStrings)) !== null) {
+        let depth = 0;
+        let idx = fromMatch.index + fromMatch[0].length;
+        while (idx < noCommentsOrStrings.length) {
+          const ch = noCommentsOrStrings[idx]!;
+          if (ch === '(') { depth += 1; idx += 1; continue; }
+          if (ch === ')') { if (depth === 0) break; depth -= 1; idx += 1; continue; }
+          if (depth === 0) {
+            if (ch === ';') break;
+            if (ch === ',') { hasImplicitCrossJoin = true; break; }
+            if (/^(?:WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|UNION|EXCEPT|INTERSECT|WINDOW|JOIN|LEFT|RIGHT|INNER|OUTER|CROSS|NATURAL)\b/i.test(noCommentsOrStrings.slice(idx))) {
+              break;
+            }
+          }
+          idx += 1;
+        }
+        if (hasImplicitCrossJoin) break;
+      }
+      if (hasImplicitCrossJoin) {
+        warnings.push({
+          code: 'implicit_cross_join',
+          message: 'Comma-separated FROM tables detected; use explicit JOIN ... ON or independent scalar subqueries to avoid Cartesian fanout.',
+        });
+      }
+      const hasMultiTable = /\bJOIN\b/i.test(noCommentsOrStrings) || hasImplicitCrossJoin;
+      const countDivMatch =
+        hasMultiTable
+          ? /\bCOUNT\s*\(([^()]+)\)\s*(?:AS\s+REAL\s*\))?\s*(?:\*\s*1(?:\.0)?\s*)?\/\s*(?:NULLIF\s*\(\s*)?(?:CAST\s*\(\s*)?COUNT\s*\(([^()]+)\)/i.exec(noCommentsOrStrings)
+          : null;
+      if (countDivMatch && !/\bDISTINCT\b/i.test(countDivMatch[1] ?? '') && !/\bDISTINCT\b/i.test(countDivMatch[2] ?? '')) {
+        warnings.push({
+          code: 'cross_table_count_ratio',
+          message: 'COUNT(a) / COUNT(b) without DISTINCT across joined tables counts the same joined rows (often returning 1.0); use COUNT(DISTINCT ...) or independent scalar subqueries.',
+        });
+      }
       if (/\/(?!\*)/.test(noCommentsOrStrings) && !/\b(CAST|1\.0|REAL|FLOAT)\b/i.test(noCommentsOrStrings)) {
         warnings.push({
           code: 'possible_integer_division',
@@ -1303,7 +1342,13 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             let hasError = traps.some((t) => t.code === 'empty_sql' || t.code === 'mutating_statement');
             const blockingTraps: string[] = [];
             for (const t of traps) {
-              if (t.code === 'empty_sql' || t.code === 'mutating_statement' || t.code === 'possible_integer_division') {
+              if (
+                t.code === 'empty_sql' ||
+                t.code === 'mutating_statement' ||
+                t.code === 'possible_integer_division' ||
+                t.code === 'implicit_cross_join' ||
+                t.code === 'cross_table_count_ratio'
+              ) {
                 blockingTraps.push(`${t.code}: ${t.message}`);
               }
             }
@@ -1444,6 +1489,17 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
                 } catch { /* ignore malformed fixture */ }
               }
               const keysToCheck = expectedClauseIds.length ? expectedClauseIds : Object.keys(verdictsObj);
+              if (
+                'verdicts' in verdictsObj &&
+                verdictsObj.verdicts &&
+                typeof verdictsObj.verdicts === 'object' &&
+                !Array.isArray(verdictsObj.verdicts) &&
+                keysToCheck.some((cid) => !(cid in verdictsObj))
+              ) {
+                errors.push(
+                  'audit.json wraps entries inside a nested "verdicts" key; flatten it so each clause_id maps directly at the top level ({ "<clause_id>": { "label": ..., "evidence_spans": [...] } }).',
+                );
+              }
               for (const cid of keysToCheck) {
                 const entry = verdictsObj[cid];
                 if (!entry || typeof entry !== 'object') {

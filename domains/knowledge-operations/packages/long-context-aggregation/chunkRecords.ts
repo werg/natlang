@@ -36,25 +36,25 @@ export function parsePipeRecords(rawText: string, filterLine?: (line: string, fi
 }
 
 export interface BatchOptions {
-  /** Maximum records per batch so small models preserve 1-to-1 IDs cleanly (default 16). */
+  /** Maximum records per batch so small models preserve 1-to-1 IDs cleanly (default 20). */
   readonly maxItemsPerBatch?: number;
-  /** Soft character budget per batch so each model call stays fast and bounded (default 6000). */
+  /** Soft character budget per batch so each model call stays fast and bounded (default 7500). */
   readonly maxCharsPerBatch?: number;
   /** Optional upper bound on number of coarse batches. */
   readonly maxBatches?: number;
 }
 
 /**
- * Partition records into balanced coarse batches (default <= 16 items and <= 6000 chars) so
- * small models classify every record cleanly with exact 1-to-1 ID preservation.
+ * Partition records into balanced coarse batches (default <= 20 items and <= 7500 chars) so
+ * small models classify every record cleanly with exact 1-to-1 ID preservation and bounded fan-out.
  */
 export function batchRecords<T extends ContextRecord>(
   records: readonly T[],
   options: BatchOptions = {},
 ): T[][] {
   if (records.length === 0) return [];
-  const maxItems = Math.max(1, Math.floor(options.maxItemsPerBatch ?? 16));
-  const maxChars = Math.max(500, Math.floor(options.maxCharsPerBatch ?? 6_000));
+  const maxItems = Math.max(1, Math.floor(options.maxItemsPerBatch ?? 20));
+  const maxChars = Math.max(500, Math.floor(options.maxCharsPerBatch ?? 7_500));
   const totalChars = records.reduce((acc, r) => acc + r.id.length + r.text.length + 16, 0);
   const minBatchesByItems = Math.max(1, Math.ceil(records.length / maxItems));
   const minBatchesByChars = Math.max(1, Math.ceil(totalChars / maxChars));
@@ -109,6 +109,9 @@ export interface LoadedContextBatches {
   readonly batches: Array<Array<{ readonly id: string; readonly text: string }>>;
 }
 
+const INSTRUCTION_FRAMING_LINE_RE =
+  /^(?:the following (?:lines|rows|records|entries|items|examples) contain\b|you will be asked to\b|each (?:line|row|record|entry|item|article|review|example) (?:consists of|contains|represents|can be|is)\b|answer the following question\b|below (?:is|are) (?:a list of|\d+))/i;
+
 /**
  * Parse BOTH pipe-delimited (`Date: ... || User: ... || Instance: ...`) AND plain line-per-item
  * formats deterministically in memory with zero bash/python temp files.
@@ -124,13 +127,119 @@ export function parseContextRecords(
     return { format: 'pipe', records: pipeRecords };
   }
   const records: ContextRecord[] = [];
+  const stripFraming = rawLines.length >= 10;
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i]!;
+    if (stripFraming && (i < 4 || i >= rawLines.length - 4) && INSTRUCTION_FRAMING_LINE_RE.test(line)) {
+      continue;
+    }
     const fields: Record<string, string> = {};
     if (filterLine && !filterLine(line, fields)) continue;
     records.push({ id: String(records.length + 1), text: line, fields });
   }
   return { format: 'lines', records };
+}
+
+export interface ContextRecordsInspection {
+  readonly format: 'pipe' | 'lines';
+  readonly totalRecords: number;
+  readonly fieldNames: string[];
+  readonly fieldTopValues: Record<string, Array<{ value: string; count: number }>>;
+  readonly sampleRecords: Array<{ id: string; textPreview: string; fields?: Record<string, string> }>;
+  readonly summaryText: string;
+}
+
+/**
+ * Deterministically inspect a record file (or raw text) in ONE call inside `eval`, reporting
+ * format, total record count, detected pipe field names, top field values, and 3 sample records
+ * without shelling out to python or creating `/tmp` scratch files.
+ */
+export async function inspectContextRecords(
+  pathOrRawText: string,
+  opts: {
+    readonly read?: (path: string) => Promise<unknown> | unknown;
+    readonly env?: { readFile: (path: string) => Promise<unknown> | unknown };
+    readonly sampleLimit?: number;
+    readonly maxDistinctPerField?: number;
+  } = {},
+): Promise<ContextRecordsInspection> {
+  const loaded = await loadAndBatchContext(pathOrRawText, opts);
+  const sampleCap = Math.max(1, Math.min(10, Math.floor(opts.sampleLimit ?? 3)));
+  const maxDistinct = Math.max(1, Math.min(20, Math.floor(opts.maxDistinctPerField ?? 8)));
+  const fieldCounts = new Map<string, Map<string, number>>();
+  for (const rec of loaded.records) {
+    if (!rec.fields) continue;
+    for (const [k, v] of Object.entries(rec.fields)) {
+      if (k === 'Instance' || k === 'Text' || k === 'Content') continue;
+      let valMap = fieldCounts.get(k);
+      if (!valMap) {
+        valMap = new Map<string, number>();
+        fieldCounts.set(k, valMap);
+      }
+      valMap.set(v, (valMap.get(v) ?? 0) + 1);
+    }
+  }
+  const fieldNames = [...fieldCounts.keys()].sort();
+  const fieldTopValues: Record<string, Array<{ value: string; count: number }>> = {};
+  for (const name of fieldNames) {
+    const sorted = [...(fieldCounts.get(name)?.entries() ?? [])]
+      .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))
+      .slice(0, maxDistinct)
+      .map(([value, count]) => ({ value, count }));
+    fieldTopValues[name] = sorted;
+  }
+  const sampleRecords = loaded.records.slice(0, sampleCap).map((r) => ({
+    id: r.id,
+    textPreview: r.text.length > 160 ? `${r.text.slice(0, 157)}...` : r.text,
+    ...(r.fields && Object.keys(r.fields).length ? { fields: r.fields } : {}),
+  }));
+  const lines = [
+    `Context inspection: format=${loaded.format}, totalRecords=${loaded.totalRecords}, recommendedBatches=${loaded.batches.length}`,
+  ];
+  if (fieldNames.length) {
+    lines.push(`Fields: ${fieldNames.join(', ')}`);
+    for (const f of fieldNames) {
+      const top = (fieldTopValues[f] ?? []).slice(0, 5).map((x) => `${x.value}(${x.count})`).join(', ');
+      lines.push(`  - ${f}: ${top}`);
+    }
+  }
+  for (const s of sampleRecords) {
+    lines.push(`  sample[${s.id}]: ${s.textPreview}`);
+  }
+  return {
+    format: loaded.format,
+    totalRecords: loaded.totalRecords,
+    fieldNames,
+    fieldTopValues,
+    sampleRecords,
+    summaryText: lines.join('\n'),
+  };
+}
+
+/**
+ * Deterministically filter parsed `ContextRecord`s by field values (exact string, case-insensitive
+ * substring, RegExp, or predicate) with zero LLM calls and zero scratch files.
+ */
+export function filterRecordsByFields<T extends ContextRecord>(
+  records: readonly T[],
+  criteria: Readonly<Record<string, string | RegExp | ((value: string, record: T) => boolean)>>,
+): T[] {
+  const entries = Object.entries(criteria);
+  if (entries.length === 0) return [...records];
+  return records.filter((rec) => {
+    const fields = rec.fields ?? {};
+    for (const [key, matcher] of entries) {
+      const rawVal = key === 'text' ? rec.text : (fields[key] ?? '');
+      if (typeof matcher === 'function') {
+        if (!matcher(rawVal, rec)) return false;
+      } else if (matcher instanceof RegExp) {
+        if (!matcher.test(rawVal)) return false;
+      } else {
+        if (!rawVal.toLowerCase().includes(matcher.toLowerCase())) return false;
+      }
+    }
+    return true;
+  });
 }
 
 /**
@@ -262,6 +371,31 @@ function validateExactBatchMapping(
   return mapped;
 }
 
+function extractPartialBatchMapping(
+  batch: ReadonlyArray<{ readonly id: string; readonly text: string }>,
+  rawOut: unknown,
+  allowedLabels: readonly string[],
+): { valid: Record<string, string>; missing: Array<{ readonly id: string; readonly text: string }> } {
+  const results =
+    rawOut && typeof rawOut === 'object' && Array.isArray((rawOut as { results?: unknown }).results)
+      ? (rawOut as { results: unknown[] }).results
+      : null;
+  if (!results) return { valid: {}, missing: [...batch] };
+  const expectedIds = new Set(batch.map((r) => r.id));
+  const valid: Record<string, string> = {};
+  for (const item of results) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as { id?: unknown; label?: unknown };
+    const id = String(rec.id ?? '').trim();
+    if (!id || !expectedIds.has(id) || Object.prototype.hasOwnProperty.call(valid, id)) continue;
+    const label = canonicalizeLabel(rec.label, allowedLabels);
+    if (!label) continue;
+    valid[id] = label;
+  }
+  const missing = batch.filter((r) => !Object.prototype.hasOwnProperty.call(valid, r.id));
+  return { valid, missing };
+}
+
 async function classifyBatchWithHalfSplit(
   batch: ReadonlyArray<{ readonly id: string; readonly text: string }>,
   instruction: string,
@@ -271,27 +405,46 @@ async function classifyBatchWithHalfSplit(
 ): Promise<Record<string, string>> {
   const maxAttempts = batch.length === 1 ? 2 : 1;
   let lastErr = 'batch classification failed or returned mismatched IDs';
+  let salvaged: Record<string, string> = {};
+  let remaining: ReadonlyArray<{ readonly id: string; readonly text: string }> = batch;
+
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const out = await classifier(instruction, allowedLabelsJson, JSON.stringify(batch));
-      const mapped = validateExactBatchMapping(batch, out, allowedLabels);
-      if (mapped) return mapped;
-      lastErr = `ID-count or label mismatch for batch of ${batch.length} record(s)`;
+      const out = await classifier(instruction, allowedLabelsJson, JSON.stringify(remaining));
+      const exact = validateExactBatchMapping(remaining, out, allowedLabels);
+      if (exact) return { ...salvaged, ...exact };
+      // Salvage every valid ID/label returned in a partial response so we ONLY retry missing IDs
+      // instead of discarding the entire batch and exploding subcalls via recursive half-splits!
+      const partial = extractPartialBatchMapping(remaining, out, allowedLabels);
+      const newlySalvaged = Object.keys(partial.valid).length;
+      if (newlySalvaged > 0 && partial.missing.length < remaining.length) {
+        salvaged = { ...salvaged, ...partial.valid };
+        remaining = partial.missing;
+        const retryRest = await classifyBatchWithHalfSplit(
+          remaining,
+          instruction,
+          allowedLabels,
+          allowedLabelsJson,
+          classifier,
+        );
+        return { ...salvaged, ...retryRest };
+      }
+      lastErr = `ID-count or label mismatch for batch of ${remaining.length} record(s)`;
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
     }
   }
-  if (batch.length <= 1) {
-    throw new Error(`classifyContextRecords failed on record "${batch[0]?.id ?? '?'}": ${lastErr}`);
+  if (remaining.length <= 1) {
+    throw new Error(`classifyContextRecords failed on record "${remaining[0]?.id ?? '?'}": ${lastErr}`);
   }
-  const mid = Math.floor(batch.length / 2);
-  const left = batch.slice(0, mid);
-  const right = batch.slice(mid);
+  const mid = Math.floor(remaining.length / 2);
+  const left = remaining.slice(0, mid);
+  const right = remaining.slice(mid);
   const [leftMap, rightMap] = await Promise.all([
     classifyBatchWithHalfSplit(left, instruction, allowedLabels, allowedLabelsJson, classifier),
     classifyBatchWithHalfSplit(right, instruction, allowedLabels, allowedLabelsJson, classifier),
   ]);
-  return { ...leftMap, ...rightMap };
+  return { ...salvaged, ...leftMap, ...rightMap };
 }
 
 async function runBatchesBounded(

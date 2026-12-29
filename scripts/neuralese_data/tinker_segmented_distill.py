@@ -28,7 +28,10 @@ Implements ``plans/AI_AS_FUNCTION_COEVOLUTION_PLAN.md`` §5:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
+import glob as _glob
+import gzip
 import json
 import math
 from pathlib import Path
@@ -47,6 +50,14 @@ for _p in (str(REPO / 'training' / 'neuralese'), str(REPO), str(HERE)):
 
 
 _THINK_TAG_RE = re.compile(r'<think>.*?(?:</think>|$)', re.DOTALL | re.IGNORECASE)
+_PRIV_HINDSIGHT_RE = re.compile(
+    r'<\|natlang_privileged_hindsight\|>.*?</\|natlang_privileged_hindsight\|>\s*',
+    re.DOTALL,
+)
+_COLL_STEERING_RE = re.compile(
+    r'<\|natlang_collection_steering\|>.*?</\|natlang_collection_steering\|>\s*',
+    re.DOTALL,
+)
 _BROKEN_TURN_PATTERNS = (
     'syntax error',
     'type error',
@@ -85,8 +96,28 @@ class ScoredThought:
 
 
 def strip_reasoning_from_message(msg: Mapping[str, Any]) -> dict[str, Any]:
-    """Strip frontier reasoning/think blocks so ``h_t`` contains strictly observable history."""
+    """Strip frontier reasoning/think blocks and privileged/collection-steering tags so ``h_t`` is clean."""
     out = dict(msg)
+    content = out.get('content')
+    if isinstance(content, str):
+        if '<|natlang_privileged_hindsight|>' in content:
+            content = _PRIV_HINDSIGHT_RE.sub('', content).strip()
+        if '<|natlang_collection_steering|>' in content:
+            content = _COLL_STEERING_RE.sub('', content).strip()
+        out['content'] = content
+    elif isinstance(content, list):
+        cleaned_blocks = []
+        for block in content:
+            if isinstance(block, Mapping) and isinstance(block.get('text'), str):
+                txt = block['text']
+                if '<|natlang_privileged_hindsight|>' in txt:
+                    txt = _PRIV_HINDSIGHT_RE.sub('', txt).strip()
+                if '<|natlang_collection_steering|>' in txt:
+                    txt = _COLL_STEERING_RE.sub('', txt).strip()
+                cleaned_blocks.append({**block, 'text': txt})
+            else:
+                cleaned_blocks.append(block)
+        out['content'] = cleaned_blocks
     if out.get('role') != 'assistant':
         return out
     out.pop('broken_edit_turn', None)
@@ -149,18 +180,69 @@ def extract_segments_from_trajectory(
     *,
     min_val_score: float = 0.0,
     excluded: frozenset[str] = frozenset(),
+    max_episode_turns: int = 0,
 ) -> list[SegmentedTurn]:
     """Split a verified winning trajectory into sanitized ``(h_t, a_t*)`` segments with repair hygiene.
 
     - Enforces fail-closed train-split and held-out exclusion filtering.
-    - Strips frontier reasoning from all messages in ``h_t``.
+    - Supports ``natlang.rollout/1``, ``natlang.opsd-evolve-twin/1`` (strictly ``answers_withheld=True``
+      and ``verified=True`` retry turns only; never ``student_turns``), and raw OpenAI message logs.
+    - Strips frontier reasoning, privileged hindsight, and collection-steering tags from all messages in ``h_t``.
+    - Optionally filters bloated context-rot episodes exceeding ``max_episode_turns`` (> 0).
     - Keeps failed edits and diagnostics in ``h_t`` as context for subsequent turns.
     - Marks broken edit turns (whose immediate tool output reports a compile/edit rejection)
       with ``include_action_nll=False`` while marking subsequent recovery turns ``is_repair_turn=True``.
     """
     if _episode_is_held_or_non_train(episode, excluded):
         return []
-    recorded = episode.get('schema') == 'natlang.rollout/1'
+    schema = str(episode.get('schema') or '')
+    if schema == 'natlang.opsd-evolve-twin/1':
+        if episode.get('answers_withheld') is not True:
+            return []
+        raw_retry = [
+            t for t in (episode.get('verified_retry_turns') or ())
+            if isinstance(t, Mapping) and t.get('verified') is True
+        ]
+        if not raw_retry:
+            return []
+        if int(max_episode_turns) > 0 and len(raw_retry) > int(max_episode_turns):
+            return []
+        ep_id = str(episode.get('verified_retry_attempt_id') or episode.get('task_id') or 'opsd_retry')
+        wf_id = str(episode.get('task_id') or episode.get('source_group') or 'workflow')
+        segments: list[SegmentedTurn] = []
+        repair = False
+        for index, turn in enumerate(raw_retry):
+            if turn.get('truncated'):
+                continue
+            target = turn.get('target')
+            if not isinstance(target, Mapping):
+                continue
+            msgs = [
+                m for m in (turn.get('prompt') or turn.get('messages') or ())
+                if isinstance(m, Mapping) and m.get('collection_steering') is not True
+            ]
+            ids = {c['id'] for c in target.get('tool_calls') or () if isinstance(c, Mapping) and c.get('id')}
+            nxt_msgs = (raw_retry[index + 1].get('prompt') or raw_retry[index + 1].get('messages') or ()) if index + 1 < len(raw_retry) else ()
+            replies = [
+                m for m in nxt_msgs
+                if isinstance(m, Mapping) and m.get('role') == 'tool' and m.get('tool_call_id') in ids
+            ]
+            broken = bool(target.get('broken_edit_turn') or _turn_triggered_syntax_or_check_error(replies))
+            segments.append(SegmentedTurn(
+                episode_id=ep_id,
+                workflow_id=wf_id,
+                turn_index=index,
+                history_messages=tuple(strip_reasoning_from_message(m) for m in msgs),
+                tools=tuple(dict(t) for t in (turn.get('tools') or ()) if isinstance(t, Mapping)),
+                teacher_action=strip_reasoning_from_message(target),
+                include_action_nll=not broken,
+                is_repair_turn=bool((repair or index == len(raw_retry) - 1) and not broken),
+                episode_val_score=1.0,
+            ))
+            repair = broken
+        return segments
+
+    recorded = schema == 'natlang.rollout/1'
     if episode.get('timed_out') or episode.get('passed') is False or (recorded and episode.get('passed') is not True):
         return []
     score = episode.get('episode_val_score', episode.get('val_score', episode.get('reward')))
@@ -188,6 +270,8 @@ def extract_segments_from_trajectory(
             rec_ep_id = episode_id
         turns = [t for t in episode['turns'] if t.get('invocation_role', 'root') == 'root'
                  and t.get('actor_role') != 'worker' and not t.get('is_decision_score')]
+        if int(max_episode_turns) > 0 and len(turns) > int(max_episode_turns):
+            return []
         segments = []
         repair = False
         for index, turn in enumerate(turns):
@@ -198,14 +282,22 @@ def extract_segments_from_trajectory(
             replies = [m for m in turns[index+1]['messages'] if m.get('role') == 'tool'
                        and m.get('tool_call_id') in ids] if index+1 < len(turns) else []
             broken = bool(target.get('broken_edit_turn') or _turn_triggered_syntax_or_check_error(replies))
+            clean_hist = [
+                m for m in turn['messages']
+                if isinstance(m, Mapping) and m.get('collection_steering') is not True
+            ]
             segments.append(SegmentedTurn(
                 rec_ep_id, workflow_id, index,
-                tuple(strip_reasoning_from_message(m) for m in turn['messages']),
+                tuple(strip_reasoning_from_message(m) for m in clean_hist),
                 tuple(dict(t) for t in turn.get('tools') or ()), strip_reasoning_from_message(target),
                 not broken, repair and not broken, val_score,
             ))
             repair = broken
         return segments
+
+    asst_count = sum(1 for m in messages if str(m.get('role') or '') == 'assistant')
+    if int(max_episode_turns) > 0 and asst_count > int(max_episode_turns):
+        return []
 
     segments: list[SegmentedTurn] = []
     prior_had_error = False
@@ -504,7 +596,7 @@ def sample_and_score_segment(
     max_thought_tokens: int = 768,
     max_prompt_tokens: int = 16384,
     rpc_timeout: float = 180.0,
-    temperature: float = 1.0,
+    temperature: float = 0.7,
     top_p: float = 0.95,
     stop_sequences: Sequence[str] = ('</think>',),
     lambda_len: float = 0.002,
@@ -523,13 +615,14 @@ def sample_and_score_segment(
     stops = [end_token] if end_token is not None else list(stop_sequences)
     sp_cls = getattr(tinker_mod, 'SamplingParams', None)
     eff_temp = float(temperature)
-    sample_seed = secrets.randbits(31) if eff_temp > 0.0 else None
+    # Do NOT pass a fixed integer `seed` into Tinker's `sample(..., num_samples=K)` —
+    # Tinker reuses the same seed across all K sequences in one call, collapsing spread to 0!
     sampling_params = (
         sp_cls(
             max_tokens=int(max_thought_tokens),
             temperature=eff_temp,
             top_p=float(top_p),
-            seed=sample_seed,
+            seed=None,
             stop=stops,
         )
         if sp_cls is not None
@@ -537,7 +630,7 @@ def sample_and_score_segment(
             'max_tokens': int(max_thought_tokens),
             'temperature': eff_temp,
             'top_p': float(top_p),
-            'seed': sample_seed,
+            'seed': None,
             'stop': stops,
         }
     )
@@ -899,25 +992,85 @@ def run_segmented_distill_loop(
     return history
 
 
+def _segment_prefix(workflow_id: str) -> str:
+    wf = str(workflow_id or '').strip()
+    if ':' in wf:
+        head = wf.split(':', 1)[0].strip()
+        if head:
+            return head
+    if '_' in wf:
+        parts = wf.split('_')
+        return '_'.join(parts[:2]) if len(parts) >= 2 else parts[0]
+    return wf or 'unknown'
+
+
+def _expand_trace_paths(raw_paths: Sequence[Path | str]) -> list[Path]:
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_paths:
+        s = str(raw)
+        if any(ch in s for ch in ('*', '?', '[')):
+            matches = sorted(Path(m) for m in _glob.glob(s))
+        else:
+            matches = [Path(s)]
+        for p in matches:
+            rp = p.resolve()
+            if p.is_file() and rp not in seen:
+                seen.add(rp)
+                out.append(p)
+    return out
+
+
 def load_segments_from_jsonl(
-    path: Path,
+    path: Path | Sequence[Path | str],
     *,
     min_val_score: float = 0.0,
     excluded: frozenset[str] = frozenset(),
+    max_episode_turns: int = 0,
+    target_prefixes: Sequence[str] = (),
+    max_segments_per_prefix: int = 0,
+    seed: int = 42,
 ) -> list[SegmentedTurn]:
+    paths = [path] if isinstance(path, (Path, str)) else _expand_trace_paths(path)
+    want_prefixes = {str(p).strip().lower() for p in (target_prefixes or ()) if str(p).strip()}
     segments: list[SegmentedTurn] = []
-    with path.open('r', encoding='utf-8', newline='\n') as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            segments.extend(
-                extract_segments_from_trajectory(
+    for p in paths:
+        pp = Path(p)
+        opener = gzip.open if pp.suffix == '.gz' else open
+        with opener(pp, 'rt', encoding='utf-8', newline='\n') as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                extracted = extract_segments_from_trajectory(
                     json.loads(line),
                     min_val_score=min_val_score,
                     excluded=excluded,
+                    max_episode_turns=max_episode_turns,
                 )
-            )
+                if want_prefixes:
+                    extracted = [
+                        s for s in extracted
+                        if _segment_prefix(s.workflow_id).lower() in want_prefixes
+                        or any(s.workflow_id.lower().startswith(tp) for tp in want_prefixes)
+                    ]
+                segments.extend(extracted)
+    if int(max_segments_per_prefix) > 0 and segments:
+        cap = int(max_segments_per_prefix)
+        rng = random.Random(int(seed))
+        by_pref: dict[str, list[SegmentedTurn]] = {}
+        for seg in segments:
+            by_pref.setdefault(_segment_prefix(seg.workflow_id), []).append(seg)
+        balanced: list[SegmentedTurn] = []
+        for pref in sorted(by_pref):
+            pool = by_pref[pref]
+            # Prioritize repair turns and shorter turn indices first, shuffled within tier.
+            repairs = [s for s in pool if s.is_repair_turn]
+            regular = [s for s in pool if not s.is_repair_turn]
+            rng.shuffle(repairs)
+            rng.shuffle(regular)
+            balanced.extend((repairs + regular)[:cap])
+        segments = balanced
     return segments
 
 
@@ -927,7 +1080,7 @@ def _load_distill_exclusions(
     *,
     allow_unverified: bool = False,
 ) -> frozenset[str]:
-    """Fail-closed union of held-v2/v3/v4 manifests, source-split reservations, and optional exclusions.json."""
+    """Fail-closed union of held-v2/v3/v4 manifests, game-arena holdouts, source-split reservations, and exclusions.json."""
     scripts_dir = str(REPO / 'scripts')
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
@@ -939,6 +1092,11 @@ def _load_distill_exclusions(
         merged = set(str(x) for x in ids if x)
         if extra_exclusions_path is not None:
             merged.update(ces._load_extra_exclusions(Path(extra_exclusions_path)))
+        ga_holdout = REPO / 'domains' / 'game-arenas' / 'tasks' / 'holdout.json'
+        if ga_holdout.is_file():
+            import tinker_rl_loop as trl
+
+            merged.update(trl.load_game_arena_holdout_exclusions(holdout_path=ga_holdout))
         return frozenset(merged)
     except Exception as exc:
         if allow_unverified:
@@ -948,8 +1106,15 @@ def _load_distill_exclusions(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Stage 2 segmented teacher-likelihood warmup RL on Tinker.')
-    parser.add_argument('--traces', type=Path, required=True, help='JSONL of winning multi-turn teacher traces')
+    parser.add_argument('--traces', nargs='+', required=True,
+                        help='One or more JSONL / JSONL.GZ files (or globs) of winning multi-turn traces / OPSD twins')
     parser.add_argument('--min-val-score', type=float, default=0.5, help='Minimum episode val score to admit')
+    parser.add_argument('--max-episode-turns', type=int, default=16,
+                        help='Skip bloated context-rot episodes exceeding N turns (default 16; 0 disables)')
+    parser.add_argument('--target-prefixes', nargs='*', default=[],
+                        help='Optional task-ID prefixes to include (e.g. da_bird le_nda le_sf bcb_nh ko_ifmulti se_trace game-arena)')
+    parser.add_argument('--max-segments-per-prefix', type=int, default=0,
+                        help='Optional cap on segments per task prefix for balanced multi-domain distillation (0 disables)')
     parser.add_argument('--held-manifest', action='append', default=[], help='Optional explicit held_eval manifest.json path(s)')
     parser.add_argument('--exclusions', type=Path, default=None, help='Optional extra exclusions.json file')
     parser.add_argument('--allow-unverified-held', action='store_true', default=False)
@@ -983,12 +1148,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.exclusions,
         allow_unverified=bool(args.allow_unverified_held),
     )
-    segs = load_segments_from_jsonl(args.traces, min_val_score=args.min_val_score, excluded=excluded)
+    segs = load_segments_from_jsonl(
+        args.traces,
+        min_val_score=args.min_val_score,
+        excluded=excluded,
+        max_episode_turns=int(args.max_episode_turns),
+        target_prefixes=args.target_prefixes,
+        max_segments_per_prefix=int(args.max_segments_per_prefix),
+        seed=int(args.seed),
+    )
+    prefix_counts = Counter(_segment_prefix(s.workflow_id) for s in segs)
     summary = {
         'segments_total': len(segs),
         'action_nll_included': sum(1 for s in segs if s.include_action_nll),
         'broken_edits_masked': sum(1 for s in segs if not s.include_action_nll),
         'repair_turns': sum(1 for s in segs if s.is_repair_turn),
+        'prefixes': dict(prefix_counts.most_common(20)),
     }
     if args.dry_run_audit:
         print(json.dumps(summary, indent=2, sort_keys=True))
@@ -1041,7 +1216,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         visit_ledger_path=args.visit_ledger,
         max_consecutive_zero_updates=int(args.max_consecutive_zero_updates),
     )
-    print(json.dumps({'audit': summary, 'steps_completed': len(hist), 'last': hist[-1] if hist else None}, indent=2, sort_keys=True))
+    last_row = hist[-1] if hist else None
+    latest_state = next((r['state_path'] for r in reversed(hist) if r.get('state_path')), None)
+    latest_sampler = next((r['sampler_path'] for r in reversed(hist) if r.get('sampler_path')), None)
+    latest_payload = {
+        'schema': 'natlang.tinker-segmented-distill-latest/1',
+        'audit': summary,
+        'steps_completed': len(hist),
+        'state_path': latest_state,
+        'sampler_path': latest_sampler,
+        'last': last_row,
+    }
+    args.work.mkdir(parents=True, exist_ok=True)
+    (args.work / 'latest.json').write_text(json.dumps(latest_payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    print(json.dumps(latest_payload, indent=2, sort_keys=True))
     return 0
 
 

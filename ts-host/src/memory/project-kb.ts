@@ -18,6 +18,14 @@ import {
 } from './experience-kb.js';
 import { isNeuraleseRef, neuraleseRef, neuraleseRefSentinel, type NeuraleseRef } from '../native/neuralese.js';
 import { pluggable, suppliedNl, type PluggableSetting } from '../runtime/pluggable.js';
+import {
+  mergeArenaLattices,
+  resolveActiveLatticeKbClient,
+  type ArenaLatticeMergeReport,
+  type LatticeKbConfig,
+  type LatticeKbTelemetry,
+  type LatticeKbWriteResult,
+} from './lattice-sidecar-client.js';
 
 export const PROJECT_KB_SCHEMA = 'natlang.project-kb/1' as const;
 export const PROJECT_KB_RELATIVE_PATH = '.natlang/kb/store.json' as const;
@@ -64,12 +72,13 @@ export type ProjectKbEmbeddingConfig = {
   fetchImpl?: typeof fetch;
 };
 
-/** Result of async neural retrieval with explicit provenance on whether neural embeddings or fallback ran. */
+/** Result of async retrieval with explicit provenance on whether lattice, neural embeddings, or fallback ran. */
 export type ProjectKbRetrieveAsyncResult = {
   hits: RetrievedExperience[];
-  retrievalMode: 'neural' | 'hybrid-fallback';
+  retrievalMode: 'lattice' | 'neural' | 'hybrid-fallback';
   embeddingModel?: string;
   embeddedEntries: number;
+  latticeTelemetry?: LatticeKbTelemetry;
   fallbackReason?: string;
 };
 
@@ -140,6 +149,8 @@ export type ProjectKbCurationPolicy = (
 export type ProjectKbStoreOptions = {
   /** Default OpenAI-compatible neural embedding service config (falls back to env when omitted). */
   embedding?: ProjectKbEmbeddingConfig;
+  /** Optional Differentiable Lattice Memory KB sidecar config (falls back to `NATLANG_LATTICE_KB_URL` / localhost probe). */
+  lattice?: LatticeKbConfig;
   /** Optional default pluggable curation policy hook (crisp or natural-language Librarian). */
   curationPolicy?: ProjectKbCurationPolicy;
 };
@@ -179,6 +190,12 @@ export type ProjectKbRetrieveOptions = {
   queryEmbedding?: readonly number[];
   /** Optional neural embedding endpoint override for `retrieveAsync` / `retrieveNeural`. */
   embedding?: ProjectKbEmbeddingConfig;
+  /** Optional Differentiable Lattice Memory KB sidecar config override. */
+  lattice?: LatticeKbConfig;
+  /** Optional domain/project root path used as namespace when querying the Lattice KB sidecar. */
+  projectRoot?: string;
+  /** Optional explicit namespace override for the Lattice KB sidecar. */
+  namespace?: string;
 };
 
 export type ProjectKbCurateRequest = {
@@ -899,7 +916,9 @@ export function checkKbLessonHygiene(text: string): { ok: true } | { ok: false; 
     /\b[a-z0-9_]+\.py\b[\s\S]{0,160}\btime\.sleep\s*\(/i.test(trimmed) ||
     /\bimplement\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:/i.test(trimmed) ||
     /\binclude\s+both\s+exact\s+phrases\b/i.test(trimmed) ||
-    /\bgive\s+at\s+least\s+(?:three|four|five|six|seven|eight|nine|ten|\d+)\s+distinct\s+differences\b/i.test(trimmed)
+    /\bgive\s+at\s+least\s+(?:three|four|five|six|seven|eight|nine|ten|\d+)\s+distinct\s+differences\b/i.test(trimmed) ||
+    /\bdo\s+NOT\s+(?:run\s+ls\s+or\s+read|spend\s+(?:the\s+)?turns?\s+reading)\b/i.test(trimmed) ||
+    /\bAvoid\s+spending\s+the\s+turn\s+reading\s+(?:instruction\.md|README)\b/i.test(trimmed)
   ) {
     return { ok: false, reason: 'contains single-task hardcoded print contract, function walkthrough spoiler, task ID, or rubric fixture' };
   }
@@ -1118,13 +1137,21 @@ export function retrieveFromProjectKbEntries(
 
 const EPHEMERAL_EMBEDDING_CACHE = new Map<string, { vector: number[]; model: string }>();
 const MAX_EPHEMERAL_EMBEDDING_CACHE = 4096;
+const LATTICE_SYNCED_DIGESTS = new Set<string>();
+const MAX_LATTICE_SYNCED_DIGESTS = 512;
+
+function markLatticeDigestSynced(key: string): void {
+  if (LATTICE_SYNCED_DIGESTS.size >= MAX_LATTICE_SYNCED_DIGESTS) {
+    LATTICE_SYNCED_DIGESTS.clear();
+  }
+  LATTICE_SYNCED_DIGESTS.add(key);
+}
 
 /**
- * Neural-first async retrieval over an in-memory array of `ProjectKbEntry` items.
- * When an OpenAI-compatible `/v1/embeddings` endpoint is configured (via `options.embedding` or
- * `NATLANG_EMBEDDING_URL` / `NATLANG_KB_EMBEDDING_URL` / `OPENAI_EMBEDDING_URL`), embeds the query
- * and any entries lacking a fresh vector (with bounded in-memory caching), falling back cleanly to
- * hybrid lexical + semantic sketch retrieval if the endpoint is unconfigured or unreachable.
+ * Lattice-first / neural-second async retrieval over an in-memory array of `ProjectKbEntry` items.
+ * When the local Differentiable Lattice Memory KB sidecar is configured (`NATLANG_LATTICE_KB_URL`) or
+ * reachable, queries the live `DifferentiableLatticeMemory` first; otherwise uses an OpenAI-compatible
+ * `/v1/embeddings` endpoint when configured, falling back cleanly to hybrid lexical + semantic sketch.
  */
 export async function retrieveFromProjectKbEntriesAsync(
   entries: readonly ProjectKbEntry[],
@@ -1137,6 +1164,59 @@ export async function retrieveFromProjectKbEntriesAsync(
       embeddedEntries: 0,
     };
   }
+
+  const latticeClient = await resolveActiveLatticeKbClient(options.lattice);
+  if (latticeClient && entries.length > 0) {
+    const ns = options.namespace?.trim() || (options.projectRoot ? resolve(options.projectRoot) : `ephemeral:${fingerprint(entries.map((e) => e.recordId)).slice(0, 12)}`);
+    const entriesDigest = fingerprint(entries);
+    const syncKey = `${latticeClient.baseUrl}\0${ns}\0${entriesDigest}`;
+    try {
+      const alreadySynced = LATTICE_SYNCED_DIGESTS.has(syncKey);
+      let res = await latticeClient.query({
+        namespace: ns,
+        ...(options.projectRoot ? { domainRoot: options.projectRoot } : {}),
+        query: options.query,
+        scopes: options.scopes,
+        domain: options.domain,
+        activePackages: options.activePackages,
+        repoSha: options.repoSha,
+        excludeTasks: options.excludeTasks,
+        excludeSourceGroups: options.excludeSourceGroups,
+        topK: options.topK,
+        minSimilarity: options.minSimilarity,
+        entriesDigest,
+        ...(alreadySynced ? {} : { entries }),
+      });
+      if (alreadySynced && res.telemetry.entryCount === 0 && entries.length > 0) {
+        LATTICE_SYNCED_DIGESTS.delete(syncKey);
+        res = await latticeClient.query({
+          namespace: ns,
+          ...(options.projectRoot ? { domainRoot: options.projectRoot } : {}),
+          query: options.query,
+          scopes: options.scopes,
+          domain: options.domain,
+          activePackages: options.activePackages,
+          repoSha: options.repoSha,
+          excludeTasks: options.excludeTasks,
+          excludeSourceGroups: options.excludeSourceGroups,
+          topK: options.topK,
+          minSimilarity: options.minSimilarity,
+          entriesDigest,
+          entries,
+        });
+      }
+      markLatticeDigestSynced(syncKey);
+      return {
+        hits: res.hits,
+        retrievalMode: 'lattice',
+        embeddedEntries: 0,
+        latticeTelemetry: res.telemetry,
+      };
+    } catch {
+      // Fail open cleanly to neural / hybrid fallback when sidecar is unreachable or errors.
+    }
+  }
+
   const cfg = resolveProjectKbEmbeddingConfig(options.embedding);
   if (!cfg) {
     return {
@@ -1373,6 +1453,7 @@ export class ProjectKbStore {
   readonly path: string;
   private state: ProjectKbFile;
   private readonly embeddingConfig?: ProjectKbEmbeddingConfig;
+  private readonly latticeConfig?: LatticeKbConfig;
   private readonly curationPolicy?: ProjectKbCurationPolicy;
   private readonly neuralesePrimeCache = new Map<string, NeuraleseRef>();
 
@@ -1380,6 +1461,7 @@ export class ProjectKbStore {
     this.root = resolve(projectRoot);
     this.path = projectKbPath(this.root);
     this.embeddingConfig = options.embedding;
+    this.latticeConfig = options.lattice;
     this.curationPolicy = options.curationPolicy;
     this.state = loadProjectKb(this.root) ?? {
       schema: PROJECT_KB_SCHEMA,
@@ -1461,9 +1543,11 @@ export class ProjectKbStore {
   }
 
   /**
-   * Neural-first semantic retrieval: embeds the query and any uncached KB entries via the configured
-   * OpenAI-compatible `/v1/embeddings` service (persisting cached vectors in `.natlang/kb/store.json`),
-   * falling back cleanly to lexical IDF + hash sketch ONLY when no embedding server is reachable.
+   * Lattice-first / neural-second semantic retrieval:
+   *  1. When the local Differentiable Lattice Memory KB sidecar is active (`NATLANG_LATTICE_KB_URL`
+   *     or reachable on localhost outside tests), queries the domain's live `DifferentiableLatticeMemory`.
+   *  2. Otherwise embeds the query and any uncached KB entries via `/v1/embeddings` when configured.
+   *  3. Falls back cleanly to lexical IDF + hash sketch when neither service is reachable.
    */
   async retrieveAsync(options: ProjectKbRetrieveOptions): Promise<ProjectKbRetrieveAsyncResult> {
     if (options.queryEmbedding?.length) {
@@ -1472,6 +1556,56 @@ export class ProjectKbStore {
         retrievalMode: 'neural',
         embeddedEntries: 0,
       };
+    }
+    const latticeClient = await resolveActiveLatticeKbClient(options.lattice ?? this.latticeConfig);
+    if (latticeClient && this.state.entries.length > 0) {
+      const entriesDigest = this.digest();
+      const syncKey = `${latticeClient.baseUrl}\0${this.root}\0${entriesDigest}`;
+      try {
+        const alreadySynced = LATTICE_SYNCED_DIGESTS.has(syncKey);
+        const needPayload = !alreadySynced && !existsSync(this.path);
+        let res = await latticeClient.query({
+          namespace: options.namespace?.trim() || this.root,
+          domainRoot: this.root,
+          query: options.query,
+          scopes: options.scopes,
+          domain: options.domain,
+          activePackages: options.activePackages,
+          repoSha: options.repoSha,
+          excludeTasks: options.excludeTasks,
+          excludeSourceGroups: options.excludeSourceGroups,
+          topK: options.topK,
+          minSimilarity: options.minSimilarity,
+          entriesDigest,
+          ...(needPayload ? { entries: this.state.entries } : {}),
+        });
+        if (res.telemetry.entryCount === 0 && this.state.entries.length > 0) {
+          res = await latticeClient.query({
+            namespace: options.namespace?.trim() || this.root,
+            domainRoot: this.root,
+            query: options.query,
+            scopes: options.scopes,
+            domain: options.domain,
+            activePackages: options.activePackages,
+            repoSha: options.repoSha,
+            excludeTasks: options.excludeTasks,
+            excludeSourceGroups: options.excludeSourceGroups,
+            topK: options.topK,
+            minSimilarity: options.minSimilarity,
+            entriesDigest,
+            entries: this.state.entries,
+          });
+        }
+        markLatticeDigestSynced(syncKey);
+        return {
+          hits: res.hits,
+          retrievalMode: 'lattice',
+          embeddedEntries: 0,
+          latticeTelemetry: res.telemetry,
+        };
+      } catch {
+        // Fall through cleanly to neural / hybrid fallback when sidecar is unreachable.
+      }
     }
     const cfg = resolveProjectKbEmbeddingConfig(options.embedding ?? this.embeddingConfig);
     if (!cfg) {
@@ -1543,24 +1677,94 @@ export class ProjectKbStore {
 
   /**
    * Async curation helper that computes and caches a neural embedding from `/v1/embeddings`
-   * when configured and reachable before committing atomically to `.natlang/kb/store.json`.
+   * when configured and reachable before committing atomically to `.natlang/kb/store.json`,
+   * and mirrors the committed record into the live Differentiable Lattice KB sidecar when active.
    */
   async curateAsync(
     request: ProjectKbCurateRequest,
     explicitConfig?: ProjectKbEmbeddingConfig,
-  ): Promise<ProjectKbCurateResult & { embedded: boolean; embeddingModel?: string }> {
+    explicitLattice?: LatticeKbConfig,
+  ): Promise<ProjectKbCurateResult & { embedded: boolean; embeddingModel?: string; latticeSynced?: boolean }> {
+    let base: ProjectKbCurateResult & { embedded: boolean; embeddingModel?: string };
     if (request.action === 'SKIP' || request.embedding?.length) {
-      return { ...this.curate(request), embedded: Boolean(request.embedding?.length), embeddingModel: request.embeddingModel };
+      base = { ...this.curate(request), embedded: Boolean(request.embedding?.length), embeddingModel: request.embeddingModel };
+    } else {
+      const cfg = resolveProjectKbEmbeddingConfig(explicitConfig ?? this.embeddingConfig);
+      if (!cfg) {
+        base = { ...this.curate(request), embedded: false };
+      } else {
+        try {
+          const { vectors, model } = await embedTextsWithEndpoint([request.text], cfg);
+          const res = this.curate({ ...request, embedding: vectors[0], embeddingModel: model });
+          base = { ...res, embedded: true, embeddingModel: model };
+        } catch {
+          base = { ...this.curate(request), embedded: false };
+        }
+      }
     }
-    const cfg = resolveProjectKbEmbeddingConfig(explicitConfig ?? this.embeddingConfig);
-    if (!cfg) return { ...this.curate(request), embedded: false };
+    if (base.action !== 'SKIP' && base.recordId) {
+      const savedEntry = this.state.entries.find((e) => e.recordId === base.recordId);
+      const latticeClient = await resolveActiveLatticeKbClient(explicitLattice ?? this.latticeConfig);
+      if (latticeClient && savedEntry) {
+        try {
+          await latticeClient.write({
+            namespace: this.root,
+            domainRoot: this.root,
+            entries: [savedEntry],
+            persist: true,
+          });
+          markLatticeDigestSynced(`${latticeClient.baseUrl}\0${this.root}\0${this.digest()}`);
+          return { ...base, latticeSynced: true };
+        } catch {
+          return { ...base, latticeSynced: false };
+        }
+      }
+    }
+    return base;
+  }
+
+  /** Push the full current KB store into the live Differentiable Lattice KB sidecar and persist `lattice_state.pt`. */
+  async syncToLattice(
+    options: { config?: LatticeKbConfig; persist?: boolean } = {},
+  ): Promise<({ skipped: false } & LatticeKbWriteResult) | { skipped: true; reason: string }> {
+    const client = await resolveActiveLatticeKbClient(options.config ?? this.latticeConfig);
+    if (!client) return { skipped: true, reason: 'lattice KB sidecar not configured or unreachable' };
     try {
-      const { vectors, model } = await embedTextsWithEndpoint([request.text], cfg);
-      const res = this.curate({ ...request, embedding: vectors[0], embeddingModel: model });
-      return { ...res, embedded: true, embeddingModel: model };
-    } catch {
-      return { ...this.curate(request), embedded: false };
+      const res = await client.write({
+        namespace: this.root,
+        domainRoot: this.root,
+        entries: this.state.entries,
+        replaceAll: true,
+        compact: true,
+        persist: options.persist ?? true,
+      });
+      markLatticeDigestSynced(`${client.baseUrl}\0${this.root}\0${this.digest()}`);
+      return { skipped: false, ...res };
+    } catch (err) {
+      return { skipped: true, reason: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  /** Merge one or more parallel arena lattice memories into this store's domain lattice via `VCycleLatticeMerger`. */
+  async mergeLatticeFrom(
+    sourceRoots: readonly string[],
+    options: {
+      excludeTasks?: readonly string[];
+      excludeSourceGroups?: readonly string[];
+      mergeMode?: 'vcycle' | 'mass_weighted';
+      persist?: boolean;
+      config?: LatticeKbConfig;
+    } = {},
+  ): Promise<ArenaLatticeMergeReport> {
+    return mergeArenaLattices({
+      targetRoot: this.root,
+      sourceRoots,
+      excludeTasks: options.excludeTasks,
+      excludeSourceGroups: options.excludeSourceGroups,
+      mergeMode: options.mergeMode,
+      persist: options.persist ?? true,
+      config: options.config ?? this.latticeConfig,
+    });
   }
 
   /**
