@@ -28,6 +28,17 @@ from .fwem_memory import (
     load_memory_token_reader,
     match_embedding_rms_norm,
 )
+from .lattice_memory import (
+    LATTICE_DELTA_SCHEMA,
+    LATTICE_DELTA_SCHEMA_MIXED,
+    LatticeConfig,
+    LatticePositionKB,
+    LatticeReadout,
+    LayeredLatticePositionKB,
+    SparseLatticeDelta,
+    discover_lattice_artifact,
+    ingest_sqlite_kb,
+)
 
 
 def _ensure_hindsight_kb_importable() -> None:
@@ -101,6 +112,31 @@ def _decoder_geometry_from_shared_model(shared_model, *, key_dim: int, value_dim
 _ACTIVE_PM_SCOPE: contextvars.ContextVar[str | tuple[str, ...] | None] = contextvars.ContextVar(
     "natlang_position_memory_active_scope", default=None
 )
+_ACTIVE_PM_DELTAS: contextvars.ContextVar[tuple[LatticePositionKB | SparseLatticeDelta, ...]] = contextvars.ContextVar(
+    "natlang_position_memory_active_deltas", default=()
+)
+
+
+def _coerce_lattice_overlay(
+    item: LatticePositionKB | SparseLatticeDelta | str | Path,
+    *,
+    device: torch.device | str | None = None,
+) -> LatticePositionKB | SparseLatticeDelta:
+    """Coerce a delta/layer object or checkpoint path into a live ``SparseLatticeDelta`` or ``LatticePositionKB``."""
+    if isinstance(item, SparseLatticeDelta):
+        return item.to(device) if device is not None else item
+    if isinstance(item, LatticePositionKB):
+        return item.to(torch.device(device)) if device is not None else item
+    if isinstance(item, (str, Path)):
+        p = Path(item)
+        if p.is_dir():
+            return LatticePositionKB.load(p, device=device)
+        payload = torch.load(p, map_location="cpu", weights_only=True)
+        schema = payload.get("schema") if isinstance(payload, dict) else None
+        if schema in (LATTICE_DELTA_SCHEMA, LATTICE_DELTA_SCHEMA_MIXED):
+            return SparseLatticeDelta.from_payload(payload, device=device)
+        return LatticePositionKB.from_payload(payload, device=device)
+    raise TypeError(f"Unsupported lattice overlay type: {type(item).__name__}")
 
 
 def _normalize_scope_filter(scope: str | Sequence[str] | None) -> tuple[str, ...] | None:
@@ -147,9 +183,13 @@ class PositionMemoryRuntime:
         has_usefulness: bool = False,
         bank_scope_ids: torch.Tensor | None = None,
         scope_to_id: dict[str, int] | None = None,
+        lattice_kb: LatticePositionKB | LayeredLatticePositionKB | None = None,
+        lattice_kb_path: Path | None = None,
     ) -> None:
         self.reader = reader
         self.kb = kb
+        self.lattice_kb = lattice_kb
+        self.lattice_kb_path = lattice_kb_path
         self._lookup_fn = lookup_fn
         self.directory = directory
         self.checkpoint_path = checkpoint_path
@@ -182,16 +222,129 @@ class PositionMemoryRuntime:
         self._total_queries = 0
         self._total_memory_token_reads = 0
         self._last_hit_mask_local = threading.local()
+        self._last_readout_local = threading.local()
+        self._attached_deltas: list[tuple[str, LatticePositionKB | SparseLatticeDelta]] = []
+        self._layered_view: LayeredLatticePositionKB | None = None
+        if self._lookup_fn is None and self.lattice_kb is not None:
+            self._lookup_fn = self._lattice_lookup
+
+    @property
+    def lattice_active(self) -> bool:
+        return self.lattice_kb is not None
+
+    def _lattice_device(self) -> torch.device | None:
+        if isinstance(self.lattice_kb, LatticePositionKB):
+            return self.lattice_kb.storage.shallow_M.device
+        if isinstance(self.lattice_kb, LayeredLatticePositionKB):
+            return self.lattice_kb.base_kb.storage.shallow_M.device
+        return None
+
+    def _rebuild_layered_view_unlocked(self) -> None:
+        if self.lattice_kb is None or not self._attached_deltas:
+            self._layered_view = None
+            return
+        if isinstance(self.lattice_kb, LayeredLatticePositionKB):
+            base_layers = list(self.lattice_kb.layers)
+            base_names = list(self.lattice_kb.layer_names)
+        else:
+            base_layers = [self.lattice_kb]
+            base_names = ["base"]
+        extra_names = [n for n, _ in self._attached_deltas]
+        extra_layers = [d for _, d in self._attached_deltas]
+        self._layered_view = LayeredLatticePositionKB(
+            [*base_layers, *extra_layers],
+            layer_names=[*base_names, *extra_names],
+        )
+
+    def attach_delta(
+        self,
+        delta: LatticePositionKB | SparseLatticeDelta | str | Path,
+        *,
+        name: str | None = None,
+    ) -> str:
+        """Attach a non-mutating sparse delta or overlay lattice on top of the shared base lattice."""
+        if self.lattice_kb is None:
+            raise RuntimeError("attach_delta requires an active Differentiable Lattice Memory backend")
+        overlay = _coerce_lattice_overlay(delta, device=self._lattice_device())
+        with self._lock:
+            dname = name or f"delta_{len(self._attached_deltas)}"
+            self._attached_deltas = [(n, d) for n, d in self._attached_deltas if n != dname]
+            self._attached_deltas.append((dname, overlay))
+            self._rebuild_layered_view_unlocked()
+        return dname
+
+    def detach_delta(self, name: str | None = None) -> bool:
+        """Detach a named delta overlay (or the most recently attached delta when ``name is None``)."""
+        with self._lock:
+            if not self._attached_deltas:
+                return False
+            if name is None:
+                self._attached_deltas.pop()
+                self._rebuild_layered_view_unlocked()
+                return True
+            before = len(self._attached_deltas)
+            self._attached_deltas = [(n, d) for n, d in self._attached_deltas if n != name]
+            changed = len(self._attached_deltas) != before
+            if changed:
+                self._rebuild_layered_view_unlocked()
+            return changed
+
+    def clear_deltas(self) -> None:
+        with self._lock:
+            self._attached_deltas.clear()
+            self._layered_view = None
+
+    def _active_lattice(self) -> LatticePositionKB | LayeredLatticePositionKB | None:
+        if self.lattice_kb is None:
+            return None
+        with self._lock:
+            current = self._layered_view if self._layered_view is not None else self.lattice_kb
+        req_deltas = _ACTIVE_PM_DELTAS.get()
+        if not req_deltas:
+            return current
+        if isinstance(current, LayeredLatticePositionKB):
+            return current.with_extra_layers(req_deltas)
+        return LayeredLatticePositionKB(
+            [current, *req_deltas],
+            layer_names=["base", *[f"req_delta_{i}" for i in range(len(req_deltas))]],
+        )
 
     @contextmanager
-    def scoped(self, scope: str | Sequence[str] | None):
-        """Temporarily bind a per-request Position-Memory scope filter in the current context."""
+    def scoped(
+        self,
+        scope: str | Sequence[str] | None = None,
+        *,
+        deltas: (
+            LatticePositionKB
+            | SparseLatticeDelta
+            | str
+            | Path
+            | Sequence[LatticePositionKB | SparseLatticeDelta | str | Path]
+            | None
+        ) = None,
+    ):
+        """Temporarily bind a per-request Position-Memory scope filter and/or non-mutating lattice delta overlays."""
         norm = _normalize_scope_filter(scope)
-        token = _ACTIVE_PM_SCOPE.set(norm)
+        scope_token = _ACTIVE_PM_SCOPE.set(norm)
+        delta_token = None
+        if deltas is not None:
+            if self.lattice_kb is None:
+                _ACTIVE_PM_SCOPE.reset(scope_token)
+                raise RuntimeError("scoped(..., deltas=...) requires an active Differentiable Lattice Memory backend")
+            if isinstance(deltas, (LatticePositionKB, SparseLatticeDelta, str, Path)):
+                raw_deltas = [deltas]
+            else:
+                raw_deltas = list(deltas)
+            dev = self._lattice_device()
+            coerced = tuple(_coerce_lattice_overlay(d, device=dev) for d in raw_deltas)
+            prev = _ACTIVE_PM_DELTAS.get()
+            delta_token = _ACTIVE_PM_DELTAS.set((*prev, *coerced))
         try:
             yield
         finally:
-            _ACTIVE_PM_SCOPE.reset(token)
+            if delta_token is not None:
+                _ACTIVE_PM_DELTAS.reset(delta_token)
+            _ACTIVE_PM_SCOPE.reset(scope_token)
 
     @classmethod
     def from_dir(
@@ -208,8 +361,17 @@ class PositionMemoryRuntime:
         expected_checkpoint_sha256: str | None = None,
         strict_identity: bool = False,
         memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
+        lattice_backend: bool | None = None,
+        lattice_kb_path: str | Path | None = None,
+        lattice_config: LatticeConfig | None = None,
     ) -> "PositionMemoryRuntime":
-        """Load an exported `train_position_memory.py` directory (or `position-memory.pt`) onto `shared_model`."""
+        """Load an exported `train_position_memory.py` directory (or `position-memory.pt`) onto `shared_model`.
+
+        Automatically detects and activates a Differentiable Lattice Memory artifact
+        (``lattice-kb.pt``, ``lattice-memory.pt``, or ``lattice_kb/``) alongside or replacing
+        ``SQLiteKB`` unless ``lattice_backend=False``. Passing ``lattice_backend=True`` without
+        a precompiled lattice artifact compiles the directory's ``SQLiteKB`` on the fly.
+        """
         _ensure_hindsight_kb_importable()
         from hindsight_kb.kb.sqlite import SQLiteKB
         from hindsight_kb.models.position_reader import (
@@ -248,6 +410,147 @@ class PositionMemoryRuntime:
                     f"checkpoint SHA-256 {expected_checkpoint_sha256!r}"
                 )
 
+        # Infer key_dim / value_dim directly from the saved reader weights.
+        reader_sd = saved["reader"]
+        key_dim = int(reader_sd["address.weight"].shape[0])
+        value_dim = None
+        for k, v in reader_sd.items():
+            if k.startswith("residual.") and k.endswith(".weight"):
+                value_dim = int(v.shape[1])
+                break
+            if k.startswith("kv.") and k.endswith(".weight"):
+                value_dim = int(v.shape[1])
+                break
+        if value_dim is None:
+            raise ValueError(f"Could not infer value_dim from {ckpt_path} reader state_dict")
+
+        # Determine whether to use Differentiable Lattice Memory or legacy SQLiteKB.
+        found_lattice_path: Path | None = None
+        if lattice_backend is not False:
+            if lattice_kb_path is not None:
+                found_lattice_path = Path(lattice_kb_path).resolve(strict=True)
+            else:
+                found_lattice_path = discover_lattice_artifact(directory, saved_meta=saved)
+
+        use_lattice = (found_lattice_path is not None and lattice_backend is not False) or bool(lattice_backend)
+
+        if use_lattice:
+            geometry, raw_layer_types = _decoder_geometry_from_shared_model(
+                shared_model, key_dim=key_dim, value_dim=value_dim
+            )
+            reader = PositionReader(
+                geometry,
+                raw_layer_types,
+                query_layer=int(saved["query_layer"]),
+                sliding=bool(saved.get("sliding", False)),
+                pre_address_norm=bool(saved.get("pre_address_norm", False)),
+                **_verifier_kwargs_from_saved(saved),
+                **_ffn_lora_kwargs_from_saved(saved),
+                **_fwem_kwargs_from_saved(saved),
+            )
+            reader.load_state_dict(reader_sd, strict=True)
+            embed_weight = getattr(shared_model.port, "embedding_weight", None)
+            target_device = torch.device(device) if device is not None else embed_weight.device
+            reader = reader.to(target_device).requires_grad_(False).eval()
+            embed_rms = compute_embedding_rms_norm(embed_weight) if embed_weight is not None else None
+
+            if found_lattice_path is not None:
+                lkb = LatticePositionKB.load(found_lattice_path, device=target_device)
+                eff_kb_path = found_lattice_path
+            else:
+                # Compile from SQLiteKB on the fly when lattice_backend=True and no lattice-kb.pt exists yet.
+                kb_name = saved.get("kb") or "kb.sqlite"
+                sqlite_path = (directory / kb_name).resolve()
+                if not sqlite_path.is_file():
+                    for cand_name in ("knowledge-best.sqlite", "kb.sqlite"):
+                        cand = directory / cand_name
+                        if cand.is_file():
+                            sqlite_path = cand.resolve()
+                            break
+                    else:
+                        raise FileNotFoundError(
+                            f"lattice_backend=True requested but neither lattice-kb.pt nor SQLite KB found in {directory}"
+                        )
+                lkb = ingest_sqlite_kb(
+                    sqlite_path,
+                    key_dim=key_dim,
+                    value_dim=value_dim,
+                    scopes=scope,
+                    config=lattice_config,
+                    device=target_device,
+                )
+                eff_kb_path = sqlite_path
+
+            lkb = lkb.to(target_device).requires_grad_(False).eval()
+            if lkb.config.key_dim != key_dim or lkb.config.value_dim != value_dim:
+                raise ValueError(
+                    f"Lattice KB dims ({lkb.config.key_dim}, {lkb.config.value_dim}) "
+                    f"do not match PositionReader dims ({key_dim}, {value_dim})"
+                )
+
+            req_scopes = _normalize_scope_filter(scope)
+            if req_scopes is None:
+                selected_scopes = tuple(lkb.scopes)
+                chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else "*"
+            else:
+                selected_scopes = tuple(req_scopes)
+                chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else ",".join(selected_scopes)
+
+            eff_top_k = int(saved.get("top_k", 4)) if top_k is None else int(top_k)
+            eff_threshold = float(saved.get("threshold", 0.0)) if threshold is None else float(threshold)
+
+            mtr = memory_token_reader
+            if mtr is None:
+                inline_mtr = saved.get("memory_token_reader")
+                sidecar_mtr = directory / MEMORY_TOKEN_READER_FILENAME
+                if isinstance(inline_mtr, dict) and "state_dict" in inline_mtr:
+                    mtr = load_memory_token_reader(inline_mtr, device=target_device)
+                elif sidecar_mtr.is_file():
+                    mtr = load_memory_token_reader(sidecar_mtr, device=target_device)
+            if mtr is not None:
+                mtr = mtr.to(target_device).requires_grad_(False).eval()
+                if embed_rms is not None and float(mtr.target_embed_rms.item()) < 0.0:
+                    mtr.set_target_embed_rms(target_rms=embed_rms)
+
+            cache_identity_fields: dict[str, Any] = {
+                "backend": "lattice",
+                "checkpoint_path": str(ckpt_path),
+                "lattice_kb_path": str(eff_kb_path),
+                "lattice_router_fingerprint": lkb.router.fingerprint(),
+                "scope": chosen_scope,
+                "loaded_scopes": list(selected_scopes),
+                "top_k": eff_top_k,
+                "threshold": eff_threshold,
+                "ffn_lora_rank": int(getattr(reader, "ffn_lora_rank", 0)),
+                "embed_rms_target": getattr(reader, "embed_rms_target", None),
+            }
+            if mtr is not None:
+                cache_identity_fields["memory_token_reader_active"] = True
+            cache_identity = canonical_json_sha256_hex(cache_identity_fields)
+
+            runtime = cls(
+                reader=reader,
+                kb=None,
+                lookup_fn=None,
+                directory=directory,
+                checkpoint_path=ckpt_path,
+                kb_path=eff_kb_path,
+                scope=chosen_scope,
+                top_k=eff_top_k,
+                threshold=eff_threshold,
+                kb_records=int(lkb.num_records),
+                decoder_identity=saved_identity,
+                cache_identity=cache_identity,
+                embedding_rms=embed_rms,
+                memory_token_reader=mtr,
+                loaded_scopes=selected_scopes,
+                scope_to_id=dict(lkb.scope_to_id),
+                lattice_kb=lkb,
+                lattice_kb_path=eff_kb_path,
+            )
+            runtime._lookup_fn = runtime._lattice_lookup
+            return runtime
+
         kb_name = saved.get("kb") or "kb.sqlite"
         kb_path = (directory / kb_name).resolve()
         if not kb_path.is_file():
@@ -261,20 +564,6 @@ class PositionMemoryRuntime:
                     f"Position memory KB SQLite file not found at {kb_path} "
                     f"(or {directory / 'knowledge-best.sqlite'} / {directory / 'kb.sqlite'})"
                 )
-
-        # Infer key_dim / value_dim directly from the saved reader weights so SQLiteKB opens with exact dims.
-        reader_sd = saved["reader"]
-        key_dim = int(reader_sd["address.weight"].shape[0])
-        value_dim = None
-        for k, v in reader_sd.items():
-            if k.startswith("residual.") and k.endswith(".weight"):
-                value_dim = int(v.shape[1])
-                break
-            if k.startswith("kv.") and k.endswith(".weight"):
-                value_dim = int(v.shape[1])
-                break
-        if value_dim is None:
-            raise ValueError(f"Could not infer value_dim from {ckpt_path} reader state_dict")
 
         index_mode = index or str(saved.get("index") or "exact")
         kb = SQLiteKB(kb_path, key_dim, value_dim, index=index_mode, readonly=True)
@@ -567,17 +856,95 @@ class PositionMemoryRuntime:
         self._record_hits(all_hits)
         return torch.cat(chunks, dim=0).reshape(*query.shape[:-1], val_dim)
 
+    def _lattice_lookup(
+        self,
+        query: torch.Tensor,
+        *,
+        hidden: torch.Tensor | None = None,
+        reader=None,
+        scope: str | Sequence[str] | None = None,
+        uncertainty: torch.Tensor | None = None,
+        force_max_tier: int | None = None,
+    ) -> torch.Tensor:
+        """Conflict-driven iterative deepening lookup over Differentiable Lattice Memory.
+
+        Caches the full uncollapsed ``LatticeReadout`` (shallow/deep split + per-depth x head-group
+        slots) on thread-local state so ``ffn_hyperlora_value(...)`` routes shallow slots to
+        ``PositionMemoryFFNHyperLoRA`` while deep high-confidence slots drive factual residual edits.
+        """
+        del reader
+        active_kb = self._active_lattice()
+        if active_kb is None:
+            raise RuntimeError("Lattice lookup invoked without an attached lattice_kb")
+
+        eff_unc = uncertainty
+        if (
+            eff_unc is None
+            and self.memory_token_reader is not None
+            and hidden is not None
+            and int(hidden.shape[-1]) == int(self.memory_token_reader.hidden_dim)
+        ):
+            eff_unc = self.memory_token_reader.gate_score(hidden)
+
+        readout = active_kb.read(
+            query,
+            uncertainty=eff_unc,
+            force_max_tier=force_max_tier,
+            scope=scope,
+        )
+        self._last_readout_local.readout = readout
+        self._record_hits(readout.hit_mask)
+        return readout.deep_value
+
+    def last_lattice_readout(self) -> LatticeReadout | None:
+        return getattr(self._last_readout_local, "readout", None)
+
+    def last_shallow_value(self) -> torch.Tensor | None:
+        ro = self.last_lattice_readout()
+        return None if ro is None else ro.shallow_value
+
+    def last_deep_value(self) -> torch.Tensor | None:
+        ro = self.last_lattice_readout()
+        return None if ro is None else ro.deep_value
+
+    def ffn_hyperlora_value(self, retrieved: torch.Tensor) -> torch.Tensor:
+        """Select the value routed to ``PositionMemoryFFNHyperLoRA``.
+
+        On Differentiable Lattice Memory backends, returns the uncollapsed shallow-depth
+        (``d <= 4``) behavioral readout while deep factual slots flow into residual/KV edits.
+        On legacy SQLiteKB backends, returns ``retrieved`` unchanged.
+        """
+        if self.lattice_kb is None:
+            return retrieved
+        ro = self.last_lattice_readout()
+        if ro is not None and ro.shallow_value.shape == retrieved.shape:
+            return ro.shallow_value.to(device=retrieved.device, dtype=retrieved.dtype)
+        return retrieved
+
     def lookup(
         self,
         query: torch.Tensor,
         *,
         hidden: torch.Tensor | None = None,
         scope: str | Sequence[str] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        uncertainty: torch.Tensor | None = None,
+        force_max_tier: int | None = None,
+        return_readout: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, LatticeReadout | None]:
         """Run live per-token KB retrieval and return ``(retrieved_values, hit_mask_bool)``."""
         self._last_hit_mask_local.mask = None
+        self._last_readout_local.readout = None
         eff_scope = scope if scope is not None else _ACTIVE_PM_SCOPE.get()
-        if self._bank_keys is not None and self._lookup_fn == self._resident_bank_lookup:
+        if self.lattice_kb is not None and self._lookup_fn == self._lattice_lookup:
+            retrieved = self._lattice_lookup(
+                query,
+                hidden=hidden,
+                reader=self.reader,
+                scope=eff_scope,
+                uncertainty=uncertainty,
+                force_max_tier=force_max_tier,
+            )
+        elif self._bank_keys is not None and self._lookup_fn == self._resident_bank_lookup:
             retrieved = self._resident_bank_lookup(
                 query, hidden=hidden, reader=self.reader, scope=eff_scope
             )
@@ -592,7 +959,31 @@ class PositionMemoryRuntime:
             )
         else:
             mask = mask.reshape(*query.shape[:-1])
+        if return_readout:
+            return retrieved, mask, self.last_lattice_readout()
         return retrieved, mask
+
+    def lookup_split(
+        self,
+        query: torch.Tensor,
+        *,
+        hidden: torch.Tensor | None = None,
+        scope: str | Sequence[str] | None = None,
+        uncertainty: torch.Tensor | None = None,
+        force_max_tier: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, LatticeReadout | None]:
+        """Return ``(shallow_for_hyperlora, deep_for_residual, hit_mask, readout)``."""
+        retrieved, mask, readout = self.lookup(
+            query,
+            hidden=hidden,
+            scope=scope,
+            uncertainty=uncertainty,
+            force_max_tier=force_max_tier,
+            return_readout=True,
+        )
+        if readout is not None:
+            return readout.shallow_value, readout.deep_value, mask, readout
+        return retrieved, retrieved, mask, None
 
     @property
     def query_layer(self) -> int:
@@ -642,7 +1033,11 @@ class PositionMemoryRuntime:
         if self.memory_token_reader is None:
             return False, None, 0.0
 
+        fwem_unc = self.memory_token_reader.gate_score(hidden) if self.lattice_kb is not None else None
+
         def _mtr_lookup(q: torch.Tensor, *, hidden: torch.Tensor | None = None):
+            if self.lattice_kb is not None:
+                return self.lookup(q, hidden=None, scope=scope, uncertainty=fwem_unc)
             return self.lookup(q, hidden=None, scope=scope)
 
         saved_rms = float(self.memory_token_reader.target_embed_rms.item())
@@ -728,8 +1123,10 @@ class PositionMemoryRuntime:
             if hasattr(self.reader, "ffn_lora_metrics")
             else {"ffn_lora_norm": 0.0, "ffn_lora_gate_scale": 0.0}
         )
-        return {
+        payload: dict[str, Any] = {
             "position_memory_active": True,
+            "backend": "lattice" if self.lattice_kb is not None else "sqlite",
+            "lattice_memory_active": self.lattice_kb is not None,
             "position_memory_dir": str(self.directory),
             "position_memory_hits": hits,
             "position_memory_tokens": tokens,
@@ -751,6 +1148,21 @@ class PositionMemoryRuntime:
             "kb_records": self.kb_records,
             "decoder_identity": self.decoder_identity,
         }
+        if self.lattice_kb is not None:
+            active_lkb = self._active_lattice()
+            ltel = active_lkb.telemetry() if active_lkb is not None else self.lattice_kb.telemetry()
+            with self._lock:
+                attached_names = [n for n, _ in self._attached_deltas]
+            ltel["attached_deltas"] = attached_names
+            ltel["attached_delta_count"] = len(attached_names)
+            payload["lattice_memory"] = ltel
+            # Surface key lattice deepening telemetry directly at top-level as well for convenience.
+            payload["tier0_only_frac"] = float(ltel.get("tier0_only_frac", 0.0))
+            payload["tier1_frac"] = float(ltel.get("tier1_frac", 0.0))
+            payload["tier2_frac"] = float(ltel.get("tier2_frac", 0.0))
+            payload["miss_abstention_rate"] = float(ltel.get("miss_abstention_rate", 0.0))
+            payload["overflow_hits"] = int(ltel.get("overflow_hits", 0))
+        return payload
 
     def close(self) -> None:
         if self.kb is not None:

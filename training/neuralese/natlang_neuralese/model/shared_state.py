@@ -1347,7 +1347,8 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
             pm_hits = int(pm_hit_mask.sum().item())
             pm_tokens = int(pm_hit_mask.numel())
             if pm_reader.has_ffn_hyperlora:
-                pm_ffn_z = pm_reader.ffn_hyperlora.encode_context(pm_retrieved)
+                pm_ffn_val = pm.ffn_hyperlora_value(pm_retrieved) if hasattr(pm, "ffn_hyperlora_value") else pm_retrieved
+                pm_ffn_z = pm_reader.ffn_hyperlora.encode_context(pm_ffn_val)
         pm_kv_edit = None
         if pm_retrieved is not None:
             h, pm_kv_edit = pm_reader.apply_layer(i, h, pm_retrieved)

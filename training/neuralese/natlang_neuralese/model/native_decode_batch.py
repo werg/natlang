@@ -44,7 +44,8 @@ def native_step_batch(model, ids, caches, *, producing=None, position_memory=Non
             pm_query = pm_reader.query(h)
             pm_retrieved, pm_hit_mask = pm.lookup(pm_query, hidden=h)
             if pm_reader.has_ffn_hyperlora:
-                pm_ffn_z = pm_reader.ffn_hyperlora.encode_context(pm_retrieved)
+                pm_ffn_val = pm.ffn_hyperlora_value(pm_retrieved) if hasattr(pm, "ffn_hyperlora_value") else pm_retrieved
+                pm_ffn_z = pm_reader.ffn_hyperlora.encode_context(pm_ffn_val)
         pm_kv_edit = None
         if pm_retrieved is not None:
             h, pm_kv_edit = pm_reader.apply_layer(layer_index, h, pm_retrieved)
