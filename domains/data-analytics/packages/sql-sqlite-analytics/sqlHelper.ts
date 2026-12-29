@@ -89,3 +89,24 @@ export function buildPercentageRatioSql(numeratorExpr: string, denominatorExpr: 
   const safeAlias = quoteIdentifier(alias);
   return `ROUND(CAST(${numeratorExpr} AS REAL) / NULLIF(${denominatorExpr}, 0) * 100.0, ${decimals}) AS ${safeAlias}`;
 }
+
+/** Build a read-only SELECT with optional joins, WHERE filters, and column projection. */
+export function buildJoinFilterProjectSql(opts: {
+  from: string;
+  joins?: { type: 'INNER' | 'LEFT' | 'RIGHT' | 'FULL'; table: string; on: string }[];
+  where?: string;
+  columns: string[];
+  orderBy?: string;
+  limit?: number;
+}): string {
+  const from = quoteIdentifier(opts.from);
+  const joins = (opts.joins ?? []).map((j) => {
+    const t = quoteIdentifier(j.table);
+    return `${j.type} JOIN ${t} ON ${j.on}`;
+  }).join(' ');
+  const where = opts.where ? `WHERE ${opts.where}` : '';
+  const cols = opts.columns.map((c) => quoteIdentifier(c)).join(', ');
+  const order = opts.orderBy ? `ORDER BY ${opts.orderBy}` : '';
+  const lim = opts.limit !== undefined ? `LIMIT ${opts.limit}` : '';
+  return `SELECT ${cols} FROM ${from}${joins ? ' ' + joins : ''}${where ? ' ' + where : ''}${order ? ' ' + order : ''}${lim ? ' ' + lim : ''};`;
+}
