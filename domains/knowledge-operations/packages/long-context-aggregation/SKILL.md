@@ -24,3 +24,8 @@ Use `chunkRecords.ts` (`classifyContextRecords`, `loadAndBatchContext`, `parseCo
    Or call the runtime primitives directly inside `eval`: `await askBatch(prompts, { concurrency: 4, instruction })` for parallel fan-out, `await compressOutput(textOrHandle, goal, { representation: 'text' })` for lossless query-conditioned compaction, and `await spawnInspector(question, { paths })` for isolated multi-file reads.
 3. **Keep deterministic work in crisp code.** Exact string matching, date/user filtering, numeric comparisons, deduplication, and final counting/ranking belong in JS inside `eval` with zero model calls.
 4. **Aggregate and verify before finishing.** Confirm `totalRecords` matches expected record count, verify exact answer formatting (`answer.txt` or `answer.json`), and write the final answer cleanly.
+
+## Graduated Experience
+
+<!-- kb:kb_fc52ad12d22b -->
+- **[pkg:long-context-aggregation | lift=0.34]** Multi-document search-and-answer: read BRIEF.md + corpus/index.json, grep/search only the docs that match the question keywords (do not cat every doc), cross-verify the answer across 2+ docs, then write the exact answer to answer.json.
