@@ -608,13 +608,20 @@ def test_n1_overflow_threshold_098_preserves_clustered_key_recall() -> None:
     assert top1_acc >= 0.98, f"Expected clustered-key top-1 recall >= 0.98, got {top1_acc:.4f}"
     assert cos_mean >= 0.90, f"Expected clustered-key cosine >= 0.90, got {cos_mean:.4f}"
 
-    # Verify old 0.72 threshold fails badly on the exact same clustered bank!
+    # Verify strict 0.98-0.995 safety floor protects clustered keys even if a low threshold is passed,
+    # and never-stored keys at cos=0.85 to an overflow entry do not trigger false overflow hits.
     bad_cfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim, overflow_match_threshold=0.72)
     bad_lkb = LatticePositionKB(bad_cfg, bank=lkb.bank.clone_lattice(share_router=False))
-    bad_lkb.bank.config.overflow_match_cos = 0.72
+    bad_lkb._restore_raw_log(lkb._raw_log_payload())
     ro_bad = bad_lkb.read(keys, uncertainty=torch.full((64,), 2.0), force_max_tier=2)
     bad_top1 = float(((F.normalize(ro_bad.deep_value, dim=-1) @ vals.T).argmax(dim=-1) == torch.arange(64)).float().mean().item())
-    assert top1_acc > bad_top1 + 0.30
+    assert bad_top1 >= 0.98
+
+    noise = torch.randn_like(keys[:8])
+    noise = F.normalize(noise - (noise * keys[:8]).sum(dim=-1, keepdim=True) * keys[:8], dim=-1)
+    q_cos85 = 0.85 * keys[:8] + math.sqrt(1.0 - 0.85**2) * noise
+    ro_85 = lkb.read(q_cos85, force_max_tier=2)
+    assert not bool(ro_85.overflow_hit_mask.any().item())
 
 
 def test_n2_prefix_cache_key_isolates_request_deltas_and_kb_generation(tmp_path: Path) -> None:
@@ -1018,3 +1025,314 @@ def test_compact_memory_allocation_4096_records_dv1024() -> None:
     ro = lkb.read(k[:64])
     assert bool(ro.hit_mask.all().item())
     assert float(F.cosine_similarity(ro.deep_value, v[:64], dim=-1).mean().item()) >= 0.95
+
+
+# ---------------------------------------------------------------------------
+# 6. Re-Review Regression Suite: Items 1, 3, 5, 9(a)-(e) & Readability
+# ---------------------------------------------------------------------------
+
+
+def test_item1_rewrite_one_key_among_512_and_near_duplicate_preservation() -> None:
+    """Item 1: Rewriting an existing key among 512 returns the NEW value; near-duplicates stay distinct."""
+    torch.manual_seed(901)
+    key_dim, value_dim = 128, 64
+    keys = F.normalize(torch.randn(512, key_dim), dim=-1)
+    vals = torch.randn(512, value_dim)
+
+    lkb = ingest_kv_tensors(keys, vals, record_ids=list(range(512)))
+    assert lkb.num_records == 512
+
+    new5 = torch.randn(1, value_dim)
+    new6 = torch.randn(1, value_dim)
+    lkb.append_kv(keys[5:6], new5, record_ids=[5])
+    lkb.append_kv(keys[6:7], new6)
+    assert lkb.num_records == 512
+
+    out5 = lkb.read(keys[5:6]).deep_value
+    out6 = lkb.read(keys[6:7]).deep_value
+    assert float(F.cosine_similarity(out5, new5, dim=-1).item()) >= 0.99
+    assert float(F.cosine_similarity(out6, new6, dim=-1).item()) >= 0.99
+
+    # Unrelated delete triggers rebuild from raw log; both rewrites must remain authoritative.
+    assert lkb.delete([511]) == 1
+    assert lkb.num_records == 511
+    out5_reb = lkb.read(keys[5:6]).deep_value
+    out6_reb = lkb.read(keys[6:7]).deep_value
+    assert float(F.cosine_similarity(out5_reb, new5, dim=-1).item()) >= 0.99
+    assert float(F.cosine_similarity(out6_reb, new6, dim=-1).item()) >= 0.99
+
+    # Near-duplicate keys (cos=0.9995) in one batch must NOT overwrite each other in overflow.
+    a = F.normalize(torch.randn(8, key_dim), dim=-1)
+    n_vec = torch.randn_like(a)
+    n_vec = F.normalize(n_vec - (n_vec * a).sum(dim=-1, keepdim=True) * a, dim=-1)
+    b = 0.9995 * a + math.sqrt(1.0 - 0.9995**2) * n_vec
+    va, vb = torch.randn(8, value_dim), torch.randn(8, value_dim)
+    dup_kb = ingest_kv_tensors(torch.cat((a, b), dim=0), torch.cat((va, vb), dim=0))
+    ra, rb = dup_kb.read(a).deep_value, dup_kb.read(b).deep_value
+    assert float(((ra - va).norm(dim=-1) / va.norm(dim=-1)).mean().item()) < 0.05
+    assert float(((rb - vb).norm(dim=-1) / vb.norm(dim=-1)).mean().item()) < 0.05
+
+
+def test_item3_pinned_lattice_memory_commit_in_packaging_and_bootstrap() -> None:
+    """Item 3: All packaging, Docker, and Colab bootstrap files pin the reviewed lattice-memory commit."""
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@c1d3395e4a88630877569218d68d13ca663515f1"
+    for rel in (
+        "pyproject.toml",
+        "training/neuralese/docker/requirements.txt",
+        "scripts/colab/bootstrap.py",
+    ):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert pinned in text, f"Missing pinned lattice-memory URL in {rel}"
+
+
+def test_item5_clustered_unseen_key_abstention() -> None:
+    """Item 5: Clustered unseen keys from the same clusters abstain cleanly (with or without overflow)."""
+    g = torch.Generator().manual_seed(5051)
+    key_dim, value_dim = 128, 64
+    for n_rec in (64, 256):
+        n_cl = max(1, n_rec // 32)
+        centres = F.normalize(torch.randn(n_cl, key_dim, generator=g), dim=-1)
+        keys = F.normalize(
+            centres.repeat_interleave(32, dim=0)
+            + 0.33 * F.normalize(torch.randn(n_rec, key_dim, generator=g), dim=-1),
+            dim=-1,
+        )
+        vals = torch.randn(n_rec, value_dim, generator=g)
+        pick = torch.randint(0, n_cl, (128,), generator=g)
+        fresh = F.normalize(
+            centres[pick] + 0.33 * F.normalize(torch.randn(128, key_dim, generator=g), dim=-1),
+            dim=-1,
+        )
+
+        lkb = ingest_kv_tensors(keys, vals)
+        ro_stored = lkb.read(keys[:64])
+        assert float(ro_stored.hit_mask.float().mean().item()) == 1.0
+        assert float(F.cosine_similarity(ro_stored.deep_value, vals[:64], dim=-1).mean().item()) >= 0.98
+
+        # Noisy stored key (cos=0.95) still hits.
+        noise = torch.randn_like(keys[:64])
+        noise = F.normalize(noise - (noise * keys[:64]).sum(dim=-1, keepdim=True) * keys[:64], dim=-1)
+        q95 = 0.95 * keys[:64] + math.sqrt(1.0 - 0.95**2) * noise
+        ro_95 = lkb.read(q95)
+        assert float(ro_95.hit_mask.float().mean().item()) >= 0.95
+
+        # Unseen keys from the SAME clusters abstain cleanly (both with and without overflow).
+        ro_fresh = lkb.read(fresh)
+        assert float(ro_fresh.hit_mask.float().mean().item()) < 0.05
+        missed = ~ro_fresh.hit_mask
+        assert float(ro_fresh.deep_value[missed].norm(dim=-1).max().item()) == 0.0
+
+        ov_cnt = lkb.bank.main_state.overflow_count
+        lkb.bank.main_state.overflow_count = 0
+        try:
+            ro_no_ovf = lkb.read(fresh)
+            assert float(ro_no_ovf.hit_mask.float().mean().item()) < 0.05
+        finally:
+            lkb.bank.main_state.overflow_count = ov_cnt
+
+
+def test_item9a_9b_write_through_corrupt_recovery_and_missing_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 9(a)/(b): Write-through save on SQLite compile, fast 2nd load, corrupt recovery, missing kb.sqlite error."""
+    from hindsight_kb.kb.base import Record
+    from hindsight_kb.kb.sqlite import SQLiteKB
+    from hindsight_kb.models.position_reader import PositionReader
+    import natlang_neuralese.serve.position_memory as pm_mod
+
+    engine = _build_tiny_lfm2(tmp_path)
+    actual_ff_dim = int(engine.shared_model.port.layers[0].feed_forward.w3.out_features)
+    key_dim, value_dim = 16, 12
+    geom = SimpleNamespace(
+        hidden_dim=32, ff_dim=actual_ff_dim, kv_heads=2, head_dim=8, key_dim=key_dim, value_dim=value_dim
+    )
+    reader = PositionReader(
+        geom, ("conv", "full_attention", "conv", "full_attention"), query_layer=2, ffn_lora_rank=4
+    )
+    torch.manual_seed(909)
+    keys = F.normalize(torch.randn(16, key_dim), dim=-1)
+    vals = torch.randn(16, value_dim)
+
+    pm_dir = tmp_path / "pm_wt"
+    pm_dir.mkdir()
+    with SQLiteKB(pm_dir / "kb.sqlite", key_dim, value_dim) as skb:
+        skb.upsert([Record(i, keys[i], vals[i], scope="alpha") for i in range(16)])
+        reader.save(
+            pm_dir / "position-memory.pt",
+            decoder_identity="tiny-lfm2@wt",
+            top_k=4,
+            threshold=0.0,
+            database_id=skb.database_id,
+            generation=skb.generation,
+            training_lineage=("t0",),
+            extra={"kb": "kb.sqlite"},
+        )
+
+    # 1. First load compiles from SQLite AND persists lattice-kb.pt atomically!
+    assert not (pm_dir / "lattice-kb.pt").exists()
+    pm1 = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
+    pm1.close()
+    assert (pm_dir / "lattice-kb.pt").is_file()
+
+    # 2. Second load hits the cached artifact without invoking ingest_sqlite_kb!
+    def _fail_ingest(*_args, **_kwargs):
+        raise AssertionError("Second load should hit cached lattice-kb.pt without recompiling!")
+
+    monkeypatch.setattr(pm_mod, "ingest_sqlite_kb", _fail_ingest)
+    pm2 = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
+    try:
+        assert float(F.cosine_similarity(pm2.lookup(keys)[0], vals, dim=-1).mean().item()) >= 0.95
+    finally:
+        pm2.close()
+    monkeypatch.undo()
+
+    # 3. Corrupt artifact beside a valid SQLite recovers cleanly and repairs lattice-kb.pt!
+    (pm_dir / "lattice-kb.pt").write_bytes(b"corrupted-payload")
+    pm3 = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
+    try:
+        assert pm3.lattice_kb.metadata.get("rebuilt_from_corrupt_artifact") is True
+        assert pm3.kb_records == 16
+        reloaded = LatticePositionKB.load(pm_dir / "lattice-kb.pt")
+        assert reloaded.num_records == 16
+    finally:
+        pm3.close()
+
+    # 4. Missing kb.sqlite when checkpoint explicitly names one raises FileNotFoundError!
+    missing_dir = tmp_path / "pm_missing_sqlite"
+    missing_dir.mkdir()
+    (missing_dir / "position-memory.pt").write_bytes((pm_dir / "position-memory.pt").read_bytes())
+    with pytest.raises(FileNotFoundError):
+        PositionMemoryRuntime.from_dir(missing_dir, engine.shared_model, device="cpu")
+
+    # 5. Swapped unrelated kb.sqlite (different database_id) raises ValueError!
+    other_dir = tmp_path / "pm_other"
+    other_dir.mkdir()
+    with SQLiteKB(other_dir / "kb.sqlite", key_dim, value_dim) as skb_other:
+        skb_other.upsert([Record(0, keys[0], vals[0], scope="alpha")])
+    (pm_dir / "lattice-kb.pt").unlink()
+    (pm_dir / "kb.sqlite").write_bytes((other_dir / "kb.sqlite").read_bytes())
+    with pytest.raises(ValueError, match="Position memory KB mismatch"):
+        PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
+
+
+def test_item9c_subtract_sparse_delta_preserves_unrelated_base_overflow() -> None:
+    """Item 9(c): subtract_sparse_delta removes ONLY subtracted package overflow, never wiping base."""
+    torch.manual_seed(913)
+    key_dim, value_dim = 128, 64
+    allk = F.normalize(torch.randn(544, key_dim), dim=-1)
+    allv = torch.randn(544, value_dim)
+    cfg = LatticeConfig(key_dim=key_dim, value_dim=value_dim)
+
+    base = ingest_kv_tensors(allk[:512], allv[:512], config=cfg)
+    base_ovf_before = base.bank.main_state.overflow_count
+    assert base_ovf_before > 400
+
+    upd = LatticePositionKB(cfg, bank=base.bank.clone_lattice(share_router=False))
+    upd.compile_kv_bank(allk, allv, init_router=False)
+    delta = extract_sparse_delta(upd, base, metadata={"package": "pkg_32"})
+    assert delta.overflow_keys.shape[0] <= 40
+
+    applied = apply_sparse_delta(base, delta)
+    undone = subtract_sparse_delta(applied, delta)
+    assert undone.bank.main_state.overflow_count == base_ovf_before
+
+    base_out = undone.read(allk[:256]).deep_value
+    base_relerr = float(((base_out - allv[:256]).norm(dim=-1) / allv[:256].norm(dim=-1)).mean().item())
+    assert base_relerr < 0.02
+
+    pkg_ro = undone.read(allk[512:])
+    assert not bool(pkg_ro.hit_mask.any().item())
+    assert float(pkg_ro.deep_value.norm(dim=-1).max().item()) == 0.0
+
+
+def test_item9d_deleted_values_permanently_stripped_from_saved_artifacts(tmp_path: Path) -> None:
+    """Item 9(d): Deleted records never appear in saved .pt artifacts (full or mixed precision)."""
+    torch.manual_seed(914)
+    key_dim, value_dim = 64, 32
+    keys = F.normalize(torch.randn(32, key_dim), dim=-1)
+    vals = torch.randn(32, value_dim) * 3.0
+    lkb = ingest_kv_tensors(
+        keys, vals, record_ids=list(range(32)), scopes_per_record=["alpha"] * 16 + ["beta"] * 16
+    )
+
+    assert lkb.delete([3]) == 1
+    assert lkb.num_records == 31
+
+    art = tmp_path / "lattice-kb.pt"
+    lkb.save(art)
+    payload = torch.load(art, map_location="cpu", weights_only=True)
+    rl = payload["raw_log"]
+    assert len(rl["active"]) == 31 and all(rl["active"])
+    assert float((rl["values"] - vals[3]).abs().sum(dim=-1).min().item()) > 1e-2
+    assert float((rl["keys"] - keys[3]).abs().sum(dim=-1).min().item()) > 1e-2
+    bp_kv = payload["bank_payload"].get("kv_log_values")
+    if isinstance(bp_kv, torch.Tensor) and bp_kv.numel() > 0:
+        assert float((bp_kv.float() - vals[3]).abs().sum(dim=-1).min().item()) > 1e-2
+
+    mp_art = tmp_path / "lattice-kb-mp.pt"
+    lkb.save_mixed_precision(mp_art)
+    mp_payload = torch.load(mp_art, map_location="cpu", weights_only=True)
+    assert len(mp_payload["raw_log"]["active"]) == 31
+    assert float((mp_payload["raw_log"]["values"].float() - vals[3]).abs().sum(dim=-1).min().item()) > 1e-2
+
+
+def test_item9e_strict_delta_scope_isolation_and_concurrent_atomic_saves(tmp_path: Path) -> None:
+    """Item 9(e): Unscoped deltas never leak into scoped queries; concurrent saves succeed 100%."""
+    import concurrent.futures
+
+    torch.manual_seed(915)
+    key_dim, value_dim = 64, 32
+    keys = F.normalize(torch.randn(32, key_dim), dim=-1)
+    vals = torch.randn(32, value_dim)
+    sec_k = F.normalize(torch.randn(8, key_dim), dim=-1)
+    sec_v = torch.randn(8, value_dim) * 2.0
+
+    base = ingest_kv_tensors(
+        keys, vals, scopes=("alpha", "beta"), scopes_per_record=["alpha"] * 16 + ["beta"] * 16
+    )
+    upd = LatticePositionKB(
+        LatticeConfig.from_dict(base.config.to_dict()),
+        scopes=("alpha", "beta"),
+        bank=base.bank.clone_lattice(share_router=False),
+    )
+    upd.compile_kv_bank(
+        torch.cat((keys, sec_k), dim=0),
+        torch.cat((vals, sec_v), dim=0),
+        scopes_per_record=["alpha"] * 16 + ["beta"] * 24,
+        init_router=False,
+    )
+    d_unscoped_ext = extract_sparse_delta(upd, base)
+    d_unscoped_fit = fit_residual_delta(base, sec_k, sec_v)
+    d_beta_fit = fit_residual_delta(base, sec_k, sec_v, scopes="beta")
+    d_global_fit = fit_residual_delta(base, sec_k, sec_v, scopes="*")
+
+    for leaked_cand in (d_unscoped_ext, d_unscoped_fit, d_beta_fit):
+        layered = LayeredLatticePositionKB([base, leaked_cand])
+        ro_alpha = layered.read(sec_k, scope="alpha")
+        assert not bool(ro_alpha.hit_mask.any().item())
+        assert float(ro_alpha.deep_value.norm(dim=-1).max().item()) == 0.0
+
+    # Explicitly global delta (scopes="*") applies to scoped queries.
+    ro_global = LayeredLatticePositionKB([base, d_global_fit]).read(sec_k, scope="alpha")
+    assert bool(ro_global.hit_mask.all().item())
+    assert float(F.cosine_similarity(ro_global.deep_value, sec_v, dim=-1).mean().item()) >= 0.95
+
+    # Unscoped query (scope=None) still sees unscoped deltas.
+    ro_unscoped_q = LayeredLatticePositionKB([base, d_unscoped_fit]).read(sec_k, scope=None)
+    assert bool(ro_unscoped_q.hit_mask.all().item())
+
+    # Concurrent atomic save stress test: 4 threads x 25 saves to the same target path = 100% ok!
+    target = tmp_path / "conc" / "lattice-kb.pt"
+
+    def _writer(_tid: int) -> int:
+        ok = 0
+        for _ in range(25):
+            base.save(target)
+            ok += 1
+        return ok
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_writer, range(4)))
+    assert sum(results) == 100
+    loaded = LatticePositionKB.load(target)
+    assert loaded.num_records == 32

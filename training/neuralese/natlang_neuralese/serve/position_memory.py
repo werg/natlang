@@ -31,15 +31,47 @@ from .fwem_memory import (
 from .lattice_memory import (
     LATTICE_DELTA_SCHEMA,
     LATTICE_DELTA_SCHEMA_MIXED,
+    LATTICE_KB_FILENAMES,
     LatticeConfig,
     LatticePositionKB,
     LatticeReadout,
     LayeredLatticePositionKB,
     SparseLatticeDelta,
+    compute_sqlite_kb_fingerprint,
     discover_lattice_artifact,
     ingest_sqlite_kb,
     is_lattice_stale_for_sqlite,
 )
+
+
+def _write_through_lattice_artifact(lkb: LatticePositionKB, target_path: Path) -> Path | None:
+    """Persist a freshly compiled lattice artifact atomically, tolerating read-only dirs."""
+    transient_keys = (
+        "rebuilt_from_stale_artifact",
+        "rebuilt_from_corrupt_artifact",
+        "stale_reason",
+    )
+    saved_transient = {k: lkb.metadata.pop(k) for k in transient_keys if k in lkb.metadata}
+    try:
+        return lkb.save(target_path)
+    except OSError:
+        return None
+    finally:
+        lkb.metadata.update(saved_transient)
+
+
+def _validate_sqlite_database_identity(saved: dict[str, Any], sqlite_path: Path) -> None:
+    """Ensure a sibling SQLite KB matches the checkpoint's ``database_id`` when pinned."""
+    saved_db_id = saved.get("database_id")
+    if saved_db_id is None:
+        return
+    live_fp = compute_sqlite_kb_fingerprint(sqlite_path)
+    live_db_id = live_fp.get("database_id")
+    if live_db_id is not None and str(live_db_id) != str(saved_db_id):
+        raise ValueError(
+            f"Position memory KB mismatch: checkpoint expects database_id={saved_db_id!r}, "
+            f"got {live_db_id!r}"
+        )
 
 
 def _ensure_hindsight_kb_importable() -> None:
@@ -549,41 +581,63 @@ class PositionMemoryRuntime:
                 )
 
             if found_lattice_path is not None:
-                lkb = LatticePositionKB.load(found_lattice_path, device=target_device)
                 eff_kb_path = found_lattice_path
-                if sibling_sqlite_path is not None:
-                    stale, stale_reason = is_lattice_stale_for_sqlite(lkb, sibling_sqlite_path, scopes=scope)
-                    if stale:
-                        # Reject stale artifact and cleanly rebuild from live SQLite KB (N6).
-                        lkb = ingest_sqlite_kb(
-                            sibling_sqlite_path,
-                            key_dim=key_dim,
-                            value_dim=value_dim,
-                            scopes=scope,
-                            config=eff_lattice_cfg,
-                            device=target_device,
-                        )
-                        lkb.metadata["rebuilt_from_stale_artifact"] = True
-                        lkb.metadata["stale_reason"] = stale_reason
-                        eff_kb_path = sibling_sqlite_path
+                try:
+                    lkb = LatticePositionKB.load(found_lattice_path, device=target_device)
+                except Exception:
+                    if sibling_sqlite_path is None:
+                        raise
+                    _validate_sqlite_database_identity(saved, sibling_sqlite_path)
+                    lkb = ingest_sqlite_kb(
+                        sibling_sqlite_path,
+                        key_dim=key_dim,
+                        value_dim=value_dim,
+                        scopes=scope,
+                        config=eff_lattice_cfg,
+                        device=target_device,
+                    )
+                    written = _write_through_lattice_artifact(lkb, found_lattice_path)
+                    lkb.metadata["rebuilt_from_corrupt_artifact"] = True
+                    eff_kb_path = written or sibling_sqlite_path
                 else:
-                    saved_db_id = saved.get("database_id")
-                    saved_gen = saved.get("generation")
-                    art_db_id = lkb.metadata.get("database_id")
-                    art_gen = lkb.metadata.get("generation")
-                    if (
-                        saved_db_id is not None
-                        and saved_gen is not None
-                        and art_db_id is not None
-                        and art_gen is not None
-                        and (art_db_id, art_gen) != (saved_db_id, saved_gen)
-                    ):
-                        raise ValueError(
-                            f"Stale lattice artifact mismatch: checkpoint expects {(saved_db_id, saved_gen)!r}, "
-                            f"got {(art_db_id, art_gen)!r}"
+                    if sibling_sqlite_path is not None:
+                        _validate_sqlite_database_identity(saved, sibling_sqlite_path)
+                        stale, stale_reason = is_lattice_stale_for_sqlite(
+                            lkb, sibling_sqlite_path, scopes=scope
                         )
+                        if stale:
+                            # Reject stale artifact, rebuild from live SQLite KB, and write through (N6/Item 9a).
+                            lkb = ingest_sqlite_kb(
+                                sibling_sqlite_path,
+                                key_dim=key_dim,
+                                value_dim=value_dim,
+                                scopes=scope,
+                                config=eff_lattice_cfg,
+                                device=target_device,
+                            )
+                            written = _write_through_lattice_artifact(lkb, found_lattice_path)
+                            lkb.metadata["rebuilt_from_stale_artifact"] = True
+                            lkb.metadata["stale_reason"] = stale_reason
+                            eff_kb_path = written or sibling_sqlite_path
+                    else:
+                        saved_db_id = saved.get("database_id")
+                        saved_gen = saved.get("generation")
+                        art_db_id = lkb.metadata.get("database_id")
+                        art_gen = lkb.metadata.get("generation")
+                        if (
+                            saved_db_id is not None
+                            and saved_gen is not None
+                            and art_db_id is not None
+                            and art_gen is not None
+                            and (art_db_id, art_gen) != (saved_db_id, saved_gen)
+                        ):
+                            raise ValueError(
+                                f"Stale lattice artifact mismatch: checkpoint expects {(saved_db_id, saved_gen)!r}, "
+                                f"got {(art_db_id, art_gen)!r}"
+                            )
             elif sibling_sqlite_path is not None:
-                # Auto-compile from the live SQLite source-of-truth log (D2).
+                # Auto-compile from the live SQLite source-of-truth log and write through atomically (D2/Item 9a).
+                _validate_sqlite_database_identity(saved, sibling_sqlite_path)
                 lkb = ingest_sqlite_kb(
                     sibling_sqlite_path,
                     key_dim=key_dim,
@@ -592,13 +646,23 @@ class PositionMemoryRuntime:
                     config=eff_lattice_cfg,
                     device=target_device,
                 )
-                eff_kb_path = sibling_sqlite_path
+                target_artifact = directory / LATTICE_KB_FILENAMES[0]
+                written = _write_through_lattice_artifact(lkb, target_artifact)
+                eff_kb_path = written or sibling_sqlite_path
             else:
-                # Clean empty 0 -> 0 abstaining lattice state when neither artifact nor SQLite KB exists.
+                explicit_store = (
+                    saved.get("kb") or saved.get("lattice_kb") or saved.get("lattice_memory")
+                )
+                if explicit_store:
+                    raise FileNotFoundError(
+                        f"Position memory KB file not found at {directory / str(explicit_store)} "
+                        f"(checkpoint explicitly references {explicit_store!r})"
+                    )
+                # Clean empty 0 -> 0 abstaining lattice state when checkpoint names no store.
                 empty_cfg = eff_lattice_cfg or LatticeConfig(key_dim=key_dim, value_dim=value_dim)
                 empty_scopes = _normalize_scope_filter(scope) or ("default",)
                 lkb = LatticePositionKB(empty_cfg, scopes=empty_scopes, device=target_device)
-                eff_kb_path = directory / "lattice-kb.pt"
+                eff_kb_path = directory / LATTICE_KB_FILENAMES[0]
 
             if eff_threshold < 0.0 and lattice_config is None:
                 lkb.config.signature_cos_threshold = eff_threshold
