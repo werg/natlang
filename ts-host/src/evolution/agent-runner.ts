@@ -292,6 +292,136 @@ function formatItemSignatures(prefix: string, items: Record<string, ItemRecord>,
  * from `<domainRoot>/kernel/` plus every mounted package using NatLang's canonical `loadCallableFolder`
  * loader so the Executor can call live authored `.nl` workflows AND crisp `.ts` helpers directly in `eval`.
  */
+export interface PackagePreFlightContext {
+  sh: (command: string, options?: { timeoutMs?: number }) => Promise<{ exitCode: number; stdout: string; stderr: string; timedOut?: boolean }>;
+  read: (relPath: string) => Promise<string>;
+  listFiles: (relDir?: string) => Promise<string[]>;
+  workspaceFiles: string[];
+  taskPrompt: string;
+  domainId: string;
+}
+
+export interface PackagePreFlightResult {
+  digest: string;
+  executedHooks: string[];
+  warnings: string[];
+}
+
+function loadPackageTsModuleSandboxed(
+  pkgRootAbs: string,
+  entryAbs: string,
+  cache: Map<string, Record<string, unknown>>,
+): Record<string, unknown> {
+  const normEntry = resolve(entryAbs);
+  const existing = cache.get(normEntry);
+  if (existing) return existing;
+  const rootWithSep = pkgRootAbs.endsWith(sep) ? pkgRootAbs : `${pkgRootAbs}${sep}`;
+  if (normEntry !== pkgRootAbs && !normEntry.startsWith(rootWithSep)) {
+    throw new Error(`preFlight import escapes package root: ${normEntry}`);
+  }
+  const source = readFileSync(normEntry, 'utf8');
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+    fileName: normEntry,
+  }).outputText;
+  const mod: { exports: Record<string, unknown> } = { exports: {} };
+  cache.set(normEntry, mod.exports);
+  const localRequire = (specifier: string): unknown => {
+    if (/^@natlang\/(?:node|browser|core)$/.test(specifier)) {
+      return {
+        __esModule: true,
+        milestone,
+        untrusted,
+        compressOutput: async (input: unknown) => (typeof input === 'string' ? input.slice(0, 2000) : String(input ?? '')),
+      };
+    }
+    if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
+      throw new Error(`preFlight module may only import sibling files inside its package (got "${specifier}")`);
+    }
+    const base = resolve(dirname(normEntry), specifier.replace(/\.(?:ts|js|mjs|cjs)$/, ''));
+    const candidates = [`${base}.ts`, join(base, 'index.ts')];
+    const target = candidates.find((c) => existsSync(c));
+    if (!target) {
+      throw new Error(`Cannot resolve preFlight import "${specifier}" from ${normEntry}`);
+    }
+    return loadPackageTsModuleSandboxed(pkgRootAbs, target, cache);
+  };
+  const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', transpiled) as (
+    exports: Record<string, unknown>,
+    require: (spec: string) => unknown,
+    module: { exports: Record<string, unknown> },
+    filename: string,
+    dirname: string,
+  ) => void;
+  fn(mod.exports, localRequire, mod, normEntry, dirname(normEntry));
+  cache.set(normEntry, mod.exports);
+  return mod.exports;
+}
+
+/**
+ * Deterministically run any exported `preFlight(ctx)` hooks across mounted packages before Turn 1.
+ * Bounded per hook (12s timeout, <=3,000 chars) and total (<=6,000 chars); fail-safe so a throwing
+ * hook never aborts an episode.
+ */
+export async function runMountedPackagePreFlightHooks(
+  bundle: Pick<MountedDomainBundle, 'mounted'>,
+  ctx: PackagePreFlightContext,
+  options: { perHookTimeoutMs?: number; maxCharsPerHook?: number; maxTotalChars?: number } = {},
+): Promise<PackagePreFlightResult> {
+  const perHookTimeoutMs = Math.max(1000, options.perHookTimeoutMs ?? 12_000);
+  const maxCharsPerHook = Math.max(400, options.maxCharsPerHook ?? 3_000);
+  const maxTotalChars = Math.max(800, options.maxTotalChars ?? 6_000);
+  const sections: string[] = [];
+  const executedHooks: string[] = [];
+  const warnings: string[] = [];
+  let totalChars = 0;
+
+  for (const pkg of bundle.mounted) {
+    if (totalChars >= maxTotalChars) break;
+    const preFlightPath = join(pkg.root, 'preFlight.ts');
+    if (!existsSync(preFlightPath)) continue;
+    try {
+      const modCache = new Map<string, Record<string, unknown>>();
+      const mod = loadPackageTsModuleSandboxed(resolve(pkg.root), preFlightPath, modCache);
+      const hookFn = mod.preFlight;
+      if (typeof hookFn !== 'function') continue;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const rawOut = await Promise.race([
+        Promise.resolve((hookFn as (c: PackagePreFlightContext) => Promise<string | null> | string | null)(ctx)),
+        new Promise<null>((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(null), perHookTimeoutMs);
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+      if (typeof rawOut !== 'string' || !rawOut.trim()) continue;
+      let cleaned = rawOut.trim();
+      if (cleaned.length > maxCharsPerHook) {
+        cleaned = `${cleaned.slice(0, maxCharsPerHook - 18)}\n... [truncated]`;
+      }
+      const remaining = maxTotalChars - totalChars;
+      if (cleaned.length > remaining) {
+        cleaned = `${cleaned.slice(0, Math.max(200, remaining - 18))}\n... [truncated]`;
+      }
+      sections.push(cleaned);
+      executedHooks.push(pkg.id);
+      totalChars += cleaned.length;
+    } catch (err) {
+      warnings.push(`preFlight(${pkg.id}) failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return {
+    digest: sections.join('\n\n'),
+    executedHooks,
+    warnings,
+  };
+}
+
 export function loadMountedDomainProcedures(
   domainRoot: string,
   bundle: Pick<MountedDomainBundle, 'mounted'>,
@@ -1178,6 +1308,25 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     let deliverableWriteVersion = 0;
     let lastGuardedVersion = -1;
     let latestWrittenDeliverable = '';
+    let codeEditVersion = 0;
+    let lastBehavioralVerifyVersion = 0;
+    let lastUnverifiedGuardVersion = -1;
+    let latestCodeEditedFile = '';
+    const CODE_VERIFY_REQUIRED_EXT_RE = /\.(?:py|js|mjs|cjs|ts|tsx|jsx|cpp|cc|cxx|c|h|hpp|rs|go|sh|rb|java)$/i;
+    const BEHAVIORAL_VERIFY_CMD_RE =
+      /\b(?:pytest|unittest|python3?|node|npm|pnpm|yarn|jest|vitest|ctest|cmake|make|g\+\+|clang\+\+|gcc|cargo|go\s+test|go\s+run|tsc|bash|sh|ruby|java|javac|sqlite3)\b|(?:^|\s)\.\/[^\s]+/i;
+    const markWorkspaceCodeEdited = (relPath?: string): void => {
+      const clean = relPath ? normalizeWorkspaceRelPath(relPath, env.workspaceRoot) || relPath : '';
+      if (!clean || CODE_VERIFY_REQUIRED_EXT_RE.test(clean)) {
+        codeEditVersion += 1;
+        if (clean) latestCodeEditedFile = clean;
+      }
+    };
+    const markBehavioralVerificationRun = (): void => {
+      if (codeEditVersion > 0) {
+        lastBehavioralVerifyVersion = codeEditVersion;
+      }
+    };
     const shellQuoteSingle = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
 
     const parseCsvRow = (line: string): string[] => {
@@ -1947,6 +2096,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             if (prevSnapshot.get(rel) !== meta && isBashDeliverablePath(rel)) {
               modifiedDeliverables.push(rel);
               bashModifiedDeliverables.add(rel);
+              markWorkspaceCodeEdited(rel);
               if (modifiedDeliverables.length >= 4) break;
             }
           }
@@ -1962,15 +2112,20 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
               // Ignore unreadable transient deliverable.
             }
           }
-        } else if (isReadOnlyOrTmpPipe) {
-          // Pipes (`grep ... | ...`), read-only git checks, and `/tmp` redirections (`> /tmp/...`) never defeat the loop breaker.
-          recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
-        } else if (cmdClass && cmdClass !== lastNonReadOnlyCmdClass) {
-          resetLoopTracker(false);
-          lastNonReadOnlyCmdClass = cmdClass;
-          recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
         } else {
-          recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
+          if (BEHAVIORAL_VERIFY_CMD_RE.test(trimmedCmd)) {
+            markBehavioralVerificationRun();
+          }
+          if (isReadOnlyOrTmpPipe) {
+            // Pipes (`grep ... | ...`), read-only git checks, and `/tmp` redirections (`> /tmp/...`) never defeat the loop breaker.
+            recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
+          } else if (cmdClass && cmdClass !== lastNonReadOnlyCmdClass) {
+            resetLoopTracker(false);
+            lastNonReadOnlyCmdClass = cmdClass;
+            recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
+          } else {
+            recordRepeat(`exec:${trimmedCmd}`, `env.exec(${JSON.stringify(trimmedCmd.slice(0, 80))})`, execSig);
+          }
         }
       }
       let outStdout = res.stdout;
@@ -2128,6 +2283,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
               resetLoopTracker();
               const resolvedArgs = await Promise.all(args.map((arg) => resolveTextBoundaryArg(arg)));
               const res = await rawEditFile(...resolvedArgs);
+              markWorkspaceCodeEdited(typeof resolvedArgs[0] === 'string' ? resolvedArgs[0] : undefined);
               actions.push({ tool: 'env.editFile', args: { argCount: resolvedArgs.length }, ok: true });
               return res;
             },
@@ -2140,6 +2296,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
               resetLoopTracker();
               const resolvedArgs = await Promise.all(args.map((arg) => resolveTextBoundaryArg(arg)));
               const res = await rawPatchFile(...resolvedArgs);
+              markWorkspaceCodeEdited(typeof resolvedArgs[0] === 'string' ? resolvedArgs[0] : undefined);
               actions.push({ tool: 'env.patchFile', args: { argCount: resolvedArgs.length }, ok: true });
               return res;
             },
@@ -2180,6 +2337,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         try {
           const res = await rawService.writeFile(resolvedRelPath, resolvedContent);
           resetLoopTracker(true);
+          markWorkspaceCodeEdited(normPath);
           actions.push({ tool: 'env.writeFile', args: { relPath: normPath, bytes }, ok: true });
           const checkResult = await runPostWriteAutoCheck(normPath, contentStr);
           recordAutoCheckState(normPath, checkResult);
@@ -2561,16 +2719,36 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       buildCompactionAnchor: ({ isRootCall }) => (isRootCall ? buildWorkspaceStateAnchor() : null),
       onCompaction: () => resetLoopTracker(true),
       returnResultGuard: (_args, { isRootCall }) => {
-        if (!isRootCall || autoCheckBlockingByFile.size === 0) return null;
-        if (lastGuardedVersion === deliverableWriteVersion) return null;
-        const targetFile =
-          latestWrittenDeliverable && autoCheckBlockingByFile.has(latestWrittenDeliverable)
-            ? latestWrittenDeliverable
-            : [...autoCheckBlockingByFile.keys()][0]!;
-        const reason = autoCheckBlockingByFile.get(targetFile);
-        if (!reason) return null;
-        lastGuardedVersion = deliverableWriteVersion;
-        return `Unresolved [auto-check] issue in ${targetFile} (${reason}); fix it before finishing or call return_result again if you verified it is intentional.`;
+        if (!isRootCall) return null;
+        if (autoCheckBlockingByFile.size > 0 && lastGuardedVersion !== deliverableWriteVersion) {
+          const targetFile =
+            latestWrittenDeliverable && autoCheckBlockingByFile.has(latestWrittenDeliverable)
+              ? latestWrittenDeliverable
+              : [...autoCheckBlockingByFile.keys()][0]!;
+          const reason = autoCheckBlockingByFile.get(targetFile);
+          if (reason) {
+            lastGuardedVersion = deliverableWriteVersion;
+            return `Unresolved [auto-check] issue in ${targetFile} (${reason}); fix it before finishing or call return_result again if you verified it is intentional.`;
+          }
+        }
+        if (
+          codeEditVersion > 0 &&
+          lastBehavioralVerifyVersion < codeEditVersion &&
+          lastUnverifiedGuardVersion !== codeEditVersion
+        ) {
+          lastUnverifiedGuardVersion = codeEditVersion;
+          milestone('post_edit_verification_guard', {
+            editVersion: codeEditVersion,
+            file: latestCodeEditedFile || null,
+          });
+          actions.push({
+            tool: 'guard.postEditVerification',
+            args: { file: latestCodeEditedFile || null, editVersion: codeEditVersion },
+            ok: false,
+          });
+          return `Verification guard: ${latestCodeEditedFile || 'workspace code'} was modified since your last verification step. Run a real behavioral check (test suite, runtime assertions, or build/execute test) before calling return_result.`;
+        }
+        return null;
       },
     });
     registerContextHelperHooks(acquired.runtime, {
@@ -2627,6 +2805,28 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
 
     try {
       const workspaceFiles = await env.listFiles();
+      const preFlightResult = await runMountedPackagePreFlightHooks(bundle, {
+        sh: (cmd, opts) => rawService.exec(cmd, opts),
+        read: async (relPath) => String((await rawService.readFile(relPath)) ?? ''),
+        listFiles: (relDir) => rawService.listFiles(relDir),
+        workspaceFiles: workspaceFiles.slice(0, 300),
+        taskPrompt: task.prompt,
+        domainId: task.domain,
+      });
+      if (preFlightResult.executedHooks.length > 0) {
+        milestone('preflight_hooks_run', {
+          hooks: preFlightResult.executedHooks,
+          chars: preFlightResult.digest.length,
+        });
+        actions.push({
+          tool: 'domain.preFlight',
+          args: { hooks: preFlightResult.executedHooks, chars: preFlightResult.digest.length },
+          ok: true,
+        });
+      }
+      const effectiveTaskPrompt = preFlightResult.digest
+        ? `${task.prompt}\n\n--- [Deterministic Package Pre-Flight Digest (already executed before Turn 1)] ---\n${preFlightResult.digest}`
+        : task.prompt;
       const specCriticEnabled = resolveSpecCriticEnabled(config.specCritic);
       const specCriticMaxRepairs = Math.max(0, Math.min(2, Math.floor(config.specCriticMaxRepairs ?? 1)));
       const runStartedMs = Date.now();
@@ -2648,7 +2848,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         rawOutput = await acquired.runtime.run(
           () =>
             solveTask(
-              task.prompt,
+              effectiveTaskPrompt,
               task.domain,
               bundle.mountedNames,
               workspaceFiles.slice(0, 200),

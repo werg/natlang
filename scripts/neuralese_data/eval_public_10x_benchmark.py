@@ -359,27 +359,42 @@ def _load_suite_reports_merged(arm_dirs: Sequence[Path]) -> dict[str, tuple[Path
 
 def _inspect_calls_sqlite_trace_telemetry(
     suite_path: Path,
-) -> tuple[collections.Counter[str], list[list[str]], collections.Counter[str]]:
-    """Read root-call runtime quiesce reasons, applied KB IDs, and RLM action primitive hits from `<suite_path>/calls/calls.sqlite`."""
+) -> tuple[collections.Counter[str], list[list[str]], collections.Counter[str], dict[str, int]]:
+    """Read root-call runtime quiesce reasons, applied KB IDs, RLM action hits, and exoskeleton adoption stats."""
     counts: collections.Counter[str] = collections.Counter()
     per_call_kb_ids: list[list[str]] = []
     rlm_action_hits: collections.Counter[str] = collections.Counter()
+    exo_stats: dict[str, int] = {
+        "root_calls": 0,
+        "model_requests_total": 0,
+        "eval_calls_total": 0,
+        "eval_episodes": 0,
+        "preflight_episodes": 0,
+        "post_edit_guard_triggers": 0,
+    }
     calls_dir = suite_path / "calls"
     db_path = calls_dir / "calls.sqlite"
     if not db_path.is_file():
-        return counts, per_call_kb_ids, rlm_action_hits
+        return counts, per_call_kb_ids, rlm_action_hits, exo_stats
     try:
         con = sqlite3.connect(str(db_path))
         rows = con.execute(
-            "SELECT outcome, events_hash FROM calls WHERE parent_call_id IS NULL ORDER BY rowid ASC"
+            "SELECT outcome, events_hash, model_requests, evals FROM calls WHERE parent_call_id IS NULL ORDER BY rowid ASC"
         ).fetchall()
         con.close()
     except Exception:
-        return counts, per_call_kb_ids, rlm_action_hits
+        return counts, per_call_kb_ids, rlm_action_hits, exo_stats
     blobs_dir = calls_dir / "blobs"
-    for outcome, eh in rows:
+    for outcome, eh, m_reqs, n_evals in rows:
+        exo_stats["root_calls"] += 1
+        exo_stats["model_requests_total"] += int(m_reqs or 0)
+        ev_cnt = int(n_evals or 0)
+        exo_stats["eval_calls_total"] += ev_cnt
+        if ev_cnt > 0:
+            exo_stats["eval_episodes"] += 1
         detail = ""
         kb_ids: list[str] = []
+        saw_preflight = False
         if isinstance(eh, str) and len(eh) >= 16:
             prefix_dir = blobs_dir / eh[:2]
             if prefix_dir.is_dir():
@@ -387,6 +402,10 @@ def _inspect_calls_sqlite_trace_telemetry(
                 if cand is not None:
                     try:
                         for line in cand.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if "Deterministic Package Pre-Flight Digest" in line or "preflight_hooks_run" in line:
+                                saw_preflight = True
+                            if "Verification guard:" in line or "post_edit_verification_guard" in line:
+                                exo_stats["post_edit_guard_triggers"] += 1
                             if '"experience_kb"' in line:
                                 ev = json.loads(line)
                                 if ev.get("kind") == "experience_kb":
@@ -402,6 +421,8 @@ def _inspect_calls_sqlite_trace_telemetry(
                                 detail = str(ev.get("detail") or "")
                     except Exception:
                         pass
+        if saw_preflight:
+            exo_stats["preflight_episodes"] += 1
         per_call_kb_ids.append(kb_ids)
         if outcome == "done":
             counts["completed_done"] += 1
@@ -417,12 +438,12 @@ def _inspect_calls_sqlite_trace_telemetry(
             counts["quiesced_timeout_or_proxy"] += 1
         else:
             counts[f"quiesced_or_{outcome or 'other'}"] += 1
-    return counts, per_call_kb_ids, rlm_action_hits
+    return counts, per_call_kb_ids, rlm_action_hits, exo_stats
 
 
 def _inspect_calls_sqlite_quiesce_causes(suite_path: Path) -> collections.Counter[str]:
     """Read root-call runtime quiesce reasons from `<suite_path>/calls/calls.sqlite` if present."""
-    counts, _, _ = _inspect_calls_sqlite_trace_telemetry(suite_path)
+    counts, _, _, _ = _inspect_calls_sqlite_trace_telemetry(suite_path)
     return counts
 
 
@@ -504,6 +525,7 @@ def diagnose_arm(
     all_task_outcomes: dict[str, dict[str, Any]] = {}
     pkg_stats: dict[str, dict[str, int]] = collections.defaultdict(lambda: {"mounted": 0, "passed": 0})
     rlm_hits: collections.Counter[str] = collections.Counter()
+    exo_totals: collections.Counter[str] = collections.Counter()
     passed_tokens: list[int] = []
     failed_tokens: list[int] = []
     passed_turns: list[int] = []
@@ -515,9 +537,10 @@ def diagnose_arm(
 
     for suite, (suite_path, report) in sorted(suites_data.items()):
         results = report.get("results") or []
-        s_quiesce, s_trace_kb_ids, s_trace_rlm_hits = _inspect_calls_sqlite_trace_telemetry(suite_path)
+        s_quiesce, s_trace_kb_ids, s_trace_rlm_hits, s_exo = _inspect_calls_sqlite_trace_telemetry(suite_path)
         runtime_quiesce_counts.update(s_quiesce)
         rlm_hits.update(s_trace_rlm_hits)
+        exo_totals.update(s_exo)
 
         s_failures: collections.Counter[str] = collections.Counter()
         s_tokens: list[int] = []
@@ -683,6 +706,18 @@ def diagnose_arm(
             "kb_applied_passed": kb_applied_passed,
             "compiled_hits": compiled_hits,
             "rlm_primitive_hits": dict(rlm_hits),
+            "eval_calls_total": int(exo_totals["eval_calls_total"]),
+            "eval_calls_per_episode": round(
+                exo_totals["eval_calls_total"] / max(1, exo_totals["root_calls"]), 2
+            ),
+            "eval_episode_rate": round(
+                exo_totals["eval_episodes"] / max(1, exo_totals["root_calls"]), 3
+            ),
+            "eval_turn_share": round(
+                exo_totals["eval_calls_total"] / max(1, exo_totals["model_requests_total"]), 3
+            ),
+            "preflight_episodes": int(exo_totals["preflight_episodes"]),
+            "post_edit_guard_triggers": int(exo_totals["post_edit_guard_triggers"]),
         },
         "examples_by_mode": dict(examples_by_mode),
         "recommendations": recommendations,
@@ -723,6 +758,17 @@ def render_diagnosis_markdown(diag: dict[str, Any]) -> str:
         lines.extend(["", "## Runtime Quiesce Autopsy (from `calls.sqlite`)", ""])
         for cause, cnt in diag["runtime_quiesce_autopsy"].items():
             lines.append(f"- **`{cause}`**: {cnt} root calls")
+    ext = diag.get("externalization") or {}
+    if ext:
+        lines.extend(
+            [
+                "",
+                "## Exoskeleton Adoption Telemetry",
+                "",
+                f"- **JS `eval` adoption:** `{ext.get('eval_calls_total', 0)}` calls (`{ext.get('eval_calls_per_episode', 0.0):.2f}`/ep, `{100.0 * float(ext.get('eval_episode_rate', 0.0)):.1f}%` of episodes, `{100.0 * float(ext.get('eval_turn_share', 0.0)):.1f}%` of turns)",
+                f"- **Pre-flight hooks executed:** `{ext.get('preflight_episodes', 0)}` episodes | **Post-edit verification guard triggers:** `{ext.get('post_edit_guard_triggers', 0)}`",
+            ]
+        )
     if diag.get("recommendations"):
         lines.extend(["", "## Top Actionable Engineering Priorities", ""])
         for rec in diag["recommendations"]:

@@ -188,6 +188,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description='Serve a Tinker sampler checkpoint over a local OpenAI-compatible API.')
     ap.add_argument('--sampler-path', default=None, help='Optional tinker://.../sampler_weights/... path (default: base model)')
     ap.add_argument('--base-model', default=TINKER_FREE_MODEL, help='Base Tinker model name for renderer/tokenizer selection')
+    ap.add_argument('--allow-paid-model', action='store_true', help='Explicitly allow non-free Tinker base models (disabled by default to prevent accidental paid API spend)')
     ap.add_argument('--model-label', default=None, help='OpenAI model id reported by /v1/models and responses')
     ap.add_argument('--host', default='127.0.0.1', help='Bind host (default 127.0.0.1)')
     ap.add_argument('--port', type=int, default=18710, help='Bind port (default 18710)')
@@ -201,10 +202,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def validate_tinker_base_model_policy(base_model: str, *, allow_paid_model: bool = False) -> None:
+    """Fail-closed guard: block non-free Tinker base models unless ``--allow-paid-model`` is explicitly passed."""
+    norm = str(base_model or '').strip()
+    if norm and norm != TINKER_FREE_MODEL and not allow_paid_model:
+        raise ValueError(
+            f'Refusing to serve paid Tinker base model {norm!r} without --allow-paid-model '
+            f'(free default is {TINKER_FREE_MODEL!r}; use a local GPU model for free stronger inference).'
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     import tinker
 
     args = parse_args(argv)
+    validate_tinker_base_model_policy(args.base_model, allow_paid_model=bool(args.allow_paid_model))
     os.environ['TINKER_API_KEY'] = load_tinker_api_key(args.key_file)
     sc_lock = threading.Lock()
     active_sc: dict[str, object | None] = {'client': None}
