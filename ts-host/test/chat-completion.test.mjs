@@ -473,3 +473,22 @@ test('external OpenAI-compatible endpoints omit x_natlang_position_memory and re
     unregister();
   }
 });
+
+test('serverContextWindow supplies safe 131K floor for NVIDIA NIM / Gemini when /v1/models omits max_model_len', async () => {
+  const { registerLocalEndpoint } = await import('../dist/model/chat-completion.js');
+  const { serverContextWindow } = await import('../dist/model/openai-compatible.js');
+  const unregNim = registerLocalEndpoint('https://integrate.api.nvidia.com', async () =>
+    new Response(JSON.stringify({ data: [{ id: 'nvidia/nemotron-3-ultra-550b-a55b' }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  );
+  try {
+    assert.equal(
+      await serverContextWindow({ endpoint: 'https://integrate.api.nvidia.com/v1', model: 'nvidia/nemotron-3-ultra-550b-a55b' }),
+      131072,
+    );
+  } finally {
+    unregNim();
+  }
+});

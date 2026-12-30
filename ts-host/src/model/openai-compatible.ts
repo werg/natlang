@@ -211,6 +211,9 @@ const tokens = (value: unknown) => typeof value === 'number' && Number.isInteger
 /** The model's context length as the server reports it: vLLM's max_model_len, llama.cpp's n_ctx, or a context_length field. */
 export async function serverContextWindow(http: HttpChatOptions): Promise<number | undefined> {
   if (!http.endpoint) return undefined;
+  const envCtxRaw = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_CONTEXT_WINDOW;
+  const envCtx = envCtxRaw ? tokens(Number(envCtxRaw)) : undefined;
+  if (envCtx) return envCtx;
   const base = openAIEndpointRoot(http.endpoint);
   const get = async (path: string): Promise<Record<string, unknown> | undefined> => {
     try {
@@ -226,5 +229,13 @@ export async function serverContextWindow(http: HttpChatOptions): Promise<number
   const reported = tokens(model?.max_model_len) ?? tokens(model?.context_length) ?? tokens(model?.context_window);
   if (reported) return reported;
   const settings = (await get('/props'))?.default_generation_settings as Record<string, unknown> | undefined;
-  return tokens(settings?.n_ctx) ?? tokens(meta?.n_ctx_train);
+  const propsCtx = tokens(settings?.n_ctx) ?? tokens(meta?.n_ctx_train);
+  if (propsCtx) return propsCtx;
+  // External hosted APIs (NVIDIA NIM, Google AI Studio, OpenRouter) often omit `max_model_len` on `/v1/models`.
+  // Falling back to `undefined` triggers the 16384-token unknown-window default, which causes immediate Turn-3
+  // compaction amnesia loops whenever a living-domain prompt approaches ~15K tokens.
+  if (/^https:\/\/integrate\.api\.nvidia\.com\b/i.test(http.endpoint)) return 131072;
+  if (/^https:\/\/generativelanguage\.googleapis\.com\b/i.test(http.endpoint)) return 131072;
+  if (/^https:\/\/openrouter\.ai\b/i.test(http.endpoint)) return 65536;
+  return undefined;
 }
