@@ -27,6 +27,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -569,7 +571,7 @@ def _call_frontier_architect_proposal(
     payload = {
         "model": model,
         "temperature": 0.2,
-        "max_tokens": 6144,
+        "max_tokens": 16384,
         "messages": [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
@@ -585,8 +587,17 @@ def _call_frontier_architect_proposal(
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    body = None
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as err:
+            if err.code != 429 or attempt >= 4:
+                raise
+            time.sleep([4, 8, 15, 25][attempt])
+    assert body is not None
     content = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
     return parse_architect_proposal_response(content)
 
