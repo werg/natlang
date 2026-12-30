@@ -163,26 +163,40 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
         ...request,
       }
     : request;
+  const isNvidiaNim = /integrate\.api\.nvidia\.com/i.test(http.endpoint ?? '');
+  const envMinInterval = Number((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_EXTERNAL_MIN_INTERVAL_MS ?? '');
+  const minExternalIntervalMs = Number.isFinite(envMinInterval) && envMinInterval >= 0
+    ? envMinInterval
+    : (isNvidiaNim ? 1800 : 0);
+  let lastExternalSendAt = 0;
   const resilientTurns: typeof tunedTurns = localEndpoint ? tunedTurns : async (body, signal, meta) => {
-    const maxRetries = 4;
+    const sleepAbortable = (ms: number) => new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, ms);
+      if (signal) {
+        const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error('Aborted')); };
+        if (signal.aborted) { onAbort(); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+    const maxRetries = 5;
     for (let attempt = 0; ; attempt++) {
+      if (minExternalIntervalMs > 0) {
+        const elapsed = Date.now() - lastExternalSendAt;
+        if (elapsed < minExternalIntervalMs) await sleepAbortable(minExternalIntervalMs - elapsed);
+        lastExternalSendAt = Date.now();
+      }
       try {
         return await tunedTurns(body, signal, meta);
       } catch (err) {
         const status = (err as { status?: unknown })?.status;
-        if (status !== 429 || attempt >= maxRetries || signal?.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Never spin-retry daily/account quota exhaustion (e.g. Gemini FreeTier PerDay=20).
+        if (status !== 429 || /PerDay|daily|GenerateRequestsPerDay/i.test(msg) || attempt >= maxRetries || signal?.aborted) throw err;
         const retryMsRaw = (err as { retry_after_ms?: unknown })?.retry_after_ms;
         const waitMs = typeof retryMsRaw === 'number' && Number.isFinite(retryMsRaw) && retryMsRaw > 0
-          ? Math.min(30_000, Math.max(1_500, retryMsRaw))
-          : Math.min(24_000, 3_000 * (2 ** attempt));
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, waitMs);
-          if (signal) {
-            const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error('Aborted')); };
-            if (signal.aborted) { onAbort(); return; }
-            signal.addEventListener('abort', onAbort, { once: true });
-          }
-        });
+          ? Math.min(35_000, Math.max(2_000, retryMsRaw))
+          : [4_000, 8_000, 15_000, 25_000, 32_000][attempt] ?? 32_000;
+        await sleepAbortable(waitMs);
       }
     }
   };
