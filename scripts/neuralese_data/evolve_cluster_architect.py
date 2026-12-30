@@ -467,6 +467,67 @@ def validate_proposed_domain_edits(edits: Sequence[Mapping[str, Any]]) -> list[s
     return errors
 
 
+def _resolve_api_key(env_name: str, key_file_stem: str | None = None) -> str:
+    if not env_name or env_name.lower() == "local":
+        return "local"
+    val = os.environ.get(env_name, "").strip()
+    if val:
+        return val
+    cfg_dir = Path.home() / ".config" / "natlang"
+    stems = [key_file_stem] if key_file_stem else []
+    low = env_name.lower()
+    if "nvidia" in low:
+        stems.append("nvidia")
+    elif "gemini" in low:
+        stems.append("gemini")
+    elif "openrouter" in low:
+        stems.append("openrouter")
+    elif "zai" in low:
+        stems.append("zai")
+    for stem in stems:
+        if not stem:
+            continue
+        p = cfg_dir / f"{stem}.env"
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                k, _, v = line.partition("=")
+                if k.strip().removeprefix("export ").strip() == env_name:
+                    found = v.strip().strip('"').strip("'")
+                    if found:
+                        return found
+    raise RuntimeError(f"Missing API key env {env_name!r} (checked env and ~/.config/natlang/*.env)")
+
+
+def parse_architect_proposal_response(content: str) -> dict[str, Any]:
+    """Parse either structured `<FILE path="...">...</FILE>` blocks (immune to TS backslash escaping) or JSON."""
+    raw = str(content or "").strip()
+    file_matches = list(re.finditer(r'<FILE\s+path=["\']([^"\']+)["\']\s*>\r?\n?([\s\S]*?)</FILE>', raw))
+    if file_matches:
+        rat_m = re.search(r"<RATIONALE>([\s\S]*?)</RATIONALE>", raw)
+        rationale = rat_m.group(1).strip() if rat_m else raw[: file_matches[0].start()].strip()
+        edits: list[dict[str, str]] = []
+        for m in file_matches:
+            body = m.group(2)
+            # Strip optional outer ```ts / ``` markdown fences if model wrapped the file body
+            fence = re.match(r"^\s*```[A-Za-z0-9_-]*\r?\n([\s\S]*?)\r?\n```\s*$", body)
+            if fence:
+                body = fence.group(1)
+            edits.append({"path": m.group(1).strip(), "content": body.strip("\r\n") + "\n"})
+        return {"rationale": rationale, "edits": edits}
+
+    json_txt = raw
+    if "```" in json_txt:
+        m = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", json_txt)
+        if m:
+            json_txt = m.group(1)
+    else:
+        start = json_txt.find("{")
+        end = json_txt.rfind("}")
+        if start >= 0 and end > start:
+            json_txt = json_txt[start : end + 1]
+    return json.loads(json_txt)
+
+
 def _call_frontier_architect_proposal(
     *,
     endpoint: str,
@@ -474,9 +535,10 @@ def _call_frontier_architect_proposal(
     domain: str,
     cluster_entry: Mapping[str, Any],
     package_snapshots: Mapping[str, str],
+    api_key: str = "local",
     timeout_s: float = 180.0,
 ) -> dict[str, Any]:
-    """Ask the Frontier Architect (e.g. Qwen3.5-397B on :18711) for a structured cross-task TS/NL edit plan."""
+    """Ask the Frontier Architect (e.g. free NVIDIA NIM Nemotron-3-Ultra-550B) for a cross-task TS/NL edit plan."""
     sys_prompt = (
         "You are a Frontier Systems Architect evolving a NatLang living domain codebase for a small local executor.\n"
         "You are given an AGGREGATED FAILURE CLUSTER across multiple tasks (never optimize for a single task).\n"
@@ -486,9 +548,12 @@ def _call_frontier_architect_proposal(
         "  3. Tightening a compact `SKILL.md` (<=4500 chars) ONLY to wire a concrete helper.\n"
         "STRICT RULES:\n"
         "- NEVER write task-specific answers, single-puzzle solvers, or benchmark filenames.\n"
-        "- Keep TypeScript strictly typed (no external npm imports; only sibling `./...` imports inside the package).\n"
-        "- Return ONLY valid JSON matching:\n"
-        '  {"rationale": "...", "edits": [{"path": "packages/<pkg>/<file>", "content": "<full file text>"}]}\n'
+        "- Keep TypeScript strictly typed (NodeNext ESM relative imports MUST end with `.js`, e.g. `./sqliteVerifier.js`; no external npm imports).\n"
+        "- Output your response using EXACTLY these XML tags (no JSON escaping needed):\n"
+        "  <RATIONALE>concise explanation of the cross-task root cause and fix</RATIONALE>\n"
+        '  <FILE path="packages/<pkg>/<file>">\n'
+        "  ...complete file contents...\n"
+        "  </FILE>\n"
     )
     snap_blocks = []
     for rel, txt in list(package_snapshots.items())[:6]:
@@ -503,7 +568,7 @@ def _call_frontier_architect_proposal(
     )
     payload = {
         "model": model,
-        "temperature": 0.25,
+        "temperature": 0.2,
         "max_tokens": 6144,
         "messages": [
             {"role": "system", "content": sys_prompt},
@@ -513,22 +578,17 @@ def _call_frontier_architect_proposal(
     req = urllib.request.Request(
         f"{endpoint.rstrip('/')}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "natlang-cluster-architect/1",
+        },
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     content = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-    if "```" in content:
-        m = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", content)
-        if m:
-            content = m.group(1)
-    else:
-        start = content.find("{")
-        end = content.rfind("}")
-        if start >= 0 and end > start:
-            content = content[start : end + 1]
-    return json.loads(content)
+    return parse_architect_proposal_response(content)
 
 
 def _node_bin() -> str:
@@ -680,12 +740,14 @@ def cmd_propose_and_gate(args: argparse.Namespace) -> int:
             if rel not in pkg_snaps:
                 pkg_snaps[rel] = tsf.read_text(encoding="utf-8")
 
+    arch_api_key = _resolve_api_key(args.architect_api_key_env)
     proposal = _call_frontier_architect_proposal(
         endpoint=args.architect_server,
         model=args.architect_model,
         domain=args.domain,
         cluster_entry=target_cluster,
         package_snapshots=pkg_snaps,
+        api_key=arch_api_key,
     )
     edits = proposal.get("edits") or []
     hygiene_errs = validate_proposed_domain_edits(edits)
@@ -822,8 +884,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p_pg.add_argument("--domains-dir", default=str(REPO_ROOT / "domains"))
     p_pg.add_argument("--exclusions", default=str(REPO_ROOT / "domains/software-engineering/.natlang/exclusions.json"))
     p_pg.add_argument("--held-manifest", action="append", default=[])
-    p_pg.add_argument("--architect-server", default="http://127.0.0.1:18711/v1")
-    p_pg.add_argument("--architect-model", default="inkling2-mini-evolve-rl-v19-step93-arch")
+    p_pg.add_argument("--architect-server", default="https://integrate.api.nvidia.com/v1")
+    p_pg.add_argument("--architect-model", default="nvidia/nemotron-3-ultra-550b-a55b")
+    p_pg.add_argument("--architect-api-key-env", default="NVIDIA_API_KEY")
     p_pg.add_argument("--executor-server", default="http://127.0.0.1:18710/v1")
     p_pg.add_argument("--executor-model", default="inkling2-mini-evolve-rl-v19-step93")
     p_pg.add_argument("--cluster-tasks", type=int, default=4)

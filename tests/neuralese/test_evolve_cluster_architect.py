@@ -199,3 +199,18 @@ def test_serve_tinker_openai_blocks_paid_models_by_default() -> None:
         sto.validate_tinker_base_model_policy("Qwen/Qwen3.5-397B-A17B", allow_paid_model=False)
     sto.validate_tinker_base_model_policy("Qwen/Qwen3.5-397B-A17B", allow_paid_model=True)
 
+
+def test_parse_architect_proposal_response_handles_xml_ts_regexes() -> None:
+    raw = (
+        "<RATIONALE>Fix regex escaping in preFlight.</RATIONALE>\n"
+        '<FILE path="packages/sql-sqlite-analytics/preFlight.ts">\n'
+        "export const RE = /\\s+'[^']*'/;\n"
+        "</FILE>\n"
+    )
+    parsed = eca.parse_architect_proposal_response(raw)
+    assert parsed["rationale"] == "Fix regex escaping in preFlight."
+    assert len(parsed["edits"]) == 1
+    assert parsed["edits"][0]["path"] == "packages/sql-sqlite-analytics/preFlight.ts"
+    assert "/\\s+'[^']*'/" in parsed["edits"][0]["content"]
+
+
