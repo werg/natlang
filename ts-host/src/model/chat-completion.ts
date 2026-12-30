@@ -393,8 +393,13 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
     // rejects a history whose function calls carry no thought signature, and a call the model never sampled has none.
     const hostCallFields = options.request?.x_natlang_host_call_fields;
     for (const message of messages) {
-      if (hostCallFields && message.natlang_host_generated)
-        for (const call of message.tool_calls ?? []) Object.assign(call, structuredClone(hostCallFields));
+      if (hostCallFields) {
+        for (const call of message.tool_calls ?? []) {
+          if (message.natlang_host_generated || !('extra_content' in call)) {
+            Object.assign(call, structuredClone(hostCallFields));
+          }
+        }
+      }
       delete message.natlang_host_generated;
     }
     // Modern vLLM reads `reasoning`; older compatible servers use `reasoning_content`.

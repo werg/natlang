@@ -156,7 +156,13 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
   };
   const localEndpoint = /^https?:\/\/(127\.0\.0\.1|localhost|[a-z0-9-]+\.local|100\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?\b/i.test(http.endpoint ?? '');
   const isGeminiOpenAI = /generativelanguage\.googleapis\.com/i.test(http.endpoint ?? '');
-  const effectiveRequest = isGeminiOpenAI ? { ...request, x_natlang_omit_seed: true } : request;
+  const effectiveRequest = isGeminiOpenAI
+    ? {
+        x_natlang_omit_seed: true,
+        x_natlang_host_call_fields: { extra_content: { google: { thought_signature: 'skip_thought_signature_validator' } } },
+        ...request,
+      }
+    : request;
   const resilientTurns: typeof tunedTurns = localEndpoint ? tunedTurns : async (body, signal, meta) => {
     const maxRetries = 4;
     for (let attempt = 0; ; attempt++) {
