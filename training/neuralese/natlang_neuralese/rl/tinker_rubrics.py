@@ -59,6 +59,9 @@ _COMPRESS_OUTPUT_RE = re.compile(r'\bcompressOutput\s*\(')
 _CONTRACT_VERIFIER_NAME_RE = re.compile(
     r'\b(?:sqliteVerifier|polyglotBuildTest|verifyResponse|verifyContract|verifySolution|runVerifier|checkContract|verify_contract|check_contract)\b'
 )
+_MOUNTED_TS_HELPER_CALL_RE = re.compile(
+    r'\b(?:sqliteVerifier|sqlHelper|polyglotBuildTest|longContextAggregation|answerWriterHelpers|spanCitations|auditJson|verdictBuilder|financialRange|repoPath|dataCatalog|invoiceVerification|docReader|mathVerification|env\.(?:searchOutput|sliceOutput))\s*(?:\.\s*[A-Za-z_][A-Za-z0-9_]*\s*)?\('
+)
 _TEST_RUNNER_CMD_RE = re.compile(
     r'\b(?:pytest|unittest|cargo\s+test|go\s+test|node\s+--test|npm\s+test|pnpm\s+test|jest|vitest|ctest|mvn\s+test|gradle\s+test|mypy|tsc\s+--noEmit|bash\s+-n|sh\s+-n)\b'
 )
@@ -757,6 +760,7 @@ def extract_idiomatic_signals(
         source_turns = scored_row['turns']
 
     eval_calls = 0
+    eval_mounted_helper_calls = 0
     nl_subcalls = 0
     bash_calls = 0
     file_tool_calls = 0
@@ -851,6 +855,7 @@ def extract_idiomatic_signals(
                             uses_parallel = True
                     if _PARALLEL_RE.search(body_text):
                         uses_parallel = True
+                    eval_mounted_helper_calls += len(_MOUNTED_TS_HELPER_CALL_RE.findall(body_text))
             else:
                 # Other exec/verifier tools (e.g. shell/run_command/mounted verifier procedures)
                 body_text = str(args.get('cmd') or args.get('command') or args.get('code') or '')
@@ -878,13 +883,13 @@ def extract_idiomatic_signals(
             elif is_sqlite_art:
                 contract_verify_checks += 1
 
-    mounted_proc_calls = 0
+    mounted_proc_calls = eval_mounted_helper_calls
     if isinstance(scored_row, Mapping):
         called_procs = scored_row.get('calledProcedures') or ()
         for proc in called_procs:
             if _CONTRACT_VERIFIER_NAME_RE.search(str(proc or '')):
                 contract_verify_checks += 1
-        mounted_proc_calls = (
+        mounted_proc_calls += (
             int(scored_row.get('called_procedures_count') or len(called_procs))
             + int(scored_row.get('nested_child_calls') or scored_row.get('nestedChildCalls') or 0)
         )

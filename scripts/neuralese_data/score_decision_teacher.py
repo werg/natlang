@@ -518,8 +518,10 @@ def _encode_tinker_text(tokenizer: Any, text: str) -> list[int]:
 def load_tinker_renderer_and_tokenizer(sampling_client: Any, model_name: str | None = None) -> tuple[Any | None, Any]:
     """Return ``(tml_renderer_or_None, tokenizer)`` for a Tinker client.
 
-    Thinking Machines Inkling models require ``tml_renderers`` (``Inkling2`` / ``Inkling``) rather than
-    ``SamplingClient.get_tokenizer()``. Other open models fall back to ``sampling_client.get_tokenizer()``.
+    Resolves native ``tml_renderers`` renderers for Thinking Machines Inkling models and supported
+    frontier base models on Tinker (Qwen3.5/3.6/3.8/3, Kimi-K3.1/K2.5, DeepSeek-V4/V4.1, GPT-OSS,
+    Nemotron-3) so ``serve_tinker_openai.py`` and teacher harvesters get full tool-calling and
+    reasoning-channel support. Falls back to ``sampling_client.get_tokenizer()`` for unknown models.
     """
     hint = str(model_name or getattr(sampling_client, '_base_model', '') or '').lower()
     if 'inkling' in hint:
@@ -527,6 +529,38 @@ def load_tinker_renderer_and_tokenizer(sampling_client: Any, model_name: str | N
 
         renderer = Inkling2() if 'inkling-2' in hint or 'inkling2' in hint else Inkling()
         return renderer, renderer.tokenizer
+
+    renderer_cls_name: str | None = None
+    if 'qwen3.8' in hint or 'qwen38' in hint:
+        renderer_cls_name = 'Qwen38'
+    elif 'qwen3.5' in hint or 'qwen3.6' in hint or 'qwen35' in hint:
+        renderer_cls_name = 'Qwen35'
+    elif 'qwen3' in hint:
+        renderer_cls_name = 'Qwen3'
+    elif 'kimi-k3.1' in hint or 'kimi_k31' in hint or 'kimik31' in hint:
+        renderer_cls_name = 'KimiK31Pro'
+    elif 'kimi-k2.5' in hint or 'kimi-k2.6' in hint:
+        renderer_cls_name = 'KimiK25'
+    elif 'deepseek-v4.1' in hint or 'deepseek_v41' in hint:
+        renderer_cls_name = 'DeepSeekV41'
+    elif 'deepseek-v4' in hint:
+        renderer_cls_name = 'DeepSeekV4'
+    elif 'gpt-oss' in hint or 'gptoss' in hint:
+        renderer_cls_name = 'GptOss'
+    elif 'nemotron-3' in hint or 'nemotron3' in hint:
+        renderer_cls_name = 'Nemotron3VL' if '-vl-' in hint else 'Nemotron3'
+
+    if renderer_cls_name is not None:
+        try:
+            import tml_renderers.renderers as _tr_renderers
+
+            cls = getattr(_tr_renderers, renderer_cls_name, None)
+            if cls is not None:
+                renderer = cls()
+                return renderer, renderer.tokenizer
+        except Exception:
+            pass
+
     try:
         return None, sampling_client.get_tokenizer()
     except RuntimeError:

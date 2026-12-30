@@ -841,3 +841,49 @@ def test_v23_bloated_pass_penalty_token_rot_and_prompt_serving_cost():
     assert sig.compress_output_calls == 1
     assert sig.rlm_primitive_calls == 1
 
+
+def test_mounted_ts_helpers_in_eval_credit_exoskeleton_leverage_bonus_only_on_pass() -> None:
+    from natlang_neuralese.rl.tinker_rubrics import compute_exoskeleton_leverage_bonus
+
+    turns = [
+        {'invocation_role': 'root', 'target': {'tool_calls': [
+            {'function': {'name': 'eval', 'arguments': json.dumps({'code': 'const p = await sqliteVerifier.profileSqliteDatabase(sh, "db.sqlite"); return p;'})}},
+            {'function': {'name': 'eval', 'arguments': json.dumps({'code': 'return await sqliteVerifier.writeAndVerifySqlFile(env, "db.sqlite", "answer.sql", sql);'})}},
+        ]}},
+    ]
+    sig = extract_idiomatic_signals(turns)
+    assert sig.natlang_eval_calls == 2
+    assert sig.mounted_proc_calls == 2
+    pass_bonus = compute_exoskeleton_leverage_bonus(sig, passed=True, timed_out=False, cap=0.04)
+    fail_bonus = compute_exoskeleton_leverage_bonus(sig, passed=False, timed_out=False, cap=0.04)
+    assert pass_bonus == pytest.approx(0.02)
+    assert fail_bonus == pytest.approx(0.0)
+
+
+def test_load_tinker_renderer_resolves_frontier_models() -> None:
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / 'scripts' / 'neuralese_data')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from score_decision_teacher import load_tinker_renderer_and_tokenizer
+
+    class _DummyClient:
+        def get_tokenizer(self):
+            raise AssertionError('should resolve native tml_renderer before fallback')
+
+    for model_name, expected_cls in (
+        ('Qwen/Qwen3.5-397B-A17B', 'Qwen35'),
+        ('Qwen/Qwen3.6-35B-A3B', 'Qwen35'),
+        ('Qwen/Qwen3.8-27B', 'Qwen38'),
+        ('moonshotai/Kimi-K3.1-Pro', 'KimiK31Pro'),
+        ('deepseek-ai/DeepSeek-V4.1-Flash', 'DeepSeekV41'),
+        ('openai/gpt-oss-120b', 'GptOss'),
+    ):
+        renderer, tok = load_tinker_renderer_and_tokenizer(_DummyClient(), model_name)
+        assert renderer is not None
+        assert type(renderer).__name__ == expected_cls
+        assert tok is not None
+
+
