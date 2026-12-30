@@ -439,3 +439,37 @@ test('callWrittenAsText parses explicit tool envelopes and rescues non-truncated
   const unoffered = 'delete_all{"name":"delete_all","args":{"force":true}}';
   assert.equal(callWrittenAsText(unoffered, tools, true), undefined, 'never accept unoffered tool');
 });
+
+test('external OpenAI-compatible endpoints omit x_natlang_position_memory and resolve Gemini /v1beta/openai paths', async () => {
+  const { registerLocalEndpoint } = await import('../dist/model/chat-completion.js');
+  const sent = [];
+  const transport = async body => { sent.push(body); return { choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }; };
+  await chatCompletionModelTurn(transport, { positionMemory: false })({
+    ...request(),
+    positionMemory: true,
+    positionMemoryScope: ['domain:data-analytics'],
+  });
+  assert.equal('x_natlang_position_memory' in sent[0], false);
+  assert.equal('x_natlang_position_memory_scope' in sent[0], false);
+
+  const seenUrls = [];
+  const unregister = registerLocalEndpoint('https://generativelanguage.googleapis.com', async (url) => {
+    seenUrls.push(url);
+    return new Response(JSON.stringify({
+      id: 'gem-1',
+      object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  try {
+    const http = httpChatTransport({
+      endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-3.5-flash',
+      stream: false,
+    });
+    await http({ messages: [{ role: 'user', content: 'ping' }] });
+    assert.equal(seenUrls[0], 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+  } finally {
+    unregister();
+  }
+});

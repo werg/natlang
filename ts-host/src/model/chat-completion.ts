@@ -867,7 +867,14 @@ export function openAIEndpointRoot(endpoint: string): string {
 /** Chat completions over HTTP, in Node and in browsers. */
 export function httpChatTransport(options: HttpChatOptions): ChatTransport {
   if (!options.endpoint || !options.model) throw new Error('model endpoint and ID are required');
-  const url = options.chatCompletionsUrl ?? openAIEndpointRoot(options.endpoint) + '/v1/chat/completions';
+  const trimmedEndpoint = options.endpoint.replace(/\/+$/, '');
+  const url = options.chatCompletionsUrl ?? (
+    /\/chat\/completions$/.test(trimmedEndpoint)
+      ? trimmedEndpoint
+      : /\/(v\d+[a-z]*\/openai|openai)$/i.test(trimmedEndpoint)
+        ? `${trimmedEndpoint}/chat/completions`
+        : openAIEndpointRoot(options.endpoint) + '/v1/chat/completions'
+  );
   const streams = options.stream ?? true;
   const sendSessionHeader = options.sendSessionHeader ?? !(typeof globalThis !== 'undefined' && 'window' in globalThis);
   return async (body, signal, meta) => {

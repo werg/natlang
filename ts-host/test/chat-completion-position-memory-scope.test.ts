@@ -105,3 +105,27 @@ test('chatCompletionModelTurn omits x_natlang_position_memory fields when positi
   assert.equal('x_natlang_position_memory' in captured[0]!, false);
   assert.equal('x_natlang_position_memory_scope' in captured[0]!, false);
 });
+
+test('httpChatTransport resolves Gemini /v1beta/openai endpoints to /v1beta/openai/chat/completions', async () => {
+  const { httpChatTransport, registerLocalEndpoint } = await import('../src/model/chat-completion.ts');
+  const seenUrls: string[] = [];
+  const unregister = registerLocalEndpoint('https://generativelanguage.googleapis.com', async (url) => {
+    seenUrls.push(url);
+    return new Response(JSON.stringify({
+      id: 'gem-1',
+      object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  try {
+    const transport = httpChatTransport({
+      endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-3.5-flash',
+      stream: false,
+    });
+    await transport({ messages: [{ role: 'user', content: 'ping' }] });
+    assert.equal(seenUrls[0], 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+  } finally {
+    unregister();
+  }
+});

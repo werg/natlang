@@ -155,7 +155,32 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
     return turns(tuned ? { ...states, ...tuned } : states, signal, meta);
   };
   const localEndpoint = /^https?:\/\/(127\.0\.0\.1|localhost|[a-z0-9-]+\.local|100\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?\b/i.test(http.endpoint ?? '');
-  return Object.assign(chatCompletionModelTurn(tunedTurns, { toolAliases, request, onExchange, onRequestStart, continuesReplies,
+  const isGeminiOpenAI = /generativelanguage\.googleapis\.com/i.test(http.endpoint ?? '');
+  const effectiveRequest = isGeminiOpenAI ? { ...request, x_natlang_omit_seed: true } : request;
+  const resilientTurns: typeof tunedTurns = localEndpoint ? tunedTurns : async (body, signal, meta) => {
+    const maxRetries = 4;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await tunedTurns(body, signal, meta);
+      } catch (err) {
+        const status = (err as { status?: unknown })?.status;
+        if (status !== 429 || attempt >= maxRetries || signal?.aborted) throw err;
+        const retryMsRaw = (err as { retry_after_ms?: unknown })?.retry_after_ms;
+        const waitMs = typeof retryMsRaw === 'number' && Number.isFinite(retryMsRaw) && retryMsRaw > 0
+          ? Math.min(30_000, Math.max(1_500, retryMsRaw))
+          : Math.min(24_000, 3_000 * (2 ** attempt));
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, waitMs);
+          if (signal) {
+            const onAbort = () => { clearTimeout(timer); reject(signal.reason ?? new Error('Aborted')); };
+            if (signal.aborted) { onAbort(); return; }
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+        });
+      }
+    }
+  };
+  return Object.assign(chatCompletionModelTurn(resilientTurns, { toolAliases, request: effectiveRequest, onExchange, onRequestStart, continuesReplies,
     ...(loraIndex ? { loraIndex } : {}), ...(sharedBasis ? { sharedBasis } : {}), ...(localEndpoint ? { rlCapture: true } : { positionMemory: false }) }),
     { model: http.model, decide, contextWindow: () => window ??= serverContextWindow(http), ...(continuesReplies ? { continuesReplies: true as const } : {}),
       ...(images !== false ? { images: true as const } : {}) });
