@@ -632,6 +632,7 @@ def _run_frozen_evolve_eval(
         str(domain_dir),
         "--tasks",
         str(tasks_file),
+        "--no-architect",
         "--executor-temperature",
         "0.0",
         "--sandbox",
