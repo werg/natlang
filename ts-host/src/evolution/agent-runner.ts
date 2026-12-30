@@ -1314,7 +1314,9 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     let latestCodeEditedFile = '';
     const CODE_VERIFY_REQUIRED_EXT_RE = /\.(?:py|js|mjs|cjs|ts|tsx|jsx|cpp|cc|cxx|c|h|hpp|rs|go|sh|rb|java)$/i;
     const BEHAVIORAL_VERIFY_CMD_RE =
-      /\b(?:pytest|unittest|python3?|node|npm|pnpm|yarn|jest|vitest|ctest|cmake|make|g\+\+|clang\+\+|gcc|cargo|go\s+test|go\s+run|tsc|bash|sh|ruby|java|javac|sqlite3)\b|(?:^|\s)\.\/[^\s]+/i;
+      /\b(?:pytest|unittest|python3?|node|npm\s+test|pnpm\s+test|yarn\s+test|jest|vitest|ctest|cmake|make|g\+\+|clang\+\+|gcc|cargo\s+test|cargo\s+run|go\s+test|go\s+run|ruby|java|sqlite3)\b|(?:^|\s)\.\/[^\s]+/i;
+    const SYNTAX_ONLY_CHECK_RE =
+      /\b(?:py_compile|ast\.parse|node\s+--check|bash\s+-n|sh\s+-n|tsc\s+--noEmit|flake8|ruff|mypy)\b/i;
     const markWorkspaceCodeEdited = (relPath?: string): void => {
       const clean = relPath ? normalizeWorkspaceRelPath(relPath, env.workspaceRoot) || relPath : '';
       if (!clean || CODE_VERIFY_REQUIRED_EXT_RE.test(clean)) {
@@ -2113,7 +2115,11 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
             }
           }
         } else {
-          if (BEHAVIORAL_VERIFY_CMD_RE.test(trimmedCmd)) {
+          if (
+            res.exitCode === 0 &&
+            BEHAVIORAL_VERIFY_CMD_RE.test(trimmedCmd) &&
+            !SYNTAX_ONLY_CHECK_RE.test(trimmedCmd)
+          ) {
             markBehavioralVerificationRun();
           }
           if (isReadOnlyOrTmpPipe) {
