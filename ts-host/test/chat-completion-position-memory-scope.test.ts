@@ -82,3 +82,26 @@ test('wllamaChatTransport forwards x_natlang_position_memory_scope alongside x_n
   });
   assert.deepEqual(received[1]!.x_natlang_position_memory_scope, ['pkg:alpha', 'pkg:beta']);
 });
+
+test('chatCompletionModelTurn omits x_natlang_position_memory fields when positionMemory is false (external hosted APIs)', async () => {
+  const captured: Record<string, unknown>[] = [];
+  const transport = async (body: Record<string, unknown>) => {
+    captured.push(body);
+    return {
+      id: 'cmpl-ext',
+      object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    };
+  };
+
+  const turn = chatCompletionModelTurn(transport, { positionMemory: false });
+  await turn({
+    messages: [{ role: 'user', content: 'hello external' }],
+    tools: [],
+    seed: 1,
+    positionMemory: true,
+    positionMemoryScope: ['domain:data-analytics', 'pkg:sql-sqlite-analytics'],
+  } as never);
+  assert.equal('x_natlang_position_memory' in captured[0]!, false);
+  assert.equal('x_natlang_position_memory_scope' in captured[0]!, false);
+});

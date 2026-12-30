@@ -90,6 +90,8 @@ export type ChatCompletionOptions = {
   sharedBasis?: boolean | (() => boolean);
   /** The transport accepts `x_natlang_rl_capture` (local/LAN SGLang & Tinker proxies) when `request.exact_ids` is set. */
   rlCapture?: boolean;
+  /** Whether the transport accepts `x_natlang_position_memory` and `x_natlang_position_memory_scope` (default true; set false for external hosted APIs). */
+  positionMemory?: boolean;
   /**
    * The server continues a final assistant message (llama.cpp's assistant prefill, reasoning included) and, asked
    * without streaming, answers with the whole message parsed from what it was given and what it generated. A request
@@ -524,30 +526,32 @@ export function chatCompletionModelTurn(transport: ChatTransport, options: ChatC
           }
         }
       }
-      const positionMemory = typeof rawNatlang.x_natlang_position_memory === 'boolean'
-        ? rawNatlang.x_natlang_position_memory
-        : typeof rawNatlang.position_memory === 'boolean'
-          ? rawNatlang.position_memory
-          : typeof rawNatlang.positionMemory === 'boolean'
-            ? rawNatlang.positionMemory
-            : typeof rawNatlang.natlang?.position_memory === 'boolean'
-              ? rawNatlang.natlang.position_memory
-              : typeof rawNatlang.natlang?.positionMemory === 'boolean'
-                ? rawNatlang.natlang.positionMemory
-                : undefined;
-      if (positionMemory !== undefined) wireRequest.x_natlang_position_memory = positionMemory;
-      const rawPmScope = rawNatlang.x_natlang_position_memory_scope
-        ?? rawNatlang.position_memory_scope
-        ?? rawNatlang.positionMemoryScope
-        ?? rawNatlang.natlang?.position_memory_scope
-        ?? rawNatlang.natlang?.positionMemoryScope;
-      if (typeof rawPmScope === 'string' && rawPmScope.trim().length > 0) {
-        wireRequest.x_natlang_position_memory_scope = rawPmScope.trim();
-      } else if (Array.isArray(rawPmScope)) {
-        const scopes = rawPmScope
-          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
-          .map(s => s.trim());
-        if (scopes.length > 0) wireRequest.x_natlang_position_memory_scope = scopes;
+      if (options.positionMemory !== false) {
+        const positionMemory = typeof rawNatlang.x_natlang_position_memory === 'boolean'
+          ? rawNatlang.x_natlang_position_memory
+          : typeof rawNatlang.position_memory === 'boolean'
+            ? rawNatlang.position_memory
+            : typeof rawNatlang.positionMemory === 'boolean'
+              ? rawNatlang.positionMemory
+              : typeof rawNatlang.natlang?.position_memory === 'boolean'
+                ? rawNatlang.natlang.position_memory
+                : typeof rawNatlang.natlang?.positionMemory === 'boolean'
+                  ? rawNatlang.natlang.positionMemory
+                  : undefined;
+        if (positionMemory !== undefined) wireRequest.x_natlang_position_memory = positionMemory;
+        const rawPmScope = rawNatlang.x_natlang_position_memory_scope
+          ?? rawNatlang.position_memory_scope
+          ?? rawNatlang.positionMemoryScope
+          ?? rawNatlang.natlang?.position_memory_scope
+          ?? rawNatlang.natlang?.positionMemoryScope;
+        if (typeof rawPmScope === 'string' && rawPmScope.trim().length > 0) {
+          wireRequest.x_natlang_position_memory_scope = rawPmScope.trim();
+        } else if (Array.isArray(rawPmScope)) {
+          const scopes = rawPmScope
+            .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+            .map(s => s.trim());
+          if (scopes.length > 0) wireRequest.x_natlang_position_memory_scope = scopes;
+        }
       }
       if (request.guidance) wireRequest.guidance = request.guidance;
       // A call rendered without reasoning (a learned operator's): the template switch, merged into the profile's own.
