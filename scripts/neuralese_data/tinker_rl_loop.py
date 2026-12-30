@@ -10062,10 +10062,27 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             )
         prev_samplers, prev_states, prev_milestones = load_persisted_remote_checkpoints(work)
         prev_external_weights, prev_external_path = load_persisted_external_checkpoints(work)
-        saved_samplers: list[str] = [p for p in prev_samplers if p != init_sampler_path and p != kl_ref_sampler_path]
+        # When starting a new RL wave from --resume-state (not --auto-resume and not
+        # --prune-resume-state), preserve the prior wave's final sampler checkpoint so a
+        # concurrent held-out pulse eval is never 404'd when the new wave saves step+1.
+        preserve_prior_wave = bool(
+            args.resume_state and not args.prune_resume_state and auto_resume_info is None
+        )
+        prior_wave_protected: set[str] = set()
+        if preserve_prior_wave:
+            if prev_milestones:
+                prior_wave_protected.add(prev_milestones[-1])
+            elif prev_samplers:
+                prior_wave_protected.add(prev_samplers[-1])
+        saved_samplers: list[str] = [
+            p for p in prev_samplers
+            if p != init_sampler_path and p != kl_ref_sampler_path and p not in prior_wave_protected
+        ]
         if init_sampler_path != kl_ref_sampler_path:
             saved_samplers.append(init_sampler_path)
-        saved_milestone_samplers: list[str] = list(prev_milestones)
+        saved_milestone_samplers: list[str] = [
+            p for p in prev_milestones if p not in prior_wave_protected
+        ]
         saved_states: list[str] = list(prev_states)
         saved_external_weights: list[str] = list(prev_external_weights)
         cur_external_path: str | None = prev_external_path
@@ -10130,7 +10147,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             # written before pruning AND post-prune lists (including any failed deletes) are re-persisted.
             # When cur_sampler_path is retained in saved_milestone_samplers (e.g. --save-state-every 1),
             # prune stale non-milestone samplers such as rl-init-step-* down to keep_samplers=0.
-            protected_ckpts = {kl_ref_sampler_path} if (kl_coef > 0.0 and kl_ref_sampler_path) else None
+            protected_ckpts: set[str] = set(prior_wave_protected)
+            if kl_coef > 0.0 and kl_ref_sampler_path:
+                protected_ckpts.add(kl_ref_sampler_path)
             keep_non_milestone_samplers = 0 if (cur_sampler_path in saved_milestone_samplers) else 1
             _publish_recovery_pointer(latest_path, {
                 'mode': 'online_grpo',
@@ -10173,7 +10192,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             }, rc, saved_samplers, saved_states, args.keep_checkpoints,
                 milestone_samplers=saved_milestone_samplers,
                 keep_samplers=keep_non_milestone_samplers,
-                protected=protected_ckpts,
+                protected=protected_ckpts or None,
                 external_weights=saved_external_weights)
 
         while step < int(args.start_step) + int(args.max_steps):
