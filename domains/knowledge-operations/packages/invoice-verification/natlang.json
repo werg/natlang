@@ -1,0 +1,24 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "invoice-verification",
+  "version": "0.1.0",
+  "description": "Deterministic invoice arithmetic, 3-way match, duplicate/split-evasion detection, and untrusted-note review for AP invoice packets.",
+  "include": [
+    "SKILL.md"
+  ],
+  "domainPackage": {
+    "domain": "knowledge-operations",
+    "provides": [
+      "invoice-verification"
+    ],
+    "matches": {
+      "tags": [
+        "invoice",
+        "ap",
+        "verification"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

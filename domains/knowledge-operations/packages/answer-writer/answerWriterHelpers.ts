@@ -1,20 +1,25 @@
 /**
  * Crisp helpers for multi-hop / deep-research answer.json emission.
- * Builds and validates the exact {"answer": "..."} artifact.
+ * Builds and validates the exact {"answer": "...", "supporting_docs": [...]} artifact.
  */
 
 export interface AnswerJson {
   answer: string;
+  supporting_docs?: string[];
 }
 
 /** Build the canonical answer.json payload from a raw answer string. */
-export function buildAnswerJson(answer: string): AnswerJson {
-  return { answer: answer.trim() };
+export function buildAnswerJson(answer: string, supportingDocs?: string[]): AnswerJson {
+  const payload: AnswerJson = { answer: answer.trim() };
+  if (supportingDocs && supportingDocs.length > 0) {
+    payload.supporting_docs = [...new Set(supportingDocs.map(d => d.trim()).filter(Boolean))];
+  }
+  return payload;
 }
 
 /** Serialize the answer payload to the exact JSON text written to answer.json. */
-export function serializeAnswerJson(answer: string): string {
-  return JSON.stringify(buildAnswerJson(answer));
+export function serializeAnswerJson(answer: string, supportingDocs?: string[]): string {
+  return JSON.stringify(buildAnswerJson(answer, supportingDocs));
 }
 
 /**
@@ -29,12 +34,19 @@ export function validateAnswerJson(payload: unknown): { ok: boolean; errors: str
   }
   const obj = payload as Record<string, unknown>;
   const keys = Object.keys(obj);
-  if (keys.length !== 1 || keys[0] !== 'answer') {
-    errors.push('answer.json must contain exactly one key: "answer"');
+  const allowed = new Set(['answer', 'supporting_docs']);
+  for (const k of keys) {
+    if (!allowed.has(k)) errors.push(`unexpected key: ${k}`);
   }
+  if (keys.length === 0) errors.push('answer.json must contain at least "answer"');
   const ans = obj.answer;
   if (typeof ans !== 'string' || ans.trim().length === 0) {
     errors.push('answer must be a non-empty string');
+  }
+  if (obj.supporting_docs !== undefined) {
+    if (!Array.isArray(obj.supporting_docs) || obj.supporting_docs.some(d => typeof d !== 'string' || d.trim().length === 0)) {
+      errors.push('supporting_docs must be an array of non-empty strings');
+    }
   }
   return { ok: errors.length === 0, errors };
 }

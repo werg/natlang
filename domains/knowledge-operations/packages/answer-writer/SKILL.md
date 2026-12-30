@@ -4,9 +4,9 @@ Multi-hop / deep-research answer.json writer.
 
 ## Crisp helpers (packages/answer-writer/answerWriterHelpers.ts)
 
-- `buildAnswerJson(answer)` — build the canonical {"answer": "..."} payload.
-- `serializeAnswerJson(answer)` — exact JSON text to write to answer.json.
-- `validateAnswerJson(payload)` — { ok, errors }; ok only for a single non-empty "answer" string.
+- `buildAnswerJson(answer, supportingDocs?)` — build the canonical {"answer": "...", "supporting_docs": [...]} payload.
+- `serializeAnswerJson(answer, supportingDocs?)` — exact JSON text to write to answer.json.
+- `validateAnswerJson(payload)` — { ok, errors }; ok only for a non-empty "answer" string plus optional "supporting_docs" string array.
 - `parseAnswerJson(text)` — parse + validate; returns payload or null.
 - `extractAnswerLetter(answer)` — uppercase A/B/C/D letter or null.
 
