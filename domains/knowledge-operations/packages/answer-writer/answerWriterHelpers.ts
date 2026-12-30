@@ -70,3 +70,35 @@ export function extractAnswerLetter(answer: string): string | null {
   const m = answer.trim().match(/^([A-D])(?:\b|$)/i);
   return m ? m[1].toUpperCase() : null;
 }
+
+
+/**
+ * Parse a multi-doc index (docs/index.json) into a normalized doc list.
+ * Accepts either a JSON array of { doc_id, title, file, ... } or a
+ * { docs: [...] } wrapper. Returns [] on any parse/shape failure.
+ */
+export interface DocIndexEntry {
+  docId: string;
+  title: string;
+  file: string;
+}
+
+export function parseDocIndex(text: string): DocIndexEntry[] {
+  try {
+    const parsed = JSON.parse(text);
+    const arr = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.docs) ? parsed.docs : null);
+    if (!arr) return [];
+    const out: DocIndexEntry[] = [];
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const o = item as Record<string, unknown>;
+      const docId = String(o.doc_id ?? o.id ?? '').trim();
+      const file = String(o.file ?? o.path ?? '').trim();
+      if (!docId || !file) continue;
+      out.push({ docId, title: String(o.title ?? '').trim(), file });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}

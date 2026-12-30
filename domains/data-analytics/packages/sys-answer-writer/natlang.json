@@ -9,7 +9,8 @@
     "writeReport.ts",
     "writeAnswer.nl",
     "writeAnswer/write.nl",
-    "writeAnswer/verify.nl"
+    "writeAnswer/verify.nl",
+    "answerPath.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",
