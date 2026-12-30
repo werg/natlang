@@ -92,6 +92,33 @@ export function nativeStateMessages(messages: readonly unknown[], loaded: Readon
 const TUNED: unique symbol = Symbol('natlang.tuned-request');
 const isScheduler = (value: unknown): value is Scheduler => typeof (value as Scheduler | undefined)?.transport === 'function';
 
+/** Resolve minimum inter-request spacing (ms) for external APIs (default 1600ms on NVIDIA NIM). */
+export function resolveExternalMinIntervalMs(
+  endpoint?: string,
+  env: Record<string, string | undefined> | undefined = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env,
+): number {
+  const raw = env?.NATLANG_EXTERNAL_MIN_INTERVAL_MS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return /integrate\.api\.nvidia\.com/i.test(endpoint ?? '') ? 1600 : 0;
+}
+
+/** Atomic serialized slot-reservation pacer preventing concurrent requests from racing on a shared timestamp. */
+export function createExternalSlotGate(minIntervalMs: number, nowFn: () => number = Date.now) {
+  let nextExternalSlotAt = 0;
+  return {
+    reserveDelayMs(): number {
+      if (minIntervalMs <= 0) return 0;
+      const now = nowFn();
+      const slotAt = Math.max(now, nextExternalSlotAt);
+      nextExternalSlotAt = slotAt + minIntervalMs;
+      return Math.max(0, slotAt - now);
+    },
+  };
+}
+
 /**
  * Configurable OpenAI chat-completions transport; natlang policy stays in the runtime. Its `decide` scores finite
  * replies through `prompt_logprobs` (missing or invalid score evidence fails the call); its `contextWindow` asks
@@ -163,12 +190,8 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
         ...request,
       }
     : request;
-  const isNvidiaNim = /integrate\.api\.nvidia\.com/i.test(http.endpoint ?? '');
-  const envMinInterval = Number((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_EXTERNAL_MIN_INTERVAL_MS ?? '');
-  const minExternalIntervalMs = Number.isFinite(envMinInterval) && envMinInterval >= 0
-    ? envMinInterval
-    : (isNvidiaNim ? 1800 : 0);
-  let lastExternalSendAt = 0;
+  const minExternalIntervalMs = resolveExternalMinIntervalMs(http.endpoint);
+  const externalSlotGate = createExternalSlotGate(minExternalIntervalMs);
   const resilientTurns: typeof tunedTurns = localEndpoint ? tunedTurns : async (body, signal, meta) => {
     const sleepAbortable = (ms: number) => new Promise<void>((resolve, reject) => {
       const timer = setTimeout(resolve, ms);
@@ -180,11 +203,9 @@ export function openAICompatibleModelTurn(options: OpenAICompatibleOptions) {
     });
     const maxRetries = 5;
     for (let attempt = 0; ; attempt++) {
-      if (minExternalIntervalMs > 0) {
-        const elapsed = Date.now() - lastExternalSendAt;
-        if (elapsed < minExternalIntervalMs) await sleepAbortable(minExternalIntervalMs - elapsed);
-        lastExternalSendAt = Date.now();
-      }
+      if (signal?.aborted) throw signal.reason ?? new Error('Aborted');
+      const slotDelayMs = externalSlotGate.reserveDelayMs();
+      if (slotDelayMs > 0) await sleepAbortable(slotDelayMs);
       try {
         return await tunedTurns(body, signal, meta);
       } catch (err) {

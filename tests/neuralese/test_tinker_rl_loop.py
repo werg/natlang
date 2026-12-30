@@ -2412,8 +2412,10 @@ def test_execute_tinker_fb_and_optim_recovers_from_stalled_http2_client():
     assert out_tc is fresh_tc
     assert out_sc is fresh_sc
     assert sleeps == [5.0]
-    assert fb_calls == [('stalled', 1), ('fresh', 1), ('fresh', 1)]
-    assert opt_calls == ['fresh']
+    # Pipelined submission enqueues all chunks + optim_step on stalled_tc before awaiting chunk 1's timeout,
+    # then replays the full step cleanly on fresh_tc.
+    assert fb_calls == [('stalled', 1), ('stalled', 1), ('fresh', 1), ('fresh', 1)]
+    assert opt_calls == ['stalled', 'fresh']
     assert metrics['fb_chunks'] == 2
     assert metrics['loss:sum'] == pytest.approx(4.0)
 

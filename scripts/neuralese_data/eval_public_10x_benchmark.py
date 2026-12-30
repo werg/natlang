@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import hashlib
 import json
@@ -168,6 +169,30 @@ def _prepare_work_domain(
                     shutil.rmtree(target)
 
 
+MAX_EVAL_CONCURRENT_EPISODES = 12
+
+
+def resolve_eval_concurrency(
+    num_suites: int,
+    *,
+    fast_pulse: bool = False,
+    suite_workers: int | None = None,
+    task_concurrency: int | None = None,
+    max_total_episodes: int = MAX_EVAL_CONCURRENT_EPISODES,
+) -> tuple[int, int]:
+    """Resolve ``(suite_workers, task_concurrency)`` capped so ``suite_workers * task_concurrency <= max_total_episodes``."""
+    sw = int(suite_workers) if suite_workers is not None else (6 if fast_pulse else 1)
+    tc = int(task_concurrency) if task_concurrency is not None else (2 if fast_pulse else 1)
+    if sw < 1:
+        raise ValueError(f"--suite-workers must be >= 1 (received {sw})")
+    if tc < 1:
+        raise ValueError(f"--task-concurrency must be >= 1 (received {tc})")
+    cap = max(1, int(max_total_episodes))
+    eff_sw = max(1, min(sw, max(1, int(num_suites)), cap))
+    eff_tc = max(1, min(tc, max(1, cap // eff_sw)))
+    return eff_sw, eff_tc
+
+
 def build_evolve_eval_command(
     *,
     node_bin: str,
@@ -183,6 +208,7 @@ def build_evolve_eval_command(
     executor_top_p: float = 0.95,
     spec_critic: bool = False,
     best_of_n: int = 1,
+    concurrency: int = 1,
 ) -> list[str]:
     cmd = [
         node_bin,
@@ -218,6 +244,8 @@ def build_evolve_eval_command(
         cmd.append("--spec-critic")
     if int(best_of_n) > 1:
         cmd.extend(["--best-of-n", str(int(best_of_n))])
+    if int(concurrency) > 1:
+        cmd.extend(["--concurrency", str(int(concurrency))])
     return cmd
 
 
@@ -851,8 +879,19 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
     else:
         use_neuralese_server = probe_neuralese_server(str(args.server), api_key=str(args.api_key))
 
-    arm_suites: dict[str, Any] = {}
-    for suite in suites:
+    eff_suite_workers, eff_task_concurrency = resolve_eval_concurrency(
+        len(suites),
+        fast_pulse=bool(getattr(args, "fast_pulse", False)),
+        suite_workers=getattr(args, "suite_workers", None),
+        task_concurrency=getattr(args, "task_concurrency", None),
+    )
+
+    best_of_n = int(getattr(args, "best_of_n", 1) or 1)
+    if best_of_n < 1:
+        raise ValueError(f"--best-of-n must be >= 1 (received {best_of_n})")
+    spec_critic = bool(getattr(args, "spec_critic", False))
+
+    def _run_one_suite(suite: str) -> dict[str, Any]:
         tasks_src = suite_dir / suite / "tasks.json"
         if not tasks_src.is_file():
             raise FileNotFoundError(f"Materialized tasks.json not found for suite {suite}: {tasks_src}")
@@ -884,7 +923,7 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
                     and isinstance(cached_results, list)
                     and len(cached_results) == len(raw_tasks)
                 ):
-                    arm_suites[suite] = {
+                    return {
                         "category": SUITE_CATEGORY.get(suite, "other"),
                         "domain": domain_name,
                         "returncode": 0,
@@ -892,7 +931,6 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
                         "skipped_existing": True,
                         **_extract_suite_metrics(cached_report),
                     }
-                    continue
             except Exception:
                 pass
         _save_json(run_tasks_path, raw_tasks)
@@ -905,11 +943,6 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
             empty_domain=bool(args.empty_domain),
             strip_adaptation=bool(args.strip_adaptation),
         )
-
-        best_of_n = int(getattr(args, "best_of_n", 1) or 1)
-        if best_of_n < 1:
-            raise ValueError(f"--best-of-n must be >= 1 (received {best_of_n})")
-        spec_critic = bool(getattr(args, "spec_critic", False))
 
         cmd = build_evolve_eval_command(
             node_bin=node_bin,
@@ -925,16 +958,16 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
             executor_top_p=float(getattr(args, "executor_top_p", 0.95)),
             spec_critic=spec_critic,
             best_of_n=best_of_n,
+            concurrency=eff_task_concurrency,
         )
 
         if args.dry_run:
-            arm_suites[suite] = {
+            return {
                 "dry_run": True,
                 "command": cmd,
                 "task_count": len(raw_tasks),
                 "neuralese_server": use_neuralese_server if explicit_neuralese is not None or bool(args.empty_domain) or bool(args.strip_adaptation) else "auto",
             }
-            continue
 
         cfg_home = sub_out / "natlang_config"
         _write_ephemeral_neuralese_config(
@@ -968,13 +1001,23 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
                 "criticalFailures": 1,
             }
         _save_json(report_path, report_obj)
-        arm_suites[suite] = {
+        return {
             "category": SUITE_CATEGORY.get(suite, "other"),
             "domain": domain_name,
             "returncode": proc.returncode,
             "report_path": str(report_path),
             **_extract_suite_metrics(report_obj),
         }
+
+    arm_suites: dict[str, Any] = {}
+    if eff_suite_workers > 1 and not args.dry_run and len(suites) > 1:
+        with ThreadPoolExecutor(max_workers=eff_suite_workers, thread_name_prefix="eval-suite") as pool:
+            futs = {suite: pool.submit(_run_one_suite, suite) for suite in suites}
+            for suite in suites:
+                arm_suites[suite] = futs[suite].result()
+    else:
+        for suite in suites:
+            arm_suites[suite] = _run_one_suite(suite)
 
     arm_summary = {
         "schema": "natlang.public-10x-arm-summary/v1",
@@ -987,6 +1030,8 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         "neuralese_server": bool(use_neuralese_server),
         "compile_site_url": args.compile_site_url or None,
         "weights": args.weights or None,
+        "suite_workers": eff_suite_workers,
+        "task_concurrency": eff_task_concurrency,
         **({"spec_critic": True} if getattr(args, "spec_critic", False) else {}),
         **({"best_of_n": int(getattr(args, "best_of_n", 1))} if int(getattr(args, "best_of_n", 1) or 1) > 1 else {}),
         "suite_dir": str(suite_dir),
@@ -1336,6 +1381,18 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=5,
         help="Tasks per suite when --fast-pulse is enabled (default: 5 -> 30 tasks across 6 suites)",
+    )
+    p_run.add_argument(
+        "--suite-workers",
+        type=int,
+        default=None,
+        help="Concurrent benchmark suites executed in parallel via ThreadPoolExecutor (default: 6 for --fast-pulse, else 1; capped with --task-concurrency <= 12 total concurrent episodes)",
+    )
+    p_run.add_argument(
+        "--task-concurrency",
+        type=int,
+        default=None,
+        help="Per-suite task concurrency forwarded via --concurrency to evolve run --no-architect (default: 2 for --fast-pulse, else 1; capped so suite_workers * task_concurrency <= 12)",
     )
     p_run.add_argument(
         "--history-jsonl",

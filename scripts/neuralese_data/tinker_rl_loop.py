@@ -20,7 +20,7 @@ from __future__ import annotations
 import argparse
 import collections
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as cf_wait
 from datetime import datetime, timezone
 import gzip
 import hashlib
@@ -126,6 +126,7 @@ DEFAULT_GAME_ARENA_HOLDOUT_FAMILIES: tuple[str, ...] = (
 DEFAULT_GAME_ARENA_SANITY_TASKS = 'domains/game-arenas/tasks/sanity.json'
 DEFAULT_EVOLVE_IMAGE = 'natlang-swe-py312:v4'
 DEFAULT_EVOLVE_MAX_SECONDS = 240
+DEFAULT_CASE_SECONDS = 240
 DEFAULT_EVOLVE_MAX_TURNS = 24
 DEFAULT_GAME_ARENA_MAX_TURNS = 18
 DEFAULT_EVOLVE_MAX_EPOCHS = 1
@@ -1164,6 +1165,95 @@ def _model_input_to_ints(mi: Any) -> list[int]:
     return [int(t) for ch in chunks for t in getattr(ch, 'tokens', ())]
 
 
+def _extract_kl_datum_request(
+    datum: Any,
+) -> tuple[list[int], list[int], list[float], list[float], list[int], int | None] | None:
+    """Extract ``(full_ids, active_indices, samp_lps, advs, target_ids, last_n)`` for reference-KL scoring."""
+    lf = getattr(datum, 'loss_fn_inputs', None)
+    if not isinstance(lf, dict):
+        return None
+    input_ids = _model_input_to_ints(datum.model_input)
+    target_ids = [int(t) for t in _tensor_data_to_list(lf['target_tokens'])]
+    samp_lps = [float(x) for x in _tensor_data_to_list(lf['logprobs'])]
+    advs = [float(x) for x in _tensor_data_to_list(lf['advantages'])]
+    if not input_ids or not target_ids or len(target_ids) != len(advs) or len(samp_lps) != len(advs):
+        return None
+    seq_mask = (
+        [float(x) for x in _tensor_data_to_list(lf['sequence_ratio_mask'])]
+        if 'sequence_ratio_mask' in lf
+        else None
+    )
+    active = [
+        j
+        for j in range(len(advs))
+        if (seq_mask[j] > 0.0 if (seq_mask is not None and len(seq_mask) == len(advs)) else (advs[j] != 0.0 or samp_lps[j] != 0.0))
+    ]
+    if not active:
+        return None
+    full_ids = input_ids + [int(target_ids[-1])]
+    first_j = active[0]
+    last_n: int | None = len(target_ids) - first_j
+    if last_n < 1 or last_n >= len(full_ids):
+        last_n = None
+    return full_ids, active, samp_lps, advs, target_ids, last_n
+
+
+def _kl_prefetch_key(full_ids: Sequence[int], last_n: int | None) -> tuple[tuple[int, ...], int | None]:
+    return (tuple(int(t) for t in full_ids), None if last_n is None else int(last_n))
+
+
+def prefetch_reference_kl_for_group_turns(
+    group_turns: Sequence[Mapping[str, Any]],
+    group_episodes: Sequence[Mapping[str, Any]],
+    *,
+    ref_client: Any | None,
+    kl_coef: float,
+    prefetched_futures: dict[tuple[tuple[int, ...], int | None], Any],
+    cache_lock: threading.Lock | None = None,
+    build_grpo_kwargs: Mapping[str, Any] | None = None,
+    tinker_mod: Any | None = None,
+) -> int:
+    """Overlap ``kl_ref_client.compute_logprobs`` dispatch with remaining rollouts as soon as a mixed-spread group finishes."""
+    if float(kl_coef) <= 0.0 or ref_client is None or not group_turns or not group_episodes:
+        return 0
+    if _count_spread_groups_in_episodes(group_episodes) <= 0:
+        return 0
+    if tinker_mod is None:
+        import tinker as tinker_mod
+    kwargs = dict(build_grpo_kwargs or {})
+    kwargs['tinker_mod'] = tinker_mod
+    group_datums, _ = build_grpo_datums(group_turns, **kwargs)
+    if not group_datums:
+        return 0
+    dispatched = 0
+    for datum in group_datums:
+        parsed = _extract_kl_datum_request(datum)
+        if parsed is None:
+            continue
+        full_ids, _active, _samp_lps, _advs, _target_ids, last_n = parsed
+        key = _kl_prefetch_key(full_ids, last_n)
+        if cache_lock is not None:
+            with cache_lock:
+                if key in prefetched_futures:
+                    continue
+        elif key in prefetched_futures:
+            continue
+        try:
+            fut = ref_client.compute_logprobs(
+                tinker_mod.ModelInput.from_ints(full_ids),
+                prompt_logprobs_last_n=last_n,
+            )
+        except Exception:
+            continue
+        if cache_lock is not None:
+            with cache_lock:
+                prefetched_futures.setdefault(key, fut)
+        else:
+            prefetched_futures.setdefault(key, fut)
+        dispatched += 1
+    return dispatched
+
+
 def apply_reference_kl_to_grpo_datums(
     datums: Sequence[Any],
     *,
@@ -1172,13 +1262,15 @@ def apply_reference_kl_to_grpo_datums(
     kl_clip: float = DEFAULT_KL_LOG_RATIO_CLIP,
     timeout_s: float = 90.0,
     datum_scales: Sequence[float] | None = None,
+    prefetched_futures: dict[tuple[tuple[int, ...], int | None], Any] | None = None,
     tinker_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Apply variance-reduced, scale-matched reverse-KL regularization against a frozen reference policy.
 
     Uses Tinker's prefix-cached ``ref_client.compute_logprobs(..., prompt_logprobs_last_n=last_n)``
-    to score only completion tokens on each datum concurrently, then shapes each active completion
-    token's advantage via the zero-mean Schulman k3-gradient-equivalent estimator
+    to score only completion tokens on each datum concurrently (reusing any futures prefetched during
+    rollouts via ``prefetched_futures``), then shapes each active completion token's advantage via the
+    zero-mean Schulman k3-gradient-equivalent estimator
     ``adv_t <- adv_t + kl_coef * datum_scale * clamp(exp(log pi_ref(y_t) - log pi_old(y_t)) - 1, -kl_clip, kl_clip)``,
     where ``datum_scale = ep_unit_scale * g_scale`` keeps the KL-to-RL ratio invariant across episode
     and group lengths. Returns diagnostic KL telemetry without mutating non-completion tokens.
@@ -1190,6 +1282,7 @@ def apply_reference_kl_to_grpo_datums(
         'kl_estimator': 'k3_grad',
         'kl_tokens_scored': 0,
         'kl_datums_scored': 0,
+        'kl_datums_prefetched': 0,
         'kl_datums_failed': 0,
         'mean_kl_to_ref': 0.0,
         'mean_log_ratio_to_ref': 0.0,
@@ -1204,46 +1297,32 @@ def apply_reference_kl_to_grpo_datums(
 
     pending: list[tuple[Any, list[int], list[float], list[float], float, Any]] = []
     for d_idx, datum in enumerate(datums):
-        lf = getattr(datum, 'loss_fn_inputs', None)
-        if not isinstance(lf, dict):
+        parsed = _extract_kl_datum_request(datum)
+        if parsed is None:
             continue
-        input_ids = _model_input_to_ints(datum.model_input)
-        target_ids = [int(t) for t in _tensor_data_to_list(lf['target_tokens'])]
-        samp_lps = [float(x) for x in _tensor_data_to_list(lf['logprobs'])]
-        advs = [float(x) for x in _tensor_data_to_list(lf['advantages'])]
-        if not input_ids or not target_ids or len(target_ids) != len(advs) or len(samp_lps) != len(advs):
-            continue
-        seq_mask = (
-            [float(x) for x in _tensor_data_to_list(lf['sequence_ratio_mask'])]
-            if 'sequence_ratio_mask' in lf
-            else None
-        )
-        active = [
-            j
-            for j in range(len(advs))
-            if (seq_mask[j] > 0.0 if (seq_mask is not None and len(seq_mask) == len(advs)) else (advs[j] != 0.0 or samp_lps[j] != 0.0))
-        ]
-        if not active:
-            continue
+        full_ids, active, samp_lps, advs, _target_ids, last_n = parsed
         if datum_scales is not None and d_idx < len(datum_scales):
             d_scale = float(datum_scales[d_idx])
         else:
             d_scale = get_datum_kl_scale(datum, default=1.0)
         if not math.isfinite(d_scale) or d_scale <= 0.0:
             d_scale = 1.0
-        full_ids = input_ids + [int(target_ids[-1])]
-        first_j = active[0]
-        last_n = len(target_ids) - first_j
-        if last_n < 1 or last_n >= len(full_ids):
-            last_n = None
-        try:
-            fut = ref_client.compute_logprobs(
-                tinker_mod.ModelInput.from_ints(full_ids),
-                prompt_logprobs_last_n=last_n,
-            )
-            pending.append((datum, active, samp_lps, advs, d_scale, fut))
-        except Exception:
-            stats['kl_datums_failed'] += 1
+        fut = None
+        if prefetched_futures is not None:
+            key = _kl_prefetch_key(full_ids, last_n)
+            fut = prefetched_futures.pop(key, None)
+            if fut is not None:
+                stats['kl_datums_prefetched'] += 1
+        if fut is None:
+            try:
+                fut = ref_client.compute_logprobs(
+                    tinker_mod.ModelInput.from_ints(full_ids),
+                    prompt_logprobs_last_n=last_n,
+                )
+            except Exception:
+                stats['kl_datums_failed'] += 1
+                continue
+        pending.append((datum, active, samp_lps, advs, d_scale, fut))
 
     sum_k3_kl = 0.0
     sum_log_ratio = 0.0
@@ -1305,6 +1384,7 @@ def apply_reference_kl_with_recovery(
     kl_clip: float = DEFAULT_KL_LOG_RATIO_CLIP,
     timeout_s: float = 90.0,
     recover_client_fn: Callable[[], Any] | None = None,
+    prefetched_futures: dict[tuple[tuple[int, ...], int | None], Any] | None = None,
     tinker_mod: Any | None = None,
 ) -> tuple[dict[str, Any], Any | None]:
     """Run ``apply_reference_kl_to_grpo_datums`` and auto-rebuild ``ref_client`` once if all datums fail.
@@ -1318,6 +1398,7 @@ def apply_reference_kl_with_recovery(
         kl_coef=kl_coef,
         kl_clip=kl_clip,
         timeout_s=timeout_s,
+        prefetched_futures=prefetched_futures,
         tinker_mod=tinker_mod,
     )
     if (
@@ -1336,6 +1417,7 @@ def apply_reference_kl_with_recovery(
                 kl_coef=kl_coef,
                 kl_clip=kl_clip,
                 timeout_s=timeout_s,
+                prefetched_futures=None,
                 tinker_mod=tinker_mod,
             )
             stats['kl_ref_recovered'] = True
@@ -1356,12 +1438,12 @@ def _execute_tinker_fb_and_optim(
     backoff_s: float = 15.0,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[Any, Any | None, dict[str, Any]]:
-    """Run chunked ``forward_backward`` (RL + optional auxiliary masked CE chunks) + ``optim_step`` with recovery.
+    """Run pipelined chunked ``forward_backward`` (RL + optional auxiliary masked CE chunks) + ``optim_step`` with recovery.
 
-    When ``recover_tc_fn`` is provided (only when ``cur_state_path`` matches the exact pre-step weights, e.g.
-    ``--save-state-every 1``), a stalled HTTP/2 connection or transient error rebuilds a fresh ``ServiceClient`` +
-    ``TrainingClient`` from the pre-step checkpoint and replays the full chunk list cleanly with zero double-accumulated
-    gradients.
+    Submits all ``forward_backward`` chunks, auxiliary CE chunks, and ``optim_step`` into Tinker's ordered
+    server queue before awaiting their futures (eliminating per-chunk round-trip bubbles). When ``recover_tc_fn``
+    is provided, a stalled HTTP/2 connection or transient error rebuilds a fresh ``ServiceClient`` +
+    ``TrainingClient`` from the saved checkpoint and replays the full step cleanly.
     """
     cur_tc = tc
     new_sc: Any | None = None
@@ -1373,10 +1455,23 @@ def _execute_tinker_fb_and_optim(
         ce_metrics_list: list[dict[str, Any]] = []
         ce_weights_list: list[float] = []
         try:
+            # Pipeline all forward_backward chunks + aux_ce chunks + optim_step onto Tinker's FIFO queue
+            # before awaiting results so there are zero inter-chunk round-trip bubbles.
+            fb_futs: list[tuple[int, Sequence[Any], int, Any]] = []
             for c_idx, chunk in enumerate(chunks, 1):
                 c_toks = sum(_datum_token_count(d) for d in chunk)
+                fb_futs.append((c_idx, chunk, c_toks, cur_tc.forward_backward(chunk, loss_fn=loss_fn)))
+
+            ce_futs: list[tuple[int, Sequence[Any], int, Any]] = []
+            for ce_idx, ce_chunk in enumerate(ce_chunks, 1):
+                ce_toks = sum(_datum_token_count(d) for d in ce_chunk)
+                ce_futs.append((ce_idx, ce_chunk, ce_toks, cur_tc.forward_backward(ce_chunk, loss_fn='cross_entropy')))
+
+            optim_fut = cur_tc.optim_step(adam_params)
+
+            for c_idx, chunk, c_toks, fut in fb_futs:
                 fb_chunk = await_tinker_future(
-                    cur_tc.forward_backward(chunk, loss_fn=loss_fn),
+                    fut,
                     timeout_s=float(timeout_s),
                     op_name=f'forward_backward_step{step}_chunk{c_idx}',
                 )
@@ -1398,17 +1493,16 @@ def _execute_tinker_fb_and_optim(
                         ),
                         flush=True,
                     )
-            for ce_idx, ce_chunk in enumerate(ce_chunks, 1):
-                ce_toks = sum(_datum_token_count(d) for d in ce_chunk)
+            for ce_idx, _ce_chunk, ce_toks, fut in ce_futs:
                 fb_ce = await_tinker_future(
-                    cur_tc.forward_backward(ce_chunk, loss_fn='cross_entropy'),
+                    fut,
                     timeout_s=float(timeout_s),
                     op_name=f'forward_backward_opsd_ce_step{step}_chunk{ce_idx}',
                 )
                 ce_metrics_list.append(dict(getattr(fb_ce, 'metrics', None) or {}))
                 ce_weights_list.append(float(max(1, ce_toks)))
             await_tinker_future(
-                cur_tc.optim_step(adam_params),
+                optim_fut,
                 timeout_s=float(timeout_s),
                 op_name=f'optim_step_step{step}',
             )
@@ -6795,6 +6889,99 @@ def _parse_evolve_json_stdout(stdout_text: str) -> dict[str, Any] | None:
     return None
 
 
+class AsyncHindsightOpsdQueue:
+    """Background worker pool for privileged-hindsight OPSD retries (0s added to step critical path).
+
+    Runs 0-pass frontier retry episodes asynchronously and collects verified passing OPSD twins
+    for the next step's ``evolve-opsd-twins.jsonl`` and OPSD masked-CE datums.
+    """
+
+    def __init__(
+        self,
+        *,
+        excluded: frozenset[str] = frozenset(),
+        max_workers: int = 2,
+        max_pending: int = 4,
+    ) -> None:
+        self.excluded = excluded
+        self._max_pending = max(1, int(max_pending))
+        self._pool = ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix='opsd-retry')
+        self._lock = threading.Lock()
+        self._in_flight: set[Any] = set()
+        self._completed_twins: list[dict[str, Any]] = []
+        self._retries_passed = 0
+        self._closed = False
+
+    def submit(
+        self,
+        retry_fn: Callable[[], dict[str, Any] | None],
+        *,
+        failed_episodes: Sequence[Mapping[str, Any]],
+        step: int,
+        checkpoint_path: str,
+    ) -> bool:
+        with self._lock:
+            if self._closed or len(self._in_flight) >= self._max_pending:
+                return False
+            failed_snap = [dict(ep) for ep in failed_episodes]
+
+            def _worker() -> None:
+                try:
+                    retry_ep = retry_fn()
+                    if not isinstance(retry_ep, Mapping) or not bool(retry_ep.get('passed')):
+                        return
+                    twins = collect_evolve_opsd_twins(
+                        [*failed_snap, dict(retry_ep)],
+                        excluded=self.excluded,
+                        step=int(step),
+                        checkpoint_path=str(checkpoint_path),
+                    )
+                    with self._lock:
+                        self._retries_passed += 1
+                        if twins:
+                            self._completed_twins.extend(twins)
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {
+                                'event': 'async_hindsight_opsd_retry_failed',
+                                'step': int(step),
+                                'error': f'{type(exc).__name__}: {exc}',
+                            },
+                            sort_keys=True,
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            fut = self._pool.submit(_worker)
+            self._in_flight.add(fut)
+            fut.add_done_callback(lambda f: self._discard_future(f))
+            return True
+
+    def _discard_future(self, fut: Any) -> None:
+        with self._lock:
+            self._in_flight.discard(fut)
+
+    def pending_count(self) -> int:
+        with self._lock:
+            return len(self._in_flight)
+
+    def drain_twins(self) -> tuple[list[dict[str, Any]], int]:
+        with self._lock:
+            twins = list(self._completed_twins)
+            passed = int(self._retries_passed)
+            self._completed_twins.clear()
+            self._retries_passed = 0
+        return twins, passed
+
+    def shutdown(self, *, wait: bool = True) -> tuple[list[dict[str, Any]], int]:
+        with self._lock:
+            self._closed = True
+        self._pool.shutdown(wait=wait)
+        return self.drain_twins()
+
+
 def run_evolve_swe_group(
     task_row: Mapping[str, Any],
     *,
@@ -6821,6 +7008,7 @@ def run_evolve_swe_group(
     excluded: frozenset[str] = frozenset(),
     temperature: float = 1.0,
     max_workers: int = 4,
+    episode_semaphore: threading.Semaphore | None = None,
     reward_mode: str = 'bounded-graded',
     max_partial_credit: float = 0.4,
     concise_pass_bonus: float = 0.0,
@@ -6832,6 +7020,8 @@ def run_evolve_swe_group(
     inkling_token_budget: int = 12000,
     hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
     hindsight_opsd_retry: bool = True,
+    async_opsd_queue: AsyncHindsightOpsdQueue | None = None,
+    checkpoint_path: str = '',
     effort_delegation_conditioning: str = 'delegation',
     collection_steering_ratio: float = 0.75,
     game_arena_worker: str = 'sim',
@@ -6981,15 +7171,24 @@ def run_evolve_swe_group(
         *,
         force_privileged_hindsight: bool = False,
         override_hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
+        attempt_parent_dir: Path | None = None,
     ) -> dict[str, Any]:
         ekey = f'evolve-hindsight-s{sample_idx:02d}' if force_privileged_hindsight else f'evolve-s{sample_idx:02d}'
         ep_key = f'{group_id}_{ekey}'
-        attempt_dir = gdir / ekey
+        base_parent = attempt_parent_dir if attempt_parent_dir is not None else gdir
+        attempt_dir = base_parent / ekey
         attempt_out = attempt_dir / 'export'
         attempt_cfg = attempt_dir / 'natlang-config'
         attempt_dir.mkdir(parents=True, exist_ok=True)
         attempt_out.mkdir(parents=True, exist_ok=True)
         attempt_cfg.mkdir(parents=True, exist_ok=True)
+        excl_file = merged_excl_path
+        if attempt_parent_dir is not None:
+            excl_file = attempt_dir / 'exclusions.json'
+            excl_file.write_text(
+                json.dumps({'excludedIds': sorted(merged_excl)}, indent=2) + '\n',
+                encoding='utf-8',
+            )
         attempt_domain = _copy_isolated_evolve_domain(
             selected_arena_src,
             attempt_dir / 'domain',
@@ -7131,7 +7330,7 @@ def run_evolve_swe_group(
             '--max-turns', str(eff_max_turns),
             '--max-seconds', str(int(evolve_max_seconds)),
             '--executor-temperature', f'{eff_temp:.4f}',
-            '--exclusions', str(merged_excl_path),
+            '--exclusions', str(excl_file),
             '--out', str(attempt_out),
             '--json',
         ]
@@ -7155,6 +7354,8 @@ def run_evolve_swe_group(
         stdout_text = ''
         stderr_text = ''
         returncode: int | None = None
+        if episode_semaphore is not None:
+            episode_semaphore.acquire()
         try:
             proc = subprocess_run_fn(
                 cmd,
@@ -7172,6 +7373,8 @@ def run_evolve_swe_group(
             stdout_text = (exc.stdout.decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else str(exc.stdout or ''))
             stderr_text = (exc.stderr.decode('utf-8', errors='replace') if isinstance(exc.stderr, bytes) else str(exc.stderr or ''))
         finally:
+            if episode_semaphore is not None:
+                episode_semaphore.release()
             proxy_turns, worker_turns = proxy.pop_episode_captures(ep_key)
 
         log_path.write_text(
@@ -7740,67 +7943,86 @@ def run_evolve_swe_group(
             else _synthesize_group_diagnostic_hints(episodes_out)
         )
         if eff_retry_hints:
-            try:
-                retry_res = _run_attempt(
-                    n_samples,
-                    force_privileged_hindsight=True,
-                    override_hindsight_hints=eff_retry_hints,
+            def _execute_evolve_hindsight_retry(*, async_mode: bool = False) -> dict[str, Any] | None:
+                async_dir = (work_dir / 'hindsight_opsd_async' / group_id) if async_mode else None
+                try:
+                    retry_res = _run_attempt(
+                        n_samples,
+                        force_privileged_hindsight=True,
+                        override_hindsight_hints=eff_retry_hints,
+                        attempt_parent_dir=async_dir,
+                    )
+                    retry_exec_rows: list[dict[str, Any]] = list(retry_res.get('exec_rows') or ())
+                    retry_exec_row = retry_res.get('exec_row')
+                    retry_proxy_turns = list(retry_res.get('proxy_turns') or ())
+                    retry_stdout = retry_res.get('stdout_summary')
+                    retry_timed_out = bool(retry_res.get('proc_timed_out'))
+                    retry_passed = False
+                    retry_crit = False
+                    if isinstance(retry_stdout, Mapping):
+                        sr = retry_stdout.get('results')
+                        if isinstance(sr, list) and sr and isinstance(sr[0], Mapping):
+                            retry_passed = bool(sr[0].get('finalPassed', sr[0].get('initialPassed', False)))
+                            retry_crit = bool(sr[0].get('criticalFailure', False))
+                    elif isinstance(retry_exec_row, Mapping):
+                        last_r = retry_exec_rows[-1] if retry_exec_rows else retry_exec_row
+                        retry_passed = bool(last_r.get('passed', False))
+                        retry_crit = bool(last_r.get('criticalFailure', False))
+                    if retry_passed and not retry_timed_out and not retry_crit:
+                        _, retry_rec_turns = extract_evolve_exact_id_turns(retry_exec_row, retry_proxy_turns)
+                        if retry_rec_turns:
+                            return {
+                                'task_id': task_id,
+                                'source_groups': source_groups,
+                                'group_id': group_id,
+                                'full_episode_key': str(retry_res['ep_key']),
+                                'episode_key': str(retry_res['ekey']),
+                                'attempt_id': str(retry_res['ep_key']),
+                                'rubric_kind': eff_rubric,
+                                'evolve_domain': str(task_spec['domain']),
+                                'evolve_image': str(task_spec.get('dockerImage') or evolve_image),
+                                'passed': True,
+                                'timed_out': False,
+                                'critical_failure': False,
+                                'reward': 1.0,
+                                'outcome': 'hindsight_opsd_pass',
+                                'hindsight_privileged': True,
+                                'hindsight_privileged_retry': True,
+                                'hindsight_hint_source': 'hindsight_bank' if hindsight_hints else 'group_verifier_diagnostic',
+                                'skip_rl': True,
+                                'turns': retry_rec_turns,
+                                'provenance': {'hindsight_privileged': True},
+                            }
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {
+                                'event': 'hindsight_opsd_retry_failed',
+                                'task_id': task_id,
+                                'group_id': group_id,
+                                'error': f'{type(exc).__name__}: {exc}',
+                            },
+                            sort_keys=True,
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                finally:
+                    if async_dir is not None and async_dir.exists():
+                        shutil.rmtree(async_dir, ignore_errors=True)
+                return None
+
+            if async_opsd_queue is not None:
+                async_opsd_queue.submit(
+                    lambda: _execute_evolve_hindsight_retry(async_mode=True),
+                    failed_episodes=episodes_out,
+                    step=step,
+                    checkpoint_path=checkpoint_path,
                 )
-                retry_exec_rows: list[dict[str, Any]] = list(retry_res.get('exec_rows') or ())
-                retry_exec_row = retry_res.get('exec_row')
-                retry_proxy_turns = list(retry_res.get('proxy_turns') or ())
-                retry_stdout = retry_res.get('stdout_summary')
-                retry_timed_out = bool(retry_res.get('proc_timed_out'))
-                retry_passed = False
-                retry_crit = False
-                if isinstance(retry_stdout, Mapping):
-                    sr = retry_stdout.get('results')
-                    if isinstance(sr, list) and sr and isinstance(sr[0], Mapping):
-                        retry_passed = bool(sr[0].get('finalPassed', sr[0].get('initialPassed', False)))
-                        retry_crit = bool(sr[0].get('criticalFailure', False))
-                elif isinstance(retry_exec_row, Mapping):
-                    last_r = retry_exec_rows[-1] if retry_exec_rows else retry_exec_row
-                    retry_passed = bool(last_r.get('passed', False))
-                    retry_crit = bool(last_r.get('criticalFailure', False))
-                if retry_passed and not retry_timed_out and not retry_crit:
-                    _, retry_rec_turns = extract_evolve_exact_id_turns(retry_exec_row, retry_proxy_turns)
-                    if retry_rec_turns:
-                        episodes_out.append({
-                            'task_id': task_id,
-                            'source_groups': source_groups,
-                            'group_id': group_id,
-                            'full_episode_key': str(retry_res['ep_key']),
-                            'episode_key': str(retry_res['ekey']),
-                            'attempt_id': str(retry_res['ep_key']),
-                            'rubric_kind': eff_rubric,
-                            'evolve_domain': str(task_spec['domain']),
-                            'evolve_image': str(task_spec.get('dockerImage') or evolve_image),
-                            'passed': True,
-                            'timed_out': False,
-                            'critical_failure': False,
-                            'reward': 1.0,
-                            'outcome': 'hindsight_opsd_pass',
-                            'hindsight_privileged': True,
-                            'hindsight_privileged_retry': True,
-                            'hindsight_hint_source': 'hindsight_bank' if hindsight_hints else 'group_verifier_diagnostic',
-                            'skip_rl': True,
-                            'turns': retry_rec_turns,
-                            'provenance': {'hindsight_privileged': True},
-                        })
-            except Exception as exc:
-                print(
-                    json.dumps(
-                        {
-                            'event': 'hindsight_opsd_retry_failed',
-                            'task_id': task_id,
-                            'group_id': group_id,
-                            'error': f'{type(exc).__name__}: {exc}',
-                        },
-                        sort_keys=True,
-                    ),
-                    file=sys.stderr,
-                    flush=True,
-                )
+            else:
+                retry_ep = _execute_evolve_hindsight_retry(async_mode=False)
+                if retry_ep is not None:
+                    episodes_out.append(retry_ep)
 
     if is_game_arena and game_exp_dir is not None and episodes_out:
         try:
@@ -8244,13 +8466,14 @@ def run_task_group(
     proxy: TinkerSamplingProxy,
     step: int,
     rubric_kind: str = 'natlang_grpo',
-    case_seconds: int = 600,
+    case_seconds: int = DEFAULT_CASE_SECONDS,
     max_model_requests: int = 40,
     max_turns: int = 40,
     temperature: float = 1.0,
     top_p: float = 0.95,
     seed_base: int = 1000,
     max_workers: int = 4,
+    episode_semaphore: threading.Semaphore | None = None,
     reward_mode: str = 'bounded-graded',
     max_partial_credit: float = 0.4,
     concise_pass_bonus: float = 0.0,
@@ -8282,6 +8505,8 @@ def run_task_group(
     excluded: frozenset[str] = frozenset(),
     hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
     hindsight_opsd_retry: bool = True,
+    async_opsd_queue: AsyncHindsightOpsdQueue | None = None,
+    checkpoint_path: str = '',
     effort_delegation_conditioning: str = 'delegation',
     collection_steering_ratio: float = 0.75,
     game_arena_worker: str = 'sim',
@@ -8319,6 +8544,7 @@ def run_task_group(
             excluded=excluded,
             temperature=temperature,
             max_workers=max_workers,
+            episode_semaphore=episode_semaphore,
             reward_mode=reward_mode,
             max_partial_credit=max_partial_credit,
             concise_pass_bonus=concise_pass_bonus,
@@ -8330,6 +8556,8 @@ def run_task_group(
             inkling_token_budget=int(inkling_token_budget),
             hindsight_hints=hindsight_hints,
             hindsight_opsd_retry=hindsight_opsd_retry,
+            async_opsd_queue=async_opsd_queue,
+            checkpoint_path=checkpoint_path,
             effort_delegation_conditioning=effort_delegation_conditioning,
             collection_steering_ratio=collection_steering_ratio,
             game_arena_worker=game_arena_worker,
@@ -8449,8 +8677,15 @@ def run_task_group(
         *,
         force_privileged_hindsight: bool = False,
         override_hindsight_hints: Sequence[Mapping[str, Any] | str] | None = None,
+        run_dir: Path | None = None,
     ) -> tuple[str, int]:
         ep_key = f"{group_id}_{entry['key']}"
+        target_dir = run_dir if run_dir is not None else gdir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        cfg_file = chat_cfg_path
+        if run_dir is not None:
+            cfg_file = target_dir / 'chat-config.json'
+            cfg_file.write_text(json.dumps({'top_p': float(top_p)}) + '\n', encoding='utf-8')
         proxy.configure_episode(ep_key, delegate_children=delegate_children)
         if conditioning_regime is not None and proxy_supports_cond:
             proxy.set_episode_conditioning(
@@ -8472,9 +8707,9 @@ def run_task_group(
         entry.update(prompt_rendering='full', context_tokens=60000, request_retries=req_retries)
         if not bool(getattr(proxy, 'score_prompt_logprobs', False)):
             entry.setdefault('decision_samples', 0)
-        qfile = gdir / f"{entry['key']}.queue.jsonl"
-        jfile = gdir / f"{entry['key']}.journal.jsonl"
-        lfile = gdir / f"{entry['key']}.log"
+        qfile = target_dir / f"{entry['key']}.queue.jsonl"
+        jfile = target_dir / f"{entry['key']}.journal.jsonl"
+        lfile = target_dir / f"{entry['key']}.log"
         qfile.write_text(json.dumps(entry, sort_keys=True) + '\n', encoding='utf-8')
         _, model_label = proxy.get_sampling_client()
         cmd = [
@@ -8487,13 +8722,19 @@ def run_task_group(
             '--server', f'http://127.0.0.1:{proxy.port}',
             '--chat-completions-url', proxy.episode_url(ep_key),
             '--model-id', model_label,
-            '--chat-request-config', str(chat_cfg_path),
+            '--chat-request-config', str(cfg_file),
         ]
-        with lfile.open('w', encoding='utf-8') as log_fh:
-            proc = subprocess.run(
-                cmd, cwd=str(REPO), env=sub_env, stdout=log_fh, stderr=subprocess.STDOUT, timeout=case_seconds + 120,
-            )
-        return entry['key'], int(proc.returncode)
+        if episode_semaphore is not None:
+            episode_semaphore.acquire()
+        try:
+            with lfile.open('w', encoding='utf-8') as log_fh:
+                proc = subprocess.run(
+                    cmd, cwd=str(REPO), env=sub_env, stdout=log_fh, stderr=subprocess.STDOUT, timeout=case_seconds + 120,
+                )
+            return entry['key'], int(proc.returncode)
+        finally:
+            if episode_semaphore is not None:
+                episode_semaphore.release()
 
     with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), len(entries)))) as pool:
         futs = [pool.submit(_run_one, e) for e in entries]
@@ -8806,68 +9047,91 @@ def run_task_group(
             else _synthesize_group_diagnostic_hints(episodes_out)
         )
         if eff_retry_hints:
-            try:
-                retry_entry = dict(entries[0])
-                retry_entry['key'] = f"{retry_entry['key']}_hindsight_opsd"
-                retry_entry['sample'] = len(entries)
-                retry_ep_key = f"{group_id}_{retry_entry['key']}"
-                _run_one(
-                    retry_entry,
-                    force_privileged_hindsight=True,
-                    override_hindsight_hints=eff_retry_hints,
-                )
-                retry_inkling_turns, _ = proxy.pop_episode_captures(retry_ep_key)
-                retry_jfile = gdir / f"{retry_entry['key']}.journal.jsonl"
-                retry_rfile = gdir / f"{retry_entry['key']}.rollouts.jsonl"
-                if retry_jfile.is_file():
-                    retry_dir = gdir / '_hindsight_opsd_score'
-                    retry_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(gdir / 'cases.jsonl', retry_dir / 'cases.jsonl')
-                    shutil.copy2(retry_jfile, retry_dir / 'journal.jsonl')
-                    task_rollouts.score(retry_dir, retry_rfile, neuralese_bonus=0.0, efficiency_weight=0.0)
-                    r_rows = list(read_jsonl(retry_rfile)) if retry_rfile.is_file() else []
-                    r_sc = r_rows[0] if r_rows else None
-                    if isinstance(r_sc, Mapping) and bool(r_sc.get('passed')) and not bool(r_sc.get('timed_out')) and retry_inkling_turns:
-                        clean_retry_turns = [
-                            {
-                                **_executor_tags(t),
-                                'messages': strip_privileged_hindsight_from_messages(
-                                    strip_collection_steering_from_messages(list(t.get('messages') or ()))[0]
-                                )[0],
-                                'tools': list(t.get('tools') or ()),
-                                'target': t['assistant_message'],
-                                'prompt_tokens': int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())),
-                                'completion_tokens': int(t.get('completion_tokens') or len(t.get('completion_ids') or ())),
-                                'actor_role': str(t.get('actor_role') or 'inkling'),
-                                'invocation_role': str(t.get('invocation_role') or 'root'),
-                                'truncated': bool(t.get('truncated')),
-                                **({'student_prompt_ids': list(t['student_prompt_ids'])} if isinstance(t.get('student_prompt_ids'), list) and t.get('student_prompt_ids') else {}),
-                                **({'completion_token_ids': list(t['completion_ids'])} if isinstance(t.get('completion_ids'), list) and t.get('completion_ids') else {}),
+            cases_jsonl_snapshot = (gdir / 'cases.jsonl').read_text(encoding='utf-8') if (gdir / 'cases.jsonl').is_file() else (json.dumps(dict(prepared_row)) + '\n')
+
+            def _execute_task_hindsight_retry(*, async_mode: bool = False) -> dict[str, Any] | None:
+                async_dir = (work_dir / 'hindsight_opsd_async' / group_id) if async_mode else None
+                work_base = async_dir if async_dir is not None else gdir
+                try:
+                    work_base.mkdir(parents=True, exist_ok=True)
+                    retry_entry = dict(entries[0])
+                    retry_entry['key'] = f"{retry_entry['key']}_hindsight_opsd"
+                    retry_entry['sample'] = len(entries)
+                    retry_ep_key = f"{group_id}_{retry_entry['key']}"
+                    _run_one(
+                        retry_entry,
+                        force_privileged_hindsight=True,
+                        override_hindsight_hints=eff_retry_hints,
+                        run_dir=async_dir,
+                    )
+                    retry_inkling_turns, _ = proxy.pop_episode_captures(retry_ep_key)
+                    retry_jfile = work_base / f"{retry_entry['key']}.journal.jsonl"
+                    retry_rfile = work_base / f"{retry_entry['key']}.rollouts.jsonl"
+                    if retry_jfile.is_file():
+                        retry_dir = work_base / '_hindsight_opsd_score'
+                        retry_dir.mkdir(parents=True, exist_ok=True)
+                        (retry_dir / 'cases.jsonl').write_text(cases_jsonl_snapshot, encoding='utf-8')
+                        shutil.copy2(retry_jfile, retry_dir / 'journal.jsonl')
+                        task_rollouts.score(retry_dir, retry_rfile, neuralese_bonus=0.0, efficiency_weight=0.0)
+                        r_rows = list(read_jsonl(retry_rfile)) if retry_rfile.is_file() else []
+                        r_sc = r_rows[0] if r_rows else None
+                        if isinstance(r_sc, Mapping) and bool(r_sc.get('passed')) and not bool(r_sc.get('timed_out')) and retry_inkling_turns:
+                            clean_retry_turns = [
+                                {
+                                    **_executor_tags(t),
+                                    'messages': strip_privileged_hindsight_from_messages(
+                                        strip_collection_steering_from_messages(list(t.get('messages') or ()))[0]
+                                    )[0],
+                                    'tools': list(t.get('tools') or ()),
+                                    'target': t['assistant_message'],
+                                    'prompt_tokens': int(t.get('prompt_tokens') or len(t.get('prompt_ids') or ())),
+                                    'completion_tokens': int(t.get('completion_tokens') or len(t.get('completion_ids') or ())),
+                                    'actor_role': str(t.get('actor_role') or 'inkling'),
+                                    'invocation_role': str(t.get('invocation_role') or 'root'),
+                                    'truncated': bool(t.get('truncated')),
+                                    **({'student_prompt_ids': list(t['student_prompt_ids'])} if isinstance(t.get('student_prompt_ids'), list) and t.get('student_prompt_ids') else {}),
+                                    **({'completion_token_ids': list(t['completion_ids'])} if isinstance(t.get('completion_ids'), list) and t.get('completion_ids') else {}),
+                                }
+                                for t in retry_inkling_turns
+                            ]
+                            return {
+                                'task_id': task_id,
+                                'source_groups': source_groups,
+                                'group_id': group_id,
+                                'full_episode_key': retry_ep_key,
+                                'episode_key': retry_entry['key'],
+                                'attempt_id': retry_ep_key,
+                                'rubric_kind': rubric_kind,
+                                'passed': True,
+                                'timed_out': False,
+                                'critical_failure': False,
+                                'reward': 1.0,
+                                'outcome': 'hindsight_opsd_pass',
+                                'hindsight_privileged': True,
+                                'hindsight_privileged_retry': True,
+                                'hindsight_hint_source': 'hindsight_bank' if hindsight_hints else 'group_verifier_diagnostic',
+                                'skip_rl': True,
+                                'turns': clean_retry_turns,
+                                'provenance': {'hindsight_privileged': True},
                             }
-                            for t in retry_inkling_turns
-                        ]
-                        episodes_out.append({
-                            'task_id': task_id,
-                            'source_groups': source_groups,
-                            'group_id': group_id,
-                            'full_episode_key': retry_ep_key,
-                            'episode_key': retry_entry['key'],
-                            'attempt_id': retry_ep_key,
-                            'rubric_kind': rubric_kind,
-                            'passed': True,
-                            'timed_out': False,
-                            'critical_failure': False,
-                            'reward': 1.0,
-                            'outcome': 'hindsight_opsd_pass',
-                            'hindsight_privileged': True,
-                            'hindsight_privileged_retry': True,
-                            'hindsight_hint_source': 'hindsight_bank' if hindsight_hints else 'group_verifier_diagnostic',
-                            'skip_rl': True,
-                            'turns': clean_retry_turns,
-                            'provenance': {'hindsight_privileged': True},
-                        })
-            except Exception:
-                pass
+                except Exception:
+                    pass
+                finally:
+                    if async_dir is not None and async_dir.exists():
+                        shutil.rmtree(async_dir, ignore_errors=True)
+                return None
+
+            if async_opsd_queue is not None:
+                async_opsd_queue.submit(
+                    lambda: _execute_task_hindsight_retry(async_mode=True),
+                    failed_episodes=episodes_out,
+                    step=step,
+                    checkpoint_path=checkpoint_path,
+                )
+            else:
+                retry_ep = _execute_task_hindsight_retry(async_mode=False)
+                if retry_ep is not None:
+                    episodes_out.append(retry_ep)
 
     return grpo_turns, episodes_out
 
@@ -8905,6 +9169,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--group-size', type=int, default=4, help='Episodes sampled per task per step (default 4)')
     p.add_argument('--tasks-per-step', type=int, default=4, help='Tasks rolled out per GRPO step (default 4)')
     p.add_argument('--max-workers', type=int, default=8, help='Concurrent local Natlang episode workers')
+    p.add_argument('--max-concurrent-episodes', type=int, default=None,
+                   help='Global cap on simultaneously executing episode subprocesses across overlapping task groups '
+                        '(default: --max-workers)')
     p.add_argument('--max-steps', type=int, default=50)
     p.add_argument('--start-step', type=int, default=0)
     p.add_argument('--auto-resume', action=argparse.BooleanOptionalAction, default=True,
@@ -8920,7 +9187,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         'Hugging Face exports download directly over REST without needing a second TrainingClient')
     p.add_argument('--keep-checkpoints', type=int, default=1)
     p.add_argument('--prune-resume-state', action='store_true', default=False)
-    p.add_argument('--case-seconds', type=int, default=420)
+    p.add_argument('--case-seconds', type=int, default=DEFAULT_CASE_SECONDS)
     p.add_argument('--max-model-requests', type=int, default=30)
     p.add_argument(
         '--temperature',
@@ -9128,6 +9395,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='On 0-pass frontier groups with available HindsightHintBank hints, run one privileged-hindsight '
                         'OPSD retry pass whose verified clean turns feed OPSD CE datums without entering GRPO '
                         '(default: on; --no-hindsight-opsd-retry opts out)')
+    p.add_argument('--async-hindsight-opsd-retry', action=argparse.BooleanOptionalAction, default=True,
+                   help='Run privileged-hindsight OPSD retries asynchronously in a background thread pool feeding the '
+                        'next step evolve-opsd-twins.jsonl so 0s is added to step wall time (default: on; '
+                        '--no-async-hindsight-opsd-retry runs synchronously for deterministic tests)')
     p.add_argument('--weakness-replay', action=argparse.BooleanOptionalAction, default=True,
                    help='Track failing families/failure modes from recorded rollouts and prioritize verified sibling '
                         'tasks & targeted weakness cases (default: on; --no-weakness-replay opts out)')
@@ -9212,6 +9483,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         )
     if int(args.retire_saturated_after) < 0:
         p.error('--retire-saturated-after must be >= 0')
+    if getattr(args, 'max_concurrent_episodes', None) is not None and int(args.max_concurrent_episodes) < 1:
+        p.error('--max-concurrent-episodes must be >= 1')
     if getattr(args, 'min_spread_groups', None) is not None and int(args.min_spread_groups) < 0:
         p.error('--min-spread-groups must be >= 0')
     if getattr(args, 'max_backfill_tasks', None) is not None and int(args.max_backfill_tasks) < 1:
@@ -9557,6 +9830,57 @@ def _count_spread_groups_in_episodes(
     return spread_cnt
 
 
+def resolve_task_workers(
+    num_items: int,
+    *,
+    max_workers: int,
+    group_size: int,
+    max_concurrent_episodes: int | None = None,
+) -> tuple[int, int]:
+    """Resolve ``(task_workers, episode_limit)`` so multiple task groups overlap straggler tails without
+    exceeding the global episode concurrency cap ``episode_limit``.
+    """
+    _ = group_size
+    episode_limit = (
+        max(1, int(max_concurrent_episodes))
+        if max_concurrent_episodes is not None
+        else max(1, int(max_workers))
+    )
+    if int(num_items) <= 1 or episode_limit <= 1:
+        return 1, episode_limit
+    task_workers = max(1, min(int(num_items), max(2, episode_limit // 2)))
+    return task_workers, episode_limit
+
+
+def should_save_state_at_step(
+    step: int,
+    *,
+    save_state_every: int,
+    start_step: int,
+    max_steps: int,
+) -> bool:
+    """Return True iff ``step`` is a ``save_state_every`` cadence milestone or the final scheduled step."""
+    every = int(save_state_every)
+    if every <= 0:
+        return False
+    final_step = int(start_step) + int(max_steps)
+    return (int(step) % every == 0) or (int(step) >= final_step)
+
+
+class _AsyncCheckpointPruner:
+    """Non-blocking background checkpoint pruning worker that keeps recovery pointers durable first."""
+
+    def __init__(self) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ckpt-prune')
+        self.lock = threading.Lock()
+
+    def submit_prune(self, fn: Callable[[], Any]) -> Any:
+        return self._pool.submit(fn)
+
+    def wait(self) -> None:
+        self._pool.shutdown(wait=True)
+
+
 def collect_step_with_spread_backfill(
     initial_items: Sequence[tuple[str, dict[str, Any]]],
     *,
@@ -9565,9 +9889,11 @@ def collect_step_with_spread_backfill(
     min_spread_groups: int = 0,
     max_total_tasks: int | None = None,
     max_workers: int = 1,
+    on_group_complete: Callable[[list[dict[str, Any]], list[dict[str, Any]]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Roll out ``initial_items`` and dynamically backfill extra tasks (DAPO-style) until ``min_spread_groups``
-    is met, ``max_total_tasks`` is reached, or ``scheduler`` is exhausted.
+    """Roll out ``initial_items`` with a streaming completion pool and dynamically backfill extra tasks
+    (DAPO-style) as soon as any completed 0-spread group causes ``spread_now + in_flight + pending < min_spread_groups``,
+    up to ``max_total_tasks`` or until ``scheduler`` is exhausted.
 
     Returns ``(all_turns, all_episodes, backfill_tasks_drawn)``.
     """
@@ -9576,45 +9902,65 @@ def collect_step_with_spread_backfill(
         return [], [], 0
     cap_total = max(len(items), int(max_total_tasks)) if max_total_tasks is not None else (len(items) + 4)
     target_spread = max(0, int(min_spread_groups))
+    w_workers = max(1, min(cap_total, int(max_workers)))
 
     all_turns: list[dict[str, Any]] = []
     all_eps: list[dict[str, Any]] = []
-
-    def _run_wave(wave_items: Sequence[tuple[str, dict[str, Any]]], start_idx: int) -> None:
-        if not wave_items:
-            return
-        w_workers = max(1, min(len(wave_items), int(max_workers)))
-        indexed = [(start_idx + off, it) for off, it in enumerate(wave_items)]
-        if w_workers <= 1 or len(indexed) == 1:
-            for pair in indexed:
-                turns, eps = run_group_fn(pair[0], pair[1])
-                all_turns.extend(turns)
-                all_eps.extend(eps)
-        else:
-            with ThreadPoolExecutor(max_workers=w_workers) as tpool:
-                for turns, eps in tpool.map(lambda p: run_group_fn(p[0], p[1]), indexed):
-                    all_turns.extend(turns)
-                    all_eps.extend(eps)
-
-    _run_wave(items, 0)
-    total_run = len(items)
+    pending_queue: collections.deque[tuple[int, tuple[str, dict[str, Any]]]] = collections.deque(enumerate(items))
+    next_idx = len(items)
     backfilled = 0
 
-    while target_spread > 0 and total_run < cap_total:
-        if not all_turns:
-            break
+    def _maybe_enqueue_backfill(in_flight_count: int) -> None:
+        nonlocal next_idx, backfilled
+        if target_spread <= 0 or next_idx >= cap_total or not all_turns:
+            return
         spread_now = _count_spread_groups_in_episodes(all_eps, require_any_pass_for_continuous=True)
-        if spread_now >= target_spread:
-            break
-        need = min(target_spread - spread_now, cap_total - total_run)
+        optimistic_possible = spread_now + int(in_flight_count) + len(pending_queue)
+        if optimistic_possible >= target_spread:
+            return
+        need = min(target_spread - optimistic_possible, cap_total - next_idx)
         if need <= 0:
-            break
+            return
         extra_items = list(scheduler.next_batch(need))
-        if not extra_items:
-            break
-        _run_wave(extra_items, total_run)
-        total_run += len(extra_items)
-        backfilled += len(extra_items)
+        for ex in extra_items:
+            pending_queue.append((next_idx, ex))
+            next_idx += 1
+            backfilled += 1
+
+    def _handle_completed(turns: list[dict[str, Any]], eps: list[dict[str, Any]], in_flight_count: int) -> None:
+        all_turns.extend(turns)
+        all_eps.extend(eps)
+        if on_group_complete is not None:
+            try:
+                on_group_complete(turns, eps)
+            except Exception:
+                pass
+        _maybe_enqueue_backfill(in_flight_count)
+
+    if w_workers <= 1:
+        while pending_queue:
+            idx, item = pending_queue.popleft()
+            turns, eps = run_group_fn(idx, item)
+            _handle_completed(turns, eps, 0)
+        return all_turns, all_eps, backfilled
+
+    with ThreadPoolExecutor(max_workers=w_workers) as tpool:
+        in_flight: dict[Any, int] = {}
+
+        def _fill_slots() -> None:
+            while pending_queue and len(in_flight) < w_workers:
+                idx, item = pending_queue.popleft()
+                fut = tpool.submit(run_group_fn, idx, item)
+                in_flight[fut] = idx
+
+        _fill_slots()
+        while in_flight:
+            done_set, _ = cf_wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for done_fut in done_set:
+                in_flight.pop(done_fut, None)
+                turns, eps = done_fut.result()
+                _handle_completed(turns, eps, len(in_flight))
+            _fill_slots()
 
     return all_turns, all_eps, backfilled
 
@@ -10136,64 +10482,120 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
         evolve_opsd_twins_path = work / 'evolve-opsd-twins.jsonl'
         evolve_opsd_twins_total = _count_jsonl_lines(evolve_opsd_twins_path)
+        async_opsd_queue: AsyncHindsightOpsdQueue | None = (
+            AsyncHindsightOpsdQueue(excluded=excluded, max_workers=2, max_pending=4)
+            if (
+                bool(getattr(args, 'hindsight_opsd_retry', True))
+                and bool(getattr(args, 'async_hindsight_opsd_retry', True))
+            )
+            else None
+        )
+        ckpt_pruner = _AsyncCheckpointPruner()
+        global_episode_limit = (
+            max(1, int(args.max_concurrent_episodes))
+            if getattr(args, 'max_concurrent_episodes', None) is not None
+            else max(1, int(args.max_workers))
+        )
+        global_episode_sem = threading.Semaphore(global_episode_limit)
 
         step = int(args.start_step)
         last_updated_step = step
         last_state_step = step
         last_updated_sched_state: dict[str, Any] | None = None
         t0 = time.monotonic()
-        def publish_recovery():
-            # Pass FULL untruncated checkpoint lists to _publish_recovery_pointer so durable metadata is
-            # written before pruning AND post-prune lists (including any failed deletes) are re-persisted.
-            # When cur_sampler_path is retained in saved_milestone_samplers (e.g. --save-state-every 1),
-            # prune stale non-milestone samplers such as rl-init-step-* down to keep_samplers=0.
+
+        def publish_recovery(*, sync_prune: bool = False):
+            # Write durable recovery metadata synchronously first, then run remote REST checkpoint
+            # pruning in a background thread so slow Tinker DELETE RPCs never block the next step.
             protected_ckpts: set[str] = set(prior_wave_protected)
             if kl_coef > 0.0 and kl_ref_sampler_path:
                 protected_ckpts.add(kl_ref_sampler_path)
-            keep_non_milestone_samplers = 0 if (cur_sampler_path in saved_milestone_samplers) else 1
-            _publish_recovery_pointer(latest_path, {
-                'mode': 'online_grpo',
-                'base_model': args.base_model,
-                'loss_fn': args.loss_fn,
-                'rubric_mix': scheduler.active_mix,
-                'concise_pass_bonus': float(args.concise_pass_bonus),
-                'idiomatic_bonus': float(args.idiomatic_bonus),
-                'budget_exhaustion_penalty': float(args.budget_exhaustion_penalty),
-                'step': last_state_step,
-                'state_step': last_state_step,
-                'loop_step': step,
-                'sampler_step': last_updated_step,
-                'sampler_path': cur_sampler_path,
-                'state_path': cur_state_path,
-                'external_path': cur_external_path,
-                'remote_samplers': list(saved_samplers),
-                'remote_states': list(saved_states),
-                'remote_external_weights': list(saved_external_weights),
-                'remote_milestone_samplers': list(saved_milestone_samplers),
-                'oai_base_url': TINKER_OAI_BASE_URL,
-                'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
-                'recorded_total': int(recorder.written),
-                'evolve_opsd_twins': str(evolve_opsd_twins_path),
-                'evolve_opsd_twins_total': int(evolve_opsd_twins_total),
-                'evolve_remaining_draws': scheduler.remaining_draws('evolve_swe'),
-                'evolve_architect_remaining_draws': scheduler.remaining_draws('evolve_architect'),
-                'remaining_draws_by_bucket': {
-                    k: scheduler.remaining_draws(k) for k in sorted(scheduler.active_mix)
-                },
-                'prompt_mean_loss': bool(getattr(args, 'prompt_mean_loss', True)),
-                'episode_mean_loss': bool(getattr(args, 'episode_mean_loss', True)),
-                'retire_saturated_after': int(getattr(args, 'retire_saturated_after', rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER)),
-                'retired_saturated_count': scheduler.retired_saturated_count(),
-                'retired_saturated_tasks': sorted(scheduler.retired_saturated_tasks),
-                'consecutive_all_pass': {
-                    str(tid): int(cnt) for tid, cnt in sorted(scheduler.consecutive_all_pass.items()) if int(cnt) > 0
-                },
-                'commit': _git_commit(),
-            }, rc, saved_samplers, saved_states, args.keep_checkpoints,
-                milestone_samplers=saved_milestone_samplers,
-                keep_samplers=keep_non_milestone_samplers,
-                protected=protected_ckpts or None,
-                external_weights=saved_external_weights)
+            with ckpt_pruner.lock:
+                keep_non_milestone_samplers = 0 if (cur_sampler_path in saved_milestone_samplers) else 1
+                meta_snap = {
+                    'mode': 'online_grpo',
+                    'base_model': args.base_model,
+                    'loss_fn': args.loss_fn,
+                    'rubric_mix': scheduler.active_mix,
+                    'concise_pass_bonus': float(args.concise_pass_bonus),
+                    'idiomatic_bonus': float(args.idiomatic_bonus),
+                    'budget_exhaustion_penalty': float(args.budget_exhaustion_penalty),
+                    'step': last_state_step,
+                    'state_step': last_state_step,
+                    'loop_step': step,
+                    'sampler_step': last_updated_step,
+                    'sampler_path': cur_sampler_path,
+                    'state_path': cur_state_path,
+                    'external_path': cur_external_path,
+                    'remote_samplers': list(saved_samplers),
+                    'remote_states': list(saved_states),
+                    'remote_external_weights': list(saved_external_weights),
+                    'remote_milestone_samplers': list(saved_milestone_samplers),
+                    'oai_base_url': TINKER_OAI_BASE_URL,
+                    'recorded_rollouts': str(work / 'recorded-rollouts.jsonl'),
+                    'recorded_total': int(recorder.written),
+                    'evolve_opsd_twins': str(evolve_opsd_twins_path),
+                    'evolve_opsd_twins_total': int(evolve_opsd_twins_total),
+                    'evolve_remaining_draws': scheduler.remaining_draws('evolve_swe'),
+                    'evolve_architect_remaining_draws': scheduler.remaining_draws('evolve_architect'),
+                    'remaining_draws_by_bucket': {
+                        k: scheduler.remaining_draws(k) for k in sorted(scheduler.active_mix)
+                    },
+                    'prompt_mean_loss': bool(getattr(args, 'prompt_mean_loss', True)),
+                    'episode_mean_loss': bool(getattr(args, 'episode_mean_loss', True)),
+                    'retire_saturated_after': int(getattr(args, 'retire_saturated_after', rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER)),
+                    'retired_saturated_count': scheduler.retired_saturated_count(),
+                    'retired_saturated_tasks': sorted(scheduler.retired_saturated_tasks),
+                    'consecutive_all_pass': {
+                        str(tid): int(cnt) for tid, cnt in sorted(scheduler.consecutive_all_pass.items()) if int(cnt) > 0
+                    },
+                    'commit': _git_commit(),
+                }
+                samplers_copy = list(saved_samplers)
+                states_copy = list(saved_states)
+                milestones_copy = list(saved_milestone_samplers)
+                externals_copy = list(saved_external_weights)
+
+            write_json_durable(latest_path, meta_snap)
+            if rc is None or int(args.keep_checkpoints) < 0:
+                return
+
+            def _do_prune_remote() -> None:
+                try:
+                    retention = max(1, int(args.keep_checkpoints))
+                    min_keep = 0 if milestones_copy else 1
+                    sampler_retention = max(min_keep, int(keep_non_milestone_samplers))
+                    del_s = _prune_old_checkpoints(rc, samplers_copy, sampler_retention, protected=protected_ckpts or None)
+                    del_st = _prune_old_checkpoints(rc, states_copy, retention, protected=protected_ckpts or None)
+                    del_m = _prune_old_checkpoints(rc, milestones_copy, retention, protected=protected_ckpts or None)
+                    del_e = _prune_old_checkpoints(rc, externals_copy, retention, protected=protected_ckpts or None)
+                    deleted_all = set(del_s + del_st + del_m + del_e)
+                    if deleted_all:
+                        with ckpt_pruner.lock:
+                            saved_samplers[:] = [p for p in saved_samplers if p not in deleted_all]
+                            saved_states[:] = [p for p in saved_states if p not in deleted_all]
+                            saved_milestone_samplers[:] = [p for p in saved_milestone_samplers if p not in deleted_all]
+                            saved_external_weights[:] = [p for p in saved_external_weights if p not in deleted_all]
+                            post_meta = dict(meta_snap)
+                            post_meta['remote_samplers'] = list(saved_samplers)
+                            post_meta['remote_states'] = list(saved_states)
+                            post_meta['remote_milestone_samplers'] = list(saved_milestone_samplers)
+                            post_meta['remote_external_weights'] = list(saved_external_weights)
+                            write_json_durable(latest_path, post_meta)
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {'event': 'tinker_async_prune_failed', 'error': f'{type(exc).__name__}: {exc}'},
+                            sort_keys=True,
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            if sync_prune:
+                _do_prune_remote()
+            else:
+                ckpt_pruner.submit_prune(_do_prune_remote)
 
         while step < int(args.start_step) + int(args.max_steps):
             step += 1
@@ -10242,7 +10644,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     temperature=float(args.temperature),
                     top_p=float(args.top_p),
                     seed_base=int(args.seed) * 1000 + step * 100 + idx * 10,
-                    max_workers=max(1, int(args.group_size)),
+                    max_workers=max(1, min(int(args.group_size), global_episode_limit)),
+                    episode_semaphore=global_episode_sem,
                     reward_mode=str(args.reward_mode),
                     max_partial_credit=float(args.max_partial_credit),
                     concise_pass_bonus=float(args.concise_pass_bonus),
@@ -10280,13 +10683,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     excluded=excluded,
                     hindsight_hints=task_hindsight_hints,
                     hindsight_opsd_retry=bool(getattr(args, 'hindsight_opsd_retry', True)),
+                    async_opsd_queue=async_opsd_queue,
+                    checkpoint_path=cur_sampler_path,
                     effort_delegation_conditioning=str(getattr(args, 'effort_delegation_conditioning', 'delegation')),
                     collection_steering_ratio=float(getattr(args, 'collection_steering_ratio', 0.75)),
                     game_arena_worker=str(getattr(args, 'game_arena_worker', 'sim')),
                     game_arena_experimental_dir=getattr(args, 'game_arena_experimental_dir', None),
                 )
 
-            task_workers = max(1, min(len(step_items), max(1, int(args.max_workers) // max(1, int(args.group_size)))))
+            task_workers, _ = resolve_task_workers(
+                len(step_items),
+                max_workers=int(args.max_workers),
+                group_size=int(args.group_size),
+                max_concurrent_episodes=global_episode_limit,
+            )
             min_spread_target = (
                 max(2, int(args.tasks_per_step) // 2)
                 if getattr(args, 'min_spread_groups', None) is None
@@ -10297,9 +10707,38 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 if getattr(args, 'max_backfill_tasks', None) is None
                 else max(int(args.tasks_per_step), int(args.max_backfill_tasks))
             )
+            grpo_build_kwargs = {
+                'joint_supervisor_share': args.joint_supervisor_grad_share,
+                'excluded': excluded,
+                'max_seq_len': DEFAULT_MAX_SEQ_LEN,
+                'score_timed_out_zero': True,
+                'loss_fn': str(args.loss_fn),
+                'rl_think_weight': float(args.rl_think_weight),
+                'tokenizer': tokenizer,
+                'merge_prefix_chains': bool(getattr(args, 'merge_prefix_chains', True)),
+                'prompt_mean_loss': bool(getattr(args, 'prompt_mean_loss', True)),
+                'episode_mean_loss': bool(getattr(args, 'episode_mean_loss', True)),
+            }
+            prefetched_kl_futs: dict[tuple[tuple[int, ...], int | None], Any] = {}
+            prefetched_kl_lock = threading.Lock()
+
+            def _on_group_done(g_turns: list[dict[str, Any]], g_eps: list[dict[str, Any]]) -> None:
+                if kl_coef > 0.0 and kl_ref_client is not None:
+                    prefetch_reference_kl_for_group_turns(
+                        g_turns,
+                        g_eps,
+                        ref_client=kl_ref_client,
+                        kl_coef=kl_coef,
+                        prefetched_futures=prefetched_kl_futs,
+                        cache_lock=prefetched_kl_lock,
+                        build_grpo_kwargs=grpo_build_kwargs,
+                        tinker_mod=tinker,
+                    )
+
             backfill_tasks_drawn = 0
             max_attempts = 1 if bool(getattr(args, 'no_retry_empty_step', False)) else 4
             for attempt in range(max_attempts):
+                prefetched_kl_futs.clear()
                 all_turns, all_eps, backfill_tasks_drawn = collect_step_with_spread_backfill(
                     step_items,
                     scheduler=scheduler,
@@ -10307,6 +10746,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     min_spread_groups=min_spread_target,
                     max_total_tasks=max_backfill_total,
                     max_workers=task_workers,
+                    on_group_complete=_on_group_done if (kl_coef > 0.0 and kl_ref_client is not None) else None,
                 )
                 if all_turns or attempt + 1 >= max_attempts:
                     break
@@ -10433,6 +10873,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 step=step,
                 checkpoint_path=cur_sampler_path,
             )
+            async_retries_passed = 0
+            if async_opsd_queue is not None:
+                async_twins, async_retries_passed = async_opsd_queue.drain_twins()
+                if async_twins:
+                    step_twins_list.extend(async_twins)
             step_evolve_twins = len(step_twins_list)
             if step_twins_list:
                 evolve_opsd_twins_path.parent.mkdir(parents=True, exist_ok=True)
@@ -10483,6 +10928,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
             kl_stats: dict[str, Any] = {'kl_coef': kl_coef, 'kl_tokens_scored': 0, 'mean_kl_to_ref': 0.0}
             if datums and kl_coef > 0.0 and kl_ref_client is not None:
+                with prefetched_kl_lock:
+                    step_prefetched = dict(prefetched_kl_futs)
+                    prefetched_kl_futs.clear()
                 kl_stats, kl_ref_client = apply_reference_kl_with_recovery(
                     datums,
                     ref_client=kl_ref_client,
@@ -10498,6 +10946,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         timeout_s=min(120.0, train_timeout_s),
                         op_name='recover_kl_ref_sampling_client',
                     ),
+                    prefetched_futures=step_prefetched,
                     tinker_mod=tinker,
                 )
 
@@ -10589,16 +11038,22 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 # Refresh on-policy sampler weights. Prune only after publishing the recovery pointer.
                 # Retain milestone samplers (at save_state_every steps) on the slower state retention cadence
                 # so held-out champion evaluations never lose their sampler weights mid-run.
-                is_state_milestone = int(args.save_state_every) > 0 and step % int(args.save_state_every) == 0
+                is_state_milestone = should_save_state_at_step(
+                    step,
+                    save_state_every=int(args.save_state_every),
+                    start_step=int(args.start_step),
+                    max_steps=int(args.max_steps),
+                )
                 cur_sampler_path = _retry_tinker_op(
                     lambda: tc.save_weights_for_sampler(f'rl-step-{step:06d}'),
                     timeout_s=train_timeout_s,
                     op_name=f'save_weights_for_sampler_step{step}',
                 ).path
-                if is_state_milestone:
-                    saved_milestone_samplers.append(cur_sampler_path)
-                else:
-                    saved_samplers.append(cur_sampler_path)
+                with ckpt_pruner.lock:
+                    if is_state_milestone:
+                        saved_milestone_samplers.append(cur_sampler_path)
+                    else:
+                        saved_samplers.append(cur_sampler_path)
 
                 new_client = _retry_tinker_op(
                     lambda: _create_sampling_client_managed(
@@ -10612,18 +11067,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 )
                 proxy.set_sampling_client(new_client, model_label=cur_sampler_path)
 
-                # Save rolling optimizer recovery state on EVERY updated step (pruned to keep_checkpoints by
-                # publish_recovery) so training-client error recovery has exact pre-step weights on every step,
-                # while keeping external HF weight exports & milestone snapshots on the save_state_every cadence.
-                if int(args.save_state_every) > 0:
+                # Save optimizer/training state strictly on save_state_every cadence (or final step).
+                if is_state_milestone:
                     cur_state_path = _retry_tinker_op(
                         lambda: tc.save_state(f'rl-state-{step:06d}'),
                         timeout_s=train_timeout_s,
                         op_name=f'save_state_step{step}',
                     ).path
                     last_state_step = step
-                    saved_states.append(cur_state_path)
-                if is_state_milestone:
+                    with ckpt_pruner.lock:
+                        saved_states.append(cur_state_path)
                     if bool(getattr(args, 'save_external_milestones', True)) and hasattr(tc, 'save_weights_external'):
                         try:
                             cur_external_path = _retry_tinker_op(
@@ -10632,9 +11085,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                                 op_name=f'save_weights_external_step{step}',
                                 max_attempts=2,
                             ).path
-                            saved_external_weights.append(cur_external_path)
-                            if int(args.keep_checkpoints) >= 0:
-                                _prune_old_checkpoints(rc, saved_external_weights, keep=int(args.keep_checkpoints))
+                            with ckpt_pruner.lock:
+                                saved_external_weights.append(cur_external_path)
                         except Exception:
                             pass
                     write_json_durable(work / f'scheduler-state-{step:06d}.json', last_updated_sched_state)
@@ -10688,8 +11140,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'reanchor_failed_count': (
                     proxy.consume_reanchor_failed_count() + int(stats.get('reanchor_failed_count', 0))
                 ),
-                'hindsight_opsd_retries_passed': sum(
-                    1 for e in all_eps if bool(e.get('hindsight_privileged_retry')) and bool(e.get('passed'))
+                'hindsight_opsd_retries_passed': (
+                    sum(1 for e in all_eps if bool(e.get('hindsight_privileged_retry')) and bool(e.get('passed')))
+                    + int(async_retries_passed)
                 ),
                 'mean_calls': round(sum(int(e.get('model_calls') or 0) for e in all_eps) / n_eps, 2),
                 'mean_completion_tokens': round(sum(int(e.get('completion_tokens') or 0) for e in all_eps) / n_eps, 1),
@@ -10733,12 +11186,23 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 op_name=f'final_save_state_step{last_updated_step}',
             ).path
             last_state_step = last_updated_step
-            saved_states.append(cur_state_path)
+            with ckpt_pruner.lock:
+                saved_states.append(cur_state_path)
             if last_updated_sched_state is not None:
                 write_json_durable(work / f'scheduler-state-{last_updated_step:06d}.json', last_updated_sched_state)
                 _rotate_scheduler_state_files(work, keep=3)
-            publish_recovery()
+            publish_recovery(sync_prune=True)
     finally:
+        if 'async_opsd_queue' in locals() and async_opsd_queue is not None:
+            final_async_twins, _ = async_opsd_queue.shutdown(wait=True)
+            if final_async_twins:
+                evolve_opsd_twins_path.parent.mkdir(parents=True, exist_ok=True)
+                with evolve_opsd_twins_path.open('a', encoding='utf-8', newline='\n') as fh:
+                    for tw in final_async_twins:
+                        fh.write(json.dumps(tw, ensure_ascii=False) + '\n')
+                evolve_opsd_twins_total += len(final_async_twins)
+        if 'ckpt_pruner' in locals():
+            ckpt_pruner.wait()
         if proxy is not None:
             proxy.stop()
         if local_native_server is not None:

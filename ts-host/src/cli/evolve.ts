@@ -55,7 +55,7 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
   natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--max-unused-per-scope N] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
   natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--max-unused-per-scope N] [--exclusions FILE] [--json]
-  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--max-turns N] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--max-turns N] [--concurrency N] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
   const root = resolve(rootDir);
@@ -118,6 +118,50 @@ function resolveExclusions(domainRoot: string, explicitPath?: string): Set<strin
   if (explicitPath) {
     for (const id of loadExclusionIds(explicitPath)) out.add(id);
   }
+  return out;
+}
+
+/** Resolve effective `natlang evolve run` concurrency (clamped to 1 whenever architect is enabled to prevent domain mutation races). */
+export function resolveEvolveRunConcurrency(options: {
+  requested: number;
+  useArchitect: boolean;
+  warn?: (message: string) => void;
+}): number {
+  const req = Math.max(1, Math.floor(options.requested));
+  if (options.useArchitect && req > 1) {
+    options.warn?.(
+      `[natlang evolve run] --concurrency ${req} is unsupported when architect is enabled; clamping concurrency to 1 to prevent concurrent domain mutations.`,
+    );
+    return 1;
+  }
+  return req;
+}
+
+/** Run `items` through `worker` with a bounded concurrency pool while preserving deterministic input order. */
+export async function runConcurrentTasks<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const poolSize = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+  if (poolSize === 1) {
+    const out: R[] = [];
+    for (let i = 0; i < items.length; i++) {
+      out.push(await worker(items[i]!, i));
+    }
+    return out;
+  }
+  const out = new Array<R>(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: poolSize }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      out[idx] = await worker(items[idx]!, idx);
+    }
+  });
+  await Promise.all(runners);
   return out;
 }
 
@@ -408,6 +452,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const decisionHead = takeFlag(args, '--decision-head');
     const specCriticFlag = takeBool(args, '--spec-critic');
     const bestOfNStr = takeFlag(args, '--best-of-n');
+    const concurrencyStr = takeFlag(args, '--concurrency');
     const outDir = takeFlag(args, '--out');
     assertNoUnknownFlags(args, sub);
     const domainRoot = resolve(args[0] ?? '.');
@@ -416,6 +461,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const bestOfN = bestOfNStr !== undefined ? Number(bestOfNStr) : 1;
     if (!Number.isInteger(bestOfN) || bestOfN < 1) {
       throw usageError(`--best-of-n must be a positive integer (received "${bestOfNStr}")`);
+    }
+    const requestedConcurrency = concurrencyStr !== undefined ? Number(concurrencyStr) : 1;
+    if (!Number.isInteger(requestedConcurrency) || requestedConcurrency < 1) {
+      throw usageError(`--concurrency must be a positive integer (received "${concurrencyStr}")`);
     }
     const maxTurns = maxTurnsStr !== undefined ? Number(maxTurnsStr) : 50;
     if (!Number.isInteger(maxTurns) || maxTurns < 1) {
@@ -743,73 +792,109 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           })
         : undefined;
 
-    const results = [];
+    const effectiveConcurrency = resolveEvolveRunConcurrency({
+      requested: requestedConcurrency,
+      useArchitect,
+      warn: (msg) => console.error(msg),
+    });
+
+    const results: Awaited<ReturnType<typeof runLivingEvolutionStep>>[] = [];
     let admissionsSinceConsolidation = 0;
     const consolidations = [];
-    for (const rawTask of rawTasks) {
-      const task: DomainTaskSpec = {
-        ...rawTask,
-        sourceDir: resolve(rawTask.sourceDir),
-        ...(sandbox ? { sandbox } : {}),
-        ...(image ? { dockerImage: image } : {}),
-      };
-      pendingSanityPassingSets.length = 0;
-      const step = await runLivingEvolutionStep({
-        domainRoot,
-        task,
-        executor,
-        retryExecutor,
-        ...(maxSeconds ? { maxSeconds } : {}),
-        ...(bestOfN > 1 ? { bestOfN, diverseExecutor, selectBestCandidate: selectBestCandidate as never } : {}),
-        ...(referenceExecutor ? { referenceExecutor } : {}),
-        architect,
-        maxArchitectRounds: architectRounds,
-        ...(expensivePassMinTurns !== undefined ? { expensivePassMinTurns } : {}),
-        ...(expensivePassMinTokens !== undefined ? { expensivePassMinTokens } : {}),
-        strategy,
-        quickSanityCheck,
-        excludedIds,
-        exporter,
-      });
-      commitPendingSanityBaseline(step.architectAdmitted);
-      results.push(step);
-      if (
-        !sanityTasks.length &&
-        step.initialPassed &&
-        !step.criticalFailure &&
-        passedTrainAnchors.length < MAX_TRAIN_ANCHORS
-      ) {
-        passedTrainAnchors.push(task);
-        measuredSanityBaseline.set(task.id, true);
-        sanityPackagesById.set(task.id, step.mountedPackages);
-      }
-      const archConsolidateEvery = Math.max(2, Math.floor(consolidateEvery / 2));
-      if (step.architectAdmitted) {
-        admissionsSinceConsolidation++;
-        if (consolidator && consolidateEvery > 0 && admissionsSinceConsolidation >= archConsolidateEvery) {
-          admissionsSinceConsolidation = 0;
-          pendingSanityPassingSets.length = 0;
-          const consReport = await runArchitecturalConsolidation({
-            domainRoot,
-            domain: task.domain,
-            consolidator,
-            quickSanityCheck,
-            exporter,
-          });
-          commitPendingSanityBaseline(consReport.admitted);
-          consolidations.push(consReport);
-        }
-      }
-      if (consolidateEvery > 0 && results.length % consolidateEvery === 0) {
-        consolidateDomainWorkspace(domainRoot, {
-          minUses: 4,
-          minLift: 0.25,
-          maxUnusedPerScope: DEFAULT_MAX_UNUSED_PER_SCOPE,
-          prune: true,
-          maxLiftToPrune: -0.2,
+    if (!useArchitect && effectiveConcurrency > 1) {
+      const concurrentResults = await runConcurrentTasks(rawTasks, effectiveConcurrency, async (rawTask) => {
+        const task: DomainTaskSpec = {
+          ...rawTask,
+          sourceDir: resolve(rawTask.sourceDir),
+          ...(sandbox ? { sandbox } : {}),
+          ...(image ? { dockerImage: image } : {}),
+        };
+        return await runLivingEvolutionStep({
+          domainRoot,
+          task,
+          executor,
+          retryExecutor,
+          ...(maxSeconds ? { maxSeconds } : {}),
+          ...(bestOfN > 1 ? { bestOfN, diverseExecutor, selectBestCandidate: selectBestCandidate as never } : {}),
+          ...(referenceExecutor ? { referenceExecutor } : {}),
+          architect: undefined,
+          maxArchitectRounds: architectRounds,
+          ...(expensivePassMinTurns !== undefined ? { expensivePassMinTurns } : {}),
+          ...(expensivePassMinTokens !== undefined ? { expensivePassMinTokens } : {}),
+          strategy,
+          quickSanityCheck,
+          excludedIds,
           exporter,
-          domain: task.domain,
+          persistCapabilityGraph: false,
         });
+      });
+      results.push(...concurrentResults);
+    } else {
+      for (const rawTask of rawTasks) {
+        const task: DomainTaskSpec = {
+          ...rawTask,
+          sourceDir: resolve(rawTask.sourceDir),
+          ...(sandbox ? { sandbox } : {}),
+          ...(image ? { dockerImage: image } : {}),
+        };
+        pendingSanityPassingSets.length = 0;
+        const step = await runLivingEvolutionStep({
+          domainRoot,
+          task,
+          executor,
+          retryExecutor,
+          ...(maxSeconds ? { maxSeconds } : {}),
+          ...(bestOfN > 1 ? { bestOfN, diverseExecutor, selectBestCandidate: selectBestCandidate as never } : {}),
+          ...(referenceExecutor ? { referenceExecutor } : {}),
+          architect,
+          maxArchitectRounds: architectRounds,
+          ...(expensivePassMinTurns !== undefined ? { expensivePassMinTurns } : {}),
+          ...(expensivePassMinTokens !== undefined ? { expensivePassMinTokens } : {}),
+          strategy,
+          quickSanityCheck,
+          excludedIds,
+          exporter,
+        });
+        commitPendingSanityBaseline(step.architectAdmitted);
+        results.push(step);
+        if (
+          !sanityTasks.length &&
+          step.initialPassed &&
+          !step.criticalFailure &&
+          passedTrainAnchors.length < MAX_TRAIN_ANCHORS
+        ) {
+          passedTrainAnchors.push(task);
+          measuredSanityBaseline.set(task.id, true);
+          sanityPackagesById.set(task.id, step.mountedPackages);
+        }
+        const archConsolidateEvery = Math.max(2, Math.floor(consolidateEvery / 2));
+        if (step.architectAdmitted) {
+          admissionsSinceConsolidation++;
+          if (consolidator && consolidateEvery > 0 && admissionsSinceConsolidation >= archConsolidateEvery) {
+            admissionsSinceConsolidation = 0;
+            pendingSanityPassingSets.length = 0;
+            const consReport = await runArchitecturalConsolidation({
+              domainRoot,
+              domain: task.domain,
+              consolidator,
+              quickSanityCheck,
+              exporter,
+            });
+            commitPendingSanityBaseline(consReport.admitted);
+            consolidations.push(consReport);
+          }
+        }
+        if (consolidateEvery > 0 && results.length % consolidateEvery === 0) {
+          consolidateDomainWorkspace(domainRoot, {
+            minUses: 4,
+            minLift: 0.25,
+            maxUnusedPerScope: DEFAULT_MAX_UNUSED_PER_SCOPE,
+            prune: true,
+            maxLiftToPrune: -0.2,
+            exporter,
+            domain: task.domain,
+          });
+        }
       }
     }
     if (results.length > 0 && useArchitect) {

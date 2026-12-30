@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import glob as _glob
 import gzip
@@ -39,7 +40,11 @@ import random
 import re
 import secrets
 import sys
+import threading
 from typing import Any, Mapping, Sequence
+
+
+DEFAULT_MAX_PROMPT_TOKENS = 48000
 
 
 HERE = Path(__file__).resolve().parent
@@ -513,7 +518,7 @@ def run_two_pass_tinker_step(
     grad_clip_norm: float = 1.0,
     rl_loss_fn: str = 'gspo',
 ) -> dict[str, Any]:
-    """Execute Tinker's two-pass masked M-step (Pass 1 GSPO on think + Pass 2 CE on a_t*) before one optim_step."""
+    """Execute Tinker's pipelined two-pass masked M-step (Pass 1 GSPO on think + Pass 2 CE on a_t*) + one optim_step."""
     metrics: dict[str, Any] = {'gspo_datums': len(gspo_datums), 'ce_datums': len(ce_datums), 'updated': False}
     if not gspo_datums and not ce_datums:
         return metrics
@@ -522,15 +527,13 @@ def run_two_pass_tinker_step(
         futs.append(('gspo', training_client.forward_backward(list(gspo_datums), loss_fn=str(rl_loss_fn))))
     if ce_datums:
         futs.append(('ce', training_client.forward_backward(list(ce_datums), loss_fn='cross_entropy')))
+    optim_fut = training_client.optim_step(
+        tinker_mod.AdamParams(learning_rate=float(lr), grad_clip_norm=float(grad_clip_norm))
+    )
     for name, fut in futs:
         res = _await_result(fut, 300.0)
         metrics[f'{name}_metrics'] = dict(getattr(res, 'metrics', None) or {})
-    _await_result(
-        training_client.optim_step(
-            tinker_mod.AdamParams(learning_rate=float(lr), grad_clip_norm=float(grad_clip_norm))
-        ),
-        300.0,
-    )
+    _await_result(optim_fut, 300.0)
     metrics['updated'] = True
     return metrics
 
@@ -546,23 +549,44 @@ def render_segment_prompt_and_action(
     if renderer is not None:
         from tml_renderers import chat, tinker as tr_tinker
         from tinker_natlang import _normalize_message_for_renderer, _normalize_target_message
-        from tinker_rl_loop import render_oai_request_to_inkling
 
-        _, prompt_ids, _ = render_oai_request_to_inkling(
-            segment.history_messages,
-            segment.tools or None,
-            renderer,
-        )
         messages = [_normalize_message_for_renderer(m) for m in segment.history_messages]
         messages.append(_normalize_target_message(segment.teacher_action))
         full = chat.MessageList.from_openai_chat_dicts(messages, tools=list(segment.tools) or None)
         example = renderer.render_for_sft(full)[-1]
-        model_input, _ = tr_tinker.training_example_to_tinker_model_input_and_weights(example)
+        model_input, weights = tr_tinker.training_example_to_tinker_model_input_and_weights(example)
         ids = [int(t) for chunk in model_input.chunks for t in chunk.tokens]
-        if ids[:len(prompt_ids)] != prompt_ids:
-            raise ValueError('Teacher action does not extend the rendered prompt')
-        action_ids = ids[len(prompt_ids):]
-        prompt_ids.extend(int(tokenizer.encode_special(k)) for k in ('message_model', 'content_thinking'))
+        msg_model_tok = int(tokenizer.encode_special('message_model'))
+        thinking_tok = int(tokenizer.encode_special('content_thinking'))
+
+        # Single-pass split: render the full (history + action) conversation once and locate the exact
+        # prompt/action boundary from the unshifted SFT loss mask whenever history ends with a non-assistant turn.
+        prompt_ids: list[int] | None = None
+        action_ids: list[int] = []
+        if len(messages) >= 2 and str(messages[-2].get('role') or '') != 'assistant' and len(weights) == len(ids):
+            last_zero = -1
+            for idx in range(len(weights) - 1, -1, -1):
+                if float(weights[idx]) <= 0.0:
+                    last_zero = idx
+                    break
+            split_idx = last_zero + 1
+            if 0 < split_idx < len(ids) and ids[split_idx] == msg_model_tok:
+                prompt_ids = ids[:split_idx]
+                action_ids = ids[split_idx:]
+
+        if prompt_ids is None:
+            from tinker_rl_loop import render_oai_request_to_inkling
+
+            _, prompt_ids, _ = render_oai_request_to_inkling(
+                segment.history_messages,
+                segment.tools or None,
+                renderer,
+            )
+            if ids[:len(prompt_ids)] != prompt_ids:
+                raise ValueError('Teacher action does not extend the rendered prompt')
+            action_ids = ids[len(prompt_ids):]
+
+        prompt_ids.extend((msg_model_tok, thinking_tok))
     else:
         prompt_text = json.dumps(
             {'messages': list(segment.history_messages), 'tools': list(segment.tools)},
@@ -585,6 +609,268 @@ def _await_result(fut: Any, timeout: float | None) -> Any:
         return fut.result()
 
 
+def _submit_compute_logprobs(
+    sampling_client: Any,
+    tinker_mod: Any,
+    full_ids: Sequence[int],
+    action_len: int,
+) -> Any:
+    """Submit ``compute_logprobs`` requesting only the trailing ``action_len`` tokens via ``prompt_logprobs_last_n``."""
+    mi = tinker_mod.ModelInput.from_ints(list(full_ids))
+    last_n = int(action_len) if 1 <= int(action_len) < len(full_ids) else None
+    if last_n is not None:
+        try:
+            return sampling_client.compute_logprobs(mi, prompt_logprobs_last_n=last_n)
+        except TypeError:
+            pass
+    return sampling_client.compute_logprobs(mi)
+
+
+def _make_sampling_params(
+    tinker_mod: Any,
+    *,
+    max_thought_tokens: int,
+    temperature: float,
+    top_p: float,
+    stops: Sequence[Any],
+) -> Any:
+    sp_cls = getattr(tinker_mod, 'SamplingParams', None)
+    eff_temp = float(temperature)
+    # Do NOT pass a fixed integer `seed` into Tinker's `sample(..., num_samples=K)` —
+    # Tinker reuses the same seed across all K sequences in one call, collapsing spread to 0!
+    if sp_cls is not None:
+        return sp_cls(
+            max_tokens=int(max_thought_tokens),
+            temperature=eff_temp,
+            top_p=float(top_p),
+            seed=None,
+            stop=list(stops),
+        )
+    return {
+        'max_tokens': int(max_thought_tokens),
+        'temperature': eff_temp,
+        'top_p': float(top_p),
+        'seed': None,
+        'stop': list(stops),
+    }
+
+
+@dataclass(frozen=True)
+class RenderedSegment:
+    segment: SegmentedTurn
+    prompt_ids: list[int]
+    action_ids: list[int]
+    action_text: str
+
+
+@dataclass(frozen=True)
+class SegmentScoreOutcome:
+    segment: SegmentedTurn
+    prompt_ids: list[int]
+    action_ids: list[int]
+    scored: list[ScoredThought]
+    drop_reason: str | None = None  # None | 'too_long' | 'truncated_thought' | 'rpc_error' | 'empty'
+
+
+def sample_and_score_batch(
+    items: Sequence[SegmentedTurn | RenderedSegment],
+    *,
+    sampling_client: Any,
+    tinker_mod: Any,
+    renderer: Any | None,
+    tokenizer: Any,
+    k_samples: int = 4,
+    max_thought_tokens: int = 768,
+    max_prompt_tokens: int = DEFAULT_MAX_PROMPT_TOKENS,
+    rpc_timeout: float = 180.0,
+    temperature: float = 0.7,
+    top_p: float = 0.95,
+    stop_sequences: Sequence[str] = ('</think>',),
+    lambda_len: float = 0.002,
+    lambda_echo: float = 1.5,
+    max_sample_concurrency: int = 16,
+    max_logprob_concurrency: int = 64,
+) -> list[SegmentScoreOutcome]:
+    """Parallel batched E-step across ``items``:
+      - Stage A: Render each prompt once and submit all ``sample(...)`` futures concurrently before awaiting.
+      - Stage B: Submit all valid ``K x batch`` ``compute_logprobs(..., prompt_logprobs_last_n=len(action_ids))``
+        futures concurrently before awaiting.
+    """
+    n_items = len(items)
+    if n_items == 0:
+        return []
+
+    outcomes: list[SegmentScoreOutcome | None] = [None] * n_items
+    rendered_valid: list[tuple[int, RenderedSegment]] = []
+    for idx, raw in enumerate(items):
+        if isinstance(raw, RenderedSegment):
+            rseg = raw
+        else:
+            p_ids, a_ids, a_txt = render_segment_prompt_and_action(
+                raw, renderer=renderer, tokenizer=tokenizer
+            )
+            rseg = RenderedSegment(raw, p_ids, a_ids, a_txt)
+        if not rseg.prompt_ids or not rseg.action_ids:
+            outcomes[idx] = SegmentScoreOutcome(
+                rseg.segment, rseg.prompt_ids, rseg.action_ids, [], drop_reason='empty'
+            )
+            continue
+        if max_prompt_tokens > 0 and len(rseg.prompt_ids) + len(rseg.action_ids) > max_prompt_tokens:
+            outcomes[idx] = SegmentScoreOutcome(
+                rseg.segment, rseg.prompt_ids, rseg.action_ids, [], drop_reason='too_long'
+            )
+            continue
+        rendered_valid.append((idx, rseg))
+
+    if not rendered_valid:
+        return [o for o in outcomes if o is not None]
+
+    end_token = int(tokenizer.encode_special('end_message')) if renderer is not None else None
+    stops = [end_token] if end_token is not None else list(stop_sequences)
+    sampling_params = _make_sampling_params(
+        tinker_mod,
+        max_thought_tokens=max_thought_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        stops=stops,
+    )
+    num_samples = max(2, int(k_samples))
+
+    # Stage A: submit all sample() futures concurrently (respecting max_sample_concurrency), then await.
+    sample_cap = max(1, int(max_sample_concurrency))
+    sampled_rows: list[tuple[int, RenderedSegment, list[Any]]] = []
+    for win_start in range(0, len(rendered_valid), sample_cap):
+        window = rendered_valid[win_start:win_start + sample_cap]
+        pending_samples: list[tuple[int, RenderedSegment, Any]] = []
+        for idx, rseg in window:
+            try:
+                fut = sampling_client.sample(
+                    prompt=tinker_mod.ModelInput.from_ints(rseg.prompt_ids),
+                    num_samples=num_samples,
+                    sampling_params=sampling_params,
+                )
+                pending_samples.append((idx, rseg, fut))
+            except Exception as exc:
+                print(
+                    f"[tinker_segmented_distill] skipping segment {rseg.segment.episode_id}#t{rseg.segment.turn_index} "
+                    f"(prompt_tokens={len(rseg.prompt_ids)}): sample RPC submit failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                outcomes[idx] = SegmentScoreOutcome(
+                    rseg.segment, rseg.prompt_ids, rseg.action_ids, [], drop_reason='rpc_error'
+                )
+        for idx, rseg, fut in pending_samples:
+            try:
+                sample_res = _await_result(fut, rpc_timeout)
+            except Exception as exc:
+                print(
+                    f"[tinker_segmented_distill] skipping segment {rseg.segment.episode_id}#t{rseg.segment.turn_index} "
+                    f"(prompt_tokens={len(rseg.prompt_ids)}): sample RPC failed/timed out: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                outcomes[idx] = SegmentScoreOutcome(
+                    rseg.segment, rseg.prompt_ids, rseg.action_ids, [], drop_reason='rpc_error'
+                )
+                continue
+            seqs = list(getattr(sample_res, 'sequences', None) or ())
+            sampled_rows.append((idx, rseg, seqs))
+
+    # Stage B: submit all valid K x batch compute_logprobs futures concurrently, then await.
+    valid_thought_jobs: list[tuple[int, RenderedSegment, list[int], list[float], str]] = []
+    valid_thought_counts: dict[int, int] = {}
+    rpc_errors_by_idx: dict[int, int] = {}
+    scored_by_idx: dict[int, list[ScoredThought]] = {}
+    rseg_by_idx: dict[int, RenderedSegment] = {}
+
+    for idx, rseg, sequences in sampled_rows:
+        rseg_by_idx[idx] = rseg
+        scored_by_idx[idx] = []
+        valid_thought_counts[idx] = 0
+        rpc_errors_by_idx[idx] = 0
+        for seq in sequences:
+            th_toks = [int(t) for t in (getattr(seq, 'tokens', None) or ())]
+            if end_token is not None and (not th_toks or th_toks[-1] != end_token):
+                continue
+            th_lps = [
+                float(lp)
+                for lp in (getattr(seq, 'logprobs', None) or ())
+                if lp is not None and math.isfinite(lp)
+            ]
+            if not th_toks or len(th_lps) != len(th_toks):
+                continue
+            th_text = tokenizer.decode(th_toks) if hasattr(tokenizer, 'decode') else ''
+            valid_thought_counts[idx] += 1
+            valid_thought_jobs.append((idx, rseg, th_toks, th_lps, th_text))
+
+    lp_cap = max(1, int(max_logprob_concurrency))
+    for win_start in range(0, len(valid_thought_jobs), lp_cap):
+        window = valid_thought_jobs[win_start:win_start + lp_cap]
+        lp_futs: list[tuple[int, RenderedSegment, list[int], list[float], str, Any]] = []
+        for idx, rseg, th_toks, th_lps, th_text in window:
+            full_ids = rseg.prompt_ids + th_toks + rseg.action_ids
+            try:
+                fut = _submit_compute_logprobs(
+                    sampling_client, tinker_mod, full_ids, len(rseg.action_ids)
+                )
+                lp_futs.append((idx, rseg, th_toks, th_lps, th_text, fut))
+            except Exception as exc:
+                rpc_errors_by_idx[idx] = rpc_errors_by_idx.get(idx, 0) + 1
+                print(
+                    f"[tinker_segmented_distill] skipping logprob on {rseg.segment.episode_id}#t{rseg.segment.turn_index}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        for idx, rseg, th_toks, th_lps, th_text, fut in lp_futs:
+            n_act = len(rseg.action_ids)
+            try:
+                raw_lps = _await_result(fut, rpc_timeout)
+            except Exception as exc:
+                rpc_errors_by_idx[idx] = rpc_errors_by_idx.get(idx, 0) + 1
+                print(
+                    f"[tinker_segmented_distill] skipping logprob on {rseg.segment.episode_id}#t{rseg.segment.turn_index}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if raw_lps is None or len(raw_lps) != len(rseg.prompt_ids) + len(th_toks) + n_act:
+                rpc_errors_by_idx[idx] = rpc_errors_by_idx.get(idx, 0) + 1
+                continue
+            action_lps = [float(x) for x in raw_lps[-n_act:] if x is not None and math.isfinite(x)]
+            if len(action_lps) != n_act:
+                rpc_errors_by_idx[idx] = rpc_errors_by_idx.get(idx, 0) + 1
+                continue
+            scored_by_idx[idx].append(
+                score_sampled_thought(
+                    thought_tokens=th_toks,
+                    thought_logprobs=th_lps,
+                    thought_text=th_text,
+                    action_token_logprobs=action_lps,
+                    action_text=rseg.action_text,
+                    max_thought_tokens=max_thought_tokens,
+                    lambda_len=lambda_len,
+                    lambda_echo=lambda_echo,
+                )
+            )
+
+    for idx, rseg in rseg_by_idx.items():
+        scored = scored_by_idx[idx]
+        if len(scored) >= 2:
+            reason = None
+        elif valid_thought_counts.get(idx, 0) < 2:
+            reason = 'truncated_thought'
+        elif rpc_errors_by_idx.get(idx, 0) > 0:
+            reason = 'rpc_error'
+        else:
+            reason = 'truncated_thought'
+        outcomes[idx] = SegmentScoreOutcome(
+            rseg.segment, rseg.prompt_ids, rseg.action_ids, scored, drop_reason=reason
+        )
+
+    return [o for o in outcomes if o is not None]
+
+
 def sample_and_score_segment(
     segment: SegmentedTurn,
     *,
@@ -594,7 +880,7 @@ def sample_and_score_segment(
     tokenizer: Any,
     k_samples: int = 4,
     max_thought_tokens: int = 768,
-    max_prompt_tokens: int = 16384,
+    max_prompt_tokens: int = DEFAULT_MAX_PROMPT_TOKENS,
     rpc_timeout: float = 180.0,
     temperature: float = 0.7,
     top_p: float = 0.95,
@@ -603,97 +889,27 @@ def sample_and_score_segment(
     lambda_echo: float = 1.5,
 ) -> tuple[list[int], list[int], list[ScoredThought]]:
     """Live E-step for one segment ``(h_t, a_t*)``: sample ``K`` on-policy thoughts and score via ``compute_logprobs``."""
-    prompt_ids, action_ids, action_text = render_segment_prompt_and_action(
-        segment, renderer=renderer, tokenizer=tokenizer
+    outcomes = sample_and_score_batch(
+        [segment],
+        sampling_client=sampling_client,
+        tinker_mod=tinker_mod,
+        renderer=renderer,
+        tokenizer=tokenizer,
+        k_samples=k_samples,
+        max_thought_tokens=max_thought_tokens,
+        max_prompt_tokens=max_prompt_tokens,
+        rpc_timeout=rpc_timeout,
+        temperature=temperature,
+        top_p=top_p,
+        stop_sequences=stop_sequences,
+        lambda_len=lambda_len,
+        lambda_echo=lambda_echo,
     )
-    if not prompt_ids or not action_ids:
-        return prompt_ids, action_ids, []
-    if max_prompt_tokens > 0 and len(prompt_ids) + len(action_ids) > max_prompt_tokens:
-        return prompt_ids, action_ids, []
+    out = outcomes[0]
+    return out.prompt_ids, out.action_ids, out.scored
 
-    end_token = int(tokenizer.encode_special('end_message')) if renderer is not None else None
-    stops = [end_token] if end_token is not None else list(stop_sequences)
-    sp_cls = getattr(tinker_mod, 'SamplingParams', None)
-    eff_temp = float(temperature)
-    # Do NOT pass a fixed integer `seed` into Tinker's `sample(..., num_samples=K)` —
-    # Tinker reuses the same seed across all K sequences in one call, collapsing spread to 0!
-    sampling_params = (
-        sp_cls(
-            max_tokens=int(max_thought_tokens),
-            temperature=eff_temp,
-            top_p=float(top_p),
-            seed=None,
-            stop=stops,
-        )
-        if sp_cls is not None
-        else {
-            'max_tokens': int(max_thought_tokens),
-            'temperature': eff_temp,
-            'top_p': float(top_p),
-            'seed': None,
-            'stop': stops,
-        }
-    )
-    try:
-        sample_fut = sampling_client.sample(
-            prompt=tinker_mod.ModelInput.from_ints(prompt_ids),
-            num_samples=max(2, int(k_samples)),
-            sampling_params=sampling_params,
-        )
-        sample_res = _await_result(sample_fut, rpc_timeout)
-    except Exception as exc:
-        print(
-            f"[tinker_segmented_distill] skipping segment {segment.episode_id}#t{segment.turn_index} "
-            f"(prompt_tokens={len(prompt_ids)}): sample RPC failed/timed out: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return prompt_ids, action_ids, []
-    sequences = list(getattr(sample_res, 'sequences', None) or ())
 
-    lp_futs: list[tuple[list[int], list[float], str, Any]] = []
-    for seq in sequences:
-        th_toks = [int(t) for t in (getattr(seq, 'tokens', None) or ())]
-        if end_token is not None and (not th_toks or th_toks[-1] != end_token):
-            continue
-        th_lps = [float(lp) for lp in (getattr(seq, 'logprobs', None) or ()) if lp is not None and math.isfinite(lp)]
-        if not th_toks or len(th_lps) != len(th_toks):
-            continue
-        th_text = tokenizer.decode(th_toks) if hasattr(tokenizer, 'decode') else ''
-        full_ids = prompt_ids + th_toks + action_ids
-        fut = sampling_client.compute_logprobs(tinker_mod.ModelInput.from_ints(full_ids))
-        lp_futs.append((th_toks, th_lps, th_text, fut))
-
-    scored: list[ScoredThought] = []
-    n_act = len(action_ids)
-    for th_toks, th_lps, th_text, fut in lp_futs:
-        try:
-            raw_lps = _await_result(fut, rpc_timeout)
-        except Exception as exc:
-            print(
-                f"[tinker_segmented_distill] skipping logprob on {segment.episode_id}#t{segment.turn_index}: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
-            continue
-        if raw_lps is None or len(raw_lps) != len(prompt_ids) + len(th_toks) + n_act:
-            continue
-        action_lps = [float(x) for x in raw_lps[-n_act:] if x is not None and math.isfinite(x)]
-        if len(action_lps) != n_act:
-            continue
-        scored.append(
-            score_sampled_thought(
-                thought_tokens=th_toks,
-                thought_logprobs=th_lps,
-                thought_text=th_text,
-                action_token_logprobs=action_lps,
-                action_text=action_text,
-                max_thought_tokens=max_thought_tokens,
-                lambda_len=lambda_len,
-                lambda_echo=lambda_echo,
-            )
-        )
-    return prompt_ids, action_ids, scored
+_ORIG_SAMPLE_AND_SCORE_SEGMENT = sample_and_score_segment
 
 
 def segment_key(seg: SegmentedTurn) -> str:
@@ -741,7 +957,7 @@ def run_segmented_distill_loop(
     batch_segments: int = 8,
     k_samples: int = 4,
     max_thought_tokens: int = 768,
-    max_prompt_tokens: int = 16384,
+    max_prompt_tokens: int = DEFAULT_MAX_PROMPT_TOKENS,
     rpc_timeout: float = 180.0,
     seed: int = 42,
     min_action_tokens: int = 8,
@@ -782,23 +998,48 @@ def run_segmented_distill_loop(
     if init_sampler_path and init_sampler_path not in saved_samplers:
         saved_samplers.append(init_sampler_path)
 
+    ckpt_lock = threading.Lock()
+    prune_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='seg-prune')
+
     def _persist_ckpts() -> None:
+        with ckpt_lock:
+            snap = {'samplers': list(saved_samplers), 'states': list(saved_states)}
         try:
             ckpts_ledger_path.write_text(
-                json.dumps({'samplers': saved_samplers, 'states': saved_states}, indent=2, sort_keys=True) + '\n',
+                json.dumps(snap, indent=2, sort_keys=True) + '\n',
                 encoding='utf-8',
             )
         except OSError:
             pass
 
-    def _prune_history(ckpt_list: list[str], *, keep: int = 1) -> list[str]:
-        if rest_client is None or len(ckpt_list) <= keep:
-            return []
-        from tinker_natlang import _prune_old_checkpoints
+    def _prune_history_async(ckpt_list: list[str], *, keep: int = 1) -> None:
+        if rest_client is None:
+            return
+        with ckpt_lock:
+            if len(ckpt_list) <= keep:
+                return
+            candidates = list(ckpt_list)
 
-        deleted = _prune_old_checkpoints(rest_client, ckpt_list, keep=keep)
-        _persist_ckpts()
-        return deleted
+        def _do_prune() -> None:
+            try:
+                from tinker_natlang import _prune_old_checkpoints
+
+                work_copy = list(candidates)
+                deleted = _prune_old_checkpoints(rest_client, work_copy, keep=keep)
+                if deleted:
+                    deleted_set = set(deleted)
+                    with ckpt_lock:
+                        ckpt_list[:] = [p for p in ckpt_list if p not in deleted_set]
+                    _persist_ckpts()
+            except Exception as exc:
+                print(
+                    f'[tinker_segmented_distill] background checkpoint prune error: {exc}',
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        prune_pool.submit(_do_prune)
+
     cur_sampler = sampling_client
     history: list[dict[str, Any]] = []
     # Deduplicate by segment_key so duplicate rows in a merged JSONL never bypass max_epochs.
@@ -813,26 +1054,55 @@ def run_segmented_distill_loop(
     consecutive_zero_updates = 0
     last_updated_step = 0
     last_saved_state_step = 0
+    # Permanently unusable segments for this run's max_prompt_tokens (never persisted to visit ledger!).
+    skipped_unusable_keys: set[str] = set()
+    use_batched_e_step = (sample_and_score_segment is _ORIG_SAMPLE_AND_SCORE_SEGMENT) and (tokenizer is not None)
 
-    def _select_batch() -> list[SegmentedTurn]:
-        eligible = [s for s in deduped if visits.get(segment_key(s), 0) < epoch_cap]
+    def _ordered_eligible_candidates() -> list[SegmentedTurn]:
+        eligible = [
+            s for s in deduped
+            if segment_key(s) not in skipped_unusable_keys and visits.get(segment_key(s), 0) < epoch_cap
+        ]
         if not eligible:
             return []
         # Always train lowest-visit-count segments first (epoch 1 before epoch 2, fresh traces first).
         by_tier: dict[int, list[SegmentedTurn]] = {}
         for s in eligible:
             by_tier.setdefault(visits.get(segment_key(s), 0), []).append(s)
-        picked: list[SegmentedTurn] = []
-        want = max(1, int(batch_segments))
+        ordered: list[SegmentedTurn] = []
         for tier in sorted(by_tier):
             pool = by_tier[tier]
             if len(pool) > 1:
                 rng.shuffle(pool)
-            need = want - len(picked)
-            picked.extend(pool[:need])
-            if len(picked) >= want:
+            ordered.extend(pool)
+        return ordered
+
+    def _select_and_prepare_batch() -> tuple[list[RenderedSegment | SegmentedTurn], int]:
+        want = max(1, int(batch_segments))
+        candidates = _ordered_eligible_candidates()
+        if not candidates:
+            return [], 0
+        if not use_batched_e_step:
+            return list(candidates[:want]), 0
+
+        ready: list[RenderedSegment | SegmentedTurn] = []
+        prefilter_too_long = 0
+        for seg in candidates:
+            if len(ready) >= want:
                 break
-        return picked
+            k = segment_key(seg)
+            p_ids, a_ids, a_txt = render_segment_prompt_and_action(
+                seg, renderer=renderer, tokenizer=tokenizer
+            )
+            if not p_ids or not a_ids:
+                skipped_unusable_keys.add(k)
+                continue
+            if max_prompt_tokens > 0 and len(p_ids) + len(a_ids) > max_prompt_tokens:
+                prefilter_too_long += 1
+                skipped_unusable_keys.add(k)
+                continue
+            ready.append(RenderedSegment(seg, p_ids, a_ids, a_txt))
+        return ready, prefilter_too_long
 
     def _save_final_state_if_needed() -> str | None:
         nonlocal last_saved_state_step
@@ -841,154 +1111,218 @@ def run_segmented_distill_loop(
         st_fut = training_client.save_state(f'seg-state-{last_updated_step:06d}')
         final_path = _await_result(st_fut, 300.0).path
         last_saved_state_step = last_updated_step
-        if final_path and final_path not in saved_states:
-            saved_states.append(final_path)
+        with ckpt_lock:
+            if final_path and final_path not in saved_states:
+                saved_states.append(final_path)
         _persist_ckpts()
-        _prune_history(saved_states, keep=1)
+        _prune_history_async(saved_states, keep=1)
         for hrow in reversed(history):
             if hrow.get('step') == last_updated_step:
                 hrow['state_path'] = final_path
                 break
         return final_path
 
-    for step in range(1, int(steps) + 1):
-        batch = _select_batch()
-        if not batch:
-            final_sp = _save_final_state_if_needed()
-            stop_row = {
-                'event': 'max_epochs_exhausted',
-                'step': step,
-                'max_epochs': epoch_cap,
-                'segments_total': len(deduped),
-                'updated': False,
-                **({'state_path': final_sp} if final_sp else {}),
-            }
-            with metrics_path.open('a', encoding='utf-8') as fh:
-                fh.write(json.dumps(stop_row, sort_keys=True) + '\n')
-            break
-
-        for seg in batch:
-            k = segment_key(seg)
-            visits[k] = visits.get(k, 0) + 1
-        save_visit_ledger(ledger_path, visits, max_epochs=epoch_cap)
-
-        all_gspo_specs: list[dict[str, Any]] = []
-        all_ce_specs: list[dict[str, Any]] = []
-        kept_count = 0
-        repair_kept = 0
-        rewards_all: list[float] = []
-        act_lps_all: list[float] = []
-        echo_all: list[float] = []
-
-        for seg in batch:
-            prompt_ids, action_ids, scored = sample_and_score_segment(
-                seg,
-                sampling_client=cur_sampler,
-                tinker_mod=tinker_mod,
-                renderer=renderer,
-                tokenizer=tokenizer,
-                k_samples=k_samples,
-                max_thought_tokens=max_thought_tokens,
-                max_prompt_tokens=max_prompt_tokens,
-                rpc_timeout=rpc_timeout,
-                lambda_len=lambda_len,
-                lambda_echo=lambda_echo,
-            )
-            advs, kept = filter_and_normalize_thought_group(
-                scored,
-                action_token_count=len(action_ids),
-                min_action_tokens=min_action_tokens,
-                min_spread=min_spread,
-            )
-            if not kept:
-                continue
-            kept_count += 1
-            if seg.is_repair_turn:
-                repair_kept += 1
-            rewards_all.extend(s.reward for s in scored)
-            act_lps_all.extend(s.mean_action_logprob for s in scored)
-            echo_all.extend(s.echo_overlap for s in scored)
-            g_specs, c_specs = build_two_pass_masked_arrays(
-                prompt_ids=prompt_ids,
-                scored_thoughts=scored,
-                advantages=advs,
-                action_ids=action_ids,
-                include_action_nll=seg.include_action_nll,
-                top_k_em=top_k_em,
-                action_nll_weight=action_nll_weight,
-                is_repair_turn=seg.is_repair_turn,
-            )
-            all_gspo_specs.extend(g_specs)
-            all_ce_specs.extend(c_specs)
-
-        gspo_datums, ce_datums = specs_to_tinker_datums(all_gspo_specs, all_ce_specs, tinker_mod)
-        step_res = run_two_pass_tinker_step(
-            training_client,
-            gspo_datums,
-            ce_datums,
-            tinker_mod=tinker_mod,
-            lr=lr,
-            grad_clip_norm=grad_clip_norm,
-            rl_loss_fn=rl_loss_fn,
-        )
-
-        sampler_path = None
-        state_path = None
-        if step_res['updated']:
-            last_updated_step = step
-            s_fut = training_client.save_weights_for_sampler(f'seg-step-{step:06d}')
-            sampler_path = _await_result(s_fut, 300.0).path
-            c_fut = service_client.create_sampling_client(model_path=sampler_path)
-            cur_sampler = _await_result(c_fut, 120.0)
-            if sampler_path and sampler_path not in saved_samplers:
-                saved_samplers.append(sampler_path)
-            _persist_ckpts()
-            _prune_history(saved_samplers, keep=1)
-            if int(save_every) > 0 and (step % int(save_every) == 0 or step == int(steps)):
-                st_fut = training_client.save_state(f'seg-state-{step:06d}')
-                state_path = _await_result(st_fut, 300.0).path
-                last_saved_state_step = step
-                if state_path and state_path not in saved_states:
-                    saved_states.append(state_path)
-                _persist_ckpts()
-                _prune_history(saved_states, keep=1)
-
-        row = {
-            'step': step,
-            'batch_segments': len(batch),
-            'kept_segments': kept_count,
-            'repair_segments_kept': repair_kept,
-            'gspo_datums': step_res['gspo_datums'],
-            'ce_datums': step_res['ce_datums'],
-            'updated': step_res['updated'],
-            'mean_reward': (sum(rewards_all) / len(rewards_all)) if rewards_all else 0.0,
-            'mean_action_logprob': (sum(act_lps_all) / len(act_lps_all)) if act_lps_all else 0.0,
-            'mean_echo_overlap': (sum(echo_all) / len(echo_all)) if echo_all else 0.0,
-            'max_segment_visits': max(visits.values(), default=0),
-            'remaining_eligible_segments': sum(1 for s in deduped if visits.get(segment_key(s), 0) < epoch_cap),
-            'sampler_path': sampler_path,
-            'state_path': state_path,
-        }
-        with metrics_path.open('a', encoding='utf-8') as fh:
-            fh.write(json.dumps(row, sort_keys=True) + '\n')
-        history.append(row)
-        if step_res['updated']:
-            consecutive_zero_updates = 0
-        else:
-            consecutive_zero_updates += 1
-            if int(max_consecutive_zero_updates) > 0 and consecutive_zero_updates >= int(max_consecutive_zero_updates):
+    try:
+        for step in range(1, int(steps) + 1):
+            batch, prefilter_too_long = _select_and_prepare_batch()
+            if not batch:
                 final_sp = _save_final_state_if_needed()
                 stop_row = {
-                    'event': 'consecutive_zero_updates_stop',
+                    'event': 'max_epochs_exhausted',
                     'step': step,
-                    'consecutive_zero_updates': consecutive_zero_updates,
+                    'max_epochs': epoch_cap,
+                    'segments_total': len(deduped),
+                    'dropped_too_long': prefilter_too_long,
                     'updated': False,
                     **({'state_path': final_sp} if final_sp else {}),
                 }
                 with metrics_path.open('a', encoding='utf-8') as fh:
                     fh.write(json.dumps(stop_row, sort_keys=True) + '\n')
                 break
-    _save_final_state_if_needed()
+
+            all_gspo_specs: list[dict[str, Any]] = []
+            all_ce_specs: list[dict[str, Any]] = []
+            kept_count = 0
+            repair_kept = 0
+            dropped_too_long = prefilter_too_long
+            dropped_truncated_thought = 0
+            dropped_low_spread = 0
+            dropped_rpc_error = 0
+            rewards_all: list[float] = []
+            act_lps_all: list[float] = []
+            echo_all: list[float] = []
+
+            if use_batched_e_step:
+                outcomes = sample_and_score_batch(
+                    batch,
+                    sampling_client=cur_sampler,
+                    tinker_mod=tinker_mod,
+                    renderer=renderer,
+                    tokenizer=tokenizer,
+                    k_samples=k_samples,
+                    max_thought_tokens=max_thought_tokens,
+                    max_prompt_tokens=max_prompt_tokens,
+                    rpc_timeout=rpc_timeout,
+                    lambda_len=lambda_len,
+                    lambda_echo=lambda_echo,
+                )
+            else:
+                outcomes = []
+                for item in batch:
+                    seg = item.segment if isinstance(item, RenderedSegment) else item
+                    prompt_ids, action_ids, scored = sample_and_score_segment(
+                        seg,
+                        sampling_client=cur_sampler,
+                        tinker_mod=tinker_mod,
+                        renderer=renderer,
+                        tokenizer=tokenizer,
+                        k_samples=k_samples,
+                        max_thought_tokens=max_thought_tokens,
+                        max_prompt_tokens=max_prompt_tokens,
+                        rpc_timeout=rpc_timeout,
+                        lambda_len=lambda_len,
+                        lambda_echo=lambda_echo,
+                    )
+                    if not prompt_ids or not action_ids:
+                        reason = 'empty'
+                    elif max_prompt_tokens > 0 and len(prompt_ids) + len(action_ids) > max_prompt_tokens:
+                        reason = 'too_long'
+                    elif len(scored) < 2:
+                        reason = 'truncated_thought'
+                    else:
+                        reason = None
+                    outcomes.append(
+                        SegmentScoreOutcome(seg, prompt_ids, action_ids, scored, drop_reason=reason)
+                    )
+
+            for outcome in outcomes:
+                seg = outcome.segment
+                k = segment_key(seg)
+                if outcome.drop_reason == 'too_long':
+                    dropped_too_long += 1
+                    skipped_unusable_keys.add(k)
+                    continue
+                if outcome.drop_reason == 'empty':
+                    skipped_unusable_keys.add(k)
+                    continue
+                if outcome.drop_reason == 'rpc_error':
+                    dropped_rpc_error += 1
+                    continue
+                # Only bump visit ledger for segments that were actually eligible and scored.
+                visits[k] = visits.get(k, 0) + 1
+                if outcome.drop_reason == 'truncated_thought':
+                    dropped_truncated_thought += 1
+                    continue
+
+                advs, kept = filter_and_normalize_thought_group(
+                    outcome.scored,
+                    action_token_count=len(outcome.action_ids),
+                    min_action_tokens=min_action_tokens,
+                    min_spread=min_spread,
+                )
+                if not kept:
+                    dropped_low_spread += 1
+                    continue
+                kept_count += 1
+                if seg.is_repair_turn:
+                    repair_kept += 1
+                rewards_all.extend(s.reward for s in outcome.scored)
+                act_lps_all.extend(s.mean_action_logprob for s in outcome.scored)
+                echo_all.extend(s.echo_overlap for s in outcome.scored)
+                g_specs, c_specs = build_two_pass_masked_arrays(
+                    prompt_ids=outcome.prompt_ids,
+                    scored_thoughts=outcome.scored,
+                    advantages=advs,
+                    action_ids=outcome.action_ids,
+                    include_action_nll=seg.include_action_nll,
+                    top_k_em=top_k_em,
+                    action_nll_weight=action_nll_weight,
+                    is_repair_turn=seg.is_repair_turn,
+                )
+                all_gspo_specs.extend(g_specs)
+                all_ce_specs.extend(c_specs)
+
+            save_visit_ledger(ledger_path, visits, max_epochs=epoch_cap)
+
+            gspo_datums, ce_datums = specs_to_tinker_datums(all_gspo_specs, all_ce_specs, tinker_mod)
+            step_res = run_two_pass_tinker_step(
+                training_client,
+                gspo_datums,
+                ce_datums,
+                tinker_mod=tinker_mod,
+                lr=lr,
+                grad_clip_norm=grad_clip_norm,
+                rl_loss_fn=rl_loss_fn,
+            )
+
+            sampler_path = None
+            state_path = None
+            if step_res['updated']:
+                last_updated_step = step
+                s_fut = training_client.save_weights_for_sampler(f'seg-step-{step:06d}')
+                sampler_path = _await_result(s_fut, 300.0).path
+                c_fut = service_client.create_sampling_client(model_path=sampler_path)
+                cur_sampler = _await_result(c_fut, 120.0)
+                with ckpt_lock:
+                    if sampler_path and sampler_path not in saved_samplers:
+                        saved_samplers.append(sampler_path)
+                _persist_ckpts()
+                _prune_history_async(saved_samplers, keep=1)
+                if int(save_every) > 0 and (step % int(save_every) == 0 or step == int(steps)):
+                    st_fut = training_client.save_state(f'seg-state-{step:06d}')
+                    state_path = _await_result(st_fut, 300.0).path
+                    last_saved_state_step = step
+                    with ckpt_lock:
+                        if state_path and state_path not in saved_states:
+                            saved_states.append(state_path)
+                    _persist_ckpts()
+                    _prune_history_async(saved_states, keep=1)
+
+            row = {
+                'step': step,
+                'batch_segments': len(batch),
+                'kept_segments': kept_count,
+                'repair_segments_kept': repair_kept,
+                'dropped_too_long': dropped_too_long,
+                'dropped_truncated_thought': dropped_truncated_thought,
+                'dropped_low_spread': dropped_low_spread,
+                'dropped_rpc_error': dropped_rpc_error,
+                'gspo_datums': step_res['gspo_datums'],
+                'ce_datums': step_res['ce_datums'],
+                'updated': step_res['updated'],
+                'mean_reward': (sum(rewards_all) / len(rewards_all)) if rewards_all else 0.0,
+                'mean_action_logprob': (sum(act_lps_all) / len(act_lps_all)) if act_lps_all else 0.0,
+                'mean_echo_overlap': (sum(echo_all) / len(echo_all)) if echo_all else 0.0,
+                'max_segment_visits': max(visits.values(), default=0),
+                'remaining_eligible_segments': sum(
+                    1 for s in deduped
+                    if segment_key(s) not in skipped_unusable_keys and visits.get(segment_key(s), 0) < epoch_cap
+                ),
+                'sampler_path': sampler_path,
+                'state_path': state_path,
+            }
+            with metrics_path.open('a', encoding='utf-8') as fh:
+                fh.write(json.dumps(row, sort_keys=True) + '\n')
+            history.append(row)
+            if step_res['updated']:
+                consecutive_zero_updates = 0
+            else:
+                consecutive_zero_updates += 1
+                if int(max_consecutive_zero_updates) > 0 and consecutive_zero_updates >= int(max_consecutive_zero_updates):
+                    final_sp = _save_final_state_if_needed()
+                    stop_row = {
+                        'event': 'consecutive_zero_updates_stop',
+                        'step': step,
+                        'consecutive_zero_updates': consecutive_zero_updates,
+                        'updated': False,
+                        **({'state_path': final_sp} if final_sp else {}),
+                    }
+                    with metrics_path.open('a', encoding='utf-8') as fh:
+                        fh.write(json.dumps(stop_row, sort_keys=True) + '\n')
+                    break
+        _save_final_state_if_needed()
+    finally:
+        prune_pool.shutdown(wait=True)
     return history
 
 
@@ -1126,7 +1460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--batch-segments', type=int, default=8)
     parser.add_argument('--k-samples', type=int, default=4)
     parser.add_argument('--max-thought-tokens', type=int, default=768)
-    parser.add_argument('--max-prompt-tokens', type=int, default=16384)
+    parser.add_argument('--max-prompt-tokens', type=int, default=DEFAULT_MAX_PROMPT_TOKENS)
     parser.add_argument('--rpc-timeout', type=float, default=180.0)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--min-action-tokens', type=int, default=8)
