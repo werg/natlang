@@ -7,7 +7,8 @@
     "SKILL.md",
     "spanCitations.ts",
     "adjudicateNdaClause.nl",
-    "auditJson.ts"
+    "auditJson.ts",
+    "cuadAudit.ts"
   ],
   "domainPackage": {
     "domain": "legal-evidence",
