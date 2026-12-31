@@ -2878,7 +2878,7 @@ export class NativeToolAgent {
     const modelBudget = guidancePolicy ? undefined : this.options.modelBudget;
     const system = this.options.decisionSystemPrompt?.() ?? DECISION_SYSTEM_PROMPT;
     const typeText = formatTypeScript(lam.type.returns);
-    const question = `Reply with one raw JSON value matching the declared return type (no tools are available; do not emit any tool call):\n${typeText}`;
+    const question = `Reply with one raw JSON value matching the declared return type:\n${typeText}`;
     const rawMessages: Record<string, unknown>[] = [{ role: 'system', content: system }, ...opening.slice(1), { role: 'user', content: question }];
     const encodeOpts = {
       requirePayloads: true,
@@ -2999,16 +2999,21 @@ export class NativeToolAgent {
             return typeof rec?.name === 'string' ? rec.name : typeof rec?.function?.name === 'string' ? rec.function.name : '';
           }),
         ].filter(Boolean);
-        const assistantSummary = text.trim()
-          ? text
-          : attemptedTools.length > 0
-            ? `[rejected forbidden tool call: ${attemptedTools.join(', ')}]`
-            : '[empty reply]';
+        const assistantSummary = response.truncated
+          ? `[truncated incomplete JSON reply after ${response.completion_tokens ?? text.length} tokens]`
+          : text.trim()
+            ? (text.length > 2000 ? `${text.slice(0, 1000)}\n...[truncated ${text.length - 1500} chars]...\n${text.slice(-500)}` : text)
+            : attemptedTools.length > 0
+              ? `[rejected forbidden tool call: ${attemptedTools.join(', ')}]`
+              : '[empty reply]';
         const noToolsHint = attemptedTools.length > 0
           ? ' No tools or eval exist in this call; do NOT call any tool.'
           : '';
+        const repairPrompt = response.truncated
+          ? `Previous reply hit the token limit before completing valid JSON. Reply with ONLY the compact JSON value matching ${typeText}, with no extra prose or repetition.`
+          : `Invalid reply (${failureDetail}).${noToolsHint} Reply with ONLY one valid JSON value matching ${typeText}, with nothing else.`;
         messages.push({ role: 'assistant', content: assistantSummary });
-        messages.push({ role: 'user', content: `Invalid reply (${failureDetail}).${noToolsHint} Reply with ONLY one valid JSON value matching ${typeText}, with nothing else.` });
+        messages.push({ role: 'user', content: repairPrompt });
       }
     }
     return lastError;

@@ -142,6 +142,26 @@ test('readout: json performs one targeted repair retry on invalid JSON or wrong-
     assert.match(String(requests[1].messages.at(-2).content), /rejected forbidden tool call: eval/);
     assert.match(String(requests[1].messages.at(-1).content), /No tools or eval exist in this call/);
   }
+  // Case 5: truncated runaway reply is NOT echoed verbatim back into retry prompt (prevents repeat runaway loops).
+  {
+    const requests = [];
+    const runaway = '{"results":[' + '{"id":"1","label":"positive"},'.repeat(800);
+    const runtime = createNatlangRuntime({
+      model: async req => {
+        requests.push(structuredClone(req));
+        if (requests.length === 1) return { text: runaway, calls: [], truncated: true, completion_tokens: 2048 };
+        return { text: '{"name":"Recovered","score":77}', calls: [] };
+      },
+      seed: { mode: 'backend' },
+      calls: false,
+    });
+    assert.deepEqual(await runtime.run(() => fn('Recovered 77')), { name: 'Recovered', score: 77 });
+    assert.equal(requests.length, 2);
+    const assistantMsg = String(requests[1].messages.at(-2).content);
+    assert.ok(assistantMsg.length < 200, `expected compact truncated placeholder, got ${assistantMsg.length} chars`);
+    assert.match(assistantMsg, /truncated incomplete JSON reply after 2048 tokens/);
+    assert.match(String(requests[1].messages.at(-1).content), /hit the token limit/);
+  }
 });
 
 test('readout: json runs Is<T, P> refinement checks on the parsed return value and repairs on failure', async () => {

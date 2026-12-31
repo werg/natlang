@@ -311,7 +311,7 @@ export type ConsensusReconcilerFn = (
 ) => Promise<{ items: Array<{ id: string; label: string }> }>;
 
 export interface ClassifyContextRecordsOptions extends LoadAndBatchContextOptions {
-  /** Bounded concurrent `classifyRecordBatch` calls (default 4). */
+  /** Bounded concurrent `classifyRecordBatch` calls (default 8, max 16). */
   readonly concurrency?: number;
   /** Optional 2-pass consensus mode reconciling flipped items via `reconcileBorderlineConsensus`. */
   readonly consensus?: boolean;
@@ -529,7 +529,7 @@ export async function classifyContextRecords(
   if (loaded.totalRecords === 0) {
     return { totalRecords: 0, counts: {}, ranked: [], labelsById: {} };
   }
-  const concurrency = Math.max(1, Math.min(8, Math.floor(opts.concurrency ?? 4)));
+  const concurrency = Math.max(1, Math.min(16, Math.floor(opts.concurrency ?? 8)));
   const allowedLabelsJson = JSON.stringify(cleanLabels);
   const classifier: BatchClassifierFn = opts.classifyBatch ?? classifyRecordBatch;
 

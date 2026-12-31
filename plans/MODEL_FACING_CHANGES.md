@@ -3,6 +3,15 @@
 A record of model-facing variants and the measurements made of them. Measuring a model-facing change before adopting it
 is not required (owner, 2026-11-12: that rule did not come from the owner and was removed from AGENTS.md).
 
+### 2026-12-31 — `readout: json` truncated-runaway retry guard, negative-priming removal, and `classifyRecordBatch` budget/concurrency
+
+Autopsy of `fast-pulse-v30-rl-step42` `oolong_synth_test` (`task-4`, 58 failed `classifyRecordBatch` calls and 120s `eval` timeout) revealed three compounding issues:
+
+- **Do not echo multi-kilobyte truncated JSON replies back into `readout: json` retries (`ts-host/src/native/agent.ts`).** Previously, when a `readout: json` turn hit the output token cap (`truncated=true`, e.g., 8,192 tokens / 23,423 chars of repetitive output), `jsonReadout` appended the entire truncated text verbatim as the assistant message, immediately causing Attempt 2 to repeat the same 8,192-token loop and exhaust the caller's 120s `eval` timeout. Truncated replies now insert a compact placeholder (`[truncated incomplete JSON reply after N tokens]`) with a one-sentence repair notice asking for compact JSON only; non-truncated invalid text is also capped at 2,000 chars in retry history.
+- **Remove negative-priming tool mentions from `readout: json` opening prompts (`ts-host/src/native/agent.ts`, `ts-host/src/native/decision.ts`, `domains/knowledge-operations/packages/long-context-aggregation/classifyRecordBatch.nl`).** Opening prompts now state positively to reply directly with one raw JSON value, keeping the no-tools correction solely in the retry error path (per `AGENTS.md`: teach in errors, not prompts).
+- **Bound `classifyRecordBatch.nl` per-turn tokens (`turnTokens: 2048`) and raise `classifyContextRecords` default concurrency (`4 -> 8`, cap `8 -> 16`) (`domains/knowledge-operations/packages/long-context-aggregation/`).** Keeps any degenerate batch fast (~4–5s instead of 40–50s) and lets 1,000-record OOLONG documents complete well inside a 120s `eval` block.
+- **Verification.** Covered in `ts-host/test/json-readout.test.mjs` (Case 5 truncated-runaway retry guard) and `ts-host/test/domain-rlm-helpers.test.mjs`.
+
 ### 2026-12-31 — Anti-context-rot compaction separation, elided-action digests, stale-note anti-loop guard, and binary-read teaching
 
 Autopsy of the 30-task fast-pulse eval (`fast-pulse-v29-rl-step44`, 12/30 overall, 14/18 failures `high_turn_context_rot`) exposed a double-compaction blindside bug and compaction amnesia loops across `bird_sql_dev`, `terminal_bench_2_1`, and `contractnli_scifact_test`:
