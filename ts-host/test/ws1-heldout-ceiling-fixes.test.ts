@@ -234,6 +234,26 @@ test('3. Oolong 1-call classifyContextRecords with half-split retry, exact ID ch
     assert.equal(summary.counts.even, 10);
     assert.equal(summary.counts.odd, 10);
     assert.ok(calls >= 4, 'binary half-split must recover mismatched batch');
+
+    // Protocol rejection storm guard: repeated json-readout-invalid errors must stay bounded instead of recursing to size 1.
+    let stormCalls = 0;
+    await assert.rejects(
+      () =>
+        chunkMod.classifyContextRecords!(
+          lines,
+          'Classify each item as even or odd',
+          ['even', 'odd'],
+          {
+            concurrency: 2,
+            classifyBatch: async () => {
+              stormCalls += 1;
+              throw new Error('json-readout-invalid: reply must be a single complete JSON value with no tool calls');
+            },
+          },
+        ) as Promise<unknown>,
+      /json-readout-invalid|subcall budget exhausted/,
+    );
+    assert.ok(stormCalls <= 16, `expected bounded protocol-error retries (<=16), got ${stormCalls}`);
   } finally {
     rt.close();
   }

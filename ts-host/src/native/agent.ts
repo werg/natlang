@@ -2788,7 +2788,7 @@ export class NativeToolAgent {
     const modelBudget = guidancePolicy ? undefined : this.options.modelBudget;
     const system = this.options.decisionSystemPrompt?.() ?? DECISION_SYSTEM_PROMPT;
     const typeText = formatTypeScript(lam.type.returns);
-    const question = `Reply with one raw JSON value matching the declared return type:\n${typeText}`;
+    const question = `Reply with one raw JSON value matching the declared return type (no tools are available; do not emit any tool call):\n${typeText}`;
     const rawMessages: Record<string, unknown>[] = [{ role: 'system', content: system }, ...opening.slice(1), { role: 'user', content: question }];
     const encodeOpts = {
       requirePayloads: true,
@@ -2805,7 +2805,7 @@ export class NativeToolAgent {
     if (adapters.length && !supportsNeuralese(this.driver)) throw new NeuraleseUnsupportedError('this model backend cannot apply weight adapters');
     const perTurn = turnTokens ?? (contextTokens == null ? null : Math.floor(contextTokens / 4));
     const limit = maxTokens === undefined ? perTurn : perTurn === null ? maxTokens : Math.min(perTurn, maxTokens);
-    const maxAttempts = Math.min(2, maxTurns ?? 2);
+    const maxAttempts = Math.min(3, maxTurns ?? 2);
     const responseFormat = this.options.structuredGrammar === false ? undefined :
       jsonSchemaResponseFormat(lam.type.returns, session.env, lam.functionName || 'natlang_result');
 
@@ -2902,8 +2902,23 @@ export class NativeToolAgent {
       lastError = `json-readout-invalid: ${failureDetail}`;
       session.runtime.trace.emit('json_readout', { call_id: callId, phase: 'rejected', attempt, reason: lastError });
       if (attempt < maxAttempts) {
-        messages.push({ role: 'assistant', content: text });
-        messages.push({ role: 'user', content: `Invalid reply (${failureDetail}). Reply with ONLY one valid JSON value matching ${typeText}, with nothing else.` });
+        const attemptedTools = [
+          ...(response.calls ?? []).map(([name]) => name),
+          ...(response.raw_calls ?? []).map(c => {
+            const rec = c as { name?: unknown; function?: { name?: unknown } } | null;
+            return typeof rec?.name === 'string' ? rec.name : typeof rec?.function?.name === 'string' ? rec.function.name : '';
+          }),
+        ].filter(Boolean);
+        const assistantSummary = text.trim()
+          ? text
+          : attemptedTools.length > 0
+            ? `[rejected forbidden tool call: ${attemptedTools.join(', ')}]`
+            : '[empty reply]';
+        const noToolsHint = attemptedTools.length > 0
+          ? ' No tools or eval exist in this call; do NOT call any tool.'
+          : '';
+        messages.push({ role: 'assistant', content: assistantSummary });
+        messages.push({ role: 'user', content: `Invalid reply (${failureDetail}).${noToolsHint} Reply with ONLY one valid JSON value matching ${typeText}, with nothing else.` });
       }
     }
     return lastError;

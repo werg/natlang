@@ -409,6 +409,7 @@ def parse_inkling_tokens_to_oai_message(
     *,
     truncated: bool = False,
     allow_missing_brace_repair: bool = False,
+    allow_bare_tool_calls: bool = True,
 ) -> dict[str, Any]:
     """Parse sampled Inkling token IDs back into an OpenAI-compatible assistant message dict.
 
@@ -454,7 +455,7 @@ def parse_inkling_tokens_to_oai_message(
                 merged['content'] = '\n'.join(content_parts)
             if tool_calls:
                 merged['tool_calls'] = tool_calls
-            elif merged.get('content'):
+            elif allow_bare_tool_calls and merged.get('content'):
                 bare_calls, remaining = _extract_bare_tool_calls_from_text(
                     str(merged['content']),
                     allow_missing_brace_repair=eff_repair,
@@ -2361,6 +2362,7 @@ class TinkerSamplingProxy:
                 self.tokenizer,
                 truncated=is_length_truncated,
                 allow_missing_brace_repair=(not is_length_truncated and native_stop == 'stop'),
+                allow_bare_tool_calls=bool(tools),
             )
         except TypeError:
             # Backward compatibility with monkeypatched 3-arg test doubles.

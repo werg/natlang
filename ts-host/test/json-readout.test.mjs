@@ -122,6 +122,26 @@ test('readout: json performs one targeted repair retry on invalid JSON or wrong-
     await assert.rejects(runtime.run(() => fn('bad')), /json-readout-invalid/);
     assert.equal(calls, 2);
   }
+  // Case 4: forbidden tool call (e.g. eval) on turn 1 gets explicit no-tools corrective retry and honors budget.maxTurns=3.
+  {
+    const fn3 = loadVirtualNatlang({
+      'extract3.nl': '---\nargs: { text: string }\nreturns: "{ name: string; score: number }"\nreadout: json\nbudget:\n  maxTurns: 3\n---\nExtract.\n',
+    }, 'extract3.nl');
+    const requests = [];
+    const runtime = createNatlangRuntime({
+      model: async req => {
+        requests.push(structuredClone(req));
+        if (requests.length <= 2) return { text: '', calls: [['eval', { code: 'return 1;' }]] };
+        return { text: '{"name":"Ada","score":99}', calls: [] };
+      },
+      seed: { mode: 'backend' },
+      calls: false,
+    });
+    assert.deepEqual(await runtime.run(() => fn3('Ada 99')), { name: 'Ada', score: 99 });
+    assert.equal(requests.length, 3);
+    assert.match(String(requests[1].messages.at(-2).content), /rejected forbidden tool call: eval/);
+    assert.match(String(requests[1].messages.at(-1).content), /No tools or eval exist in this call/);
+  }
 });
 
 test('readout: json runs Is<T, P> refinement checks on the parsed return value and repairs on failure', async () => {

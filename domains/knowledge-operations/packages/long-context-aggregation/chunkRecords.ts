@@ -36,7 +36,7 @@ export function parsePipeRecords(rawText: string, filterLine?: (line: string, fi
 }
 
 export interface BatchOptions {
-  /** Maximum records per batch so small models preserve 1-to-1 IDs cleanly (default 20). */
+  /** Maximum records per batch so small models preserve 1-to-1 IDs cleanly (default 16). */
   readonly maxItemsPerBatch?: number;
   /** Soft character budget per batch so each model call stays fast and bounded (default 7500). */
   readonly maxCharsPerBatch?: number;
@@ -45,7 +45,7 @@ export interface BatchOptions {
 }
 
 /**
- * Partition records into balanced coarse batches (default <= 20 items and <= 7500 chars) so
+ * Partition records into balanced coarse batches (default <= 16 items and <= 7500 chars) so
  * small models classify every record cleanly with exact 1-to-1 ID preservation and bounded fan-out.
  */
 export function batchRecords<T extends ContextRecord>(
@@ -53,7 +53,7 @@ export function batchRecords<T extends ContextRecord>(
   options: BatchOptions = {},
 ): T[][] {
   if (records.length === 0) return [];
-  const maxItems = Math.max(1, Math.floor(options.maxItemsPerBatch ?? 20));
+  const maxItems = Math.max(1, Math.floor(options.maxItemsPerBatch ?? 16));
   const maxChars = Math.max(500, Math.floor(options.maxCharsPerBatch ?? 7_500));
   const totalChars = records.reduce((acc, r) => acc + r.id.length + r.text.length + 16, 0);
   const minBatchesByItems = Math.max(1, Math.ceil(records.length / maxItems));
@@ -396,19 +396,29 @@ function extractPartialBatchMapping(
   return { valid, missing };
 }
 
+function isProtocolRejectionError(msg: string): boolean {
+  return /json-readout-invalid|no tool calls|quiesced|budget_exhausted|timeout/i.test(msg);
+}
+
 async function classifyBatchWithHalfSplit(
   batch: ReadonlyArray<{ readonly id: string; readonly text: string }>,
   instruction: string,
   allowedLabels: readonly string[],
   allowedLabelsJson: string,
   classifier: BatchClassifierFn,
+  budget: { remaining: number },
 ): Promise<Record<string, string>> {
   const maxAttempts = batch.length === 1 ? 2 : 1;
   let lastErr = 'batch classification failed or returned mismatched IDs';
+  let lastWasProtocolErr = false;
   let salvaged: Record<string, string> = {};
   let remaining: ReadonlyArray<{ readonly id: string; readonly text: string }> = batch;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (budget.remaining <= 0) {
+      throw new Error(`classifyContextRecords subcall budget exhausted (${lastErr})`);
+    }
+    budget.remaining -= 1;
     try {
       const out = await classifier(instruction, allowedLabelsJson, JSON.stringify(remaining));
       const exact = validateExactBatchMapping(remaining, out, allowedLabels);
@@ -426,23 +436,38 @@ async function classifyBatchWithHalfSplit(
           allowedLabels,
           allowedLabelsJson,
           classifier,
+          budget,
         );
         return { ...salvaged, ...retryRest };
       }
+      lastWasProtocolErr = false;
       lastErr = `ID-count or label mismatch for batch of ${remaining.length} record(s)`;
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
+      lastWasProtocolErr = isProtocolRejectionError(lastErr);
+      // Protocol/tool-call rejection or quiesce does not improve by exponentially splitting a batch
+      // down to size 1; retry once in place before falling back to a single bounded split.
+      if (lastWasProtocolErr && attempt === 0 && maxAttempts === 1 && budget.remaining > 0) {
+        budget.remaining -= 1;
+        try {
+          const retryOut = await classifier(instruction, allowedLabelsJson, JSON.stringify(remaining));
+          const exactRetry = validateExactBatchMapping(remaining, retryOut, allowedLabels);
+          if (exactRetry) return { ...salvaged, ...exactRetry };
+        } catch (retryErr) {
+          lastErr = retryErr instanceof Error ? retryErr.message : String(retryErr);
+        }
+      }
     }
   }
-  if (remaining.length <= 1) {
+  if (remaining.length <= 1 || (lastWasProtocolErr && remaining.length <= 6) || budget.remaining < 2) {
     throw new Error(`classifyContextRecords failed on record "${remaining[0]?.id ?? '?'}": ${lastErr}`);
   }
   const mid = Math.floor(remaining.length / 2);
   const left = remaining.slice(0, mid);
   const right = remaining.slice(mid);
   const [leftMap, rightMap] = await Promise.all([
-    classifyBatchWithHalfSplit(left, instruction, allowedLabels, allowedLabelsJson, classifier),
-    classifyBatchWithHalfSplit(right, instruction, allowedLabels, allowedLabelsJson, classifier),
+    classifyBatchWithHalfSplit(left, instruction, allowedLabels, allowedLabelsJson, classifier, budget),
+    classifyBatchWithHalfSplit(right, instruction, allowedLabels, allowedLabelsJson, classifier, budget),
   ]);
   return { ...salvaged, ...leftMap, ...rightMap };
 }
@@ -457,6 +482,7 @@ async function runBatchesBounded(
 ): Promise<Record<string, string>> {
   const results: Array<Record<string, string>> = new Array(batches.length);
   const workerCount = Math.min(concurrency, batches.length);
+  const budget = { remaining: Math.max(24, batches.length * 4) };
   let cursor = 0;
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
@@ -469,6 +495,7 @@ async function runBatchesBounded(
           allowedLabels,
           allowedLabelsJson,
           classifier,
+          budget,
         );
       }
     }),
@@ -590,4 +617,74 @@ export async function classifyContextRecords(
     ranked,
     labelsById: finalLabelsById,
   };
+}
+/**
+ * Parse a single pipe-delimited ledger line (Record NNNNN | Key: value | Key: value | ...)
+ * into a flat field map. Keys are trimmed; values are trimmed. Lines without a | yield {}.
+ */
+export function parseLedgerLine(line: string): Record<string, string> {
+  const fields: Record<string, string> = {};
+  if (!line || !line.includes("|")) return fields;
+  for (const seg of line.split("|")) {
+    const idx = seg.indexOf(":");
+    if (idx > 0) {
+      const key = seg.slice(0, idx).trim();
+      const val = seg.slice(idx + 1).trim();
+      if (key) fields[key] = val;
+    }
+  }
+  return fields;
+}
+
+/**
+ * Parse a long-context ledger file (#-comment header lines + Record NNNNN | ... rows) into
+ * structured records. Skips comment/blank lines; keeps only lines that contain | and a :.
+ */
+export function parseLedgerRecords(rawText: string): Array<Record<string, string>> {
+  const out: Array<Record<string, string>> = [];
+  for (const raw of String(rawText ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || !line.includes("|")) continue;
+    const fields = parseLedgerLine(line);
+    if (Object.keys(fields).length > 0) out.push(fields);
+  }
+  return out;
+}
+
+/**
+ * Deterministically sum a numeric field (e.g. TotalUSD) across ledger records that satisfy ALL
+ * exact-match criteria (case-insensitive). Returns the rounded total (2dp) and the matched count.
+ * Use for filtered_sum aggregation tasks instead of eyeballing or manual per-record arithmetic.
+ */
+export function sumFilteredRecords(
+  rawText: string,
+  criteria: Readonly<Record<string, string>>,
+  numericField: string,
+  opts: { readonly excludeValues?: Readonly<Record<string, string[]>>; readonly decimals?: number } = {},
+): { total: number; count: number } {
+  const records = parseLedgerRecords(rawText);
+  const exclude = opts.excludeValues ?? {};
+  const decimals = Math.max(0, Math.floor(opts.decimals ?? 2));
+  let total = 0;
+  let count = 0;
+  for (const rec of records) {
+    let ok = true;
+    for (const [key, expected] of Object.entries(criteria)) {
+      const actual = (rec[key] ?? "").trim().toLowerCase();
+      if (actual !== String(expected).trim().toLowerCase()) { ok = false; break; }
+    }
+    if (ok) {
+      for (const [key, excluded] of Object.entries(exclude)) {
+        const actual = (rec[key] ?? "").trim().toLowerCase();
+        if (excluded.some((v) => v.trim().toLowerCase() === actual)) { ok = false; break; }
+      }
+    }
+    if (!ok) continue;
+    const num = Number(String(rec[numericField] ?? "").replace(/[^0-9.\-]/g, ""));
+    if (!Number.isFinite(num)) continue;
+    total += num;
+    count++;
+  }
+  const factor = 10 ** decimals;
+  return { total: Math.round(total * factor) / factor, count };
 }
