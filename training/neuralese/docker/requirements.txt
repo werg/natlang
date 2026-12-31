@@ -15,4 +15,4 @@ tree-sitter-typescript==0.23.2
 xgrammar==0.2.7
 boto3>=1.42.5
 zstandard==0.25.0
-lattice-memory @ git+https://github.com/werg/lattice-memory.git@fb13fc547f9431d13615bb43c14ab84de1c42e87
+lattice-memory @ git+https://github.com/werg/lattice-memory.git@a7dc78d47648de9ff6769a1b3c32ac5eaf07850c

@@ -811,7 +811,7 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@fb13fc547f9431d13615bb43c14ab84de1c42e87"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@a7dc78d47648de9ff6769a1b3c32ac5eaf07850c"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",

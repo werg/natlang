@@ -101,7 +101,7 @@ TPU_REQUIREMENTS = (
 TPU_NO_DEPS_REQUIREMENTS = (
     'xgrammar==0.2.7',
     'apache-tvm-ffi',
-    'lattice-memory @ git+https://github.com/werg/lattice-memory.git@fb13fc547f9431d13615bb43c14ab84de1c42e87',
+    'lattice-memory @ git+https://github.com/werg/lattice-memory.git@a7dc78d47648de9ff6769a1b3c32ac5eaf07850c',
 )
 
 
