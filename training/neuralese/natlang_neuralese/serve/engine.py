@@ -2820,6 +2820,21 @@ class Engine:
                 'ffn_lora_active': bool(self.position_memory.ffn_lora_active),
                 'ffn_lora_rank': int(self.position_memory.ffn_lora_rank),
             }
+        elif (
+            getattr(self, 'sglang_position_memory_active', False)
+            and getattr(seq.request, 'position_memory', None) is not False
+        ):
+            sgl_info = getattr(self, 'sglang_position_memory_info', None)
+            sgl_info = sgl_info if isinstance(sgl_info, dict) else {}
+            response['x_natlang_position_memory'] = {
+                'position_memory_active': True,
+                'backend': 'sglang',
+                'position_memory_hits': int(seq.position_memory_hits),
+                'position_memory_tokens': int(seq.position_memory_tokens),
+                'memory_token_reads': int(seq.position_memory_token_reads),
+                'ffn_lora_active': bool(sgl_info.get('ffn_lora_active', False)),
+                'ffn_lora_rank': int(sgl_info.get('ffn_lora_rank', 0) or 0),
+            }
         if seq.native_seed_honored is not None:
             # Beside the capture, not inside it: the replay validates the capture's sampling law key for key.
             response['x_natlang_sampling_seed'] = {'seed': seq.native_sampling_seed, 'honored': seq.native_seed_honored}
@@ -2866,4 +2881,22 @@ class Engine:
             response['usage']['completion_tokens']=len(seq.rl_samples)+sum(
                 value.get('sample_index') is None for value in seq.native_rl_inputs)
             response['usage']['total_tokens']=response['usage']['prompt_tokens']+response['usage']['completion_tokens']
+        session_renderer = getattr(self, 'session_renderer', None)
+        if (
+            session_renderer is not None
+            and seq.request.session_id
+            and seq.native_protocol_failure is None
+            and seq.finish_reason == 'stop'
+            and not seq.has_vision_embeddings
+            and not seq.native_imports
+            and not records
+            and seq.items
+            and all(isinstance(item, int) for item in seq.items)
+        ):
+            session_renderer.record_assistant_reply(
+                seq.request.session_id,
+                [int(t) for t in seq.items],
+                assistant_message=message,
+                close_turn=True,
+            )
         return response

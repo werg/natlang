@@ -46,13 +46,15 @@ export function parseAuditRecords(rawText: string): AuditRecord[] {
   return out;
 }
 
+export type AuditCriteria = Readonly<Record<string, string | RegExp | ((value: string, record: AuditRecord) => boolean)>>;
+
 /**
  * Filter records by field criteria. A criterion value may be a string (exact, case-insensitive),
  * a RegExp (tested against the field value), or a predicate (value, record) => boolean.
  */
 export function filterAuditRecords(
   records: readonly AuditRecord[],
-  criteria: Readonly<Record<string, string | RegExp | ((value: string, record: AuditRecord) => boolean)>>,
+  criteria: AuditCriteria,
 ): AuditRecord[] {
   const entries = Object.entries(criteria);
   if (entries.length === 0) return [...records];
@@ -90,12 +92,66 @@ export function tallyAuditGroups(records: readonly AuditRecord[], key: string): 
 export function groupArgmax(
   records: readonly AuditRecord[],
   key: string,
-  criteria?: Readonly<Record<string, string | RegExp | ((value: string, record: AuditRecord) => boolean)>>,
+  criteria?: AuditCriteria,
 ): { label: string; count: number } | null {
   const filtered = criteria ? filterAuditRecords(records, criteria) : records;
   const counts = tallyAuditGroups(filtered, key);
   const ranked = Object.entries(counts)
     .map(([label, count]) => ({ label, count }))
     .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.label.localeCompare(b.label)));
+  return ranked[0] ?? null;
+}
+
+/**
+ * Sum a numeric field across filtered records. The field value is parsed as a float;
+ * non-numeric or missing values are treated as 0. Returns the raw sum (unrounded).
+ */
+export function sumAuditRecords(
+  records: readonly AuditRecord[],
+  field: string,
+  criteria?: AuditCriteria,
+): number {
+  const filtered = criteria ? filterAuditRecords(records, criteria) : records;
+  let total = 0;
+  for (const rec of filtered) {
+    const raw = field === 'RecordID' ? rec.RecordID : (rec.fields[field] ?? '');
+    const n = parseFloat(String(raw).replace(/[^0-9.-]/g, ''));
+    if (Number.isFinite(n)) total += n;
+  }
+  return total;
+}
+
+/**
+ * Filter records by field criteria and return the rounded sum of a numeric field.
+ * Convenience wrapper for filtered_sum aggregation tasks.
+ */
+export function sumAuditRecordsFiltered(
+  rawText: string,
+  field: string,
+  criteria: AuditCriteria,
+  decimals: number = 2,
+): number {
+  const records = parseAuditRecords(rawText);
+  const total = sumAuditRecords(records, field, criteria);
+  const factor = Math.pow(10, decimals);
+  return Math.round(total * factor) / factor;
+}
+
+/**
+ * Group records by a key and return the LOWEST-ranked label (smallest count, alphabetical tie-break).
+ * Only counts > 0 are considered. Returns null when no records match.
+ * Use for group_argmin aggregation tasks (e.g. lowest-count vendor/category).
+ */
+export function groupArgmin(
+  records: readonly AuditRecord[],
+  key: string,
+  criteria?: AuditCriteria,
+): { label: string; count: number } | null {
+  const filtered = criteria ? filterAuditRecords(records, criteria) : records;
+  const counts = tallyAuditGroups(filtered, key);
+  const ranked = Object.entries(counts)
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => (a.count !== b.count ? a.count - b.count : a.label.localeCompare(b.label)));
   return ranked[0] ?? null;
 }

@@ -8,7 +8,7 @@ returns: "{ clause_id: string; label: \"entailed\" | \"contradicted\" | \"not_me
 ---
 Evaluate `hypothesis` for `clauseId` strictly against the text in `candidateSpansJson` (array of `{ span_id, text }`):
 
-1. Check for both affirmative obligations and carve-outs/exceptions ("except", "unless", "notwithstanding", "shall not", "may disclose to").
-2. Choose `"entailed"` only if one or more spans explicitly establish the hypothesis; choose `"contradicted"` only if one or more spans explicitly negate or conflict with the hypothesis; otherwise choose `"not_mentioned"`.
-3. Populate `evidence_spans` with the exact integer `span_id` values from `candidateSpansJson` supporting your verdict, or `[]` when `label` is `"not_mentioned"`.
+1. Check for both affirmative obligations, conditional permissions, and carve-outs/exceptions ("except", "unless", "notwithstanding", "shall not", "may disclose to", "solely for", "require its employees/agents to sign").
+2. Choose `"entailed"` when one or more spans establish the hypothesis directly or by necessary legal presupposition (for example, a clause requiring the Receiving Party's employees, agents, or representatives to sign confidentiality agreements or observe confidentiality obligations entails that the Receiving Party may share Confidential Information with those recipients under that condition). Choose `"contradicted"` when one or more spans negate or conflict with the hypothesis (for example, defining Confidential Information to include unmarked or reasonably confidential information contradicts "All Confidential Information shall be expressly identified"). Otherwise choose `"not_mentioned"`.
+3. Populate `evidence_spans` with all operative integer `span_id` values from `candidateSpansJson` supporting your verdict (including any lead-in obligation or definition span), or `[]` when `label` is `"not_mentioned"`.
 4. Provide a one-sentence factual `rationale` quoting the operative wording.

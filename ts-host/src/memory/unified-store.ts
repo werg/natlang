@@ -36,7 +36,7 @@ import {
   type ProjectKbRetrieveOptions,
   type ProjectKbStore,
 } from './project-kb.js';
-import type { LatticeKbConfig } from './lattice-sidecar-client.js';
+import type { LatticeKbConfig, LatticeKbWriteResult } from './lattice-sidecar-client.js';
 import {
   capabilityGraphPath,
   loadCapabilityGraph,
@@ -515,6 +515,38 @@ export class UnifiedMemoryFacade {
   /** Alias for `curate(...)` — add, merge, or replace a KB lesson through the unified facade. */
   addLesson(request: UnifiedCurateRequest): UnifiedCurateResult {
     return this.curate(request);
+  }
+
+  /**
+   * Async curation helper that commits through `curate(...)` (keeping `DurableJitSupportStore` and
+   * compiled-artifact invalidation synchronized) and mirrors the saved lesson into the live
+   * Differentiable Lattice Memory KB sidecar when active.
+   */
+  async curateAsync(
+    request: UnifiedCurateRequest,
+    options: { lattice?: LatticeKbConfig; persist?: boolean } = {},
+  ): Promise<UnifiedCurateResult & { latticeSynced: boolean }> {
+    const base = this.curate(request);
+    if (base.action === 'SKIP' || !base.recordId) {
+      return { ...base, latticeSynced: false };
+    }
+    const saved = this.projectKb.list().find((e) => e.recordId === base.recordId);
+    if (!saved) return { ...base, latticeSynced: false };
+    const res = await this.projectKb.syncToLattice({
+      config: options.lattice,
+      persist: options.persist ?? true,
+    });
+    return { ...base, latticeSynced: !res.skipped };
+  }
+
+  /**
+   * Push the current `ProjectKbStore` entries to the live Differentiable Lattice Memory KB sidecar
+   * (`POST /v1/kb/write`) and persist `.natlang/kb/lattice_state.pt`. Fails open cleanly if unreachable.
+   */
+  async syncToLattice(
+    options: { config?: LatticeKbConfig; persist?: boolean } = {},
+  ): Promise<({ skipped: false } & LatticeKbWriteResult) | { skipped: true; reason: string }> {
+    return this.projectKb.syncToLattice(options);
   }
 
   /**

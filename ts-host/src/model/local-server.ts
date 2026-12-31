@@ -21,6 +21,7 @@ import { createLlamaServer, resolveMmprojPath, templateKwargs, supportsNativeSta
   type LlamaAttachment, type LlamaLauncher, type PositionMemoryServerOptions } from '../llama/server.js';
 import { nodeLlamaHost } from '../llama/node.js';
 import { profileEnvironment, resolveModelChoice, storedApiKey, type ModelProfile, type ResolvedModelChoice } from './config.js';
+import { createChunkyDriver, type ChunkyModelDriver } from './chunky-driver.js';
 export { profileEnvironment } from './config.js';
 
 export { DEFAULT_LOCAL_MODEL, STOCK_MODELS, stockModel, type LocalModelRelease } from '../llama/model-catalog.js';
@@ -106,7 +107,9 @@ export type ManagedModelRuntimeOptions = { ensureRuntime?:
   rlCapture?: boolean;
   /** With rlCapture: also record the sampler's top-k log-probs at each sampled position (`x_natlang_rl_top_k`,
    * score-centered RL). */
-  rlTopK?: number };
+  rlTopK?: number;
+  /** Optional `ChunkyMegachunkBridge` shared when the resolved profile uses `protocol: 'chunky'`. */
+  chunkyBridge?: import('./chunky-megachunk-bridge.js').ChunkyMegachunkBridge };
 
 
 /** Where a stock model is downloaded to (the checkout's models/ directory is used first when it holds the file). */
@@ -147,6 +150,22 @@ export function neuraleseInfoSupportsImages(info: unknown): boolean {
   const bridge = record.vision_bridge as Record<string, unknown> | undefined;
   if (bridge?.mmproj_loaded === true) return true;
   return Array.isArray(record.capabilities) && record.capabilities.includes('native.images');
+}
+
+/**
+ * Inspect whether a `/v1/neuralese/info` payload explicitly declares inline image support (`true` or `false`),
+ * or leaves it unspecified (`undefined`, e.g. non-NatLang OpenAI endpoints or minimal mocks).
+ */
+export function neuraleseInfoDeclaresImages(info: unknown): boolean | undefined {
+  if (neuraleseInfoSupportsImages(info)) return true;
+  if (!info || typeof info !== 'object') return undefined;
+  const record = info as Record<string, unknown>;
+  if (record['native.images'] === false) return false;
+  const native = record.native as Record<string, unknown> | undefined;
+  if (native?.images === false) return false;
+  const bridge = record.vision_bridge as Record<string, unknown> | undefined;
+  if (bridge?.mmproj_loaded === false) return false;
+  return undefined;
 }
 
 /** Whether a `/v1/neuralese/info` payload advertises Shared-Basis LoRA / `x_natlang_adapters` support. */
@@ -204,8 +223,10 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   const configuredMmproj = managed ? Boolean(resolveMmprojPath({ mmprojPath: runtimeOptions.mmprojPath, local: managed.local }, environment)) : false;
   let serverReportsImages = false, imagesProbed = false;
   let externalReportsSharedBasis = false, externalInfoProbed = false;
+  let externalDeclaredImages: boolean | undefined;
   const inlineImagesAllowed = () => environment.NATLANG_INLINE_IMAGES !== '0';
   const managedImagesEnabled = () => inlineImagesAllowed() && (configuredMmproj || serverReportsImages);
+  const externalImagesEnabled = () => inlineImagesAllowed() && external?.protocol !== 'chunky' && !systemOne && externalDeclaredImages !== false;
   const llama = managed ? createLlamaServer(nodeLlamaHost(llamaEnv, error), { release, local: managed.local, chatTemplateKwargs: templateKwargs(managed),
     ...(runtimeOptions.ensureRuntime ? { ensureRuntime: runtimeOptions.ensureRuntime } : {}),
     ...(runtimeOptions.ensureModel ? { ensureModel: runtimeOptions.ensureModel } : {}),
@@ -228,6 +249,16 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     model: external.model, headers: external.headers, apiKey: storedApiKey(external.apiKeyEnv, environment), concurrency: scheduler }) : undefined;
   const tunedRequest = (adapters?: readonly { readonly id: string; readonly scale?: number }[]) =>
     perRequestLora(llama!.loraIndex, 'the managed model server', adapters);
+  const isChunky = external?.protocol === 'chunky';
+  let chunkyDriver: ChunkyModelDriver | undefined;
+  const getChunkyDriver = (): ChunkyModelDriver => chunkyDriver ??= createChunkyDriver({
+    endpoint: external!.endpoint,
+    apiKey: storedApiKey(external!.apiKeyEnv, environment),
+    headers: external!.headers,
+    modelId: external!.model,
+    ...(runtimeOptions.chunkyBridge ? { bridge: runtimeOptions.chunkyBridge } : {}),
+    ...(external!.chunky ?? {}),
+  });
   // A native reference server: one driver whose requests carry the exact native adapter stack and state parts.
   let native: ReturnType<typeof neuraleseServerModelTurn> | undefined;
   const nativeDriver = () => native ??= neuraleseServerModelTurn({ endpoint: external!.endpoint, model: external!.model,
@@ -237,16 +268,16 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
   // Managed and external servers are asked at /v1/natlang/score first (single readouts included). Python native
   // and SGLang servers provide it; HTTP 404/405/501 without explicit score-failure evidence fall back to prompt
   // log-probabilities. Other failures stay errors and do not permanently disable scoring for the session.
-  const external_score = choice.kind === 'external' && choice.batching?.scoreEndpoint === undefined;
+  const external_score = choice.kind === 'external' && !isChunky && choice.batching?.scoreEndpoint === undefined;
   const openai = (options: OpenAICompatibleOptions) => {
     const built = openAICompatibleModelTurn({ ...options, concurrency: scheduler,
       scoreEndpoint: choice.kind === 'pi-provider' ? undefined : choice.batching?.scoreEndpoint ?? (choice.kind === 'managed-local' || (external_score ? 'discover' : undefined)),
-      ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: managedImagesEnabled() } : external_score ? { scoreAll: true, images: inlineImagesAllowed() } : { images: inlineImagesAllowed() }),
+      ...(choice.kind === 'managed-local' ? { scoreAll: true, continuesReplies: true, images: managedImagesEnabled() } : external_score ? { scoreAll: true, images: externalImagesEnabled() } : { images: externalImagesEnabled() }),
       ...(choice.kind === 'managed-local'
         ? { tunedRequest, loraIndex: () => llama!.loraIndex, sharedBasis: true, nativeStates: () => llama!.nativeStatesLoaded }
         : externalReportsSharedBasis ? { sharedBasis: true } : {}) });
     Object.defineProperty(built, 'images', {
-      get: () => (choice.kind === 'managed-local' ? managedImagesEnabled() : inlineImagesAllowed()),
+      get: () => (choice.kind === 'managed-local' ? managedImagesEnabled() : externalImagesEnabled()),
       enumerable: true,
       configurable: true,
     });
@@ -269,7 +300,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     if (external?.managedNative) await ensureNativeServer(external.managedNative, environment, error);
     if (external) {
       const apiKey = storedApiKey(external.apiKeyEnv, environment);
-      if (!external.neuraleseServer && !externalInfoProbed && external.endpoint) {
+      if (!isChunky && !systemOne && !externalInfoProbed && external.endpoint) {
         externalInfoProbed = true;
         try {
           const probeHeaders: Record<string, string> = {
@@ -283,6 +314,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
           if (response.ok) {
             const info = await response.json();
             externalReportsSharedBasis = neuraleseInfoSupportsSharedBasis(info);
+            externalDeclaredImages = neuraleseInfoDeclaresImages(info);
           }
         } catch { /* non-NatLang external OpenAI servers do not serve /v1/neuralese/info */ }
       }
@@ -317,6 +349,10 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       signal?.throwIfAborted();
       if (systemOne) throw new Error('decision-model-required: this System One profile only scores decisions and cannot generate text or use tools');
       if (choice.kind === 'pi-provider') return (await piBackend()).turn(request, signal, turnOptions);
+      if (isChunky) {
+        await start(); signal?.throwIfAborted();
+        return await getChunkyDriver()(request, signal, turnOptions);
+      }
       const options = await start(); signal?.throwIfAborted();
       const admitted = llama ? await llama.admit(request, signal) : undefined;
       // The HTTP driver streams deltas; aggregate progress is a Pi backend's report.
@@ -333,6 +369,10 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       if (choice.kind === 'pi-provider') throw new Error('decision-unsupported: Pi provider backends cannot score replies');
       if (unscored) throw new Error(unscored);
       if (systemOne) { await start(); return systemOne(request, signal); }
+      if (isChunky) {
+        await start(); signal?.throwIfAborted();
+        return await autoFramedScores(request, choice.decisionReply ?? 'auto', items => scoreAll(getChunkyDriver().decide!, items, signal));
+      }
       const options = await start();
       // The readout asks for a bare JSON value; a model that answers in another form is asked for, and scored on, the
       // form it answers in: the profile's `decisionReply`, by default `auto` (the form the model puts more probability on).
@@ -341,7 +381,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     },
     contextWindow() {
       if (choice.kind === 'pi-provider') return window ??= piBackend().then(backend => backend.contextWindow());
-      if (systemOne) return Promise.resolve(undefined);
+      if (systemOne || isChunky) return Promise.resolve(undefined);
       return window ??= start().then(options => driver(options).contextWindow(), () => undefined);
     },
     status() {
@@ -364,7 +404,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
     get images() {
       if (!inlineImagesAllowed()) return false;
       if (choice.kind === 'managed-local') return configuredMmproj || serverReportsImages;
-      return choice.kind === 'external' && !systemOne;
+      return choice.kind === 'external' && externalImagesEnabled();
     },
     // A Pi provider has no scorer. A decision needs a separately configured scoring model.
     scoresReplies: choice.kind !== 'pi-provider',
@@ -379,6 +419,7 @@ export function createResolvedModelSession(choice: ResolvedModelChoice,
       closed = true;
       scheduler?.close();
       if (pi) await pi.then(backend => backend.close(), () => undefined);
+      if (chunkyDriver) await chunkyDriver.close().catch(() => undefined);
       await llama?.close();
       if (external?.managedNative) await stopNativeServer(external.endpoint);
     },

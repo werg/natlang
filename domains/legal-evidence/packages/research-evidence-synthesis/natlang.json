@@ -7,7 +7,9 @@
     "SKILL.md",
     "evidenceIndex.ts",
     "synthesizeCrossDocEvidence.nl",
-    "verdictBuilder.ts"
+    "verdictBuilder.ts",
+    "pubmedVerdicts.ts",
+    "evidenceVerdicts.ts"
   ],
   "domainPackage": {
     "domain": "legal-evidence",

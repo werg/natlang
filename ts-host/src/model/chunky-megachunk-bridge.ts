@@ -625,20 +625,27 @@ export class ChunkyMegachunkBridge implements ChunkyMegachunkHook {
         if (traceText.trim()) {
           traceChars = traceText.length;
           const promptText = this.invocationGoals.get(context.parentCallId) ?? '';
-          await this.client.attachLocalKb(
-            parentSessionId,
-            [
-              {
-                text: traceText,
-                sourceId: `child:${context.name}:${context.callId}`,
-                ...(context.taskId ? { taskId: context.taskId } : {}),
-                ...(this.family ? { groupId: this.family } : {}),
-                ...(promptText ? { promptText } : {}),
-              },
-            ],
-            ...(promptText ? [{ taskPrompt: promptText }] : []),
-          );
-          effectiveWriteToKb = true;
+          try {
+            await this.client.attachLocalKb(
+              parentSessionId,
+              [
+                {
+                  text: traceText,
+                  sourceId: `child:${context.name}:${context.callId}`,
+                  ...(context.taskId ? { taskId: context.taskId } : {}),
+                  ...(this.family ? { groupId: this.family } : {}),
+                  ...(promptText ? { promptText } : {}),
+                },
+              ],
+              ...(promptText ? [{ taskPrompt: promptText }] : []),
+            );
+            effectiveWriteToKb = true;
+          } catch (error) {
+            // Older Chunky servers without `/kb/attach` answer 404/405/501; keep the direct
+            // latent megachunk handoff intact instead of failing `onChildComplete`.
+            const status = (error as { status?: unknown })?.status;
+            if (status !== 404 && status !== 405 && status !== 501) throw error;
+          }
         }
       }
     } else {

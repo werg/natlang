@@ -6,7 +6,8 @@
   "include": [
     "SKILL.md",
     "answerWriterHelpers.ts",
-    "answerWriter.nl"
+    "answerWriter.nl",
+    "multiHopSynthesis.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",

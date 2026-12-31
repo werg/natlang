@@ -887,3 +887,92 @@ def test_load_tinker_renderer_resolves_frontier_models() -> None:
         assert tok is not None
 
 
+def test_completion_token_rot_bloated_pass_reanchor_and_opsd_concise_selection() -> None:
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / 'scripts' / 'neuralese_data')
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import tinker_rl_loop as trl
+
+    # 1. Failing episode with moderate turns (10) & total_tokens (160k) but massive completion_tokens (28k >= 24k)
+    #    triggers budget_exhaustion_penalty in mixed group, never in 0-pass group.
+    mixed_ctok_rot = [
+        {'passed': True, 'timed_out': False, 'outcome': 'task_success', 'reward': 1.0, 'model_calls': 6, 'completion_tokens': 1_500, 'total_tokens': 70_000, 'turns': []},
+        {'passed': False, 'timed_out': False, 'outcome': 'task_failure', 'reward': 0.0, 'model_calls': 10, 'completion_tokens': 28_000, 'total_tokens': 160_000, 'turns': []},
+        {'passed': False, 'timed_out': False, 'outcome': 'task_failure', 'reward': 0.0, 'model_calls': 7, 'completion_tokens': 2_500, 'total_tokens': 80_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(mixed_ctok_rot, budget_exhaustion_penalty=0.10)
+    assert mixed_ctok_rot[1]['reward'] == pytest.approx(-0.10)
+    assert mixed_ctok_rot[2]['reward'] == pytest.approx(0.0)
+
+    # 2. All-pass crisp vs completion-bloated (10 turns, 22k ctok) clears all_pass_min_spread >= 0.05 with default 0.12!
+    all_pass_ctok_bloat = [
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 6, 'completion_tokens': 1_800, 'total_tokens': 75_000, 'turns': []},
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 10, 'completion_tokens': 22_000, 'total_tokens': 170_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(all_pass_ctok_bloat, bloated_pass_penalty=0.12)
+    assert all_pass_ctok_bloat[0]['reward'] == pytest.approx(1.0)
+    assert all_pass_ctok_bloat[1]['bloated_pass_penalty'] >= 0.08
+    assert all_pass_ctok_bloat[1]['reward'] >= 0.85
+
+    # 3. parse_inkling_tokens_to_oai_message(allow_bare_tool_calls=False) blocks bare tool extraction in ALL fallback paths.
+    class _RaisingParser:
+        def parse_tokens(self, _toks):
+            raise RuntimeError('parse failed')
+
+    class _BareTok:
+        def decode(self, _toks):
+            return 'return_result{"name":"return_result","args":{"status":"success","value":{"ok":true}}}'
+
+    msg_no_tools = trl.parse_inkling_tokens_to_oai_message(
+        [1, 2, 3], _RaisingParser(), _BareTok(), allow_bare_tool_calls=False
+    )
+    assert 'tool_calls' not in msg_no_tools
+    assert 'return_result' in str(msg_no_tools.get('content') or '')
+
+    msg_with_tools = trl.parse_inkling_tokens_to_oai_message(
+        [1, 2, 3], _RaisingParser(), _BareTok(), allow_bare_tool_calls=True
+    )
+    assert msg_with_tools.get('tool_calls') and msg_with_tools['tool_calls'][0]['function']['name'] == 'return_result'
+
+    # 4. extract_evolve_exact_id_turns skips reanchor_failed/skip_rl and uses clean_prompt_ids when reanchored!
+    proxy_turns = [
+        {
+            'turn_index': 0,
+            'prompt_ids': [1, 2, 3, 4],
+            'clean_prompt_ids': [1, 2],
+            'clean_logprobs_reanchored': True,
+            'completion_ids': [10, 11],
+            'sampling_logprobs': [-0.1, -0.2],
+            'messages': [{'role': 'user', 'content': 'ok'}],
+        },
+        {
+            'turn_index': 1,
+            'prompt_ids': [1, 2, 3, 4],
+            'clean_prompt_ids': [1, 2],
+            'reanchor_failed': True,
+            'skip_rl': True,
+            'completion_ids': [12, 13],
+            'sampling_logprobs': [-0.3, -0.4],
+            'messages': [{'role': 'user', 'content': 'bad'}],
+        },
+    ]
+    exact_t, _ = trl.extract_evolve_exact_id_turns(None, proxy_turns)
+    assert len(exact_t) == 1
+    assert exact_t[0]['prompt_ids'] == [1, 2]
+
+    # 5. collect_evolve_opsd_twins prefers a concise pass (<=16 turns) over a bloated pass (22 turns) even if bloated had +0.01 reward.
+    concise_turns = [{'turn_index': i, 'prompt': [{'role': 'user', 'content': f'u{i}'}], 'target': {'role': 'assistant', 'content': f'a{i}'}} for i in range(6)]
+    bloated_turns = [{'turn_index': i, 'prompt': [{'role': 'user', 'content': f'u{i}'}], 'target': {'role': 'assistant', 'content': f'a{i}'}} for i in range(22)]
+    twins = trl.collect_evolve_opsd_twins([
+        {'task_id': 't_opsd', 'group_id': 'g1', 'rubric_kind': 'evolve_swe', 'passed': True, 'timed_out': False, 'reward': 1.03, 'attempt_id': 'att_bloated', 'total_tokens': 300_000, 'completion_tokens': 15_000, 'model_calls': 22, 'turns': bloated_turns},
+        {'task_id': 't_opsd', 'group_id': 'g1', 'rubric_kind': 'evolve_swe', 'passed': True, 'timed_out': False, 'reward': 1.00, 'attempt_id': 'att_concise', 'total_tokens': 90_000, 'completion_tokens': 2_000, 'model_calls': 6, 'turns': concise_turns},
+        {'task_id': 't_opsd', 'group_id': 'g1', 'rubric_kind': 'evolve_swe', 'passed': False, 'timed_out': False, 'reward': 0.0, 'attempt_id': 'att_fail', 'turns': concise_turns[:2]},
+    ])
+    assert len(twins) == 1
+    assert twins[0]['verified_retry_attempt_id'] == 'att_concise'
+    assert len(twins[0]['verified_retry_turns']) == 6
+
+

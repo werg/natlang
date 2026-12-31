@@ -1839,6 +1839,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       'verdicts.json',
       'answer.json',
       'solution.py',
+      'decision.json',
+      'regex.txt',
     ];
     const buildWorkspaceStateAnchor = (): string | null => {
       try {
@@ -1990,6 +1992,20 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
         const text = String(res ?? '');
         recordRepeat(key, `env.readFile(${JSON.stringify(resolvedPath)})`, `ok:${text}`);
         actions.push({ tool: 'env.readFile', args: { relPath: resolvedPath }, ok: true });
+        // Detect binary files read as UTF-8 text (NUL bytes or heavy U+FFFD replacement chars in head)
+        // so the model does not waste turns trying to parse corrupted binary strings in JS eval.
+        const headSample = text.slice(0, 4096);
+        let nulCount = 0;
+        let replacementCount = 0;
+        for (let i = 0; i < headSample.length; i++) {
+          const code = headSample.charCodeAt(i);
+          if (code === 0) nulCount++;
+          else if (code === 0xfffd) replacementCount++;
+        }
+        if (nulCount >= 2 || replacementCount >= 8) {
+          const binaryNotice = `[Binary file detected: ${resolvedPath} (${text.length} UTF-8 chars with corrupted binary bytes). read()/read_file decodes UTF-8 text and corrupts binary data; inspect binary files with Python via bash (e.g. open(${JSON.stringify(resolvedPath)}, "rb").read()).]`;
+          return untrusted(binaryNotice, `env:${env.id}:file:${resolvedPath}`);
+        }
         if (text.length > MAX_INLINE_TOOL_OUTPUT_CHARS) {
           const handle = storeOffloadedOutput(text);
           if (windowForChat && !(await willTriggerNativeCompactValue(text.length))) {

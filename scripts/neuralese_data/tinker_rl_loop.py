@@ -68,6 +68,7 @@ from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
     COLLECTION_STEERING_OPEN,
     DEFAULT_BLOATED_PASS_PENALTY,
     DEFAULT_RUBRIC_MIX,
+    HIGH_COMPLETION_ROT_TOKENS,
     HIGH_TOKEN_ROT_TOKENS,
     RubricScore,
     TrajectoryRecorder,
@@ -471,7 +472,7 @@ def parse_inkling_tokens_to_oai_message(
     text = tokenizer.decode([int(t) for t in comp_tokens]) if hasattr(tokenizer, 'decode') else ''
     fb = _parse_inkling_raw_text_fallback(text, allow_missing_brace_repair=eff_repair)
     if fb is not None:
-        if not fb.get('tool_calls') and fb.get('content'):
+        if allow_bare_tool_calls and not fb.get('tool_calls') and fb.get('content'):
             bare_calls, remaining = _extract_bare_tool_calls_from_text(
                 str(fb['content']),
                 allow_missing_brace_repair=eff_repair,
@@ -480,9 +481,10 @@ def parse_inkling_tokens_to_oai_message(
                 fb['tool_calls'] = bare_calls
                 fb['content'] = remaining or None
         return fb
-    bare_calls, remaining = _extract_bare_tool_calls_from_text(text, allow_missing_brace_repair=eff_repair)
-    if bare_calls:
-        return {'role': 'assistant', 'content': remaining or None, 'tool_calls': bare_calls}
+    if allow_bare_tool_calls:
+        bare_calls, remaining = _extract_bare_tool_calls_from_text(text, allow_missing_brace_repair=eff_repair)
+        if bare_calls:
+            return {'role': 'assistant', 'content': remaining or None, 'tool_calls': bare_calls}
     return {'role': 'assistant', 'content': text}
 
 
@@ -6532,10 +6534,24 @@ def extract_evolve_exact_id_turns(
                 (isinstance(sampling, Mapping) and sampling.get('privileged_hindsight_injected'))
                 or _messages_have_privileged_hindsight(raw_prompt_msgs)
             )
+            skip_rl_turn = bool(
+                isinstance(sampling, Mapping)
+                and (sampling.get('skip_rl') or sampling.get('reanchor_failed'))
+            )
             prompt_msgs, _ = strip_privileged_hindsight_from_messages(raw_prompt_msgs)
             prompt_msgs, _ = strip_collection_steering_from_messages(prompt_msgs)
             raw_clean_p = sampling.get('clean_prompt_ids') if isinstance(sampling, Mapping) else None
-            if isinstance(raw_clean_p, list) and raw_clean_p:
+            can_use_clean_p = bool(
+                isinstance(raw_clean_p, list)
+                and raw_clean_p
+                and not skip_rl_turn
+                and (
+                    sampling.get('clean_logprobs_reanchored') is True
+                    or sampling.get('collection_steering_stripped') is True
+                    or not sampling.get('reanchor_failed')
+                )
+            )
+            if can_use_clean_p:
                 p_ids = [int(x) for x in raw_clean_p]
             raw_student_p = sampling.get('student_prompt_ids') if isinstance(sampling, Mapping) else None
             student_p_ids = (
@@ -6574,7 +6590,7 @@ def extract_evolve_exact_id_turns(
             if raw_phase:
                 rec_item['phase'] = raw_phase
             rec_turns.append(rec_item)
-            if p_ids and c_ids and lps is not None and not has_privileged:
+            if p_ids and c_ids and lps is not None and not has_privileged and not skip_rl_turn:
                 ex_item: dict[str, Any] = {
                     'turn_index': idx,
                     'invocation_id': inv_id,
@@ -6590,11 +6606,15 @@ def extract_evolve_exact_id_turns(
 
     if not exact_turns and proxy_turns:
         for idx, pt in enumerate(proxy_turns):
-            if pt.get('is_decision_score'):
+            if pt.get('is_decision_score') or pt.get('skip_rl') or pt.get('reanchor_failed'):
                 continue
             if pt.get('privileged_hindsight_injected') or _messages_have_privileged_hindsight(pt.get('messages') or ()):
                 continue
-            p_ids = pt.get('prompt_ids')
+            p_ids = (
+                pt.get('clean_prompt_ids')
+                if (pt.get('clean_logprobs_reanchored') and isinstance(pt.get('clean_prompt_ids'), list) and pt.get('clean_prompt_ids'))
+                else pt.get('prompt_ids')
+            )
             c_ids = pt.get('completion_ids')
             lps = pt.get('sampling_logprobs')
             if (
@@ -7736,7 +7756,11 @@ def run_evolve_swe_group(
             and not verified_t2_repair
             and not verified_game_arena
             and not critical_failure
-            and (len(rec_turns) >= 20 or (p_toks + c_toks) >= HIGH_TOKEN_ROT_TOKENS)
+            and (
+                len(rec_turns) >= 20
+                or (p_toks + c_toks) >= HIGH_TOKEN_ROT_TOKENS
+                or c_toks >= HIGH_COMPLETION_ROT_TOKENS
+            )
         )
         outcome_label = (
             'timeout' if timed_out_ep
@@ -8113,10 +8137,18 @@ def collect_evolve_opsd_twins(
         failing = [ep for ep in grp if not bool(ep.get('passed'))]
         if not passing or not failing:
             continue
+        def _is_opsd_concise(ep: Mapping[str, Any]) -> int:
+            n_t = len(ep.get('turns') or ())
+            tot = int(ep.get('total_tokens') or 0)
+            ok_t = n_t <= DEFAULT_OPSD_MAX_EPISODE_TURNS
+            ok_tok = tot <= 0 or tot <= DEFAULT_OPSD_MAX_EPISODE_TOTAL_TOKENS
+            return 1 if (ok_t and ok_tok) else 0
+
         best_pass = max(
             passing,
             key=lambda e: (
                 0 if bool(e.get('hindsight_privileged_retry')) else 1,
+                _is_opsd_concise(e),
                 float(e.get('reward') or 0.0),
                 -int(e.get('completion_tokens') or 0),
                 -int(e.get('model_calls') or 0),

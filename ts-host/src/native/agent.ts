@@ -437,6 +437,96 @@ export function collapseHistory(messages: Record<string, unknown>[], keptStart: 
   return latest - keptStart;
 }
 
+/**
+ * Build a crisp 1-line deterministic digest of the tool calls that `collapseHistory(messages, keptStart)`
+ * is about to elide, so emergency auto-collapse or verbatim-duplicate `compact_history` notes never cause amnesia.
+ */
+export function summarizeElidedTurns(messages: readonly Record<string, unknown>[], keptStart: number, maxChars = 520): string | null {
+  let latest = messages.length - 1;
+  while (latest >= keptStart && messages[latest]!.role !== 'assistant') latest--;
+  if (latest <= keptStart) return null;
+  const toolOutcomeById = new Map<string, string>();
+  for (let i = keptStart; i < latest; i++) {
+    const m = messages[i]!;
+    if (m.role === 'tool' && typeof m.tool_call_id === 'string' && typeof m.content === 'string') {
+      const c = m.content.trim();
+      const failed = /^(?:Loop detected:|(?:Range|Type|Reference|Syntax)?Error:|Refused |\d+:\d+\s+[a-z-]+:)/i.test(c)
+        || /"exitCode"\s*:\s*[1-9]\d*/.test(c.slice(0, 120));
+      toolOutcomeById.set(m.tool_call_id, failed ? 'ERR' : 'ok');
+    }
+  }
+  const steps: string[] = [];
+  let totalCalls = 0;
+  for (let i = keptStart; i < latest; i++) {
+    const m = messages[i]!;
+    if (m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
+    for (const rawCall of m.tool_calls as Record<string, unknown>[]) {
+      const fn = rawCall?.function as { name?: unknown; arguments?: unknown } | undefined;
+      const name = typeof fn?.name === 'string' ? fn.name : '';
+      if (!name || name === 'compact_history') continue;
+      totalCalls++;
+      let argSummary = '';
+      if (typeof fn?.arguments === 'string') {
+        try {
+          const parsed = JSON.parse(fn.arguments) as Record<string, unknown>;
+          if (name === 'eval' && typeof parsed.code === 'string') {
+            const firstLine = parsed.code.split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('//')) ?? '';
+            argSummary = firstLine.slice(0, 44);
+          } else if (name === 'bash' && typeof parsed.command === 'string') {
+            argSummary = parsed.command.replace(/\s+/g, ' ').trim().slice(0, 44);
+          } else if (typeof parsed.path === 'string') {
+            argSummary = parsed.path.slice(0, 44);
+          } else {
+            const firstVal = Object.values(parsed).find(v => typeof v === 'string' || typeof v === 'number');
+            if (firstVal !== undefined) argSummary = String(firstVal).replace(/\s+/g, ' ').trim().slice(0, 36);
+          }
+        } catch { /* ignore unparseable args */ }
+      }
+      const id = typeof rawCall?.id === 'string' ? rawCall.id : '';
+      const status = id && toolOutcomeById.get(id) === 'ERR' ? ':ERR' : '';
+      const label = `${name}(${argSummary.replace(/[\r\n]/g, ' ')})${status}`;
+      steps.push(label);
+    }
+  }
+  if (!steps.length) return null;
+  const collapsed: string[] = [];
+  for (const step of steps) {
+    const prev = collapsed.at(-1);
+    if (prev === step) {
+      collapsed[collapsed.length - 1] = `${step} x2`;
+    } else if (prev && prev.startsWith(`${step} x`)) {
+      const n = Number(prev.slice(step.length + 2)) || 2;
+      collapsed[collapsed.length - 1] = `${step} x${n + 1}`;
+    } else {
+      collapsed.push(step);
+    }
+  }
+  const tail = collapsed.slice(-8);
+  let body = tail.join('; ');
+  if (body.length > maxChars) body = '…' + body.slice(-(maxChars - 1));
+  return `[Elided actions digest (${totalCalls} calls): ${body}]`;
+}
+
+function normalizeCompactionNoteForCompare(note: string): string {
+  return note.toLowerCase().replace(/\s+/g, ' ').trim().replace(/[.!?\s]+$/, '');
+}
+
+function isNearDuplicateCompactionNote(prevRaw: string, nextRaw: string): boolean {
+  const prev = normalizeCompactionNoteForCompare(prevRaw);
+  const next = normalizeCompactionNoteForCompare(nextRaw);
+  if (!prev || !next) return false;
+  if (prev === next) return true;
+  const maxLen = Math.max(prev.length, next.length);
+  if (Math.abs(prev.length - next.length) / maxLen > 0.12) return false;
+  const prevWords = new Set(prev.match(/[a-z0-9_]+/g) ?? []);
+  const nextWords = new Set(next.match(/[a-z0-9_]+/g) ?? []);
+  if (prevWords.size < 12 || nextWords.size < 12) return false;
+  let inter = 0;
+  for (const w of prevWords) if (nextWords.has(w)) inter++;
+  const union = prevWords.size + nextWords.size - inter;
+  return union > 0 && inter / union >= 0.9;
+}
+
 
 /** NATLANG_TUPLE_SCHEMA=prefix-items: an optional-tail tuple's schema as one prefixItems schema (before 2026-11-23). */
 const tupleSchemaPrefixItems = (): boolean =>
@@ -3268,25 +3358,30 @@ export class NativeToolAgent {
     const onCompactionHook = this.options.onCompaction ?? rtAgentHooks?.onCompaction;
     const returnResultGuard = this.options.returnResultGuard ?? rtAgentHooks?.returnResultGuard;
     // Pins the model's compaction note after the opening (null: the automatic note, unless a note is already pinned),
-    // appending any workspace-state anchor ONCE at compaction time so subsequent turns keep an immutable KV prefix.
+    // appending any elided-actions digest and workspace-state anchor ONCE at compaction time so subsequent turns keep an immutable KV prefix.
     // Returns 0, so it can be added to a count of removed messages.
-    const pinNote = (note: string | null): number => {
+    let lastPinnedRawNote = '';
+    const pinNote = (note: string | null, elidedDigest?: string | null): number => {
       onCompactionHook?.();
       const anchorRaw = buildCompactionAnchor?.({ isRootCall });
       const anchor = typeof anchorRaw === 'string' && anchorRaw.trim() ? anchorRaw.trim() : null;
+      const digest = typeof elidedDigest === 'string' && elidedDigest.trim() ? elidedDigest.trim() : null;
       if (note === null && protectedLength > openingLength) {
-        if (anchor) {
-          const existing = messages[openingLength];
-          if (existing && typeof existing.content === 'string') {
-            const stripped = existing.content.replace(/\n\[Workspace state:[^\n]*\]$/, '');
-            const updated = `${stripped}\n${anchor}`;
-            if (updated !== existing.content) messages[openingLength] = { ...existing, content: updated };
+        const existing = messages[openingLength];
+        if (existing && typeof existing.content === 'string') {
+          let updated = existing.content.replace(/\n\[Workspace state:[^\n]*\]$/, '');
+          if (digest) {
+            updated = updated.replace(/\n\[Elided actions digest[^\n]*\]$/, '');
+            updated = `${updated}\n${digest}`;
           }
+          if (anchor) updated = `${updated}\n${anchor}`;
+          if (updated !== existing.content) messages[openingLength] = { ...existing, content: updated };
         }
         return 0;
       }
       const baseContent = note === null ? AUTOMATIC_NOTE : HANDOVER_NOTE_OPEN + note + HANDOVER_NOTE_CLOSE;
-      const content = anchor && !baseContent.includes(anchor) ? `${baseContent}\n${anchor}` : baseContent;
+      const withDigest = digest && !baseContent.includes(digest) ? `${baseContent}\n${digest}` : baseContent;
+      const content = anchor && !withDigest.includes(anchor) ? `${withDigest}\n${anchor}` : withDigest;
       const pinned = { role: 'user', content };
       if (protectedLength > openingLength) messages[openingLength] = pinned;
       else { messages.splice(openingLength, 0, pinned); protectedLength = openingLength + 1; }
@@ -3498,44 +3593,65 @@ export class NativeToolAgent {
       const compactable = !continued && messages.length - protectedLength > 2;
       const envCompactMaxRaw = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_COMPACT_MAX_TOKENS;
       const envCompactMax = envCompactMaxRaw !== undefined && envCompactMaxRaw.trim() !== '' ? Number(envCompactMaxRaw) : undefined;
-      const rawCompactMax =
+      const explicitCompactMax =
         this.options.compactionMaxTokens !== undefined
           ? this.options.compactionMaxTokens
           : envCompactMax !== undefined && Number.isFinite(envCompactMax)
             ? envCompactMax
-            : 28_000;
+            : undefined;
+      // Keep proactive compaction strictly below the hard emergency auto-collapse ceiling (`budget - reply`) by a
+      // safety margin so the model gets its proactive `compact_history` turn WHILE its history is still intact
+      // (instead of emergency auto-collapse wiping the history on the exact same turn).
+      const hardCeiling = budget === null ? Infinity : Math.max(0, budget - reply);
+      const proactiveMargin = budget === null ? 0 : Math.min(3072, Math.max(512, Math.floor(hardCeiling * 0.1)));
+      const proactiveCeiling = budget === null ? Infinity : Math.max(0, hardCeiling - proactiveMargin);
+      const openingEstimate =
+        (JSON.stringify(renderPromptMessages(messages.slice(0, openingLength), currentRendering)).length +
+          JSON.stringify(currentRendering === 'program-header' ? [] : allTools).length) * tokensPerChar;
+      const rawCompactMax =
+        explicitCompactMax !== undefined
+          ? explicitCompactMax
+          : Math.max(28_000, Math.min(proactiveCeiling, Math.round(openingEstimate + 12_000)));
       const proactiveCap = rawCompactMax <= 0 || !Number.isFinite(rawCompactMax) ? Infinity : rawCompactMax;
-      const proactiveTarget = budget === null ? 0 : Math.min(budget * 0.75, proactiveCap);
+      const proactiveTarget = budget === null ? 0 : Math.min(proactiveCeiling, budget * 0.75, proactiveCap);
       const growthStep = budget === null ? 0 : Math.min(budget * 0.25, proactiveTarget / 3);
-      const nearLimit = budget !== null && compactable && compactedTurn !== turns && only('compact_history').length > 0 && estimate(allTools) >
-        Math.min(budget - reply, Math.max(proactiveTarget, compactedAt + growthStep));
-      const availableTools = lastTurn ? only('return_result') : nearLimit ? only('compact_history') : allTools;
+      const postCompactHeadroom = budget === null ? 0 : Math.max(0, proactiveCeiling - compactedAt);
+      const effectiveGrowthStep = budget === null ? 0 : Math.min(growthStep, Math.max(1024, Math.floor(postCompactHeadroom * 0.65)));
+      const proactiveTrigger =
+        budget === null
+          ? Infinity
+          : compactedAt >= proactiveCeiling
+            ? Math.min(hardCeiling, compactedAt + growthStep)
+            : Math.min(proactiveCeiling, Math.max(proactiveTarget, compactedAt + effectiveGrowthStep));
+      const nearLimit = budget !== null && compactable && compactedTurn !== turns && only('compact_history').length > 0 && estimate(allTools) > proactiveTrigger;
+      let availableTools = lastTurn ? only('return_result') : nearLimit ? only('compact_history') : allTools;
       // Every turn offers every tool: the tool block is early in the prompt, so changing it would rewrite everything
       // after it (two full re-prefills per compaction). The turn that must compact or return says so at the end of the
       // prompt (the notices) and, on a Neuralese server, the reply is forced to open that call (a template cut at its
       // first free argument; the server records the forced opening as fed tokens, not samples). Decided 2026-11-12,
       // MODEL_FACING_CHANGES.md.
       const offered = allTools;
-      const forcedCall: ModelTurnRequest['template'] = availableTools === allTools || !supportsNeuralese(currentDriver) ? undefined :
+      let forcedCall: ModelTurnRequest['template'] = availableTools === allTools || !supportsNeuralese(currentDriver) ? undefined :
         lastTurn ? { call: 'return_result', arguments: {}, argument: 'status', value: 'decode', optional: true } :
         { call: 'compact_history', arguments: {}, argument: 'note', value: 'decode', optional: true };
       // A large opening can require compaction before the first tool result. Explain the restricted tool surface on
-      // whichever message is latest: before automatic shortening (so the estimate counts it) and again after it,
-      // since shortening can make its own note the latest message.
+      // whichever message is latest, only when the model is actually asked to compact.
       const explainCompaction = () => {
         if (availableTools === allTools || lastTurn) return;
         const latest = messages.at(-1);
         if ((latest?.role === 'tool' || latest?.role === 'user') && typeof latest.content === 'string' && !latest.content.includes(COMPACTION_NOTICE))
           messages[messages.length - 1] = { ...latest, content: latest.content + COMPACTION_NOTICE };
       };
-      explainCompaction();
+      let autoCollapsedThisTurn = false;
       if (!continued && budget !== null && estimate(offered) > budget - reply) {
         // A request never exceeds the budget: if the model has not compacted, the conversation is shortened for it,
-        // with a note saying where the earlier turns are.
+        // with a note saying where the earlier turns are plus a compact digest of the elided tool calls.
         // The note says earlier turns were moved to transcript, so it is pinned only when some were (a large opening
         // alone used to get it before the first turn, and the model then reasoned about a context error that never was).
+        const hadPinnedNote = protectedLength > openingLength;
+        const elidedDigest = summarizeElidedTurns(messages, protectedLength);
         const removed = collapseHistory(messages, protectedLength);
-        if (removed) { pinNote(null); compactionEpoch++; }
+        if (removed) { pinNote(null, elidedDigest); compactionEpoch++; }
         // Keep the latest action and observation. Its reasoning is already in transcript and
         // can itself make that otherwise irreducible exchange exceed the context window.
         let unreasoned = 0;
@@ -3552,12 +3668,26 @@ export class NativeToolAgent {
         // Nothing to shorten (only the opening so far, whose size the first estimate cannot know yet): not a compaction.
         if (removed || unreasoned) {
           compactedAt = estimate(allTools);
-          explainCompaction();
+          if (removed) {
+            compactedTurn = turn;
+            // History was already collapsed on this turn: whenever the opening fits below `proactiveCeiling` (or a note
+            // was already pinned), do NOT also force a blind compact_history call on the now-empty history (which
+            // caused models to hallucinate or copy stale notes). Only an opening that alone leaves no proactive margin
+            // with no pinned note yet retains its single initial compact_history turn.
+            if (openingEstimate < proactiveCeiling || hadPinnedNote) {
+              autoCollapsedThisTurn = true;
+              if (!lastTurn && availableTools !== allTools) {
+                availableTools = allTools;
+                forcedCall = undefined;
+              }
+            }
+          }
           session.runtime.trace.emit('compaction', { call_id: session.runtime.currentCallId ?? null, turn,
             elided: removed, ...(unreasoned ? { reasoning_removed: unreasoned } : {}), note: null,
             estimated_tokens: Math.round(estimate(offered)) });
         }
       }
+      if (!autoCollapsedThisTurn) explainCompaction();
       const sentChars = requestChars(offered);
       const callId = session.runtime.currentCallId ?? null;
       // The consumer's guidance is written on its first model turn, from that turn's request text, before it is sent.
@@ -3834,9 +3964,12 @@ export class NativeToolAgent {
         consecutiveEmptyEosWithoutResult = 0;
         consecutiveTruncatedNoAction = 0;
         const extractedNote = extractPseudoCompactNote(response.text);
+        const elidedDigest = summarizeElidedTurns(messages, protectedLength);
         const elided = collapseHistory(messages, protectedLength);
         if (elided || extractedNote !== null) {
-          pinNote(extractedNote);
+          const isStalePseudo = extractedNote !== null && isNearDuplicateCompactionNote(lastPinnedRawNote, extractedNote);
+          pinNote(extractedNote, extractedNote === null || isStalePseudo ? elidedDigest : null);
+          if (extractedNote !== null) lastPinnedRawNote = extractedNote;
           if (elided) compactionEpoch++;
         }
         compactedTurn = turns;
@@ -4081,6 +4214,7 @@ export class NativeToolAgent {
       const notice = left === 1 ? LAST_TURN_NOTICE :
         left <= 4 && left > 0 ? `\n\n[${left} turns left in this call. If the task cannot be finished, call return_result with status "blocked" and what is missing, or status "failed" and why.]` : '';
       let note: string | undefined;
+      let compactToolMessageIndex = -1;
       for (const [index, result] of results.entries()) {
         const [name, args] = calls[index]!, id = String(raw[index]!.id);
         let content = result.text;
@@ -4091,21 +4225,39 @@ export class NativeToolAgent {
           if (ref) content += '\n\n' + framedState('compact-value', ref).trimEnd();
         }
         messages.push({ role: 'tool', tool_call_id: id, content: content + (index === results.length - 1 ? notice : '') });
-        if (name === 'compact_history' && result.kind === 'ok') note = clampCompactionNote(String(args.note)).note;
+        if (name === 'compact_history' && result.kind === 'ok') {
+          note = clampCompactionNote(String(args.note)).note;
+          compactToolMessageIndex = messages.length - 1;
+        }
       }
       if (note !== undefined) {
+        const rawUserNote = note;
         // With learned compaction selected, the note also carries the state of the note itself, captured in place in the
         // reply that wrote it: its rows attend to the whole conversation the note replaces.
         const history = await this.noteRef(session, sentRequest, response, note, turnNode);
         if (history) note += '\n\n' + framedState('compact-history', history);
+        // If the model echoed its prior handover note verbatim after doing new work, attach a deterministic digest of
+        // the intervening actions and teach it in one sentence to advance rather than repeating those steps.
+        const elidedDigest = summarizeElidedTurns(messages, protectedLength);
+        const repeatedPriorNote = Boolean(elidedDigest) && isNearDuplicateCompactionNote(lastPinnedRawNote, rawUserNote);
+        if (repeatedPriorNote && compactToolMessageIndex >= 0) {
+          const curMsg = messages[compactToolMessageIndex]!;
+          if (typeof curMsg.content === 'string') {
+            messages[compactToolMessageIndex] = {
+              ...curMsg,
+              content: curMsg.content + ' Note: your handover note repeated the previous note almost verbatim, so a digest of the intervening actions was attached—do not repeat those steps; advance to the next step or write your final deliverable.',
+            };
+          }
+        }
         // The note speaks for everything before it: the conversation becomes the opening, the note, and the compaction
         // call with its result.
-        const elided = pinNote(note) + collapseHistory(messages, protectedLength);
+        const elided = pinNote(note, repeatedPriorNote ? elidedDigest : null) + collapseHistory(messages, protectedLength);
+        lastPinnedRawNote = rawUserNote;
         if (elided) compactionEpoch++;
         compactedAt = requestChars(this.tools(session)) * tokensPerChar;
         compactedTurn = turns;
         session.runtime.trace.emit('compaction', { call_id: session.runtime.currentCallId ?? null, turn: turns,
-          elided, note, estimated_tokens: Math.round(compactedAt) });
+          elided, note, ...(repeatedPriorNote ? { stale_note_repeat: true } : {}), estimated_tokens: Math.round(compactedAt) });
       }
       if (results.at(-1)?.kind === 'budget') return budgetStop('action or tool-call budget exhausted');
       const repairLimit = this.options.maxFailureRepairs;

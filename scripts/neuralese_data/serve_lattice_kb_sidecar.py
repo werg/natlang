@@ -124,6 +124,13 @@ _STEM_RULES: tuple[tuple[str, str, int], ...] = (
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_./:-]+")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _EXPERIENCE_SCOPE_RE = re.compile(r"^(?:natlang:global|(?:domain|pkg|group|repo|fn):[^\s\0]+)$")
+_EPHEMERAL_NAMESPACE_RE = re.compile(
+    r"(?:^/tmp/|^/var/tmp/|/natlang-(?:candidate-domain|consolidate|evolve-promote)-|/evolve-s\d+/domain$|/domain_work$|^ephemeral:)"
+)
+
+
+def _is_ephemeral_namespace(namespace: str) -> bool:
+    return bool(_EPHEMERAL_NAMESPACE_RE.search(namespace or ""))
 
 
 def _rss_mb() -> float:
@@ -547,11 +554,17 @@ class LatticeDomainBank:
     key_matrix: torch.Tensor = field(default_factory=lambda: torch.empty((0, 128), dtype=torch.float32))
     value_matrix: torch.Tensor = field(default_factory=lambda: torch.empty((0, 128), dtype=torch.float32))
     entries_digest: str = ""
+    client_entries_digest: str = ""
     store_json_mtime: float = 0.0
+    store_json_size: int = -1
+    state_saved_at: float = 0.0
+    pinned: bool = False
+    ephemeral: bool = False
     total_queries: int = 0
     lattice_hits: int = 0
     total_writes: int = 0
     total_merges: int = 0
+    store_resyncs: int = 0
     cumulative_conflict: float = 0.0
     cumulative_query_ms: float = 0.0
     created_at: float = field(default_factory=time.time)
@@ -593,6 +606,7 @@ class LatticeKbSidecarEngine:
         *,
         config: LatticeConfig | None = None,
         max_banks: int = 32,
+        max_ephemeral_banks: int = 6,
         router_seed: int = DEFAULT_ROUTER_SEED,
         merger_seed: int = DEFAULT_MERGER_SEED,
         embedding_url: str | None = None,
@@ -603,6 +617,7 @@ class LatticeKbSidecarEngine:
         torch.set_num_threads(max(1, int(torch_threads)))
         self.started_at = time.time()
         self.max_banks = max(2, int(max_banks))
+        self.max_ephemeral_banks = max(1, int(max_ephemeral_banks))
         self.config = config or LatticeConfig(
             key_dim=128,
             value_dim=128,
@@ -638,11 +653,14 @@ class LatticeKbSidecarEngine:
             self.merger = VCycleLatticeMerger(value_dim=self.config.value_dim, num_vcycles=2).to(device="cpu").eval()
 
         self._banks: OrderedDict[str, LatticeDomainBank] = OrderedDict()
+        self._ephemeral_banks: OrderedDict[str, LatticeDomainBank] = OrderedDict()
         self._registry_lock = threading.RLock()
         self._global_queries = 0
         self._global_hits = 0
         self._global_writes = 0
         self._global_merges = 0
+        self._global_shared_bank_hits = 0
+        self._global_store_resyncs = 0
 
     @staticmethod
     def _compute_router_fingerprint(router: DistributionalLatticeRouter) -> str:
@@ -661,24 +679,70 @@ class LatticeKbSidecarEngine:
             allocate_state=True,
         ).eval()
 
-    def _get_or_create_bank(self, namespace: str, domain_root: Path | None) -> LatticeDomainBank:
+    def _all_banks_snapshot(self) -> list[LatticeDomainBank]:
+        with self._registry_lock:
+            return [*self._banks.values(), *self._ephemeral_banks.values()]
+
+    def _find_bank_by_digest(self, canonical_digest: str) -> LatticeDomainBank | None:
+        if not canonical_digest:
+            return None
+        with self._registry_lock:
+            candidates = [*self._banks.values(), *self._ephemeral_banks.values()]
+        for bank in candidates:
+            if bank.entries_digest == canonical_digest and bank.entries:
+                return bank
+        return None
+
+    def _evict_one_unpinned_locked(self, mapping: OrderedDict[str, LatticeDomainBank]) -> bool:
+        for ns, candidate in list(mapping.items()):
+            if not candidate.pinned:
+                mapping.pop(ns, None)
+                return True
+        if mapping:
+            mapping.popitem(last=False)
+            return True
+        return False
+
+    def _get_or_create_bank(
+        self,
+        namespace: str,
+        domain_root: Path | None,
+        *,
+        ephemeral: bool | None = None,
+        pinned: bool = False,
+    ) -> LatticeDomainBank:
+        is_eph = bool(ephemeral) if ephemeral is not None else (_is_ephemeral_namespace(namespace) and not pinned)
         with self._registry_lock:
             bank = self._banks.get(namespace)
             if bank is not None:
                 self._banks.move_to_end(namespace)
                 if domain_root is not None and bank.domain_root is None:
                     bank.domain_root = domain_root
+                if pinned:
+                    bank.pinned = True
                 return bank
-            while len(self._banks) >= self.max_banks:
-                self._banks.popitem(last=False)
+            eph_bank = self._ephemeral_banks.get(namespace)
+            if eph_bank is not None:
+                self._ephemeral_banks.move_to_end(namespace)
+                if domain_root is not None and eph_bank.domain_root is None:
+                    eph_bank.domain_root = domain_root
+                return eph_bank
+
+            target_map = self._ephemeral_banks if is_eph else self._banks
+            cap = self.max_ephemeral_banks if is_eph else self.max_banks
+            while len(target_map) >= cap:
+                if not self._evict_one_unpinned_locked(target_map):
+                    break
             bank = LatticeDomainBank(
                 namespace=namespace,
                 domain_root=domain_root,
                 mem=self._new_memory(),
                 key_matrix=torch.empty((0, self.config.key_dim), dtype=torch.float32),
                 value_matrix=torch.empty((0, self.config.value_dim), dtype=torch.float32),
+                pinned=pinned,
+                ephemeral=is_eph,
             )
-            self._banks[namespace] = bank
+            target_map[namespace] = bank
             return bank
 
     def _embed_entries(self, entries: Sequence[Mapping[str, Any]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -724,7 +788,10 @@ class LatticeKbSidecarEngine:
         bank.key_matrix = keys
         bank.value_matrix = values
         bank.entries_digest = _compute_entries_digest(entries)
-        bank.updated_at = time.time()
+        bank.client_entries_digest = ""
+        now = time.time()
+        bank.updated_at = now
+        bank.state_saved_at = now
 
     def _ensure_hydrated_locked(
         self,
@@ -735,12 +802,15 @@ class LatticeKbSidecarEngine:
         allow_disk_hydrate: bool = True,
         sync_newer_store_json: bool = True,
     ) -> None:
-        # 1. If caller sent explicit entries and our digest doesn't match, sync them.
+        # 1. If caller sent explicit entries, compare using the canonical Python entries digest
+        #    (never comparing a 64-char TS JSON fingerprint directly against the 24-char Python digest).
         if entries_override is not None:
             normalized = [n for raw in entries_override if (n := _normalize_entry(raw)) is not None]
-            incoming_digest = entries_digest or _compute_entries_digest(normalized)
-            if incoming_digest != bank.entries_digest or (normalized and not bank.entries):
+            canonical_digest = _compute_entries_digest(normalized)
+            if canonical_digest != bank.entries_digest or (normalized and not bank.entries):
                 self._rebuild_bank_from_entries_locked(bank, normalized)
+            if entries_digest:
+                bank.client_entries_digest = str(entries_digest)
             return
 
         # 2. If bank is empty on first access, try loading lattice_state.pt from disk.
@@ -752,21 +822,30 @@ class LatticeKbSidecarEngine:
                 except Exception:
                     pass
 
-        # 3. Check if store.json exists on disk and is newer (or bank still empty).
+        # 3. Check if store.json exists on disk and is newer than the loaded state (or bank still empty).
+        #    Uses (mtime, size) + state_saved_at (the persisted timestamp of lattice_state.pt, NOT
+        #    load-time wall clock) so stale lattice_state.pt never masks a newer store.json AND
+        #    repeated queries with a TS client entries_digest do not thrash disk reads or rebuilds.
         if allow_disk_hydrate and bank.domain_root is not None:
             store_path = _default_store_json_path(bank.domain_root)
             if store_path is not None and store_path.is_file():
                 try:
-                    mtime = store_path.stat().st_mtime
+                    st = store_path.stat()
+                    mtime = float(st.st_mtime)
+                    size = int(st.st_size)
                 except OSError:
                     mtime = 0.0
-                needs_store_sync = (not bank.entries) or (
-                    sync_newer_store_json
-                    and (
-                        (entries_digest is not None and entries_digest != bank.entries_digest)
-                        or (mtime > bank.store_json_mtime + 1e-6 and mtime > bank.updated_at)
+                    size = -1
+
+                disk_changed = (
+                    (not bank.entries)
+                    or (bank.store_json_size < 0 and mtime > bank.state_saved_at + 1e-6)
+                    or (
+                        bank.store_json_size >= 0
+                        and (abs(mtime - bank.store_json_mtime) > 1e-6 or size != bank.store_json_size)
                     )
                 )
+                needs_store_sync = (not bank.entries) or (sync_newer_store_json and disk_changed)
                 if needs_store_sync:
                     try:
                         raw_store = json.loads(store_path.read_text(encoding="utf-8"))
@@ -774,10 +853,24 @@ class LatticeKbSidecarEngine:
                         normalized = [n for raw in raw_entries if (n := _normalize_entry(raw)) is not None]
                         disk_digest = _compute_entries_digest(normalized)
                         if disk_digest != bank.entries_digest or not bank.entries:
+                            had_entries = bool(bank.entries)
                             self._rebuild_bank_from_entries_locked(bank, normalized)
+                            if had_entries:
+                                bank.store_resyncs += 1
+                                with self._registry_lock:
+                                    self._global_store_resyncs += 1
                         bank.store_json_mtime = mtime
+                        bank.store_json_size = size
+                        if entries_digest:
+                            bank.client_entries_digest = str(entries_digest)
                     except Exception:
                         pass
+                else:
+                    if bank.store_json_size < 0 and size >= 0:
+                        bank.store_json_mtime = mtime
+                        bank.store_json_size = size
+                    if entries_digest:
+                        bank.client_entries_digest = str(entries_digest)
 
     def _save_state_file_locked(self, bank: LatticeDomainBank, path: Path) -> str:
         path = path.resolve()
@@ -795,6 +888,7 @@ class LatticeKbSidecarEngine:
                 for rid in bank.record_order
                 if rid in bank.entries
             ]
+            saved_at_ts = time.time()
             payload = {
                 "schema": LATTICE_STATE_SCHEMA,
                 "version": SIDECAR_VERSION,
@@ -802,7 +896,7 @@ class LatticeKbSidecarEngine:
                 "router_fingerprint": self.router_fingerprint,
                 "embedder_version": self.embedder.version,
                 "entries_digest": bank.entries_digest,
-                "saved_at": time.time(),
+                "saved_at": saved_at_ts,
                 "config": {
                     "key_dim": self.config.key_dim,
                     "value_dim": self.config.value_dim,
@@ -836,6 +930,7 @@ class LatticeKbSidecarEngine:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, path)
+            bank.state_saved_at = saved_at_ts
         finally:
             if tmp_path.exists():
                 try:
@@ -882,6 +977,18 @@ class LatticeKbSidecarEngine:
             bank.key_matrix = k
             bank.value_matrix = v
         bank.entries_digest = str(payload.get("entries_digest") or _compute_entries_digest(entries))
+        bank.client_entries_digest = ""
+        try:
+            file_mtime = float(path.stat().st_mtime)
+        except OSError:
+            file_mtime = 0.0
+        raw_saved_at = payload.get("saved_at")
+        if isinstance(raw_saved_at, (int, float)) and math.isfinite(float(raw_saved_at)) and float(raw_saved_at) > 0.0:
+            bank.state_saved_at = min(float(raw_saved_at), file_mtime) if file_mtime > 0.0 else float(raw_saved_at)
+        else:
+            bank.state_saved_at = file_mtime
+        bank.store_json_mtime = 0.0
+        bank.store_json_size = -1
         stats = payload.get("stats") or {}
         bank.total_writes = int(stats.get("total_writes", bank.total_writes))
         bank.total_merges = int(stats.get("total_merges", bank.total_merges))
@@ -894,9 +1001,13 @@ class LatticeKbSidecarEngine:
 
     def health(self) -> dict[str, Any]:
         with self._registry_lock:
-            banks = list(self._banks.values())
+            persistent_banks = list(self._banks.values())
+            ephemeral_banks = list(self._ephemeral_banks.values())
+            banks = [*persistent_banks, *ephemeral_banks]
             total_queries = self._global_queries
             total_hits = self._global_hits
+            shared_hits = self._global_shared_bank_hits
+            store_resyncs = self._global_store_resyncs
         active_nodes_total = 0
         for bank in banks:
             with bank.lock:
@@ -908,12 +1019,17 @@ class LatticeKbSidecarEngine:
             "pid": os.getpid(),
             "rss_mb": _rss_mb(),
             "loaded_banks": len(banks),
+            "persistent_banks": len(persistent_banks),
+            "ephemeral_banks": len(ephemeral_banks),
             "max_banks": self.max_banks,
+            "max_ephemeral_banks": self.max_ephemeral_banks,
             "active_nodes_total": active_nodes_total,
             "kb_hit_rate": round(total_hits / total_queries, 4) if total_queries > 0 else 0.0,
             "total_queries": total_queries,
             "total_writes": self._global_writes,
             "total_merges": self._global_merges,
+            "shared_bank_hits": shared_hits,
+            "store_resyncs": store_resyncs,
             "router_fingerprint": self.router_fingerprint,
             "embedder_version": self.embedder.version,
             "uptime_s": round(time.time() - self.started_at, 2),
@@ -982,10 +1098,23 @@ class LatticeKbSidecarEngine:
                     bank.key_matrix = torch.cat([bank.key_matrix, new_k], dim=0) if bank.key_matrix.numel() else new_k
                     bank.value_matrix = torch.cat([bank.value_matrix, new_v], dim=0) if bank.value_matrix.numel() else new_v
                 bank.entries_digest = _compute_entries_digest([bank.entries[rid] for rid in bank.record_order])
-                bank.updated_at = time.time()
+                bank.client_entries_digest = ""
+                now_ts = time.time()
+                bank.updated_at = now_ts
+                bank.state_saved_at = now_ts
                 written_count = len(incoming)
             else:
                 written_count = 0
+
+            if bank.domain_root is not None:
+                store_path = _default_store_json_path(bank.domain_root)
+                if store_path is not None and store_path.is_file():
+                    try:
+                        st = store_path.stat()
+                        bank.store_json_mtime = float(st.st_mtime)
+                        bank.store_json_size = int(st.st_size)
+                    except OSError:
+                        pass
 
             bank.total_writes += written_count
             with self._registry_lock:
@@ -1051,15 +1180,46 @@ class LatticeKbSidecarEngine:
         entries_override = body.get("entries")
         entries_digest = body.get("entriesDigest") or body.get("entries_digest")
         allow_disk_hydrate = bool(body.get("auto_hydrate", body.get("autoHydrate", True)))
+        explicit_ephemeral = body.get("ephemeral")
+        is_ephemeral = bool(explicit_ephemeral) if explicit_ephemeral is not None else _is_ephemeral_namespace(namespace)
 
-        bank = self._get_or_create_bank(namespace, domain_root)
+        # For ephemeral candidate/rollout/eval copies, try content-addressed reuse of an already-loaded
+        # bank with the exact same canonical entries_digest so identical copies (e.g. 4 GRPO sibling
+        # rollouts or Architect candidate domains) share one lattice read-only with 0 extra RAM and 0 rebuilds.
+        shared_bank: LatticeDomainBank | None = None
+        if is_ephemeral:
+            with self._registry_lock:
+                already_loaded = self._ephemeral_banks.get(namespace) or self._banks.get(namespace)
+            if already_loaded is None:
+                cand_digest = ""
+                if entries_override is not None:
+                    norm_preview = [n for raw in entries_override if (n := _normalize_entry(raw)) is not None]
+                    if norm_preview:
+                        cand_digest = _compute_entries_digest(norm_preview)
+                elif allow_disk_hydrate and domain_root is not None:
+                    store_path = _default_store_json_path(domain_root)
+                    if store_path is not None and store_path.is_file():
+                        try:
+                            raw_store = json.loads(store_path.read_text(encoding="utf-8"))
+                            raw_entries = raw_store.get("entries", []) if isinstance(raw_store, dict) else []
+                            norm_preview = [n for raw in raw_entries if (n := _normalize_entry(raw)) is not None]
+                            if norm_preview:
+                                cand_digest = _compute_entries_digest(norm_preview)
+                        except Exception:
+                            cand_digest = ""
+                if cand_digest:
+                    shared_bank = self._find_bank_by_digest(cand_digest)
+
+        bank = shared_bank if shared_bank is not None else self._get_or_create_bank(namespace, domain_root, ephemeral=is_ephemeral)
+        used_shared_bank = shared_bank is not None
         with bank.lock:
-            self._ensure_hydrated_locked(
-                bank,
-                entries_override=entries_override,
-                entries_digest=entries_digest,
-                allow_disk_hydrate=allow_disk_hydrate,
-            )
+            if not used_shared_bank:
+                self._ensure_hydrated_locked(
+                    bank,
+                    entries_override=entries_override,
+                    entries_digest=entries_digest,
+                    allow_disk_hydrate=allow_disk_hydrate,
+                )
 
             # 1. Embed query & execute real DifferentiableLatticeMemory.forward()
             q_emb_raw = body.get("queryEmbedding") or body.get("query_embedding")
@@ -1189,6 +1349,8 @@ class LatticeKbSidecarEngine:
                 self._global_queries += 1
                 if lattice_hit and len(scored_hits) > 0:
                     self._global_hits += 1
+                if used_shared_bank:
+                    self._global_shared_bank_hits += 1
 
             nodes = bank.active_nodes_summary()
             telemetry = {
@@ -1198,6 +1360,7 @@ class LatticeKbSidecarEngine:
                 "mean_depth": round(mean_depth, 3),
                 "valid_slots": valid_slots,
                 "lattice_hit": lattice_hit,
+                "shared_bank": used_shared_bank,
                 "dense_table_lookups": int(ro.dense_table_lookups),
                 "deep_table_lookups": int(ro.deep_table_lookups),
                 "early_exit_fraction": round(float(ro.early_exit_fraction), 4),
@@ -1454,8 +1617,20 @@ class LatticeKbSidecarEngine:
             target_bank.entries_digest = _compute_entries_digest(
                 [target_bank.entries[rid] for rid in target_bank.record_order]
             )
+            target_bank.client_entries_digest = ""
             target_bank.total_merges += len(source_snapshots)
-            target_bank.updated_at = time.time()
+            now_ts = time.time()
+            target_bank.updated_at = now_ts
+            target_bank.state_saved_at = now_ts
+            if target_bank.domain_root is not None:
+                store_path = _default_store_json_path(target_bank.domain_root)
+                if store_path is not None and store_path.is_file():
+                    try:
+                        st = store_path.stat()
+                        target_bank.store_json_mtime = float(st.st_mtime)
+                        target_bank.store_json_size = int(st.st_size)
+                    except OSError:
+                        pass
             with self._registry_lock:
                 self._global_merges += len(source_snapshots)
 
@@ -1528,8 +1703,9 @@ class LatticeKbSidecarEngine:
         state_path = Path(str(explicit_path)).resolve() if explicit_path else _default_state_path(domain_root)
         hydrate_store_json = bool(body.get("hydrate_store_json", body.get("hydrateStoreJson", True)))
         persist_if_hydrated = bool(body.get("persist_if_hydrated", body.get("persistIfHydrated", False)))
+        pin_bank = bool(body.get("pin", False))
 
-        bank = self._get_or_create_bank(namespace, domain_root)
+        bank = self._get_or_create_bank(namespace, domain_root, pinned=pin_bank)
         loaded_from: str | None = None
         hydrated_from_store = False
         rebuilt_for_router = False
@@ -1538,6 +1714,9 @@ class LatticeKbSidecarEngine:
                 info = self._load_state_file_locked(bank, state_path)
                 loaded_from = info["loaded_from"]
                 rebuilt_for_router = bool(info["rebuilt_for_router"])
+                # If store.json on disk is newer than the loaded lattice_state.pt, resync automatically.
+                if hydrate_store_json and domain_root is not None:
+                    self._ensure_hydrated_locked(bank, allow_disk_hydrate=True, sync_newer_store_json=True)
             elif hydrate_store_json and domain_root is not None:
                 store_path = _default_store_json_path(domain_root)
                 if store_path is None or not store_path.is_file():
@@ -1546,7 +1725,9 @@ class LatticeKbSidecarEngine:
                 raw_entries = raw_store.get("entries", []) if isinstance(raw_store, dict) else []
                 normalized = [n for raw in raw_entries if (n := _normalize_entry(raw)) is not None]
                 self._rebuild_bank_from_entries_locked(bank, normalized)
-                bank.store_json_mtime = store_path.stat().st_mtime
+                st = store_path.stat()
+                bank.store_json_mtime = float(st.st_mtime)
+                bank.store_json_size = int(st.st_size)
                 loaded_from = str(store_path)
                 hydrated_from_store = True
                 if persist_if_hydrated and state_path is not None:
@@ -1573,7 +1754,7 @@ class LatticeKbSidecarEngine:
         if namespace:
             norm_ns = _normalize_namespace(namespace, namespace if namespace.startswith("/") else None)
             with self._registry_lock:
-                bank = self._banks.get(norm_ns)
+                bank = self._banks.get(norm_ns) or self._ephemeral_banks.get(norm_ns)
             if bank is None:
                 return {"ok": True, "namespace": norm_ns, "loaded": False}
             with bank.lock:
@@ -1583,6 +1764,8 @@ class LatticeKbSidecarEngine:
                     "ok": True,
                     "namespace": norm_ns,
                     "loaded": True,
+                    "pinned": bank.pinned,
+                    "ephemeral": bank.ephemeral,
                     "entry_count": len(bank.entries),
                     "entries_digest": bank.entries_digest,
                     "kb_hit_rate": round(bank.kb_hit_rate(), 4),
@@ -1592,6 +1775,7 @@ class LatticeKbSidecarEngine:
                     "lattice_hits": bank.lattice_hits,
                     "total_writes": bank.total_writes,
                     "total_merges": bank.total_merges,
+                    "store_resyncs": bank.store_resyncs,
                     "byte_accounting": {
                         "total_bytes": int(acct.total_bytes),
                         "total_megabytes": round(float(acct.total_megabytes), 3),
@@ -1601,7 +1785,11 @@ class LatticeKbSidecarEngine:
                 }
 
         with self._registry_lock:
-            items = list(self._banks.items())
+            items = [*self._banks.items(), *self._ephemeral_banks.items()]
+            persistent_count = len(self._banks)
+            ephemeral_count = len(self._ephemeral_banks)
+            shared_hits = self._global_shared_bank_hits
+            store_resyncs = self._global_store_resyncs
         banks_summary: dict[str, Any] = {}
         active_nodes_total = 0
         for ns, bank in items:
@@ -1609,6 +1797,8 @@ class LatticeKbSidecarEngine:
                 nodes = bank.active_nodes_summary()
                 active_nodes_total += nodes["active_nodes"]
                 banks_summary[ns] = {
+                    "pinned": bank.pinned,
+                    "ephemeral": bank.ephemeral,
                     "entry_count": len(bank.entries),
                     "kb_hit_rate": round(bank.kb_hit_rate(), 4),
                     "conflict_score": round(bank.avg_conflict_score(), 4),
@@ -1616,18 +1806,24 @@ class LatticeKbSidecarEngine:
                     "total_queries": bank.total_queries,
                     "total_writes": bank.total_writes,
                     "total_merges": bank.total_merges,
+                    "store_resyncs": bank.store_resyncs,
                     **nodes,
                 }
         return {
             "ok": True,
             "rss_mb": _rss_mb(),
             "loaded_banks": len(banks_summary),
+            "persistent_banks": persistent_count,
+            "ephemeral_banks": ephemeral_count,
             "max_banks": self.max_banks,
+            "max_ephemeral_banks": self.max_ephemeral_banks,
             "active_nodes_total": active_nodes_total,
             "kb_hit_rate": round(self._global_hits / self._global_queries, 4) if self._global_queries > 0 else 0.0,
             "total_queries": self._global_queries,
             "total_writes": self._global_writes,
             "total_merges": self._global_merges,
+            "shared_bank_hits": shared_hits,
+            "store_resyncs": store_resyncs,
             "banks": banks_summary,
         }
 
@@ -1651,12 +1847,15 @@ class _LatticeKbRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def _read_json_body(self) -> dict[str, Any]:
         length_str = self.headers.get("Content-Length", "0")
@@ -1750,7 +1949,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Live Differentiable Lattice Memory KB Sidecar for NatLang")
     p.add_argument("--host", default=os.environ.get("NATLANG_LATTICE_KB_HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=int(os.environ.get("NATLANG_LATTICE_KB_PORT", "8765")))
-    p.add_argument("--max-banks", type=int, default=32, help="Max LRU-cached domain lattice banks in RAM")
+    p.add_argument("--max-banks", type=int, default=32, help="Max LRU-cached persistent domain lattice banks in RAM")
+    p.add_argument("--max-ephemeral-banks", type=int, default=6, help="Max LRU-cached ephemeral candidate/rollout banks in RAM")
     p.add_argument("--torch-threads", type=int, default=1, help="PyTorch CPU intra-op threads (default 1 for <10ms latency)")
     p.add_argument("--key-dim", type=int, default=128)
     p.add_argument("--num-heads", type=int, default=4)
@@ -1788,6 +1988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     engine = LatticeKbSidecarEngine(
         config=cfg,
         max_banks=args.max_banks,
+        max_ephemeral_banks=args.max_ephemeral_banks,
         embedding_url=args.embedding_url,
         embedding_model=args.embedding_model,
         embedding_api_key=os.environ.get("NATLANG_EMBEDDING_API_KEY") or os.environ.get("OPENAI_API_KEY"),
@@ -1802,6 +2003,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "domain_root": dom_path,
                     "hydrate_store_json": True,
                     "persist_if_hydrated": bool(args.persist_preload),
+                    "pin": True,
                 }
             )
             print(

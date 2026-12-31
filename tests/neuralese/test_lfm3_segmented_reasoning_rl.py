@@ -540,3 +540,49 @@ def test_full_end_to_end_forward_backward_step_updates_lora_weights_cleanly(tmp_
     ledger = json.loads((out_dir / 'segment_visit_ledger.json').read_text(encoding='utf-8'))
     assert ledger['max_epochs'] == 2
     assert ledger['max_visits'] == 2
+
+
+def test_local_seg_rl_gzip_and_tinker_shard_discovery(tmp_path: Path):
+    import gzip
+
+    gold_dir = tmp_path / 'free-nim-nemotron550b-gold-16' / 'converted'
+    gold_dir.mkdir(parents=True)
+    rl_dir = tmp_path / 'tinker-online-evolve-rl-v29'
+    rl_dir.mkdir(parents=True)
+
+    gold_row = {
+        'schema': 'natlang.rollout/1',
+        'episode_id': 'gold-ep-1',
+        'task_id': 'se_gold_1',
+        'source_group': 'sg_gold_1',
+        'domain': 'software-engineering',
+        'split': 'train',
+        'passed': True,
+        'reward': 1.0,
+        'model_id': 'nvidia/nemotron-3-ultra-550b-a55b',
+        'turns': [{'messages': [{'role': 'user', 'content': 'fix'}], 'target': {'role': 'assistant', 'content': 'fixed cleanly'}}],
+    }
+    rl_row = {
+        'schema': 'natlang.rollout/1',
+        'episode_id': 'rl-ep-1',
+        'task_id': 'da_rl_1',
+        'source_group': 'sg_rl_1',
+        'domain': 'data-analytics',
+        'split': 'train',
+        'passed': True,
+        'reward': 1.0,
+        'model_id': 'inkling2-mini',
+        'turns': [{'messages': [{'role': 'user', 'content': 'query'}], 'target': {'role': 'assistant', 'content': 'SELECT 1'}}],
+    }
+    with gzip.open(gold_dir / 'executor_rollouts.jsonl.gz', 'wt', encoding='utf-8') as fh:
+        fh.write(json.dumps(gold_row) + '\n')
+    with gzip.open(rl_dir / 'recorded-rollouts.part-001.jsonl.gz', 'wt', encoding='utf-8') as fh:
+        fh.write(json.dumps(rl_row) + '\n')
+
+    segs, _, audit = mod.harvest_teacher_segments(
+        in_runs=[gold_dir.parent, rl_dir],
+        teacher_filter='any',
+        excluded=frozenset({'held_dummy'}),
+    )
+    assert audit['files_scanned'] == 2
+    assert {s.episode_id for s in segs} == {'gold-ep-1', 'rl-ep-1'}

@@ -952,7 +952,9 @@ class SglangEngine(Engine):
             return merged
 
         assert native_info is not None
-        return {**native_info, 'backend': 'native'}
+        kb_backend = str(native_info.get('backend') or 'sqlite')
+        effective_backend = 'lattice' if native_info.get('lattice_memory_active') else 'native'
+        return {**native_info, 'backend': effective_backend, 'engine_backend': 'native', 'kb_backend': kb_backend}
 
     def sentinel(self, token_ids, *, load_native=False):
         """Log-probabilities of ``token_ids[1:]`` under SGLang and, when resident (``load_native``: loaded first), the
@@ -2290,7 +2292,28 @@ class SglangEngine(Engine):
         if (history is not None and self._plain(request) and not seq.sglang_imports and not seq.has_vision_embeddings
                 and state['finish'] != 'error' and seq.guide is None):
             history.store(state['prompt'], state['fed'] + ([state['terminal']] if 'terminal' in state else []))
-        return self._native_response(seq)
+        response = self._native_response(seq)
+        session_renderer = getattr(self, 'session_renderer', None)
+        if (
+            session_renderer is not None
+            and request.session_id
+            and self._plain(request)
+            and not seq.sglang_imports
+            and not seq.has_vision_embeddings
+            and state['finish'] == 'stop'
+            and seq.guide is None
+            and state['fed']
+        ):
+            sampled_reply_ids = [int(t) for t in state['fed']]
+            if 'terminal' in state:
+                sampled_reply_ids.append(int(state['terminal']))
+            session_renderer.record_assistant_reply(
+                request.session_id,
+                sampled_reply_ids,
+                assistant_message=response['choices'][0]['message'],
+                close_turn=True,
+            )
+        return response
 
     def _sglang_sample(self, seq, body, k, sampling, state):
         """One SGLang generation through the decode protocol (streamed when the client streams)."""

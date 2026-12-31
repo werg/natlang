@@ -252,6 +252,8 @@ export type ChunkyScoreOptionsResponse = {
   chosen?: number;
   probabilities?: number[];
   model?: string;
+  open_reply?: boolean;
+  reasoning?: boolean;
 };
 
 export type ChunkyKbDocumentInput = {

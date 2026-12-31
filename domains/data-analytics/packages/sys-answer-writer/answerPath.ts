@@ -1,31 +1,44 @@
 /**
- * Workspace-relative answer path guard.
+ * Answer path resolution and validation.
  *
- * The env.writeFile tool rejects absolute paths and any path containing '..'.
- * Resolve the intended answer path to a workspace-relative form before writing.
+ * Single source of truth for the answer-file path contract used by the
+ * sys-answer-writer package.
  */
-
-/** Strip a leading '/home/agent/' (or any absolute workspace prefix) to a relative path. */
-export function toWorkspaceRelativePath(path: string): string {
-  if (!path || typeof path !== 'string') return '';
-  const trimmed = path.trim();
-  const rel = trimmed.replace(/^(?:\/home\/agent\/|\.\/)+/, '');
-  return rel;
+/**
+ * Resolve the answer file path from the environment.
+ *
+ * @param env - The execution environment.
+ * @returns The answer file path (defaults to "answer.txt").
+ */
+export function resolveAnswerPath(env: any): string {
+  return env.answerPath || "answer.txt";
 }
 
-/** Validate that a path is workspace-relative and safe to write (no traversal, no absolute prefix). */
-export function isWorkspaceRelativePath(path: string): boolean {
-  if (!path || /[\u0000\r\n]/.test(path)) return false;
-  if (path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)) return false;
-  if (path.includes('..')) return false;
-  return true;
+/**
+ * Validate that a file path is safe (no traversal, no absolute paths).
+ *
+ * @param filePath - The file path to validate.
+ * @returns true if the path is safe, false otherwise.
+ */
+export function isSafeAnswerPath(filePath: string): boolean {
+  if (!filePath) return false;
+  const normalized = filePath.replace(/\\/g, "/");
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) return false;
+  return !normalized.split("/").includes("..");
 }
 
-/** Resolve an answer path to a safe workspace-relative path, or throw with a clear message. */
-export function resolveAnswerPath(path: string): string {
-  const rel = toWorkspaceRelativePath(path);
-  if (!isWorkspaceRelativePath(rel)) {
-    throw new Error('Answer path must be a workspace-relative path (e.g. "answer.sql"), not an absolute path.');
+/**
+ * Resolve the answer file path and validate it.
+ *
+ * @param env - The execution environment.
+ * @param filePath - The file path to validate.
+ * @returns The validated answer file path.
+ * @throws Error if the path is unsafe.
+ */
+export function resolveAndValidateAnswerPath(env: any, filePath: string): string {
+  const resolved = resolveAnswerPath(env);
+  if (!isSafeAnswerPath(resolved)) {
+    throw new Error("Unsafe answer path: " + resolved);
   }
-  return rel;
+  return resolved;
 }

@@ -8,7 +8,8 @@
     "chunkRecords.ts",
     "chunkedMapReduce.ts",
     "classifyRecordBatch.nl",
-    "auditRecords.ts"
+    "auditRecords.ts",
+    "filterSumRecords.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",

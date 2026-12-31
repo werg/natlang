@@ -8,10 +8,13 @@ from pathlib import Path
 from natlang_neuralese.common.domain_copy import (
     choose_arena_for_group,
     choose_group_dropout_mode,
+    clean_stray_domain_root_files,
     copy_domain_for_ephemeral_run,
     init_parallel_arenas,
+    is_stray_domain_root_file,
     partition_tasks_round_robin,
     resolve_arena_domain_pool,
+    sync_arena_structure,
 )
 
 
@@ -136,3 +139,78 @@ def test_parallel_arenas_init_discovery_and_round_robin_partition(tmp_path: Path
     assert [len(s) for s in slices] == [4, 3, 3]
     flat_ids = [t['id'] for s in slices for t in s]
     assert len(flat_ids) == len(set(flat_ids)) == 10
+
+
+def test_parallel_arenas_preserves_kernel_and_blocks_stray_workspace_outputs(tmp_path: Path) -> None:
+    primary = _make_rich_domain(tmp_path / 'repo' / 'domains', 'data-analytics')
+    (primary / 'kernel').mkdir(parents=True)
+    (primary / 'kernel' / 'solve.nl').write_text('---\ndescription: solve\n---\nSolve.\n', encoding='utf-8')
+    (primary / 'kernel' / 'route.ts').write_text('export function route() { return true; }\n', encoding='utf-8')
+    # Plant leaked scratch/answer files at primary root and inside a package to verify copy isolation.
+    (primary / 'tmp_probe.sql').write_text('SELECT 1;\n', encoding='utf-8')
+    (primary / 'answer.sql').write_text('SELECT 42;\n', encoding='utf-8')
+    (primary / 'packages' / 'dev-git' / '_probe.ts').write_text('export const x = 1;\n', encoding='utf-8')
+
+    arenas_root = tmp_path / 'arenas'
+    arenas = init_parallel_arenas(
+        'data-analytics',
+        primary_domain=primary,
+        arenas_root=arenas_root,
+        count=3,
+    )
+    beta, gamma = arenas[1], arenas[2]
+
+    # 1. Fresh sibling arenas inherit kernel/ while keeping packages/ blank.
+    for sib in (beta, gamma):
+        assert (sib / 'kernel' / 'solve.nl').is_file()
+        assert (sib / 'kernel' / 'route.ts').is_file()
+        assert list((sib / 'packages').iterdir()) == []
+        assert not (sib / 'tmp_probe.sql').exists()
+        assert not (sib / 'answer.sql').exists()
+
+    # 2. Simulate pre-existing drifted arena missing kernel/ and polluted with leaked task outputs,
+    #    plus an evolved package that must remain untouched during structural sync.
+    import shutil
+
+    shutil.rmtree(beta / 'kernel')
+    (beta / 'answer.sql').write_text('SELECT 1;\n', encoding='utf-8')
+    (beta / 'audit.json').write_text('{"verdicts": {}}\n', encoding='utf-8')
+    (beta / 'answer.json').write_text('{"answer": 42}\n', encoding='utf-8')
+    (beta / 'holdings.json').write_text('[]\n', encoding='utf-8')
+    (beta / 'tmp_probe.sql').write_text('SELECT name FROM sqlite_master;\n', encoding='utf-8')
+    (beta / 'SKILL.md').write_text('# beta domain skill\n', encoding='utf-8')
+    (beta / 'packages' / 'custom-pkg').mkdir(parents=True)
+    (beta / 'packages' / 'custom-pkg' / 'SKILL.md').write_text('# custom\n', encoding='utf-8')
+    # Add a new held-out exclusion in primary and confirm union sync.
+    (primary / '.natlang' / 'exclusions.json').write_text(
+        json.dumps({'excludedIds': ['held_1', 'held_2']}) + '\n',
+        encoding='utf-8',
+    )
+
+    report = sync_arena_structure(beta, primary, domain_name='data-analytics', arena_name='beta')
+    assert (beta / 'kernel' / 'solve.nl').is_file()
+    assert (beta / 'kernel' / 'route.ts').is_file()
+    assert set(report['stray_files_removed']) == {
+        'answer.json',
+        'answer.sql',
+        'audit.json',
+        'holdings.json',
+        'tmp_probe.sql',
+    }
+    # Legitimate root SKILL.md and evolved beta packages are untouched!
+    assert (beta / 'SKILL.md').is_file()
+    assert (beta / 'packages' / 'custom-pkg' / 'SKILL.md').is_file()
+    synced_excl = json.loads((beta / '.natlang' / 'exclusions.json').read_text(encoding='utf-8'))
+    assert set(synced_excl['excludedIds']) == {'held_1', 'held_2'}
+
+    # 3. Ephemeral copy strips stray root outputs and _probe.* scratch files while keeping real files.
+    eph = copy_domain_for_ephemeral_run(primary, tmp_path / 'ephemeral-copy', include_adaptation=True)
+    assert (eph / 'kernel' / 'solve.nl').is_file()
+    assert not (eph / 'tmp_probe.sql').exists()
+    assert not (eph / 'answer.sql').exists()
+    assert not (eph / 'packages' / 'dev-git' / '_probe.ts').exists()
+    assert is_stray_domain_root_file('audit.json')
+    assert is_stray_domain_root_file('holdings.json')
+    assert not is_stray_domain_root_file('natlang.json')
+    assert not is_stray_domain_root_file('SKILL.md')
+    assert clean_stray_domain_root_files(beta) == []

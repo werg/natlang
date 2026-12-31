@@ -20,6 +20,7 @@ export type ShellExecLike = (command: string) => Promise<ShellExecOutput | strin
 
 export type ShellEnvLike = {
   exec: ShellExecLike;
+  readFile?: (path: string) => Promise<unknown>;
   writeFile?: (path: string, content: string) => Promise<unknown>;
 };
 
@@ -612,43 +613,13 @@ export async function inspectSqliteDatabase(
   };
 }
 
-/**
- * Execute a candidate read-only SQL query against SQLite and return static trap warnings,
- * execution status, column null/type/duplicate/ordering diagnostics, sample rows, and a compact summary.
- */
-export async function verifySqliteQuery(
-  exec: ShellExecOrEnv,
+function buildSqliteVerificationFromExec(
   dbFile: string,
-  candidateSql: string,
+  cleanSql: string,
+  trapWarnings: SqlTrapWarning[],
+  execRes: { exitCode: number; stdout: string; stderr: string },
   options: SqliteRowSanityOptions = {},
-): Promise<SqliteQueryVerificationResult> {
-  const runExec = resolveShellExec(exec);
-  assertSafeRelativePath(dbFile, 'dbFile');
-  const cleanSql = formatCleanSql(candidateSql);
-  const trapWarnings = detectSqlTraps(cleanSql);
-  const readOnly = isReadOnlySql(cleanSql);
-
-  if (!readOnly) {
-    const err = 'Refused non-read-only or multi-statement SQL; only a single SELECT or WITH ... SELECT statement is allowed.';
-    return {
-      ok: false,
-      dbFile,
-      sql: cleanSql,
-      readOnly: false,
-      trapWarnings,
-      exitCode: 1,
-      error: err,
-      columns: [],
-      rowCount: 0,
-      duplicateRowCount: 0,
-      columnDiagnostics: [],
-      sampleRows: [],
-      sanityWarnings: ['non_read_only_sql'],
-      compactSummary: `ERROR (${dbFile}): ${err}`,
-    };
-  }
-
-  const execRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, cleanSql)));
+): SqliteQueryVerificationResult {
   if (execRes.exitCode !== 0) {
     const err = (execRes.stderr || execRes.stdout || 'sqlite3 exited with non-zero status').trim();
     return {
@@ -733,8 +704,50 @@ export async function verifySqliteQuery(
 }
 
 /**
- * Verify a read-only SQL query against SQLite, write the formatted single-statement `.sql` file
- * when verification passes, and execute the written file back to confirm clean end-to-end execution.
+ * Execute a candidate read-only SQL query against SQLite and return static trap warnings,
+ * execution status, column null/type/duplicate/ordering diagnostics, sample rows, and a compact summary.
+ */
+export async function verifySqliteQuery(
+  exec: ShellExecOrEnv,
+  dbFile: string,
+  candidateSql: string,
+  options: SqliteRowSanityOptions = {},
+): Promise<SqliteQueryVerificationResult> {
+  const runExec = resolveShellExec(exec);
+  assertSafeRelativePath(dbFile, 'dbFile');
+  const cleanSql = formatCleanSql(candidateSql);
+  const trapWarnings = detectSqlTraps(cleanSql);
+  const readOnly = isReadOnlySql(cleanSql);
+
+  if (!readOnly) {
+    const err = 'Refused non-read-only or multi-statement SQL; only a single SELECT or WITH ... SELECT statement is allowed.';
+    return {
+      ok: false,
+      dbFile,
+      sql: cleanSql,
+      readOnly: false,
+      trapWarnings,
+      exitCode: 1,
+      error: err,
+      columns: [],
+      rowCount: 0,
+      duplicateRowCount: 0,
+      columnDiagnostics: [],
+      sampleRows: [],
+      sanityWarnings: ['non_read_only_sql'],
+      compactSummary: `ERROR (${dbFile}): ${err}`,
+    };
+  }
+
+  const execRes = normalizeExec(await runExec(buildSqliteJsonCommand(dbFile, cleanSql)));
+  return buildSqliteVerificationFromExec(dbFile, cleanSql, trapWarnings, execRes, options);
+}
+
+/**
+ * Validate a read-only SQL query, write the formatted single-statement `.sql` file, and execute
+ * the written file back against SQLite in a single pass (restoring any prior file content if execution
+ * fails or returns 0 rows when `allowEmpty` is false). Writing before executing avoids redundant double
+ * SQLite scans and prevents false repeat-command loop detections right after `verifySqliteQuery`.
  */
 export async function writeAndVerifySqlFile(
   envLike: ShellExecOrEnv,
@@ -746,17 +759,27 @@ export async function writeAndVerifySqlFile(
   const runExec = resolveShellExec(envLike);
   assertSafeRelativePath(dbFile, 'dbFile');
   assertSafeRelativePath(outputPath, 'outputPath');
-  const verified = await verifySqliteQuery(runExec, dbFile, candidateSql, {
-    sampleLimit: options.sampleLimit,
-  });
-  if (!verified.ok) {
-    return { ...verified, writtenPath: null };
-  }
-  if (verified.rowCount === 0 && !options.allowEmpty) {
+  const cleanSql = formatCleanSql(candidateSql);
+  const trapWarnings = detectSqlTraps(cleanSql);
+  const readOnly = isReadOnlySql(cleanSql);
+
+  if (!readOnly) {
+    const err = 'Refused non-read-only or multi-statement SQL; only a single SELECT or WITH ... SELECT statement is allowed.';
     return {
-      ...verified,
       ok: false,
-      error: 'Query returned 0 rows and allowEmpty is false; inspect filters/joins before writing the .sql file.',
+      dbFile,
+      sql: cleanSql,
+      readOnly: false,
+      trapWarnings,
+      exitCode: 1,
+      error: err,
+      columns: [],
+      rowCount: 0,
+      duplicateRowCount: 0,
+      columnDiagnostics: [],
+      sampleRows: [],
+      sanityWarnings: ['non_read_only_sql'],
+      compactSummary: `ERROR (${dbFile}): ${err}`,
       writtenPath: null,
     };
   }
@@ -766,29 +789,63 @@ export async function writeAndVerifySqlFile(
     (typeof envLike === 'object' && envLike && typeof envLike.writeFile === 'function'
       ? (p: string, c: string) => envLike.writeFile!(p, c)
       : undefined);
+
+  // Best-effort backup of prior content when `envLike.readFile` is available so failed verifications leave disk clean.
+  let previousContent: string | undefined;
+  if (typeof envLike === 'object' && envLike && typeof envLike.readFile === 'function') {
+    try {
+      previousContent = String(await envLike.readFile(outputPath));
+    } catch { /* file did not exist */ }
+  }
+
+  const restoreIfBackedUp = async () => {
+    if (previousContent !== undefined && writeFn) {
+      try { await writeFn(outputPath, previousContent); } catch { /* ignore */ }
+    }
+  };
+
   if (writeFn) {
-    await writeFn(outputPath, verified.sql);
+    await writeFn(outputPath, cleanSql);
   } else {
-    const writeRes = normalizeExec(await runExec(`printf '%s' ${shellQuote(verified.sql)} > ${shellQuote(outputPath)}`));
+    const writeRes = normalizeExec(await runExec(`printf '%s' ${shellQuote(cleanSql)} > ${shellQuote(outputPath)}`));
     if (writeRes.exitCode !== 0) {
+      const err = `Failed to write ${outputPath}: ${(writeRes.stderr || writeRes.stdout).trim()}`;
       return {
-        ...verified,
         ok: false,
+        dbFile,
+        sql: cleanSql,
+        readOnly: true,
+        trapWarnings,
         exitCode: writeRes.exitCode,
-        error: `Failed to write ${outputPath}: ${(writeRes.stderr || writeRes.stdout).trim()}`,
+        error: err,
+        columns: [],
+        rowCount: 0,
+        duplicateRowCount: 0,
+        columnDiagnostics: [],
+        sampleRows: [],
+        sanityWarnings: ['write_error'],
+        compactSummary: `ERROR (${dbFile}): ${err.slice(0, 220)}`,
         writtenPath: null,
       };
     }
   }
+
   const runBackCmd = `sqlite3 -readonly -json ${shellQuote(dbFile)} < ${shellQuote(outputPath)}`;
   const runBack = normalizeExec(await runExec(runBackCmd));
-  if (runBack.exitCode !== 0) {
+  const verified = buildSqliteVerificationFromExec(dbFile, cleanSql, trapWarnings, runBack, {
+    sampleLimit: options.sampleLimit,
+  });
+  if (!verified.ok) {
+    await restoreIfBackedUp();
+    return { ...verified, writtenPath: null };
+  }
+  if (verified.rowCount === 0 && !options.allowEmpty) {
+    await restoreIfBackedUp();
     return {
       ...verified,
       ok: false,
-      exitCode: runBack.exitCode,
-      error: `Written file ${outputPath} failed read-back execution: ${(runBack.stderr || runBack.stdout).trim()}`,
-      writtenPath: outputPath,
+      error: 'Query returned 0 rows and allowEmpty is false; inspect filters/joins before writing the .sql file.',
+      writtenPath: null,
     };
   }
   return { ...verified, writtenPath: outputPath };

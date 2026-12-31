@@ -254,6 +254,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                     getattr(compile_site_service, "inkling_steering", None) if compile_site_service is not None else None
                 )
                 inkling_info = inkling_steering.health_payload() if inkling_steering is not None else None
+                session_renderer = getattr(engine, "session_renderer", None)
                 return self._json(200, {"dialects": [engine.dialect], "width": engine.width,
                                         "dtype": getattr(engine, "native_dtype", None) or str(engine.backbone.embedding_weight.dtype).replace("torch.", ""),
                                         "store": {"owners": True, "persistent": engine.store.directory is not None},
@@ -262,6 +263,7 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                         "native.images": bool(vision_bridge_loaded),
                                         **({"vision_bridge": vision_bridge_info} if vision_bridge_info is not None else {}),
                                         **({"position_memory": pm_info} if pm_info is not None else {}),
+                                        **({"append_only_renderer": session_renderer.stats()} if session_renderer is not None else {}),
                                         **({"inkling_steering": inkling_info} if inkling_info is not None else {}),
                                         "native_state": {"enabled": True, "format": 'neuralese.native-state/1',
                                                               "consumption_modes": ["exact-native-state",
@@ -292,6 +294,13 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                                         + (["native.position-memory.ffn-hyperlora"]
                                                            if pm_info is not None and pm_info.get("ffn_lora_active")
                                                            else [])
+                                                        + (["native.position-memory.lattice"]
+                                                           if pm_info is not None and pm_info.get("lattice_memory_active")
+                                                           else [])
+                                                        + (["native.position-memory.mtr"]
+                                                           if pm_info is not None and pm_info.get("memory_token_reader_active")
+                                                           else [])
+                                                        + (["native.append-only"] if session_renderer is not None else [])
                                                         + (["compiler.compile-site"] if compile_site_service is not None else [])
                                                         + (["decision.head"] if decision_head is not None else []),
                                         **({"compile_site": compile_site_service.health_payload()}

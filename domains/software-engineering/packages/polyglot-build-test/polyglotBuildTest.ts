@@ -617,6 +617,19 @@ export async function runPolyglotBuildTest(
   const combinedOutput = outputChunks.join('\n\n');
   const parsed = parseBuildTestOutput(combinedOutput, lastExit, plan.ecosystem, plan.runner, maxOutputChars);
 
+  // Teach immediately when a Node JS/TS workspace has no installed local test runner (`node_modules` missing / offline container),
+  // preventing wasted turns retrying `npx jest` or `npm ls`.
+  const missingLocalJsRunner =
+    plan.ecosystem === 'node-ts' &&
+    ['jest', 'vitest', 'mocha', 'npm-test'].includes(plan.runner) &&
+    !parsed.ok &&
+    /EAI_AGAIN|could not determine executable|not found|ENOENT|Cannot find module/i.test(combinedOutput);
+  if (missingLocalJsRunner) {
+    const hint = `Local ${plan.runner} runner is not installed in node_modules (offline sandbox); do not retry npx/npm—use polyglotBuildTest.runNodeEsmContractCheck(sh, targetFile, testSnippet) to verify exports and edge cases directly with Node.`;
+    parsed.firstErrors = [hint, ...parsed.firstErrors].slice(0, 12);
+    parsed.boundedOutput = `${parsed.boundedOutput}\n[Hint: ${hint}]`.trim();
+  }
+
   let compressedSummary: string | undefined;
   if (options.compress && (parsed.truncated || !parsed.ok) && combinedOutput.length > 0) {
     const goal = options.compressGoal ?? 'Summarize build/test failures, failing test names, file paths, line numbers, and root cause.';

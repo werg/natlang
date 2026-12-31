@@ -45,6 +45,20 @@ from typing import Any, Mapping, Sequence
 
 
 DEFAULT_MAX_PROMPT_TOKENS = 48000
+DEFAULT_CE_FALLBACK_MAX_LOGPROB = -0.10
+DEFAULT_TRUNCATION_PENALTY = 0.50
+
+
+@dataclass(frozen=True)
+class ScoredThought:
+    thought_tokens: tuple[int, ...]
+    thought_logprobs: tuple[float, ...]
+    thought_text: str
+    mean_action_logprob: float
+    echo_overlap: float
+    excess_len_penalty: float
+    reward: float
+    is_truncated: bool = False
 
 
 HERE = Path(__file__).resolve().parent
@@ -87,17 +101,6 @@ class SegmentedTurn:
     include_action_nll: bool
     is_repair_turn: bool
     episode_val_score: float
-
-
-@dataclass(frozen=True)
-class ScoredThought:
-    thought_tokens: tuple[int, ...]
-    thought_logprobs: tuple[float, ...]
-    thought_text: str
-    mean_action_logprob: float
-    echo_overlap: float
-    excess_len_penalty: float
-    reward: float
 
 
 def strip_reasoning_from_message(msg: Mapping[str, Any]) -> dict[str, Any]:
@@ -407,6 +410,46 @@ def filter_and_normalize_thought_group(
     return advs, True
 
 
+def build_action_ce_specs(
+    *,
+    prompt_ids: Sequence[int],
+    scored_thoughts: Sequence[ScoredThought],
+    action_ids: Sequence[int],
+    include_action_nll: bool = True,
+    top_k_em: int = 2,
+    action_nll_weight: float = 0.35,
+    is_repair_turn: bool = False,
+    repair_boost: float = 1.25,
+) -> list[dict[str, Any]]:
+    """Build Pass-2 masked Action CE specs strictly on ``a_t*`` conditioned on non-truncated thoughts."""
+    p_ids = [int(t) for t in prompt_ids]
+    a_ids = [int(t) for t in action_ids]
+    if not p_ids or not include_action_nll or not a_ids or float(action_nll_weight) <= 0.0:
+        return []
+    clean_thoughts = [s for s in scored_thoughts if not getattr(s, 'is_truncated', False) and s.thought_tokens]
+    if not clean_thoughts:
+        return []
+    scale = float(repair_boost) if is_repair_turn else 1.0
+    ranked = sorted(clean_thoughts, key=lambda s: s.reward, reverse=True)[:max(1, int(top_k_em))]
+    per_weight = (float(action_nll_weight) * scale) / float(len(ranked))
+    em_nll_specs: list[dict[str, Any]] = []
+    for st in ranked:
+        th_ids = list(st.thought_tokens)
+        prefix = p_ids + th_ids
+        full = prefix + a_ids
+        input_ids = full[:-1]
+        target_ids = full[1:]
+        n_zero = max(0, len(prefix) - 1)
+        weights = [0.0] * n_zero + [per_weight] * len(a_ids)
+        em_nll_specs.append({
+            'input_ids': input_ids,
+            'target_ids': target_ids,
+            'weights': weights,
+            'role': 'action_em_nll',
+        })
+    return em_nll_specs
+
+
 def build_two_pass_masked_arrays(
     *,
     prompt_ids: Sequence[int],
@@ -422,7 +465,7 @@ def build_two_pass_masked_arrays(
     """Build exact masked datum specifications for Tinker's two-pass M-step:
       - Pass 1 (``gspo_specs``): nonzero advantages ONLY on ``<think>`` tokens (``0.0`` on prompt & action).
       - Pass 2 (``em_nll_specs``): nonzero CE weights ONLY on ``a_t*`` tokens (``0.0`` on prompt & thought),
-        conditioned on the top-``top_k_em`` highest-reward sampled thoughts (omitted for broken edits).
+        conditioned on the top-``top_k_em`` highest-reward non-truncated sampled thoughts (omitted for broken edits).
     """
     p_ids = [int(t) for t in prompt_ids]
     a_ids = [int(t) for t in action_ids]
@@ -451,24 +494,16 @@ def build_two_pass_masked_arrays(
             'role': 'think_gspo',
         })
 
-    em_nll_specs: list[dict[str, Any]] = []
-    if include_action_nll and a_ids and float(action_nll_weight) > 0.0 and scored_thoughts:
-        ranked = sorted(scored_thoughts, key=lambda s: s.reward, reverse=True)[:max(1, int(top_k_em))]
-        per_weight = (float(action_nll_weight) * scale) / float(len(ranked))
-        for st in ranked:
-            th_ids = list(st.thought_tokens)
-            prefix = p_ids + th_ids
-            full = prefix + a_ids
-            input_ids = full[:-1]
-            target_ids = full[1:]
-            n_zero = max(0, len(prefix) - 1)
-            weights = [0.0] * n_zero + [per_weight] * len(a_ids)
-            em_nll_specs.append({
-                'input_ids': input_ids,
-                'target_ids': target_ids,
-                'weights': weights,
-                'role': 'action_em_nll',
-            })
+    em_nll_specs = build_action_ce_specs(
+        prompt_ids=p_ids,
+        scored_thoughts=scored_thoughts,
+        action_ids=a_ids,
+        include_action_nll=include_action_nll,
+        top_k_em=top_k_em,
+        action_nll_weight=action_nll_weight,
+        is_repair_turn=is_repair_turn,
+        repair_boost=repair_boost,
+    )
 
     return gspo_specs, em_nll_specs
 
@@ -670,6 +705,23 @@ class SegmentScoreOutcome:
     action_ids: list[int]
     scored: list[ScoredThought]
     drop_reason: str | None = None  # None | 'too_long' | 'truncated_thought' | 'rpc_error' | 'empty'
+    truncated_rescued: bool = False
+
+
+def resolve_sample_max_thought_tokens(
+    max_thought_tokens: int,
+    sample_max_thought_tokens: int | None = None,
+) -> int:
+    """Resolve hard generation cap decoupled from the soft ``max_thought_tokens`` penalty onset.
+
+    Previously ``max_tokens == max_thought_tokens`` made ``excess_len_penalty`` identically 0.0 and
+    hard-truncated every thought exceeding ``max_thought_tokens``. Defaulting the generation cap to
+    ``max(1536, 2 * max_thought_tokens)`` lets longer thoughts terminate cleanly AND activates the
+    smooth ``excess_len_penalty`` so GSPO teaches concise thinking.
+    """
+    if sample_max_thought_tokens is not None and int(sample_max_thought_tokens) > 0:
+        return int(sample_max_thought_tokens)
+    return max(1536, int(max_thought_tokens) * 2)
 
 
 def sample_and_score_batch(
@@ -681,6 +733,7 @@ def sample_and_score_batch(
     tokenizer: Any,
     k_samples: int = 4,
     max_thought_tokens: int = 768,
+    sample_max_thought_tokens: int | None = None,
     max_prompt_tokens: int = DEFAULT_MAX_PROMPT_TOKENS,
     rpc_timeout: float = 180.0,
     temperature: float = 0.7,
@@ -688,6 +741,8 @@ def sample_and_score_batch(
     stop_sequences: Sequence[str] = ('</think>',),
     lambda_len: float = 0.002,
     lambda_echo: float = 1.5,
+    penalize_truncated_thoughts: bool = True,
+    truncation_penalty: float = DEFAULT_TRUNCATION_PENALTY,
     max_sample_concurrency: int = 16,
     max_logprob_concurrency: int = 64,
 ) -> list[SegmentScoreOutcome]:
@@ -727,9 +782,10 @@ def sample_and_score_batch(
 
     end_token = int(tokenizer.encode_special('end_message')) if renderer is not None else None
     stops = [end_token] if end_token is not None else list(stop_sequences)
+    eff_sample_max = resolve_sample_max_thought_tokens(max_thought_tokens, sample_max_thought_tokens)
     sampling_params = _make_sampling_params(
         tinker_mod,
-        max_thought_tokens=max_thought_tokens,
+        max_thought_tokens=eff_sample_max,
         temperature=temperature,
         top_p=top_p,
         stops=stops,
@@ -779,6 +835,7 @@ def sample_and_score_batch(
 
     # Stage B: submit all valid K x batch compute_logprobs futures concurrently, then await.
     valid_thought_jobs: list[tuple[int, RenderedSegment, list[int], list[float], str]] = []
+    truncated_thoughts_by_idx: dict[int, list[tuple[list[int], list[float], str]]] = {}
     valid_thought_counts: dict[int, int] = {}
     rpc_errors_by_idx: dict[int, int] = {}
     scored_by_idx: dict[int, list[ScoredThought]] = {}
@@ -787,12 +844,11 @@ def sample_and_score_batch(
     for idx, rseg, sequences in sampled_rows:
         rseg_by_idx[idx] = rseg
         scored_by_idx[idx] = []
+        truncated_thoughts_by_idx[idx] = []
         valid_thought_counts[idx] = 0
         rpc_errors_by_idx[idx] = 0
         for seq in sequences:
             th_toks = [int(t) for t in (getattr(seq, 'tokens', None) or ())]
-            if end_token is not None and (not th_toks or th_toks[-1] != end_token):
-                continue
             th_lps = [
                 float(lp)
                 for lp in (getattr(seq, 'logprobs', None) or ())
@@ -800,7 +856,12 @@ def sample_and_score_batch(
             ]
             if not th_toks or len(th_lps) != len(th_toks):
                 continue
+            is_trunc = bool(end_token is not None and th_toks[-1] != end_token)
             th_text = tokenizer.decode(th_toks) if hasattr(tokenizer, 'decode') else ''
+            if is_trunc:
+                if penalize_truncated_thoughts:
+                    truncated_thoughts_by_idx[idx].append((th_toks, th_lps, th_text))
+                continue
             valid_thought_counts[idx] += 1
             valid_thought_jobs.append((idx, rseg, th_toks, th_lps, th_text))
 
@@ -854,18 +915,45 @@ def sample_and_score_batch(
                 )
             )
 
+    t_pen = max(0.05, float(truncation_penalty))
     for idx, rseg in rseg_by_idx.items():
         scored = scored_by_idx[idx]
+        n_clean = len(scored)
+        trunc_cands = truncated_thoughts_by_idx.get(idx) or []
+        trunc_rescued = False
+        if penalize_truncated_thoughts and n_clean >= 1 and trunc_cands:
+            min_valid_reward = min(s.reward for s in scored)
+            min_valid_lp = min(s.mean_action_logprob for s in scored)
+            for th_toks, th_lps, th_text in trunc_cands:
+                scored.append(
+                    ScoredThought(
+                        thought_tokens=tuple(int(t) for t in th_toks),
+                        thought_logprobs=tuple(float(lp) for lp in th_lps),
+                        thought_text=str(th_text),
+                        mean_action_logprob=float(min_valid_lp),
+                        echo_overlap=0.0,
+                        excess_len_penalty=float(t_pen),
+                        reward=float(min_valid_reward - t_pen),
+                        is_truncated=True,
+                    )
+                )
+            if n_clean < 2 and len(scored) >= 2:
+                trunc_rescued = True
         if len(scored) >= 2:
             reason = None
-        elif valid_thought_counts.get(idx, 0) < 2:
+        elif valid_thought_counts.get(idx, 0) < 2 and not trunc_rescued:
             reason = 'truncated_thought'
         elif rpc_errors_by_idx.get(idx, 0) > 0:
             reason = 'rpc_error'
         else:
             reason = 'truncated_thought'
         outcomes[idx] = SegmentScoreOutcome(
-            rseg.segment, rseg.prompt_ids, rseg.action_ids, scored, drop_reason=reason
+            rseg.segment,
+            rseg.prompt_ids,
+            rseg.action_ids,
+            scored,
+            drop_reason=reason,
+            truncated_rescued=trunc_rescued,
         )
 
     return [o for o in outcomes if o is not None]
@@ -880,6 +968,7 @@ def sample_and_score_segment(
     tokenizer: Any,
     k_samples: int = 4,
     max_thought_tokens: int = 768,
+    sample_max_thought_tokens: int | None = None,
     max_prompt_tokens: int = DEFAULT_MAX_PROMPT_TOKENS,
     rpc_timeout: float = 180.0,
     temperature: float = 0.7,
@@ -887,6 +976,8 @@ def sample_and_score_segment(
     stop_sequences: Sequence[str] = ('</think>',),
     lambda_len: float = 0.002,
     lambda_echo: float = 1.5,
+    penalize_truncated_thoughts: bool = True,
+    truncation_penalty: float = DEFAULT_TRUNCATION_PENALTY,
 ) -> tuple[list[int], list[int], list[ScoredThought]]:
     """Live E-step for one segment ``(h_t, a_t*)``: sample ``K`` on-policy thoughts and score via ``compute_logprobs``."""
     outcomes = sample_and_score_batch(
@@ -897,6 +988,7 @@ def sample_and_score_segment(
         tokenizer=tokenizer,
         k_samples=k_samples,
         max_thought_tokens=max_thought_tokens,
+        sample_max_thought_tokens=sample_max_thought_tokens,
         max_prompt_tokens=max_prompt_tokens,
         rpc_timeout=rpc_timeout,
         temperature=temperature,
@@ -904,6 +996,8 @@ def sample_and_score_segment(
         stop_sequences=stop_sequences,
         lambda_len=lambda_len,
         lambda_echo=lambda_echo,
+        penalize_truncated_thoughts=penalize_truncated_thoughts,
+        truncation_penalty=truncation_penalty,
     )
     out = outcomes[0]
     return out.prompt_ids, out.action_ids, out.scored
@@ -957,6 +1051,7 @@ def run_segmented_distill_loop(
     batch_segments: int = 8,
     k_samples: int = 4,
     max_thought_tokens: int = 768,
+    sample_max_thought_tokens: int | None = None,
     max_prompt_tokens: int = DEFAULT_MAX_PROMPT_TOKENS,
     rpc_timeout: float = 180.0,
     seed: int = 42,
@@ -966,6 +1061,10 @@ def run_segmented_distill_loop(
     action_nll_weight: float = 0.35,
     lambda_len: float = 0.002,
     lambda_echo: float = 1.5,
+    penalize_truncated_thoughts: bool = True,
+    truncation_penalty: float = DEFAULT_TRUNCATION_PENALTY,
+    low_spread_ce_fallback: bool = True,
+    ce_fallback_max_logprob: float = DEFAULT_CE_FALLBACK_MAX_LOGPROB,
     lr: float = 5e-5,
     grad_clip_norm: float = 1.0,
     rl_loss_fn: str = 'gspo',
@@ -1143,10 +1242,13 @@ def run_segmented_distill_loop(
             all_gspo_specs: list[dict[str, Any]] = []
             all_ce_specs: list[dict[str, Any]] = []
             kept_count = 0
+            ce_only_kept = 0
+            truncated_gspo_rescued = 0
             repair_kept = 0
             dropped_too_long = prefilter_too_long
             dropped_truncated_thought = 0
             dropped_low_spread = 0
+            dropped_short_action = 0
             dropped_rpc_error = 0
             rewards_all: list[float] = []
             act_lps_all: list[float] = []
@@ -1161,10 +1263,13 @@ def run_segmented_distill_loop(
                     tokenizer=tokenizer,
                     k_samples=k_samples,
                     max_thought_tokens=max_thought_tokens,
+                    sample_max_thought_tokens=sample_max_thought_tokens,
                     max_prompt_tokens=max_prompt_tokens,
                     rpc_timeout=rpc_timeout,
                     lambda_len=lambda_len,
                     lambda_echo=lambda_echo,
+                    penalize_truncated_thoughts=penalize_truncated_thoughts,
+                    truncation_penalty=truncation_penalty,
                 )
             else:
                 outcomes = []
@@ -1211,7 +1316,40 @@ def run_segmented_distill_loop(
                 # Only bump visit ledger for segments that were actually eligible and scored.
                 visits[k] = visits.get(k, 0) + 1
                 if outcome.drop_reason == 'truncated_thought':
+                    # If exactly 1 clean thought completed on a hard teacher action, rescue Pass-2 CE
+                    # instead of throwing the segment away when low_spread_ce_fallback is enabled.
+                    clean_single = [s for s in outcome.scored if not getattr(s, 'is_truncated', False)]
+                    if (
+                        low_spread_ce_fallback
+                        and seg.include_action_nll
+                        and len(outcome.action_ids) >= int(min_action_tokens)
+                        and clean_single
+                        and max(s.mean_action_logprob for s in clean_single) < float(ce_fallback_max_logprob)
+                    ):
+                        c_specs = build_action_ce_specs(
+                            prompt_ids=outcome.prompt_ids,
+                            scored_thoughts=clean_single,
+                            action_ids=outcome.action_ids,
+                            include_action_nll=seg.include_action_nll,
+                            top_k_em=1,
+                            action_nll_weight=action_nll_weight,
+                            is_repair_turn=seg.is_repair_turn,
+                        )
+                        if c_specs:
+                            ce_only_kept += 1
+                            if seg.is_repair_turn:
+                                repair_kept += 1
+                            rewards_all.extend(s.reward for s in clean_single)
+                            act_lps_all.extend(s.mean_action_logprob for s in clean_single)
+                            echo_all.extend(s.echo_overlap for s in clean_single)
+                            all_ce_specs.extend(c_specs)
+                            continue
                     dropped_truncated_thought += 1
+                    continue
+
+                if len(outcome.action_ids) < int(min_action_tokens):
+                    dropped_short_action += 1
+                    dropped_low_spread += 1
                     continue
 
                 advs, kept = filter_and_normalize_thought_group(
@@ -1221,9 +1359,39 @@ def run_segmented_distill_loop(
                     min_spread=min_spread,
                 )
                 if not kept:
+                    # Distinguish mastered low-spread (student already assigns high prob to a_t*)
+                    # from HARD low-spread (student misses a_t* across all K thoughts -> rescue Pass-2 Action CE!).
+                    clean_scored = [s for s in outcome.scored if not getattr(s, 'is_truncated', False)]
+                    best_act_lp = max((s.mean_action_logprob for s in clean_scored), default=0.0)
+                    if (
+                        low_spread_ce_fallback
+                        and seg.include_action_nll
+                        and clean_scored
+                        and best_act_lp < float(ce_fallback_max_logprob)
+                    ):
+                        c_specs = build_action_ce_specs(
+                            prompt_ids=outcome.prompt_ids,
+                            scored_thoughts=clean_scored,
+                            action_ids=outcome.action_ids,
+                            include_action_nll=seg.include_action_nll,
+                            top_k_em=1,
+                            action_nll_weight=action_nll_weight,
+                            is_repair_turn=seg.is_repair_turn,
+                        )
+                        if c_specs:
+                            ce_only_kept += 1
+                            if seg.is_repair_turn:
+                                repair_kept += 1
+                            rewards_all.extend(s.reward for s in clean_scored)
+                            act_lps_all.extend(s.mean_action_logprob for s in clean_scored)
+                            echo_all.extend(s.echo_overlap for s in clean_scored)
+                            all_ce_specs.extend(c_specs)
+                            continue
                     dropped_low_spread += 1
                     continue
                 kept_count += 1
+                if outcome.truncated_rescued:
+                    truncated_gspo_rescued += 1
                 if seg.is_repair_turn:
                     repair_kept += 1
                 rewards_all.extend(s.reward for s in outcome.scored)
@@ -1282,10 +1450,13 @@ def run_segmented_distill_loop(
                 'step': step,
                 'batch_segments': len(batch),
                 'kept_segments': kept_count,
+                'ce_only_segments_kept': ce_only_kept,
+                'truncated_gspo_rescued': truncated_gspo_rescued,
                 'repair_segments_kept': repair_kept,
                 'dropped_too_long': dropped_too_long,
                 'dropped_truncated_thought': dropped_truncated_thought,
                 'dropped_low_spread': dropped_low_spread,
+                'dropped_short_action': dropped_short_action,
                 'dropped_rpc_error': dropped_rpc_error,
                 'gspo_datums': step_res['gspo_datums'],
                 'ce_datums': step_res['ce_datums'],
@@ -1459,7 +1630,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--steps', type=int, default=20)
     parser.add_argument('--batch-segments', type=int, default=8)
     parser.add_argument('--k-samples', type=int, default=4)
-    parser.add_argument('--max-thought-tokens', type=int, default=768)
+    parser.add_argument('--max-thought-tokens', type=int, default=768,
+                        help='Soft thought token budget where excess-length penalty begins (default: 768)')
+    parser.add_argument('--sample-max-thought-tokens', type=int, default=None,
+                        help='Hard thought generation cap (default: max(1536, 2 * max_thought_tokens))')
+    parser.add_argument('--penalize-truncated-thoughts', action=argparse.BooleanOptionalAction, default=True,
+                        help='Assign negative GSPO advantage to truncated runaway thoughts when >=1 thought finishes cleanly (default: on)')
+    parser.add_argument('--truncation-penalty', type=float, default=DEFAULT_TRUNCATION_PENALTY,
+                        help=f'Reward penalty below min clean thought for truncated runaway thoughts (default: {DEFAULT_TRUNCATION_PENALTY})')
+    parser.add_argument('--low-spread-ce-fallback', action=argparse.BooleanOptionalAction, default=True,
+                        help='Keep Pass-2 masked Action CE on hard low-spread segments where student fails across all K thoughts (default: on)')
+    parser.add_argument('--ce-fallback-max-logprob', type=float, default=DEFAULT_CE_FALLBACK_MAX_LOGPROB,
+                        help=f'Max mean action logprob to treat a low-spread segment as hard for Pass-2 CE rescue (default: {DEFAULT_CE_FALLBACK_MAX_LOGPROB})')
     parser.add_argument('--max-prompt-tokens', type=int, default=DEFAULT_MAX_PROMPT_TOKENS)
     parser.add_argument('--rpc-timeout', type=float, default=180.0)
     parser.add_argument('--seed', type=int, default=42)
@@ -1535,6 +1717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         batch_segments=int(args.batch_segments),
         k_samples=int(args.k_samples),
         max_thought_tokens=int(args.max_thought_tokens),
+        sample_max_thought_tokens=args.sample_max_thought_tokens,
         max_prompt_tokens=int(args.max_prompt_tokens),
         rpc_timeout=float(args.rpc_timeout),
         seed=int(args.seed),
@@ -1542,6 +1725,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_spread=float(args.min_spread),
         action_nll_weight=float(args.action_nll_weight),
         lambda_echo=float(args.lambda_echo),
+        penalize_truncated_thoughts=bool(args.penalize_truncated_thoughts),
+        truncation_penalty=float(args.truncation_penalty),
+        low_spread_ce_fallback=bool(args.low_spread_ce_fallback),
+        ce_fallback_max_logprob=float(args.ce_fallback_max_logprob),
         lr=float(args.lr),
         save_every=int(args.save_every),
         rest_client=rc,

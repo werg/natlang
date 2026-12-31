@@ -922,6 +922,13 @@ export function checkKbLessonHygiene(text: string): { ok: true } | { ok: false; 
   ) {
     return { ok: false, reason: 'contains single-task hardcoded print contract, function walkthrough spoiler, task ID, or rubric fixture' };
   }
+  if (
+    /\b(?:tmp_probe\.sql|_probe\.ts|chessEqualScore|chess-equal-score|countFallingPositions|angleBisectorBE|countCircularArrangements|trapRainWater|largestPermutation|countNonDecreasingSubarrays)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return { ok: false, reason: 'references single-task puzzle helper or scratch probe file' };
+  }
   return { ok: true };
 }
 

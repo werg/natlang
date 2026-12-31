@@ -381,9 +381,9 @@ test('ChunkyMegachunkBridge compresses live multi-turn NatLang child subagent in
     assert.ok(parentTrace.events.some(e => e.kind === 'chunky_megachunk_received' && e.megachunk_id === 'mc_1'));
     assert.equal(bridge.megachunksForParent(parentTrace.callId).length, 1);
 
-    // Verify root session was cleanly deleted on root completion!
+    // Verify all created/forked sessions (parent + child) were cleanly deleted on completion!
     const deleteReqs = mock.requests.filter(r => r.method === 'DELETE');
-    assert.equal(deleteReqs.length, 1);
+    assert.equal(deleteReqs.length, mock.sessions.size);
     assert.equal(mock.sessions.get(telemetry.parent_session_id).deleted, true);
     assert.equal(bridge.activeSessions().size, 0);
 

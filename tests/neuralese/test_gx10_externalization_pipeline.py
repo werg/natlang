@@ -360,3 +360,27 @@ def test_gx10_externalization_pipeline_dry_run_chains_all_stages(tmp_path: Path,
     assert plain_actor[plain_actor.index("--sglang-adapter-slots") + 1] == "0"
     assert "--empty-domain" in stage_c["plain_small"]["smoke_cmd"]
     assert "--strip-adaptation" in stage_c["plain_small"]["smoke_cmd"]
+
+
+def test_gx10_pipeline_discovers_550b_gold_and_reports_lattice_ffn_lora_health(tmp_path: Path) -> None:
+    nvme = tmp_path / "nvme"
+    (nvme / "evolve-single-epoch-stream" / "run-0001").mkdir(parents=True)
+    (nvme / "evolve-single-epoch-stream" / "free-nim-nemotron550b-gold-16").mkdir(parents=True)
+    globs = gx10_pipe._default_runs_globs(nvme)
+    assert any("free-nim-nemotron550b-gold-*" in g for g in globs)
+
+    arm_dir = tmp_path / "arm"
+    arm_dir.mkdir()
+    (arm_dir / "arm_summary.json").write_text(json.dumps({"neuralese_server": True}), encoding="utf-8")
+    res = gx10_pipe.verify_stage_c_activation(
+        arm_dir,
+        ext_health={
+            "position_memory": {"active": True, "lattice_active": True, "ffn_lora_active": True, "memory_token_reads": 7},
+            "adapters_loaded": 2,
+        },
+        neuralese_info={"native_state": {"enabled": True}},
+    )
+    assert res["position_memory_active"] is True
+    assert res["lattice_position_memory_active"] is True
+    assert res["ffn_lora_active"] is True
+    assert res["memory_token_reads"] == 7

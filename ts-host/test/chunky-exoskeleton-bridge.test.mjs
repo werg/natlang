@@ -187,6 +187,7 @@ async function startMockExoskeletonServer() {
         task_id: rec.task_id ?? 'prior_verified',
         source_chunk_idx: 0,
         content_hash: 'abc123',
+        ...(rec.snippet ? { snippet: rec.snippet } : {}),
       }));
       return send(200, {
         ok: true,
@@ -417,7 +418,7 @@ test('Live NatLang runtime exoskeleton: forks child with task_id+family, queries
   const mock = await startMockExoskeletonServer();
   // Seed durable KB so root invocation gets live Chunky differentiable KB hits on start!
   mock.durableBanks.set('ops_durable', [
-    { record_id: 7, source_id: 'runbook_504', group_id: 'checkout', task_id: 'prior_incident_1' },
+    { record_id: 7, source_id: 'runbook_504', group_id: 'checkout', task_id: 'prior_incident_1', snippet: 'Check checkout-api DB pool saturation on 504 spikes.' },
   ]);
 
   try {
@@ -427,6 +428,10 @@ test('Live NatLang runtime exoskeleton: forks child with task_id+family, queries
       kbId: 'ops_durable',
       family: 'checkout_ops',
       writeToKb: true,
+      promoteOnVerified: true,
+      onMegachunk: telemetry => {
+        bridge.markInvocationVerified(telemetry.parent_call_id);
+      },
       onKbPromote: (callId, resp) => promotedEvents.push({ callId, resp }),
     });
 

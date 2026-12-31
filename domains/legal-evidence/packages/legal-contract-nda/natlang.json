@@ -8,7 +8,9 @@
     "spanCitations.ts",
     "adjudicateNdaClause.nl",
     "auditJson.ts",
-    "cuadAudit.ts"
+    "cuadAudit.ts",
+    "tosAudit.ts",
+    "evidenceVerdicts.ts"
   ],
   "domainPackage": {
     "domain": "legal-evidence",

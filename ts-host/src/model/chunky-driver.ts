@@ -726,10 +726,18 @@ export function createChunkyDriver(options: ChunkyDriverOptions): ChunkyModelDri
       ...(invocationId ? { taskId: invocationId } : {}),
     };
     const res = await client.scoreOptions(scoreReq, signal);
+    if (request.open_reply === true && res.open_reply === false) {
+      throw new Error('decision-open-unsupported: the Chunky server scored the replies of a field-by-field decision as closed (open_reply not served)');
+    }
+    if (typeof request.reasoning === 'string' && res.reasoning === false) {
+      throw new Error('decision-reasoning-unsupported: the Chunky server scored the replies without the reasoning before them (reasoning not served)');
+    }
     return {
       log_probs: res.log_probs,
       ...(res.tokens ? { tokens: res.tokens } : {}),
       ...(res.prompt_tokens !== undefined ? { prompt_tokens: res.prompt_tokens } : {}),
+      ...(res.open_reply !== undefined ? { open_reply: res.open_reply } : {}),
+      ...(res.reasoning !== undefined ? { reasoning: res.reasoning } : {}),
       work: { requests: 1, completion_tokens: 0 },
     };
   };

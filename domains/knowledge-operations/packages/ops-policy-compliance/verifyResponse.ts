@@ -21,9 +21,14 @@ export function verifyResponse(draft: string, constraints: {
   paragraphs?: number;
   paragraphDivider?: string;
   paragraphStartWord?: { index: number; word: string };
+  wrappedInQuotes?: boolean;
 }): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   const text = draft;
+  if (constraints.wrappedInQuotes) {
+    const t = text.trim();
+    if (!(t.startsWith('"') && t.endsWith('"'))) errors.push('response must be wrapped in double quotes');
+  }
   if (constraints.allCaps && text !== text.toUpperCase()) errors.push("response must be ALL CAPS");
   if (constraints.minPlaceholders !== undefined) {
     const m = text.match(/\[[^\]]+\]/g);

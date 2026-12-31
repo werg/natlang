@@ -464,7 +464,24 @@ def _format_assistant_tool_calls_xml(tool_calls: Sequence[Mapping[str, Any]]) ->
 
 
 def _message_digest(message: Mapping[str, Any]) -> str:
-    return canonical_json_sha256_hex(dict(message))
+    normalized = dict(message)
+    if str(normalized.get("role") or "").lower() == "assistant":
+        # Clients like `ts-host/src/model/chat-completion.ts` mirror `reasoning_content` onto `reasoning`
+        # (and vice versa) when sending assistant history back on turn t+1. Fold identical reasoning
+        # aliases into one canonical key so TITO assistant-reply digests match verbatim across turns.
+        aliases = [
+            v for v in (
+                normalized.get("reasoning_content"),
+                normalized.get("reasoning"),
+                normalized.get("thinking"),
+            )
+            if isinstance(v, str) and v
+        ]
+        if aliases and len(set(aliases)) == 1:
+            normalized.pop("reasoning", None)
+            normalized.pop("thinking", None)
+            normalized["reasoning_content"] = aliases[0]
+    return canonical_json_sha256_hex(normalized)
 
 
 def _context_digest(tools: Any, chat_template_kwargs: Mapping[str, Any] | None) -> str:
@@ -550,6 +567,7 @@ class AppendOnlySessionRenderer:
         self._lock = threading.RLock()
         self._sessions: OrderedDict[str, _SessionState] = OrderedDict()
         self._anchor_cache: dict[str, list[int]] = {}
+        self._assistant_close_cache: list[int] | None = None
         self._prefix_extensions = 0
         self._prefix_breaks = 0
         self._sanitized_injections = 0
@@ -584,25 +602,65 @@ class AppendOnlySessionRenderer:
         with self._lock:
             self._sessions.clear()
 
+    def _assistant_turn_close_ids(self) -> list[int]:
+        """Return the exact token IDs closing an assistant turn (e.g. ``<|im_end|>\\n``)."""
+        if self._assistant_close_cache is not None:
+            return list(self._assistant_close_cache)
+        close_ids: list[int] = []
+        if self._use_chat_template:
+            probe = "__natlang_close_probe_token__"
+            try:
+                delta = self._render_template_delta(
+                    [{"role": "assistant", "content": probe}],
+                    add_generation_prompt=False,
+                )
+                probe_ids = self._encode_plain_fn(probe)
+                if probe_ids:
+                    for idx in range(len(delta) - len(probe_ids), -1, -1):
+                        if delta[idx : idx + len(probe_ids)] == probe_ids:
+                            close_ids = list(delta[idx + len(probe_ids) :])
+                            break
+            except Exception:
+                close_ids = []
+        if not close_ids:
+            close_ids = list(self._encode_template_fn("<|im_end|>\n"))
+        self._assistant_close_cache = close_ids
+        return list(close_ids)
+
     def record_assistant_reply(
         self,
         session_id: str,
         reply_ids: Sequence[int],
         assistant_message: Mapping[str, Any] | None = None,
+        *,
+        close_turn: bool = False,
     ) -> None:
         """Record the exact sampled token IDs of the assistant reply for ``session_id``.
 
         When the next turn's delta starts with an assistant message matching ``assistant_message``
         (or unconditionally if ``assistant_message`` is None), these exact sampled IDs are kept
         verbatim instead of re-tokenizing the assistant text.
+
+        When ``close_turn=True``, appends the template's exact turn-closing suffix (e.g.
+        ``<|im_end|>\\n``) if not already present at the tail of ``reply_ids``.
         """
         if not session_id or not reply_ids:
             return
+        ids = [int(t) for t in reply_ids]
+        if close_turn:
+            close_ids = self._assistant_turn_close_ids()
+            if close_ids:
+                if len(ids) >= len(close_ids) and ids[-len(close_ids) :] == close_ids:
+                    pass
+                elif ids[-1] == close_ids[0]:
+                    ids.extend(close_ids[1:])
+                else:
+                    ids.extend(close_ids)
         with self._lock:
             state = self._sessions.get(session_id)
             if state is None:
                 return
-            state.last_sampled_reply_ids = [int(t) for t in reply_ids]
+            state.last_sampled_reply_ids = ids
             state.last_sampled_assistant_digest = (
                 _message_digest(assistant_message) if assistant_message is not None else None
             )

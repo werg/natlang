@@ -207,6 +207,7 @@ def test_segmented_distill_prefilter_does_not_burn_visits_and_logs_drop_reasons(
         _make_seg('too_long', 0, user_content='x' * 500, action_content='short_action_ok'),
         _make_seg('good_seg', 0, user_content='short', action_content='good_action_content'),
         _make_seg('low_spread', 0, user_content='low', action_content='low_spread_action'),
+        _make_seg('hard_flat', 0, user_content='hard', action_content='hard_flat_action_txt'),
         _make_seg('trunc_seg', 0, user_content='trunc', action_content='trunc_action_content'),
         _make_seg('rpc_fail', 0, user_content='rpcerr', action_content='rpc_action_content'),
     ]
@@ -236,10 +237,15 @@ def test_segmented_distill_prefilter_does_not_burn_visits_and_logs_drop_reasons(
         def compute_logprobs(self, prompt, prompt_logprobs_last_n=None):
             toks = prompt.to_ints()
             n = len(toks)
-            # Identify low_spread vs good_seg by whether good_seg prompt prefix matches
+            # Identify good_seg (high spread), hard_flat (hard low-spread -> CE rescue), vs low_spread (mastered -> drop).
             good_prefix = next(k for k, v in prompt_to_role.items() if v == 'good_seg')
-            is_good = tuple(toks[:len(good_prefix)]) == good_prefix
-            val = (-0.2 if 201 in toks else -0.9) if is_good else -0.5
+            hard_prefix = next(k for k, v in prompt_to_role.items() if v == 'hard_flat')
+            if tuple(toks[:len(good_prefix)]) == good_prefix:
+                val = -0.2 if 201 in toks else -0.9
+            elif tuple(toks[:len(hard_prefix)]) == hard_prefix:
+                val = -0.65
+            else:
+                val = -0.02
             return _FakeFuture([val] * n)
 
     pruned_paths: list[str] = []
@@ -277,7 +283,7 @@ def test_segmented_distill_prefilter_does_not_burn_visits_and_logs_drop_reasons(
         tokenizer=tok,
         work_dir=work,
         steps=1,
-        batch_segments=5,
+        batch_segments=6,
         k_samples=2,
         max_prompt_tokens=200,
         min_action_tokens=4,
@@ -290,6 +296,7 @@ def test_segmented_distill_prefilter_does_not_burn_visits_and_logs_drop_reasons(
     assert len(hist) == 1
     row = hist[0]
     assert row['kept_segments'] == 1
+    assert row['ce_only_segments_kept'] == 1
     assert row['dropped_too_long'] == 1
     assert row['dropped_truncated_thought'] == 1
     assert row['dropped_low_spread'] == 1

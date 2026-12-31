@@ -1257,6 +1257,25 @@ def _episode_turn_count(ep: Mapping[str, Any]) -> int:
     )
 
 
+def _episode_completion_tokens(ep: Mapping[str, Any]) -> int:
+    """Extract total completion tokens across root + delegated turns for one episode."""
+    direct = int(ep.get('completion_tokens') or 0)
+    if direct > 0:
+        return direct
+    inkling = int(ep.get('inkling_completion_tokens') or 0)
+    worker = int(ep.get('worker_completion_tokens') or 0)
+    if inkling + worker > 0:
+        return inkling + worker
+    turns = ep.get('turns')
+    if isinstance(turns, Sequence) and not isinstance(turns, (str, bytes)):
+        return sum(
+            int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ()))
+            for t in turns
+            if isinstance(t, Mapping)
+        )
+    return 0
+
+
 BUDGET_EXHAUSTION_OUTCOMES = frozenset((
     'budget_exhaustion',
     'repetition',
@@ -1267,12 +1286,15 @@ BUDGET_EXHAUSTION_OUTCOMES = frozenset((
 LOOPING_FAILURE_REPEATED_ACTIONS = 4
 HIGH_TURN_ROT_TURNS = 20
 HIGH_TOKEN_ROT_TOKENS = 250_000
-BLOATED_PASS_TURNS = 16
-BLOATED_PASS_MAX_TURNS = 30
+HIGH_COMPLETION_ROT_TOKENS = 24_000
+BLOATED_PASS_TURNS = 12
+BLOATED_PASS_MAX_TURNS = 24
 BLOATED_PASS_TOKENS = 250_000
 BLOATED_PASS_MAX_TOKENS = 500_000
+BLOATED_PASS_COMPLETION_TOKENS = 10_000
+BLOATED_PASS_MAX_COMPLETION_TOKENS = 24_000
 BLOATED_PASS_REWARD_FLOOR = 0.85
-DEFAULT_BLOATED_PASS_PENALTY = 0.08
+DEFAULT_BLOATED_PASS_PENALTY = 0.12
 ALL_PASS_GATED_RUBRIC_BONUSES = (
     'efficiency',
     'compactness',
@@ -1288,9 +1310,11 @@ def _episode_bloat_fraction(
     *,
     soft_turns: int = BLOATED_PASS_TURNS,
     soft_tokens: int = BLOATED_PASS_TOKENS,
+    soft_completion_tokens: int = BLOATED_PASS_COMPLETION_TOKENS,
 ) -> float:
     """Compute smooth context-rot bloat severity in ``[0.0, 1.0]`` for a passing episode.
 
+    Checks turn count, total context tokens, AND completion-token (``<think>``/output) bloat.
     Uses ``2x`` thresholds on ``evolve_architect`` (which runs Task 1 + Architect + retry + Task 2 transfer)
     so multi-stage living-domain episodes are judged fairly against their actual budget.
     """
@@ -1301,12 +1325,16 @@ def _episode_bloat_fraction(
     turn_span = max(4.0, float(max(BLOATED_PASS_MAX_TURNS - BLOATED_PASS_TURNS, 4)) * mult)
     eff_soft_tokens = max(10_000.0, float(soft_tokens) * mult)
     tok_span = max(10_000.0, float(max(BLOATED_PASS_MAX_TOKENS - BLOATED_PASS_TOKENS, 50_000)) * mult)
+    eff_soft_comp = max(2_000.0, float(soft_completion_tokens) * mult)
+    comp_span = max(2_000.0, float(max(BLOATED_PASS_MAX_COMPLETION_TOKENS - BLOATED_PASS_COMPLETION_TOKENS, 4_000)) * mult)
 
     n_turns = float(_episode_turn_count(ep))
     tot_tokens = float(_episode_total_tokens(ep))
+    comp_tokens = float(_episode_completion_tokens(ep))
     turn_frac = _clamp01((n_turns - eff_soft_turns) / turn_span) if n_turns > eff_soft_turns else 0.0
     tok_frac = _clamp01((tot_tokens - eff_soft_tokens) / tok_span) if tot_tokens > eff_soft_tokens else 0.0
-    return max(turn_frac, tok_frac)
+    comp_frac = _clamp01((comp_tokens - eff_soft_comp) / comp_span) if comp_tokens > eff_soft_comp else 0.0
+    return max(turn_frac, tok_frac, comp_frac)
 
 
 def apply_tinker_reward_shaping(
@@ -1451,6 +1479,7 @@ def apply_tinker_reward_shaping(
                 or _episode_repeated_actions(ep) >= LOOPING_FAILURE_REPEATED_ACTIONS
                 or _episode_turn_count(ep) >= HIGH_TURN_ROT_TURNS
                 or _episode_total_tokens(ep) >= HIGH_TOKEN_ROT_TOKENS
+                or _episode_completion_tokens(ep) >= HIGH_COMPLETION_ROT_TOKENS
             )
         ]
         if exhausted and len(exhausted) < len(episodes):

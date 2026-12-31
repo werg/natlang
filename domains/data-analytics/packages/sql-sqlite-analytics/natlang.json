@@ -10,7 +10,8 @@
     "sqlInspectBeforeWrite.ts",
     "verifyQuery.ts",
     "sqliteCommand.ts",
-    "sqliteVerifier.ts"
+    "sqliteVerifier.ts",
+    "writeVerifiedAnswer.ts"
   ],
   "domainPackage": {
     "domain": "data-analytics",

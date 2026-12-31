@@ -10,8 +10,8 @@ const saved = await sqliteVerifier.writeAndVerifySqlFile(env, dbFile, requestedO
 ```
 For huge schemas or verbose query outputs, compact with `await compressOutput(profile.summaryText, question, { representation: 'text' })`.
 
-1. **Profile the whole database in one turn.** Call `sqliteVerifier.profileSqliteDatabase(sh, dbFile)` to get all tables, columns, PKs, FKs, and exact row counts in one bounded summary, then call `sqliteVerifier.probeColumnValues(sh, dbFile, table, filterCols)` to inspect exact categorical literals and NULL rates before drafting SQL.
-2. **Project ONLY the exact columns asked by the question.** Execution-accuracy SQL verifiers compare the exact returned tuple set. Return strictly the requested column(s) in the requested order—omit extra diagnostic, ID, count, or label columns unless the question explicitly asks for them. Follow any provided formula literally (`AVG` vs `SUM`/`COUNT`, `CAST(... AS REAL)`, `LIMIT 1` for single-winner superlatives like "highest"/"most").
+1. **Profile the whole database in one turn.** Call `sqliteVerifier.profileSqliteDatabase(sh, dbFile)` to get all tables, columns, PKs, FKs, and exact row counts in one bounded summary, then call `sqliteVerifier.probeColumnValues(sh, dbFile, table, filterCols)` to inspect exact categorical literals and NULL rates before drafting SQL. Run exploratory queries via `sqliteVerifier.verifySqliteQuery(sh, dbFile, sql)` (which safely handles quoting for column names with spaces/punctuation) rather than nested double-quoted `sh("sqlite3 ...")` strings.
+2. **Project ALL and ONLY the exact columns asked by the question.** Execution-accuracy SQL verifiers compare the exact returned tuple set. For multi-part questions (e.g., "Who is X? List Y"), project every requested column in the order asked. When listing entities from a table where two distinct records can share a name (check `COUNT(DISTINCT id)` vs `COUNT(DISTINCT name)`), keep the entity's primary `id` alongside its name if homonyms exist; otherwise omit unrequested diagnostic/count columns. Follow any provided formula literally (`AVG` vs `SUM`/`COUNT`, `CAST(... AS REAL)`, `LIMIT 1` for single-winner superlatives like "highest"/"most").
 3. **Eliminate join fanout, implicit cross joins, and SQLite division/NULL traps:**
    - Never write comma-separated multi-table `FROM a, b` (implicit Cartesian cross join) or divide `COUNT(a.id) / COUNT(b.id)` across joined tables without `DISTINCT` (both count the joined rows and collapse to `1.0`). For independent counts/ratios across two tables, use independent scalar subqueries `(SELECT COUNT(*) ...) / CAST(NULLIF((SELECT COUNT(*) ...), 0) AS REAL)` or pre-aggregated CTEs.
    - Before joining a 1-to-many table into `SUM(...)`/`AVG(...)`, verify join cardinality (`sqlHelper.buildJoinFanoutProbeSql`) or pre-aggregate in a CTE.
@@ -25,3 +25,9 @@ For huge schemas or verbose query outputs, compact with `await compressOutput(pr
 
 <!-- kb:kb_6a8518f63fc4 -->
 - **[pkg:sql-sqlite-analytics | lift=0.38]** SQLite analytics: discover real table names and columns first with `sqliteVerifier.inspectSqliteSchemaCompact(sh, dbFile)`, then check sample rows and filter values before writing the requested SQL file.
+
+<!-- kb:kb_71e70c96c711 -->
+- **[pkg:sql-sqlite-analytics | lift=0.34]** BIRD-SQL analytics: write one verified read-only SQLite query into answer.sql. Use buildPercentageRatioSql(numeratorExpr, denominatorExpr, alias, decimals) from sqlHelper.ts for percentage/ratio questions (e.g. percentage of Post Office zip codes), then writeAndVerifySqlFile(env, dbFile, "answer.sql", sql).
+
+<!-- kb:kb_7b1fa72e8df8 -->
+- **[pkg:sql-sqlite-analytics | lift=0.30]** BIRD-SQL single-pass: one batched sqlite3 -readonly -json call (sqlite_master + PRAGMA table_info + sample rows), then writeAndVerifySqlFile(env, dbFile, 'answer.sql', sql). Do NOT re-inspect or re-run after a verified write.

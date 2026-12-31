@@ -519,8 +519,8 @@ def test_exoskeleton_leverage_includes_rlm_primitives_and_opsd_defaults() -> Non
     assert eps[0]["exoskeleton_leverage_bonus"] == pytest.approx(0.04)
     assert eps[1]["exoskeleton_leverage_bonus"] == 0.0
 
-    # OPSD defaults raised to 32 turns & 8 datums/step
-    assert trl.DEFAULT_OPSD_MAX_EPISODE_TURNS == 32
+    # OPSD defaults cap episode length at 16 concise turns (anti-context-rot) & 8 datums/step
+    assert trl.DEFAULT_OPSD_MAX_EPISODE_TURNS == 16
     assert trl.DEFAULT_OPSD_MAX_DATUMS_PER_STEP == 8
     args = trl.parse_args(["--work", "/tmp/w"])
     assert args.opsd_max_datums_per_step == 8

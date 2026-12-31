@@ -347,6 +347,8 @@ def _default_runs_globs(data_nvme: Path) -> list[str]:
     stream_root = data_nvme / "evolve-single-epoch-stream"
     if stream_root.is_dir():
         globs.append(str(stream_root / "run-*"))
+        if any(stream_root.glob("free-nim-nemotron550b-gold-*")):
+            globs.append(str(stream_root / "free-nim-nemotron550b-gold-*"))
     lego_root = data_nvme / "evolve-terminal-lego-20261215"
     if lego_root.is_dir() and any(lego_root.glob("run-*batch*")):
         globs.append(str(lego_root / "run-*batch*"))
@@ -1367,11 +1369,15 @@ def verify_stage_c_activation(
 
     health_adapters = 0
     pm_active = False
+    lattice_active = False
+    ffn_lora_active = False
     mtr_reads = 0
     if isinstance(ext_health, Mapping):
         pm_info = ext_health.get("position_memory")
         if isinstance(pm_info, Mapping):
             pm_active = bool(pm_info.get("active") or pm_info.get("enabled"))
+            lattice_active = bool(pm_info.get("lattice_active") or pm_info.get("backend") == "lattice")
+            ffn_lora_active = bool(pm_info.get("ffn_lora_active") or int(pm_info.get("ffn_lora_rank") or 0) > 0)
             mtr_reads = int(pm_info.get("memory_token_reads") or 0)
         for k in ("adapters_loaded", "loaded_adapters", "adapter_hits", "shared_basis_hits"):
             v = ext_health.get(k)
@@ -1404,6 +1410,8 @@ def verify_stage_c_activation(
         "compiled_hits": compiled_hits,
         "kb_applied_episodes": kb_applied_episodes,
         "position_memory_active": pm_active,
+        "lattice_position_memory_active": lattice_active,
+        "ffn_lora_active": ffn_lora_active,
         "memory_token_reads": mtr_reads,
         "warnings": warnings,
     }

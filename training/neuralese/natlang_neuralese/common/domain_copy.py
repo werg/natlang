@@ -46,6 +46,58 @@ DEFAULT_IGNORE_PATTERNS: tuple[str, ...] = (
     '*.safetensors',
 )
 
+# Task-workspace scratch / answer output files that must never leak into living domains,
+# sibling arenas, or ephemeral domain copies.
+STRAY_DOMAIN_ROOT_FILENAMES: frozenset[str] = frozenset({
+    'answer.sql',
+    'query.sql',
+    'solution.sql',
+    'answer.json',
+    'answer.txt',
+    'answer.md',
+    'audit.json',
+    'holdings.json',
+    'verdicts.json',
+    'verdict.json',
+    'predictions.json',
+    'prediction.json',
+    'decision.json',
+    'matches.json',
+    'response.txt',
+    'output.json',
+    'output.txt',
+    'result.json',
+    'result.txt',
+    'submission.json',
+    'submission.txt',
+    'patch.diff',
+    'solution.py',
+    'solution.ts',
+    'solution.js',
+})
+
+STRAY_SCRATCH_PREFIXES: tuple[str, ...] = ('tmp_', 'tmp-', '_probe.', 'probe_', 'scratch_')
+STRAY_SCRATCH_SUFFIXES: tuple[str, ...] = ('.tmp', '.bak', '.orig', '.pyc')
+KERNEL_ALLOWED_SUFFIXES: frozenset[str] = frozenset({'.nl', '.ts', '.md', '.json'})
+
+
+def is_stray_scratch_filename(name: str) -> bool:
+    """Return True for scratch/probe/temp filenames that never belong anywhere in a living domain."""
+    low = name.lower()
+    if low == '__pycache__':
+        return True
+    if any(low.startswith(pref) for pref in STRAY_SCRATCH_PREFIXES):
+        return True
+    if any(low.endswith(suf) for suf in STRAY_SCRATCH_SUFFIXES):
+        return True
+    return False
+
+
+def is_stray_domain_root_file(name: str) -> bool:
+    """Return True for leaked task-workspace answer/scratch files at a domain root."""
+    low = name.lower()
+    return low in STRAY_DOMAIN_ROOT_FILENAMES or is_stray_scratch_filename(low)
+
 # Cumulative probability schedule for group-level structured externalization dropout.
 DROPOUT_SCHEDULE: tuple[tuple[str, float], ...] = (
     ('full', 0.85),
@@ -236,6 +288,158 @@ def apply_externalization_dropout(
     }
 
 
+def _sync_kernel_dir(primary_domain: Path, arena_dir: Path) -> list[str]:
+    """Sync ``primary_domain/kernel`` into ``arena_dir/kernel`` without touching arena packages/KB."""
+    src_kernel = primary_domain / 'kernel'
+    if not src_kernel.is_dir():
+        return []
+    dst_kernel = arena_dir / 'kernel'
+    dst_kernel.mkdir(parents=True, exist_ok=True)
+    synced: list[str] = []
+    for src_file in sorted(src_kernel.rglob('*')):
+        if not src_file.is_file():
+            continue
+        if is_stray_scratch_filename(src_file.name):
+            continue
+        if src_file.suffix.lower() not in KERNEL_ALLOWED_SUFFIXES:
+            continue
+        rel = src_file.relative_to(src_kernel)
+        dst_file = dst_kernel / rel
+        dst_file.parent.mkdir(parents=True, exist_ok=True)
+        src_bytes = src_file.read_bytes()
+        if not dst_file.is_file() or dst_file.read_bytes() != src_bytes:
+            shutil.copy2(src_file, dst_file)
+            synced.append(f'kernel/{rel.as_posix()}')
+    return synced
+
+
+def _sync_exclusions_file(primary_domain: Path, arena_dir: Path) -> bool:
+    """Ensure ``arena_dir/.natlang/exclusions.json`` contains all held-out IDs from primary."""
+    primary_excl = primary_domain / '.natlang' / 'exclusions.json'
+    if not primary_excl.is_file():
+        return False
+    dst_excl = arena_dir / '.natlang' / 'exclusions.json'
+    dst_excl.parent.mkdir(parents=True, exist_ok=True)
+    if not dst_excl.is_file():
+        shutil.copy2(primary_excl, dst_excl)
+        return True
+    try:
+        src_bytes = primary_excl.read_bytes()
+        if dst_excl.read_bytes() == src_bytes:
+            return False
+        src_obj = json.loads(src_bytes.decode('utf-8'))
+        dst_obj = json.loads(dst_excl.read_text(encoding='utf-8'))
+        if isinstance(src_obj, dict) and isinstance(dst_obj, dict):
+            merged = dict(dst_obj)
+            for key in ('excludedIds', 'excludedTaskIds', 'excludedSourceGroups', 'ids'):
+                if isinstance(src_obj.get(key), list) or isinstance(dst_obj.get(key), list):
+                    src_vals = src_obj.get(key) if isinstance(src_obj.get(key), list) else []
+                    dst_vals = dst_obj.get(key) if isinstance(dst_obj.get(key), list) else []
+                    merged[key] = list(dict.fromkeys([*dst_vals, *src_vals]))
+            new_text = json.dumps(merged, indent=2, ensure_ascii=False) + '\n'
+            if dst_excl.read_text(encoding='utf-8') != new_text:
+                dst_excl.write_text(new_text, encoding='utf-8')
+                return True
+            return False
+    except Exception:
+        shutil.copy2(primary_excl, dst_excl)
+        return True
+    shutil.copy2(primary_excl, dst_excl)
+    return True
+
+
+def clean_stray_domain_root_files(domain_dir: Path) -> list[str]:
+    """Remove leaked task-workspace scratch/output files at ``domain_dir`` root only."""
+    removed: list[str] = []
+    if not domain_dir.is_dir():
+        return removed
+    for child in sorted(domain_dir.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            continue
+        if is_stray_domain_root_file(child.name):
+            try:
+                child.unlink()
+                removed.append(child.name)
+            except OSError:
+                pass
+    return removed
+
+
+def sync_arena_structure(
+    arena_dir: Path,
+    primary_domain: Path,
+    *,
+    domain_name: str | None = None,
+    arena_name: str | None = None,
+    arena_index: int | None = None,
+    clean_stray_root_files: bool = True,
+) -> dict[str, Any]:
+    """Keep a sibling arena structurally aligned with ``primary_domain``.
+
+    Preserves the arena's independent ``packages/`` and ``.natlang/kb/`` while ensuring:
+      - ``kernel/`` is synced from ``primary_domain/kernel/`` (fixing missing-kernel drift),
+      - ``natlang.json``, ``packages/``, ``.natlang/kb/store.json``, and ``.natlang/arena.json`` exist,
+      - ``.natlang/exclusions.json`` stays union-synced with primary held-out exclusions,
+      - stray leaked task-workspace outputs at the arena root (``answer.sql``, ``audit.json``,
+        ``holdings.json``, ``answer.json``, ``tmp_*.sql``) are removed when ``clean_stray_root_files=True``.
+    """
+    primary = Path(primary_domain).resolve()
+    adir = Path(arena_dir).resolve()
+    dom_name = domain_name or primary.name
+    aname = arena_name or adir.name
+
+    (adir / 'packages').mkdir(parents=True, exist_ok=True)
+    (adir / '.natlang' / 'kb').mkdir(parents=True, exist_ok=True)
+
+    primary_manifest = primary / 'natlang.json'
+    if not (adir / 'natlang.json').is_file():
+        if primary_manifest.is_file():
+            shutil.copy2(primary_manifest, adir / 'natlang.json')
+        else:
+            (adir / 'natlang.json').write_text(
+                json.dumps({'name': dom_name, 'version': '0.1.0'}, indent=2) + '\n',
+                encoding='utf-8',
+            )
+
+    kernel_synced = _sync_kernel_dir(primary, adir)
+    exclusions_synced = _sync_exclusions_file(primary, adir)
+
+    store_path = adir / '.natlang' / 'kb' / 'store.json'
+    if not store_path.is_file():
+        store_path.write_text(
+            json.dumps(
+                {
+                    'schema': 'natlang.project-kb/1',
+                    'updatedAt': '2026-12-20T00:00:00.000Z',
+                    'entries': [],
+                },
+                indent=2,
+            )
+            + '\n',
+            encoding='utf-8',
+        )
+
+    meta_path = adir / '.natlang' / 'arena.json'
+    if not meta_path.is_file():
+        meta_payload: dict[str, Any] = {
+            'schema': 'natlang.evolve-arena/v1',
+            'domain': dom_name,
+            'arena': aname,
+            'primary_domain': str(primary),
+        }
+        if arena_index is not None:
+            meta_payload['arena_index'] = int(arena_index)
+        meta_path.write_text(json.dumps(meta_payload, indent=2) + '\n', encoding='utf-8')
+
+    stray_removed = clean_stray_domain_root_files(adir) if clean_stray_root_files else []
+    return {
+        'arena_dir': str(adir),
+        'kernel_files_synced': kernel_synced,
+        'exclusions_synced': exclusions_synced,
+        'stray_files_removed': stray_removed,
+    }
+
+
 def init_parallel_arenas(
     domain_name: str,
     *,
@@ -243,14 +447,16 @@ def init_parallel_arenas(
     arenas_root: Path | None = None,
     count: int = 3,
     arena_names: Sequence[str] = DEFAULT_ARENA_NAMES,
+    clean_stray_root_files: bool = True,
 ) -> list[Path]:
     """Ensure ``count`` independent living codebase arenas exist for ``domain_name``.
 
     Arena 0 is always ``primary_domain`` (the flagship tracked codebase, e.g. ``alpha``).
     Arenas 1..count-1 live under ``<arenas_root>/<domain_name>/<arena_name>`` and start from
-    clean blank slates (empty ``packages/`` and empty ``.natlang/kb/store.json``) sharing only
-    the domain manifest (``natlang.json``) and held-out ``exclusions.json`` so each codebase
-    evolves its own independent abstractions, package layout, helpers, and KB memories.
+    clean blank slates (empty ``packages/`` and empty ``.natlang/kb/store.json``) sharing the
+    domain manifest (``natlang.json``), core ``kernel/`` entrypoints, and held-out
+    ``exclusions.json`` so each codebase evolves its own independent abstractions, package
+    layout, helpers, and KB memories without losing ``kernel/`` or leaking root scratch files.
     """
     n = max(1, int(count))
     primary = Path(primary_domain).resolve()
@@ -262,8 +468,6 @@ def init_parallel_arenas(
     domain_arenas_dir = root / domain_name
     domain_arenas_dir.mkdir(parents=True, exist_ok=True)
 
-    primary_manifest = primary / 'natlang.json'
-    primary_excl = primary / '.natlang' / 'exclusions.json'
     names = list(arena_names)
     while len(names) < n:
         names.append(f'arena-{len(names) + 1}')
@@ -271,47 +475,14 @@ def init_parallel_arenas(
     for idx in range(1, n):
         aname = names[idx]
         adir = domain_arenas_dir / aname
-        if not (adir / 'natlang.json').is_file():
-            (adir / 'packages').mkdir(parents=True, exist_ok=True)
-            (adir / '.natlang' / 'kb').mkdir(parents=True, exist_ok=True)
-            if primary_manifest.is_file():
-                shutil.copy2(primary_manifest, adir / 'natlang.json')
-            else:
-                (adir / 'natlang.json').write_text(
-                    json.dumps({'name': domain_name, 'version': '0.1.0'}, indent=2) + '\n',
-                    encoding='utf-8',
-                )
-            if primary_excl.is_file():
-                shutil.copy2(primary_excl, adir / '.natlang' / 'exclusions.json')
-            store_path = adir / '.natlang' / 'kb' / 'store.json'
-            if not store_path.is_file():
-                store_path.write_text(
-                    json.dumps(
-                        {
-                            'schema': 'natlang.project-kb/1',
-                            'updatedAt': '2026-12-20T00:00:00.000Z',
-                            'entries': [],
-                        },
-                        indent=2,
-                    )
-                    + '\n',
-                    encoding='utf-8',
-                )
-            meta_path = adir / '.natlang' / 'arena.json'
-            meta_path.write_text(
-                json.dumps(
-                    {
-                        'schema': 'natlang.evolve-arena/v1',
-                        'domain': domain_name,
-                        'arena': aname,
-                        'arena_index': idx,
-                        'primary_domain': str(primary),
-                    },
-                    indent=2,
-                )
-                + '\n',
-                encoding='utf-8',
-            )
+        sync_arena_structure(
+            adir,
+            primary,
+            domain_name=domain_name,
+            arena_name=aname,
+            arena_index=idx,
+            clean_stray_root_files=clean_stray_root_files,
+        )
         result.append(adir.resolve())
     return result
 
@@ -365,22 +536,30 @@ def partition_tasks_round_robin(tasks: Sequence[Any], num_arenas: int) -> list[l
     return buckets
 
 
-def _ignore_for_ephemeral_copy(src_dir: str, names: list[str]) -> set[str]:
-    ignored: set[str] = set()
-    p = Path(src_dir)
-    if p.name == '.natlang':
-        for sub in HEAVY_ADAPTATION_SUBDIRS:
-            if sub in names:
-                ignored.add(sub)
-    for name in names:
-        if (
-            name in ('.git', 'node_modules', 'dist', 'package_train_episodes.jsonl', 'chains_train.pkl')
-            or name.endswith('.jsonl.tmp')
-            or name.endswith('.nnt')
-            or name.endswith('.safetensors')
-        ):
-            ignored.add(name)
-    return ignored
+def _make_ignore_for_ephemeral_copy(src_root: Path):
+    root_resolved = src_root.resolve()
+
+    def _ignore(src_dir: str, names: list[str]) -> set[str]:
+        ignored: set[str] = set()
+        p = Path(src_dir).resolve()
+        is_domain_root = p == root_resolved
+        if p.name == '.natlang':
+            for sub in HEAVY_ADAPTATION_SUBDIRS:
+                if sub in names:
+                    ignored.add(sub)
+        for name in names:
+            if (
+                name in ('.git', 'node_modules', 'dist', 'package_train_episodes.jsonl', 'chains_train.pkl')
+                or name.endswith('.jsonl.tmp')
+                or name.endswith('.nnt')
+                or name.endswith('.safetensors')
+                or is_stray_scratch_filename(name)
+                or (is_domain_root and is_stray_domain_root_file(name))
+            ):
+                ignored.add(name)
+        return ignored
+
+    return _ignore
 
 
 def _symlink_adaptation_dirs(src_root: Path, dst_root: Path) -> None:
@@ -435,7 +614,7 @@ def copy_domain_for_ephemeral_run(
         src_resolved,
         dst_path,
         symlinks=True,
-        ignore=_ignore_for_ephemeral_copy,
+        ignore=_make_ignore_for_ephemeral_copy(src_resolved),
     )
     if include_adaptation and dropout_mode != 'cold_start':
         _symlink_adaptation_dirs(src_resolved, dst_path)

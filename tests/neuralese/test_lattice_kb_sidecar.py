@@ -365,12 +365,18 @@ def test_live_smoke_against_software_engineering_store(sidecar_url: str, tmp_pat
     assert lres["active_nodes"] > 0
     assert (sandbox_dom / LATTICE_STATE_RELATIVE_PATH).is_file()
 
-    queries = [
+    raw_entries = json.loads((sandbox_dom / ".natlang" / "kb" / "store.json").read_text(encoding="utf-8")).get("entries", [])
+    corpus_lower = " ".join(str(e.get("text", "")).lower() for e in raw_entries)
+    candidate_queries = [
         ("How do I configure Apache HTTP to HTTPS redirect with VirtualHost and apachectl -t?", "apache"),
         ("How to install Android SDK cmdline-tools and platform-tools on Ubuntu with ANDROID_HOME?", "android"),
         ("TypeScript chmod octal literal 0755 error use 0o755", "0o755"),
         ("Bash readline .inputrc arrow key prefix history completion", "inputrc"),
+        ("MongoDB badvalue invalid or no user locale set UTF-8 C.UTF-8", "mongodb"),
+        ("SSH_CONNECTION SSH_CLIENT client IP extraction whitespace field", "ssh_connection"),
     ]
+    queries = [(q, needle) for q, needle in candidate_queries if needle in corpus_lower][:4]
+    assert len(queries) >= 3, "expected at least 3 live anchor queries to exist in software-engineering store.json"
     latencies_ms: list[float] = []
     # Warmup
     _http_json(
@@ -396,3 +402,138 @@ def test_live_smoke_against_software_engineering_store(sidecar_url: str, tmp_pat
     assert med_ms < 25.0, f"median end-to-end HTTP+lattice query latency {med_ms:.2f}ms too high"
     _, health = _http_json(f"{sidecar_url}/health")
     assert health["rss_mb"] < 2048.0
+
+
+def test_ts_digest_mismatch_does_not_thrash_and_newer_store_refreshes_stale_state(tmp_path: Path) -> None:
+    """Regression test for two live production bugs:
+    1. TS 64-char entriesDigest vs Python 24-char entries_digest must not force disk re-reads/rebuilds.
+    2. Loading a stale lattice_state.pt after eviction must not mask a newer store.json on disk.
+    """
+    dom = tmp_path / "domain-fresh"
+    kb_dir = dom / ".natlang" / "kb"
+    kb_dir.mkdir(parents=True)
+
+    entry1 = {
+        "recordId": "kb_one",
+        "scope": "domain:software-engineering",
+        "kind": "repair",
+        "text": "Pin pytest asyncio_mode=auto in pyproject.toml for async fixtures.",
+        "taskIds": ["t1"],
+        "sourceGroups": ["g1"],
+    }
+    entry2 = {
+        "recordId": "kb_two",
+        "scope": "domain:software-engineering",
+        "kind": "repair",
+        "text": "Use sqlite3 PRAGMA foreign_keys=ON when enforcing referential constraints.",
+        "taskIds": ["t2"],
+        "sourceGroups": ["g2"],
+    }
+
+    # Save lattice_state.pt with only entry1 at an older timestamp.
+    eng1 = LatticeKbSidecarEngine(torch_threads=1)
+    eng1.write({"domain_root": str(dom), "entries": [entry1], "persist": True})
+    state_path = dom / LATTICE_STATE_RELATIVE_PATH
+    assert state_path.is_file()
+    old_mtime = time.time() - 600.0
+    import os
+    os.utime(state_path, (old_mtime, old_mtime))
+
+    # Write a NEWER store.json with both entry1 and entry2 (simulating live evolve run writing store.json).
+    store_path = kb_dir / "store.json"
+    store_path.write_text(
+        json.dumps({"schema": "natlang.project-kb/1", "updatedAt": "2026-12-31T12:00:00Z", "entries": [entry1, entry2]}),
+        encoding="utf-8",
+    )
+
+    # Fresh engine queries with a TS-style 64-char entriesDigest: must load stale state, notice
+    # newer store.json, refresh to 2 entries, and NOT thrash on subsequent queries with the same TS digest.
+    eng2 = LatticeKbSidecarEngine(torch_threads=1)
+    ts_digest = "a" * 64
+    q1 = eng2.query({
+        "domain_root": str(dom),
+        "query": "sqlite3 PRAGMA foreign_keys referential constraints",
+        "entriesDigest": ts_digest,
+        "topK": 3,
+    })
+    assert q1["telemetry"]["entry_count"] == 2
+    assert q1["hits"][0]["recordId"] == "kb_two"
+    resyncs_after_first = eng2.stats(str(dom))["store_resyncs"]
+    assert resyncs_after_first == 1
+
+    # Repeating the query with the same 64-char TS digest must hit cache (0 additional resyncs).
+    for _ in range(5):
+        q_next = eng2.query({
+            "domain_root": str(dom),
+            "query": "sqlite3 PRAGMA foreign_keys referential constraints",
+            "entriesDigest": ts_digest,
+            "topK": 3,
+        })
+        assert q_next["telemetry"]["entry_count"] == 2
+    assert eng2.stats(str(dom))["store_resyncs"] == resyncs_after_first
+
+
+def test_pinned_banks_survive_ephemeral_burst_and_share_by_digest(tmp_path: Path) -> None:
+    """Ephemeral candidate/RL rollout domains must not evict pinned primary banks and should reuse
+    matching already-loaded lattices read-only via canonical entries_digest."""
+    primary = tmp_path / "domains" / "software-engineering"
+    (primary / ".natlang" / "kb").mkdir(parents=True)
+    entries = [
+        {
+            "recordId": "kb_docker",
+            "scope": "domain:software-engineering",
+            "kind": "repair",
+            "text": "Copy package-lock.json before npm ci in Dockerfile for layer caching.",
+            "taskIds": ["t_dock"],
+            "sourceGroups": ["g_dock"],
+        }
+    ]
+    (primary / ".natlang" / "kb" / "store.json").write_text(
+        json.dumps({"schema": "natlang.project-kb/1", "updatedAt": "2026-12-31T12:00:00Z", "entries": entries}),
+        encoding="utf-8",
+    )
+
+    eng = LatticeKbSidecarEngine(max_banks=4, max_ephemeral_banks=2, torch_threads=1)
+    eng.load({"domain_root": str(primary), "hydrate_store_json": True, "pin": True})
+
+    # 1. Identical ephemeral candidate copies reuse the pinned primary bank read-only (0 new banks!).
+    for i in range(4):
+        cand_ns = f"/tmp/natlang-candidate-domain-test{i}"
+        q = eng.query({
+            "namespace": cand_ns,
+            "query": "Dockerfile npm ci layer caching",
+            "entries": entries,
+            "topK": 2,
+        })
+        assert q["telemetry"]["shared_bank"] is True
+        assert q["hits"][0]["recordId"] == "kb_docker"
+
+    st_shared = eng.stats()
+    assert st_shared["persistent_banks"] == 1
+    assert st_shared["ephemeral_banks"] == 0
+    assert st_shared["shared_bank_hits"] == 4
+
+    # 2. Divergent ephemeral rollouts stay bounded inside max_ephemeral_banks=2 and NEVER evict pinned primary.
+    for i in range(5):
+        roll_ns = f"/tmp/natlang-candidate-domain-unique-{i}"
+        q = eng.query({
+            "namespace": roll_ns,
+            "query": f"unique rollout lesson {i} verification",
+            "entries": [
+                {
+                    "recordId": f"kb_u_{i}",
+                    "scope": "domain:software-engineering",
+                    "kind": "repair",
+                    "text": f"Unique rollout lesson {i} verification protocol for isolated worker.",
+                }
+            ],
+            "topK": 2,
+        })
+        assert q["telemetry"]["shared_bank"] is False
+        assert q["hits"][0]["recordId"] == f"kb_u_{i}"
+
+    st_after = eng.stats()
+    assert st_after["persistent_banks"] == 1
+    assert st_after["ephemeral_banks"] == 2
+    assert eng.stats(str(primary))["loaded"] is True
+    assert eng.stats(str(primary))["pinned"] is True

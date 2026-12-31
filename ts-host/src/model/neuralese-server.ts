@@ -227,8 +227,10 @@ export type NeuraleseServerOptions = Omit<HttpChatOptions, 'stream'> & Pick<Chat
   nativeStateModes?: Record<string, 'same-base-adapter-state'>;
   /** Extra request fields. */
   request?: Json;
-  /** Whether the native server accepts inline `image_url` content parts (default true; server enforces `native-images-unavailable` if no vision bridge is loaded). */
+  /** Whether the native server accepts inline `image_url` content parts (when omitted, honors `/v1/neuralese/info` `native.images` once probed and `NATLANG_INLINE_IMAGES !== '0'`). */
   images?: boolean;
+  /** Fail closed (`x_natlang_require_raw_state_splice: true`) instead of silently falling back to `best-effort-text-retokenization` on foreign native states. Defaults to `NATLANG_NEURALESE_REQUIRE_RAW_SPLICE=1`. */
+  requireRawStateSplice?: boolean;
 };
 
 function malformedNativePartList(value: unknown): boolean {
@@ -449,9 +451,11 @@ function reasonedFields(item: Pick<DecisionRequest, 'reasoning' | 'reasoning_sam
 }
 
 export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
-    ((request: ModelTurnRequest, signal?: AbortSignal, options?: ModelTurnOptions) => Promise<ModelTurn>) & { neuralese: true; images?: true; artifacts: HttpNeuraleseStore; decide: DecisionScorer; neuraleseRuntime: () => Promise<import('../native/neuralese.js').NeuraleseRuntimeOptions> } {
-  const { store, request: extra, onExchange, onTurn, owner, nativeStateModes, images,
+    ((request: ModelTurnRequest, signal?: AbortSignal, options?: ModelTurnOptions) => Promise<ModelTurn>) & { neuralese: true; images?: boolean; artifacts: HttpNeuraleseStore; decide: DecisionScorer; neuraleseRuntime: () => Promise<import('../native/neuralese.js').NeuraleseRuntimeOptions> } {
+  const { store, request: extra, onExchange, onTurn, owner, nativeStateModes, images, requireRawStateSplice,
     ...connection } = options;
+  const enforceRawSplice = requireRawStateSplice ??
+    ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_NEURALESE_REQUIRE_RAW_SPLICE === '1');
   const http = { ...connection, headers: { ...connection.headers,
     ...(connection.apiKey ? { authorization: 'Bearer ' + connection.apiKey } : {}),
     ...(owner === undefined ? {} : { [OWNER_HEADER]: owner }) } };
@@ -459,10 +463,25 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
   const coefficientPolicy=extra?.x_natlang_native_coefficient_policy===undefined?undefined:validateCoefficientRuntime(extra.x_natlang_native_coefficient_policy);
   const uploaded = new Set<string>();
   const nativeUploaded = new Set<string>();
+  let probedImages: boolean | undefined;
+  const updateProbedImages = (payload: Json | null): Json | null => {
+    if (!payload) return null;
+    if (payload['native.images'] === true ||
+        (payload.native as Json | undefined)?.images === true ||
+        (payload.vision_bridge as Json | undefined)?.mmproj_loaded === true ||
+        (Array.isArray(payload.capabilities) && payload.capabilities.includes('native.images'))) {
+      probedImages = true;
+    } else if (payload['native.images'] === false ||
+        (payload.native as Json | undefined)?.images === false ||
+        (payload.vision_bridge as Json | undefined)?.mmproj_loaded === false) {
+      probedImages = false;
+    }
+    return payload;
+  };
   // What the server declares (`/v1/neuralese/info`), read once; a server that does not declare streaming gets whole requests.
   let info: Promise<Json | null> | undefined;
   const serverInfo = (refresh = false) => { if (refresh) info = undefined; return info ??= fetchModel(http.endpoint.replace(/\/$/, '') + '/v1/neuralese/info', { headers: http.headers })
-    .then(async response => response.ok ? await response.json() as Json : null).catch(() => null);
+    .then(async response => response.ok ? updateProbedImages(await response.json() as Json) : null).catch(() => null);
   };
   const whole = httpChatTransport({ ...http, stream: false });
   const streamed = httpChatTransport({ ...http, stream: true });
@@ -598,6 +617,8 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
     const consumptionModes=await nativeStateModesFor(materializeNativeStateSentinels(body.messages) as unknown[],
       undefined, (body.x_natlang_adapters as unknown[] | undefined) ?? []);
     if (consumptionModes) body = { ...body, x_natlang_native_state_modes: consumptionModes };
+    if (enforceRawSplice && body.x_natlang_require_raw_state_splice === undefined)
+      body = { ...body, x_natlang_require_raw_state_splice: true };
     if(coefficientPolicy){body={...body};delete body.x_natlang_native_coefficient_policy;}
     if ((body.x_natlang_adapters as unknown[] | undefined)?.length && (!capabilities || !serves(capabilities, 'native.adapters')))
       throw Object.assign(new Error('neuralese-native-adapters-unavailable: this model server does not apply weight adapters; ' +
@@ -821,8 +842,19 @@ export function neuraleseServerModelTurn(options: NeuraleseServerOptions):
     scopes.set(request, here());
     return coalesced(request, signal);
   }, { scoreMany: coalesced.scoreMany });
-  return Object.assign(driver, { neuralese: true as const, ...(images !== false ? { images: true as const } : {}), artifacts: remote, decide: scoped,
+  const built = Object.assign(driver, { neuralese: true as const, artifacts: remote, decide: scoped,
     contextWindow: async () => { const ctx = (await serverInfo())?.context; return typeof ctx === 'number' ? ctx : undefined; },
     neuraleseRuntime: async () => (await import('./native-state-client.js')).nativeStateRuntimeOptions(
       { endpoint: http.endpoint, headers: http.headers, store: remote }, { write: 'available' }) });
+  const inlineImagesAllowed = () => (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.NATLANG_INLINE_IMAGES !== '0';
+  Object.defineProperty(built, 'images', {
+    get: () => {
+      if (images === false) return false;
+      if (images === true) return true;
+      return inlineImagesAllowed() && probedImages !== false;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  return built as typeof built & { images?: boolean };
 }

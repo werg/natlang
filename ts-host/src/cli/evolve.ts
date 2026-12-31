@@ -25,7 +25,6 @@ import {
   runLivingEvolutionStep,
   salvageRejectedArchitectRuns,
   selectBestCandidateWithCritic,
-  validateDomainTypeScriptSource,
   type DomainTaskSpec,
   type EvolutionSelectionStrategy,
   type QuickSanityCheckContext,
@@ -34,10 +33,16 @@ import { natlangRuntime } from '../configured-runtime.js';
 import { namedModelEnvironment } from '../model/config.js';
 import {
   DEFAULT_MAX_UNUSED_PER_SCOPE,
+  openProjectKb,
   retrieveFromProjectKbEntries,
   syncProjectKbEmbeddings,
   type ProjectKbEntry,
 } from '../memory/project-kb.js';
+import {
+  validatePromotedDomainPackages,
+  validatePromotedDomainTypeScript,
+} from '../evolution/promotion-hygiene.js';
+import { isStrayScratchFilename } from '../evolution/domain-copy.js';
 import {
   mergeArenaLattices,
   type ArenaLatticeMergeReport,
@@ -119,6 +124,38 @@ function resolveExclusions(domainRoot: string, explicitPath?: string): Set<strin
     for (const id of loadExclusionIds(explicitPath)) out.add(id);
   }
   return out;
+}
+
+/** Sync one or more project/package KB roots to the live Differentiable Lattice KB sidecar (`POST /v1/kb/write`). */
+async function syncProjectKbRootsToLattice(
+  roots: readonly string[],
+): Promise<{ syncedRoots: number; writtenEntries: number; skipped: boolean; reason?: string }> {
+  let syncedRoots = 0;
+  let writtenEntries = 0;
+  let lastReason: string | undefined;
+  const seen = new Set<string>();
+  for (const rawRoot of roots) {
+    const absRoot = resolve(rawRoot);
+    if (seen.has(absRoot)) continue;
+    seen.add(absRoot);
+    const kbFile = join(absRoot, '.natlang', 'kb', 'store.json');
+    if (!existsSync(kbFile)) continue;
+    const store = openProjectKb(absRoot);
+    if (store.entries().length === 0) continue;
+    const res = await store.syncToLattice({ persist: true });
+    if (res.skipped) {
+      lastReason = res.reason;
+      continue;
+    }
+    syncedRoots += 1;
+    writtenEntries += res.written;
+  }
+  return {
+    syncedRoots,
+    writtenEntries,
+    skipped: syncedRoots === 0,
+    ...(syncedRoots === 0 && lastReason ? { reason: lastReason } : {}),
+  };
 }
 
 /** Resolve effective `natlang evolve run` concurrency (clamped to 1 whenever architect is enabled to prevent domain mutation races). */
@@ -375,7 +412,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       });
       const kbRoots = [domainRoot, ...discoverDomainPackages(domainRoot).map((p) => p.root)];
       const embeddings = await syncProjectKbEmbeddings(kbRoots);
-      const enrichedReport = { ...report, embeddings };
+      const latticeSync = await syncProjectKbRootsToLattice(kbRoots);
+      const enrichedReport = { ...report, embeddings, latticeSync };
       if (asJson) {
         output(JSON.stringify(enrichedReport, null, 2), false);
         return report.admitted ? 0 : 1;
@@ -398,7 +436,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     });
     const kbRoots = [domainRoot, ...discoverDomainPackages(domainRoot).map((p) => p.root)];
     const embeddings = await syncProjectKbEmbeddings(kbRoots);
-    const fullReport = { ...report, embeddings };
+    const latticeSync = await syncProjectKbRootsToLattice(kbRoots);
+    const fullReport = { ...report, embeddings, latticeSync };
     if (asJson) {
       output(JSON.stringify(fullReport, null, 2), false);
       return 0;
@@ -921,6 +960,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         domain: results[0]?.domain,
       });
     }
+    if (results.length > 0) {
+      const kbRoots = [domainRoot, ...discoverDomainPackages(domainRoot).map((p) => p.root)];
+      await syncProjectKbRootsToLattice(kbRoots);
+    }
 
     const criticalFailures = results.filter((r) => r.criticalFailure).length;
     const summary = {
@@ -1067,6 +1110,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     // so soft prompts, LoRA adapters, compiled decision heads, and HKB overlays evolve as part of the codebase.
     const isAllowedDomainFile = (rel: string): boolean => {
       if (rel.includes('/.natlang/') || rel.startsWith('.natlang/')) return false;
+      const leaf = rel.split('/').pop() ?? '';
+      if (isStrayScratchFilename(leaf)) return false;
       if (rel === 'natlang.json') return true;
       if (rel.startsWith('kernel/') && /\.(?:nl|ts|md|json)$/.test(rel)) return true;
       if (rel.startsWith('packages/') && /\.(?:nl|ts|md|json)$/.test(rel)) return true;
@@ -1115,30 +1160,17 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         const stagedPackages = discoverDomainPackages(stageDir);
         const { pkgExportsById: stagedPkgExports, allDomainExports: stagedAllExports } =
           collectDomainPackageExportSets(stageDir, stagedPackages);
-        // Reject orphan package directories (missing valid natlang.json) and empty stub packages
-        // (0 .ts/.nl modules and <250-char SKILL.md).
-        const stagedPackagesDir = join(stageDir, 'packages');
-        if (existsSync(stagedPackagesDir)) {
-          for (const entry of readdirSync(stagedPackagesDir, { withFileTypes: true })) {
-            if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
-            const pkgDir = join(stagedPackagesDir, entry.name);
-            const manifestPath = join(pkgDir, 'natlang.json');
-            if (!existsSync(manifestPath)) {
-              packageStructureErrors.push(`packages/${entry.name}: orphan package directory missing valid natlang.json manifest`);
-              continue;
-            }
-            const pkgFiles = listRelativeFiles(pkgDir, 200);
-            const moduleCount = pkgFiles.filter(
-              (f) => f.endsWith('.nl') || (f.endsWith('.ts') && !f.endsWith('.d.ts') && !f.endsWith('.d.nl.ts')),
-            ).length;
-            const skillPath = join(pkgDir, 'SKILL.md');
-            const skillLen = existsSync(skillPath) ? readFileSync(skillPath, 'utf8').trim().length : 0;
-            if (moduleCount === 0 && skillLen < 250) {
-              packageStructureErrors.push(
-                `packages/${entry.name}: empty stub package (0 .ts/.nl modules and ${skillLen}-char SKILL.md < 250 chars)`,
-              );
-            }
-          }
+        const { pkgExportsById: targetPkgExports } = collectDomainPackageExportSets(targetRoot);
+        // Reject orphan/empty stub packages, single-puzzle package names, zero-module wrapper
+        // duplicates, scratch/probe files, and copy-pasted duplicate .ts helper modules.
+        const pkgHygiene = validatePromotedDomainPackages({
+          stageDir,
+          targetRoot,
+          changedCodeFiles,
+          existingExportedHelpersByPkg: targetPkgExports,
+        });
+        if (!pkgHygiene.ok) {
+          packageStructureErrors.push(...pkgHygiene.errors);
         }
         for (const rel of changedCodeFiles) {
           if (rel.endsWith('.ts') && !rel.endsWith('.d.ts')) {
@@ -1146,7 +1178,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             const provenSourceGroups = allKbEntriesForProof
               .filter((e) => e.text.includes(stem))
               .flatMap((e) => e.sourceGroups);
-            const v = validateDomainTypeScriptSource(rel, readFileSync(join(stageDir, rel), 'utf8'), {
+            const v = validatePromotedDomainTypeScript(rel, readFileSync(join(stageDir, rel), 'utf8'), {
               provenSourceGroups,
             });
             if (!v.ok) tsHelperErrors.push(v.errors.join(' '));
@@ -1400,6 +1432,27 @@ export async function evolveCommand(argv: string[]): Promise<number> {
 
       const kbRootsToEmbed = [targetRoot, ...targetPackages.map((p) => p.root)];
       embeddings = await syncProjectKbEmbeddings(kbRootsToEmbed);
+
+      // Keep the live Lattice KB sidecar and persisted lattice_state.pt synchronized after
+      // compaction/pruning (or when mergeArenaLattices was skipped, e.g. same-root promote).
+      // Preserve V-cycle merged weights untouched when merge succeeded and compaction removed nothing.
+      const compactionMutated =
+        compacted.droppedDiaries > 0 ||
+        compacted.prunedNegative > 0 ||
+        compacted.prunedStaleUnused > 0 ||
+        compacted.rehomedPhantomScopes > 0 ||
+        compacted.deduped > 0;
+      if (compactionMutated || latticeMerge.skipped) {
+        if (dstMemory.listLessons().length > 0) {
+          await dstMemory.syncToLattice({ persist: true });
+        }
+      }
+      for (const pkgId of Object.keys(packageKbMerged)) {
+        const dstPkgRoot = join(targetRoot, 'packages', pkgId);
+        if (!packageLatticeMerged[pkgId] || packageLatticeMerged[pkgId]?.skipped) {
+          await dstMemory.forSubRoot(dstPkgRoot).syncToLattice({ persist: true });
+        }
+      }
     }
 
     // Promote verified local adaptation artifacts (weights/LoRAs, compiled heads, HKB overlays, capability graph).

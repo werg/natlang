@@ -33,6 +33,7 @@ import argparse
 import contextlib
 import copy
 import glob
+import gzip
 import inspect
 import json
 import math
@@ -56,13 +57,16 @@ from ingest_evolve_tasks import load_held_exclusions  # noqa: E402
 from natlang_neuralese.common.hashing import sha256_file_hex  # noqa: E402
 from natlang_neuralese.common.jsonio import write_json_durable  # noqa: E402
 from tinker_segmented_distill import (  # noqa: E402
+    DEFAULT_CE_FALLBACK_MAX_LOGPROB,
     ScoredThought,
     SegmentedTurn,
+    build_action_ce_specs,
     build_two_pass_masked_arrays,
     extract_segments_from_trajectory,
     filter_and_normalize_thought_group,
     load_visit_ledger,
     ngram_echo_overlap,
+    resolve_sample_max_thought_tokens,
     save_visit_ledger,
     score_sampled_thought,
     segment_key,
@@ -77,6 +81,8 @@ _RUN_SOURCE_RELPATHS: tuple[tuple[str, str], ...] = (
     ('exports/executor_trajectories.jsonl', 'exports_executor_trajectories'),
     ('exports/architect_trajectories.jsonl', 'exports_architect_trajectories'),
     ('converted/opsd_twins.jsonl', 'converted_opsd_twins'),
+    ('recorded-rollouts.jsonl', 'tinker_recorded_rollouts'),
+    ('evolve-opsd-twins.jsonl', 'tinker_opsd_twins'),
 )
 
 
@@ -201,8 +207,25 @@ def _discover_source_files(
     def _collect_run_dir(run_dir: Path) -> None:
         for rel, _kind in _RUN_SOURCE_RELPATHS:
             fp = run_dir / rel
-            if fp.is_file():
-                candidates.append(fp)
+            if fp.parent.is_dir():
+                for part in sorted(fp.parent.glob(f'{fp.stem}.part-*.jsonl.gz')):
+                    if part.is_file():
+                        candidates.append(part)
+            for cand in (fp, Path(f'{fp}.gz')):
+                if cand.is_file():
+                    candidates.append(cand)
+                    break
+
+    def _is_run_leaf(d: Path) -> bool:
+        return (
+            (d / 'converted').is_dir()
+            or (d / 'exports').is_dir()
+            or (d / 'recorded-rollouts.jsonl').is_file()
+            or (d / 'recorded-rollouts.jsonl.gz').is_file()
+            or any(d.glob('recorded-rollouts.part-*.jsonl.gz'))
+            or (d / 'evolve-opsd-twins.jsonl').is_file()
+            or any(d.glob('evolve-opsd-twins.part-*.jsonl.gz'))
+        )
 
     for item in expanded:
         if item.is_file():
@@ -210,12 +233,12 @@ def _discover_source_files(
             continue
         if not item.is_dir():
             continue
-        if (item / 'converted').is_dir() or (item / 'exports').is_dir():
+        if _is_run_leaf(item):
             _collect_run_dir(item)
         else:
             # Bounded 1-level scan of a batch parent directory (never recursive crawl).
             for child in sorted(item.iterdir()):
-                if child.is_dir() and ((child / 'converted').is_dir() or (child / 'exports').is_dir()):
+                if child.is_dir() and _is_run_leaf(child):
                     _collect_run_dir(child)
 
     for raw in in_jsonls:
@@ -418,7 +441,8 @@ def harvest_teacher_segments(
         path_hint = str(path.parent.parent.name if path.parent.name in ('converted', 'exports') else path.parent.name)
         if 'tinker' in path_hint.lower() and 'inkling' not in path_hint.lower():
             path_hint = f'{path_hint} inkling'
-        with path.open('r', encoding='utf-8', newline='\n') as fh:
+        opener = gzip.open if path.suffix.lower() == '.gz' else open
+        with opener(path, 'rt', encoding='utf-8', newline='\n') as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -772,6 +796,7 @@ def sample_thoughts_local(
     temperature: float = 0.7,
     top_p: float = 0.95,
     max_thought_tokens: int = 512,
+    sample_max_thought_tokens: int | None = None,
     require_closed_think: bool = True,
     generator: torch.Generator | None = None,
 ) -> tuple[list[tuple[list[int], list[float], str]], int]:
@@ -781,7 +806,12 @@ def sample_thoughts_local(
     ``(thought_token_ids, old_logprobs, thought_text_without_close_tag)``.
     """
     k = max(1, int(group_size))
-    max_steps = max(1, int(max_thought_tokens))
+    max_steps = max(
+        1,
+        int(sample_max_thought_tokens)
+        if (sample_max_thought_tokens is not None and int(sample_max_thought_tokens) > 0)
+        else int(max_thought_tokens),
+    )
     think_close_id = _resolve_special_token_id(tokenizer, '</think>')
     end_ids = _turn_end_ids(tokenizer)
     if think_close_id is not None:
@@ -1328,11 +1358,14 @@ def run_local_segmented_reasoning_rl(
     temperature: float = 0.7,
     top_p: float = 0.95,
     max_thought_tokens: int = 512,
+    sample_max_thought_tokens: int | None = None,
     max_prompt_tokens: int = 12288,
     lambda_len: float = 0.002,
     lambda_echo: float = 1.5,
     min_action_tokens: int = 8,
     min_spread: float = 0.03,
+    low_spread_ce_fallback: bool = True,
+    ce_fallback_max_logprob: float = DEFAULT_CE_FALLBACK_MAX_LOGPROB,
     clip_eps: float = 0.2,
     kl_beta: float = 0.02,
     action_weight: float = 0.35,
@@ -1436,6 +1469,8 @@ def run_local_segmented_reasoning_rl(
         thought_lens_all: list[int] = []
         echo_all: list[float] = []
 
+        eff_sample_max = resolve_sample_max_thought_tokens(max_thought_tokens, sample_max_thought_tokens)
+        ce_only_kept = 0
         for seg in batch:
             rendered = render_lfm3_segment(seg, tokenizer, max_prompt_tokens=max_prompt_tokens)
             if rendered is None:
@@ -1454,11 +1489,12 @@ def run_local_segmented_reasoning_rl(
                 temperature=temperature,
                 top_p=top_p,
                 max_thought_tokens=max_thought_tokens,
+                sample_max_thought_tokens=eff_sample_max,
                 require_closed_think=require_closed_think,
                 generator=torch_gen,
             )
             unclosed_total += n_unclosed
-            if len(sampled) < 2:
+            if not sampled:
                 skipped_flat_groups += 1
                 continue
 
@@ -1472,7 +1508,7 @@ def run_local_segmented_reasoning_rl(
                 lambda_len=lambda_len,
                 lambda_echo=lambda_echo,
             )
-            if len(scored) < 2:
+            if not scored:
                 skipped_flat_groups += 1
                 continue
 
@@ -1483,6 +1519,32 @@ def run_local_segmented_reasoning_rl(
                 min_spread=min_spread,
             )
             if not kept:
+                best_lp = max(s.mean_action_logprob for s in scored)
+                if (
+                    low_spread_ce_fallback
+                    and seg.include_action_nll
+                    and best_lp < float(ce_fallback_max_logprob)
+                ):
+                    c_specs = build_action_ce_specs(
+                        prompt_ids=prompt_ids,
+                        scored_thoughts=scored,
+                        action_ids=action_ids,
+                        include_action_nll=seg.include_action_nll,
+                        top_k_em=1,
+                        action_nll_weight=action_weight,
+                        is_repair_turn=seg.is_repair_turn,
+                        repair_boost=repair_boost,
+                    )
+                    if c_specs:
+                        ce_only_kept += 1
+                        if seg.is_repair_turn:
+                            repair_kept += 1
+                        rewards_all.extend(s.reward for s in scored)
+                        act_lps_all.extend(s.mean_action_logprob for s in scored)
+                        thought_lens_all.extend(len(s.thought_tokens) for s in scored)
+                        echo_all.extend(s.echo_overlap for s in scored)
+                        all_ce_specs.extend(c_specs)
+                        continue
                 skipped_flat_groups += 1
                 continue
 
@@ -1519,7 +1581,7 @@ def run_local_segmented_reasoning_rl(
             trainable_params,
             all_gspo_specs,
             all_ce_specs,
-            kept_groups=kept_groups,
+            kept_groups=kept_groups + ce_only_kept,
             clip_eps=clip_eps,
             kl_beta=kl_beta,
             ref_bundles=ref_bundles,
@@ -1539,6 +1601,7 @@ def run_local_segmented_reasoning_rl(
             'step': step,
             'batch_segments': len(batch),
             'kept_groups': kept_groups,
+            'ce_only_segments_kept': ce_only_kept,
             'skipped_flat_groups': skipped_flat_groups,
             'skipped_short_action': skipped_short_action,
             'skipped_render': skipped_render,
@@ -1662,7 +1725,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument('--group-size', type=int, default=4, help='On-policy LFM3 <think> samples K per segment (default: 4)')
     p.add_argument('--temperature', type=float, default=0.7, help='Sampling temperature for <think> (default: 0.7)')
     p.add_argument('--top-p', type=float, default=0.95, help='Nucleus top-p for <think> (default: 0.95)')
-    p.add_argument('--max-thought-tokens', type=int, default=512, help='Max <think> tokens per sample (default: 512)')
+    p.add_argument('--max-thought-tokens', type=int, default=512, help='Soft <think> token budget before excess length penalty (default: 512)')
+    p.add_argument('--sample-max-thought-tokens', type=int, default=None, help='Hard <think> generation cap (default: max(1536, 2 * max_thought_tokens))')
+    p.add_argument('--low-spread-ce-fallback', action=argparse.BooleanOptionalAction, default=True,
+                   help='Keep Pass-2 masked Action CE on hard low-spread segments (default: on)')
+    p.add_argument('--ce-fallback-max-logprob', type=float, default=DEFAULT_CE_FALLBACK_MAX_LOGPROB,
+                   help=f'Max mean action logprob to treat a low-spread segment as hard for Pass-2 CE rescue (default: {DEFAULT_CE_FALLBACK_MAX_LOGPROB})')
     p.add_argument('--max-prompt-tokens', type=int, default=12288, help='Max prompt + action tokens (default: 12288)')
     p.add_argument('--lambda-len', type=float, default=0.002, help='Excess thought length penalty coefficient')
     p.add_argument('--lambda-echo', type=float, default=1.5, help='4-gram anti-echo penalty coefficient')
@@ -1827,11 +1895,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         temperature=float(args.temperature),
         top_p=float(args.top_p),
         max_thought_tokens=int(args.max_thought_tokens),
+        sample_max_thought_tokens=args.sample_max_thought_tokens,
         max_prompt_tokens=int(args.max_prompt_tokens),
         lambda_len=float(args.lambda_len),
         lambda_echo=float(args.lambda_echo),
         min_action_tokens=int(args.min_action_tokens),
         min_spread=float(args.min_spread),
+        low_spread_ce_fallback=bool(args.low_spread_ce_fallback),
+        ce_fallback_max_logprob=float(args.ce_fallback_max_logprob),
         clip_eps=float(args.clip_eps),
         kl_beta=float(args.kl_beta),
         action_weight=float(args.action_weight),

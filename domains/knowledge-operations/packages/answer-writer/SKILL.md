@@ -10,14 +10,27 @@ Multi-hop / deep-research answer.json writer.
 - `parseAnswerJson(text)` — parse + validate; returns payload or null.
 - `extractAnswerLetter(answer)` — uppercase A/B/C/D letter or null.
 
+## Crisp helpers (packages/answer-writer/multiHopSynthesis.ts)
+
+- `extractKeywords(question)` — stopword-filtered keyword tokens from a question.
+- `parseDocIndex(text)` — parse docs/index.json into { docId, title, file }[].
+- `scoreDocText(text, keywords)` — count distinct keywords present in a doc.
+- `findRelevantDocs(indexText, docTexts, question, maxResults?)` — rank docs by keyword score; returns [{ docId, title, file, snippet, score }].
+- `buildAnswerJson` / `serializeAnswerJson` / `validateAnswerJson` — same as answerWriterHelpers (re-exported).
+
 ## Callable folder (packages/answer-writer/answerWriter.nl)
 
 - `answerWriter({ briefSummary, question, corpusNotes })` — chain facts across corpus notes, cross-verify, return { answer }.
 
 ## Workflow
 
-1. Read BRIEF.md, question.json, and every relevant chunk/doc file.
-2. Chain the facts across chunks to find the intermediate event that caused the final outcome.
-3. Cross-verify the exact answer across the notes.
+1. Read question.md and docs/index.json.
+2. `findRelevantDocs(indexText, docTexts, question)` to narrow to the 2-3 candidate docs (do NOT read all docs).
+3. Read only the top-ranked docs; chain the hops; cross-verify the answer against the source doc.
 4. Write the exact answer to answer.json via `serializeAnswerJson` — no extra fields, no prose, no markdown fences.
 5. Never re-read or loop on answer.json after writing; writing it is the final step.
+
+## Graduated Experience
+
+<!-- kb:kb_c851fb3ece7c -->
+- **[pkg:answer-writer | lift=0.31]** HotpotQA comparison: answer must be the EXACT shared profession/role wording from the source docs, not a paraphrase. For 'X and Y were both what?', read both docs, find the one role both list verbatim, and copy it exactly (e.g. 'critic' not 'critics'). Cite only the 2 docs that state that shared role.
