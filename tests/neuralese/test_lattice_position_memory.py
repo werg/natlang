@@ -811,7 +811,7 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@35cf6a7b4bcd813a016bed6c256a4af4d6e6d7cc"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@fb13fc547f9431d13615bb43c14ab84de1c42e87"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",
@@ -1929,6 +1929,345 @@ def test_decode_hot_path_has_zero_tensor_item_syncs(tmp_path: Path, monkeypatch:
         assert health["position_memory_queries"] == 1
         assert health["position_memory_tokens"] == 1
         assert health["lattice_memory"]["total_queries"] >= 1
+
+        # Also verify FULL native_step and native_step_batch decode steps trigger ZERO .item() syncs!
+        engine.attach_position_memory(pm)
+        # Ensure non-zero FFN HyperLoRA gate so PositionMemoryFFNHyperLoRA doesn't hit its gate==0 early-return check.
+        with torch.no_grad():
+            reader.ffn_hyperlora.ffn_gate_up.fill_(0.1)
+            reader.ffn_hyperlora.ffn_gate_down.fill_(0.1)
+        prefill = native_step(engine.shared_model, torch.tensor([[1, 4, 5]], dtype=torch.long))
+        sync_calls.clear()
+        with torch.inference_mode():
+            monkeypatch.setattr(torch.Tensor, "item", _forbid_item)
+            step_out = native_step(engine.shared_model, torch.tensor([[6]], dtype=torch.long), prefill["cache"])
+            batch_out = native_step_batch(
+                engine.shared_model,
+                torch.tensor([[6], [7]], dtype=torch.long),
+                [prefill["cache"], prefill["cache"]],
+            )
+        monkeypatch.undo()
+        assert sync_calls == [], f"Unexpected Tensor.item() syncs in native_step/native_step_batch: {sync_calls}"
+        # Lazy hit counts still compare and convert to exact ints on demand!
+        assert int(step_out["position_memory_hits"]) >= 0
+        assert int(batch_out[0]["position_memory_hits"]) >= 0
+        assert int(batch_out[1]["position_memory_hits"]) >= 0
     finally:
         monkeypatch.undo()
+        engine.attach_position_memory(None)
         pm.close()
+
+
+def test_train_lattice_position_memory_bf16_int4_q4_mmap_and_fwem_handoff(tmp_path: Path) -> None:
+    """Adversarial mixed-dtype (bfloat16 backbone + fp32 4-channel modules) + int4 + Q=4 + mmap
+    + multi-scope Phase 2B + source_writer online ingestion + Phase A2 train_fwem_memory_token_reader
+    handoff WITHOUT any knowledge-best.sqlite file!"""
+    import json
+    import train_fwem_memory_token_reader as mtr_train
+    import train_lattice_position_memory
+
+    engine = _build_tiny_lfm2(tmp_path)
+    ckpt_path = tmp_path / "native.pt"
+    assert ckpt_path.is_file()
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    out_dir = tmp_path / "trained_posmem_bf16"
+    mmap_dir = tmp_path / "lattice_mmap"
+
+    def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    vocab_words = [
+        tok for tok, tid in sorted(engine.tokenizer.get_vocab().items(), key=lambda kv: kv[1])
+        if tid >= 4 and tok.isascii() and tok.strip() and not tok.startswith("<")
+    ]
+    alpha_text = " ".join(vocab_words[:12]) if len(vocab_words) >= 12 else "alpha rule check one two three four five six"
+    beta_text = " ".join(vocab_words[12:24]) if len(vocab_words) >= 24 else "beta rule check nine ten eleven twelve thirteen"
+
+    _write_jsonl(
+        data_dir / "sources.jsonl",
+        [
+            {
+                "scope": "pkg:alpha",
+                "messages": [
+                    {"role": "user", "content": alpha_text},
+                    {"role": "assistant", "content": alpha_text},
+                ],
+            },
+            {
+                "scope": "pkg:beta",
+                "messages": [
+                    {"role": "user", "content": beta_text},
+                    {"role": "assistant", "content": beta_text},
+                ],
+            },
+        ],
+    )
+    _write_jsonl(
+        data_dir / "consumers.jsonl",
+        [
+            {
+                "scope": "pkg:alpha",
+                "messages": [
+                    {"role": "user", "content": alpha_text},
+                    {"role": "assistant", "content": alpha_text},
+                ],
+            },
+            {
+                "scope": "pkg:beta",
+                "messages": [
+                    {"role": "user", "content": beta_text},
+                    {"role": "assistant", "content": beta_text},
+                ],
+            },
+        ],
+    )
+    _write_jsonl(
+        data_dir / "held.jsonl",
+        [
+            {
+                "scope": "pkg:alpha",
+                "messages": [
+                    {"role": "user", "content": alpha_text},
+                    {"role": "assistant", "content": beta_text},
+                ],
+            },
+        ],
+    )
+
+    rc = train_lattice_position_memory.main(
+        [
+            "--checkpoint",
+            str(ckpt_path),
+            "--sources",
+            str(data_dir / "sources.jsonl"),
+            "--consumers",
+            str(data_dir / "consumers.jsonl"),
+            "--held",
+            str(data_dir / "held.jsonl"),
+            "--output",
+            str(out_dir),
+            "--key-dim",
+            "16",
+            "--value-dim",
+            "12",
+            "--simplex-dim",
+            "8",
+            "--depths",
+            "2,3,4",
+            "--num-paths",
+            "4",
+            "--step-top-k",
+            "2",
+            "--num-queries",
+            "4",
+            "--router-hidden-dim",
+            "48",
+            "--router-num-layers",
+            "2",
+            "--lattice-dtype",
+            "int4",
+            "--offload-min-depth",
+            "4",
+            "--mmap-dir",
+            str(mmap_dir),
+            "--ffn-lora-rank",
+            "8",
+            "--kv-prefix-tokens",
+            "2",
+            "--stage1-steps",
+            "2",
+            "--stage2-steps",
+            "2",
+            "--warmup-fixed-reads",
+            "1",
+            "--seesaw-steps",
+            "2",
+            "--writer-catchup-steps",
+            "4",
+            "--rollback-tol",
+            "10.0",
+            "--cycles",
+            "1",
+            "--stride",
+            "2",
+            "--max-tokens",
+            "32",
+            "--device",
+            "cpu",
+            "--model-dtype",
+            "bfloat16",
+            "--seed",
+            "4611",
+        ]
+    )
+    assert rc == 0
+    # Temp regen mmap subdir must be cleaned up.
+    assert not list(mmap_dir.glob("_regen_cycle_*"))
+    # Ensure NO sqlite file exists anywhere in out_dir.
+    assert not list(out_dir.glob("*.sqlite"))
+
+    # Verify save/load with mmap + int4 + num_queries=4 + _scope_banks does NOT double offloaded masses!
+    lkb_reloaded_1 = LatticePositionKB.load(out_dir / "lattice_kb.pt", device="cpu")
+    mass_before = float(lkb_reloaded_1.bank._mmap_tables[2].mass.sum())
+    lkb_reloaded_2 = LatticePositionKB.load(out_dir / "lattice_kb.pt", device="cpu")
+    mass_after = float(lkb_reloaded_2.bank._mmap_tables[2].mass.sum())
+    assert mass_before > 0.0
+    assert abs(mass_after - mass_before) <= 1e-4, f"mmap reload doubled mass: {mass_before} -> {mass_after}"
+
+    # Verify read_multi_query handles bfloat16 queries directly without dtype mismatch!
+    q_bf16 = F.normalize(torch.randn(2, 16, dtype=torch.bfloat16), dim=-1)
+    ro_bf16 = lkb_reloaded_2.read_multi_query(q_bf16)
+    assert ro_bf16.values.shape == (2, 12) and torch.isfinite(ro_bf16.values).all()
+    slots_bf16, _ = ro_bf16.rich_slots()
+    assert slots_bf16.shape == (2, 4 * (3 + 4), 12)
+
+    # Verify delete()/unlearn() works cleanly on int4 + mmap + _scope_banks + num_queries=4!
+    orig_n = lkb_reloaded_2.num_records
+    assert orig_n > 0
+    removed = lkb_reloaded_2.unlearn(scope="pkg:beta")
+    assert removed > 0 and lkb_reloaded_2.num_records == orig_n - removed
+    assert "pkg:beta" not in lkb_reloaded_2.scopes
+
+    # Reload via PositionMemoryRuntime.from_directory and verify source_writer online ingestion!
+    pm = PositionMemoryRuntime.from_directory(out_dir, engine.shared_model, device="cpu")
+    try:
+        assert pm.source_writer_active is True
+        assert pm.health_payload()["source_writer_active"] is True
+        n_ingested = pm.ingest_source_hiddens({"pkg:gamma": torch.randn(4, 32, dtype=torch.bfloat16)})
+        assert n_ingested == 4
+        assert "pkg:gamma" in pm.loaded_scopes
+    finally:
+        pm.close()
+
+    # Chain Phase A2: train_fwem_memory_token_reader.py directly on Lattice-only posmem dir (no SQLite!).
+    rc_mtr = mtr_train.main(
+        [
+            "--posmem-dir",
+            str(out_dir),
+            "--checkpoint",
+            str(ckpt_path),
+            "--consumers",
+            str(data_dir / "consumers.jsonl"),
+            "--held",
+            str(data_dir / "held.jsonl"),
+            "--steps",
+            "4",
+            "--warmup-fixed-reads",
+            "2",
+            "--max-tokens",
+            "32",
+            "--device",
+            "cpu",
+            "--seed",
+            "4611",
+        ]
+    )
+    assert rc_mtr == 0
+    assert (out_dir / "memory-token-reader.pt").is_file()
+    assert (out_dir / "memory_token_reader_eval.json").is_file()
+
+    pm_with_mtr = PositionMemoryRuntime.from_directory(out_dir, engine.shared_model, device="cpu")
+    try:
+        assert pm_with_mtr.memory_token_reader_active is True
+        assert pm_with_mtr.lattice_active is True
+        assert pm_with_mtr.kv_editor_active is True
+        assert pm_with_mtr.control_projector_active is True
+        assert pm_with_mtr.source_writer_active is True
+    finally:
+        pm_with_mtr.close()
+
+
+def test_end_to_end_cli_handoff_gx10_seesaw_lattice_fwem(tmp_path: Path) -> None:
+    """Verify every flag handed off from run_gx10_externalization_pipeline -> evolve_seesaw_driver
+    -> train_lattice_position_memory & train_fwem_memory_token_reader parses cleanly with zero unknown args."""
+    import evolve_seesaw_driver
+    import run_gx10_externalization_pipeline as gx10
+    import train_fwem_memory_token_reader as mtr_train
+    import train_lattice_position_memory as lat_train
+
+    ckpt = tmp_path / "checkpoint.pt"
+    ckpt.write_bytes(b"stub")
+    base = tmp_path / "lfm_base"
+    base.mkdir()
+    hkb_root = tmp_path / "hindsight-kb"
+    hkb_root.mkdir()
+    domains_root = tmp_path / "domains"
+    dom_se = domains_root / "software-engineering"
+    (dom_se / ".natlang" / "kb").mkdir(parents=True)
+    suite_dir = tmp_path / "suite"
+    suite_dir.mkdir()
+    data_nvme = tmp_path / "nvme"
+    data_nvme.mkdir()
+
+    gx10_args = gx10.build_parser().parse_args(
+        [
+            "--run-id",
+            "audit-cli-check",
+            "--stages",
+            "B",
+            "--data-nvme",
+            str(data_nvme),
+            "--hindsight-kb-root",
+            str(hkb_root),
+            "--domains-root",
+            str(domains_root),
+            "--primary-domain",
+            str(dom_se),
+            "--checkpoint",
+            str(ckpt),
+            "--checkpoint-sha256",
+            "a" * 64,
+            "--base",
+            str(base),
+            "--suite-dir",
+            str(suite_dir),
+            "--dry-run",
+        ]
+    )
+    plan = gx10.build_pipeline_plan(gx10_args)
+    stage_b = next(s for s in plan["stages"] if s["stage"].startswith("B_"))
+    wrapped_cmd = stage_b["cmd"]
+    sep_idx = wrapped_cmd.index("--")
+    stage_b_inner = wrapped_cmd[sep_idx + 1 :]
+    script_idx = next(i for i, tok in enumerate(stage_b_inner) if tok.endswith("evolve_seesaw_driver.py"))
+    parsed_seesaw = evolve_seesaw_driver.build_parser().parse_args(stage_b_inner[script_idx + 1 :])
+
+    data_dir = tmp_path / "seesaw_data"
+    data_dir.mkdir()
+    posmem_cmd = evolve_seesaw_driver.build_posmem_seesaw_command(
+        checkpoint=ckpt,
+        data_dir=data_dir,
+        output_dir=tmp_path / "posmem_out",
+        lfm_base=base,
+        top_k=parsed_seesaw.top_k,
+        neg_margin=parsed_seesaw.neg_margin,
+        swapped_control_prob=parsed_seesaw.swapped_control_prob,
+        seesaw_steps=parsed_seesaw.seesaw_steps,
+        cycles=parsed_seesaw.cycles,
+        ffn_lora_rank=parsed_seesaw.ffn_lora_rank,
+        kv_prefix_tokens=parsed_seesaw.kv_prefix_tokens,
+        num_queries=parsed_seesaw.num_queries,
+        freeze_backbone_mlp=parsed_seesaw.freeze_backbone_mlp,
+        warmup_fixed_reads=parsed_seesaw.warmup_fixed_reads,
+        match_embed_rms=parsed_seesaw.match_embed_rms,
+    )
+    lat_idx = next(i for i, tok in enumerate(posmem_cmd) if tok.endswith("train_lattice_position_memory.py"))
+    parsed_lat = lat_train.build_parser().parse_args(posmem_cmd[lat_idx + 1 :])
+    assert parsed_lat.num_queries == 4
+    assert parsed_lat.kv_prefix_tokens == 4
+    assert parsed_lat.ffn_lora_rank == 32
+
+    mtr_cmd = evolve_seesaw_driver.build_fwem_memory_token_reader_command(
+        posmem_dir=tmp_path / "posmem_out",
+        checkpoint=ckpt,
+        data_dir=data_dir,
+        lfm_base=base,
+        steps=parsed_seesaw.mtr_steps,
+        warmup_fixed_reads=parsed_seesaw.mtr_warmup_fixed_reads,
+    )
+    mtr_idx = next(i for i, tok in enumerate(mtr_cmd) if tok.endswith("train_fwem_memory_token_reader.py"))
+    parsed_mtr = mtr_train.build_parser().parse_args(mtr_cmd[mtr_idx + 1 :])
+    assert parsed_mtr.steps == parsed_seesaw.mtr_steps
+    assert parsed_mtr.warmup_fixed_reads == parsed_seesaw.mtr_warmup_fixed_reads

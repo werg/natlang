@@ -676,32 +676,47 @@ def _extract_bank_sparse(
 def _apply_bank_sparse(
     target: DifferentiableLatticeMemory, delta: SparseDeltaLattice, *, scale: float = 1.0
 ) -> DifferentiableLatticeMemory:
-    """Safe sparse delta application supporting ``int4`` and mmap-offloaded levels."""
-    has_offload = any(target.is_level_offloaded(i) for i in range(target.num_levels))
-    if not has_offload:
-        return apply_core_sparse_delta(target, delta, scale=scale)
+    """O(active_slots) sparse delta application supporting fp32/bf16/fp16/int8/int4 and mmap-offloaded levels."""
+    from lattice_memory.core import _quantize_int8_rows
+
     dev = target.level_logits.device
-    new_masses: list[torch.Tensor | None] = []
-    new_vals: list[torch.Tensor | None] = []
+    v_dim = target.config.value_dim
+    scale_f = float(scale)
     for lvl, sp in enumerate(delta.levels):
-        if target.is_level_offloaded(lvl):
-            if sp.indices.numel() > 0:
-                idx = sp.indices.to(dev)
-                dm = sp.masses.to(dev).float() * float(scale)
-                dv = sp.dequantized_val_sums(torch.float32).to(dev) * float(scale)
-                target._mmap_tables[lvl].scatter_update(idx, dm, dv, decay=1.0)
-            new_masses.append(None)
-            new_vals.append(None)
+        if sp.indices.numel() == 0:
             continue
-        m = target.mass_table(lvl).float().clone()
-        v = target.val_sum_fp32(lvl).clone()
-        if sp.indices.numel() > 0:
-            idx = sp.indices.to(dev)
-            m[idx] = (m[idx] + sp.masses.to(dev).float() * float(scale)).clamp(min=0.0)
-            v[idx] = v[idx] + sp.dequantized_val_sums(torch.float32).to(dev) * float(scale)
-        new_masses.append(m)
-        new_vals.append(v)
-    target.load_memory_state(LatticeMemoryState(masses=tuple(new_masses), val_sums=tuple(new_vals)))
+        idx = sp.indices.to(dev)
+        dm = sp.masses.to(dev).float() * scale_f
+        dv = sp.dequantized_val_sums(torch.float32).to(dev) * scale_f
+        if target.is_level_offloaded(lvl):
+            target._mmap_tables[lvl].scatter_update(idx, dm, dv, decay=1.0)
+            continue
+        m_tbl = target.mass_table(lvl)
+        v_tbl = target.val_sum_table(lvl)
+        sc_tbl = target.val_scale_table(lvl)
+        old_m = m_tbl[idx].float()
+        raw_v = v_tbl[idx]
+        if target.config.is_int4 and sc_tbl is not None:
+            old_v = dequantize_int4_rows(raw_v, sc_tbl[idx], v_dim)
+        elif target.config.is_int8 and sc_tbl is not None:
+            old_v = raw_v.float() * sc_tbl[idx].float().unsqueeze(-1)
+        else:
+            old_v = raw_v.float()
+        new_m = (old_m + dm).clamp(min=0.0)
+        new_v = old_v + dv
+        m_tbl[idx] = new_m
+        if target.config.is_int4:
+            q, sc = quantize_int4_rows(new_v)
+            v_tbl[idx] = q
+            assert sc_tbl is not None
+            sc_tbl[idx] = sc
+        elif target.config.is_int8:
+            q, sc = _quantize_int8_rows(new_v)
+            v_tbl[idx] = q
+            assert sc_tbl is not None
+            sc_tbl[idx] = sc
+        else:
+            v_tbl[idx] = new_v.to(target.storage_dtype)
     return target
 
 
@@ -1234,7 +1249,7 @@ class LatticePositionKB(nn.Module):
                     if sc in self._scope_banks and not clear_first:
                         sb = self._scope_banks[sc]
                     else:
-                        sb = self._new_scoped_bank()
+                        sb = self._new_scoped_bank(scope_tag=sc)
                         self._scope_banks[sc] = sb
                     sb.write_two_pass(sc_list, coarse_levels=coarse_levels, clear_first=clear_first)
 
@@ -1371,7 +1386,11 @@ class LatticePositionKB(nn.Module):
         """Vectorized Q-way multi-query lookup yielding ``Q * (L + P)`` rich slots when ``num_queries > 1``."""
         if self.query_projector is None:
             return self.read(query, scope=scope, record_telemetry=record_telemetry, sparse_leaves=sparse_leaves)
-        multi_q = self.query_projector(query)  # (..., Q, key_dim)
+        proj_w = self.query_projector.proj.weight
+        q_in = query.to(device=proj_w.device, dtype=proj_w.dtype)
+        multi_q = self.query_projector(q_in)  # (..., Q, key_dim)
+        if query.is_floating_point() and multi_q.dtype != query.dtype:
+            multi_q = multi_q.to(dtype=query.dtype)
         ro_q = self.read(multi_q, scope=scope, record_telemetry=record_telemetry, sparse_leaves=sparse_leaves)
         return _collapse_multi_query_readout(ro_q, multi_q)
 
@@ -1599,13 +1618,16 @@ class LatticePositionKB(nn.Module):
             with torch.no_grad():
                 kb.bank.level_logits.copy_(payload["level_logits"].to(kb.device))
         if "bank_sparse" in payload:
+            kb.bank.clear()
             sp = SparseDeltaLattice.from_payload(payload["bank_sparse"], device=kb.device)
             _apply_bank_sparse(kb.bank, sp, scale=1.0)
         elif "levels" in payload:
+            kb.bank.clear()
             sp = SparseDeltaLattice.from_payload(dict(payload), device=kb.device)
             _apply_bank_sparse(kb.bank, sp, scale=1.0)
         for sc, sp_dict in (payload.get("scope_banks_sparse") or {}).items():
             sb = kb._new_scoped_bank(scope_tag=str(sc))
+            sb.clear()
             _apply_bank_sparse(sb, SparseDeltaLattice.from_payload(sp_dict, device=kb.device), scale=1.0)
             kb._scope_banks[str(sc)] = sb
         rl = payload.get("raw_log")
@@ -1778,7 +1800,11 @@ class LayeredLatticePositionKB(nn.Module):
         qp = self.base_kb.query_projector
         if qp is None:
             return self.read(query, scope=scope, record_telemetry=record_telemetry)
-        multi_q = qp(query)
+        proj_w = qp.proj.weight
+        q_in = query.to(device=proj_w.device, dtype=proj_w.dtype)
+        multi_q = qp(q_in)
+        if query.is_floating_point() and multi_q.dtype != query.dtype:
+            multi_q = multi_q.to(dtype=query.dtype)
         ro_q = self.read(multi_q, scope=scope, record_telemetry=record_telemetry)
         return _collapse_multi_query_readout(ro_q, multi_q)
 
@@ -1941,10 +1967,12 @@ def promote_delta(
     out = base_kb.clone_detached()
     if isinstance(delta, SparseLatticeDelta):
         delta_mem = delta.to_memory(out.bank)
-        promote_delta_into(out.bank, delta_mem, weight=weight)
+        merged = merge_memories(out.bank, delta_mem, weight_a=1.0, weight_b=weight)
+        out.bank.load_memory_state(merged.current_state())
         extra_scopes = [s for s in delta.scopes if s != "*"]
     else:
-        promote_delta_into(out.bank, delta.bank, weight=weight)
+        merged = merge_memories(out.bank, delta.bank, weight_a=1.0, weight_b=weight)
+        out.bank.load_memory_state(merged.current_state())
         extra_scopes = list(delta.scopes)
     out.scopes = tuple(dict.fromkeys([*out.scopes, *extra_scopes]))
     out.scope_to_id = {s: i for i, s in enumerate(out.scopes)}

@@ -239,9 +239,30 @@ class Sequence:
     has_vision_embeddings: bool = False
     # Live Position-Memory retrieval telemetry accumulated across prefill and decode steps of this call.
     position_memory_hits: int = 0
+    position_memory_hits_tensor: object = None
     position_memory_tokens: int = 0
     position_memory_token_reads: int = 0
     memory_read_session: object = None
+
+    def accumulate_position_memory(self, output: dict) -> None:
+        hit_t = output.get("position_memory_hits_tensor")
+        if hit_t is not None:
+            if self.position_memory_hits_tensor is None:
+                self.position_memory_hits_tensor = hit_t.detach().reshape(())
+            elif self.position_memory_hits_tensor.device == hit_t.device:
+                self.position_memory_hits_tensor = self.position_memory_hits_tensor + hit_t.detach().reshape(())
+            else:
+                self.position_memory_hits += int(self.position_memory_hits_tensor.item())
+                self.position_memory_hits_tensor = hit_t.detach().reshape(())
+        elif "position_memory_hits" in output:
+            self.position_memory_hits += int(output.get("position_memory_hits", 0))
+        self.position_memory_tokens += int(output.get("position_memory_tokens", 0))
+
+    def resolved_position_memory_hits(self) -> int:
+        if self.position_memory_hits_tensor is not None:
+            self.position_memory_hits += int(self.position_memory_hits_tensor.item())
+            self.position_memory_hits_tensor = None
+        return int(self.position_memory_hits)
 
 
 def select_search_start(reply_ids, think_close) -> int:
@@ -967,12 +988,17 @@ class Engine:
         if cache is None and self.prefix_cache is not None and not torch.is_grad_enabled() and not live_adapter_leaves():
             return self._native_prefix_prefill(ids)
         pm_hits = 0
+        pm_hits_tensor = None
         pm_tokens = 0
         for start in range(0, len(ids), self.prefill_tokens):
             chunk = ids[start:start+self.prefill_tokens]
             output = self._native_forward(chunk, cache)
             self._native_prefill_tokens += len(chunk)
-            pm_hits += int(output.get('position_memory_hits', 0))
+            hit_t = output.get('position_memory_hits_tensor')
+            if hit_t is not None:
+                pm_hits_tensor = hit_t if pm_hits_tensor is None else (pm_hits_tensor + hit_t)
+            else:
+                pm_hits += int(output.get('position_memory_hits', 0))
             pm_tokens += int(output.get('position_memory_tokens', 0))
             cache = output['cache']
             if start + self.prefill_tokens < len(ids):
@@ -980,7 +1006,14 @@ class Engine:
                 # while allocating the next chunk's layer workspace.
                 del output
         if getattr(self, 'position_memory', None) is not None:
-            output['position_memory_hits'] = pm_hits
+            if pm_hits_tensor is not None:
+                from ..model.shared_state import _LazyHitCount
+                if pm_hits:
+                    pm_hits_tensor = pm_hits_tensor + pm_hits
+                output['position_memory_hits'] = _LazyHitCount(pm_hits_tensor)
+                output['position_memory_hits_tensor'] = pm_hits_tensor
+            else:
+                output['position_memory_hits'] = pm_hits
             output['position_memory_tokens'] = pm_tokens
         return output
 
@@ -1041,6 +1074,7 @@ class Engine:
         digests = prefix.digests(cache_key, ids)
         start, cache, output = 0, None, None
         pm_hits = 0
+        pm_hits_tensor = None
         pm_tokens = 0
         hit = prefix.lookup(digests)
         if hit is not None:
@@ -1050,12 +1084,23 @@ class Engine:
             end = min(begin + prefix.block, len(ids))
             output = self._native_forward(ids[begin:end], cache)
             self._native_prefill_tokens += end - begin
-            pm_hits += int(output.get('position_memory_hits', 0))
+            hit_t = output.get('position_memory_hits_tensor')
+            if hit_t is not None:
+                pm_hits_tensor = hit_t if pm_hits_tensor is None else (pm_hits_tensor + hit_t)
+            else:
+                pm_hits += int(output.get('position_memory_hits', 0))
             pm_tokens += int(output.get('position_memory_tokens', 0))
             cache = output['cache']
             prefix.store(digests[end], cache, output['h_final'][:, -1:])
         if getattr(self, 'position_memory', None) is not None and output is not None:
-            output['position_memory_hits'] = pm_hits
+            if pm_hits_tensor is not None:
+                from ..model.shared_state import _LazyHitCount
+                if pm_hits:
+                    pm_hits_tensor = pm_hits_tensor + pm_hits
+                output['position_memory_hits'] = _LazyHitCount(pm_hits_tensor)
+                output['position_memory_hits_tensor'] = pm_hits_tensor
+            else:
+                output['position_memory_hits'] = pm_hits
             output['position_memory_tokens'] = pm_tokens
         return output
 
@@ -1635,8 +1680,7 @@ class Engine:
                         output = self._native_prefill_forward(value, seq.cache)
                         seq.cache = output["cache"]
                         seq.logits = self._native_logits(output["h_final"])
-                        seq.position_memory_hits += int(output.get("position_memory_hits", 0))
-                        seq.position_memory_tokens += int(output.get("position_memory_tokens", 0))
+                        seq.accumulate_position_memory(output)
                         self._native_apply_memory_token_reads(seq, output, token_id=value[-1] if value else None)
                 elif kind in ("native_state","native_state_constant"):
                     begin = len(seq.native_rl_prompt)
@@ -2523,8 +2567,7 @@ class Engine:
                     return
                 output = yield ([token], seq.cache, False)
                 seq.cache, seq.logits = output['cache'], self._native_step_logits(output)
-                seq.position_memory_hits += int(output.get('position_memory_hits', 0))
-                seq.position_memory_tokens += int(output.get('position_memory_tokens', 0))
+                seq.accumulate_position_memory(output)
                 seq.generated_positions += 1
                 self._native_decoded_tokens += 1
                 self._native_record_input(seq, token,
@@ -2592,8 +2635,7 @@ class Engine:
                 seq.native_write_close_sample = sample_index
                 output = yield ([token], seq.cache, False)
                 seq.cache, seq.logits = output["cache"], self._native_step_logits(output)
-                seq.position_memory_hits += int(output.get("position_memory_hits", 0))
-                seq.position_memory_tokens += int(output.get("position_memory_tokens", 0))
+                seq.accumulate_position_memory(output)
                 seq.generated_positions += 1
                 self._native_decoded_tokens += 1
                 self._native_record_input(seq, token, producing=False, sample_index=sample_index)
@@ -2605,8 +2647,7 @@ class Engine:
                 seq.native_write_open_sample = sample_index
             output = yield from self._native_feed(seq, token, producing, pending)
             seq.cache, seq.logits = output["cache"], self._native_step_logits(output)
-            seq.position_memory_hits += int(output.get("position_memory_hits", 0))
-            seq.position_memory_tokens += int(output.get("position_memory_tokens", 0))
+            seq.accumulate_position_memory(output)
             if not producing:
                 self._native_apply_memory_token_reads(seq, output, token_id=token)
             seq.generated_positions += 1
@@ -2817,7 +2858,7 @@ class Engine:
         if getattr(self, 'position_memory', None) is not None:
             response['x_natlang_position_memory'] = {
                 'position_memory_active': True,
-                'position_memory_hits': int(seq.position_memory_hits),
+                'position_memory_hits': seq.resolved_position_memory_hits(),
                 'position_memory_tokens': int(seq.position_memory_tokens),
                 'memory_token_reads': int(seq.position_memory_token_reads),
                 'ffn_lora_active': bool(self.position_memory.ffn_lora_active),
@@ -2835,7 +2876,7 @@ class Engine:
             response['x_natlang_position_memory'] = {
                 'position_memory_active': True,
                 'backend': 'sglang',
-                'position_memory_hits': int(seq.position_memory_hits),
+                'position_memory_hits': seq.resolved_position_memory_hits(),
                 'position_memory_tokens': int(seq.position_memory_tokens),
                 'memory_token_reads': int(seq.position_memory_token_reads),
                 'ffn_lora_active': bool(sgl_info.get('ffn_lora_active', False)),

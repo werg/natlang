@@ -265,3 +265,27 @@ def test_sglang_position_memory_health_merges_live_sglang_and_native_counters(mo
     assert health["ffn_lora_active"] is True
     assert health["ffn_lora_norm"] == 0.123
     assert health["kb_records"] == 512
+
+
+def test_sglang_routes_to_native_when_deferred_posmem_dir_has_kv_editor_or_control_projector(tmp_path: Path) -> None:
+    """When _position_memory_loader defers front loading on SGLang, on-disk kv_editor.pt /
+    control_projector.pt MUST still trigger native fallback if SGLang does not advertise them."""
+    pm_dir = tmp_path / "posmem_v46"
+    pm_dir.mkdir()
+    (pm_dir / "kv_editor.pt").write_bytes(b"stub")
+    (pm_dir / "control_projector.pt").write_bytes(b"stub")
+
+    eng = object.__new__(SglangEngine)
+    eng.sglang_url = ""
+    eng.sglang_position_memory_supported = True
+    eng.sglang_position_memory_active = True
+    eng.sglang_position_memory_dir = str(pm_dir)
+    eng.sglang_position_memory_info = {"kv_editor_active": False, "control_projector_active": False}
+    eng.position_memory = None
+    eng._position_memory_loader = {"dir": str(pm_dir)}
+
+    assert eng._sglang_serves_position_memory() is False
+
+    # Once SGLang advertises both Channels 2 & 4, it serves directly on SGLang!
+    eng.sglang_position_memory_info = {"kv_editor_active": True, "control_projector_active": True}
+    assert eng._sglang_serves_position_memory() is True

@@ -58,9 +58,9 @@ from lattice_memory import (
     merge_memories,
 )
 from lattice_memory.compression import SparseLevelData
-from lattice_memory.core import dequantize_int4_rows
+from lattice_memory.core import _quantize_int8_rows, dequantize_int4_rows, quantize_int4_rows
 
-SIDECAR_VERSION = "4.2.0"
+SIDECAR_VERSION = "4.6.2"
 LATTICE_STATE_SCHEMA = "natlang.lattice-kb-state/4.2"
 LATTICE_STATE_RELATIVE_PATH = Path(".natlang") / "kb" / "lattice_state.pt"
 STORE_JSON_RELATIVE_PATH = Path(".natlang") / "kb" / "store.json"
@@ -187,6 +187,49 @@ def _lookup_sorted_sparse(
 
 
 @torch.no_grad()
+def _apply_sparse_rows_inplace(
+    target: DifferentiableLatticeMemory, delta: SparseDeltaLattice, *, scale: float = 1.0
+) -> DifferentiableLatticeMemory:
+    """Apply ``SparseDeltaLattice`` strictly on active rows in-place (O(active_slots), <5 MB RAM)."""
+    dev = target.level_logits.device
+    v_dim = int(target.config.value_dim)
+    scale_f = float(scale)
+    for lvl, sp in enumerate(delta.levels):
+        if sp.indices.numel() == 0:
+            continue
+        idx = sp.indices.to(dev)
+        dm = sp.masses.to(dev).float() * scale_f
+        dv = sp.dequantized_val_sums(torch.float32).to(dev) * scale_f
+        m_tbl = target.mass_table(lvl)
+        v_tbl = target.val_sum_table(lvl)
+        sc_tbl = target.val_scale_table(lvl)
+        old_m = m_tbl[idx].float()
+        raw_v = v_tbl[idx]
+        if target.config.is_int4 and sc_tbl is not None:
+            old_v = dequantize_int4_rows(raw_v, sc_tbl[idx], v_dim)
+        elif target.config.is_int8 and sc_tbl is not None:
+            old_v = raw_v.float() * sc_tbl[idx].float().unsqueeze(-1)
+        else:
+            old_v = raw_v.float()
+        new_m = (old_m + dm).clamp(min=0.0)
+        new_v = old_v + dv
+        m_tbl[idx] = new_m
+        if target.config.is_int4:
+            q, sc = quantize_int4_rows(new_v)
+            v_tbl[idx] = q
+            assert sc_tbl is not None
+            sc_tbl[idx] = sc
+        elif target.config.is_int8:
+            q, sc = _quantize_int8_rows(new_v)
+            v_tbl[idx] = q
+            assert sc_tbl is not None
+            sc_tbl[idx] = sc
+        else:
+            v_tbl[idx] = new_v.to(target.storage_dtype)
+    return target
+
+
+@torch.no_grad()
 def _sparse_pushdown_merge(
     mem_a: DifferentiableLatticeMemory,
     mem_b: DifferentiableLatticeMemory,
@@ -244,7 +287,7 @@ def _sparse_pushdown_merge(
                 table_size=int(mem_a.table_sizes[lvl]),
                 indices=u_idx.cpu(),
                 masses=mm_u.cpu(),
-                val_sums=vm_u.to(torch.bfloat16).cpu(),
+                val_sums=vm_u.float().cpu(),
                 val_scales=None,
             )
         )
@@ -309,7 +352,7 @@ def _sparse_pushdown_merge(
         levels=tuple(merged_levels),
         schema=LATTICE_V4_SCHEMA,
     )
-    apply_sparse_delta(out, sp, scale=1.0)
+    _apply_sparse_rows_inplace(out, sp, scale=1.0)
     return out
 
 
@@ -1092,7 +1135,7 @@ class LatticeKbSidecarEngine:
         with torch.no_grad():
             if isinstance(payload.get("level_logits"), torch.Tensor):
                 mem.level_logits.copy_(payload["level_logits"].to(device="cpu"))
-            apply_sparse_delta(mem, delta, scale=1.0)
+            _apply_sparse_rows_inplace(mem, delta, scale=1.0)
         bank.mem = mem
         bank.entries.clear()
         bank.record_order.clear()

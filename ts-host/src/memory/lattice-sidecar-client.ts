@@ -75,6 +75,12 @@ export type LatticeKbHealthResult = {
   status: string;
   version: string;
   schema: string;
+  stateSchema?: string;
+  dtype?: string;
+  keyDim?: number;
+  simplexDim?: number;
+  depths?: number[];
+  stateConditionedRouter?: boolean;
   pid: number;
   rssMb: number;
   loadedBanks: number;
@@ -424,6 +430,14 @@ export class LatticeKbSidecarClient {
       status: String(raw.status ?? 'ok'),
       version: String(raw.version ?? ''),
       schema: String(raw.schema ?? ''),
+      ...(typeof raw.state_schema === 'string' ? { stateSchema: raw.state_schema } : {}),
+      ...(typeof raw.dtype === 'string' ? { dtype: raw.dtype } : {}),
+      ...(typeof raw.key_dim === 'number' ? { keyDim: raw.key_dim } : {}),
+      ...(typeof raw.simplex_dim === 'number' ? { simplexDim: raw.simplex_dim } : {}),
+      ...(Array.isArray(raw.depths) ? { depths: raw.depths.map((d) => asNum(d)) } : {}),
+      ...(typeof raw.state_conditioned_router === 'boolean'
+        ? { stateConditionedRouter: raw.state_conditioned_router }
+        : {}),
       pid: asNum(raw.pid),
       rssMb: asNum(raw.rss_mb),
       loadedBanks: asNum(raw.loaded_banks),

@@ -19,6 +19,80 @@ from .native_gated_delta import PAYLOAD_FIELDS, payload_widths
 from .attention_probe import observe_attention
 
 
+class _LazyHitCount:
+    """Device-resident hit counter that avoids per-step CUDA ``.item()`` stalls until read on host."""
+
+    __slots__ = ("tensor", "_cached")
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self.tensor = tensor.detach().reshape(())
+        self._cached: int | None = None
+
+    def _resolve(self) -> int:
+        if self._cached is None:
+            self._cached = int(self.tensor.item())
+        return self._cached
+
+    def __int__(self) -> int:
+        return self._resolve()
+
+    def __index__(self) -> int:
+        return self._resolve()
+
+    def __bool__(self) -> bool:
+        return self._resolve() != 0
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _LazyHitCount):
+            return self._resolve() == other._resolve()
+        if isinstance(other, (int, float)):
+            return self._resolve() == other
+        return NotImplemented
+
+    def __lt__(self, other: object) -> bool:
+        if isinstance(other, _LazyHitCount):
+            return self._resolve() < other._resolve()
+        if isinstance(other, (int, float)):
+            return self._resolve() < other
+        return NotImplemented
+
+    def __le__(self, other: object) -> bool:
+        if isinstance(other, _LazyHitCount):
+            return self._resolve() <= other._resolve()
+        if isinstance(other, (int, float)):
+            return self._resolve() <= other
+        return NotImplemented
+
+    def __gt__(self, other: object) -> bool:
+        if isinstance(other, _LazyHitCount):
+            return self._resolve() > other._resolve()
+        if isinstance(other, (int, float)):
+            return self._resolve() > other
+        return NotImplemented
+
+    def __ge__(self, other: object) -> bool:
+        if isinstance(other, _LazyHitCount):
+            return self._resolve() >= other._resolve()
+        if isinstance(other, (int, float)):
+            return self._resolve() >= other
+        return NotImplemented
+
+    def __add__(self, other: object) -> int:
+        if isinstance(other, _LazyHitCount):
+            return self._resolve() + other._resolve()
+        if isinstance(other, int):
+            return self._resolve() + other
+        return NotImplemented
+
+    def __radd__(self, other: object) -> int:
+        if isinstance(other, int):
+            return other + self._resolve()
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return str(self._resolve())
+
+
 def _is_gated_delta(port, layer_index):
     layer_types = getattr(port, 'layer_types', ())
     return layer_index < len(layer_types) and layer_types[layer_index] == 'linear_attention'
@@ -132,6 +206,40 @@ def _layer_inputs(port, layer, h, attention):
     return (q, k.float(), v.float(), gate) if gate is not None else (q, k.float(), v.float())
 
 
+def _project_rms_ball_async(x: torch.Tensor, *, max_rms: float = 1.0) -> torch.Tensor:
+    xf = x.float()
+    rms = xf.pow(2).mean(dim=-1, keepdim=True).add(1e-12).sqrt()
+    scale = (float(max_rms) / rms).clamp(max=1.0)
+    return (xf * scale).to(x.dtype)
+
+
+def _apply_ffn_hyperlora_factor_async(
+    hl,
+    x: torch.Tensor,
+    z: torch.Tensor,
+    mod_a: torch.Tensor,
+    mod_b: torch.Tensor,
+    proj_a: nn.Linear,
+    proj_b: nn.Linear,
+    gate: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-sync GPU-async equivalent of PositionMemoryFFNHyperLoRA._apply_factor (no .item()/bool syncs)."""
+    w_dtype = proj_a.weight.dtype
+    z_w = z.to(w_dtype)
+    v_a = _project_rms_ball_async(z_w.unsqueeze(-2) * mod_a.to(w_dtype), max_rms=1.0)
+    v_b = _project_rms_ball_async(z_w.unsqueeze(-2) * mod_b.to(w_dtype), max_rms=1.0)
+    h_a = F.linear(x.to(w_dtype), proj_a.weight.t())
+    inv_sqrt_d = x.shape[-1] ** -0.5
+    inv_sqrt_r = hl.rank ** -0.5
+    alpha = (h_a.unsqueeze(-2) * v_a).sum(dim=-1) * inv_sqrt_d
+    s = (alpha.unsqueeze(-1) * v_b).sum(dim=-2) * inv_sqrt_r
+    raw_delta = proj_b(s.to(proj_b.weight.dtype))
+    eff_gate = hl.effective_gate(gate)
+    delta = (raw_delta.float() * eff_gate).to(x.dtype)
+    hl._last_norm_tensor = delta.detach().float().norm(dim=-1).mean()
+    return delta
+
+
 def _ffn_with_position_memory(port, layer, h, *, layer_index, reader, retrieved, ffn_z):
     """Run layer FFN with PositionMemoryFFNHyperLoRA deltas, honoring chunking and sandwich norm."""
     chunk_tokens = int(getattr(port, 'ffn_chunk_tokens', 0) or 0)
@@ -140,12 +248,33 @@ def _ffn_with_position_memory(port, layer, h, *, layer_index, reader, retrieved,
     w1 = getattr(ff, 'w1', None) or getattr(ff, 'gate_proj')
     w3 = getattr(ff, 'w3', None) or getattr(ff, 'up_proj')
     w2 = getattr(ff, 'w2', None) or getattr(ff, 'down_proj')
+    hl = getattr(reader, 'ffn_hyperlora', None)
+    use_async_hl = hl is not None and getattr(reader, '_telemetry', None) is None and int(layer_index) in getattr(hl, '_layer_to_slot', {})
 
     def _part(h_part, r_part, z_part):
         u = layer.ffn_norm(h_part)
-        up = _linear(w3, u) + reader.apply_ffn_up(layer_index, u, r_part, z=z_part)
-        gated = F.silu(_linear(w1, u)) * up
-        ff_out = _linear(w2, gated) + reader.apply_ffn_down(layer_index, gated, r_part, z=z_part)
+        if use_async_hl:
+            slot = hl._layer_to_slot[int(layer_index)]
+            z_ctx = hl.encode_context(r_part) if z_part is None else z_part
+            up_delta = _apply_ffn_hyperlora_factor_async(
+                hl, u, z_ctx,
+                hl.rank_mod_up_a[slot], hl.rank_mod_up_b[slot],
+                hl.up_a_projs[slot], hl.up_b_projs[slot],
+                hl.ffn_gate_up[slot],
+            )
+            up = _linear(w3, u) + up_delta
+            gated = F.silu(_linear(w1, u)) * up
+            dn_delta = _apply_ffn_hyperlora_factor_async(
+                hl, gated, z_ctx,
+                hl.rank_mod_down_a[slot], hl.rank_mod_down_b[slot],
+                hl.down_a_projs[slot], hl.down_b_projs[slot],
+                hl.ffn_gate_down[slot],
+            )
+            ff_out = _linear(w2, gated) + dn_delta
+        else:
+            up = _linear(w3, u) + reader.apply_ffn_up(layer_index, u, r_part, z=z_part)
+            gated = F.silu(_linear(w1, u)) * up
+            ff_out = _linear(w2, gated) + reader.apply_ffn_down(layer_index, gated, r_part, z=z_part)
         if sandwich:
             ff_out = layer.post_ffn_norm(ff_out)
         return h_part + ff_out
@@ -1337,7 +1466,7 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
     pm_ffn_z = None
     pm_kv_editor_out = None
     pm_control_deltas = None
-    pm_hits = 0
+    pm_hits_tensor = None
     pm_tokens = 0
     for i, layer in enumerate(port.layers):
         if pm is not None and i == pm_reader.query_layer:
@@ -1346,7 +1475,7 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
                 pm_retrieved, pm_hit_mask = pm.lookup(pm_query, hidden=h, scope=position_memory_scope)
             else:
                 pm_retrieved, pm_hit_mask = pm.lookup(pm_query, hidden=h)
-            pm_hits = int(pm_hit_mask.sum().item())
+            pm_hits_tensor = pm_hit_mask.detach().sum(dtype=torch.int64)
             pm_tokens = int(pm_hit_mask.numel())
             if pm_reader.has_ffn_hyperlora:
                 pm_ffn_val = pm.ffn_hyperlora_value(pm_retrieved) if hasattr(pm, "ffn_hyperlora_value") else pm_retrieved
@@ -1446,7 +1575,9 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
     result = {'h_final': h, 'cache': PortCache(tuple(states), (start+ids.shape[1],)*port.num_layers),
               'token_ids': ids[0], 'embeddings': raw[0], 'positions': positions, 'layers': tuple(captures)}
     if pm is not None:
-        result['position_memory_hits'] = pm_hits
+        result['position_memory_hits'] = _LazyHitCount(pm_hits_tensor) if pm_hits_tensor is not None else 0
+        if pm_hits_tensor is not None:
+            result['position_memory_hits_tensor'] = pm_hits_tensor
         result['position_memory_tokens'] = pm_tokens
     return result
 

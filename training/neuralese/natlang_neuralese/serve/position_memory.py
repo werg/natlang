@@ -61,6 +61,7 @@ CONTROL_PROJECTOR_FILENAME = "control_projector.pt"
 CONTROL_PROJECTOR_FILENAMES = ("control_projector.pt", "control-projector.pt")
 SOURCE_WRITER_SCHEMA = "natlang.position-memory-source-writer/1"
 SOURCE_WRITER_FILENAME = "source_writer.pt"
+SOURCE_WRITER_FILENAMES = ("source_writer.pt", "source-writer.pt")
 
 
 def _soft_rms_bound(x: torch.Tensor) -> torch.Tensor:
@@ -801,6 +802,30 @@ def _discover_optional_kv_editor(
     return mod
 
 
+def _discover_optional_source_writer(
+    saved: Mapping[str, Any],
+    directory: Path,
+    *,
+    explicit: LatticeSourceWriter | None,
+    device: torch.device,
+) -> LatticeSourceWriter | None:
+    if explicit is not None:
+        return explicit.to(device).requires_grad_(False).eval()
+    inline = saved.get("source_writer")
+    mod: LatticeSourceWriter | None = None
+    if isinstance(inline, Mapping) and "state_dict" in inline:
+        mod = LatticeSourceWriter.from_payload(inline, device=device)
+    else:
+        for fname in SOURCE_WRITER_FILENAMES:
+            sidecar = directory / fname
+            if sidecar.is_file():
+                mod = LatticeSourceWriter.load(sidecar, device=device)
+                break
+    if mod is not None:
+        mod = mod.to(device).requires_grad_(False).eval()
+    return mod
+
+
 def _discover_optional_control_projector(
     saved: Mapping[str, Any],
     directory: Path,
@@ -819,6 +844,30 @@ def _discover_optional_control_projector(
             sidecar = directory / fname
             if sidecar.is_file():
                 mod = PositionMemoryControlProjector.load(sidecar, device=device)
+                break
+    if mod is not None:
+        mod = mod.to(device).requires_grad_(False).eval()
+    return mod
+
+
+def _discover_optional_source_writer(
+    saved: Mapping[str, Any],
+    directory: Path,
+    *,
+    explicit: LatticeSourceWriter | None,
+    device: torch.device,
+) -> LatticeSourceWriter | None:
+    if explicit is not None:
+        return explicit.to(device).requires_grad_(False).eval()
+    inline = saved.get("source_writer")
+    mod: LatticeSourceWriter | None = None
+    if isinstance(inline, Mapping) and "state_dict" in inline:
+        mod = LatticeSourceWriter.from_payload(inline, device=device)
+    else:
+        for fname in SOURCE_WRITER_FILENAMES:
+            sidecar = directory / fname
+            if sidecar.is_file():
+                mod = LatticeSourceWriter.load(sidecar, device=device)
                 break
     if mod is not None:
         mod = mod.to(device).requires_grad_(False).eval()
@@ -1001,6 +1050,7 @@ class PositionMemoryRuntime:
         memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
         kv_editor: PositionMemoryKVEditor | None = None,
         control_projector: PositionMemoryControlProjector | None = None,
+        source_writer: LatticeSourceWriter | None = None,
         loaded_scopes: Sequence[str] | None = None,
         scope_to_id: dict[str, int] | None = None,
         lattice_kb: LatticePositionKB | LayeredLatticePositionKB | None = None,
@@ -1028,6 +1078,7 @@ class PositionMemoryRuntime:
         self.memory_token_reader = memory_token_reader
         self.kv_editor: PositionMemoryKVEditor | None = kv_editor
         self.control_projector: PositionMemoryControlProjector | None = control_projector
+        self.source_writer: LatticeSourceWriter | None = source_writer
         self._mtr_uses_saved_rms: bool = False
         if self.memory_token_reader is not None:
             saved_mtr_rms = float(self.memory_token_reader.target_embed_rms.item())
@@ -1091,8 +1142,6 @@ class PositionMemoryRuntime:
             if hasattr(self.lattice_kb, "kb_generation_token"):
                 return str(self.lattice_kb.kb_generation_token())
             return self._overlay_fingerprint(self.lattice_kb)
-        if self.kb is not None:
-            return f"sqlite:{getattr(self.kb, 'database_id', None)}:{getattr(self.kb, 'generation', None)}:{self.kb_records}"
         return "none"
 
     def effective_cache_identity(self) -> str:
@@ -1275,6 +1324,7 @@ class PositionMemoryRuntime:
         memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
         kv_editor: PositionMemoryKVEditor | None = None,
         control_projector: PositionMemoryControlProjector | None = None,
+        source_writer: LatticeSourceWriter | None = None,
         lattice_backend: bool = True,
         lattice_kb_path: str | Path | None = None,
         lattice_config: LatticeConfig | None = None,
@@ -1504,6 +1554,9 @@ class PositionMemoryRuntime:
         resolved_control_proj = _discover_optional_control_projector(
             saved, directory, explicit=control_projector, device=target_device
         )
+        resolved_source_writer = _discover_optional_source_writer(
+            saved, directory, explicit=source_writer, device=target_device
+        )
 
         cache_identity_fields: dict[str, Any] = {
             "backend": "lattice",
@@ -1544,6 +1597,7 @@ class PositionMemoryRuntime:
             memory_token_reader=mtr,
             kv_editor=resolved_kv_editor,
             control_projector=resolved_control_proj,
+            source_writer=resolved_source_writer,
             loaded_scopes=selected_scopes,
             scope_to_id=dict(lkb.scope_to_id),
             lattice_kb=lkb,
@@ -1737,11 +1791,76 @@ class PositionMemoryRuntime:
     def control_projector_active(self) -> bool:
         return self.control_projector is not None
 
+    @property
+    def source_writer_active(self) -> bool:
+        return self.source_writer is not None
+
     def attach_kv_editor(self, kv_editor: PositionMemoryKVEditor | None) -> None:
         self.kv_editor = kv_editor
 
     def attach_control_projector(self, control_projector: PositionMemoryControlProjector | None) -> None:
         self.control_projector = control_projector
+
+    def attach_source_writer(self, source_writer: LatticeSourceWriter | None) -> None:
+        self.source_writer = source_writer
+
+    @torch.no_grad()
+    def encode_sources(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode query-layer hidden states ``(..., hidden_dim)`` into lattice ``(keys, values)`` via ``source_writer``."""
+        if self.source_writer is None:
+            raise RuntimeError("PositionMemoryRuntime has no loaded source_writer (source_writer.pt)")
+        dev = self.source_writer.fc1.weight.device
+        return self.source_writer(hidden.to(device=dev))
+
+    @torch.no_grad()
+    def ingest_source_hiddens(
+        self,
+        hidden_by_scope: Mapping[str, Sequence[torch.Tensor] | torch.Tensor],
+        *,
+        stride: int = 1,
+        rebuild_two_pass: bool = False,
+        coarse_levels: int | None = None,
+    ) -> int:
+        """Online/new-source ingestion using the distilled ``LatticeSourceWriter`` into the live ``LatticePositionKB``."""
+        if self.source_writer is None:
+            raise RuntimeError("ingest_source_hiddens requires a loaded source_writer (source_writer.pt)")
+        if not isinstance(self.lattice_kb, LatticePositionKB):
+            raise RuntimeError("ingest_source_hiddens requires a writable LatticePositionKB")
+        step = max(1, int(stride))
+        batches_by_scope: dict[str, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+        written = 0
+        for raw_sc, items in hidden_by_scope.items():
+            sc = str(raw_sc).strip() or "default"
+            seq_list = [items] if isinstance(items, torch.Tensor) else list(items)
+            for h_src in seq_list:
+                if h_src.ndim == 3:
+                    h_src = h_src.reshape(-1, h_src.shape[-1])
+                if h_src.shape[0] == 0:
+                    continue
+                h_sub = h_src[::step]
+                if h_sub.shape[0] == 0:
+                    h_sub = h_src[:1]
+                k_sub, v_sub = self.encode_sources(h_sub)
+                batches_by_scope.setdefault(sc, []).append((k_sub.detach(), v_sub.detach()))
+                written += int(k_sub.shape[0])
+        if not batches_by_scope:
+            return 0
+        if rebuild_two_pass:
+            written = self.lattice_kb.write_two_pass_scoped(
+                batches_by_scope,
+                coarse_levels=coarse_levels,
+                clear_first=True,
+                track_raw_log=True,
+            )
+        else:
+            for sc, kv_list in batches_by_scope.items():
+                ks = torch.cat([k for k, _ in kv_list], dim=0)
+                vs = torch.cat([v for _, v in kv_list], dim=0)
+                self.lattice_kb.append_kv(ks, vs, scopes=sc)
+        self.loaded_scopes = tuple(self.lattice_kb.scopes)
+        self.scope_to_id = dict(self.lattice_kb.scope_to_id)
+        self.kb_records = int(self.lattice_kb.num_records)
+        return written
 
     def rich_slots_for_lookup(
         self,
@@ -1930,7 +2049,7 @@ class PositionMemoryRuntime:
         )
         payload: dict[str, Any] = {
             "position_memory_active": True,
-            "backend": "lattice" if self.lattice_kb is not None else "sqlite",
+            "backend": "lattice",
             "lattice_memory_active": self.lattice_kb is not None,
             "position_memory_dir": str(self.directory),
             "position_memory_hits": hits,
@@ -1949,6 +2068,7 @@ class PositionMemoryRuntime:
             "control_projector_active": self.control_projector_active,
             "control_projector_gate_scale": float(ctrl_metrics.get("control_projector_gate_scale", 0.0)),
             "control_projector_norm": float(ctrl_metrics.get("control_projector_norm", 0.0)),
+            "source_writer_active": self.source_writer_active,
             "memory_token_reader_active": self.memory_token_reader_active,
             "memory_token_reads": mem_reads,
             "embedding_rms": self.embedding_rms,
@@ -1977,6 +2097,18 @@ class PositionMemoryRuntime:
         return payload
 
     def close(self) -> None:
+        if isinstance(self.lattice_kb, LatticePositionKB):
+            for tbl in getattr(self.lattice_kb.bank, "_mmap_tables", {}).values():
+                try:
+                    tbl.flush()
+                except Exception:
+                    pass
+            for sb in getattr(self.lattice_kb, "_scope_banks", {}).values():
+                for tbl in getattr(sb, "_mmap_tables", {}).values():
+                    try:
+                        tbl.flush()
+                    except Exception:
+                        pass
         if self.kb is not None:
             self.kb.close()
             self.kb = None

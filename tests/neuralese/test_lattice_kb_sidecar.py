@@ -51,7 +51,7 @@ def test_health_write_query_hygiene_and_telemetry(sidecar_url: str, tmp_path: Pa
     status, health = _http_json(f"{sidecar_url}/health")
     assert status == 200
     assert health["ok"] is True
-    assert health["version"] == "4.2.0"
+    assert health["version"] == "4.6.2"
     assert health["key_dim"] == 256
     assert health["simplex_dim"] == 16
     assert health["depths"] == [2, 3, 4, 5, 6, 7]
@@ -610,3 +610,51 @@ def test_stale_v3_lattice_state_file_upgrades_gracefully_from_store_json(tmp_pat
     assert lres2["rebuilt_from_v3"] is False
     assert lres2["hydrated_from_store"] is False
     assert lres2["entry_count"] == 1
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16", "int8", "int4"])
+def test_sparse_pushdown_merge_matches_core_merge_memories(dtype: str) -> None:
+    """Verify `_sparse_pushdown_merge` matches `lattice_memory.merger.merge_memories(..., pushdown=True)`
+    accurately across float32/bfloat16/int8/int4 and consecutive depths d=2..7."""
+    import torch
+    import torch.nn.functional as F
+    from lattice_memory import DifferentiableLatticeMemory, LatticeConfig, SharedSimplexRouter, merge_memories
+    import serve_lattice_kb_sidecar as sidecar
+
+    cfg = LatticeConfig(
+        key_dim=32,
+        value_dim=32,
+        simplex_dim=8,
+        num_paths=4,
+        dyadic_depths=(2, 3, 4, 5, 6, 7),
+        alpha=0.05,
+        router_hidden_dim=64,
+        router_num_layers=2,
+        state_conditioned_router=True,
+        step_top_k=2,
+        dtype=dtype,
+        seed=901,
+    )
+    router = SharedSimplexRouter(cfg).eval()
+    mem_a = DifferentiableLatticeMemory(cfg, router=router).eval()
+    mem_b = DifferentiableLatticeMemory(cfg, router=router).eval()
+
+    g = torch.Generator().manual_seed(902)
+    ka = F.normalize(torch.randn(16, 32, generator=g), dim=-1)
+    va = F.normalize(torch.randn(16, 32, generator=g), dim=-1)
+    kb = F.normalize(torch.randn(16, 32, generator=g), dim=-1)
+    vb = F.normalize(torch.randn(16, 32, generator=g), dim=-1)
+    with torch.no_grad():
+        mem_a.write(ka, va)
+        mem_b.write(kb, vb)
+        ref = merge_memories(mem_a, mem_b, pushdown=True)
+        sparse = sidecar._sparse_pushdown_merge(mem_a, mem_b, router=router)
+
+        queries = torch.cat([ka, kb], dim=0)
+        ro_ref = ref.read(queries).values.float()
+        ro_sp = sparse.read(queries).values.float()
+        max_diff = float((ro_ref - ro_sp).abs().max().item())
+        cos = float(F.cosine_similarity(ro_ref, ro_sp, dim=-1).mean().item())
+        tol = 1e-5 if dtype == "float32" else (2e-2 if dtype in ("bfloat16", "int8") else 5e-2)
+        assert max_diff <= tol, f"dtype={dtype}: max_diff={max_diff} > {tol}"
+        assert cos >= 0.999, f"dtype={dtype}: cosine={cos}"

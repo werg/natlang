@@ -84,10 +84,11 @@ def match_embedding_rms_norm(
         raise ValueError("match_embedding_rms_norm requires either embedding_weight or target_rms")
     if target_rms is not None:
         if isinstance(target_rms, torch.Tensor):
-            scale = target_rms.detach().float().to(device=memory.device)
+            scale = target_rms.float().to(device=memory.device)
             if scale.ndim > 0:
                 scale = scale.reshape(())
-            if not bool(torch.isfinite(scale).item()) or float(scale.item()) < 0.0:
+            scale_det = scale.detach()
+            if not bool(torch.isfinite(scale_det).item()) or float(scale_det.item()) < 0.0:
                 raise ValueError("target_rms must be finite and nonnegative")
         else:
             val = float(target_rms)

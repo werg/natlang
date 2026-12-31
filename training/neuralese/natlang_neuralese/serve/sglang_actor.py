@@ -965,7 +965,7 @@ class SglangEngine(Engine):
             return merged
 
         assert native_info is not None
-        kb_backend = str(native_info.get('backend') or 'sqlite')
+        kb_backend = str(native_info.get('backend') or 'lattice')
         effective_backend = 'lattice' if native_info.get('lattice_memory_active') else 'native'
         return {**native_info, 'backend': effective_backend, 'engine_backend': 'native', 'kb_backend': kb_backend}
 
@@ -1357,19 +1357,62 @@ class SglangEngine(Engine):
                     return s
         return None
 
+    def _position_memory_dir_extra_channels(self) -> tuple[bool, bool]:
+        """Return ``(has_kv_editor, has_control_projector)`` from loaded runtime or on-disk sidecars (cached)."""
+        native_pm = getattr(self, 'position_memory', None)
+        if native_pm is not None:
+            return (
+                bool(getattr(native_pm, 'kv_editor_active', False)),
+                bool(getattr(native_pm, 'control_projector_active', False)),
+            )
+        pm_dir_raw = getattr(self, 'sglang_position_memory_dir', None)
+        if not pm_dir_raw:
+            loader = self.__dict__.get('_position_memory_loader')
+            pm_dir_raw = loader.get('dir') if isinstance(loader, dict) else None
+        if not pm_dir_raw:
+            return False, False
+        cache = self.__dict__.setdefault('_pm_dir_extra_channels_cache', {})
+        if pm_dir_raw in cache:
+            return cache[pm_dir_raw]
+        p = Path(pm_dir_raw)
+        has_kv = False
+        has_ctrl = False
+        if p.is_dir():
+            from .position_memory import CONTROL_PROJECTOR_FILENAMES, KV_EDITOR_FILENAMES
+
+            has_kv = any((p / fname).is_file() for fname in KV_EDITOR_FILENAMES)
+            has_ctrl = any((p / fname).is_file() for fname in CONTROL_PROJECTOR_FILENAMES)
+        cache[pm_dir_raw] = (has_kv, has_ctrl)
+        return has_kv, has_ctrl
+
     def _sglang_serves_position_memory(self) -> bool:
         if not (
             getattr(self, 'sglang_position_memory_supported', False)
             and getattr(self, 'sglang_position_memory_active', False)
         ):
             return False
-        native_pm = getattr(self, 'position_memory', None)
-        if native_pm is not None:
+        needs_kv, needs_ctrl = self._position_memory_dir_extra_channels()
+        if needs_kv or needs_ctrl:
             sgl_info = getattr(self, 'sglang_position_memory_info', None)
+            if not isinstance(sgl_info, dict):
+                # Lazily probe /server_info once so deferred _position_memory_loader dirs never silently drop Channels 2/4.
+                if getattr(self, 'sglang_url', '') and not self.__dict__.get('_sglang_pm_info_probed'):
+                    self.__dict__['_sglang_pm_info_probed'] = True
+                    try:
+                        with urllib.request.urlopen(self.sglang_url + '/server_info', timeout=1.0) as response:
+                            server_info = json.loads(response.read())
+                        for st in (server_info.get('internal_states') or []):
+                            if isinstance(st, dict) and isinstance(st.get('natlang_position_memory'), dict):
+                                sgl_info = dict(st['natlang_position_memory'])
+                                with self._sglang_lock:
+                                    self.sglang_position_memory_info = sgl_info
+                                break
+                    except Exception:
+                        sgl_info = None
             sgl_info = sgl_info if isinstance(sgl_info, dict) else {}
-            if getattr(native_pm, 'kv_editor_active', False) and not sgl_info.get('kv_editor_active', False):
+            if needs_kv and not sgl_info.get('kv_editor_active', False):
                 return False
-            if getattr(native_pm, 'control_projector_active', False) and not sgl_info.get('control_projector_active', False):
+            if needs_ctrl and not sgl_info.get('control_projector_active', False):
                 return False
         return True
 

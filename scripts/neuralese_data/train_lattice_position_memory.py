@@ -24,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import random
+import shutil
 import sys
 import time
 from typing import Any
@@ -218,14 +219,28 @@ def _build_two_pass_lattice_from_sources(
     )
 
 
+def _copy_bank_state(dst_bank: DifferentiableLatticeMemory, src_bank: DifferentiableLatticeMemory) -> None:
+    """Copy dense/quantized AND mmap-offloaded level tables from ``src_bank`` into ``dst_bank``."""
+    dst_bank.load_memory_state(src_bank.current_state())
+    for lvl in range(dst_bank.num_levels):
+        if dst_bank.is_level_offloaded(lvl) and src_bank.is_level_offloaded(lvl):
+            d_tbl = dst_bank._mmap_tables[lvl]
+            s_tbl = src_bank._mmap_tables[lvl]
+            d_tbl.mass[:] = s_tbl.mass[:]
+            d_tbl.val[:] = s_tbl.val[:]
+            if d_tbl.scale is not None and s_tbl.scale is not None:
+                d_tbl.scale[:] = s_tbl.scale[:]
+            d_tbl.flush()
+
+
 def _adopt_regenerated_lattice(dst: LatticePositionKB, src: LatticePositionKB) -> None:
     """Atomically replace ``dst``'s bank + scoped banks + raw log with a regenerated ``src`` lattice."""
     with dst._lock:
-        dst.bank.load_memory_state(src.bank.current_state())
+        _copy_bank_state(dst.bank, src.bank)
         dst._scope_banks = nn.ModuleDict()
         for sc, sb in src._scope_banks.items():
-            sb_copy = dst._new_scoped_bank()
-            sb_copy.load_memory_state(sb.current_state())
+            sb_copy = dst._new_scoped_bank(scope_tag=sc)
+            _copy_bank_state(sb_copy, sb)
             dst._scope_banks[sc] = sb_copy
         dst.scopes = tuple(src.scopes)
         dst.scope_to_id = dict(src.scope_to_id)
@@ -352,7 +367,13 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
     from hindsight_kb.models.position_reader import PositionReader
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    raw_model_dtype = str(getattr(args, "model_dtype", "auto") or "auto").lower()
+    if raw_model_dtype == "bfloat16":
+        load_dtype = torch.bfloat16
+    elif raw_model_dtype == "float32":
+        load_dtype = torch.float32
+    else:
+        load_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     base_arg = str(args.lfm_base) if args.lfm_base is not None else None
     engine = load_native_engine(
         str(args.checkpoint),
@@ -663,7 +684,9 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
         # ------------------------------------------------------------------
         pre_catchup_writer_sd = {k: v.detach().cpu().clone() for k, v in source_writer.state_dict().items()}
         step_stride = max(1, int(args.stride))
-        catchup_targets: list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]] = []
+        catchup_targets: list[
+            tuple[str, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, list[torch.Tensor]]
+        ] = []
         with torch.no_grad():
             for raw_sc, h_src in cached_source_hiddens:
                 if h_src.shape[0] == 0:
@@ -672,18 +695,24 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                 if h_sub.shape[0] == 0:
                     h_sub = h_src[:1]
                 k_anchor = F.normalize(reader.query(h_sub.unsqueeze(0)).squeeze(0).float(), dim=-1, eps=1e-6)
-                q_scope = raw_sc if len(lkb._scope_banks) > 0 else None
-                ro_star = lkb.read(k_anchor, scope=q_scope, record_telemetry=False)
+                # Always read from the Seesaw-updated global bank M* (scope=None) via read_multi_query
+                # so multi-scope & Q-way Seesaw updates in lkb.bank are distilled (never stale M_0 _scope_banks!).
+                ro_star = lkb.read_multi_query(k_anchor, scope=None, record_telemetry=False)
+                q_eval = (
+                    ro_star.multi_query_keys.detach().float()
+                    if ro_star.multi_query_keys is not None
+                    else None
+                )
                 v_star = ro_star.values.detach().float()
                 lvl_star = [lv.detach().float() for lv in ro_star.level_values]
-                catchup_targets.append((raw_sc, h_sub.detach(), k_anchor.detach(), v_star, lvl_star))
+                catchup_targets.append((raw_sc, h_sub.detach(), k_anchor.detach(), q_eval, v_star, lvl_star))
 
         source_writer.train()
         writer_losses: list[float] = []
         for _w_step in range(writer_catchup_steps):
             if not catchup_targets:
                 break
-            _sc_t, h_sub, k_anchor, v_star, lvl_star = catchup_targets[rng.randrange(len(catchup_targets))]
+            _sc_t, h_sub, k_anchor, q_eval, v_star, lvl_star = catchup_targets[rng.randrange(len(catchup_targets))]
             writer_optimizer.zero_grad(set_to_none=True)
             k_pred, v_pred = source_writer(h_sub)
             loss_key = (1.0 - F.cosine_similarity(k_pred, k_anchor, dim=-1, eps=1e-6)).mean()
@@ -697,11 +726,19 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
             loss_w = loss_key + loss_val_mse + 0.25 * loss_val_cos
 
             if can_use_write_and_read:
-                ro_rt, _ = lkb.bank.write_and_read(k_pred, v_pred, k_anchor)
-                loss_rt = F.mse_loss(ro_rt.values, v_star)
+                rt_queries = q_eval if q_eval is not None else k_anchor
+                ro_rt, _ = lkb.bank.write_and_read(k_pred, v_pred, rt_queries)
+                rt_vals = ro_rt.values.mean(dim=-2) if q_eval is not None else ro_rt.values
+                loss_rt = F.mse_loss(rt_vals, v_star)
                 if ro_rt.level_values and len(ro_rt.level_values) == len(lvl_star):
                     loss_lvl = torch.stack(
-                        [F.mse_loss(ro_rt.level_values[i], lvl_star[i]) for i in range(len(lvl_star))]
+                        [
+                            F.mse_loss(
+                                (ro_rt.level_values[i].mean(dim=-2) if q_eval is not None else ro_rt.level_values[i]),
+                                lvl_star[i],
+                            )
+                            for i in range(len(lvl_star))
+                        ]
                     ).mean()
                 else:
                     loss_lvl = loss_rt.new_zeros(())
@@ -713,71 +750,82 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
             writer_losses.append(float(loss_w.detach().item()))
         source_writer.eval()
 
-        # Regenerate M_regen strictly from raw sources alone via scoped 2-pass write_two_pass_scoped.
-        regen_bank = DifferentiableLatticeMemory(lkb.bank.config, router=lkb.router).to(device)
+        # Regenerate M_regen strictly from raw sources alone via scoped 2-pass write_two_pass_scoped,
+        # using an isolated temporary mmap_dir when offloading is enabled so M* is never clobbered before gating.
+        regen_lcfg = LatticeKBConfig.from_dict(lkb.config.to_dict())
+        regen_tmp_mmap: Path | None = None
+        if regen_lcfg.mmap_dir is not None and regen_lcfg.offload_min_depth is not None:
+            regen_tmp_mmap = Path(regen_lcfg.mmap_dir) / f"_regen_cycle_{cycle}"
+            shutil.rmtree(regen_tmp_mmap, ignore_errors=True)
+            regen_lcfg.mmap_dir = str(regen_tmp_mmap)
+        regen_bank = DifferentiableLatticeMemory(regen_lcfg.to_core_config(), router=lkb.router).to(device)
         with torch.no_grad():
             regen_bank.level_logits.copy_(lkb.bank.level_logits)
         regen_lkb = LatticePositionKB(
-            lkb.config,
+            regen_lcfg,
             scopes=all_scopes,
             bank=regen_bank,
             query_projector=lkb.query_projector,
             device=device,
         )
-        regen_written = _build_two_pass_lattice_from_sources(
-            lkb=regen_lkb,
-            source_writer=source_writer,
-            cached_source_hiddens=cached_source_hiddens,
-            stride=int(args.stride),
-        )
-        regen_lkb.eval()
-
-        prev_lkb_ref = live_pm.lattice_kb
-        live_pm.lattice_kb = regen_lkb
         try:
-            eval_m_regen = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
-        finally:
-            live_pm.lattice_kb = prev_lkb_ref
-
-        rollback_tol = float(args.rollback_tol)
-        gain_star = eval_m0["nll_matched"] - eval_m_star["nll_matched"]
-        gain_regen = eval_m0["nll_matched"] - eval_m_regen["nll_matched"]
-        if abs(gain_star) > 1e-6:
-            retention_ratio = round(gain_regen / gain_star, 6)
-        else:
-            retention_ratio = 1.0 if gain_regen >= -rollback_tol else 0.0
-
-        # Gate decision for M_regen (data-only writer) and fallback O(U) anchor rollback on M* if needed.
-        regen_regressed_nll = eval_m_regen["nll_matched"] > eval_m0["nll_matched"] + rollback_tol
-        regen_failed_swap = (
-            float(args.swapped_control_prob) > 0.0
-            and eval_m_regen["fact_swap_gap"] < eval_m0["fact_swap_gap"] - rollback_tol
-            and eval_m_regen["fact_swap_gap"] < 0.0
-        )
-        rolled_back_rows = 0
-        writer_catchup_accepted = False
-        accepted_state = "m_regen"
-        eval_post_cycle = eval_m_regen
-
-        if not regen_regressed_nll and not regen_failed_swap:
-            _adopt_regenerated_lattice(lkb, regen_lkb)
-            writer_catchup_accepted = True
-        else:
-            # Reject Phase 2B writer catch-up -> restore pre-catchup writer weights.
-            source_writer.load_state_dict({k: v.to(device) for k, v in pre_catchup_writer_sd.items()}, strict=True)
-            m_star_regressed_nll = eval_m_star["nll_matched"] > eval_m0["nll_matched"] + rollback_tol
-            m_star_failed_swap = (
-                float(args.swapped_control_prob) > 0.0
-                and eval_m_star["fact_swap_gap"] < eval_m0["fact_swap_gap"] - rollback_tol
-                and eval_m_star["fact_swap_gap"] < 0.0
+            regen_written = _build_two_pass_lattice_from_sources(
+                lkb=regen_lkb,
+                source_writer=source_writer,
+                cached_source_hiddens=cached_source_hiddens,
+                stride=int(args.stride),
             )
-            if seesaw_steps > 0 and (m_star_regressed_nll or m_star_failed_swap):
-                rolled_back_rows = int(updater.restore_anchor())
-                accepted_state = "rolled_back_m0"
-                eval_post_cycle = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
+            regen_lkb.eval()
+
+            prev_lkb_ref = live_pm.lattice_kb
+            live_pm.lattice_kb = regen_lkb
+            try:
+                eval_m_regen = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
+            finally:
+                live_pm.lattice_kb = prev_lkb_ref
+
+            rollback_tol = float(args.rollback_tol)
+            gain_star = eval_m0["nll_matched"] - eval_m_star["nll_matched"]
+            gain_regen = eval_m0["nll_matched"] - eval_m_regen["nll_matched"]
+            if abs(gain_star) > 1e-6:
+                retention_ratio = round(gain_regen / gain_star, 6)
             else:
-                accepted_state = "m_star"
-                eval_post_cycle = eval_m_star
+                retention_ratio = 1.0 if gain_regen >= -rollback_tol else 0.0
+
+            # Gate decision for M_regen (data-only writer) and fallback O(U) anchor rollback on M* if needed.
+            regen_regressed_nll = eval_m_regen["nll_matched"] > eval_m0["nll_matched"] + rollback_tol
+            regen_failed_swap = (
+                float(args.swapped_control_prob) > 0.0
+                and eval_m_regen["fact_swap_gap"] < eval_m0["fact_swap_gap"] - rollback_tol
+                and eval_m_regen["fact_swap_gap"] < 0.0
+            )
+            rolled_back_rows = 0
+            writer_catchup_accepted = False
+            accepted_state = "m_regen"
+            eval_post_cycle = eval_m_regen
+
+            if not regen_regressed_nll and not regen_failed_swap:
+                _adopt_regenerated_lattice(lkb, regen_lkb)
+                writer_catchup_accepted = True
+            else:
+                # Reject Phase 2B writer catch-up -> restore pre-catchup writer weights.
+                source_writer.load_state_dict({k: v.to(device) for k, v in pre_catchup_writer_sd.items()}, strict=True)
+                m_star_regressed_nll = eval_m_star["nll_matched"] > eval_m0["nll_matched"] + rollback_tol
+                m_star_failed_swap = (
+                    float(args.swapped_control_prob) > 0.0
+                    and eval_m_star["fact_swap_gap"] < eval_m0["fact_swap_gap"] - rollback_tol
+                    and eval_m_star["fact_swap_gap"] < 0.0
+                )
+                if seesaw_steps > 0 and (m_star_regressed_nll or m_star_failed_swap):
+                    rolled_back_rows = int(updater.restore_anchor())
+                    accepted_state = "rolled_back_m0"
+                    eval_post_cycle = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
+                else:
+                    accepted_state = "m_star"
+                    eval_post_cycle = eval_m_star
+        finally:
+            if regen_tmp_mmap is not None:
+                shutil.rmtree(regen_tmp_mmap, ignore_errors=True)
 
         cycle_logs.append(
             {
@@ -849,6 +897,7 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
         assert verified_pm.lattice_active is True
         assert verified_pm.kv_editor_active is True
         assert verified_pm.control_projector_active is True
+        assert verified_pm.source_writer_active is True
         if int(args.ffn_lora_rank) > 0:
             assert verified_pm.ffn_lora_active is True and verified_pm.ffn_lora_rank == int(args.ffn_lora_rank)
         eval_final = _evaluate_split_counterfactual(shared_model, verified_pm, eval_split, device=device)
@@ -943,6 +992,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--warmup-fixed-reads", type=int, default=16)
     ap.add_argument("--match-embed-rms", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--model-dtype", choices=("auto", "bfloat16", "float32"), default="auto")
     ap.add_argument("--seed", type=int, default=17)
     ap.add_argument("--log-every", type=int, default=16)
     ap.add_argument("--dry-run", action="store_true")

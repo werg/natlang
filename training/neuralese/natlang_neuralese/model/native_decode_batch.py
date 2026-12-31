@@ -139,9 +139,11 @@ def native_step_batch(model, ids, caches, *, producing=None, position_memory=Non
         h=shared._finish(
             port,layer,h,out,attention,
             layer_index=layer_index,position_reader=pm_reader,retrieved=pm_retrieved,ffn_z=pm_ffn_z)
+    pm_hit_ints = pm_hit_mask[0].detach().to(torch.int64) if pm_hit_mask is not None else None
     return [{'h_final':h[:,lane:lane+1],
         'cache':PortCache(tuple(states[lane]),(starts[lane]+1,)*port.num_layers),
         'token_ids':ids[lane],'embeddings':raw[0,lane:lane+1],
         'positions':positions[lane],'layers':tuple(captures[lane]),
-        **({'position_memory_hits': int(pm_hit_mask[0, lane].item()) if pm_hit_mask is not None else 0,
+        **({'position_memory_hits': shared._LazyHitCount(pm_hit_ints[lane]) if pm_hit_ints is not None else 0,
+            **({'position_memory_hits_tensor': pm_hit_ints[lane]} if pm_hit_ints is not None else {}),
             'position_memory_tokens': 1} if pm is not None else {})}for lane in range(count)]

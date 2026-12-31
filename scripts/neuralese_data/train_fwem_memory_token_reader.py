@@ -2,7 +2,8 @@
 """Train and export the FWEM `UncertaintyGatedMemoryTokenReader` sidecar (`memory-token-reader.pt`).
 
 Closes the training-to-serving loop for live mid-generation sparse KB memory-token reads on top of
-a completed `train_position_memory.py` export directory (`position-memory.pt` + `knowledge-best.sqlite`):
+a completed `train_lattice_position_memory.py` export directory (`position-memory.pt` + `lattice_kb.pt`,
+or a legacy `SQLiteKB` directory auto-compiled via `PositionMemoryRuntime.from_dir`):
 
   1. Loads the frozen native LFM3 checkpoint and the existing `posmem` KB + calibrated threshold.
   2. Warm-starts `UncertaintyGatedMemoryTokenReader.query_proj` from the trained `PositionReader.address`
@@ -728,9 +729,19 @@ def _collect_backbone_batches(
             hook_handle = port.layers[query_layer].register_forward_pre_hook(_capture_pre_hook)
         try:
             with torch.no_grad():
-                embeds = port.embed(input_ids)
-                out = port.forward_embeddings(embeds)
-                hidden = out["hidden"] if isinstance(out, Mapping) else out
+                if hasattr(port, "forward_embeddings"):
+                    embeds = port.embed(input_ids)
+                    out = port.forward_embeddings(embeds)
+                    hidden = out["hidden"] if isinstance(out, Mapping) else out
+                elif _native_step is not None:
+                    out = _native_step(shared_model, input_ids, position_memory=None)
+                    hidden = out["h_final"]
+                elif hasattr(port, "forward_embeds"):
+                    embeds = port.embed(input_ids)
+                    out = port.forward_embeds(embeds)
+                    hidden = out["hidden"] if isinstance(out, Mapping) else out[0]
+                else:
+                    raise AttributeError(f"{type(port).__name__} provides neither forward_embeddings nor forward_embeds")
                 if hidden.ndim == 3:
                     hidden = hidden[0]
                 seq_len = int(hidden.shape[0])
@@ -747,9 +758,15 @@ def _collect_backbone_batches(
                         target_queries_all = pm_runtime.reader.query(hq).detach()
                         _, kb_hit_mask_all = pm_runtime.lookup(target_queries_all, hidden=hq)
 
+                def _head_logits(h_in: torch.Tensor) -> torch.Tensor:
+                    h_cast = h_in.to(embed_dtype) if embed_dtype is not None else h_in
+                    if hasattr(port, "lm_head"):
+                        return port.lm_head(h_cast)
+                    return shared_model.logits(h_cast)
+
                 pm_logits_all: torch.Tensor | None = None
                 h_pm_all: torch.Tensor | None = None
-                if pm_runtime is not None and _native_step is not None and hasattr(port, "lm_head"):
+                if pm_runtime is not None and _native_step is not None and (hasattr(port, "lm_head") or hasattr(shared_model, "logits")):
                     try:
                         pm_out = _native_step(shared_model, input_ids, position_memory=pm_runtime)
                         h_pm = pm_out["h_final"]
@@ -757,15 +774,13 @@ def _collect_backbone_batches(
                             h_pm = h_pm[0]
                         if int(h_pm.shape[0]) == seq_len:
                             h_pm_all = h_pm
-                            h_pm_cast = h_pm.to(embed_dtype) if embed_dtype is not None else h_pm
-                            pm_logits_all = port.lm_head(h_pm_cast)
+                            pm_logits_all = _head_logits(h_pm)
                     except Exception:
                         pm_logits_all = None
                         h_pm_all = None
 
-                if use_counterfactual_positions and hasattr(port, "lm_head"):
-                    h_for_head = hidden.to(embed_dtype) if embed_dtype is not None else hidden
-                    base_logits = port.lm_head(h_for_head)
+                if use_counterfactual_positions and (hasattr(port, "lm_head") or hasattr(shared_model, "logits")):
+                    base_logits = _head_logits(hidden)
                     loss_base = F.cross_entropy(base_logits.float(), targets, reduction="none")
                     nll_gap: torch.Tensor | None = None
                     if pm_logits_all is not None:
@@ -824,7 +839,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Train and export FWEM UncertaintyGatedMemoryTokenReader sidecar (`memory-token-reader.pt`) into a posmem directory."
     )
-    ap.add_argument("--posmem-dir", type=Path, required=True, help="Completed train_position_memory.py export directory")
+    ap.add_argument("--posmem-dir", type=Path, required=True, help="Completed train_lattice_position_memory.py export directory")
     ap.add_argument("--checkpoint", type=Path, required=True, help="Native LFM3 checkpoint.pt")
     ap.add_argument("--base", type=Path, default=None, help="Optional LFM3 HF base snapshot directory")
     ap.add_argument("--consumers", type=Path, required=True, help="Seesaw consumers.jsonl split")
@@ -958,7 +973,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         warmstarted = warmstart_reader_from_position_memory(mtr, posmem_dir / "position-memory.pt")
 
         def _predict_logits(h: torch.Tensor) -> torch.Tensor:
-            return port.lm_head(h.to(embed_weight.dtype))
+            h_cast = h.to(embed_weight.dtype)
+            if hasattr(port, "lm_head"):
+                return port.lm_head(h_cast)
+            return model.logits(h_cast)
 
         def _advance_with_mem_tok(h: torch.Tensor, mem_tok: torch.Tensor) -> torch.Tensor:
             # 1-step post-final_norm additive residual memory-token injection matched to bounded residual_scale * h_final_rms.
