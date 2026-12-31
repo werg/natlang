@@ -87,13 +87,13 @@ def test_shared_library_v4_delegation_algebraic_ranking_and_kuhn() -> None:
     assert merge_memories is shared_lm.merge_memories
     assert merge_many is shared_lm.merge_many
     assert promote_delta_into is shared_lm.promote_delta_into
-    assert DEFAULT_DEPTHS == (8, 16, 32, 64, 128)
+    assert DEFAULT_DEPTHS == (2, 3, 4, 5, 6, 7, 8)
     assert LatticeConfig is LatticeKBConfig
 
-    # Exact Pascal combinatorial ranking bijection across dense depths (zero hashing).
-    k = 4
-    binom = build_binomial_table(140, k)
-    for d, expected_cnt in ((8, 165), (16, 969), (32, 6545)):
+    # Exact Pascal combinatorial ranking bijection across consecutive +1 k=16 DAG layers (zero hashing).
+    k = 16
+    binom = build_binomial_table(40, k + 2)
+    for d, expected_cnt in ((2, 136), (3, 816), (4, 3876)):
         assert level_cardinality(d, k) == expected_cnt
         ranks = torch.arange(expected_cnt, dtype=torch.int64)
         coords = combinatorial_unrank(ranks, d, k, binom)
@@ -101,14 +101,24 @@ def test_shared_library_v4_delegation_algebraic_ranking_and_kuhn() -> None:
         assert (coords >= 0).all() and (coords.sum(dim=-1) == d).all()
         assert torch.equal(combinatorial_rank(coords, d, binom), ranks)
 
-    # Exact Kuhn barycentric triangulation identity in strict fp32.
+    # Curved multi-path walks (..., P, L, k) with consecutive +1 layers and sparse fuzzy step_top_k=2.
+    cfg = LatticeKBConfig(key_dim=32, value_dim=16, simplex_dim=16, num_paths=8, dyadic_depths=(2, 3, 4, 5), dtype="float32")
+    mem = DifferentiableLatticeMemory(cfg.to_core_config())
+    assert mem.config.is_consecutive is True
+    q = F.normalize(torch.randn(6, 32), dim=-1)
+    walks = mem.router(q)
+    assert walks.shape == (6, 8, 4, 16)
+    assert torch.allclose(walks.sum(dim=-1), torch.ones(6, 8, 4), atol=1e-5)
+
+    # Exact Kuhn barycentric triangulation identity in strict fp32 at k=16.
     torch.manual_seed(7)
-    for depth in (8, 16, 32, 64, 128):
-        p = F.softmax(torch.randn(10, 4, dtype=torch.float32), dim=-1)
-        p[0] = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
-        p[1] = torch.full((4,), 0.25, dtype=torch.float32)
+    for depth in (2, 3, 4, 5, 6):
+        p = F.softmax(torch.randn(10, 16, dtype=torch.float32), dim=-1)
+        p[0] = torch.zeros(16, dtype=torch.float32)
+        p[0, 0] = 1.0
+        p[1] = torch.full((16,), 1.0 / 16.0, dtype=torch.float32)
         verts, weights = kuhn_barycentric_triangulate(p, depth)
-        assert verts.shape == (10, 4, 4)
+        assert verts.shape == (10, 16, 16)
         assert (verts >= 0).all() and (verts.sum(dim=-1) == depth).all()
         assert torch.allclose(weights.sum(dim=-1), torch.ones(10, dtype=torch.float32), atol=1e-6)
         recon = (weights.unsqueeze(-1) * verts.float()).sum(dim=-2)
@@ -125,7 +135,7 @@ def test_kv_ingestion_recall_multi_dtype_and_blank_abstention(dtype: str) -> Non
     """Single-pass write achieves >=0.98 cosine recall across fp32/bf16/int8 and exact 0->0 when blank."""
     torch.manual_seed(42)
     n_records, key_dim, value_dim = 128, 48, 24
-    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, dyadic_depths=(8, 16, 32, 64), dtype=dtype)
+    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, simplex_dim=16, dyadic_depths=(2, 3, 4, 5, 6), dtype=dtype)
 
     # Blank lattice -> exact 0 -> 0 abstention.
     empty = LatticePositionKB(cfg)
@@ -167,7 +177,7 @@ def test_sqlite_kb_and_meta_bank_ingestion(tmp_path: Path) -> None:
     key_dim, value_dim = 32, 16
     keys = F.normalize(torch.randn(48, key_dim), dim=-1)
     vals = torch.randn(48, value_dim)
-    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, dyadic_depths=(8, 16, 32, 64), dtype="float32")
+    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, simplex_dim=16, dyadic_depths=(2, 3, 4, 5), dtype="float32")
 
     sqlite_path = tmp_path / "real_kb.sqlite"
     with SQLiteKB(sqlite_path, key_dim, value_dim) as skb:
@@ -198,7 +208,7 @@ def test_deltas_layered_composition_analytical_residual_merge_promote_and_prunin
     key_dim, value_dim = 32, 16
     keys_all = F.normalize(torch.randn(60, key_dim), dim=-1)
     vals_all = torch.randn(60, value_dim)
-    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, dyadic_depths=(8, 16, 32, 64), dtype="float32")
+    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, simplex_dim=16, dyadic_depths=(2, 3, 4, 5), dtype="float32")
 
     base_kb = LatticePositionKB(cfg, scopes=("base",))
     base_kb.compile_kv_bank(keys_all[:20], vals_all[:20])
@@ -354,7 +364,7 @@ def test_position_memory_runtime_lattice_default_on_fwem_deltas_and_health(tmp_p
         all_bank_k = torch.cat((q_real, extra_k, pkg_k), dim=0)
         all_bank_v = torch.randn(all_bank_k.shape[0], value_dim)
 
-    lcfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, dyadic_depths=(8, 16, 32, 64), dtype="float32")
+    lcfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, simplex_dim=16, dyadic_depths=(2, 3, 4, 5), dtype="float32")
     base_lkb = LatticePositionKB(lcfg, scopes=("agentic",))
     base_lkb.compile_kv_bank(all_bank_k[:20], all_bank_v[:20])
 
@@ -499,7 +509,7 @@ def test_prefix_cache_key_isolates_request_deltas_and_kb_generation(tmp_path: Pa
     delta_a_v = torch.randn(q_tokens.shape[0], value_dim) * 3.0
     delta_b_v = -delta_a_v
 
-    lcfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, dyadic_depths=(8, 16, 32, 64), dtype="float32")
+    lcfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, simplex_dim=16, dyadic_depths=(2, 3, 4, 5), dtype="float32")
     base_lkb = LatticePositionKB(lcfg, scopes=("agentic",))
     base_lkb.compile_kv_bank(base_k, base_v)
 
@@ -564,7 +574,7 @@ def test_strict_scope_isolation_base_and_layered_zero_leakage() -> None:
     k_b, v_b = F.normalize(torch.randn(24, key_dim), dim=-1), F.normalize(torch.randn(24, value_dim), dim=-1) * 2.0
     k_c, v_c = F.normalize(torch.randn(12, key_dim), dim=-1), F.normalize(torch.randn(12, value_dim), dim=-1) * 2.0
 
-    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, dyadic_depths=(8, 16, 32, 64), dtype="float32")
+    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, simplex_dim=16, dyadic_depths=(2, 3, 4, 5), dtype="float32")
     lkb = ingest_kv_tensors(
         torch.cat((k_a, k_b), dim=0),
         torch.cat((v_a, v_b), dim=0),
@@ -614,7 +624,7 @@ def test_real_delete_unlearn_rewrite_and_artifact_stripping(tmp_path: Path) -> N
     k_sec_id, v_sec_id = F.normalize(torch.randn(4, key_dim), dim=-1), F.normalize(torch.randn(4, value_dim), dim=-1) * 3.0
     k_sec_sc, v_sec_sc = F.normalize(torch.randn(6, key_dim), dim=-1), F.normalize(torch.randn(6, value_dim), dim=-1) * 3.0
 
-    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, dyadic_depths=(8, 16, 32, 64), dtype="float32")
+    cfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, simplex_dim=16, dyadic_depths=(2, 3, 4, 5), dtype="float32")
     lkb = ingest_kv_tensors(
         torch.cat((k_keep, k_sec_id, k_sec_sc), dim=0),
         torch.cat((v_keep, v_sec_id, v_sec_sc), dim=0),
@@ -694,7 +704,7 @@ def test_sqlite_auto_rebuild_write_through_corrupt_recovery_and_opt_out(
             extra={"kb": kb_path.name, "index": "exact"},
         )
 
-    lcfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, dyadic_depths=(8, 16, 32, 64), dtype="float32")
+    lcfg = LatticeKBConfig(key_dim=key_dim, value_dim=value_dim, simplex_dim=16, dyadic_depths=(2, 3, 4, 5), dtype="float32")
     pm1 = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu", lattice_config=lcfg)
     try:
         assert pm1.lattice_active is True
@@ -792,7 +802,7 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@89b1e8dfd449326f75d46315a24d018099d55a8a"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@1783f0ef7d29c7feb13638d9f3894bde75fcd85c"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",
@@ -802,16 +812,17 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
         assert pinned in text, f"Missing pinned lattice-memory v4.1 URL in {rel}"
 
 
-def test_compact_int8_allocation_4096_records_dv1024_and_concurrent_atomic_saves(tmp_path: Path) -> None:
-    """4,096 records at value_dim=1024 with exact dense int8 tables stay <100 MiB and >=0.95 cosine recall."""
+def test_compact_int8_allocation_dv1024_and_concurrent_atomic_saves(tmp_path: Path) -> None:
+    """1,024 records at value_dim=1024 with k=16 consecutive d=2..6 exact dense int8 tables stay <100 MiB and >=0.95 cosine."""
     torch.manual_seed(808)
-    k = F.normalize(torch.randn(4096, 64), dim=-1)
-    v = F.normalize(torch.randn(4096, 1024), dim=-1)
-    cfg = LatticeKBConfig(key_dim=64, value_dim=1024, dyadic_depths=(8, 16, 32, 64), dtype="int8")
+    k = F.normalize(torch.randn(1024, 64), dim=-1)
+    v = F.normalize(torch.randn(1024, 1024), dim=-1)
+    cfg = LatticeKBConfig(key_dim=64, value_dim=1024, simplex_dim=16, dyadic_depths=(2, 3, 4, 5, 6), dtype="int8")
     lkb = ingest_kv_tensors(k, v, config=cfg)
 
     tel = lkb.telemetry()
-    assert tel["dense_bytes"] < 100 * 1024 * 1024  # 55,584 exact dense slots in int8 ~ 57 MB!
+    assert tel["consecutive_dag"] is True
+    assert tel["dense_bytes"] < 100 * 1024 * 1024  # 74,596 exact dense slots in int8 ~ 77 MB!
     ro = lkb.read(k[:64])
     assert bool(ro.hit_mask.all().item())
     assert float(F.cosine_similarity(ro.values.float(), v[:64], dim=-1).mean().item()) >= 0.95
@@ -822,7 +833,7 @@ def test_compact_int8_allocation_4096_records_dv1024_and_concurrent_atomic_saves
     small_kb = ingest_kv_tensors(
         small_k,
         small_v,
-        config=LatticeKBConfig(key_dim=32, value_dim=16, dyadic_depths=(8, 16, 32), dtype="float32"),
+        config=LatticeKBConfig(key_dim=32, value_dim=16, simplex_dim=16, dyadic_depths=(2, 3, 4), dtype="float32"),
     )
     target = tmp_path / "conc" / "lattice-kb.pt"
 

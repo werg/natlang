@@ -43,6 +43,7 @@ from lattice_memory.compression import (
     subtract_sparse_delta as subtract_core_sparse_delta,
 )
 from lattice_memory.core import (
+    DEFAULT_CONSECUTIVE_DEPTHS,
     LATTICE_V4_SCHEMA,
     DifferentiableLatticeMemory,
     LatticeConfig as CoreLatticeConfig,
@@ -71,7 +72,7 @@ LATTICE_SCHEMA_V4 = LATTICE_V4_SCHEMA
 LATTICE_DELTA_SCHEMA = "shared_graded_lattice_delta_v4"
 LATTICE_KB_FILENAMES = ("lattice-kb.pt", "lattice-memory.pt")
 LATTICE_KB_DIRNAME = "lattice_kb"
-DEFAULT_DEPTHS: tuple[int, ...] = (8, 16, 32, 64, 128)
+DEFAULT_DEPTHS: tuple[int, ...] = DEFAULT_CONSECUTIVE_DEPTHS
 _GLOBAL_SCOPE_TOKENS = ("*", "all")
 _WRITE_CHUNK_SIZE = 512
 
@@ -163,7 +164,11 @@ def _write_chunked(
     if n == 0:
         return
     dev = mem.mass_table(0).device
-    eff_chunk = chunk_size if chunk_size is not None else (4096 if max(mem.table_sizes) <= 65_536 else 1024)
+    if chunk_size is None:
+        bytes_per_row = max(1, mem.config.num_paths * mem.config.simplex_dim * mem.config.value_dim * 4)
+        eff_chunk = max(64, (256 * 1024 * 1024) // bytes_per_row)
+    else:
+        eff_chunk = int(chunk_size)
     if n <= eff_chunk:
         w = None if weights is None else weights.to(dev)
         mem.write(keys.to(dev), values.to(dev), weights=w, apply_decay=apply_decay)
@@ -181,17 +186,18 @@ def _write_chunked(
 
 @dataclass
 class LatticeKBConfig:
-    """NatLang serving configuration over ``lattice_memory.LatticeConfig`` (v4)."""
+    """NatLang serving configuration over ``lattice_memory.LatticeConfig`` (v4.2)."""
 
     key_dim: int = 128
     value_dim: int = 1024
-    simplex_dim: int = 4
+    simplex_dim: int = 16
     num_paths: int = 8
     dyadic_depths: tuple[int, ...] = DEFAULT_DEPTHS
     alpha: float = 0.05
     level_decays: tuple[float, ...] | None = None
     router_hidden_dim: int = 256
-    router_temp: float = 1.0
+    router_temp: float = 0.5
+    step_top_k: int = 2
     dtype: str = "bfloat16"
     min_hit_confidence: float = 1e-4
     seed: int = 0
@@ -205,6 +211,7 @@ class LatticeKBConfig:
         self.alpha = float(self.alpha)
         self.router_hidden_dim = int(self.router_hidden_dim)
         self.router_temp = float(self.router_temp)
+        self.step_top_k = int(self.step_top_k)
         self.min_hit_confidence = float(self.min_hit_confidence)
         self.seed = int(self.seed)
         if self.level_decays is not None:
@@ -221,6 +228,7 @@ class LatticeKBConfig:
             level_decays=self.level_decays,
             router_hidden_dim=self.router_hidden_dim,
             router_temp=self.router_temp,
+            step_top_k=self.step_top_k,
             dtype=self.dtype,
             seed=self.seed,
         )
@@ -236,6 +244,7 @@ class LatticeKBConfig:
             "level_decays": None if self.level_decays is None else list(self.level_decays),
             "router_hidden_dim": self.router_hidden_dim,
             "router_temp": self.router_temp,
+            "step_top_k": self.step_top_k,
             "dtype": self.dtype,
             "min_hit_confidence": self.min_hit_confidence,
             "seed": self.seed,
@@ -244,6 +253,8 @@ class LatticeKBConfig:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LatticeKBConfig:
         d = dict(data)
+        if "depths" in d and "dyadic_depths" not in d:
+            d["dyadic_depths"] = d.pop("depths")
         if "dyadic_depths" in d and d["dyadic_depths"] is not None:
             d["dyadic_depths"] = tuple(int(x) for x in d["dyadic_depths"])
         if "level_decays" in d and d["level_decays"] is not None:
@@ -1401,6 +1412,7 @@ def discover_lattice_artifact(directory: Path, *, saved_meta: Mapping[str, Any] 
 __all__ = [
     "CoreLatticeConfig",
     "CoreLatticeReadout",
+    "DEFAULT_CONSECUTIVE_DEPTHS",
     "DEFAULT_DEPTHS",
     "DifferentiableLatticeMemory",
     "LATTICE_DELTA_SCHEMA",

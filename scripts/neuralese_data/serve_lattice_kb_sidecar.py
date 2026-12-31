@@ -56,8 +56,8 @@ from lattice_memory import (
     merge_memories,
 )
 
-SIDECAR_VERSION = "4.0.0"
-LATTICE_STATE_SCHEMA = "natlang.lattice-kb-state/4"
+SIDECAR_VERSION = "4.2.0"
+LATTICE_STATE_SCHEMA = "natlang.lattice-kb-state/4.2"
 LATTICE_STATE_RELATIVE_PATH = Path(".natlang") / "kb" / "lattice_state.pt"
 STORE_JSON_RELATIVE_PATH = Path(".natlang") / "kb" / "store.json"
 DEFAULT_BROAD_SCOPE_MIN_SIMILARITY = 0.14
@@ -609,10 +609,12 @@ class LatticeKbSidecarEngine:
         self.config = config or LatticeConfig(
             key_dim=128,
             value_dim=128,
-            simplex_dim=4,
+            simplex_dim=16,
             num_paths=8,
-            dyadic_depths=(8, 16, 32, 64),
+            dyadic_depths=(2, 3, 4, 5, 6),
             alpha=0.05,
+            router_temp=0.5,
+            step_top_k=2,
             dtype="bfloat16",
             seed=int(router_seed),
         )
@@ -979,7 +981,9 @@ class LatticeKbSidecarEngine:
             "schema": LATTICE_V4_SCHEMA,
             "state_schema": LATTICE_STATE_SCHEMA,
             "dtype": self.config.dtype,
+            "simplex_dim": self.config.simplex_dim,
             "depths": list(self.config.dyadic_depths),
+            "consecutive_dag": self.config.is_consecutive,
             "pid": os.getpid(),
             "rss_mb": _rss_mb(),
             "loaded_banks": len(banks),
@@ -1895,8 +1899,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--torch-threads", type=int, default=1, help="PyTorch CPU intra-op threads (default 1 for <10ms latency)")
     p.add_argument("--key-dim", type=int, default=128)
     p.add_argument("--num-paths", type=int, default=8)
-    p.add_argument("--simplex-dim", type=int, default=4)
-    p.add_argument("--depths", default="8,16,32,64", help="Comma-separated exact dense dyadic depths (default 8,16,32,64)")
+    p.add_argument("--simplex-dim", type=int, default=16)
+    p.add_argument("--depths", default="2,3,4,5,6", help="Comma-separated consecutive +1 DAG depths (default 2,3,4,5,6)")
+    p.add_argument("--step-top-k", type=int, default=2, help="Fuzzy +1 step top-k components per layer (default 2)")
     p.add_argument("--dtype", default="bfloat16", choices=("float32", "bfloat16", "float16", "int8"))
     p.add_argument("--embedding-url", default=os.environ.get("NATLANG_EMBEDDING_URL") or None)
     p.add_argument("--embedding-model", default=os.environ.get("NATLANG_EMBEDDING_MODEL", "text-embedding-3-small"))
@@ -1920,6 +1925,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         num_paths=args.num_paths,
         dyadic_depths=depths,
         alpha=0.05,
+        router_temp=0.5,
+        step_top_k=args.step_top_k,
         dtype=args.dtype,
         seed=DEFAULT_ROUTER_SEED,
     )

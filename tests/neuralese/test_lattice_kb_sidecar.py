@@ -45,6 +45,10 @@ def test_health_write_query_hygiene_and_telemetry(sidecar_url: str, tmp_path: Pa
     status, health = _http_json(f"{sidecar_url}/health")
     assert status == 200
     assert health["ok"] is True
+    assert health["version"] == "4.2.0"
+    assert health["simplex_dim"] == 16
+    assert health["depths"] == [2, 3, 4, 5, 6]
+    assert health["consecutive_dag"] is True
     assert health["rss_mb"] < 2048.0
 
     dom = tmp_path / "domain-se"
