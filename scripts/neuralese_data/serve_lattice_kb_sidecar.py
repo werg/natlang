@@ -125,7 +125,13 @@ _TOKEN_RE = re.compile(r"[a-zA-Z0-9_./:-]+")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _EXPERIENCE_SCOPE_RE = re.compile(r"^(?:natlang:global|(?:domain|pkg|group|repo|fn):[^\s\0]+)$")
 _EPHEMERAL_NAMESPACE_RE = re.compile(
-    r"(?:^/tmp/|^/var/tmp/|/natlang-(?:candidate-domain|consolidate|evolve-promote)-|/evolve-s\d+/domain$|/domain_work$|^ephemeral:)"
+    r"(?:^/tmp/|^/var/tmp/|/natlang-(?:candidate-domain|consolidate|evolve-promote)-"
+    r"|/evolve-(?:hindsight-)?s\d+/domain(?:/|$)"
+    r"|/hindsight_opsd_async/"
+    r"|/groups/s\d+-t\d+/"
+    r"|/evolve-single-epoch-stream/[^/]+/[^/]+/domain(?:/|$)"
+    r"|/domain_work(?:/|$)"
+    r"|^ephemeral:)"
 )
 
 

@@ -537,3 +537,14 @@ def test_pinned_banks_survive_ephemeral_burst_and_share_by_digest(tmp_path: Path
     assert st_after["ephemeral_banks"] == 2
     assert eng.stats(str(primary))["loaded"] is True
     assert eng.stats(str(primary))["pinned"] is True
+
+
+def test_ephemeral_namespace_classifier_catches_subpackages_hindsight_and_gold():
+    import serve_lattice_kb_sidecar as sidecar
+
+    assert sidecar._is_ephemeral_namespace("/workspace/data/ops/groups/s0041-t05/evolve-s01/domain/packages/data-spreadsheet-finance")
+    assert sidecar._is_ephemeral_namespace("/workspace/data/ops/hindsight_opsd_async/s0041-t02/evolve-hindsight-s04/domain")
+    assert sidecar._is_ephemeral_namespace("/workspace/data/evolve-single-epoch-stream/free-nim-nemotron550b-gold-21/data-analytics/domain/packages/math-verification")
+    assert sidecar._is_ephemeral_namespace("/workspace/data/arms/fast-pulse/oolong/domain_work/packages/long-context-aggregation")
+    assert not sidecar._is_ephemeral_namespace("/workspace/natlang/domains/software-engineering")
+    assert not sidecar._is_ephemeral_namespace("/workspace/data/evolve-arenas/data-analytics/gamma")
