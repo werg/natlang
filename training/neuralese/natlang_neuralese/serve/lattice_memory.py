@@ -1,24 +1,26 @@
-"""Thin NatLang serving adapter over standalone ``werg/lattice-memory`` v4.3.
+"""Thin NatLang serving adapter over standalone ``werg/lattice-memory`` v4.4.
 
 Delegates 100% of core Shared-Parameter Multi-Path Graded Lattice Memory math to
 ``lattice_memory`` (exact contiguous dense algebraic-ranked parameter tables in
-fp32/bf16/fp16/int8/packed int4, tiered disk-backed mmap offloading for 1B -> 100B+
-deep layers, one-shot ``SharedSimplexRouter``, single-pass top-down residual writes,
-rich ``K = L + P`` multi-slot neighborhood retrieval, analytical dyadic pushdown
-merging + optional zero-init ``ResidualLatticeMerger``) while preserving NatLang serving
-invariants:
+fp32/bf16/fp16/int8/packed int4, tiered disk-backed mmap offloading with zero-weight
+Kuhn vertex skip for 1B -> 100B+ deep layers, state-conditioned residual curved-walk
+``SharedSimplexRouter``, ``MultiQueryLatticeProjector`` Q-way specialized facet queries,
+2-pass O(N) streaming corpus builds ``write_two_pass``, ``SparseNodeRMSUpdater``,
+rich ``K = L + P`` / ``Q * (L + P)`` multi-slot neighborhood retrieval, analytical
+dyadic pushdown merging + optional zero-init ``ResidualLatticeMerger``) while preserving
+NatLang serving invariants:
 - Monotonic ``_revision``, ``state_fingerprint()``, and ``kb_generation_token()``.
 - Strict per-scope isolation (zero cross-scope and unscoped-delta leakage).
 - Exact ``0 -> 0`` blank-memory abstention + staleness decay.
 - Real ``delete`` / ``unlearn`` backed by lossless raw KV log + frozen-router single-pass rebuild.
 - ``compute_sqlite_kb_fingerprint`` & ``is_lattice_stale_for_sqlite`` live freshness validation.
-- Shallow/deep value split + full cumulative value + rich ``K = L + P`` slots for
+- Shallow/deep value split + full cumulative value + rich ``K = L + P`` / ``Q * (L + P)`` slots for
   ``PositionMemoryFFNHyperLoRA``, ``PositionMemoryKVEditor``, and ``PositionMemoryControlProjector``.
 - Atomic concurrent ``weights_only=True`` save/load (``shared_graded_lattice_v4``).
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 import os
@@ -55,7 +57,9 @@ from lattice_memory.core import (
     LatticeReadout as CoreLatticeReadout,
     LayeredLatticeBank,
     MultiOrderLatticeBank,
+    MultiQueryLatticeProjector,
     SharedSimplexRouter,
+    SparseNodeRMSUpdater,
     build_binomial_table,
     combinatorial_rank,
     combinatorial_unrank,
@@ -193,7 +197,7 @@ def _write_chunked(
 
 @dataclass
 class LatticeKBConfig:
-    """NatLang serving configuration over ``lattice_memory.LatticeConfig`` (v4.3)."""
+    """NatLang serving configuration over ``lattice_memory.LatticeConfig`` (v4.4)."""
 
     key_dim: int = 128
     value_dim: int = 1024
@@ -202,9 +206,12 @@ class LatticeKBConfig:
     dyadic_depths: tuple[int, ...] = DEFAULT_DEPTHS
     alpha: float = 0.05
     level_decays: tuple[float, ...] | None = None
-    router_hidden_dim: int = 256
+    router_hidden_dim: int = 512
+    router_num_layers: int = 2
+    state_conditioned_router: bool = True
     router_temp: float = 0.5
     step_top_k: int = 2
+    num_queries: int = 1  # Q=1 default for backward compat; set Q=4 for multi-query Q*(L+P) retrieval
     dtype: str = "bfloat16"  # "float32" | "bfloat16" | "float16" | "int8" | "int4"
     offload_min_depth: int | None = None
     mmap_dir: str | None = None
@@ -219,8 +226,11 @@ class LatticeKBConfig:
         self.dyadic_depths = tuple(sorted(set(int(d) for d in self.dyadic_depths)))
         self.alpha = float(self.alpha)
         self.router_hidden_dim = int(self.router_hidden_dim)
+        self.router_num_layers = max(1, int(self.router_num_layers))
+        self.state_conditioned_router = bool(self.state_conditioned_router)
         self.router_temp = float(self.router_temp)
         self.step_top_k = int(self.step_top_k)
+        self.num_queries = max(1, int(self.num_queries))
         self.dtype = str(self.dtype)
         self.offload_min_depth = None if self.offload_min_depth is None else int(self.offload_min_depth)
         self.mmap_dir = None if self.mmap_dir is None else str(self.mmap_dir)
@@ -228,6 +238,41 @@ class LatticeKBConfig:
         self.seed = int(self.seed)
         if self.level_decays is not None:
             self.level_decays = tuple(float(x) for x in self.level_decays)
+
+    @classmethod
+    def v44_multi_query(
+        cls,
+        *,
+        key_dim: int = 256,
+        value_dim: int = 2048,
+        num_queries: int = 4,
+        num_paths: int = 16,
+        step_top_k: int = 3,
+        router_hidden_dim: int = 1024,
+        router_num_layers: int = 2,
+        state_conditioned_router: bool = True,
+        dyadic_depths: tuple[int, ...] = DEFAULT_DEPTHS,
+        dtype: str = "int4",
+        offload_min_depth: int | None = None,
+        mmap_dir: str | None = None,
+        seed: int = 0,
+    ) -> LatticeKBConfig:
+        """Recommended v4.4 10B-100B+ multi-query preset (256D keys, Q=4, P=16, step_top_k=3)."""
+        return cls(
+            key_dim=key_dim,
+            value_dim=value_dim,
+            num_queries=num_queries,
+            num_paths=num_paths,
+            step_top_k=step_top_k,
+            router_hidden_dim=router_hidden_dim,
+            router_num_layers=router_num_layers,
+            state_conditioned_router=state_conditioned_router,
+            dyadic_depths=dyadic_depths,
+            dtype=dtype,
+            offload_min_depth=offload_min_depth,
+            mmap_dir=mmap_dir,
+            seed=seed,
+        )
 
     @property
     def is_int4(self) -> bool:
@@ -250,6 +295,8 @@ class LatticeKBConfig:
             alpha=self.alpha,
             level_decays=self.level_decays,
             router_hidden_dim=self.router_hidden_dim,
+            router_num_layers=self.router_num_layers,
+            state_conditioned_router=self.state_conditioned_router,
             router_temp=self.router_temp,
             step_top_k=self.step_top_k,
             dtype=self.dtype,
@@ -268,8 +315,11 @@ class LatticeKBConfig:
             "alpha": self.alpha,
             "level_decays": None if self.level_decays is None else list(self.level_decays),
             "router_hidden_dim": self.router_hidden_dim,
+            "router_num_layers": self.router_num_layers,
+            "state_conditioned_router": self.state_conditioned_router,
             "router_temp": self.router_temp,
             "step_top_k": self.step_top_k,
+            "num_queries": self.num_queries,
             "dtype": self.dtype,
             "offload_min_depth": self.offload_min_depth,
             "mmap_dir": self.mmap_dir,
@@ -295,7 +345,7 @@ LatticeConfig = LatticeKBConfig
 
 @dataclass
 class LatticeReadout:
-    """NatLang serving readout wrapping ``lattice_memory.LatticeReadout`` (v4.3) with rich ``K = L + P`` slots."""
+    """NatLang serving readout wrapping ``lattice_memory.LatticeReadout`` (v4.4) with ``K = L + P`` or ``Q * (L + P)`` rich slots."""
 
     values: torch.Tensor
     shallow_values: torch.Tensor
@@ -308,6 +358,9 @@ class LatticeReadout:
     level_confidences: torch.Tensor | None = None
     path_confidences: torch.Tensor | None = None
     router_paths: torch.Tensor | None = None
+    multi_query_slots: torch.Tensor | None = None  # (..., Q * (L + P), value_dim) when Q > 1
+    multi_query_scores: torch.Tensor | None = None  # (..., Q * (L + P)) when Q > 1
+    multi_query_keys: torch.Tensor | None = None  # (..., Q, key_dim) when Q > 1
     core_readout: CoreLatticeReadout | None = None
 
     @property
@@ -324,7 +377,9 @@ class LatticeReadout:
         return self.values
 
     def rich_slots(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(slots [..., K, value_dim], scores [..., K])`` with ``K = L + P`` neighborhood slots."""
+        """Return ``(slots [..., K_eff, value_dim], scores [..., K_eff])`` where ``K_eff = Q * (L + P)`` (or ``L + P``)."""
+        if self.multi_query_slots is not None and self.multi_query_scores is not None:
+            return self.multi_query_slots, self.multi_query_scores
         parts_v: list[torch.Tensor] = []
         parts_c: list[torch.Tensor] = []
         if self.level_values:
@@ -418,6 +473,34 @@ def _wrap_readout(core_ro: CoreLatticeReadout, min_hit_confidence: float) -> Lat
     )
 
 
+def _collapse_multi_query_readout(ro_q: LatticeReadout, multi_q: torch.Tensor) -> LatticeReadout:
+    """Collapse a ``(..., Q, ...)`` multi-query readout into one ``LatticeReadout`` preserving all ``Q * (L + P)`` rich slots."""
+    lead_shape = multi_q.shape[:-2]
+    q_count = int(multi_q.shape[-2])
+    slots_q, scores_q = ro_q.rich_slots()  # (..., Q, K, value_dim), (..., Q, K)
+    k_per_q = int(slots_q.shape[-2])
+    val_dim = int(slots_q.shape[-1])
+    mq_slots = slots_q.reshape(*lead_shape, q_count * k_per_q, val_dim)
+    mq_scores = scores_q.reshape(*lead_shape, q_count * k_per_q)
+    return LatticeReadout(
+        values=ro_q.values.mean(dim=-2),
+        shallow_values=ro_q.shallow_values.mean(dim=-2),
+        deep_values=ro_q.deep_values.mean(dim=-2),
+        confidence=ro_q.confidence.amax(dim=-1),
+        occupancy=ro_q.occupancy.amax(dim=-1),
+        hit_mask=ro_q.hit_mask.any(dim=-1),
+        level_values=[lv.mean(dim=-2) for lv in ro_q.level_values],
+        path_values=None if ro_q.path_values is None else ro_q.path_values.mean(dim=-3),
+        level_confidences=None if ro_q.level_confidences is None else ro_q.level_confidences.amax(dim=-2),
+        path_confidences=None if ro_q.path_confidences is None else ro_q.path_confidences.amax(dim=-2),
+        router_paths=ro_q.router_paths,
+        multi_query_slots=mq_slots,
+        multi_query_scores=mq_scores,
+        multi_query_keys=multi_q,
+        core_readout=ro_q.core_readout,
+    )
+
+
 def _readout_to_retrieved_bank(
     query_keys: torch.Tensor,
     ro: LatticeReadout,
@@ -427,9 +510,34 @@ def _readout_to_retrieved_bank(
     ngram_order: int = 1,
     mode: str = "rich",
 ) -> RetrievedBank:
-    """Convert a NatLang ``LatticeReadout`` into a ``RetrievedBank`` (default ``mode='rich'`` -> ``K = L + P``)."""
+    """Convert a NatLang ``LatticeReadout`` into a ``RetrievedBank`` (``K = L + P`` or ``Q * (L + P)``)."""
     k_norm = F.normalize(query_keys.float(), dim=-1, eps=1e-6).to(query_keys.dtype)
-    if mode == "rich":
+    is_mq = mode == "rich" and ro.multi_query_slots is not None and ro.multi_query_scores is not None
+    if is_mq:
+        assert ro.multi_query_slots is not None and ro.multi_query_scores is not None
+        payloads = ro.multi_query_slots
+        scores = ro.multi_query_scores
+        k_total = int(payloads.shape[-2])
+        q_count = int(ro.multi_query_keys.shape[-2]) if ro.multi_query_keys is not None else 1
+        base_k = max(1, k_total // max(1, q_count))
+        base_depths: list[float] = []
+        if ro.level_values:
+            base_depths.extend(float(d) for d in depths[: len(ro.level_values)])
+        if ro.path_values is not None:
+            base_depths.extend([float(depths[-1])] * int(ro.path_values.shape[-2]))
+        if len(base_depths) != base_k:
+            base_depths = [float(depths[-1])] * base_k
+        depths_vec = torch.tensor(base_depths * q_count, dtype=torch.float32, device=query_keys.device)
+        if ro.multi_query_keys is not None:
+            mq_norm = F.normalize(ro.multi_query_keys.float(), dim=-1, eps=1e-6).to(query_keys.dtype)
+            keys_r = (
+                mq_norm.unsqueeze(-2)
+                .expand(*mq_norm.shape[:-1], base_k, mq_norm.shape[-1])
+                .reshape(*query_keys.shape[:-1], k_total, query_keys.shape[-1])
+            )
+        else:
+            keys_r = k_norm.unsqueeze(-2).expand(*k_norm.shape[:-1], k_total, k_norm.shape[-1])
+    elif mode == "rich":
         payloads, scores = ro.rich_slots()
         depths_list: list[float] = []
         if ro.level_values:
@@ -439,6 +547,8 @@ def _readout_to_retrieved_bank(
         if not depths_list:
             depths_list = [float(depths[-1])]
         depths_vec = torch.tensor(depths_list, dtype=torch.float32, device=query_keys.device)
+        k_total = int(payloads.shape[-2])
+        keys_r = k_norm.unsqueeze(-2).expand(*k_norm.shape[:-1], k_total, k_norm.shape[-1])
     elif mode == "levels" and ro.level_values:
         payloads = torch.stack(ro.level_values, dim=-2)
         scores = (
@@ -449,15 +559,17 @@ def _readout_to_retrieved_bank(
         depths_vec = torch.tensor(
             [float(d) for d in depths[: len(ro.level_values)]], dtype=torch.float32, device=query_keys.device
         )
+        k_total = int(payloads.shape[-2])
+        keys_r = k_norm.unsqueeze(-2).expand(*k_norm.shape[:-1], k_total, k_norm.shape[-1])
     else:
         payloads = ro.values.unsqueeze(-2)
         scores = ro.confidence.unsqueeze(-1)
         depths_vec = torch.tensor([float(depths[-1])], dtype=torch.float32, device=query_keys.device)
+        k_total = int(payloads.shape[-2])
+        keys_r = k_norm.unsqueeze(-2).expand(*k_norm.shape[:-1], k_total, k_norm.shape[-1])
 
-    k_slots = int(payloads.shape[-2])
-    keys_r = k_norm.unsqueeze(-2).expand(*k_norm.shape[:-1], k_slots, k_norm.shape[-1])
     valid = scores > 0.0
-    slot_depths = depths_vec.view(*([1] * (scores.ndim - 1)), k_slots).expand_as(scores)
+    slot_depths = depths_vec.view(*([1] * (scores.ndim - 1)), k_total).expand_as(scores)
 
     if query_keys.ndim == 2:
         keys_r = keys_r.unsqueeze(0)
@@ -677,7 +789,7 @@ class SparseLatticeDelta:
 
 
 class LatticePositionKB(nn.Module):
-    """NatLang Position-Memory KB over Shared Graded Lattice Memory (v4)."""
+    """NatLang Position-Memory KB over Shared Graded Lattice Memory (v4.4)."""
 
     def __init__(
         self,
@@ -686,6 +798,7 @@ class LatticePositionKB(nn.Module):
         scopes: Sequence[str] = ("default",),
         metadata: Mapping[str, Any] | None = None,
         bank: DifferentiableLatticeMemory | None = None,
+        query_projector: MultiQueryLatticeProjector | None = None,
         device: str | torch.device | None = None,
     ) -> None:
         super().__init__()
@@ -695,6 +808,17 @@ class LatticePositionKB(nn.Module):
         self.bank: DifferentiableLatticeMemory = (
             bank if bank is not None else DifferentiableLatticeMemory(self.config.to_core_config())
         )
+        if query_projector is not None:
+            self.query_projector: MultiQueryLatticeProjector | None = query_projector
+        elif self.config.num_queries > 1:
+            self.query_projector = MultiQueryLatticeProjector(
+                self.config.key_dim,
+                self.config.key_dim,
+                num_queries=self.config.num_queries,
+                seed=self.config.seed,
+            )
+        else:
+            self.query_projector = None
         self._scope_banks = nn.ModuleDict()
         self.scopes: tuple[str, ...] = tuple(dict.fromkeys(_split_scope_items(scopes) or ["default"]))
         self.scope_to_id: dict[str, int] = {s: i for i, s in enumerate(self.scopes)}
@@ -740,8 +864,11 @@ class LatticePositionKB(nn.Module):
 
     def state_fingerprint(self) -> str:
         h = hashlib.sha256()
-        h.update(f"{LATTICE_SCHEMA_V4}:rev={self._revision}:n={self.num_records}".encode("utf-8"))
+        h.update(f"{LATTICE_SCHEMA_V4}:rev={self._revision}:n={self.num_records}:q={self.config.num_queries}".encode("utf-8"))
         h.update(self.router_fingerprint().encode("utf-8"))
+        if self.query_projector is not None:
+            for name, tensor in sorted(self.query_projector.state_dict().items()):
+                h.update(name.encode("utf-8") + _tensor_bytes(tensor.detach().cpu().float()))
         for lvl in range(self.bank.num_levels):
             if self.bank.is_level_offloaded(lvl):
                 d = self.bank.depths[lvl]
@@ -976,6 +1103,65 @@ class LatticePositionKB(nn.Module):
             return removed
 
     @torch.no_grad()
+    def write_two_pass(
+        self,
+        batches: Iterable[
+            tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
+        ],
+        *,
+        coarse_levels: int | None = None,
+        clear_first: bool = True,
+        track_raw_log: bool = False,
+        scope: str | None = None,
+    ) -> None:
+        """2-pass O(N) streaming corpus build eliminating coarse-drift mismatch at 10M+ facts (v4.4)."""
+        dev = self.device
+        default_sc = scope or (self.scopes[0] if self.scopes else "default")
+        materialized = list(batches)
+        with self._lock:
+            if clear_first:
+                self._scope_banks = nn.ModuleDict()
+                self._raw_keys = torch.empty((0, self.config.key_dim), dtype=torch.float32)
+                self._raw_values = torch.empty((0, self.config.value_dim), dtype=torch.float32)
+                self._raw_weights = torch.empty((0,), dtype=torch.float32)
+                self._raw_ids, self._raw_scopes, self._raw_packages = [], [], []
+
+            dev_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
+            for item in materialized:
+                k, v = item[0], item[1]
+                w = item[2] if len(item) > 2 else None
+                dev_batches.append((k.to(dev), v.to(dev), None if w is None else w.to(dev)))
+                if track_raw_log and k.numel() > 0:
+                    n_b = int(k.shape[0])
+                    k_cpu = k.detach().cpu().float()
+                    v_cpu = v.detach().cpu().float()
+                    w_cpu = torch.ones(n_b, dtype=torch.float32) if w is None else w.detach().cpu().float().reshape(n_b)
+                    base_idx = len(self._raw_ids)
+                    self._raw_keys = torch.cat((self._raw_keys, k_cpu), dim=0) if self._raw_keys.numel() else k_cpu
+                    self._raw_values = torch.cat((self._raw_values, v_cpu), dim=0) if self._raw_values.numel() else v_cpu
+                    self._raw_weights = torch.cat((self._raw_weights, w_cpu), dim=0) if self._raw_weights.numel() else w_cpu
+                    self._raw_ids.extend(f"rec_{base_idx + i}" for i in range(n_b))
+                    self._raw_scopes.extend([default_sc] * n_b)
+                    self._raw_packages.extend([""] * n_b)
+
+            self.bank.write_two_pass(dev_batches, coarse_levels=coarse_levels, clear_first=clear_first)
+            if default_sc not in self.scopes:
+                self.scopes = tuple(dict.fromkeys([*self.scopes, default_sc]))
+                self.scope_to_id = {s: i for i, s in enumerate(self.scopes)}
+            self._bump_revision()
+
+    def make_sparse_rms_updater(
+        self,
+        *,
+        lr: float = 1e-2,
+        beta: float = 0.99,
+        eps: float = 1e-6,
+        weight_decay: float = 0.0,
+    ) -> SparseNodeRMSUpdater:
+        """Create a ``SparseNodeRMSUpdater`` (4 bytes/node -> 52 MB at 100B params) bound to this KB's bank."""
+        return SparseNodeRMSUpdater(self.bank, lr=lr, beta=beta, eps=eps, weight_decay=weight_decay)
+
+    @torch.no_grad()
     def apply_staleness_decay(self, decays: Sequence[float] | None = None) -> None:
         with self._lock:
             self.bank.apply_staleness_decay(decays)
@@ -1058,6 +1244,20 @@ class LatticePositionKB(nn.Module):
                 self._total_hits += int(ro.hit_mask.sum().item())
             return ro
 
+    def read_multi_query(
+        self,
+        query: torch.Tensor,
+        *,
+        scope: str | Sequence[str] | None = None,
+        record_telemetry: bool = True,
+    ) -> LatticeReadout:
+        """Vectorized Q-way multi-query lookup yielding ``Q * (L + P)`` rich slots when ``num_queries > 1``."""
+        if self.query_projector is None:
+            return self.read(query, scope=scope, record_telemetry=record_telemetry)
+        multi_q = self.query_projector(query)  # (..., Q, key_dim)
+        ro_q = self.read(multi_q, scope=scope, record_telemetry=record_telemetry)
+        return _collapse_multi_query_readout(ro_q, multi_q)
+
     def retrieve_bank(
         self,
         query_keys: torch.Tensor,
@@ -1067,11 +1267,38 @@ class LatticePositionKB(nn.Module):
         mode: str = "rich",
         record_telemetry: bool = True,
     ) -> RetrievedBank:
-        """Return a ``RetrievedBank`` with rich ``K = L + P`` neighborhood slots (default ``mode='rich'``)."""
-        ro = self.read(query_keys, scope=scope, record_telemetry=record_telemetry)
+        """Return a ``RetrievedBank`` with rich ``K = L + P`` (or ``Q * (L + P)`` when ``num_queries > 1``) slots."""
+        ro = (
+            self.read_multi_query(query_keys, scope=scope, record_telemetry=record_telemetry)
+            if self.query_projector is not None
+            else self.read(query_keys, scope=scope, record_telemetry=record_telemetry)
+        )
         return _readout_to_retrieved_bank(
             query_keys,
             ro,
+            depths=self.config.dyadic_depths,
+            num_paths=self.config.num_paths,
+            ngram_order=ngram_order,
+            mode=mode,
+        )
+
+    def retrieve_multi_query_bank(
+        self,
+        multi_queries: torch.Tensor,
+        *,
+        scope: str | Sequence[str] | None = None,
+        ngram_order: int = 1,
+        mode: str = "rich",
+        record_telemetry: bool = True,
+    ) -> RetrievedBank:
+        """Vectorized retrieval over pre-projected ``(..., Q, key_dim)`` queries -> ``Q * (L + P)`` rich slots."""
+        if multi_queries.ndim < 3:
+            raise ValueError(f"Expected multi_queries shape (..., Q, key_dim), got {tuple(multi_queries.shape)}")
+        ro_q = self.read(multi_queries, scope=scope, record_telemetry=record_telemetry)
+        collapsed = _collapse_multi_query_readout(ro_q, multi_queries)
+        return _readout_to_retrieved_bank(
+            multi_queries.mean(dim=-2),
+            collapsed,
             depths=self.config.dyadic_depths,
             num_paths=self.config.num_paths,
             ngram_order=ngram_order,
@@ -1127,11 +1354,21 @@ class LatticePositionKB(nn.Module):
         return cloned, report
 
     def clone_detached(self) -> LatticePositionKB:
+        qp_copy = None
+        if self.query_projector is not None:
+            qp_copy = MultiQueryLatticeProjector(
+                self.query_projector.in_dim,
+                self.query_projector.key_dim,
+                num_queries=self.query_projector.num_queries,
+                seed=self.config.seed,
+            ).to(self.device)
+            qp_copy.load_state_dict(self.query_projector.state_dict())
         out = LatticePositionKB(
             LatticeKBConfig.from_dict(self.config.to_dict()),
             scopes=self.scopes,
             metadata=dict(self.metadata),
             bank=self.bank.clone_detached(),
+            query_projector=qp_copy,
         )
         for sc, sb in self._scope_banks.items():
             sb_copy = DifferentiableLatticeMemory(out.bank.config, router=out.router).to(out.device)
@@ -1161,6 +1398,8 @@ class LatticePositionKB(nn.Module):
             h = self._total_hits
             return {
                 **tel,
+                "num_queries": int(self.config.num_queries),
+                "multi_query_active": self.query_projector is not None,
                 "scopes": list(self.scopes),
                 "scoped_banks": len(self._scope_banks),
                 "num_records": self.num_records,
@@ -1181,7 +1420,7 @@ class LatticePositionKB(nn.Module):
                 sc: _extract_bank_sparse(sb, quantize=quantize).to_payload()
                 for sc, sb in self._scope_banks.items()
             }
-            return {
+            payload: dict[str, Any] = {
                 "schema": LATTICE_SCHEMA_V4,
                 "config": self.config.to_dict(),
                 "scopes": list(self.scopes),
@@ -1200,6 +1439,11 @@ class LatticePositionKB(nn.Module):
                     "packages": list(self._raw_packages),
                 },
             }
+            if self.query_projector is not None:
+                payload["query_projector_state_dict"] = {
+                    k: v.detach().cpu() for k, v in self.query_projector.state_dict().items()
+                }
+            return payload
 
     @classmethod
     def from_payload(
@@ -1216,6 +1460,12 @@ class LatticePositionKB(nn.Module):
         )
         if "router_state_dict" in payload and payload["router_state_dict"] is not None:
             kb.router.load_state_dict(payload["router_state_dict"])
+        if (
+            kb.query_projector is not None
+            and "query_projector_state_dict" in payload
+            and payload["query_projector_state_dict"] is not None
+        ):
+            kb.query_projector.load_state_dict(payload["query_projector_state_dict"])
         if "level_logits" in payload and payload["level_logits"] is not None:
             with torch.no_grad():
                 kb.bank.level_logits.copy_(payload["level_logits"].to(kb.device))
@@ -1384,6 +1634,25 @@ class LayeredLatticePositionKB(nn.Module):
             core_readout=out.core_readout,
         )
 
+    @property
+    def query_projector(self) -> MultiQueryLatticeProjector | None:
+        return self.base_kb.query_projector
+
+    def read_multi_query(
+        self,
+        query: torch.Tensor,
+        *,
+        scope: str | Sequence[str] | None = None,
+        record_telemetry: bool = True,
+    ) -> LatticeReadout:
+        """Vectorized Q-way multi-query lookup over the layered stack -> ``Q * (L + P)`` rich slots."""
+        qp = self.base_kb.query_projector
+        if qp is None:
+            return self.read(query, scope=scope, record_telemetry=record_telemetry)
+        multi_q = qp(query)
+        ro_q = self.read(multi_q, scope=scope, record_telemetry=record_telemetry)
+        return _collapse_multi_query_readout(ro_q, multi_q)
+
     def retrieve_bank(
         self,
         query_keys: torch.Tensor,
@@ -1393,8 +1662,12 @@ class LayeredLatticePositionKB(nn.Module):
         mode: str = "rich",
         record_telemetry: bool = True,
     ) -> RetrievedBank:
-        """Return a ``RetrievedBank`` with rich ``K = L + P`` neighborhood slots over the layered stack."""
-        ro = self.read(query_keys, scope=scope, record_telemetry=record_telemetry)
+        """Return a ``RetrievedBank`` with rich ``K = L + P`` (or ``Q * (L + P)``) slots over the layered stack."""
+        ro = (
+            self.read_multi_query(query_keys, scope=scope, record_telemetry=record_telemetry)
+            if self.base_kb.query_projector is not None
+            else self.read(query_keys, scope=scope, record_telemetry=record_telemetry)
+        )
         return _readout_to_retrieved_bank(
             query_keys,
             ro,
@@ -1795,6 +2068,7 @@ __all__ = [
     "LayeredLatticePositionKB",
     "MergeDiagnostics",
     "MultiOrderLatticeBank",
+    "MultiQueryLatticeProjector",
     "PruningReport",
     "ResidualLatticeMerger",
     "RetrievedBank",
@@ -1802,6 +2076,7 @@ __all__ = [
     "SparseDeltaLattice",
     "SparseLatticeDelta",
     "SparseLevelData",
+    "SparseNodeRMSUpdater",
     "apply_core_sparse_delta",
     "apply_sparse_delta",
     "build_binomial_table",

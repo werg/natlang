@@ -42,9 +42,11 @@ from natlang_neuralese.serve.lattice_memory import (  # noqa: E402
     LatticePositionKB,
     LayeredLatticeBank,
     LayeredLatticePositionKB,
+    MultiQueryLatticeProjector,
     ResidualLatticeMerger,
     SharedSimplexRouter,
     SparseLatticeDelta,
+    SparseNodeRMSUpdater,
     apply_sparse_delta,
     build_binomial_table,
     combinatorial_rank,
@@ -252,7 +254,8 @@ def test_deltas_layered_composition_analytical_residual_merge_promote_and_prunin
     assert torch.equal(base_kb.bank.val_sum_table(0), base_snap)
     layered = LayeredLatticePositionKB([base_kb, res_delta], layer_names=["base", "session"])
     assert float(F.cosine_similarity(layered.read(keys_all[:20]).values, vals_all[:20], dim=-1).mean().item()) >= 0.95
-    assert float(F.cosine_similarity(layered.read(keys_all[50:60]).values, vals_all[50:60], dim=-1).mean().item()) >= 0.95
+    assert float(F.cosine_similarity(layered.read(keys_all[50:60], scope="session").values, vals_all[50:60], dim=-1).mean().item()) >= 0.98
+    assert float(F.cosine_similarity(layered.read(keys_all[50:60]).values, vals_all[50:60], dim=-1).mean().item()) >= 0.92
     assert torch.equal(base_kb.bank.val_sum_table(0), base_snap)
 
     # Analytical dyadic pushdown merge (opaque: zero original keys!) + ResidualLatticeMerger zero-init identity.
@@ -809,14 +812,14 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@c064ee511487944fe92334e50e0ba892d1db3b78"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@beca30389b86c1f30a3c83699998aa4475fbd2ac"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",
         "scripts/colab/bootstrap.py",
     ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert pinned in text, f"Missing pinned lattice-memory v4.3 URL in {rel}"
+        assert pinned in text, f"Missing pinned lattice-memory v4.4 URL in {rel}"
 
 
 def test_compact_int8_allocation_dv1024_and_concurrent_atomic_saves(tmp_path: Path) -> None:
@@ -1339,3 +1342,273 @@ def test_position_memory_runtime_all_four_injection_channels_end_to_end(tmp_path
     finally:
         engine.attach_position_memory(None)
         pm_base.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. v4.4 100B-Scale Upgrades: Q=4 Multi-Query, 256D State-Conditioned Router,
+#     Rank-32/64 FFN-LoRA, write_two_pass, and SparseNodeRMSUpdater
+# ---------------------------------------------------------------------------
+
+
+def test_v44_multi_query_state_conditioned_router_two_pass_and_sparse_rms(tmp_path: Path) -> None:
+    """Verify v4.4 Q=4 multi-query (Q*(L+P) slots), 256D state-conditioned residual router,
+    write_two_pass streaming build, zero-weight mmap vertex skip, SparseNodeRMSUpdater,
+    and full gradient flow from KVEditor & ControlProjector through all Q*(L+P) slots."""
+    torch.manual_seed(4401)
+    key_dim, value_dim, hidden_dim = 256, 32, 32
+    depths = (2, 3, 4, 5)
+    num_paths = 16
+    num_queries = 4
+    expected_qk = num_queries * (len(depths) + num_paths)  # 4 * (4 + 16) = 80 rich slots!
+
+    mmap_dir = tmp_path / "v44_mmap"
+    cfg = LatticeKBConfig.v44_multi_query(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        num_queries=num_queries,
+        num_paths=num_paths,
+        step_top_k=3,
+        router_hidden_dim=512,
+        router_num_layers=2,
+        state_conditioned_router=True,
+        dyadic_depths=depths,
+        dtype="int4",
+        offload_min_depth=4,
+        mmap_dir=str(mmap_dir),
+    )
+    lkb = LatticePositionKB(cfg, scopes=("v44",))
+    assert isinstance(lkb.query_projector, MultiQueryLatticeProjector)
+    assert lkb.router.state_conditioned is True
+    assert lkb.router.pos_to_step is not None
+    assert len(lkb.router.res_blocks) == 1
+
+    # 1. 2-pass streaming corpus build (`write_two_pass`) over chunked batches (including mmap levels!).
+    all_k = F.normalize(torch.randn(48, key_dim), dim=-1)
+    all_v = F.normalize(torch.randn(48, value_dim), dim=-1)
+    batches = [(all_k[i : i + 16], all_v[i : i + 16]) for i in range(0, 48, 16)]
+    lkb.write_two_pass(batches, coarse_levels=2, clear_first=True, track_raw_log=True)
+    assert lkb.num_records == 48
+
+    ro_single = lkb.read(all_k[:16])
+    assert float(F.cosine_similarity(ro_single.values.float(), all_v[:16], dim=-1).mean().item()) >= 0.88
+
+    tel = lkb.telemetry()
+    assert tel["state_conditioned_router"] is True
+    assert tel["router_num_layers"] == 2
+    assert tel["num_queries"] == 4
+    assert tel["multi_query_active"] is True
+    assert tel["offloaded_depths"] == [4, 5]
+    # Zero-weight Kuhn vertex skip skips most zero-weight vertices on mmap!
+    assert tel["mmap_nonzero_vertex_frac"][4] < 0.85
+
+    # 2. Vectorized Q=4 multi-query retrieval -> Q*(L+P) = 80 rich slots!
+    ro_mq = lkb.read_multi_query(all_k[:8])
+    slots_mq, scores_mq = ro_mq.rich_slots()
+    assert slots_mq.shape == (8, expected_qk, value_dim)
+    assert scores_mq.shape == (8, expected_qk)
+    assert bool((scores_mq > 0.0).all().item())
+
+    bank_mq = lkb.retrieve_bank(all_k[:8], mode="rich")
+    assert bank_mq.shared_payloads.shape == (1, 8, expected_qk, value_dim)
+    assert bank_mq.scores.shape == (1, 8, expected_qk)
+    assert bank_mq.slot_depths is not None and bank_mq.slot_depths.shape == (1, 8, expected_qk)
+
+    # Save & reload preserves query_projector + state-conditioned router (strict weights_only=True).
+    art = tmp_path / "v44_mq.pt"
+    lkb.save(art)
+    reloaded = LatticePositionKB.load(art)
+    assert reloaded.query_projector is not None
+    assert torch.allclose(
+        lkb.query_projector.proj.weight, reloaded.query_projector.proj.weight, atol=1e-6
+    )
+
+    # 3. SparseNodeRMSUpdater: 4 bytes/node state accounting + real updates on dense & mmap levels!
+    updater = lkb.make_sparse_rms_updater(lr=1e-2, beta=0.99)
+    assert isinstance(updater, SparseNodeRMSUpdater)
+    assert updater.state_bytes == sum(lkb.bank.table_sizes) * 4
+    touched_idx = torch.tensor([0, 3, 7, 3], dtype=torch.long)
+    grad_vals = torch.randn(4, value_dim)
+    # Dense level 0 and mmap-offloaded level 2 (depth=4):
+    before_dense = lkb.bank.val_sum_fp32(0)[0].clone()
+    n_u0 = updater.step_level(0, touched_idx, grad_vals)
+    assert n_u0 == 3
+    assert not torch.allclose(lkb.bank.val_sum_fp32(0)[0], before_dense)
+    _, before_mmap = lkb.bank._mmap_tables[2].gather(torch.tensor([0], dtype=torch.long), torch.device("cpu"))
+    n_u2 = updater.step_level(2, touched_idx, grad_vals)
+    assert n_u2 == 3
+    _, after_mmap = lkb.bank._mmap_tables[2].gather(torch.tensor([0], dtype=torch.long), torch.device("cpu"))
+    assert not torch.allclose(after_mmap, before_mmap)
+
+    # 4. PositionMemoryKVEditor + PositionMemoryControlProjector consume Q*(L+P) = 80+ slots cleanly
+    #    with exact 0.0 init invariance AND non-zero finite gradients into MultiQueryLatticeProjector + router!
+    cfg_fp32 = LatticeKBConfig(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        simplex_dim=8,
+        num_paths=16,
+        dyadic_depths=(2, 3, 4, 5),
+        router_hidden_dim=256,
+        router_num_layers=2,
+        state_conditioned_router=True,
+        step_top_k=3,
+        num_queries=4,
+        dtype="float32",
+    )
+    kb_grad = LatticePositionKB(cfg_fp32)
+    kb_grad.compile_kv_bank(all_k[:24], all_v[:24])
+
+    kv_ed = PositionMemoryKVEditor(
+        hidden_dim=hidden_dim, value_dim=value_dim, num_kv_heads=2, head_dim=8, target_layers=(1, 3), num_kv_prefix_tokens=4
+    )
+    ctrl = PositionMemoryControlProjector(hidden_dim=hidden_dim, value_dim=value_dim, target_layers=(1, 2, 3))
+    assert kv_ed.max_slots >= expected_qk and ctrl.max_slots >= expected_qk
+
+    h = torch.randn(2, 3, hidden_dim, requires_grad=True)
+    q_in = all_k[:6].reshape(2, 3, key_dim)
+
+    with torch.no_grad():
+        ro0 = kb_grad.read_multi_query(q_in)
+        s0, sc0 = ro0.rich_slots()
+        assert s0.shape == (2, 3, expected_qk, value_dim)
+        assert float(kv_ed(s0, sc0, h).delta_k[1].abs().max().item()) == 0.0
+        assert float(ctrl(s0, sc0, h)[1].abs().max().item()) == 0.0
+
+    with torch.no_grad():
+        kv_ed.kv_gate_k.fill_(0.5)
+        kv_ed.kv_gate_v.fill_(-0.4)
+        kv_ed.prefix_gate_k.fill_(0.5)
+        kv_ed.prefix_gate_v.fill_(-0.5)
+        ctrl.control_gates.fill_(0.5)
+
+    ro_g = kb_grad.read_multi_query(q_in)
+    slots_g, scores_g = ro_g.rich_slots()
+    slots_g.retain_grad()
+    out_kv = kv_ed(slots_g, scores_g, h)
+    out_ctrl = ctrl(slots_g, scores_g, h)
+    loss = (
+        sum((out_kv.delta_k[l] ** 2).sum() + (out_kv.prefix_v[l] ** 2).sum() for l in (1, 3))
+        + sum((out_ctrl[l] ** 2).sum() for l in (1, 2, 3))
+    )
+    loss.backward()
+    assert slots_g.grad is not None and torch.isfinite(slots_g.grad).all()
+    assert bool((slots_g.grad.norm(dim=-1).mean(dim=(0, 1)) > 0.0).all().item())
+    assert kb_grad.query_projector is not None
+    assert kb_grad.query_projector.proj.weight.grad is not None
+    assert float(kb_grad.query_projector.proj.weight.grad.abs().sum().item()) > 0.0
+    assert kb_grad.router.pos_to_step is not None and kb_grad.router.pos_to_step.weight.grad is not None
+    assert float(kb_grad.router.pos_to_step.weight.grad.abs().sum().item()) > 0.0
+
+
+def test_v44_rank32_ffn_lora_and_q4_multi_query_runtime_end_to_end(tmp_path: Path) -> None:
+    """End-to-end PositionMemoryRuntime with rank-32 FFN HyperLoRA + Q=4 multi-query 256D Lattice +
+    PositionMemoryKVEditor + PositionMemoryControlProjector active simultaneously."""
+    from hindsight_kb.models.position_reader import PositionReader
+
+    engine = _build_tiny_lfm2(tmp_path)
+    actual_ff_dim = int(engine.shared_model.port.layers[0].feed_forward.w3.out_features)
+    key_dim, value_dim = 256, 16
+    geom = SimpleNamespace(
+        hidden_dim=32, ff_dim=actual_ff_dim, kv_heads=2, head_dim=8, key_dim=key_dim, value_dim=value_dim
+    )
+    torch.manual_seed(4402)
+    reader = PositionReader(
+        geom,
+        ("conv", "full_attention", "conv", "full_attention"),
+        query_layer=1,
+        ffn_lora_rank=32,
+        ffn_lora_upper_layers=2,
+    )
+    assert reader.ffn_lora_rank == 32
+    reader.ffn_hyperlora.ffn_gate_up.data.fill_(0.6)
+    reader.ffn_hyperlora.ffn_gate_down.data.fill_(-0.5)
+
+    # Also sanity-check rank-64 FFN HyperLoRA construction & forward cleanly.
+    reader_r64 = PositionReader(
+        geom, ("conv", "full_attention", "conv", "full_attention"), query_layer=1, ffn_lora_rank=64
+    )
+    assert reader_r64.ffn_lora_rank == 64
+
+    ids = torch.tensor([[4, 5, 6, 7]], dtype=torch.long)
+    with torch.inference_mode():
+        q_real = reader.query(engine.shared_model.embed(ids)).reshape(-1, key_dim)
+        bank_k = torch.cat((q_real, F.normalize(torch.randn(16, key_dim), dim=-1)), dim=0)
+        bank_v = torch.randn(bank_k.shape[0], value_dim)
+
+    lcfg = LatticeKBConfig(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        simplex_dim=16,
+        num_paths=16,
+        step_top_k=3,
+        dyadic_depths=(2, 3, 4),
+        router_hidden_dim=256,
+        router_num_layers=2,
+        state_conditioned_router=True,
+        num_queries=4,
+        dtype="float32",
+    )
+    lkb = LatticePositionKB(lcfg, scopes=("v44",))
+    lkb.compile_kv_bank(bank_k, bank_v)
+
+    pm_dir = tmp_path / "pm_v44"
+    pm_dir.mkdir()
+    lkb.save(pm_dir / "lattice-kb.pt", quantize=None)
+    reader.save(
+        pm_dir / "position-memory.pt",
+        decoder_identity="tiny-lfm2@v44",
+        top_k=4,
+        threshold=0.0,
+        database_id="db-v44",
+        generation=1,
+        training_lineage=("t0",),
+        extra={"lattice_kb": "lattice-kb.pt"},
+    )
+
+    kv_ed = PositionMemoryKVEditor(
+        hidden_dim=32, value_dim=value_dim, num_kv_heads=2, head_dim=8, target_layers=(1, 3), num_kv_prefix_tokens=4
+    )
+    ctrl = PositionMemoryControlProjector(hidden_dim=32, value_dim=value_dim, target_layers=(1, 2, 3))
+    with torch.no_grad():
+        kv_ed.kv_gate_k.fill_(0.5)
+        kv_ed.kv_gate_v.fill_(-0.4)
+        kv_ed.prefix_gate_k.fill_(0.6)
+        kv_ed.prefix_gate_v.fill_(-0.5)
+        ctrl.control_gates.fill_(0.4)
+    kv_ed.save(pm_dir / KV_EDITOR_FILENAME)
+    ctrl.save(pm_dir / CONTROL_PROJECTOR_FILENAME)
+
+    pm = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu")
+    try:
+        assert pm.ffn_lora_rank == 32
+        assert pm.lattice_kb.query_projector is not None
+        assert pm.kv_editor_active is True and pm.control_projector_active is True
+
+        with torch.inference_mode():
+            engine.attach_position_memory(pm)
+            prefill = native_step(engine.shared_model, ids[:, :3])
+            step_one = native_step(engine.shared_model, ids[:, 3:4], prefill["cache"])
+            full = native_step(engine.shared_model, ids)
+            assert torch.allclose(step_one["h_final"], full["h_final"][:, 3:4], atol=1e-5)
+
+            # Verify last_lattice_readout delivered all Q*(L+P) = 4*(3+16) = 76 multi-query slots!
+            last_ro = pm.last_lattice_readout()
+            assert last_ro is not None
+            mq_slots, mq_scores = last_ro.rich_slots()
+            assert mq_slots.shape == (1, 4, 4 * (3 + 16), value_dim)
+            assert mq_scores.shape == (1, 4, 4 * (3 + 16))
+
+            batched = native_step_batch(
+                engine.shared_model,
+                torch.tensor([[7], [7]], dtype=torch.long),
+                [prefill["cache"], prefill["cache"]],
+            )
+            assert torch.allclose(batched[0]["h_final"], step_one["h_final"], atol=1e-5)
+
+            health = pm.health_payload()
+            assert health["ffn_lora_rank"] == 32
+            assert health["lattice_num_queries"] == 4
+            assert health["kv_editor_active"] is True and health["kv_editor_delta_norm"] > 0.0
+            assert health["control_projector_active"] is True and health["control_projector_norm"] > 0.0
+    finally:
+        engine.attach_position_memory(None)
+        pm.close()

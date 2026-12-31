@@ -1574,7 +1574,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--posmem-swapped-control-prob", type=float, default=0.35)
     ap.add_argument("--seesaw-steps", type=int, default=96)
     ap.add_argument("--seesaw-cycles", type=int, default=2)
-    ap.add_argument("--ffn-lora-rank", type=int, default=16)
+    ap.add_argument("--ffn-lora-rank", type=int, default=32, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 32, supports 32-64; 0 opts out)")
     ap.add_argument("--superposition-compression-ratio", type=float, default=4.0)
     ap.add_argument("--warmup-fixed-reads", type=int, default=16)
     ap.add_argument("--mtr-steps", type=int, default=64)

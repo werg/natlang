@@ -181,7 +181,7 @@ class PositionMemoryKVEditor(nn.Module):
         target_layers: Sequence[int],
         num_kv_prefix_tokens: int = 4,
         context_dim: int | None = None,
-        max_slots: int = 64,
+        max_slots: int = 128,
         max_gate_scale: float = 0.25,
     ) -> None:
         super().__init__()
@@ -518,7 +518,7 @@ class PositionMemoryControlProjector(nn.Module):
         num_layers: int | None = None,
         query_layer: int = 0,
         context_dim: int | None = None,
-        max_slots: int = 64,
+        max_slots: int = 128,
         max_gate_scale: float = 0.25,
     ) -> None:
         super().__init__()
@@ -1789,7 +1789,10 @@ class PositionMemoryRuntime:
         if active_kb is None:
             raise RuntimeError("Lattice lookup invoked without an attached lattice_kb")
 
-        readout = active_kb.read(query, scope=scope)
+        if getattr(active_kb, "query_projector", None) is not None and hasattr(active_kb, "read_multi_query"):
+            readout = active_kb.read_multi_query(query, scope=scope)
+        else:
+            readout = active_kb.read(query, scope=scope)
         self._last_readout_local.readout = readout
         self._record_hits(readout.hit_mask)
         return readout.deep_value
@@ -2143,6 +2146,7 @@ class PositionMemoryRuntime:
             ltel["attached_delta_count"] = len(attached_names)
             payload["lattice_memory"] = ltel
             payload["lattice_schema"] = str(ltel.get("schema", "shared_graded_lattice_v4"))
+            payload["lattice_num_queries"] = int(ltel.get("num_queries", 1))
             payload["active_slots"] = int(ltel.get("active_slots", 0))
             payload["total_slots"] = int(ltel.get("total_slots", 0))
             payload["miss_abstention_rate"] = float(ltel.get("miss_abstention_rate", 0.0))
