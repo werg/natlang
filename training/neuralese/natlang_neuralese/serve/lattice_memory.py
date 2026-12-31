@@ -1157,9 +1157,21 @@ class LatticePositionKB(nn.Module):
         beta: float = 0.99,
         eps: float = 1e-6,
         weight_decay: float = 0.0,
+        anchor_weight: float = 0.0,
+        grad_clip: float = 1.0,
+        capture_anchor: bool = False,
     ) -> SparseNodeRMSUpdater:
         """Create a ``SparseNodeRMSUpdater`` (4 bytes/node -> 52 MB at 100B params) bound to this KB's bank."""
-        return SparseNodeRMSUpdater(self.bank, lr=lr, beta=beta, eps=eps, weight_decay=weight_decay)
+        return SparseNodeRMSUpdater(
+            self.bank,
+            lr=lr,
+            beta=beta,
+            eps=eps,
+            weight_decay=weight_decay,
+            anchor_weight=anchor_weight,
+            grad_clip=grad_clip,
+            capture_anchor=capture_anchor,
+        )
 
     @torch.no_grad()
     def apply_staleness_decay(self, decays: Sequence[float] | None = None) -> None:
@@ -1182,6 +1194,7 @@ class LatticePositionKB(nn.Module):
         *,
         scope: str | Sequence[str] | None = None,
         record_telemetry: bool = True,
+        sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
         **_ignored: Any,
     ) -> LatticeReadout:
         """Read from the shared graded lattice with exact ``0 -> 0`` blank & scope abstention."""
@@ -1196,9 +1209,14 @@ class LatticePositionKB(nn.Module):
                     num_paths=self.config.num_paths,
                 )
             elif len(banks) == 1:
-                ro = _wrap_readout(banks[0].read(query), self.config.min_hit_confidence)
+                ro = _wrap_readout(
+                    banks[0].read(query, sparse_leaves=sparse_leaves), self.config.min_hit_confidence
+                )
             else:
-                ros = [_wrap_readout(b.read(query), self.config.min_hit_confidence) for b in banks]
+                ros = [
+                    _wrap_readout(b.read(query, sparse_leaves=sparse_leaves), self.config.min_hit_confidence)
+                    for b in banks
+                ]
                 vals = torch.stack([r.values for r in ros], dim=0).sum(dim=0)
                 sh = torch.stack([r.shallow_values for r in ros], dim=0).sum(dim=0)
                 dp = torch.stack([r.deep_values for r in ros], dim=0).sum(dim=0)
@@ -1250,12 +1268,13 @@ class LatticePositionKB(nn.Module):
         *,
         scope: str | Sequence[str] | None = None,
         record_telemetry: bool = True,
+        sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
     ) -> LatticeReadout:
         """Vectorized Q-way multi-query lookup yielding ``Q * (L + P)`` rich slots when ``num_queries > 1``."""
         if self.query_projector is None:
-            return self.read(query, scope=scope, record_telemetry=record_telemetry)
+            return self.read(query, scope=scope, record_telemetry=record_telemetry, sparse_leaves=sparse_leaves)
         multi_q = self.query_projector(query)  # (..., Q, key_dim)
-        ro_q = self.read(multi_q, scope=scope, record_telemetry=record_telemetry)
+        ro_q = self.read(multi_q, scope=scope, record_telemetry=record_telemetry, sparse_leaves=sparse_leaves)
         return _collapse_multi_query_readout(ro_q, multi_q)
 
     def retrieve_bank(
@@ -1266,12 +1285,17 @@ class LatticePositionKB(nn.Module):
         ngram_order: int = 1,
         mode: str = "rich",
         record_telemetry: bool = True,
+        sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
     ) -> RetrievedBank:
         """Return a ``RetrievedBank`` with rich ``K = L + P`` (or ``Q * (L + P)`` when ``num_queries > 1``) slots."""
         ro = (
-            self.read_multi_query(query_keys, scope=scope, record_telemetry=record_telemetry)
+            self.read_multi_query(
+                query_keys, scope=scope, record_telemetry=record_telemetry, sparse_leaves=sparse_leaves
+            )
             if self.query_projector is not None
-            else self.read(query_keys, scope=scope, record_telemetry=record_telemetry)
+            else self.read(
+                query_keys, scope=scope, record_telemetry=record_telemetry, sparse_leaves=sparse_leaves
+            )
         )
         return _readout_to_retrieved_bank(
             query_keys,
@@ -1290,11 +1314,14 @@ class LatticePositionKB(nn.Module):
         ngram_order: int = 1,
         mode: str = "rich",
         record_telemetry: bool = True,
+        sparse_leaves: list[tuple[int, torch.Tensor, torch.Tensor]] | None = None,
     ) -> RetrievedBank:
         """Vectorized retrieval over pre-projected ``(..., Q, key_dim)`` queries -> ``Q * (L + P)`` rich slots."""
         if multi_queries.ndim < 3:
             raise ValueError(f"Expected multi_queries shape (..., Q, key_dim), got {tuple(multi_queries.shape)}")
-        ro_q = self.read(multi_queries, scope=scope, record_telemetry=record_telemetry)
+        ro_q = self.read(
+            multi_queries, scope=scope, record_telemetry=record_telemetry, sparse_leaves=sparse_leaves
+        )
         collapsed = _collapse_multi_query_readout(ro_q, multi_queries)
         return _readout_to_retrieved_bank(
             multi_queries.mean(dim=-2),

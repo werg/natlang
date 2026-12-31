@@ -429,7 +429,7 @@ def test_evolve_seesaw_driver_phase_a_b_c_plan_and_auto_discovery(
     # Phase A checks (including FWEM flags)
     cmd_a = plan["commands"][0]["cmd"]
     assert "train_position_memory.py" in cmd_a[2]
-    assert "--ffn-lora-rank" in cmd_a and cmd_a[cmd_a.index("--ffn-lora-rank") + 1] == "16"
+    assert "--ffn-lora-rank" in cmd_a and cmd_a[cmd_a.index("--ffn-lora-rank") + 1] == "32"
     assert "--superposition-compression-ratio" in cmd_a
     assert "--freeze-backbone-mlp" in cmd_a
     assert "--warmup-fixed-reads" in cmd_a

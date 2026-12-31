@@ -21,7 +21,7 @@ train = [
     "pyarrow==25.0.1",
     "huggingface_hub==1.33.0",
     "pyyaml==6.0.3",
-    "lattice-memory @ git+https://github.com/werg/lattice-memory.git@beca30389b86c1f30a3c83699998aa4475fbd2ac",
+    "lattice-memory @ git+https://github.com/werg/lattice-memory.git@0955df9e343e38599586c22919b46c10bccfa58b",
     "triton==3.6.0; sys_platform == 'linux'",
 ]
 serve = [
@@ -30,7 +30,7 @@ serve = [
     "safetensors==0.8.0",
     "tree-sitter==0.26.0",
     "tree-sitter-typescript==0.23.2",
-    "lattice-memory @ git+https://github.com/werg/lattice-memory.git@beca30389b86c1f30a3c83699998aa4475fbd2ac",
+    "lattice-memory @ git+https://github.com/werg/lattice-memory.git@0955df9e343e38599586c22919b46c10bccfa58b",
 ]
 # Test-suite imports beyond the runtime extras: peft (Qwen3.5 LoRA injection, LoRA/DPO training-loss and
 # export-merge tests; pinned as in train) and requests (the private-export upload body test drives a real

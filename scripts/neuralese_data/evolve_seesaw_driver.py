@@ -1342,7 +1342,7 @@ def build_posmem_seesaw_command(
     stage1_steps: int = 160,
     stage2_steps: int = 160,
     superposition_compression_ratio: float | None = 4.0,
-    ffn_lora_rank: int = 16,
+    ffn_lora_rank: int = 32,
     freeze_backbone_mlp: bool = True,
     warmup_fixed_reads: int = 16,
     match_embed_rms: bool = True,
@@ -1861,7 +1861,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seesaw-steps", type=int, default=96)
     ap.add_argument("--cycles", type=int, default=2)
     ap.add_argument("--superposition-compression-ratio", type=float, default=4.0, help="Differentiable neighborhood superposition ratio (<=1 opts out)")
-    ap.add_argument("--ffn-lora-rank", type=int, default=16, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 16, 0 opts out)")
+    ap.add_argument("--ffn-lora-rank", type=int, default=32, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 32, supports 32-64; 0 opts out)")
     ap.add_argument("--freeze-backbone-mlp", action=argparse.BooleanOptionalAction, default=True, help="FWEM: freeze backbone MLP/FFN weights during Position-Memory Seesaw (default: on; --no-freeze-backbone-mlp opts out)")
     ap.add_argument("--warmup-fixed-reads", type=int, default=16, help="FWEM: fixed-read warmup steps in train_position_memory.py (default: 16)")
     ap.add_argument("--match-embed-rms", action=argparse.BooleanOptionalAction, default=True, help="FWEM: match injected memory vectors to backbone embedding RMS norm (default: on; --no-match-embed-rms opts out)")

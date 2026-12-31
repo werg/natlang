@@ -812,14 +812,14 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@beca30389b86c1f30a3c83699998aa4475fbd2ac"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@0955df9e343e38599586c22919b46c10bccfa58b"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",
         "scripts/colab/bootstrap.py",
     ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert pinned in text, f"Missing pinned lattice-memory v4.4 URL in {rel}"
+        assert pinned in text, f"Missing pinned lattice-memory v4.5 URL in {rel}"
 
 
 def test_compact_int8_allocation_dv1024_and_concurrent_atomic_saves(tmp_path: Path) -> None:
@@ -1612,3 +1612,52 @@ def test_v44_rank32_ffn_lora_and_q4_multi_query_runtime_end_to_end(tmp_path: Pat
     finally:
         engine.attach_position_memory(None)
         pm.close()
+
+
+def test_v45_sparse_working_set_leaves_step_and_exact_anchor_rollback(tmp_path: Path) -> None:
+    """Verify v4.5 sparse working-set Seesaw gradient leaves + SparseNodeRMSUpdater step_leaves() + O(U) restore_anchor()."""
+    torch.manual_seed(4501)
+    key_dim, value_dim = 64, 24
+    cfg = LatticeKBConfig(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        simplex_dim=16,
+        num_paths=8,
+        dyadic_depths=(2, 3, 4, 5),
+        dtype="int4",
+        offload_min_depth=4,
+        mmap_dir=str(tmp_path / "v45_mmap"),
+    )
+    lkb = LatticePositionKB(cfg, scopes=("v45",))
+    keys = F.normalize(torch.randn(24, key_dim), dim=-1)
+    vals = F.normalize(torch.randn(24, value_dim), dim=-1)
+    lkb.compile_kv_bank(keys, vals)
+
+    with torch.no_grad():
+        ro_before = lkb.read(keys[:8]).values.clone()
+
+    updater = lkb.make_sparse_rms_updater(lr=5e-2, anchor_weight=0.05, grad_clip=1.0, capture_anchor=True)
+    target = -vals[:8]
+
+    # Collect working-set sparse leaves on LatticePositionKB.read(..., sparse_leaves=...) and step!
+    leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+    ro = lkb.read(keys[:8], sparse_leaves=leaves)
+    assert len(leaves) == len(cfg.dyadic_depths)
+    loss = F.mse_loss(ro.values.float(), target)
+    loss.backward()
+    updated_rows = updater.step_leaves(leaves)
+    assert updated_rows > 0
+    assert updater.touched_node_count == updated_rows
+
+    with torch.no_grad():
+        ro_after = lkb.read(keys[:8]).values.clone()
+        loss_after = float(F.mse_loss(ro_after.float(), target).item())
+        assert loss_after < float(loss.item())
+        assert float((ro_after - ro_before).abs().max().item()) > 1e-3
+
+    # Exact O(U) anchor rollback restores pre-session values across BOTH dense and mmap levels!
+    restored = updater.restore_anchor()
+    assert restored == updated_rows
+    with torch.no_grad():
+        ro_restored = lkb.read(keys[:8]).values.clone()
+        assert torch.allclose(ro_restored, ro_before, atol=1e-5)

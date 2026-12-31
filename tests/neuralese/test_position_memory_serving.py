@@ -307,14 +307,14 @@ def test_sglang_hybrid_routes_explicitly_and_cli_passthroughs(tmp_path: Path, mo
     assert actor_cmd_sglang[actor_cmd_sglang.index("--engine") + 1] == "sglang"
     assert "--position-memory-dir" not in actor_cmd_sglang
 
-    # 4. evolve_seesaw_driver forwards --ffn-lora-rank (default 16, 0 opt-out).
+    # 4. evolve_seesaw_driver forwards --ffn-lora-rank (default 32, 0 opt-out).
     cmd_default = evolve_seesaw_driver.build_posmem_seesaw_command(
         hindsight_kb_root=tmp_path / "hkb",
         checkpoint=tmp_path / "ckpt.pt",
         data_dir=tmp_path / "data",
         output_dir=tmp_path / "out",
     )
-    assert "--ffn-lora-rank" in cmd_default and cmd_default[cmd_default.index("--ffn-lora-rank") + 1] == "16"
+    assert "--ffn-lora-rank" in cmd_default and cmd_default[cmd_default.index("--ffn-lora-rank") + 1] == "32"
 
     cmd_opt_out = evolve_seesaw_driver.build_posmem_seesaw_command(
         hindsight_kb_root=tmp_path / "hkb",
