@@ -145,7 +145,7 @@ test('resolveLatticeKbConfig respects explicit disable and offline test hermetic
   }
 });
 
-test('live Differentiable Lattice KB sidecar: ProjectKbStore, buildExperienceKbSource, and multi-arena evolve promote VCycleLatticeMerger', async () => {
+test('live Shared Graded Lattice KB sidecar (v4): ProjectKbStore, buildExperienceKbSource, and multi-arena evolve promote pushdown merge', async () => {
   assert.ok(existsSync(pythonBin), `Missing venv python at ${pythonBin}`);
   const sidecar = await startLiveSidecar();
   const tmp = mkdtempSync(join(tmpdir(), 'natlang-lattice-e2e-'));
@@ -211,7 +211,7 @@ test('live Differentiable Lattice KB sidecar: ProjectKbStore, buildExperienceKbS
     assert.ok(expHits.length >= 1);
     assert.equal(expHits[0].recordId, c2.recordId);
 
-    // 3. Multi-arena evolve promote (alpha + beta + gamma -> target) using real VCycleLatticeMerger
+    // 3. Multi-arena evolve promote (alpha + beta + gamma -> target) using analytical dyadic pushdown merge
     const targetDir = makeTempDomain(tmp, 'target');
     const alphaDir = makeTempDomain(tmp, 'alpha');
     const betaDir = makeTempDomain(tmp, 'beta');
@@ -276,11 +276,11 @@ test('live Differentiable Lattice KB sidecar: ProjectKbStore, buildExperienceKbS
     assert.equal(exitCode, 0);
     const report = JSON.parse(stdoutChunks.join(''));
     assert.equal(report.latticeMerge.skipped, false);
-    assert.equal(report.latticeMerge.mergeMode, 'vcycle');
+    assert.equal(report.latticeMerge.mergeMode, 'pushdown');
     assert.equal(report.latticeMerge.sourcesMerged.length, 3);
     assert.ok(report.latticeMerge.activeNodes > 0);
-    assert.ok(report.latticeMerge.vcycleDiagnostics.totalNodes > 0);
-    assert.ok(report.latticeMerge.vcycleDiagnostics.maxConservationError < 1e-4);
+    assert.ok(report.latticeMerge.mergeDiagnostics.activeSlotsAfter > 0);
+    assert.ok(report.latticeMerge.mergeDiagnostics.pushedLevels >= 1);
     assert.ok(existsSync(latticeStatePath(targetDir)), 'Target lattice_state.pt must be persisted after promote');
 
     // Verify target's merged DifferentiableLatticeMemory recalls lessons from all 3 arenas!
@@ -316,7 +316,7 @@ test('live Differentiable Lattice KB sidecar: ProjectKbStore, buildExperienceKbS
       config: { url: sidecar.url },
     });
     assert.equal(directMerge.skipped, false);
-    assert.ok(directMerge.vcycleDiagnostics.totalNodes > 0);
+    assert.ok(directMerge.mergeDiagnostics.activeSlotsAfter > 0);
   } finally {
     if (prevUrl === undefined) delete process.env.NATLANG_LATTICE_KB_URL;
     else process.env.NATLANG_LATTICE_KB_URL = prevUrl;

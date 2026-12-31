@@ -30,7 +30,6 @@ from .fwem_memory import (
 )
 from .lattice_memory import (
     LATTICE_DELTA_SCHEMA,
-    LATTICE_DELTA_SCHEMA_MIXED,
     LATTICE_KB_FILENAMES,
     LatticeConfig,
     LatticePositionKB,
@@ -166,7 +165,7 @@ def _coerce_lattice_overlay(
             return LatticePositionKB.load(p, device=device)
         payload = torch.load(p, map_location="cpu", weights_only=True)
         schema = payload.get("schema") if isinstance(payload, dict) else None
-        if schema in (LATTICE_DELTA_SCHEMA, LATTICE_DELTA_SCHEMA_MIXED):
+        if schema == LATTICE_DELTA_SCHEMA:
             return SparseLatticeDelta.from_payload(payload, device=device)
         return LatticePositionKB.from_payload(payload, device=device)
     raise TypeError(f"Unsupported lattice overlay type: {type(item).__name__}")
@@ -573,12 +572,6 @@ class PositionMemoryRuntime:
             eff_top_k = int(saved.get("top_k", 4)) if top_k is None else int(top_k)
             eff_threshold = float(saved.get("threshold", 0.0)) if threshold is None else float(threshold)
             eff_lattice_cfg = lattice_config
-            if eff_lattice_cfg is None and eff_threshold < 0.0:
-                eff_lattice_cfg = LatticeConfig(
-                    key_dim=key_dim,
-                    value_dim=value_dim,
-                    signature_cos_threshold=eff_threshold,
-                )
 
             if found_lattice_path is not None:
                 eff_kb_path = found_lattice_path
@@ -663,10 +656,6 @@ class PositionMemoryRuntime:
                 empty_scopes = _normalize_scope_filter(scope) or ("default",)
                 lkb = LatticePositionKB(empty_cfg, scopes=empty_scopes, device=target_device)
                 eff_kb_path = directory / LATTICE_KB_FILENAMES[0]
-
-            if eff_threshold < 0.0 and lattice_config is None:
-                lkb.config.signature_cos_threshold = eff_threshold
-                lkb._sync_threshold_to_bank(lkb.bank)
 
             lkb = lkb.to(target_device).requires_grad_(False).eval()
             if lkb.config.key_dim != key_dim or lkb.config.value_dim != value_dim:
@@ -1052,32 +1041,18 @@ class PositionMemoryRuntime:
         uncertainty: torch.Tensor | None = None,
         force_max_tier: int | None = None,
     ) -> torch.Tensor:
-        """Conflict-driven iterative deepening lookup over Differentiable Lattice Memory.
+        """One-shot multi-path lookup over Shared Graded Lattice Memory (v4).
 
-        Caches the full uncollapsed ``LatticeReadout`` (shallow/deep split + per-depth x head-group
-        slots) on thread-local state so ``ffn_hyperlora_value(...)`` routes shallow slots to
-        ``PositionMemoryFFNHyperLoRA`` while deep high-confidence slots drive factual residual edits.
+        Caches the full ``LatticeReadout`` (shallow/deep split + cumulative value) on
+        thread-local state so ``ffn_hyperlora_value(...)`` feeds the full multi-scale value
+        to ``PositionMemoryFFNHyperLoRA`` while residual edits use the same cumulative value.
         """
-        del reader
+        del hidden, reader, uncertainty, force_max_tier
         active_kb = self._active_lattice()
         if active_kb is None:
             raise RuntimeError("Lattice lookup invoked without an attached lattice_kb")
 
-        eff_unc = uncertainty
-        if (
-            eff_unc is None
-            and self.memory_token_reader is not None
-            and hidden is not None
-            and int(hidden.shape[-1]) == int(self.memory_token_reader.hidden_dim)
-        ):
-            eff_unc = self.memory_token_reader.gate_score(hidden)
-
-        readout = active_kb.read(
-            query,
-            uncertainty=eff_unc,
-            force_max_tier=force_max_tier,
-            scope=scope,
-        )
+        readout = active_kb.read(query, scope=scope)
         self._last_readout_local.readout = readout
         self._record_hits(readout.hit_mask)
         return readout.deep_value
@@ -1343,12 +1318,10 @@ class PositionMemoryRuntime:
             ltel["attached_deltas"] = attached_names
             ltel["attached_delta_count"] = len(attached_names)
             payload["lattice_memory"] = ltel
-            # Surface key lattice deepening telemetry directly at top-level as well for convenience.
-            payload["tier0_only_frac"] = float(ltel.get("tier0_only_frac", 0.0))
-            payload["tier1_frac"] = float(ltel.get("tier1_frac", 0.0))
-            payload["tier2_frac"] = float(ltel.get("tier2_frac", 0.0))
+            payload["lattice_schema"] = str(ltel.get("schema", "shared_graded_lattice_v4"))
+            payload["active_slots"] = int(ltel.get("active_slots", 0))
+            payload["total_slots"] = int(ltel.get("total_slots", 0))
             payload["miss_abstention_rate"] = float(ltel.get("miss_abstention_rate", 0.0))
-            payload["overflow_hits"] = int(ltel.get("overflow_hits", 0))
         return payload
 
     def close(self) -> None:

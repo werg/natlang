@@ -118,8 +118,9 @@ def test_health_write_query_hygiene_and_telemetry(sidecar_url: str, tmp_path: Pa
     assert tel["lattice_hit"] is True
     assert tel["kb_hit_rate"] > 0.0
     assert tel["active_nodes"] > 0
-    assert tel["mean_depth"] >= 1.0
-    assert tel["conflict_score"] >= 0.0
+    assert tel["occupancy"] > 0.0
+    assert tel["lattice_confidence"] > 0.0
+    assert tel["schema"] == "shared_graded_lattice_v4"
 
     # Stats endpoint reports per-namespace & global metrics
     status, stats = _http_json(f"{sidecar_url}/v1/kb/stats")
@@ -180,7 +181,7 @@ def test_atomic_save_and_load_roundtrip(tmp_path: Path) -> None:
     assert abs(q1["hits"][0]["latticeCosine"] - q2["hits"][0]["latticeCosine"]) < 1e-3
 
 
-def test_multi_arena_vcycle_lattice_merger(sidecar_url: str, tmp_path: Path) -> None:
+def test_multi_arena_pushdown_and_residual_lattice_merger(sidecar_url: str, tmp_path: Path) -> None:
     target_dir = tmp_path / "target"
     alpha_dir = tmp_path / "arena-alpha"
     beta_dir = tmp_path / "arena-beta"
@@ -272,31 +273,31 @@ def test_multi_arena_vcycle_lattice_merger(sidecar_url: str, tmp_path: Path) -> 
         ],
     )
 
-    # Merge all 3 parallel arenas (alpha, beta, gamma) into target using real VCycleLatticeMerger
+    # Merge all 3 parallel arenas (alpha, beta, gamma) into target using analytical dyadic pushdown merge
     status, mres = _http_json(
         f"{sidecar_url}/v1/kb/merge",
         method="POST",
         body={
             "target": str(target_dir),
             "sources": [str(alpha_dir), str(beta_dir), str(gamma_dir)],
-            "merge_mode": "vcycle",
+            "merge_mode": "pushdown",
             "exclude_tasks": ["t_heldout"],
             "persist": True,
         },
     )
     assert status == 200
     assert mres["ok"] is True
-    assert mres["merge_mode"] == "vcycle"
+    assert mres["merge_mode"] == "pushdown"
     assert len(mres["sources_merged"]) == 3
     assert mres["entries_added"] == 3
     assert mres["skipped_excluded"] == 1
     assert mres["entry_count"] == 4
     assert (target_dir / LATTICE_STATE_RELATIVE_PATH).is_file()
 
-    diag = mres["vcycle_diagnostics"]
-    assert diag["total_nodes"] > 0
-    assert diag["overlap_nodes"] > 0
-    assert diag["max_conservation_error"] < 1e-4
+    diag = mres["merge_diagnostics"]
+    assert diag["active_slots_after"] > 0
+    assert diag["total_slots"] > 0
+    assert diag["pushed_levels"] >= 1
 
     # Verify target's merged DifferentiableLatticeMemory recalls lessons from base + alpha + beta + gamma!
     for query_text, expected_id in [
@@ -548,3 +549,44 @@ def test_ephemeral_namespace_classifier_catches_subpackages_hindsight_and_gold()
     assert sidecar._is_ephemeral_namespace("/workspace/data/arms/fast-pulse/oolong/domain_work/packages/long-context-aggregation")
     assert not sidecar._is_ephemeral_namespace("/workspace/natlang/domains/software-engineering")
     assert not sidecar._is_ephemeral_namespace("/workspace/data/evolve-arenas/data-analytics/gamma")
+
+
+def test_stale_v3_lattice_state_file_upgrades_gracefully_from_store_json(tmp_path: Path) -> None:
+    """Stale v3 or unreadable lattice_state.pt files on disk never crash load(); sidecar hydrates from store.json."""
+    dom = tmp_path / "domain-v3-upgrade"
+    kb_dir = dom / ".natlang" / "kb"
+    kb_dir.mkdir(parents=True)
+    # Write a stale/legacy v3 state file that fails v4 schema/weights_only=True
+    (kb_dir / "lattice_state.pt").write_bytes(b"legacy-v3-pickled-state-garbage")
+    (kb_dir / "store.json").write_text(
+        json.dumps(
+            {
+                "schema": "natlang.project-kb/1",
+                "entries": [
+                    {
+                        "recordId": "kb_upgrade_1",
+                        "scope": "domain:software-engineering",
+                        "kind": "repair",
+                        "text": "Always pin torch threads to 1 in CPU sidecars for deterministic low-latency reads.",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    eng = LatticeKbSidecarEngine(torch_threads=1)
+    lres = eng.load({"domain_root": str(dom), "hydrate_store_json": True, "persist_if_hydrated": True})
+    assert lres["ok"] is True
+    assert lres["rebuilt_from_v3"] is True
+    assert lres["hydrated_from_store"] is True
+    assert lres["entry_count"] == 1
+    assert lres["active_nodes"] > 0
+
+    # Subsequent cold restart loads the upgraded v4 weights_only=True checkpoint cleanly!
+    eng2 = LatticeKbSidecarEngine(torch_threads=1)
+    lres2 = eng2.load({"domain_root": str(dom), "hydrate_store_json": True})
+    assert lres2["ok"] is True
+    assert lres2["rebuilt_from_v3"] is False
+    assert lres2["hydrated_from_store"] is False
+    assert lres2["entry_count"] == 1

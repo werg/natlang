@@ -1321,7 +1321,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     };
     const packageLatticeMerged: Record<string, ArenaLatticeMergeReport> = {};
     if (!codeRejectedReason) {
-      // Merge arena DifferentiableLatticeMemory state(s) into target via VCycleLatticeMerger BEFORE
+      // Merge arena Shared Graded Lattice (v4) state(s) into target via analytical dyadic pushdown BEFORE
       // mutating target store.json so cold-start hydration merges distinct target and source lattices.
       const allArenaSources = [sourceRoot, ...extraArenaDirs];
       latticeMerge = await mergeArenaLattices({
@@ -1329,7 +1329,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         sourceRoots: allArenaSources,
         excludeTasks: [...excludedIds],
         excludeSourceGroups: [...excludedIds],
-        mergeMode: 'vcycle',
+        mergeMode: 'pushdown',
         persist: true,
       });
       if (!latticeMerge.skipped) {
@@ -1345,7 +1345,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             sourceRoots: [srcPkg.root, ...extraPkgSources],
             excludeTasks: [...excludedIds],
             excludeSourceGroups: [...excludedIds],
-            mergeMode: 'vcycle',
+            mergeMode: 'pushdown',
             persist: true,
           });
           if (!pkgLatticeRes.skipped) {
@@ -1491,7 +1491,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         (codeRejectedReason ? ` (code skipped: ${codeRejectedReason})` : '') +
         `, KB +${mergedKb.added}/~${mergedKb.updated} -> ${compacted.afterCount} clean entries` +
         (!latticeMerge.skipped
-          ? `, Lattice V-Cycle merged (${latticeMerge.activeNodes} active nodes, err=${latticeMerge.vcycleDiagnostics.maxConservationError.toExponential(2)}).`
+          ? `, Lattice pushdown merged (${latticeMerge.activeNodes} active slots, ${latticeMerge.mergeDiagnostics.pushedLevels} pushed levels).`
           : '.'),
       false,
     );

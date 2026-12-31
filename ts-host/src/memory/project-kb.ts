@@ -1752,13 +1752,13 @@ export class ProjectKbStore {
     }
   }
 
-  /** Merge one or more parallel arena lattice memories into this store's domain lattice via `VCycleLatticeMerger`. */
+  /** Merge one or more parallel arena lattice memories into this store's domain lattice via analytical dyadic pushdown. */
   async mergeLatticeFrom(
     sourceRoots: readonly string[],
     options: {
       excludeTasks?: readonly string[];
       excludeSourceGroups?: readonly string[];
-      mergeMode?: 'vcycle' | 'mass_weighted';
+      mergeMode?: 'pushdown' | 'residual' | 'mass_weighted';
       persist?: boolean;
       config?: LatticeKbConfig;
     } = {},

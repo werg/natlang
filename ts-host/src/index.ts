@@ -253,7 +253,8 @@ export type {
   LatticeKbTelemetry,
   LatticeKbWriteRequest,
   LatticeKbWriteResult,
-  LatticeVCycleDiagnostics,
+  LatticeMergeDiagnostics,
+  LatticeMergeMode,
 } from './memory/lattice-sidecar-client.js';
 export type {
   GraduateSkillOptions,

@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Live Differentiable Lattice Memory KB Sidecar for NatLang (`ts-host`).
+"""Live Shared Graded Lattice Memory KB Sidecar (v4) for NatLang (`ts-host`).
 
-Provides a fast, bounded-RAM CPU HTTP+JSON sidecar backed by our real
-``werg/lattice-memory`` library (``DifferentiableLatticeMemory`` +
-``VCycleLatticeMerger``) so even Tinker-backed ``natlang evolve`` runs and
-pulse evals store, retrieve, persist, and multi-arena-merge domain KB memory
-through a genuine differentiable dyadic lattice.
+Provides a fast, bounded-RAM CPU HTTP+JSON sidecar backed by standalone
+``werg/lattice-memory`` v4 (``DifferentiableLatticeMemory`` with exact contiguous
+dense algebraic-ranked tables, one-shot ``SharedSimplexRouter``, single-pass top-down
+residual writes, and analytical dyadic pushdown + optional zero-init
+``ResidualLatticeMerger``).
 
 Endpoints:
-  GET  /health         — liveness, RSS MB, loaded banks, active nodes, kb_hit_rate
+  GET  /health         — liveness, RSS MB, loaded banks, active slots, kb_hit_rate
   POST /v1/kb/write    — write/upsert/replace KB entries into a domain's lattice
   POST /v1/kb/query    — query a domain's lattice with pre-top-k hygiene + telemetry
-  POST /v1/kb/merge    — merge 1+ arena lattices into target via VCycleLatticeMerger
+  POST /v1/kb/merge    — merge 1+ arena lattices via analytical dyadic pushdown / residual merger
   GET  /v1/kb/stats    — global or per-namespace lattice telemetry & byte accounting
   POST /v1/kb/stats    — same as GET /v1/kb/stats with JSON body
-  POST /v1/kb/save     — atomically persist `<domain>/.natlang/kb/lattice_state.pt`
+  POST /v1/kb/save     — atomically persist `<domain>/.natlang/kb/lattice_state.pt` (weights_only=True)
   POST /v1/kb/load     — load `<domain>/.natlang/kb/lattice_state.pt` or hydrate `store.json`
 """
 from __future__ import annotations
@@ -43,19 +43,21 @@ from typing import Any, Mapping, Sequence
 import torch
 import torch.nn.functional as F
 from lattice_memory import (
+    LATTICE_V4_SCHEMA,
     DifferentiableLatticeMemory,
-    DistributionalLatticeRouter,
     LatticeConfig,
-    LatticeState,
-    MergeDiagnostics,
-    VCycleLatticeMerger,
-    from_lattice_memory_state,
+    ResidualLatticeMerger,
+    SharedSimplexRouter,
+    SparseDeltaLattice,
+    apply_sparse_delta,
+    compute_lattice_footprint,
+    extract_sparse_delta,
     merge_mass_weighted,
-    to_lattice_memory_state,
+    merge_memories,
 )
 
-SIDECAR_VERSION = "1.0.0"
-LATTICE_STATE_SCHEMA = "natlang.lattice-kb-state/1"
+SIDECAR_VERSION = "4.0.0"
+LATTICE_STATE_SCHEMA = "natlang.lattice-kb-state/4"
 LATTICE_STATE_RELATIVE_PATH = Path(".natlang") / "kb" / "lattice_state.pt"
 STORE_JSON_RELATIVE_PATH = Path(".natlang") / "kb" / "store.json"
 DEFAULT_BROAD_SCOPE_MIN_SIMILARITY = 0.14
@@ -531,25 +533,13 @@ def _build_idf_scores(
     return scores
 
 
-def _serialize_diagnostics(diag: MergeDiagnostics) -> dict[str, Any]:
-    return {
-        "max_conservation_error": float(diag.max_conservation_error),
-        "total_nodes": int(diag.total_nodes),
-        "overlap_nodes": int(diag.overlap_nodes),
-        "guarded_active_nodes": int(diag.guarded_active_nodes),
-        "disjoint_untouched_nodes": int(diag.disjoint_untouched_nodes),
-        "max_disjoint_residual": float(diag.max_disjoint_residual),
-        "pushdown_norm_by_depth": {str(k): float(v) for k, v in diag.pushdown_norm_by_depth.items()},
-    }
-
-
-def _count_sparse_nodes(state: LatticeState) -> int:
-    return sum(int(lvl.coords.shape[0]) for head in state.heads for lvl in head.levels.values())
+def _active_slots(mem: DifferentiableLatticeMemory) -> int:
+    return sum(mem.active_slot_counts().values())
 
 
 @dataclass
 class LatticeDomainBank:
-    """In-memory DifferentiableLatticeMemory + KB entry registry for one domain/arena."""
+    """In-memory Shared Graded Lattice Memory (v4) + KB entry registry for one domain/arena."""
 
     namespace: str
     domain_root: Path | None
@@ -571,41 +561,33 @@ class LatticeDomainBank:
     total_writes: int = 0
     total_merges: int = 0
     store_resyncs: int = 0
-    cumulative_conflict: float = 0.0
     cumulative_query_ms: float = 0.0
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def active_nodes_summary(self) -> dict[str, Any]:
-        tel = self.mem.table_telemetry()
-        dense_pop = int(round(tel.get("dense_populated_nodes", 0.0)))
-        deep_pop = int(round(tel.get("deep_populated_nodes", 0.0)))
-        delta_pop = int(round(tel.get("delta_deep_populated_nodes", 0.0)))
-        overflow = int(round(tel.get("overflow_count", 0.0)))
+        tel = self.mem.telemetry()
+        active_slots = int(tel["active_slots"])
+        total_slots = int(tel["total_slots"])
         return {
-            "active_nodes": dense_pop + deep_pop + delta_pop,
-            "dense_populated_nodes": dense_pop,
-            "deep_populated_nodes": deep_pop,
-            "delta_deep_populated_nodes": delta_pop,
-            "overflow_count": overflow,
-            "dense_load_factor": float(tel.get("dense_load_factor", 0.0)),
-            "deep_load_factor": float(tel.get("deep_load_factor", 0.0)),
-            "collision_evictions": int(round(tel.get("collision_evictions", 0.0))),
+            "active_nodes": active_slots,
+            "active_slots": active_slots,
+            "total_slots": total_slots,
+            "load_factor": round(active_slots / max(total_slots, 1), 6),
+            "active_slots_by_depth": {str(k): int(v) for k, v in tel["active_slots_by_depth"].items()},
+            "dtype": str(tel["dtype"]),
         }
 
     def kb_hit_rate(self) -> float:
         return (self.lattice_hits / self.total_queries) if self.total_queries > 0 else 0.0
-
-    def avg_conflict_score(self) -> float:
-        return (self.cumulative_conflict / self.total_queries) if self.total_queries > 0 else 0.0
 
     def avg_query_ms(self) -> float:
         return (self.cumulative_query_ms / self.total_queries) if self.total_queries > 0 else 0.0
 
 
 class LatticeKbSidecarEngine:
-    """Thread-safe LRU-bounded engine managing DifferentiableLatticeMemory banks + VCycleLatticeMerger."""
+    """Thread-safe LRU-bounded engine managing Shared Graded Lattice v4 banks + analytical pushdown merge."""
 
     def __init__(
         self,
@@ -627,18 +609,12 @@ class LatticeKbSidecarEngine:
         self.config = config or LatticeConfig(
             key_dim=128,
             value_dim=128,
-            shared_payload_dim=128,
-            num_heads=4,
             simplex_dim=4,
-            dyadic_depths=(1, 2, 4, 8, 16),
-            dense_max_depth=4,
-            deep_table_size=8192,
-            delta_table_size=4096,
-            signature_dim=64,
-            signature_cos_threshold=-0.1,
-            num_paths_per_head=2,
-            pcg_steps=6,
-            overflow_capacity=1024,
+            num_paths=8,
+            dyadic_depths=(8, 16, 32, 64),
+            alpha=0.05,
+            dtype="bfloat16",
+            seed=int(router_seed),
         )
         self.embedder = HashOrthogonalEmbedder(
             dim=self.config.key_dim,
@@ -647,16 +623,19 @@ class LatticeKbSidecarEngine:
             embedding_api_key=embedding_api_key,
         )
 
-        # Canonical shared DistributionalLatticeRouter so all domain/arena lattices share identical
-        # dyadic cell coordinates for exact VCycleLatticeMerger alignment.
+        # Canonical shared SharedSimplexRouter so all domain/arena lattices share exact
+        # algebraic coordinates for analytical dyadic pushdown & ResidualLatticeMerger.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(router_seed))
-            self.shared_router = DistributionalLatticeRouter(self.config).to(device="cpu").eval()
+            self.shared_router = SharedSimplexRouter(self.config).to(device="cpu").eval()
         self.router_fingerprint = self._compute_router_fingerprint(self.shared_router)
 
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(merger_seed))
-            self.merger = VCycleLatticeMerger(value_dim=self.config.value_dim, num_vcycles=2).to(device="cpu").eval()
+            self.residual_merger = ResidualLatticeMerger(
+                value_dim=self.config.value_dim,
+                num_levels=len(self.config.dyadic_depths),
+            ).to(device="cpu").eval()
 
         self._banks: OrderedDict[str, LatticeDomainBank] = OrderedDict()
         self._ephemeral_banks: OrderedDict[str, LatticeDomainBank] = OrderedDict()
@@ -669,7 +648,7 @@ class LatticeKbSidecarEngine:
         self._global_store_resyncs = 0
 
     @staticmethod
-    def _compute_router_fingerprint(router: DistributionalLatticeRouter) -> str:
+    def _compute_router_fingerprint(router: SharedSimplexRouter) -> str:
         h = hashlib.sha256()
         for name, param in sorted(router.state_dict().items()):
             h.update(name.encode("utf-8"))
@@ -677,13 +656,7 @@ class LatticeKbSidecarEngine:
         return h.hexdigest()[:24]
 
     def _new_memory(self) -> DifferentiableLatticeMemory:
-        return DifferentiableLatticeMemory(
-            self.config,
-            router=self.shared_router,
-            device="cpu",
-            dtype=torch.float32,
-            allocate_state=True,
-        ).eval()
+        return DifferentiableLatticeMemory(self.config, router=self.shared_router).to(device="cpu").eval()
 
     def _all_banks_snapshot(self) -> list[LatticeDomainBank]:
         with self._registry_lock:
@@ -782,10 +755,8 @@ class LatticeKbSidecarEngine:
             bank.updated_at = time.time()
             return
         keys, values, omegas = self._embed_entries(entries)
-        record_ids = [e["recordId"] for e in entries]
         with torch.no_grad():
-            bank.mem.write_delta(keys, values, omegas=omegas, source_ids=record_ids)
-            bank.mem.compact_delta()
+            bank.mem.write(keys, values, weights=omegas)
         for e in entries:
             rid = e["recordId"]
             bank.entries[rid] = e
@@ -882,13 +853,7 @@ class LatticeKbSidecarEngine:
         path = path.resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
         with torch.no_grad():
-            if bank.mem.delta_state.has_writes:
-                bank.mem.compact_delta()
-            sparse_state = from_lattice_memory_state(
-                bank.mem.main_state,
-                self.config,
-                router_fingerprint=self.router_fingerprint,
-            )
+            sparse_payload = extract_sparse_delta(bank.mem, quantize="bf16").to_payload()
             ordered_entries = [
                 {k: v for k, v in bank.entries[rid].items() if k != "embedding"}
                 for rid in bank.record_order
@@ -897,28 +862,16 @@ class LatticeKbSidecarEngine:
             saved_at_ts = time.time()
             payload = {
                 "schema": LATTICE_STATE_SCHEMA,
+                "lattice_schema": LATTICE_V4_SCHEMA,
                 "version": SIDECAR_VERSION,
                 "namespace": bank.namespace,
                 "router_fingerprint": self.router_fingerprint,
                 "embedder_version": self.embedder.version,
                 "entries_digest": bank.entries_digest,
                 "saved_at": saved_at_ts,
-                "config": {
-                    "key_dim": self.config.key_dim,
-                    "value_dim": self.config.value_dim,
-                    "shared_payload_dim": self.config.shared_payload_dim,
-                    "num_heads": self.config.num_heads,
-                    "simplex_dim": self.config.simplex_dim,
-                    "dyadic_depths": tuple(self.config.dyadic_depths),
-                    "dense_max_depth": self.config.dense_max_depth,
-                    "deep_table_size": self.config.deep_table_size,
-                    "delta_table_size": self.config.delta_table_size,
-                    "signature_dim": self.config.signature_dim,
-                    "num_paths_per_head": self.config.num_paths_per_head,
-                    "pcg_steps": self.config.pcg_steps,
-                    "overflow_capacity": self.config.overflow_capacity,
-                },
-                "sparse_state": sparse_state,
+                "config": self.config.to_dict(),
+                "level_logits": bank.mem.level_logits.detach().cpu(),
+                "sparse_delta": sparse_payload,
                 "entries": ordered_entries,
                 "key_matrix_fp16": bank.key_matrix.to(torch.float16).cpu(),
                 "value_matrix_fp16": bank.value_matrix.to(torch.float16).cpu(),
@@ -946,19 +899,20 @@ class LatticeKbSidecarEngine:
         return str(path)
 
     def _load_state_file_locked(self, bank: LatticeDomainBank, path: Path) -> dict[str, Any]:
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload = torch.load(path, map_location="cpu", weights_only=True)
         if not isinstance(payload, dict) or payload.get("schema") != LATTICE_STATE_SCHEMA:
-            raise ValueError(f"Unsupported lattice_state schema in {path}")
+            raise ValueError(f"Unsupported or stale lattice_state schema in {path}: {payload.get('schema') if isinstance(payload, dict) else type(payload).__name__}")
         if payload.get("router_fingerprint") != self.router_fingerprint:
-            # Router geometry mismatch: fall back to rebuilding lattice from persisted entries.
             entries = [n for raw in payload.get("entries", []) if (n := _normalize_entry(raw)) is not None]
             self._rebuild_bank_from_entries_locked(bank, entries)
             return {"loaded_from": str(path), "rebuilt_for_router": True, "entry_count": len(entries)}
 
-        sparse_state: LatticeState = payload["sparse_state"]
+        delta = SparseDeltaLattice.from_payload(payload["sparse_delta"], device="cpu")
         mem = self._new_memory()
         with torch.no_grad():
-            mem.main_state = to_lattice_memory_state(sparse_state, self.config, template=mem.main_state)
+            if isinstance(payload.get("level_logits"), torch.Tensor):
+                mem.level_logits.copy_(payload["level_logits"].to(device="cpu"))
+            apply_sparse_delta(mem, delta, scale=1.0)
         bank.mem = mem
         bank.entries.clear()
         bank.record_order.clear()
@@ -1022,6 +976,10 @@ class LatticeKbSidecarEngine:
             "ok": True,
             "status": "ok",
             "version": SIDECAR_VERSION,
+            "schema": LATTICE_V4_SCHEMA,
+            "state_schema": LATTICE_STATE_SCHEMA,
+            "dtype": self.config.dtype,
+            "depths": list(self.config.dyadic_depths),
             "pid": os.getpid(),
             "rss_mb": _rss_mb(),
             "loaded_banks": len(banks),
@@ -1076,11 +1034,8 @@ class LatticeKbSidecarEngine:
                 written_count = len(incoming)
             elif incoming:
                 keys, values, omegas = self._embed_entries(incoming)
-                record_ids = [e["recordId"] for e in incoming]
                 with torch.no_grad():
-                    bank.mem.write_delta(keys, values, omegas=omegas, source_ids=record_ids)
-                    if compact:
-                        bank.mem.compact_delta()
+                    bank.mem.write(keys, values, weights=omegas)
 
                 id_to_idx = {rid: idx for idx, rid in enumerate(bank.record_order)}
                 append_keys: list[torch.Tensor] = []
@@ -1227,25 +1182,17 @@ class LatticeKbSidecarEngine:
                     allow_disk_hydrate=allow_disk_hydrate,
                 )
 
-            # 1. Embed query & execute real DifferentiableLatticeMemory.forward()
+            # 1. Embed query & execute Shared Graded Lattice Memory (v4) read
             q_emb_raw = body.get("queryEmbedding") or body.get("query_embedding")
             q_vec = self.embedder.embed_texts([query_text], precomputed=[q_emb_raw] if q_emb_raw else None)  # (1, D)
             with torch.no_grad():
-                ro = bank.mem(q_vec)
-                valid_mask = ro.valid_mask[0]
-                valid_slots = int(valid_mask.sum().item())
-                if valid_slots > 0:
-                    lattice_confidence = float(ro.scores[0][valid_mask].mean().item())
-                    conflict_score = float(ro.conflict_scores[0][valid_mask].mean().item())
-                    depth_idx = ro.depth_indices[0] if ro.depth_indices.ndim > 1 else ro.depth_indices
-                    mean_depth = float(depth_idx[valid_mask].to(torch.float32).mean().item())
-                else:
-                    lattice_confidence = 0.0
-                    conflict_score = 0.0
-                    mean_depth = 0.0
-                rec_norm = float(ro.reconstructed[0].norm().item())
-                lattice_hit = bool(valid_slots > 0 and lattice_confidence > 0.0 and rec_norm > 1e-6)
-                rec_unit = F.normalize(ro.reconstructed[0], dim=-1, eps=1e-8) if lattice_hit else q_vec[0]
+                ro = bank.mem.read(q_vec, return_details=False)
+                lattice_confidence = float(ro.confidence[0].item())
+                occupancy = float(ro.occupancy[0].item())
+                rec_vec = ro.values[0].float()
+                rec_norm = float(rec_vec.norm().item())
+                lattice_hit = bool(occupancy > 0.0 and lattice_confidence > 0.0 and rec_norm > 1e-6)
+                rec_unit = F.normalize(rec_vec, dim=-1, eps=1e-8) if lattice_hit else q_vec[0]
 
             # 2. Strict pre-top-k scope & held-out exclusion filtering
             eligible_indices: list[int] = []
@@ -1349,7 +1296,6 @@ class LatticeKbSidecarEngine:
             bank.total_queries += 1
             if lattice_hit and len(scored_hits) > 0:
                 bank.lattice_hits += 1
-            bank.cumulative_conflict += conflict_score
             bank.cumulative_query_ms += query_ms
             with self._registry_lock:
                 self._global_queries += 1
@@ -1360,16 +1306,12 @@ class LatticeKbSidecarEngine:
 
             nodes = bank.active_nodes_summary()
             telemetry = {
+                "schema": LATTICE_V4_SCHEMA,
                 "kb_hit_rate": round(bank.kb_hit_rate(), 4),
-                "conflict_score": round(conflict_score, 4),
                 "lattice_confidence": round(lattice_confidence, 4),
-                "mean_depth": round(mean_depth, 3),
-                "valid_slots": valid_slots,
+                "occupancy": round(occupancy, 4),
                 "lattice_hit": lattice_hit,
                 "shared_bank": used_shared_bank,
-                "dense_table_lookups": int(ro.dense_table_lookups),
-                "deep_table_lookups": int(ro.deep_table_lookups),
-                "early_exit_fraction": round(float(ro.early_exit_fraction), 4),
                 "query_ms": round(query_ms, 2),
                 "entry_count": len(bank.entries),
                 "eligible_count": len(eligible_entries),
@@ -1385,7 +1327,7 @@ class LatticeKbSidecarEngine:
         }
 
     def merge(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """Merge 1+ source arena lattices into target via real VCycleLatticeMerger."""
+        """Merge 1+ source arena lattices into target via analytical dyadic pushdown (or residual/mass_weighted)."""
         t0 = time.perf_counter()
         target_raw = body.get("target") or body.get("target_root") or body.get("targetRoot") or body.get("namespace")
         if not target_raw:
@@ -1396,9 +1338,10 @@ class LatticeKbSidecarEngine:
         if not sources_raw or not isinstance(sources_raw, list):
             raise ValueError("merge requires non-empty 'sources' list (or 'source')")
 
-        merge_mode = str(body.get("merge_mode") or body.get("mergeMode") or "vcycle").strip().lower()
-        if merge_mode not in ("vcycle", "mass_weighted"):
-            raise ValueError(f"Unsupported merge_mode={merge_mode!r}; use 'vcycle' or 'mass_weighted'")
+        raw_mode = str(body.get("merge_mode") or body.get("mergeMode") or "pushdown").strip().lower()
+        merge_mode = "pushdown" if raw_mode == "vcycle" else raw_mode
+        if merge_mode not in ("pushdown", "residual", "mass_weighted"):
+            raise ValueError(f"Unsupported merge_mode={raw_mode!r}; use 'pushdown', 'residual', or 'mass_weighted'")
 
         exclude_tasks = {
             str(x).strip()
@@ -1432,9 +1375,8 @@ class LatticeKbSidecarEngine:
         if not source_specs:
             raise ValueError("merge requires at least one source distinct from target")
 
-        # Snapshot source states and entries under each source lock before taking target lock
-        # (avoids lock-order deadlocks).
-        source_snapshots: list[tuple[str, LatticeState, list[dict[str, Any]], int]] = []
+        # Snapshot source memories and entries under each source lock before taking target lock.
+        source_snapshots: list[tuple[str, DifferentiableLatticeMemory, list[dict[str, Any]], int]] = []
         for orig_key, src_ns, src_bank in source_specs:
             with src_bank.lock:
                 src_override = source_entries_map.get(orig_key) or source_entries_map.get(src_ns)
@@ -1444,16 +1386,10 @@ class LatticeKbSidecarEngine:
                     allow_disk_hydrate=True,
                     sync_newer_store_json=False,
                 )
-                with torch.no_grad():
-                    if src_bank.mem.delta_state.has_writes:
-                        src_bank.mem.compact_delta()
-                    src_sparse = from_lattice_memory_state(
-                        src_bank.mem.main_state,
-                        self.config,
-                        router_fingerprint=self.router_fingerprint,
-                    )
+                src_mem = src_bank.mem.clone_detached()
+                src_mem.router = self.shared_router
                 src_entries = [dict(src_bank.entries[rid]) for rid in src_bank.record_order if rid in src_bank.entries]
-                source_snapshots.append((src_ns, src_sparse, src_entries, _count_sparse_nodes(src_sparse)))
+                source_snapshots.append((src_ns, src_mem, src_entries, _active_slots(src_mem)))
 
         per_merge_diags: list[dict[str, Any]] = []
         entries_added = 0
@@ -1468,63 +1404,57 @@ class LatticeKbSidecarEngine:
                 sync_newer_store_json=False,
             )
             with torch.no_grad():
-                if target_bank.mem.delta_state.has_writes:
-                    target_bank.mem.compact_delta()
-                acc_state = from_lattice_memory_state(
-                    target_bank.mem.main_state,
-                    self.config,
-                    router_fingerprint=self.router_fingerprint,
-                )
-                acc_nodes = _count_sparse_nodes(acc_state)
+                acc_mem = target_bank.mem.clone_detached()
+                acc_mem.router = self.shared_router
+                acc_slots_before = _active_slots(acc_mem)
+                acc_slots = acc_slots_before
+                pushed_levels = max(0, acc_mem.num_levels - 1) if merge_mode != "mass_weighted" else 0
 
-                for src_ns, src_sparse, src_entries, src_nodes in source_snapshots:
-                    if src_nodes == 0:
+                for src_ns, src_mem, src_entries, src_slots in source_snapshots:
+                    if src_slots == 0:
                         per_merge_diags.append(
                             {
                                 "source": src_ns,
                                 "skipped_empty_lattice": True,
-                                "total_nodes": acc_nodes,
-                                "overlap_nodes": 0,
-                                "guarded_active_nodes": acc_nodes,
-                                "disjoint_untouched_nodes": acc_nodes,
-                                "max_conservation_error": 0.0,
-                                "max_disjoint_residual": 0.0,
+                                "active_slots_a": acc_slots,
+                                "active_slots_b": 0,
+                                "active_slots_merged": acc_slots,
+                                "pushed_levels": 0,
                             }
                         )
-                    elif acc_nodes == 0:
-                        acc_state = src_sparse
-                        acc_nodes = src_nodes
+                    elif acc_slots == 0:
+                        acc_mem = src_mem.clone_detached()
+                        acc_mem.router = self.shared_router
+                        acc_slots = src_slots
                         per_merge_diags.append(
                             {
                                 "source": src_ns,
                                 "adopted_into_empty_target": True,
-                                "total_nodes": acc_nodes,
-                                "overlap_nodes": 0,
-                                "guarded_active_nodes": acc_nodes,
-                                "disjoint_untouched_nodes": acc_nodes,
-                                "max_conservation_error": 0.0,
-                                "max_disjoint_residual": 0.0,
+                                "active_slots_a": 0,
+                                "active_slots_b": src_slots,
+                                "active_slots_merged": acc_slots,
+                                "pushed_levels": 0,
                             }
                         )
                     else:
-                        if merge_mode == "vcycle":
-                            acc_state, diag = self.merger.merge(acc_state, src_sparse)
-                            acc_nodes = int(diag.total_nodes)
-                            per_merge_diags.append({"source": src_ns, **_serialize_diagnostics(diag)})
+                        slots_a = acc_slots
+                        if merge_mode == "residual":
+                            acc_mem = self.residual_merger.merge(acc_mem, src_mem)
+                        elif merge_mode == "mass_weighted":
+                            acc_mem = merge_mass_weighted(acc_mem, src_mem)
                         else:
-                            acc_state = merge_mass_weighted(acc_state, src_sparse)
-                            acc_nodes = _count_sparse_nodes(acc_state)
-                            per_merge_diags.append(
-                                {
-                                    "source": src_ns,
-                                    "total_nodes": acc_nodes,
-                                    "overlap_nodes": 0,
-                                    "guarded_active_nodes": acc_nodes,
-                                    "disjoint_untouched_nodes": 0,
-                                    "max_conservation_error": 0.0,
-                                    "max_disjoint_residual": 0.0,
-                                }
-                            )
+                            acc_mem = merge_memories(acc_mem, src_mem, pushdown=True)
+                        acc_mem.router = self.shared_router
+                        acc_slots = _active_slots(acc_mem)
+                        per_merge_diags.append(
+                            {
+                                "source": src_ns,
+                                "active_slots_a": slots_a,
+                                "active_slots_b": src_slots,
+                                "active_slots_merged": acc_slots,
+                                "pushed_levels": pushed_levels,
+                            }
+                        )
 
                     # Merge entry metadata registry with exclusion hygiene & dedup
                     norm_index = {
@@ -1612,13 +1542,8 @@ class LatticeKbSidecarEngine:
                             torch.cat([target_bank.value_matrix, nv], dim=0) if target_bank.value_matrix.numel() else nv
                         )
 
-                # Commit merged LatticeState back into target's DifferentiableLatticeMemory!
-                target_bank.mem.main_state = to_lattice_memory_state(
-                    acc_state,
-                    self.config,
-                    template=target_bank.mem.main_state,
-                )
-                target_bank.mem.delta_state = self._new_memory().delta_state
+                # Commit merged v4 DifferentiableLatticeMemory directly into target!
+                target_bank.mem = acc_mem
 
             target_bank.entries_digest = _compute_entries_digest(
                 [target_bank.entries[rid] for rid in target_bank.record_order]
@@ -1650,15 +1575,13 @@ class LatticeKbSidecarEngine:
             nodes = target_bank.active_nodes_summary()
             entry_count = len(target_bank.entries)
 
-        # Aggregate summary diagnostics across all pairwise V-cycle merges
-        agg_diag = {
-            "total_nodes": per_merge_diags[-1]["total_nodes"] if per_merge_diags else nodes["active_nodes"],
-            "overlap_nodes": sum(int(d.get("overlap_nodes", 0)) for d in per_merge_diags),
-            "guarded_active_nodes": per_merge_diags[-1]["guarded_active_nodes"] if per_merge_diags else nodes["active_nodes"],
-            "disjoint_untouched_nodes": sum(int(d.get("disjoint_untouched_nodes", 0)) for d in per_merge_diags),
-            "max_conservation_error": max((float(d.get("max_conservation_error", 0.0)) for d in per_merge_diags), default=0.0),
-            "max_disjoint_residual": max((float(d.get("max_disjoint_residual", 0.0)) for d in per_merge_diags), default=0.0),
-            "pushdown_norm_by_depth": per_merge_diags[-1].get("pushdown_norm_by_depth", {}) if per_merge_diags else {},
+        merge_diag = {
+            "active_slots_before": acc_slots_before,
+            "active_slots_after": nodes["active_slots"],
+            "total_slots": nodes["total_slots"],
+            "pushed_levels": pushed_levels,
+            "sources_merged": len(source_snapshots),
+            "merge_mode": merge_mode,
         }
         merge_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
@@ -1672,7 +1595,7 @@ class LatticeKbSidecarEngine:
             "entry_count": entry_count,
             "merge_ms": merge_ms,
             "saved_path": saved_path,
-            "vcycle_diagnostics": agg_diag,
+            "merge_diagnostics": merge_diag,
             "per_merge_diagnostics": per_merge_diags,
             **nodes,
         }
@@ -1715,31 +1638,40 @@ class LatticeKbSidecarEngine:
         loaded_from: str | None = None
         hydrated_from_store = False
         rebuilt_for_router = False
+        rebuilt_from_v3 = False
         with bank.lock:
+            loaded_state = False
             if state_path is not None and state_path.is_file():
-                info = self._load_state_file_locked(bank, state_path)
-                loaded_from = info["loaded_from"]
-                rebuilt_for_router = bool(info["rebuilt_for_router"])
-                # If store.json on disk is newer than the loaded lattice_state.pt, resync automatically.
+                try:
+                    info = self._load_state_file_locked(bank, state_path)
+                    loaded_from = info["loaded_from"]
+                    rebuilt_for_router = bool(info["rebuilt_for_router"])
+                    loaded_state = True
+                    # If store.json on disk is newer than the loaded lattice_state.pt, resync automatically.
+                    if hydrate_store_json and domain_root is not None:
+                        self._ensure_hydrated_locked(bank, allow_disk_hydrate=True, sync_newer_store_json=True)
+                except Exception:
+                    # Gracefully ignore stale/incompatible v3 lattice_state.pt files and rebuild from store.json!
+                    rebuilt_from_v3 = True
+                    loaded_state = False
+            if not loaded_state:
                 if hydrate_store_json and domain_root is not None:
-                    self._ensure_hydrated_locked(bank, allow_disk_hydrate=True, sync_newer_store_json=True)
-            elif hydrate_store_json and domain_root is not None:
-                store_path = _default_store_json_path(domain_root)
-                if store_path is None or not store_path.is_file():
-                    raise FileNotFoundError(f"Neither {state_path} nor {store_path} exists")
-                raw_store = json.loads(store_path.read_text(encoding="utf-8"))
-                raw_entries = raw_store.get("entries", []) if isinstance(raw_store, dict) else []
-                normalized = [n for raw in raw_entries if (n := _normalize_entry(raw)) is not None]
-                self._rebuild_bank_from_entries_locked(bank, normalized)
-                st = store_path.stat()
-                bank.store_json_mtime = float(st.st_mtime)
-                bank.store_json_size = int(st.st_size)
-                loaded_from = str(store_path)
-                hydrated_from_store = True
-                if persist_if_hydrated and state_path is not None:
-                    self._save_state_file_locked(bank, state_path)
-            else:
-                raise FileNotFoundError(f"Lattice state file not found: {state_path}")
+                    store_path = _default_store_json_path(domain_root)
+                    if store_path is None or not store_path.is_file():
+                        raise FileNotFoundError(f"Neither valid v4 {state_path} nor {store_path} exists")
+                    raw_store = json.loads(store_path.read_text(encoding="utf-8"))
+                    raw_entries = raw_store.get("entries", []) if isinstance(raw_store, dict) else []
+                    normalized = [n for raw in raw_entries if (n := _normalize_entry(raw)) is not None]
+                    self._rebuild_bank_from_entries_locked(bank, normalized)
+                    st = store_path.stat()
+                    bank.store_json_mtime = float(st.st_mtime)
+                    bank.store_json_size = int(st.st_size)
+                    loaded_from = str(store_path)
+                    hydrated_from_store = True
+                    if persist_if_hydrated and state_path is not None:
+                        self._save_state_file_locked(bank, state_path)
+                else:
+                    raise FileNotFoundError(f"Lattice v4 state file not found or unreadable: {state_path}")
             nodes = bank.active_nodes_summary()
             entry_count = len(bank.entries)
             entries_digest = bank.entries_digest
@@ -1750,6 +1682,7 @@ class LatticeKbSidecarEngine:
             "loaded_from": loaded_from,
             "hydrated_from_store": hydrated_from_store,
             "rebuilt_for_router": rebuilt_for_router,
+            "rebuilt_from_v3": rebuilt_from_v3,
             "entry_count": entry_count,
             "entries_digest": entries_digest,
             "load_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1764,7 +1697,7 @@ class LatticeKbSidecarEngine:
             if bank is None:
                 return {"ok": True, "namespace": norm_ns, "loaded": False}
             with bank.lock:
-                acct = bank.mem.byte_accounting()
+                fp = compute_lattice_footprint(bank.mem)
                 nodes = bank.active_nodes_summary()
                 return {
                     "ok": True,
@@ -1775,7 +1708,6 @@ class LatticeKbSidecarEngine:
                     "entry_count": len(bank.entries),
                     "entries_digest": bank.entries_digest,
                     "kb_hit_rate": round(bank.kb_hit_rate(), 4),
-                    "conflict_score": round(bank.avg_conflict_score(), 4),
                     "avg_query_ms": round(bank.avg_query_ms(), 2),
                     "total_queries": bank.total_queries,
                     "lattice_hits": bank.lattice_hits,
@@ -1783,9 +1715,12 @@ class LatticeKbSidecarEngine:
                     "total_merges": bank.total_merges,
                     "store_resyncs": bank.store_resyncs,
                     "byte_accounting": {
-                        "total_bytes": int(acct.total_bytes),
-                        "total_megabytes": round(float(acct.total_megabytes), 3),
-                        "num_records": int(acct.num_records),
+                        "dense_bytes": int(fp.dense_bytes),
+                        "sparse_bytes": int(fp.sparse_bytes),
+                        "total_bytes": int(fp.dense_bytes),
+                        "total_megabytes": round(float(fp.dense_bytes) / (1024.0 * 1024.0), 3),
+                        "sparsity": round(float(fp.sparsity), 6),
+                        "num_records": len(bank.entries),
                     },
                     **nodes,
                 }
@@ -1807,7 +1742,6 @@ class LatticeKbSidecarEngine:
                     "ephemeral": bank.ephemeral,
                     "entry_count": len(bank.entries),
                     "kb_hit_rate": round(bank.kb_hit_rate(), 4),
-                    "conflict_score": round(bank.avg_conflict_score(), 4),
                     "avg_query_ms": round(bank.avg_query_ms(), 2),
                     "total_queries": bank.total_queries,
                     "total_writes": bank.total_writes,
@@ -1817,6 +1751,7 @@ class LatticeKbSidecarEngine:
                 }
         return {
             "ok": True,
+            "schema": LATTICE_V4_SCHEMA,
             "rss_mb": _rss_mb(),
             "loaded_banks": len(banks_summary),
             "persistent_banks": persistent_count,
@@ -1952,15 +1887,17 @@ def start_sidecar_server(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Live Differentiable Lattice Memory KB Sidecar for NatLang")
+    p = argparse.ArgumentParser(description="Live Shared Graded Lattice Memory (v4) KB Sidecar for NatLang")
     p.add_argument("--host", default=os.environ.get("NATLANG_LATTICE_KB_HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=int(os.environ.get("NATLANG_LATTICE_KB_PORT", "8765")))
     p.add_argument("--max-banks", type=int, default=32, help="Max LRU-cached persistent domain lattice banks in RAM")
     p.add_argument("--max-ephemeral-banks", type=int, default=6, help="Max LRU-cached ephemeral candidate/rollout banks in RAM")
     p.add_argument("--torch-threads", type=int, default=1, help="PyTorch CPU intra-op threads (default 1 for <10ms latency)")
     p.add_argument("--key-dim", type=int, default=128)
-    p.add_argument("--num-heads", type=int, default=4)
+    p.add_argument("--num-paths", type=int, default=8)
     p.add_argument("--simplex-dim", type=int, default=4)
+    p.add_argument("--depths", default="8,16,32,64", help="Comma-separated exact dense dyadic depths (default 8,16,32,64)")
+    p.add_argument("--dtype", default="bfloat16", choices=("float32", "bfloat16", "float16", "int8"))
     p.add_argument("--embedding-url", default=os.environ.get("NATLANG_EMBEDDING_URL") or None)
     p.add_argument("--embedding-model", default=os.environ.get("NATLANG_EMBEDDING_MODEL", "text-embedding-3-small"))
     p.add_argument(
@@ -1975,21 +1912,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    depths = tuple(int(x.strip()) for x in str(args.depths).split(",") if x.strip())
     cfg = LatticeConfig(
         key_dim=args.key_dim,
         value_dim=args.key_dim,
-        shared_payload_dim=args.key_dim,
-        num_heads=args.num_heads,
         simplex_dim=args.simplex_dim,
-        dyadic_depths=(1, 2, 4, 8, 16),
-        dense_max_depth=4,
-        deep_table_size=8192,
-        delta_table_size=4096,
-        signature_dim=64,
-        signature_cos_threshold=-0.1,
-        num_paths_per_head=2,
-        pcg_steps=6,
-        overflow_capacity=1024,
+        num_paths=args.num_paths,
+        dyadic_depths=depths,
+        alpha=0.05,
+        dtype=args.dtype,
+        seed=DEFAULT_ROUTER_SEED,
     )
     engine = LatticeKbSidecarEngine(
         config=cfg,

@@ -56,19 +56,15 @@ export type LatticeKbHit = RetrievedExperience & {
 };
 
 export type LatticeKbTelemetry = {
+  schema: string;
   kbHitRate: number;
-  conflictScore: number;
   latticeConfidence: number;
-  meanDepth: number;
-  validSlots: number;
+  occupancy: number;
   latticeHit: boolean;
   activeNodes: number;
-  densePopulatedNodes: number;
-  deepPopulatedNodes: number;
-  overflowCount: number;
-  denseTableLookups: number;
-  deepTableLookups: number;
-  earlyExitFraction: number;
+  activeSlots: number;
+  totalSlots: number;
+  loadFactor: number;
   queryMs: number;
   entryCount: number;
   eligibleCount: number;
@@ -78,6 +74,7 @@ export type LatticeKbHealthResult = {
   ok: boolean;
   status: string;
   version: string;
+  schema: string;
   pid: number;
   rssMb: number;
   loadedBanks: number;
@@ -111,9 +108,9 @@ export type LatticeKbWriteResult = {
   entryCount: number;
   entriesDigest: string;
   activeNodes: number;
-  densePopulatedNodes: number;
-  deepPopulatedNodes: number;
-  overflowCount: number;
+  activeSlots: number;
+  totalSlots: number;
+  loadFactor: number;
   writeMs: number;
   savedPath: string | null;
 };
@@ -144,20 +141,21 @@ export type LatticeKbQueryResult = {
   telemetry: LatticeKbTelemetry;
 };
 
-export type LatticeVCycleDiagnostics = {
-  totalNodes: number;
-  overlapNodes: number;
-  guardedActiveNodes: number;
-  disjointUntouchedNodes: number;
-  maxConservationError: number;
-  maxDisjointResidual: number;
-  pushdownNormByDepth: Record<string, number>;
+export type LatticeMergeMode = 'pushdown' | 'residual' | 'mass_weighted';
+
+export type LatticeMergeDiagnostics = {
+  activeSlotsBefore: number;
+  activeSlotsAfter: number;
+  totalSlots: number;
+  pushedLevels: number;
+  sourcesMerged: number;
+  mergeMode: LatticeMergeMode;
 };
 
 export type LatticeKbMergeRequest = {
   target: string;
   sources: readonly string[];
-  mergeMode?: 'vcycle' | 'mass_weighted';
+  mergeMode?: LatticeMergeMode;
   excludeTasks?: readonly string[];
   excludeSourceGroups?: readonly string[];
   targetEntries?: readonly LatticeKbEntryPayload[];
@@ -170,17 +168,17 @@ export type LatticeKbMergeResult = {
   ok: boolean;
   target: string;
   sourcesMerged: string[];
-  mergeMode: 'vcycle' | 'mass_weighted';
+  mergeMode: LatticeMergeMode;
   entriesAdded: number;
   entriesUpdated: number;
   skippedExcluded: number;
   entryCount: number;
   activeNodes: number;
-  densePopulatedNodes: number;
-  deepPopulatedNodes: number;
+  activeSlots: number;
+  totalSlots: number;
   mergeMs: number;
   savedPath: string | null;
-  vcycleDiagnostics: LatticeVCycleDiagnostics;
+  mergeDiagnostics: LatticeMergeDiagnostics;
 };
 
 export type LatticeKbSaveResult = {
@@ -213,7 +211,6 @@ export type LatticeKbStatsResult = {
   activeNodesTotal?: number;
   activeNodes?: number;
   kbHitRate?: number;
-  conflictScore?: number;
   avgQueryMs?: number;
   entryCount?: number;
   totalQueries?: number;
@@ -352,21 +349,20 @@ function asNum(v: unknown, fallback = 0): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
-function parseDiagnostics(raw: Record<string, unknown> | undefined): LatticeVCycleDiagnostics {
+function parseMergeMode(raw: unknown): LatticeMergeMode {
+  if (raw === 'mass_weighted' || raw === 'residual') return raw;
+  return 'pushdown';
+}
+
+function parseMergeDiagnostics(raw: Record<string, unknown> | undefined): LatticeMergeDiagnostics {
   const d = raw ?? {};
-  const pushdownRaw = (d.pushdown_norm_by_depth ?? {}) as Record<string, unknown>;
-  const pushdownNormByDepth: Record<string, number> = {};
-  for (const [k, v] of Object.entries(pushdownRaw)) {
-    if (typeof v === 'number' && Number.isFinite(v)) pushdownNormByDepth[k] = v;
-  }
   return {
-    totalNodes: asNum(d.total_nodes),
-    overlapNodes: asNum(d.overlap_nodes),
-    guardedActiveNodes: asNum(d.guarded_active_nodes),
-    disjointUntouchedNodes: asNum(d.disjoint_untouched_nodes),
-    maxConservationError: asNum(d.max_conservation_error),
-    maxDisjointResidual: asNum(d.max_disjoint_residual),
-    pushdownNormByDepth,
+    activeSlotsBefore: asNum(d.active_slots_before),
+    activeSlotsAfter: asNum(d.active_slots_after),
+    totalSlots: asNum(d.total_slots),
+    pushedLevels: asNum(d.pushed_levels),
+    sourcesMerged: asNum(d.sources_merged),
+    mergeMode: parseMergeMode(d.merge_mode),
   };
 }
 
@@ -427,6 +423,7 @@ export class LatticeKbSidecarClient {
       ok: Boolean(raw.ok),
       status: String(raw.status ?? 'ok'),
       version: String(raw.version ?? ''),
+      schema: String(raw.schema ?? ''),
       pid: asNum(raw.pid),
       rssMb: asNum(raw.rss_mb),
       loadedBanks: asNum(raw.loaded_banks),
@@ -461,9 +458,9 @@ export class LatticeKbSidecarClient {
       entryCount: asNum(raw.entry_count),
       entriesDigest: String(raw.entries_digest ?? ''),
       activeNodes: asNum(raw.active_nodes),
-      densePopulatedNodes: asNum(raw.dense_populated_nodes),
-      deepPopulatedNodes: asNum(raw.deep_populated_nodes),
-      overflowCount: asNum(raw.overflow_count),
+      activeSlots: asNum(raw.active_slots ?? raw.active_nodes),
+      totalSlots: asNum(raw.total_slots),
+      loadFactor: asNum(raw.load_factor),
       writeMs: asNum(raw.write_ms),
       savedPath: typeof raw.saved_path === 'string' ? raw.saved_path : null,
     };
@@ -510,19 +507,15 @@ export class LatticeKbSidecarClient {
       retrievalMode: 'lattice',
       hits,
       telemetry: {
+        schema: String(t.schema ?? ''),
         kbHitRate: asNum(t.kb_hit_rate),
-        conflictScore: asNum(t.conflict_score),
         latticeConfidence: asNum(t.lattice_confidence),
-        meanDepth: asNum(t.mean_depth),
-        validSlots: asNum(t.valid_slots),
+        occupancy: asNum(t.occupancy),
         latticeHit: Boolean(t.lattice_hit),
         activeNodes: asNum(t.active_nodes),
-        densePopulatedNodes: asNum(t.dense_populated_nodes),
-        deepPopulatedNodes: asNum(t.deep_populated_nodes),
-        overflowCount: asNum(t.overflow_count),
-        denseTableLookups: asNum(t.dense_table_lookups),
-        deepTableLookups: asNum(t.deep_table_lookups),
-        earlyExitFraction: asNum(t.early_exit_fraction),
+        activeSlots: asNum(t.active_slots ?? t.active_nodes),
+        totalSlots: asNum(t.total_slots),
+        loadFactor: asNum(t.load_factor),
         queryMs: asNum(t.query_ms),
         entryCount: asNum(t.entry_count),
         eligibleCount: asNum(t.eligible_count),
@@ -537,7 +530,7 @@ export class LatticeKbSidecarClient {
       {
         target: req.target.startsWith('/') || req.target.startsWith('.') ? resolve(req.target) : req.target,
         sources: req.sources.map((s) => (s.startsWith('/') || s.startsWith('.') ? resolve(s) : s)),
-        merge_mode: req.mergeMode ?? 'vcycle',
+        merge_mode: req.mergeMode ?? 'pushdown',
         ...(req.excludeTasks?.length ? { exclude_tasks: [...req.excludeTasks] } : {}),
         ...(req.excludeSourceGroups?.length ? { exclude_source_groups: [...req.excludeSourceGroups] } : {}),
         ...(req.targetEntries ? { target_entries: req.targetEntries } : {}),
@@ -551,17 +544,17 @@ export class LatticeKbSidecarClient {
       ok: Boolean(raw.ok),
       target: String(raw.target ?? ''),
       sourcesMerged: Array.isArray(raw.sources_merged) ? raw.sources_merged.map(String) : [],
-      mergeMode: raw.merge_mode === 'mass_weighted' ? 'mass_weighted' : 'vcycle',
+      mergeMode: parseMergeMode(raw.merge_mode),
       entriesAdded: asNum(raw.entries_added),
       entriesUpdated: asNum(raw.entries_updated),
       skippedExcluded: asNum(raw.skipped_excluded),
       entryCount: asNum(raw.entry_count),
       activeNodes: asNum(raw.active_nodes),
-      densePopulatedNodes: asNum(raw.dense_populated_nodes),
-      deepPopulatedNodes: asNum(raw.deep_populated_nodes),
+      activeSlots: asNum(raw.active_slots ?? raw.active_nodes),
+      totalSlots: asNum(raw.total_slots),
       mergeMs: asNum(raw.merge_ms),
       savedPath: typeof raw.saved_path === 'string' ? raw.saved_path : null,
-      vcycleDiagnostics: parseDiagnostics(raw.vcycle_diagnostics as Record<string, unknown> | undefined),
+      mergeDiagnostics: parseMergeDiagnostics(raw.merge_diagnostics as Record<string, unknown> | undefined),
     };
   }
 
@@ -621,7 +614,6 @@ export class LatticeKbSidecarClient {
       ...(typeof raw.active_nodes_total === 'number' ? { activeNodesTotal: raw.active_nodes_total } : {}),
       ...(typeof raw.active_nodes === 'number' ? { activeNodes: raw.active_nodes } : {}),
       ...(typeof raw.kb_hit_rate === 'number' ? { kbHitRate: raw.kb_hit_rate } : {}),
-      ...(typeof raw.conflict_score === 'number' ? { conflictScore: raw.conflict_score } : {}),
       ...(typeof raw.avg_query_ms === 'number' ? { avgQueryMs: raw.avg_query_ms } : {}),
       ...(typeof raw.entry_count === 'number' ? { entryCount: raw.entry_count } : {}),
       ...(typeof raw.total_queries === 'number' ? { totalQueries: raw.total_queries } : {}),
@@ -638,14 +630,14 @@ export type ArenaLatticeMergeReport =
 
 /**
  * Merge one or more parallel evolve arena lattice memories into `targetRoot` via the live
- * Lattice KB sidecar's `VCycleLatticeMerger`. Fails open cleanly when the sidecar is unavailable.
+ * Lattice KB sidecar's analytical dyadic pushdown merger. Fails open cleanly when unavailable.
  */
 export async function mergeArenaLattices(options: {
   targetRoot: string;
   sourceRoots: readonly string[];
   excludeTasks?: readonly string[];
   excludeSourceGroups?: readonly string[];
-  mergeMode?: 'vcycle' | 'mass_weighted';
+  mergeMode?: LatticeMergeMode;
   persist?: boolean;
   config?: LatticeKbConfig;
   env?: Readonly<Record<string, string | undefined>>;
@@ -663,7 +655,7 @@ export async function mergeArenaLattices(options: {
     const res = await client.merge({
       target: absTarget,
       sources: absSources,
-      mergeMode: options.mergeMode ?? 'vcycle',
+      mergeMode: options.mergeMode ?? 'pushdown',
       excludeTasks: options.excludeTasks,
       excludeSourceGroups: options.excludeSourceGroups,
       persist: options.persist ?? true,
