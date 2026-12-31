@@ -18,6 +18,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "neuralese_data"))
 from serve_lattice_kb_sidecar import (  # noqa: E402
     LATTICE_STATE_RELATIVE_PATH,
     LatticeKbSidecarEngine,
+    parse_args,
     start_sidecar_server,
 )
 
@@ -32,6 +33,8 @@ def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple
 
 @pytest.fixture()
 def sidecar_url():
+    import gc
+
     engine = LatticeKbSidecarEngine(max_banks=8, torch_threads=1)
     httpd, _thread, url = start_sidecar_server(host="127.0.0.1", port=0, engine=engine)
     try:
@@ -39,6 +42,9 @@ def sidecar_url():
     finally:
         httpd.shutdown()
         httpd.server_close()
+        engine._banks.clear()
+        engine._ephemeral_banks.clear()
+        gc.collect()
 
 
 def test_health_write_query_hygiene_and_telemetry(sidecar_url: str, tmp_path: Path) -> None:
@@ -46,10 +52,20 @@ def test_health_write_query_hygiene_and_telemetry(sidecar_url: str, tmp_path: Pa
     assert status == 200
     assert health["ok"] is True
     assert health["version"] == "4.2.0"
+    assert health["key_dim"] == 256
     assert health["simplex_dim"] == 16
-    assert health["depths"] == [2, 3, 4, 5, 6]
+    assert health["depths"] == [2, 3, 4, 5, 6, 7]
+    assert health["router_num_layers"] == 2
+    assert health["state_conditioned_router"] is True
     assert health["consecutive_dag"] is True
     assert health["rss_mb"] < 2048.0
+
+    cli_args = parse_args(["--dtype", "int4"])
+    assert cli_args.dtype == "int4"
+    assert cli_args.key_dim == 256
+    assert cli_args.depths == "2,3,4,5,6,7"
+    assert cli_args.router_num_layers == 2
+    assert cli_args.state_conditioned_router is True
 
     dom = tmp_path / "domain-se"
     dom.mkdir()

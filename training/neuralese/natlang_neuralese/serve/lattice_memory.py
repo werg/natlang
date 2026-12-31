@@ -1151,6 +1151,96 @@ class LatticePositionKB(nn.Module):
                 self.scope_to_id = {s: i for i, s in enumerate(self.scopes)}
             self._bump_revision()
 
+    @torch.no_grad()
+    def write_two_pass_scoped(
+        self,
+        batches_by_scope: Mapping[
+            str,
+            Sequence[
+                tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
+            ],
+        ],
+        *,
+        coarse_levels: int | None = None,
+        clear_first: bool = True,
+        track_raw_log: bool = False,
+    ) -> int:
+        """Scoped 2-pass O(N) build populating both the global bank AND per-scope banks when >1 scope exists."""
+        dev = self.device
+        cleaned: dict[str, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]]] = {}
+        all_dev_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
+        total_written = 0
+
+        for raw_sc, items in batches_by_scope.items():
+            sc = str(raw_sc).strip() or "default"
+            sc_list: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = []
+            for item in items:
+                k, v = item[0], item[1]
+                w = item[2] if len(item) > 2 else None
+                if k.numel() == 0:
+                    continue
+                tup = (k.to(dev), v.to(dev), None if w is None else w.to(dev))
+                sc_list.append(tup)
+                all_dev_batches.append(tup)
+                total_written += int(k.shape[0])
+            if sc_list:
+                cleaned[sc] = sc_list
+
+        with self._lock:
+            if clear_first:
+                self._scope_banks = nn.ModuleDict()
+                self._raw_keys = torch.empty((0, self.config.key_dim), dtype=torch.float32)
+                self._raw_values = torch.empty((0, self.config.value_dim), dtype=torch.float32)
+                self._raw_weights = torch.empty((0,), dtype=torch.float32)
+                self._raw_ids, self._raw_scopes, self._raw_packages = [], [], []
+
+            if not all_dev_batches:
+                if clear_first:
+                    self.bank.clear()
+                    self._bump_revision()
+                return 0
+
+            if track_raw_log:
+                for sc, sc_list in cleaned.items():
+                    for k_dev, v_dev, w_dev in sc_list:
+                        n_b = int(k_dev.shape[0])
+                        k_cpu = k_dev.detach().cpu().float()
+                        v_cpu = v_dev.detach().cpu().float()
+                        w_cpu = (
+                            torch.ones(n_b, dtype=torch.float32)
+                            if w_dev is None
+                            else w_dev.detach().cpu().float().reshape(n_b)
+                        )
+                        base_idx = len(self._raw_ids)
+                        self._raw_keys = torch.cat((self._raw_keys, k_cpu), dim=0) if self._raw_keys.numel() else k_cpu
+                        self._raw_values = (
+                            torch.cat((self._raw_values, v_cpu), dim=0) if self._raw_values.numel() else v_cpu
+                        )
+                        self._raw_weights = (
+                            torch.cat((self._raw_weights, w_cpu), dim=0) if self._raw_weights.numel() else w_cpu
+                        )
+                        self._raw_ids.extend(f"rec_{base_idx + i}" for i in range(n_b))
+                        self._raw_scopes.extend([sc] * n_b)
+                        self._raw_packages.extend([""] * n_b)
+
+            self.bank.write_two_pass(all_dev_batches, coarse_levels=coarse_levels, clear_first=clear_first)
+
+            present_scopes = tuple(dict.fromkeys(cleaned.keys()))
+            self.scopes = tuple(dict.fromkeys([*present_scopes, *(s for s in self.scopes if not clear_first)]))
+            self.scope_to_id = {s: i for i, s in enumerate(self.scopes)}
+
+            if len(cleaned) > 1:
+                for sc, sc_list in cleaned.items():
+                    if sc in self._scope_banks and not clear_first:
+                        sb = self._scope_banks[sc]
+                    else:
+                        sb = self._new_scoped_bank()
+                        self._scope_banks[sc] = sb
+                    sb.write_two_pass(sc_list, coarse_levels=coarse_levels, clear_first=clear_first)
+
+            self._bump_revision()
+        return total_written
+
     def make_sparse_rms_updater(
         self,
         *,

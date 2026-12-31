@@ -186,9 +186,10 @@ def build_parser():
                         help='refuse --vision-bridge when its recorded target_policy_sha256 differs from '
                              '--checkpoint-sha256')
     parser.add_argument('--position-memory-dir', type=Path, default=None,
-                        help='optional train_position_memory.py export directory (position-memory.pt + KB SQLite) '
-                             'enabling live per-token PositionReader + FFN HyperLoRA inference (under --engine sglang, '
-                             'turns route explicitly to the co-hosted native engine with zero silent no-ops)')
+                        help='optional train_lattice_position_memory.py export directory (position-memory.pt + '
+                             'lattice_kb.pt + kv_editor.pt + control_projector.pt + source_writer.pt) enabling live '
+                             'per-token 4-channel Shared Graded Lattice Position-Memory inference (under --engine sglang, '
+                             'turns route explicitly to the co-hosted native engine when the worker lacks full channel parity)')
     parser.add_argument('--position-memory-scope', default=None,
                         help='optional KB scope inside --position-memory-dir (default: first scope in KB)')
     parser.add_argument('--position-memory-top-k', type=int, default=None,

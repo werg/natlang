@@ -47,12 +47,15 @@ from natlang_neuralese.serve import load_native_engine  # noqa: E402
 from natlang_neuralese.serve.fwem_memory import compute_embedding_rms_norm  # noqa: E402
 from natlang_neuralese.serve.lattice_memory import (  # noqa: E402
     DEFAULT_DEPTHS,
+    DifferentiableLatticeMemory,
     LatticeKBConfig,
     LatticePositionKB,
 )
 from natlang_neuralese.serve.position_memory import (  # noqa: E402
     CONTROL_PROJECTOR_FILENAME,
     KV_EDITOR_FILENAME,
+    SOURCE_WRITER_FILENAME,
+    LatticeSourceWriter,
     PositionMemoryControlProjector,
     PositionMemoryKVEditor,
     PositionMemoryRuntime,
@@ -150,7 +153,7 @@ def _prepare_token_split(
         scope = str(row.get("scope") or "default").strip() or "default"
         rid = str(row.get("source_id") or row.get("id") or f"row_{idx}")
         out.append({"id": rid, "scope": scope, "token_ids": ids})
-        if max_seqs is not None and len(out) >= int(max_seqs):
+        if max_seqs is not None and int(max_seqs) > 0 and len(out) >= int(max_seqs):
             break
     return out
 
@@ -187,35 +190,52 @@ def _extract_query_layer_hidden(
 def _build_two_pass_lattice_from_sources(
     *,
     lkb: LatticePositionKB,
-    reader: Any,
-    source_val_proj: nn.Linear,
+    source_writer: LatticeSourceWriter,
     cached_source_hiddens: Sequence[tuple[str, torch.Tensor]],
     stride: int,
     coarse_levels: int | None = None,
 ) -> int:
-    """Stream encoded ``(keys, values)`` from sources into ``lkb`` via v4.5 2-pass ``write_two_pass``."""
+    """Stream encoded ``(keys, values)`` from raw sources into ``lkb`` via scoped 2-pass ``write_two_pass_scoped``."""
     step = max(1, int(stride))
-    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
-    total_written = 0
+    batches_by_scope: dict[str, list[tuple[torch.Tensor, torch.Tensor]]] = {}
     with torch.no_grad():
-        for _scope, h_src in cached_source_hiddens:
+        for raw_scope, h_src in cached_source_hiddens:
             if h_src.shape[0] == 0:
                 continue
+            sc = str(raw_scope).strip() or "default"
             h_sub = h_src[::step]
             if h_sub.shape[0] == 0:
                 h_sub = h_src[:1]
-            k_sub = reader.query(h_sub.unsqueeze(0)).squeeze(0)
-            v_sub = source_val_proj(h_sub.to(dtype=source_val_proj.weight.dtype))
-            batches.append((k_sub.detach(), v_sub.detach()))
-            total_written += int(h_sub.shape[0])
-    if batches:
-        lkb.write_two_pass(
-            batches,
-            coarse_levels=coarse_levels,
-            clear_first=True,
-            track_raw_log=True,
-        )
-    return total_written
+            k_sub, v_sub = source_writer(h_sub)
+            batches_by_scope.setdefault(sc, []).append((k_sub.detach(), v_sub.detach()))
+    if not batches_by_scope:
+        return 0
+    return lkb.write_two_pass_scoped(
+        batches_by_scope,
+        coarse_levels=coarse_levels,
+        clear_first=True,
+        track_raw_log=True,
+    )
+
+
+def _adopt_regenerated_lattice(dst: LatticePositionKB, src: LatticePositionKB) -> None:
+    """Atomically replace ``dst``'s bank + scoped banks + raw log with a regenerated ``src`` lattice."""
+    with dst._lock:
+        dst.bank.load_memory_state(src.bank.current_state())
+        dst._scope_banks = nn.ModuleDict()
+        for sc, sb in src._scope_banks.items():
+            sb_copy = dst._new_scoped_bank()
+            sb_copy.load_memory_state(sb.current_state())
+            dst._scope_banks[sc] = sb_copy
+        dst.scopes = tuple(src.scopes)
+        dst.scope_to_id = dict(src.scope_to_id)
+        dst._raw_keys = src._raw_keys.clone()
+        dst._raw_values = src._raw_values.clone()
+        dst._raw_weights = src._raw_weights.clone()
+        dst._raw_ids = list(src._raw_ids)
+        dst._raw_scopes = list(src._raw_scopes)
+        dst._raw_packages = list(src._raw_packages)
+        dst._bump_revision()
 
 
 def _sequence_nll(
@@ -225,10 +245,11 @@ def _sequence_nll(
     *,
     device: torch.device,
     fact_swap: bool = False,
+    blank_memory: bool = False,
 ) -> torch.Tensor:
     """Differentiable next-token cross-entropy NLL through ``native_step`` with all 4 KB channels active."""
     ids_t = torch.tensor([token_ids], dtype=torch.long, device=device)
-    with pm_runtime.fact_swapped(fact_swap):
+    with pm_runtime.blank_memory(blank_memory), pm_runtime.fact_swapped(fact_swap):
         out = native_step(shared_model, ids_t, position_memory=pm_runtime)
     h_final = out["h_final"]
     logits = shared_model.logits(h_final[:, :-1, :]).float()
@@ -351,9 +372,15 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
     cons_rows = _load_jsonl_rows(args.consumers)
     held_rows = _load_jsonl_rows(args.held)
 
-    sources = _prepare_token_split(src_rows, tokenizer, max_tokens=int(args.max_tokens), max_seqs=args.max_seqs)
-    consumers = _prepare_token_split(cons_rows, tokenizer, max_tokens=int(args.max_tokens), max_seqs=args.max_seqs)
-    held = _prepare_token_split(held_rows, tokenizer, max_tokens=int(args.max_tokens), max_seqs=args.max_seqs)
+    sources = _prepare_token_split(
+        src_rows, tokenizer, max_tokens=int(args.max_tokens), max_seqs=(int(args.max_seqs) if int(args.max_seqs) > 0 else None)
+    )
+    consumers = _prepare_token_split(
+        cons_rows, tokenizer, max_tokens=int(args.max_tokens), max_seqs=(int(args.max_seqs) if int(args.max_seqs) > 0 else None)
+    )
+    held = _prepare_token_split(
+        held_rows, tokenizer, max_tokens=int(args.max_tokens), max_seqs=(int(args.max_seqs) if int(args.max_seqs) > 0 else None)
+    )
 
     if not sources:
         raise ValueError(f"No valid source sequences found in {args.sources}")
@@ -434,12 +461,12 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
     )
     lkb = LatticePositionKB(lcfg, scopes=all_scopes, device=device)
 
-    source_val_proj = nn.Linear(geometry.hidden_dim, value_dim, bias=False, device=device)
-    gen_sv = torch.Generator(device="cpu").manual_seed(int(args.seed) + 9091)
-    with torch.no_grad():
-        source_val_proj.weight.copy_(
-            (torch.randn(value_dim, geometry.hidden_dim, generator=gen_sv) / math.sqrt(geometry.hidden_dim)).to(device)
-        )
+    source_writer = LatticeSourceWriter(
+        hidden_dim=geometry.hidden_dim,
+        key_dim=key_dim,
+        value_dim=value_dim,
+        seed=int(args.seed) + 9091,
+    ).to(device)
 
     # Precompute frozen backbone query-layer hidden states on all sources once.
     cached_source_hiddens: list[tuple[str, torch.Tensor]] = [
@@ -474,11 +501,10 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
     )
     live_pm._lookup_fn = live_pm._lattice_lookup
 
-    # Initial 2-pass corpus build (`write_two_pass`).
+    # Initial scoped 2-pass corpus build (`write_two_pass_scoped`) via LatticeSourceWriter.
     written_initial = _build_two_pass_lattice_from_sources(
         lkb=lkb,
-        reader=reader,
-        source_val_proj=source_val_proj,
+        source_writer=source_writer,
         cached_source_hiddens=cached_source_hiddens,
         stride=int(args.stride),
     )
@@ -491,13 +517,15 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
         *reader.parameters(),
         *kv_editor.parameters(),
         *control_projector.parameters(),
-        *source_val_proj.parameters(),
     ]
     optimizer = torch.optim.AdamW(
         [
             {"params": reader_channel_params, "lr": float(args.lr), "weight_decay": 1e-4},
             {"params": router_params, "lr": float(args.router_lr), "weight_decay": 1e-4},
         ]
+    )
+    writer_optimizer = torch.optim.AdamW(
+        source_writer.parameters(), lr=float(args.writer_lr), weight_decay=1e-4
     )
 
     eval_before = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
@@ -507,7 +535,17 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
     n_cycles = max(1, int(args.cycles))
     phase1_per_cycle = max(1, phase1_steps_total // n_cycles)
     seesaw_steps = max(0, int(args.seesaw_steps))
+    warmup_fixed_reads = max(0, int(args.warmup_fixed_reads))
+    empty_call_prob = max(0.0, min(1.0, float(args.empty_call_prob)))
+    writer_catchup_steps = max(0, int(args.writer_catchup_steps))
 
+    # Estimate whether differentiable write_and_read dense fp32 scratch fits safely in memory (<= 256 MB).
+    non_offloaded_slots = sum(
+        lkb.bank.table_sizes[i] for i in range(lkb.bank.num_levels) if not lkb.bank.is_level_offloaded(i)
+    )
+    can_use_write_and_read = (non_offloaded_slots * (value_dim + 1) * 4) <= (256 * 1024 * 1024)
+
+    global_p1_step = 0
     for cycle in range(n_cycles):
         # ------------------------------------------------------------------
         # Phase 1: Joint Reader + 4-Channel + Router + MultiQuery Training
@@ -517,20 +555,38 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
         control_projector.train()
         lkb.train()
         p1_losses: list[float] = []
+        warmup_steps_this_cycle = 0
+        empty_call_steps_this_cycle = 0
 
         for step in range(phase1_per_cycle):
+            # Honor --warmup-fixed-reads: freeze router + query_projector during initial warmup steps.
+            in_warmup = global_p1_step < warmup_fixed_reads
+            for p in router_params:
+                p.requires_grad_(not in_warmup)
+            if in_warmup:
+                warmup_steps_this_cycle += 1
+
             item = consumers[rng.randrange(len(consumers))]
             optimizer.zero_grad(set_to_none=True)
 
             loss_main = _sequence_nll(shared_model, live_pm, item["token_ids"], device=device, fact_swap=False)
             loss = loss_main
 
-            # Router balance/diversity + Q-way query orthogonality regularization.
+            # Router balance/diversity + Q-way query orthogonality regularization (active after warmup).
             last_ro = live_pm.last_lattice_readout()
-            if last_ro is not None and last_ro.router_paths is not None:
-                loss = loss + 0.02 * lkb.router.diversity_and_balance_loss(last_ro.router_paths)
-            if lkb.query_projector is not None and last_ro is not None and last_ro.multi_query_keys is not None:
-                loss = loss + 0.02 * lkb.query_projector.diversity_loss(last_ro.multi_query_keys)
+            if not in_warmup:
+                if last_ro is not None and last_ro.router_paths is not None:
+                    loss = loss + 0.02 * lkb.router.diversity_and_balance_loss(last_ro.router_paths)
+                if lkb.query_projector is not None and last_ro is not None and last_ro.multi_query_keys is not None:
+                    loss = loss + 0.02 * lkb.query_projector.diversity_loss(last_ro.multi_query_keys)
+
+            # Honor --empty-call-prob: blank-memory abstention & calibration pass.
+            if empty_call_prob > 0.0 and rng.random() < empty_call_prob:
+                loss_blank = _sequence_nll(
+                    shared_model, live_pm, item["token_ids"], device=device, blank_memory=True
+                )
+                loss = loss + 0.10 * loss_blank
+                empty_call_steps_this_cycle += 1
 
             # Counterfactual fact-swap margin pressure so all 4 channels learn content-specific memory reads.
             if float(args.swapped_control_prob) > 0.0 and rng.random() < float(args.swapped_control_prob):
@@ -539,9 +595,11 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                 loss = loss + 0.25 * margin_pen
 
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(reader_channel_params + router_params, float(args.grad_clip))
+            active_params = reader_channel_params if in_warmup else (reader_channel_params + router_params)
+            torch.nn.utils.clip_grad_norm_(active_params, float(args.grad_clip))
             optimizer.step()
             p1_losses.append(float(loss_main.detach().item()))
+            global_p1_step += 1
 
             if int(args.log_every) > 0 and ((step + 1) % int(args.log_every) == 0 or step + 1 == phase1_per_cycle):
                 print(
@@ -550,6 +608,7 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                             "event": "phase1_step",
                             "cycle": cycle,
                             "step": step + 1,
+                            "in_warmup": in_warmup,
                             "nll": round(p1_losses[-1], 5),
                             "kv_gate": round(kv_editor.gate_scale(), 5),
                             "ctrl_gate": round(control_projector.gate_scale(), 5),
@@ -559,24 +618,27 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                     flush=True,
                 )
 
-        # Refresh 2-pass corpus tables after router/query adaptation before working-set Seesaw refinement.
+        # Ensure router params are unfrozen after Phase 1.
+        for p in router_params:
+            p.requires_grad_(True)
+
+        # Refresh scoped 2-pass corpus tables M_0 after router/query adaptation before Seesaw.
         written_cycle = _build_two_pass_lattice_from_sources(
             lkb=lkb,
-            reader=reader,
-            source_val_proj=source_val_proj,
+            source_writer=source_writer,
             cached_source_hiddens=cached_source_hiddens,
             stride=int(args.stride),
         )
 
         # ------------------------------------------------------------------
-        # Phase 2: Working-Set Sparse Seesaw + O(U) Anchor Rollback + fact_swap Gate
+        # Phase 2A: Working-Set Sparse Seesaw (M_0 -> M*) via SparseNodeRMSUpdater
         # ------------------------------------------------------------------
         reader.eval()
         kv_editor.eval()
         control_projector.eval()
         lkb.eval()
 
-        pre_seesaw_eval = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
+        eval_m0 = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
         updater = lkb.make_sparse_rms_updater(
             lr=float(args.record_lr),
             anchor_weight=float(args.anchor_weight),
@@ -586,7 +648,7 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
 
         seesaw_losses: list[float] = []
         total_rows_updated = 0
-        for s_step in range(seesaw_steps):
+        for _s_step in range(seesaw_steps):
             item = consumers[rng.randrange(len(consumers))]
             with live_pm.collect_sparse_leaves() as leaves:
                 loss_s = _sequence_nll(shared_model, live_pm, item["token_ids"], device=device, fact_swap=False)
@@ -594,55 +656,175 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                 total_rows_updated += int(updater.step_leaves(leaves))
             seesaw_losses.append(float(loss_s.detach().item()))
 
-        post_seesaw_eval = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
+        eval_m_star = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
 
-        # Counterfactual fact_swap + held-out regression gate with exact O(U) anchor rollback.
+        # ------------------------------------------------------------------
+        # Phase 2B: Data-Only Writer Catch-Up (distill M* -> LatticeSourceWriter -> M_regen) & Retention Gate
+        # ------------------------------------------------------------------
+        pre_catchup_writer_sd = {k: v.detach().cpu().clone() for k, v in source_writer.state_dict().items()}
+        step_stride = max(1, int(args.stride))
+        catchup_targets: list[tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]] = []
+        with torch.no_grad():
+            for raw_sc, h_src in cached_source_hiddens:
+                if h_src.shape[0] == 0:
+                    continue
+                h_sub = h_src[::step_stride]
+                if h_sub.shape[0] == 0:
+                    h_sub = h_src[:1]
+                k_anchor = F.normalize(reader.query(h_sub.unsqueeze(0)).squeeze(0).float(), dim=-1, eps=1e-6)
+                q_scope = raw_sc if len(lkb._scope_banks) > 0 else None
+                ro_star = lkb.read(k_anchor, scope=q_scope, record_telemetry=False)
+                v_star = ro_star.values.detach().float()
+                lvl_star = [lv.detach().float() for lv in ro_star.level_values]
+                catchup_targets.append((raw_sc, h_sub.detach(), k_anchor.detach(), v_star, lvl_star))
+
+        source_writer.train()
+        writer_losses: list[float] = []
+        for _w_step in range(writer_catchup_steps):
+            if not catchup_targets:
+                break
+            _sc_t, h_sub, k_anchor, v_star, lvl_star = catchup_targets[rng.randrange(len(catchup_targets))]
+            writer_optimizer.zero_grad(set_to_none=True)
+            k_pred, v_pred = source_writer(h_sub)
+            loss_key = (1.0 - F.cosine_similarity(k_pred, k_anchor, dim=-1, eps=1e-6)).mean()
+            v_star_norm = v_star.norm(dim=-1, keepdim=True)
+            has_signal = (v_star_norm > 1e-6).squeeze(-1)
+            loss_val_mse = F.mse_loss(v_pred, v_star)
+            if bool(has_signal.any().item()):
+                loss_val_cos = (1.0 - F.cosine_similarity(v_pred[has_signal], v_star[has_signal], dim=-1, eps=1e-6)).mean()
+            else:
+                loss_val_cos = loss_val_mse.new_zeros(())
+            loss_w = loss_key + loss_val_mse + 0.25 * loss_val_cos
+
+            if can_use_write_and_read:
+                ro_rt, _ = lkb.bank.write_and_read(k_pred, v_pred, k_anchor)
+                loss_rt = F.mse_loss(ro_rt.values, v_star)
+                if ro_rt.level_values and len(ro_rt.level_values) == len(lvl_star):
+                    loss_lvl = torch.stack(
+                        [F.mse_loss(ro_rt.level_values[i], lvl_star[i]) for i in range(len(lvl_star))]
+                    ).mean()
+                else:
+                    loss_lvl = loss_rt.new_zeros(())
+                loss_w = loss_w + 0.5 * (loss_rt + loss_lvl)
+
+            loss_w.backward()
+            torch.nn.utils.clip_grad_norm_(source_writer.parameters(), float(args.grad_clip))
+            writer_optimizer.step()
+            writer_losses.append(float(loss_w.detach().item()))
+        source_writer.eval()
+
+        # Regenerate M_regen strictly from raw sources alone via scoped 2-pass write_two_pass_scoped.
+        regen_bank = DifferentiableLatticeMemory(lkb.bank.config, router=lkb.router).to(device)
+        with torch.no_grad():
+            regen_bank.level_logits.copy_(lkb.bank.level_logits)
+        regen_lkb = LatticePositionKB(
+            lkb.config,
+            scopes=all_scopes,
+            bank=regen_bank,
+            query_projector=lkb.query_projector,
+            device=device,
+        )
+        regen_written = _build_two_pass_lattice_from_sources(
+            lkb=regen_lkb,
+            source_writer=source_writer,
+            cached_source_hiddens=cached_source_hiddens,
+            stride=int(args.stride),
+        )
+        regen_lkb.eval()
+
+        prev_lkb_ref = live_pm.lattice_kb
+        live_pm.lattice_kb = regen_lkb
+        try:
+            eval_m_regen = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
+        finally:
+            live_pm.lattice_kb = prev_lkb_ref
+
         rollback_tol = float(args.rollback_tol)
-        regressed_nll = post_seesaw_eval["nll_matched"] > pre_seesaw_eval["nll_matched"] + rollback_tol
-        failed_fact_swap = (
+        gain_star = eval_m0["nll_matched"] - eval_m_star["nll_matched"]
+        gain_regen = eval_m0["nll_matched"] - eval_m_regen["nll_matched"]
+        if abs(gain_star) > 1e-6:
+            retention_ratio = round(gain_regen / gain_star, 6)
+        else:
+            retention_ratio = 1.0 if gain_regen >= -rollback_tol else 0.0
+
+        # Gate decision for M_regen (data-only writer) and fallback O(U) anchor rollback on M* if needed.
+        regen_regressed_nll = eval_m_regen["nll_matched"] > eval_m0["nll_matched"] + rollback_tol
+        regen_failed_swap = (
             float(args.swapped_control_prob) > 0.0
-            and post_seesaw_eval["fact_swap_gap"] < pre_seesaw_eval["fact_swap_gap"] - rollback_tol
-            and post_seesaw_eval["fact_swap_gap"] < 0.0
+            and eval_m_regen["fact_swap_gap"] < eval_m0["fact_swap_gap"] - rollback_tol
+            and eval_m_regen["fact_swap_gap"] < 0.0
         )
         rolled_back_rows = 0
-        accepted = True
-        if seesaw_steps > 0 and (regressed_nll or failed_fact_swap):
-            rolled_back_rows = int(updater.restore_anchor())
-            accepted = False
-            post_seesaw_eval = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
+        writer_catchup_accepted = False
+        accepted_state = "m_regen"
+        eval_post_cycle = eval_m_regen
+
+        if not regen_regressed_nll and not regen_failed_swap:
+            _adopt_regenerated_lattice(lkb, regen_lkb)
+            writer_catchup_accepted = True
+        else:
+            # Reject Phase 2B writer catch-up -> restore pre-catchup writer weights.
+            source_writer.load_state_dict({k: v.to(device) for k, v in pre_catchup_writer_sd.items()}, strict=True)
+            m_star_regressed_nll = eval_m_star["nll_matched"] > eval_m0["nll_matched"] + rollback_tol
+            m_star_failed_swap = (
+                float(args.swapped_control_prob) > 0.0
+                and eval_m_star["fact_swap_gap"] < eval_m0["fact_swap_gap"] - rollback_tol
+                and eval_m_star["fact_swap_gap"] < 0.0
+            )
+            if seesaw_steps > 0 and (m_star_regressed_nll or m_star_failed_swap):
+                rolled_back_rows = int(updater.restore_anchor())
+                accepted_state = "rolled_back_m0"
+                eval_post_cycle = _evaluate_split_counterfactual(shared_model, live_pm, eval_split, device=device)
+            else:
+                accepted_state = "m_star"
+                eval_post_cycle = eval_m_star
 
         cycle_logs.append(
             {
                 "cycle": cycle,
                 "written_records": written_cycle,
+                "regen_written_records": regen_written,
                 "phase1_mean_nll": round(sum(p1_losses) / max(len(p1_losses), 1), 6),
+                "warmup_fixed_reads_steps": warmup_steps_this_cycle,
+                "empty_call_steps": empty_call_steps_this_cycle,
                 "seesaw_steps": seesaw_steps,
                 "seesaw_rows_updated": total_rows_updated,
                 "seesaw_touched_unique_nodes": int(updater.touched_node_count),
                 "updater_state_bytes": int(updater.state_bytes),
-                "pre_seesaw": pre_seesaw_eval,
-                "post_seesaw": post_seesaw_eval,
-                "accepted": accepted,
+                "writer_catchup_steps": len(writer_losses),
+                "writer_catchup_mean_loss": round(sum(writer_losses) / max(len(writer_losses), 1), 6),
+                "writer_catchup_used_write_and_read": can_use_write_and_read,
+                "writer_catchup_accepted": writer_catchup_accepted,
+                "retention_ratio": retention_ratio,
+                "pre_seesaw": eval_m0,
+                "post_seesaw_m_star": eval_m_star,
+                "post_writer_regen": eval_m_regen,
+                "post_seesaw": eval_post_cycle,
+                "accepted_state": accepted_state,
+                "accepted": accepted_state != "rolled_back_m0",
                 "rolled_back_rows": rolled_back_rows,
             }
         )
 
     # ------------------------------------------------------------------
-    # Atomic Export of ALL 4 Artifacts (`weights_only=True`-safe)
+    # Atomic Export of ALL Artifacts (`weights_only=True`-safe)
     # ------------------------------------------------------------------
     reader.eval()
     kv_editor.eval()
     control_projector.eval()
+    source_writer.eval()
     lkb.eval()
 
     lattice_path = out_dir / "lattice_kb.pt"
     kv_editor_path = out_dir / KV_EDITOR_FILENAME
     control_proj_path = out_dir / CONTROL_PROJECTOR_FILENAME
+    source_writer_path = out_dir / SOURCE_WRITER_FILENAME
     posmem_path = out_dir / "position-memory.pt"
 
     lkb.save(lattice_path)
     kv_editor.save(kv_editor_path)
     control_projector.save(control_proj_path)
+    source_writer.save(source_writer_path)
     reader.save(
         posmem_path,
         decoder_identity=f"natlang@{engine.checkpoint_sha256[:16]}",
@@ -650,13 +832,14 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
         threshold=0.0,
         database_id=f"lattice-{lkb.state_fingerprint()[:16]}",
         generation=int(lkb.revision),
-        training_lineage=("train_lattice_position_memory_v45",),
+        training_lineage=("train_lattice_position_memory_v46",),
         extra={
             "trainer": "train_lattice_position_memory",
-            "lattice_v45": True,
+            "lattice_v46": True,
             "lattice_kb": lattice_path.name,
             "kv_editor": kv_editor.to_payload(),
             "control_projector": control_projector.to_payload(),
+            "source_writer": source_writer.to_payload(),
         },
     )
 
@@ -685,8 +868,11 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
             "lattice_kb": str(lattice_path),
             "kv_editor": str(kv_editor_path),
             "control_projector": str(control_proj_path),
+            "source_writer": str(source_writer_path),
         },
         "splits": {"sources": len(sources), "consumers": len(consumers), "held": len(held)},
+        "scopes": list(lkb.scopes),
+        "scoped_bank_count": len(lkb._scope_banks),
         "written_initial_records": written_initial,
         "eval_before": eval_before,
         "eval_final": eval_final,
@@ -711,15 +897,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--held", type=Path, default=None, help="Held-out split JSONL")
     ap.add_argument("--output", type=Path, required=True, help="Export directory for position-memory.pt + lattice_kb.pt + kv_editor.pt + control_projector.pt")
 
-    # Lattice v4.5 geometry
+    # Lattice v4.6 geometry (unshackled defaults)
     ap.add_argument("--key-dim", type=int, default=256)
-    ap.add_argument("--value-dim", type=int, default=512)
+    ap.add_argument("--value-dim", type=int, default=1024)
     ap.add_argument("--simplex-dim", type=int, default=16)
     ap.add_argument("--num-paths", type=int, default=16)
     ap.add_argument("--step-top-k", type=int, default=3)
     ap.add_argument("--depths", default=",".join(str(d) for d in DEFAULT_DEPTHS))
     ap.add_argument("--num-queries", type=int, default=4, help="Q-way MultiQueryLatticeProjector queries (default: 4)")
-    ap.add_argument("--router-hidden-dim", type=int, default=512)
+    ap.add_argument("--router-hidden-dim", type=int, default=1024)
     ap.add_argument("--router-num-layers", type=int, default=2)
     ap.add_argument("--state-conditioned-router", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--lattice-dtype", choices=("float32", "bfloat16", "float16", "int8", "int4"), default="int4")
@@ -733,20 +919,22 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ffn-lora-upper-layers", type=int, default=None)
     ap.add_argument("--kv-prefix-tokens", type=int, default=4, help="Direct virtual KB KV prefix tokens per attention layer (default: 4)")
 
-    # Seesaw schedule & regularization
+    # Seesaw schedule & Phase 2B Data-Only Writer Catch-Up
     ap.add_argument("--stage1-steps", type=int, default=64)
     ap.add_argument("--stage2-steps", type=int, default=64)
     ap.add_argument("--seesaw-steps", type=int, default=96)
+    ap.add_argument("--writer-catchup-steps", type=int, default=32, help="Phase 2B data-only LatticeSourceWriter distillation steps (default: 32)")
     ap.add_argument("--cycles", type=int, default=2)
     ap.add_argument("--stride", type=int, default=8)
-    ap.add_argument("--max-tokens", type=int, default=1024)
-    ap.add_argument("--max-seqs", type=int, default=128)
+    ap.add_argument("--max-tokens", type=int, default=4096)
+    ap.add_argument("--max-seqs", type=int, default=0, help="Max sequences per split (0 = unlimited)")
     ap.add_argument("--top-k", type=int, default=16)
     ap.add_argument("--neg-margin", type=float, default=0.20)
     ap.add_argument("--swapped-control-prob", type=float, default=0.30)
     ap.add_argument("--empty-call-prob", type=float, default=0.15)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--router-lr", type=float, default=2e-4)
+    ap.add_argument("--writer-lr", type=float, default=5e-4)
     ap.add_argument("--record-lr", type=float, default=1e-2)
     ap.add_argument("--anchor-weight", type=float, default=0.05)
     ap.add_argument("--grad-clip", type=float, default=1.0)

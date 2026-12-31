@@ -1378,7 +1378,7 @@ def build_posmem_seesaw_command(
         "--stride",
         "8",
         "--max-tokens",
-        "1024",
+        "4096",
         "--top-k",
         str(top_k),
         "--empty-call-prob",

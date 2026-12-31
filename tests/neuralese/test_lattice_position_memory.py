@@ -72,7 +72,9 @@ from natlang_neuralese.serve.lattice_memory import (  # noqa: E402
 from natlang_neuralese.serve.position_memory import (  # noqa: E402
     CONTROL_PROJECTOR_FILENAME,
     KV_EDITOR_FILENAME,
+    SOURCE_WRITER_FILENAME,
     KVEditorOutput,
+    LatticeSourceWriter,
     PositionMemoryControlProjector,
     PositionMemoryKVEditor,
     PositionMemoryRuntime,
@@ -809,7 +811,7 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@104bc0fe6ff7519cae071442d6c40ccbad32bc9b"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@35cf6a7b4bcd813a016bed6c256a4af4d6e6d7cc"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",
@@ -1684,23 +1686,26 @@ def test_train_lattice_position_memory_end_to_end_four_channels_smoke(tmp_path: 
     _write_jsonl(
         data_dir / "sources.jsonl",
         [
-            {"token_ids": [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 2]},
-            {"token_ids": [1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2]},
+            {"scope": "scope_a", "token_ids": [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 2]},
+            {"scope": "scope_b", "token_ids": [1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2]},
         ],
     )
     _write_jsonl(
         data_dir / "consumers.jsonl",
         [
-            {"token_ids": [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 2]},
-            {"token_ids": [1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 2]},
+            {"scope": "scope_a", "token_ids": [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 2]},
+            {"scope": "scope_b", "token_ids": [1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 2]},
         ],
     )
     _write_jsonl(
         data_dir / "held.jsonl",
         [
-            {"token_ids": [1, 4, 5, 6, 7, 18, 19, 20, 21, 22, 2]},
+            {"scope": "scope_a", "token_ids": [1, 4, 5, 6, 7, 18, 19, 20, 21, 22, 2]},
         ],
     )
+
+    init_writer = LatticeSourceWriter(hidden_dim=32, key_dim=16, value_dim=12, seed=4502 + 9091)
+    init_val_weight = init_writer.val_head.weight.detach().clone()
 
     rc = train_lattice_position_memory.main(
         [
@@ -1742,8 +1747,16 @@ def test_train_lattice_position_memory_end_to_end_four_channels_smoke(tmp_path: 
             "2",
             "--stage2-steps",
             "2",
+            "--warmup-fixed-reads",
+            "2",
+            "--empty-call-prob",
+            "0.5",
             "--seesaw-steps",
             "2",
+            "--writer-catchup-steps",
+            "4",
+            "--rollback-tol",
+            "10.0",
             "--cycles",
             "1",
             "--stride",
@@ -1754,6 +1767,8 @@ def test_train_lattice_position_memory_end_to_end_four_channels_smoke(tmp_path: 
             "1e-3",
             "--router-lr",
             "1e-3",
+            "--writer-lr",
+            "5e-3",
             "--record-lr",
             "1e-2",
             "--device",
@@ -1769,17 +1784,33 @@ def test_train_lattice_position_memory_end_to_end_four_channels_smoke(tmp_path: 
         "lattice_kb.pt",
         KV_EDITOR_FILENAME,
         CONTROL_PROJECTOR_FILENAME,
+        SOURCE_WRITER_FILENAME,
         "training_summary.json",
     ):
         assert (out_dir / fname).is_file(), f"Missing exported artifact: {fname}"
 
+    # Verify LatticeSourceWriter actually received Phase 2B catch-up gradients and reloads cleanly!
+    loaded_writer = LatticeSourceWriter.load(out_dir / SOURCE_WRITER_FILENAME, device="cpu")
+    delta_w = float((loaded_writer.val_head.weight.detach() - init_val_weight).abs().max().item())
+    assert delta_w > 1e-5, f"Expected Phase 2B writer catch-up to update LatticeSourceWriter, max delta={delta_w}"
+    k_test, v_test = loaded_writer(torch.randn(2, 32))
+    assert k_test.shape == (2, 16) and v_test.shape == (2, 12) and torch.isfinite(v_test).all()
+
     summary = json.loads((out_dir / "training_summary.json").read_text(encoding="utf-8"))
     assert summary["schema"] == "natlang.lattice-position-memory-train/1"
     assert summary["written_initial_records"] > 0
+    assert set(summary["scopes"]) == {"scope_a", "scope_b"}
+    assert summary["scoped_bank_count"] == 2
     assert len(summary["cycles"]) == 1
-    assert summary["cycles"][0]["seesaw_steps"] == 2
+    cyc0 = summary["cycles"][0]
+    assert cyc0["seesaw_steps"] == 2
+    assert cyc0["warmup_fixed_reads_steps"] == 2
+    assert cyc0["writer_catchup_steps"] == 4
+    assert cyc0["writer_catchup_used_write_and_read"] is True
+    assert cyc0["writer_catchup_accepted"] is True
+    assert isinstance(cyc0["retention_ratio"], float)
 
-    # Reload ALL 4 channels live via PositionMemoryRuntime.from_directory and verify forward + batch parity!
+    # Reload ALL 4 channels live via PositionMemoryRuntime.from_directory and verify forward + batch + scoped parity!
     pm = PositionMemoryRuntime.from_directory(out_dir, engine.shared_model, device="cpu")
     try:
         assert pm.lattice_active is True
@@ -1787,6 +1818,10 @@ def test_train_lattice_position_memory_end_to_end_four_channels_smoke(tmp_path: 
         assert pm.kv_editor_active is True and pm.kv_prefix_tokens == 2
         assert pm.control_projector_active is True
         assert pm.lattice_kb is not None and pm.lattice_kb.query_projector is not None
+        assert set(pm.lattice_kb._scope_banks.keys()) == {"scope_a", "scope_b"}
+        # Strict scope isolation on unknown scope returns exact 0 -> 0 blank abstention.
+        ro_unknown = pm.lattice_kb.read(F.normalize(torch.randn(2, 16), dim=-1), scope="nonexistent_scope")
+        assert not bool(ro_unknown.hit_mask.any().item()) and float(ro_unknown.values.abs().max().item()) == 0.0
 
         ids = torch.tensor([[1, 4, 5, 6, 7]], dtype=torch.long)
         with torch.inference_mode():

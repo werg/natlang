@@ -1,12 +1,14 @@
-"""Live serving runtime for exported `hindsight-kb` Position-Memory + FFN HyperLoRA + KV Editor + Control Projector artifacts.
+"""Live serving runtime for Shared Graded Lattice Position-Memory + 4-Channel KB Injection artifacts.
 
-Loads a completed `train_position_memory.py` output directory (`position-memory.pt` + its matching
-`SQLiteKB` / Shared Graded Lattice KB v4.3) onto a `natlang` native `SharedStateModel`, wiring
-per-token `PositionReader` retrieval, rich ``K = L + P`` multi-slot KV-cache edits + direct KB KV
-prefix entries (`PositionMemoryKVEditor`), full-lattice multi-layer residual steering/control
-vectors (`PositionMemoryControlProjector`), differentiable upper-layer FFN/MLP HyperLoRA
-(`PositionMemoryFFNHyperLoRA`), and uncertainty-gated memory-token reads directly into
-`native_step` and `native_step_batch`, with live hit counters and `/health` diagnostics.
+Loads a completed `train_lattice_position_memory.py` output directory (`position-memory.pt` +
+`lattice_kb.pt` + `kv_editor.pt` + `control_projector.pt` + `source_writer.pt`, or auto-compiles
+a sibling `SQLiteKB` source log into Shared Graded Lattice KB v4.6) onto a `natlang` native
+`SharedStateModel`, wiring per-token `PositionReader` retrieval, rich ``Q * (L + P)`` multi-slot
+KV-cache edits + direct KB KV prefix entries (`PositionMemoryKVEditor`), full-lattice multi-layer
+residual steering/control vectors (`PositionMemoryControlProjector`), differentiable upper-layer
+FFN/MLP HyperLoRA (`PositionMemoryFFNHyperLoRA`), and uncertainty-gated memory-token reads
+directly into `native_step` and `native_step_batch`, with GPU-async hit counters and `/health`
+diagnostics.
 """
 from __future__ import annotations
 
@@ -44,6 +46,7 @@ from .lattice_memory import (
     LayeredLatticePositionKB,
     SparseLatticeDelta,
     _atomic_save,
+    _empty_readout,
     compute_sqlite_kb_fingerprint,
     discover_lattice_artifact,
     ingest_sqlite_kb,
@@ -56,6 +59,8 @@ KV_EDITOR_FILENAMES = ("kv_editor.pt", "kv-editor.pt")
 CONTROL_PROJECTOR_SCHEMA = "natlang.position-memory-control-projector/1"
 CONTROL_PROJECTOR_FILENAME = "control_projector.pt"
 CONTROL_PROJECTOR_FILENAMES = ("control_projector.pt", "control-projector.pt")
+SOURCE_WRITER_SCHEMA = "natlang.position-memory-source-writer/1"
+SOURCE_WRITER_FILENAME = "source_writer.pt"
 
 
 def _soft_rms_bound(x: torch.Tensor) -> torch.Tensor:
@@ -678,6 +683,100 @@ class PositionMemoryControlProjector(nn.Module):
         return cls.from_payload(payload, device=device)
 
 
+class LatticeSourceWriter(nn.Module):
+    """Trainable pre-norm residual MLP mapping backbone hidden states -> lattice ``(keys, values)``.
+
+    Distilled in Phase 2B (Data-Only Writer Catch-Up) from Seesaw's working-set optimized lattice
+    ``M*`` so newly ingested corpora can be written into the Shared Graded Lattice strictly from
+    raw source hidden states with high retention.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        key_dim: int,
+        value_dim: int,
+        mlp_dim: int | None = None,
+        seed: int = 0x53575254,
+    ) -> None:
+        super().__init__()
+        if hidden_dim <= 0 or key_dim <= 0 or value_dim <= 0:
+            raise ValueError("LatticeSourceWriter requires positive hidden_dim, key_dim, and value_dim")
+        self.hidden_dim = int(hidden_dim)
+        self.key_dim = int(key_dim)
+        self.value_dim = int(value_dim)
+        self.mlp_dim = int(mlp_dim) if mlp_dim is not None and int(mlp_dim) > 0 else max(
+            self.hidden_dim, min(2048, max(self.key_dim, self.value_dim))
+        )
+
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        self.fc1 = nn.Linear(self.hidden_dim, self.mlp_dim, bias=False)
+        self.fc2 = nn.Linear(self.mlp_dim, self.mlp_dim, bias=False)
+        self.skip = nn.Linear(self.hidden_dim, self.mlp_dim, bias=False)
+        self.key_head = nn.Linear(self.mlp_dim, self.key_dim, bias=False)
+        self.val_head = nn.Linear(self.mlp_dim, self.value_dim, bias=False)
+
+        with torch.no_grad():
+            nn.init.normal_(self.fc1.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+            nn.init.normal_(self.fc2.weight, std=0.5 / math.sqrt(self.mlp_dim), generator=gen)
+            nn.init.normal_(self.skip.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+            nn.init.normal_(self.key_head.weight, std=1.0 / math.sqrt(self.mlp_dim), generator=gen)
+            nn.init.normal_(self.val_head.weight, std=1.0 / math.sqrt(self.mlp_dim), generator=gen)
+
+    def forward(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map hidden states ``(..., hidden_dim)`` -> ``(unit_keys [..., key_dim], values [..., value_dim])``."""
+        w_dtype = self.fc1.weight.dtype
+        h_norm = _rms_norm_last(hidden).to(w_dtype)
+        feat = self.skip(h_norm) + self.fc2(F.silu(self.fc1(h_norm)))
+        feat = _rms_norm_last(feat).to(w_dtype)
+        keys = F.normalize(self.key_head(feat).float(), dim=-1, eps=1e-6)
+        values = self.val_head(feat).float()
+        return keys, values
+
+    def fingerprint(self) -> str:
+        header = f"{SOURCE_WRITER_SCHEMA}:{self.hidden_dim}:{self.key_dim}:{self.value_dim}:{self.mlp_dim}"
+        return _module_state_fingerprint(self, header)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "schema": SOURCE_WRITER_SCHEMA,
+            "config": {
+                "hidden_dim": self.hidden_dim,
+                "key_dim": self.key_dim,
+                "value_dim": self.value_dim,
+                "mlp_dim": self.mlp_dim,
+            },
+            "state_dict": {k: v.detach().cpu() for k, v in self.state_dict().items()},
+        }
+
+    @classmethod
+    def from_payload(
+        cls, payload: Mapping[str, Any], *, device: str | torch.device | None = None
+    ) -> LatticeSourceWriter:
+        if payload.get("schema") != SOURCE_WRITER_SCHEMA:
+            raise ValueError(f"Unsupported LatticeSourceWriter schema: {payload.get('schema')!r}")
+        mod = cls(**dict(payload["config"]))
+        mod.load_state_dict(payload["state_dict"], strict=True)
+        if device is not None:
+            mod = mod.to(torch.device(device))
+        return mod
+
+    def save(self, path: str | Path) -> Path:
+        return _atomic_save(self.to_payload(), Path(path))
+
+    @classmethod
+    def load(
+        cls, path_or_payload: str | Path | Mapping[str, Any], *, device: str | torch.device | None = None
+    ) -> LatticeSourceWriter:
+        payload = (
+            torch.load(Path(path_or_payload), map_location="cpu", weights_only=True)
+            if isinstance(path_or_payload, (str, Path))
+            else path_or_payload
+        )
+        return cls.from_payload(payload, device=device)
+
+
 def _discover_optional_kv_editor(
     saved: Mapping[str, Any],
     directory: Path,
@@ -835,6 +934,9 @@ _ACTIVE_SPARSE_LEAVES: contextvars.ContextVar[list[tuple[int, torch.Tensor, torc
 )
 _ACTIVE_SWAP_MEMORY: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "natlang_position_memory_swap_memory", default=False
+)
+_ACTIVE_BLANK_MEMORY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "natlang_position_memory_blank_memory", default=False
 )
 
 
@@ -1146,6 +1248,15 @@ class PositionMemoryRuntime:
             yield
         finally:
             _ACTIVE_SWAP_MEMORY.reset(tok)
+
+    @contextmanager
+    def blank_memory(self, enabled: bool = True):
+        """Temporarily return exact ``0 -> 0`` blank memory readouts for empty-call calibration."""
+        tok = _ACTIVE_BLANK_MEMORY.set(bool(enabled))
+        try:
+            yield
+        finally:
+            _ACTIVE_BLANK_MEMORY.reset(tok)
 
     @classmethod
     def from_dir(
@@ -1483,6 +1594,17 @@ class PositionMemoryRuntime:
         active_kb = self._active_lattice()
         if active_kb is None:
             raise RuntimeError("Lattice lookup invoked without an attached lattice_kb")
+
+        if _ACTIVE_BLANK_MEMORY.get():
+            readout = _empty_readout(
+                query,
+                active_kb.config.value_dim,
+                num_levels=len(active_kb.config.dyadic_depths),
+                num_paths=active_kb.config.num_paths,
+            )
+            self._last_readout_local.readout = readout
+            self._record_hits(readout.hit_mask)
+            return readout.deep_value
 
         sparse_leaves = _ACTIVE_SPARSE_LEAVES.get()
         eff_query = query
