@@ -1,8 +1,10 @@
-"""Thin NatLang serving adapter over standalone ``werg/lattice-memory`` v4.
+"""Thin NatLang serving adapter over standalone ``werg/lattice-memory`` v4.3.
 
 Delegates 100% of core Shared-Parameter Multi-Path Graded Lattice Memory math to
-``lattice_memory`` (exact contiguous dense algebraic-ranked parameter tables, one-shot
-``SharedSimplexRouter``, single-pass top-down residual writes, analytical dyadic pushdown
+``lattice_memory`` (exact contiguous dense algebraic-ranked parameter tables in
+fp32/bf16/fp16/int8/packed int4, tiered disk-backed mmap offloading for 1B -> 100B+
+deep layers, one-shot ``SharedSimplexRouter``, single-pass top-down residual writes,
+rich ``K = L + P`` multi-slot neighborhood retrieval, analytical dyadic pushdown
 merging + optional zero-init ``ResidualLatticeMerger``) while preserving NatLang serving
 invariants:
 - Monotonic ``_revision``, ``state_fingerprint()``, and ``kb_generation_token()``.
@@ -10,7 +12,8 @@ invariants:
 - Exact ``0 -> 0`` blank-memory abstention + staleness decay.
 - Real ``delete`` / ``unlearn`` backed by lossless raw KV log + frozen-router single-pass rebuild.
 - ``compute_sqlite_kb_fingerprint`` & ``is_lattice_stale_for_sqlite`` live freshness validation.
-- Shallow/deep value split + full cumulative value for ``PositionMemoryFFNHyperLoRA``.
+- Shallow/deep value split + full cumulative value + rich ``K = L + P`` slots for
+  ``PositionMemoryFFNHyperLoRA``, ``PositionMemoryKVEditor``, and ``PositionMemoryControlProjector``.
 - Atomic concurrent ``weights_only=True`` save/load (``shared_graded_lattice_v4``).
 """
 from __future__ import annotations
@@ -25,6 +28,7 @@ import threading
 from typing import Any
 import uuid
 
+import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -55,9 +59,11 @@ from lattice_memory.core import (
     build_binomial_table,
     combinatorial_rank,
     combinatorial_unrank,
+    dequantize_int4_rows,
     kuhn_barycentric_triangulate,
     level_cardinality,
     promote_delta_into,
+    quantize_int4_rows,
 )
 from lattice_memory.merger import (
     MergeDiagnostics,
@@ -66,6 +72,7 @@ from lattice_memory.merger import (
     merge_mass_weighted,
     merge_memories,
 )
+from lattice_memory.schema import RetrievedBank
 
 kuhn_triangulate = kuhn_barycentric_triangulate
 LATTICE_SCHEMA_V4 = LATTICE_V4_SCHEMA
@@ -163,7 +170,7 @@ def _write_chunked(
     n = int(keys.shape[0])
     if n == 0:
         return
-    dev = mem.mass_table(0).device
+    dev = mem.level_logits.device
     if chunk_size is None:
         bytes_per_row = max(1, mem.config.num_paths * mem.config.simplex_dim * mem.config.value_dim * 4)
         eff_chunk = max(64, (256 * 1024 * 1024) // bytes_per_row)
@@ -186,7 +193,7 @@ def _write_chunked(
 
 @dataclass
 class LatticeKBConfig:
-    """NatLang serving configuration over ``lattice_memory.LatticeConfig`` (v4.2)."""
+    """NatLang serving configuration over ``lattice_memory.LatticeConfig`` (v4.3)."""
 
     key_dim: int = 128
     value_dim: int = 1024
@@ -198,7 +205,9 @@ class LatticeKBConfig:
     router_hidden_dim: int = 256
     router_temp: float = 0.5
     step_top_k: int = 2
-    dtype: str = "bfloat16"
+    dtype: str = "bfloat16"  # "float32" | "bfloat16" | "float16" | "int8" | "int4"
+    offload_min_depth: int | None = None
+    mmap_dir: str | None = None
     min_hit_confidence: float = 1e-4
     seed: int = 0
 
@@ -212,10 +221,24 @@ class LatticeKBConfig:
         self.router_hidden_dim = int(self.router_hidden_dim)
         self.router_temp = float(self.router_temp)
         self.step_top_k = int(self.step_top_k)
+        self.dtype = str(self.dtype)
+        self.offload_min_depth = None if self.offload_min_depth is None else int(self.offload_min_depth)
+        self.mmap_dir = None if self.mmap_dir is None else str(self.mmap_dir)
         self.min_hit_confidence = float(self.min_hit_confidence)
         self.seed = int(self.seed)
         if self.level_decays is not None:
             self.level_decays = tuple(float(x) for x in self.level_decays)
+
+    @property
+    def is_int4(self) -> bool:
+        return self.dtype.lower() == "int4"
+
+    def is_offloaded(self, depth: int) -> bool:
+        return (
+            self.offload_min_depth is not None
+            and self.mmap_dir is not None
+            and int(depth) >= self.offload_min_depth
+        )
 
     def to_core_config(self) -> CoreLatticeConfig:
         return CoreLatticeConfig(
@@ -230,6 +253,8 @@ class LatticeKBConfig:
             router_temp=self.router_temp,
             step_top_k=self.step_top_k,
             dtype=self.dtype,
+            offload_min_depth=self.offload_min_depth,
+            mmap_dir=self.mmap_dir,
             seed=self.seed,
         )
 
@@ -246,6 +271,8 @@ class LatticeKBConfig:
             "router_temp": self.router_temp,
             "step_top_k": self.step_top_k,
             "dtype": self.dtype,
+            "offload_min_depth": self.offload_min_depth,
+            "mmap_dir": self.mmap_dir,
             "min_hit_confidence": self.min_hit_confidence,
             "seed": self.seed,
         }
@@ -268,7 +295,7 @@ LatticeConfig = LatticeKBConfig
 
 @dataclass
 class LatticeReadout:
-    """NatLang serving readout wrapping ``lattice_memory.LatticeReadout`` with shallow/deep split."""
+    """NatLang serving readout wrapping ``lattice_memory.LatticeReadout`` (v4.3) with rich ``K = L + P`` slots."""
 
     values: torch.Tensor
     shallow_values: torch.Tensor
@@ -277,6 +304,10 @@ class LatticeReadout:
     occupancy: torch.Tensor
     hit_mask: torch.Tensor
     level_values: list[torch.Tensor] = field(default_factory=list)
+    path_values: torch.Tensor | None = None
+    level_confidences: torch.Tensor | None = None
+    path_confidences: torch.Tensor | None = None
+    router_paths: torch.Tensor | None = None
     core_readout: CoreLatticeReadout | None = None
 
     @property
@@ -292,12 +323,48 @@ class LatticeReadout:
         """Full cumulative multi-scale value (drives residual edits & PositionMemoryFFNHyperLoRA)."""
         return self.values
 
+    def rich_slots(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(slots [..., K, value_dim], scores [..., K])`` with ``K = L + P`` neighborhood slots."""
+        parts_v: list[torch.Tensor] = []
+        parts_c: list[torch.Tensor] = []
+        if self.level_values:
+            parts_v.append(torch.stack(self.level_values, dim=-2))  # (..., L, value_dim)
+            if self.level_confidences is not None:
+                parts_c.append(self.level_confidences)
+            else:
+                parts_c.append(
+                    self.confidence.unsqueeze(-1).expand(*self.confidence.shape, len(self.level_values))
+                )
+        if self.path_values is not None:
+            parts_v.append(self.path_values)  # (..., P, value_dim)
+            if self.path_confidences is not None:
+                parts_c.append(self.path_confidences)
+            else:
+                parts_c.append(
+                    self.confidence.unsqueeze(-1).expand(*self.confidence.shape, self.path_values.shape[-2])
+                )
+        if not parts_v:
+            return self.values.unsqueeze(-2), self.confidence.unsqueeze(-1)
+        return torch.cat(parts_v, dim=-2), torch.cat(parts_c, dim=-1)
 
-def _empty_readout(query: torch.Tensor, value_dim: int) -> LatticeReadout:
+
+def _empty_readout(
+    query: torch.Tensor, value_dim: int, *, num_levels: int = 0, num_paths: int = 0
+) -> LatticeReadout:
     lead = query.shape[:-1]
     out_dt = query.dtype if query.is_floating_point() else torch.float32
     zeros_v = torch.zeros((*lead, value_dim), device=query.device, dtype=out_dt)
     zeros_s = torch.zeros(lead, device=query.device, dtype=torch.float32)
+    lvl_vals = [torch.zeros((*lead, value_dim), device=query.device, dtype=out_dt) for _ in range(num_levels)]
+    lvl_confs = (
+        torch.zeros((*lead, num_levels), device=query.device, dtype=torch.float32) if num_levels > 0 else None
+    )
+    path_vals = (
+        torch.zeros((*lead, num_paths, value_dim), device=query.device, dtype=out_dt) if num_paths > 0 else None
+    )
+    path_confs = (
+        torch.zeros((*lead, num_paths), device=query.device, dtype=torch.float32) if num_paths > 0 else None
+    )
     return LatticeReadout(
         values=zeros_v,
         shallow_values=zeros_v.clone(),
@@ -305,15 +372,36 @@ def _empty_readout(query: torch.Tensor, value_dim: int) -> LatticeReadout:
         confidence=zeros_s,
         occupancy=zeros_s.clone(),
         hit_mask=torch.zeros(lead, device=query.device, dtype=torch.bool),
+        level_values=lvl_vals,
+        path_values=path_vals,
+        level_confidences=lvl_confs,
+        path_confidences=path_confs,
     )
 
 
 def _wrap_readout(core_ro: CoreLatticeReadout, min_hit_confidence: float) -> LatticeReadout:
     hit = (core_ro.occupancy > 0.0) & (core_ro.confidence >= float(min_hit_confidence))
     hit_u = hit.unsqueeze(-1)
+    hit_u2 = hit.unsqueeze(-1).unsqueeze(-1)
     vals = torch.where(hit_u, core_ro.values, torch.zeros_like(core_ro.values))
     sh = torch.where(hit_u, core_ro.shallow_values, torch.zeros_like(core_ro.shallow_values))
     dp = torch.where(hit_u, core_ro.deep_values, torch.zeros_like(core_ro.deep_values))
+    lvl_vals = [torch.where(hit_u, lv, torch.zeros_like(lv)) for lv in core_ro.level_values]
+    path_vals = (
+        None
+        if core_ro.path_values is None
+        else torch.where(hit_u2, core_ro.path_values, torch.zeros_like(core_ro.path_values))
+    )
+    lvl_confs = (
+        None
+        if core_ro.level_confidences is None
+        else torch.where(hit_u, core_ro.level_confidences, torch.zeros_like(core_ro.level_confidences))
+    )
+    path_confs = (
+        None
+        if core_ro.path_confidences is None
+        else torch.where(hit_u, core_ro.path_confidences, torch.zeros_like(core_ro.path_confidences))
+    )
     return LatticeReadout(
         values=vals,
         shallow_values=sh,
@@ -321,14 +409,188 @@ def _wrap_readout(core_ro: CoreLatticeReadout, min_hit_confidence: float) -> Lat
         confidence=torch.where(hit, core_ro.confidence, torch.zeros_like(core_ro.confidence)),
         occupancy=torch.where(hit, core_ro.occupancy, torch.zeros_like(core_ro.occupancy)),
         hit_mask=hit,
-        level_values=core_ro.level_values,
+        level_values=lvl_vals,
+        path_values=path_vals,
+        level_confidences=lvl_confs,
+        path_confidences=path_confs,
+        router_paths=core_ro.router_paths,
         core_readout=core_ro,
+    )
+
+
+def _readout_to_retrieved_bank(
+    query_keys: torch.Tensor,
+    ro: LatticeReadout,
+    *,
+    depths: tuple[int, ...],
+    num_paths: int,
+    ngram_order: int = 1,
+    mode: str = "rich",
+) -> RetrievedBank:
+    """Convert a NatLang ``LatticeReadout`` into a ``RetrievedBank`` (default ``mode='rich'`` -> ``K = L + P``)."""
+    k_norm = F.normalize(query_keys.float(), dim=-1, eps=1e-6).to(query_keys.dtype)
+    if mode == "rich":
+        payloads, scores = ro.rich_slots()
+        depths_list: list[float] = []
+        if ro.level_values:
+            depths_list.extend(float(d) for d in depths[: len(ro.level_values)])
+        if ro.path_values is not None:
+            depths_list.extend([float(depths[-1])] * int(ro.path_values.shape[-2]))
+        if not depths_list:
+            depths_list = [float(depths[-1])]
+        depths_vec = torch.tensor(depths_list, dtype=torch.float32, device=query_keys.device)
+    elif mode == "levels" and ro.level_values:
+        payloads = torch.stack(ro.level_values, dim=-2)
+        scores = (
+            ro.level_confidences
+            if ro.level_confidences is not None
+            else ro.confidence.unsqueeze(-1).expand(*ro.confidence.shape, len(ro.level_values))
+        )
+        depths_vec = torch.tensor(
+            [float(d) for d in depths[: len(ro.level_values)]], dtype=torch.float32, device=query_keys.device
+        )
+    else:
+        payloads = ro.values.unsqueeze(-2)
+        scores = ro.confidence.unsqueeze(-1)
+        depths_vec = torch.tensor([float(depths[-1])], dtype=torch.float32, device=query_keys.device)
+
+    k_slots = int(payloads.shape[-2])
+    keys_r = k_norm.unsqueeze(-2).expand(*k_norm.shape[:-1], k_slots, k_norm.shape[-1])
+    valid = scores > 0.0
+    slot_depths = depths_vec.view(*([1] * (scores.ndim - 1)), k_slots).expand_as(scores)
+
+    if query_keys.ndim == 2:
+        keys_r = keys_r.unsqueeze(0)
+        scores = scores.unsqueeze(0)
+        payloads = payloads.unsqueeze(0)
+        valid = valid.unsqueeze(0)
+        slot_depths = slot_depths.unsqueeze(0)
+
+    return RetrievedBank(
+        keys_r=keys_r,
+        scores=scores,
+        shared_payloads=payloads,
+        valid_mask=valid,
+        ngram_order=int(ngram_order),
+        slot_depths=slot_depths,
     )
 
 
 # ---------------------------------------------------------------------------
 # Portable Sparse Delta
 # ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def _extract_bank_sparse(
+    target: DifferentiableLatticeMemory,
+    base: DifferentiableLatticeMemory | None = None,
+    *,
+    eps: float = 1e-6,
+    quantize: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> SparseDeltaLattice:
+    """Safe sparse delta extraction supporting ``int4`` and mmap-offloaded levels."""
+    has_offload = any(target.is_level_offloaded(i) for i in range(target.num_levels)) or (
+        base is not None and any(base.is_level_offloaded(i) for i in range(base.num_levels))
+    )
+    eff_quant = quantize if quantize is not None else ("bf16" if target.config.is_int4 else None)
+    if not has_offload:
+        return extract_core_sparse_delta(target, base, eps=eps, quantize=eff_quant, metadata=metadata)
+
+    levels: list[SparseLevelData] = []
+    dev = target.level_logits.device
+    for lvl, (d, size) in enumerate(zip(target.depths, target.table_sizes)):
+        if target.is_level_offloaded(lvl):
+            tbl = target._mmap_tables[lvl]
+            nz_np = np.flatnonzero(np.abs(tbl.mass) > eps)
+            if nz_np.size > 0:
+                idx_t = torch.from_numpy(nz_np.astype(np.int64)).to(dev)
+                m_act, v_act = tbl.gather(idx_t, dev)
+            else:
+                idx_t = torch.empty(0, dtype=torch.int64, device=dev)
+                m_act = torch.empty(0, dtype=torch.float32, device=dev)
+                v_act = torch.empty((0, target.config.value_dim), dtype=torch.float32, device=dev)
+            if base is not None and idx_t.numel() > 0:
+                if base.is_level_offloaded(lvl):
+                    bm, bv = base._mmap_tables[lvl].gather(idx_t, dev)
+                else:
+                    bm = base.mass_table(lvl)[idx_t].to(dev).float()
+                    bv = base.val_sum_fp32(lvl)[idx_t].to(dev)
+                m_act = m_act - bm
+                v_act = v_act - bv
+                keep = (m_act.abs() > eps) | (v_act.abs().amax(dim=-1) > eps)
+                idx_t, m_act, v_act = idx_t[keep], m_act[keep], v_act[keep]
+        else:
+            m = target.mass_table(lvl).float()
+            v = target.val_sum_fp32(lvl)
+            if base is not None:
+                m = m - base.mass_table(lvl).to(m.device).float()
+                v = v - base.val_sum_fp32(lvl).to(v.device)
+            idx_t = torch.nonzero((m.abs() > eps) | (v.abs().amax(dim=-1) > eps), as_tuple=False).squeeze(-1)
+            m_act = m[idx_t]
+            v_act = v[idx_t]
+
+        scales: torch.Tensor | None = None
+        if eff_quant == "int8":
+            if idx_t.numel() > 0:
+                x32 = v_act.float()
+                max_abs = x32.abs().amax(dim=-1).clamp(min=1e-8)
+                scales = (max_abs / 127.0).to(torch.float32)
+                v_store = torch.round(x32 / scales.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+            else:
+                v_store = torch.empty((0, target.config.value_dim), dtype=torch.int8, device=v_act.device)
+                scales = torch.empty((0,), dtype=torch.float32, device=v_act.device)
+        elif eff_quant in ("bf16", "bfloat16"):
+            v_store = v_act.to(torch.bfloat16)
+        elif eff_quant in ("fp16", "float16"):
+            v_store = v_act.to(torch.float16)
+        else:
+            v_store = v_act.to(torch.float32)
+        levels.append(
+            SparseLevelData(
+                depth=d,
+                table_size=size,
+                indices=idx_t.clone(),
+                masses=m_act.clone(),
+                val_sums=v_store.clone(),
+                val_scales=scales,
+            )
+        )
+    return SparseDeltaLattice(config=target.config, levels=tuple(levels), metadata=metadata)
+
+
+@torch.no_grad()
+def _apply_bank_sparse(
+    target: DifferentiableLatticeMemory, delta: SparseDeltaLattice, *, scale: float = 1.0
+) -> DifferentiableLatticeMemory:
+    """Safe sparse delta application supporting ``int4`` and mmap-offloaded levels."""
+    has_offload = any(target.is_level_offloaded(i) for i in range(target.num_levels))
+    if not has_offload:
+        return apply_core_sparse_delta(target, delta, scale=scale)
+    dev = target.level_logits.device
+    new_masses: list[torch.Tensor | None] = []
+    new_vals: list[torch.Tensor | None] = []
+    for lvl, sp in enumerate(delta.levels):
+        if target.is_level_offloaded(lvl):
+            if sp.indices.numel() > 0:
+                idx = sp.indices.to(dev)
+                dm = sp.masses.to(dev).float() * float(scale)
+                dv = sp.dequantized_val_sums(torch.float32).to(dev) * float(scale)
+                target._mmap_tables[lvl].scatter_update(idx, dm, dv, decay=1.0)
+            new_masses.append(None)
+            new_vals.append(None)
+            continue
+        m = target.mass_table(lvl).float().clone()
+        v = target.val_sum_fp32(lvl).clone()
+        if sp.indices.numel() > 0:
+            idx = sp.indices.to(dev)
+            m[idx] = (m[idx] + sp.masses.to(dev).float() * float(scale)).clamp(min=0.0)
+            v[idx] = v[idx] + sp.dequantized_val_sums(torch.float32).to(dev) * float(scale)
+        new_masses.append(m)
+        new_vals.append(v)
+    target.load_memory_state(LatticeMemoryState(masses=tuple(new_masses), val_sums=tuple(new_vals)))
+    return target
 
 
 @dataclass
@@ -367,12 +629,15 @@ class SparseLatticeDelta:
         return h.hexdigest()
 
     def to_memory(self, base_bank: DifferentiableLatticeMemory) -> DifferentiableLatticeMemory:
-        mem = DifferentiableLatticeMemory(base_bank.config, router=base_bank.router).to(
-            device=base_bank.mass_table(0).device
+        cfg = CoreLatticeConfig.from_dict(base_bank.config.to_dict())
+        cfg.offload_min_depth = None
+        cfg.mmap_dir = None
+        mem = DifferentiableLatticeMemory(cfg, router=base_bank.router).to(
+            device=base_bank.level_logits.device
         )
         with torch.no_grad():
             mem.level_logits.copy_(base_bank.level_logits)
-        apply_core_sparse_delta(mem, self.delta, scale=1.0)
+        _apply_bank_sparse(mem, self.delta, scale=1.0)
         return mem.eval()
 
     def to_payload(self) -> dict[str, Any]:
@@ -457,7 +722,7 @@ class LatticePositionKB(nn.Module):
 
     @property
     def device(self) -> torch.device:
-        return self.bank.mass_table(0).device
+        return self.bank.level_logits.device
 
     @property
     def num_records(self) -> int:
@@ -478,15 +743,28 @@ class LatticePositionKB(nn.Module):
         h.update(f"{LATTICE_SCHEMA_V4}:rev={self._revision}:n={self.num_records}".encode("utf-8"))
         h.update(self.router_fingerprint().encode("utf-8"))
         for lvl in range(self.bank.num_levels):
-            h.update(_tensor_bytes(self.bank.mass_table(lvl)))
-            h.update(_tensor_bytes(self.bank.val_sum_table(lvl)))
+            if self.bank.is_level_offloaded(lvl):
+                d = self.bank.depths[lvl]
+                cnt = self.bank._mmap_tables[lvl].active_count()
+                h.update(f"mmap:{d}:{cnt}".encode("utf-8"))
+            else:
+                h.update(_tensor_bytes(self.bank.mass_table(lvl)))
+                h.update(_tensor_bytes(self.bank.val_sum_table(lvl)))
         return h.hexdigest()[:32]
 
     def kb_generation_token(self) -> str:
         return f"{LATTICE_SCHEMA_V4}:r{self._revision}:{self.num_records}:{self.state_fingerprint()[:16]}"
 
-    def _new_scoped_bank(self) -> DifferentiableLatticeMemory:
-        sb = DifferentiableLatticeMemory(self.bank.config, router=self.router).to(self.device)
+    def _new_scoped_bank(self, scope_tag: str | None = None) -> DifferentiableLatticeMemory:
+        cfg = CoreLatticeConfig.from_dict(self.bank.config.to_dict())
+        if cfg.mmap_dir is not None and cfg.offload_min_depth is not None:
+            tag = (
+                hashlib.sha256(scope_tag.encode("utf-8")).hexdigest()[:16]
+                if scope_tag is not None
+                else uuid.uuid4().hex[:16]
+            )
+            cfg.mmap_dir = str(Path(cfg.mmap_dir) / "scoped" / tag)
+        sb = DifferentiableLatticeMemory(cfg, router=self.router).to(self.device)
         with torch.no_grad():
             sb.level_logits.copy_(self.bank.level_logits)
         return sb.eval()
@@ -507,7 +785,7 @@ class LatticePositionKB(nn.Module):
         if len(unique_scopes) > 1:
             for sc in unique_scopes:
                 idx = [i for i, s in enumerate(self._raw_scopes) if s == sc]
-                sb = self._new_scoped_bank()
+                sb = self._new_scoped_bank(scope_tag=sc)
                 idx_t = torch.tensor(idx, dtype=torch.long)
                 _write_chunked(
                     sb,
@@ -636,7 +914,7 @@ class LatticePositionKB(nn.Module):
                     if len(all_scopes) > 1:
                         for sc in set(add_sc):
                             if sc not in self._scope_banks:
-                                self._scope_banks[sc] = self._new_scoped_bank()
+                                self._scope_banks[sc] = self._new_scoped_bank(scope_tag=sc)
                             idx = [j for j, s in enumerate(add_sc) if s == sc]
                             idx_t = torch.tensor(idx, dtype=torch.long)
                             _write_chunked(
@@ -725,7 +1003,12 @@ class LatticePositionKB(nn.Module):
         with self._lock:
             banks = self._select_banks_for_scope(norm_sc)
             if not banks or sum(self.bank.active_slot_counts().values()) == 0:
-                ro = _empty_readout(query, self.config.value_dim)
+                ro = _empty_readout(
+                    query,
+                    self.config.value_dim,
+                    num_levels=len(self.config.dyadic_depths),
+                    num_paths=self.config.num_paths,
+                )
             elif len(banks) == 1:
                 ro = _wrap_readout(banks[0].read(query), self.config.min_hit_confidence)
             else:
@@ -736,6 +1019,27 @@ class LatticePositionKB(nn.Module):
                 conf = torch.stack([r.confidence for r in ros], dim=0).amax(dim=0)
                 occ = torch.stack([r.occupancy for r in ros], dim=0).amax(dim=0)
                 hit = torch.stack([r.hit_mask for r in ros], dim=0).any(dim=0)
+                n_lvls = len(ros[0].level_values)
+                lvl_vals = (
+                    [torch.stack([r.level_values[i] for r in ros], dim=0).sum(dim=0) for i in range(n_lvls)]
+                    if n_lvls > 0 and all(len(r.level_values) == n_lvls for r in ros)
+                    else []
+                )
+                path_vals = (
+                    torch.stack([r.path_values for r in ros], dim=0).sum(dim=0)
+                    if all(r.path_values is not None for r in ros)
+                    else None
+                )
+                lvl_confs = (
+                    torch.stack([r.level_confidences for r in ros], dim=0).amax(dim=0)
+                    if all(r.level_confidences is not None for r in ros)
+                    else None
+                )
+                path_confs = (
+                    torch.stack([r.path_confidences for r in ros], dim=0).amax(dim=0)
+                    if all(r.path_confidences is not None for r in ros)
+                    else None
+                )
                 ro = LatticeReadout(
                     values=vals,
                     shallow_values=sh,
@@ -743,11 +1047,36 @@ class LatticePositionKB(nn.Module):
                     confidence=conf,
                     occupancy=occ,
                     hit_mask=hit,
+                    level_values=lvl_vals,
+                    path_values=path_vals,
+                    level_confidences=lvl_confs,
+                    path_confidences=path_confs,
+                    router_paths=ros[0].router_paths,
                 )
             if record_telemetry:
                 self._total_queries += int(ro.hit_mask.numel())
                 self._total_hits += int(ro.hit_mask.sum().item())
             return ro
+
+    def retrieve_bank(
+        self,
+        query_keys: torch.Tensor,
+        *,
+        scope: str | Sequence[str] | None = None,
+        ngram_order: int = 1,
+        mode: str = "rich",
+        record_telemetry: bool = True,
+    ) -> RetrievedBank:
+        """Return a ``RetrievedBank`` with rich ``K = L + P`` neighborhood slots (default ``mode='rich'``)."""
+        ro = self.read(query_keys, scope=scope, record_telemetry=record_telemetry)
+        return _readout_to_retrieved_bank(
+            query_keys,
+            ro,
+            depths=self.config.dyadic_depths,
+            num_paths=self.config.num_paths,
+            ngram_order=ngram_order,
+            mode=mode,
+        )
 
     def forward(self, query: torch.Tensor, *, scope: str | Sequence[str] | None = None) -> LatticeReadout:
         return self.read(query, scope=scope)
@@ -776,7 +1105,7 @@ class LatticePositionKB(nn.Module):
             residual = v_dev - base_val
         tmp_mem = self._new_scoped_bank()
         _write_chunked(tmp_mem, k_dev, residual, weights=weights)
-        sp = extract_core_sparse_delta(tmp_mem, quantize=quantize, metadata=dict(metadata or {}))
+        sp = _extract_bank_sparse(tmp_mem, quantize=quantize, metadata=dict(metadata or {}))
         return SparseLatticeDelta(
             delta=sp,
             router_fp=self.router_fingerprint(),
@@ -847,9 +1176,9 @@ class LatticePositionKB(nn.Module):
 
     def to_payload(self, *, quantize: str | None = "bf16") -> dict[str, Any]:
         with self._lock:
-            bank_sp = extract_core_sparse_delta(self.bank, quantize=quantize).to_payload()
+            bank_sp = _extract_bank_sparse(self.bank, quantize=quantize).to_payload()
             scope_sp = {
-                sc: extract_core_sparse_delta(sb, quantize=quantize).to_payload()
+                sc: _extract_bank_sparse(sb, quantize=quantize).to_payload()
                 for sc, sb in self._scope_banks.items()
             }
             return {
@@ -892,13 +1221,13 @@ class LatticePositionKB(nn.Module):
                 kb.bank.level_logits.copy_(payload["level_logits"].to(kb.device))
         if "bank_sparse" in payload:
             sp = SparseDeltaLattice.from_payload(payload["bank_sparse"], device=kb.device)
-            apply_core_sparse_delta(kb.bank, sp, scale=1.0)
+            _apply_bank_sparse(kb.bank, sp, scale=1.0)
         elif "levels" in payload:
             sp = SparseDeltaLattice.from_payload(dict(payload), device=kb.device)
-            apply_core_sparse_delta(kb.bank, sp, scale=1.0)
+            _apply_bank_sparse(kb.bank, sp, scale=1.0)
         for sc, sp_dict in (payload.get("scope_banks_sparse") or {}).items():
-            sb = kb._new_scoped_bank()
-            apply_core_sparse_delta(sb, SparseDeltaLattice.from_payload(sp_dict, device=kb.device), scale=1.0)
+            sb = kb._new_scoped_bank(scope_tag=str(sc))
+            _apply_bank_sparse(sb, SparseDeltaLattice.from_payload(sp_dict, device=kb.device), scale=1.0)
             kb._scope_banks[str(sc)] = sb
         rl = payload.get("raw_log")
         if isinstance(rl, Mapping) and isinstance(rl.get("keys"), torch.Tensor):
@@ -1013,6 +1342,10 @@ class LayeredLatticePositionKB(nn.Module):
         max_conf = out.confidence
         max_occ = out.occupancy
         any_hit = out.hit_mask
+        lvl_vals = list(out.level_values)
+        path_vals = out.path_values
+        lvl_confs = out.level_confidences
+        path_confs = out.path_confidences
 
         for ov_scopes, ov in self._overlay_mems:
             if not _delta_matches_query(ov_scopes, norm_sc):
@@ -1027,6 +1360,14 @@ class LayeredLatticePositionKB(nn.Module):
             max_conf = torch.maximum(max_conf, ov_ro.confidence)
             max_occ = torch.maximum(max_occ, ov_ro.occupancy)
             any_hit = any_hit | ov_ro.hit_mask
+            if lvl_vals and len(ov_ro.level_values) == len(lvl_vals):
+                lvl_vals = [a + b for a, b in zip(lvl_vals, ov_ro.level_values)]
+            if path_vals is not None and ov_ro.path_values is not None:
+                path_vals = path_vals + ov_ro.path_values
+            if lvl_confs is not None and ov_ro.level_confidences is not None:
+                lvl_confs = torch.maximum(lvl_confs, ov_ro.level_confidences)
+            if path_confs is not None and ov_ro.path_confidences is not None:
+                path_confs = torch.maximum(path_confs, ov_ro.path_confidences)
 
         return LatticeReadout(
             values=total_v,
@@ -1035,8 +1376,32 @@ class LayeredLatticePositionKB(nn.Module):
             confidence=max_conf,
             occupancy=max_occ,
             hit_mask=any_hit,
-            level_values=out.level_values,
+            level_values=lvl_vals,
+            path_values=path_vals,
+            level_confidences=lvl_confs,
+            path_confidences=path_confs,
+            router_paths=out.router_paths,
             core_readout=out.core_readout,
+        )
+
+    def retrieve_bank(
+        self,
+        query_keys: torch.Tensor,
+        *,
+        scope: str | Sequence[str] | None = None,
+        ngram_order: int = 1,
+        mode: str = "rich",
+        record_telemetry: bool = True,
+    ) -> RetrievedBank:
+        """Return a ``RetrievedBank`` with rich ``K = L + P`` neighborhood slots over the layered stack."""
+        ro = self.read(query_keys, scope=scope, record_telemetry=record_telemetry)
+        return _readout_to_retrieved_bank(
+            query_keys,
+            ro,
+            depths=self.base_kb.config.dyadic_depths,
+            num_paths=self.base_kb.config.num_paths,
+            ngram_order=ngram_order,
+            mode=mode,
         )
 
     forward = read
@@ -1063,7 +1428,7 @@ def extract_sparse_delta(
 ) -> SparseLatticeDelta:
     if updated_kb.router_fingerprint() != base_kb.router_fingerprint():
         raise ValueError("extract_sparse_delta requires matching routers")
-    sp = extract_core_sparse_delta(updated_kb.bank, base_kb.bank, quantize=quantize, metadata=dict(metadata or {}))
+    sp = _extract_bank_sparse(updated_kb.bank, base_kb.bank, quantize=quantize, metadata=dict(metadata or {}))
     return SparseLatticeDelta(
         delta=sp,
         router_fp=base_kb.router_fingerprint(),
@@ -1082,7 +1447,7 @@ def apply_sparse_delta(
     if delta.router_fp != base_kb.router_fingerprint():
         raise ValueError("apply_sparse_delta requires matching router_fp")
     target = base_kb if inplace else base_kb.clone_detached()
-    apply_core_sparse_delta(target.bank, delta.delta, scale=scale)
+    _apply_bank_sparse(target.bank, delta.delta, scale=scale)
     target._bump_revision()
     return target
 
@@ -1432,6 +1797,7 @@ __all__ = [
     "MultiOrderLatticeBank",
     "PruningReport",
     "ResidualLatticeMerger",
+    "RetrievedBank",
     "SharedSimplexRouter",
     "SparseDeltaLattice",
     "SparseLatticeDelta",
@@ -1443,6 +1809,7 @@ __all__ = [
     "combinatorial_unrank",
     "compute_lattice_footprint",
     "compute_sqlite_kb_fingerprint",
+    "dequantize_int4_rows",
     "discover_lattice_artifact",
     "extract_core_sparse_delta",
     "extract_sparse_delta",
@@ -1463,6 +1830,7 @@ __all__ = [
     "promote_delta",
     "promote_delta_into",
     "prune_lattice_by_energy",
+    "quantize_int4_rows",
     "router_fingerprint",
     "save_compressed_lattice",
     "subtract_core_sparse_delta",

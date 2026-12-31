@@ -1335,6 +1335,8 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
     pm_reader = pm.reader if pm is not None else None
     pm_retrieved = None
     pm_ffn_z = None
+    pm_kv_editor_out = None
+    pm_control_deltas = None
     pm_hits = 0
     pm_tokens = 0
     for i, layer in enumerate(port.layers):
@@ -1349,8 +1351,14 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
             if pm_reader.has_ffn_hyperlora:
                 pm_ffn_val = pm.ffn_hyperlora_value(pm_retrieved) if hasattr(pm, "ffn_hyperlora_value") else pm_retrieved
                 pm_ffn_z = pm_reader.ffn_hyperlora.encode_context(pm_ffn_val)
+            if getattr(pm, "kv_editor_active", False):
+                pm_kv_editor_out = pm.compute_kv_edits(h, retrieved=pm_retrieved, hit_mask=pm_hit_mask)
+            if getattr(pm, "control_projector_active", False):
+                pm_control_deltas = pm.compute_control_vectors(h, retrieved=pm_retrieved, hit_mask=pm_hit_mask)
         pm_kv_edit = None
         if pm_retrieved is not None:
+            if pm_control_deltas is not None and i in pm_control_deltas:
+                h = h + pm_control_deltas[i].to(device=h.device, dtype=h.dtype)
             h, pm_kv_edit = pm_reader.apply_layer(i, h, pm_retrieved)
         if _is_gated_delta(port, i):
             from .native_gated_delta import project_inputs, replay
@@ -1382,6 +1390,9 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
                 dk, dv = pm_kv_edit.unbind(2)
                 k = k + dk.transpose(1, 2).to(k)
                 v = v + dv.transpose(1, 2).to(v)
+            if pm_kv_editor_out is not None and i in pm_kv_editor_out.delta_k:
+                k = k + pm_kv_editor_out.delta_k[i].transpose(1, 2).to(k)
+                v = v + pm_kv_editor_out.delta_v[i].transpose(1, 2).to(v)
             captures.append({'kind': 'attention', 'raw_k': k[0].transpose(0, 1), 'v': v[0].transpose(0, 1)})
             rotary_key = (q.device, q.dtype)
             if rotary_key not in rotary_tables:
@@ -1403,6 +1414,12 @@ def native_step(model, ids, cache=None, *, producing=False, embeddings=None, pos
                 out = graph_attention(q, state.k, state.v, layout, window, layer.self_attn.scaling,
                                       prepared_mask=masks[window],
                                       precision=getattr(port, 'native_attention_precision', 'ieee'))
+            if pm_kv_editor_out is not None and i in pm_kv_editor_out.prefix_k:
+                pref_out = pm.kv_editor.attend_prefix(
+                    q, pm_kv_editor_out.prefix_k[i], pm_kv_editor_out.prefix_v[i], layer.self_attn.scaling
+                )
+                if pref_out is not None:
+                    out = out + pref_out.to(out.dtype)
             out = _gate_heads(port, out, gate, layer.self_attn.head_dim)
 
         else:

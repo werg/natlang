@@ -67,7 +67,14 @@ from natlang_neuralese.serve.lattice_memory import (  # noqa: E402
     router_fingerprint,
     subtract_sparse_delta,
 )
-from natlang_neuralese.serve.position_memory import PositionMemoryRuntime  # noqa: E402
+from natlang_neuralese.serve.position_memory import (  # noqa: E402
+    CONTROL_PROJECTOR_FILENAME,
+    KV_EDITOR_FILENAME,
+    KVEditorOutput,
+    PositionMemoryControlProjector,
+    PositionMemoryKVEditor,
+    PositionMemoryRuntime,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -802,14 +809,14 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@1783f0ef7d29c7feb13638d9f3894bde75fcd85c"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@c064ee511487944fe92334e50e0ba892d1db3b78"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",
         "scripts/colab/bootstrap.py",
     ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert pinned in text, f"Missing pinned lattice-memory v4.1 URL in {rel}"
+        assert pinned in text, f"Missing pinned lattice-memory v4.3 URL in {rel}"
 
 
 def test_compact_int8_allocation_dv1024_and_concurrent_atomic_saves(tmp_path: Path) -> None:
@@ -848,3 +855,487 @@ def test_compact_int8_allocation_dv1024_and_concurrent_atomic_saves(tmp_path: Pa
     loaded = LatticePositionKB.load(target)
     assert loaded.num_records == 32
     assert float(F.cosine_similarity(loaded.read(small_k).values, small_v, dim=-1).mean().item()) >= 0.98
+
+
+# ---------------------------------------------------------------------------
+# 7. v4.3: Rich K = L + P Multi-Slot Retrieval, Packed int4 & mmap Offloading
+# ---------------------------------------------------------------------------
+
+
+def test_v43_rich_multi_slot_retrieval_int4_and_mmap_offloading(tmp_path: Path) -> None:
+    """Verify rich K = L + P neighborhood retrieval, packed int4 compression, and mmap offloading."""
+    torch.manual_seed(4301)
+    key_dim, value_dim = 48, 32
+    depths = (2, 3, 4, 5)
+    num_paths = 8
+    expected_k = len(depths) + num_paths  # K = L + P = 12
+
+    keys = F.normalize(torch.randn(64, key_dim), dim=-1)
+    vals = F.normalize(torch.randn(64, value_dim), dim=-1)
+
+    # 1. Native packed int4 vs int8 footprint & recall + exact 0 -> 0 blank abstention.
+    cfg_int8 = LatticeKBConfig(
+        key_dim=key_dim, value_dim=value_dim, simplex_dim=16, num_paths=num_paths, dyadic_depths=depths, dtype="int8"
+    )
+    cfg_int4 = LatticeKBConfig(
+        key_dim=key_dim, value_dim=value_dim, simplex_dim=16, num_paths=num_paths, dyadic_depths=depths, dtype="int4"
+    )
+    empty_int4 = LatticePositionKB(cfg_int4)
+    ro_blank = empty_int4.read(keys[:4])
+    assert not bool(ro_blank.hit_mask.any().item())
+    blank_slots, blank_scores = ro_blank.rich_slots()
+    assert blank_slots.shape == (4, expected_k, value_dim)
+    assert blank_scores.shape == (4, expected_k)
+    assert float(blank_slots.abs().max().item()) == 0.0
+    assert float(blank_scores.abs().max().item()) == 0.0
+
+    kb_int8 = ingest_kv_tensors(keys, vals, config=cfg_int8)
+    kb_int4 = ingest_kv_tensors(keys, vals, config=cfg_int4)
+    assert kb_int4.telemetry()["dense_bytes"] < kb_int8.telemetry()["dense_bytes"]
+    ro_int4 = kb_int4.read(keys)
+    assert bool(ro_int4.hit_mask.all().item())
+    assert float(F.cosine_similarity(ro_int4.values.float(), vals, dim=-1).mean().item()) >= 0.90
+
+    # Rich K = L + P readout attributes + retrieve_bank(mode="rich").
+    assert len(ro_int4.level_values) == len(depths)
+    assert ro_int4.path_values is not None and ro_int4.path_values.shape == (64, num_paths, value_dim)
+    assert ro_int4.level_confidences is not None and ro_int4.level_confidences.shape == (64, len(depths))
+    assert ro_int4.path_confidences is not None and ro_int4.path_confidences.shape == (64, num_paths)
+    slots, scores = ro_int4.rich_slots()
+    assert slots.shape == (64, expected_k, value_dim)
+    assert scores.shape == (64, expected_k)
+    assert bool((scores > 0.0).all().item())
+
+    bank_rich = kb_int4.retrieve_bank(keys[:8], mode="rich")
+    assert bank_rich.shared_payloads.shape == (1, 8, expected_k, value_dim)
+    assert bank_rich.scores.shape == (1, 8, expected_k)
+    assert bank_rich.valid_mask.shape == (1, 8, expected_k) and bool(bank_rich.valid_mask.all().item())
+    assert bank_rich.slot_depths is not None and bank_rich.slot_depths.shape == (1, 8, expected_k)
+
+    # LayeredLatticePositionKB also preserves K = L + P rich slots & retrieve_bank(mode="rich").
+    delta = fit_residual_delta(kb_int4, keys[:4], vals[:4] * 1.5)
+    layered = LayeredLatticePositionKB([kb_int4, delta])
+    lay_bank = layered.retrieve_bank(keys[:4], mode="rich")
+    assert lay_bank.shared_payloads.shape == (1, 4, expected_k, value_dim)
+    assert bool(lay_bank.valid_mask.all().item())
+
+    # 2. Tiered disk-backed mmap offloading (`offload_min_depth` + `mmap_dir` + `dtype="int4"`).
+    mmap_dir = tmp_path / "mmap_tables"
+    cfg_mmap = LatticeKBConfig(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        simplex_dim=16,
+        num_paths=num_paths,
+        dyadic_depths=depths,
+        dtype="int4",
+        offload_min_depth=4,
+        mmap_dir=str(mmap_dir),
+    )
+    kb_mmap = ingest_kv_tensors(keys, vals, config=cfg_mmap)
+    tel_mmap = kb_mmap.telemetry()
+    assert tel_mmap["offloaded_depths"] == [4, 5]
+    assert (mmap_dir / "depth_4_mass.fp32.mmap").is_file()
+    assert (mmap_dir / "depth_5_val.int4.mmap").is_file()
+    assert len(kb_mmap.state_fingerprint()) == 32
+
+    ro_mmap = kb_mmap.read(keys)
+    assert bool(ro_mmap.hit_mask.all().item())
+    assert float(F.cosine_similarity(ro_mmap.values.float(), vals, dim=-1).mean().item()) >= 0.90
+    m_slots, m_scores = ro_mmap.rich_slots()
+    assert m_slots.shape == (64, expected_k, value_dim)
+    assert bool((m_scores > 0.0).all().item())
+
+    # Atomic save/load roundtrip works cleanly even with mmap-offloaded int4 tables.
+    ckpt_mmap = tmp_path / "mmap_kb.pt"
+    kb_mmap.save(ckpt_mmap)
+    reloaded_mmap = LatticePositionKB.load(ckpt_mmap)
+    ro_rel = reloaded_mmap.read(keys[:16])
+    assert float(F.cosine_similarity(ro_rel.values.float(), vals[:16], dim=-1).mean().item()) >= 0.88
+
+
+# ---------------------------------------------------------------------------
+# 8. PositionMemoryKVEditor & PositionMemoryControlProjector Init & Gradients
+# ---------------------------------------------------------------------------
+
+
+def test_position_memory_kv_editor_zero_init_and_full_router_gradients(tmp_path: Path) -> None:
+    """PositionMemoryKVEditor: exact 0.0 at init + non-zero finite gradients on (delta_k, delta_v)
+    AND (prefix_k, prefix_v) flowing straight back into SharedSimplexRouter and all K = L + P slots."""
+    torch.manual_seed(4302)
+    key_dim, value_dim, hidden_dim = 24, 16, 32
+    num_kv_heads, head_dim = 2, 8
+    depths = (2, 3, 4, 5, 6, 7, 8)  # ALL 7 consecutive layers d = 2..8
+    num_paths = 8
+    expected_k = len(depths) + num_paths  # K = 15
+
+    core_cfg = LatticeKBConfig(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        simplex_dim=8,
+        num_paths=num_paths,
+        dyadic_depths=depths,
+        dtype="float32",
+    ).to_core_config()
+    mem = DifferentiableLatticeMemory(core_cfg)
+    bank_k = F.normalize(torch.randn(32, key_dim), dim=-1)
+    bank_v = torch.randn(32, value_dim)
+    mem.write(bank_k, bank_v)
+
+    kv_editor = PositionMemoryKVEditor(
+        hidden_dim=hidden_dim,
+        value_dim=value_dim,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        target_layers=(1, 3),
+        num_kv_prefix_tokens=4,
+    )
+
+    h = torch.randn(2, 5, hidden_dim, requires_grad=True)
+    q_keys = bank_k[:10].reshape(2, 5, key_dim)
+
+    # 1. Strict exact 0.0 init invariance (both no_grad and grad modes).
+    with torch.no_grad():
+        ro0 = mem.read(q_keys)
+        slots0, scores0 = ro0.rich_slots()
+        assert slots0.shape == (2, 5, expected_k, value_dim)
+        out0 = kv_editor(slots0, scores0, h)
+        assert isinstance(out0, KVEditorOutput)
+        for layer_idx in (1, 3):
+            assert out0.delta_k[layer_idx].shape == (2, 5, num_kv_heads, head_dim)
+            assert out0.delta_v[layer_idx].shape == (2, 5, num_kv_heads, head_dim)
+            assert out0.prefix_k[layer_idx].shape == (2, 5, 4, num_kv_heads, head_dim)
+            assert out0.prefix_v[layer_idx].shape == (2, 5, 4, num_kv_heads, head_dim)
+            assert float(out0.delta_k[layer_idx].abs().max().item()) == 0.0
+            assert float(out0.delta_v[layer_idx].abs().max().item()) == 0.0
+            assert float(out0.prefix_k[layer_idx].abs().max().item()) == 0.0
+            assert float(out0.prefix_v[layer_idx].abs().max().item()) == 0.0
+            q_attn = torch.randn(2, 4, 5, head_dim)
+            assert kv_editor.attend_prefix(q_attn, out0.prefix_k[layer_idx], out0.prefix_v[layer_idx], head_dim**-0.5) is None
+
+    # 2. Step-0 gradient immediately opens all 4 zero-init gates.
+    ro_step0 = mem.read(q_keys)
+    s0, sc0 = ro_step0.rich_slots()
+    out_step0 = kv_editor(s0, sc0, h)
+    t_dk = torch.randn_like(out_step0.delta_k[1])
+    t_dv = torch.randn_like(out_step0.delta_v[1])
+    t_pk = torch.randn_like(out_step0.prefix_k[1])
+    t_pv = torch.randn_like(out_step0.prefix_v[1])
+    loss0 = (
+        (out_step0.delta_k[1] * t_dk).sum()
+        + (out_step0.delta_v[1] * t_dv).sum()
+        + (out_step0.prefix_k[1] * t_pk).sum()
+        + (out_step0.prefix_v[1] * t_pv).sum()
+    )
+    loss0.backward()
+    for gate_param in (kv_editor.kv_gate_k, kv_editor.kv_gate_v, kv_editor.prefix_gate_k, kv_editor.prefix_gate_v):
+        assert gate_param.grad is not None and torch.isfinite(gate_param.grad).all()
+        assert float(gate_param.grad[0].abs().item()) > 0.0
+
+    # 3. Once gates are open, gradients from (delta_k, delta_v) AND (prefix_k, prefix_v) flow
+    #    straight back into ALL K = L + P slots AND SharedSimplexRouter!
+    with torch.no_grad():
+        kv_editor.kv_gate_k.fill_(0.5)
+        kv_editor.kv_gate_v.fill_(-0.4)
+        kv_editor.prefix_gate_k.fill_(0.6)
+        kv_editor.prefix_gate_v.fill_(-0.5)
+
+    # 3a. Direct additive KV edits (delta_k, delta_v) -> all K = L + P slots + router.
+    mem.zero_grad(set_to_none=True)
+    kv_editor.zero_grad(set_to_none=True)
+    h_a = torch.randn(2, 5, hidden_dim, requires_grad=True)
+    ro_a = mem.read(q_keys)
+    slots_a, scores_a = ro_a.rich_slots()
+    slots_a.retain_grad()
+    scores_a.retain_grad()
+    out_a = kv_editor(slots_a, scores_a, h_a)
+    loss_kv = sum((out_a.delta_k[l] ** 2).sum() + (out_a.delta_v[l] ** 2).sum() for l in (1, 3))
+    loss_kv.backward()
+    assert slots_a.grad is not None and torch.isfinite(slots_a.grad).all()
+    slot_grad_norms = slots_a.grad.norm(dim=-1).mean(dim=(0, 1))
+    assert slot_grad_norms.shape == (expected_k,)
+    assert bool((slot_grad_norms > 0.0).all().item()), f"Expected >0 grad on all K={expected_k} slots, got {slot_grad_norms}"
+    assert scores_a.grad is not None and float(scores_a.grad.abs().sum().item()) > 0.0
+    assert h_a.grad is not None and float(h_a.grad.abs().sum().item()) > 0.0
+    assert mem.router.fc1.weight.grad is not None and float(mem.router.fc1.weight.grad.abs().sum().item()) > 0.0
+    assert mem.router.fc2.weight.grad is not None and float(mem.router.fc2.weight.grad.abs().sum().item()) > 0.0
+
+    # 3b. Direct KB KV prefix entries (prefix_k, prefix_v) via attend_prefix -> all K = L + P slots + router.
+    mem.zero_grad(set_to_none=True)
+    kv_editor.zero_grad(set_to_none=True)
+    h_b = torch.randn(2, 5, hidden_dim, requires_grad=True)
+    q_attn = torch.randn(2, 4, 5, head_dim, requires_grad=True)
+    ro_b = mem.read(q_keys)
+    slots_b, scores_b = ro_b.rich_slots()
+    slots_b.retain_grad()
+    scores_b.retain_grad()
+    out_b = kv_editor(slots_b, scores_b, h_b)
+    pref_loss = sum(
+        (kv_editor.attend_prefix(q_attn, out_b.prefix_k[l], out_b.prefix_v[l], head_dim**-0.5) ** 2).sum()
+        for l in (1, 3)
+    )
+    pref_loss.backward()
+    assert slots_b.grad is not None and torch.isfinite(slots_b.grad).all()
+    pref_slot_norms = slots_b.grad.norm(dim=-1).mean(dim=(0, 1))
+    assert bool((pref_slot_norms > 0.0).all().item()), f"Expected >0 prefix grad on all K={expected_k} slots"
+    assert q_attn.grad is not None and float(q_attn.grad.abs().sum().item()) > 0.0
+    assert mem.router.fc1.weight.grad is not None and float(mem.router.fc1.weight.grad.abs().sum().item()) > 0.0
+    assert mem.router.fc2.weight.grad is not None and float(mem.router.fc2.weight.grad.abs().sum().item()) > 0.0
+
+    # 4. Exact 0 -> 0 blank-memory abstention even with trained non-zero gates + weights_only save/load.
+    with torch.no_grad():
+        zero_slots = torch.zeros_like(slots0)
+        zero_scores = torch.zeros_like(scores0)
+        out_blank = kv_editor(zero_slots, zero_scores, h)
+        for l in (1, 3):
+            assert float(out_blank.delta_k[l].abs().max().item()) == 0.0
+            assert float(out_blank.delta_v[l].abs().max().item()) == 0.0
+            assert float(out_blank.prefix_k[l].abs().max().item()) == 0.0
+            assert float(out_blank.prefix_v[l].abs().max().item()) == 0.0
+
+        kv_path = tmp_path / KV_EDITOR_FILENAME
+        kv_editor.save(kv_path)
+        reloaded = PositionMemoryKVEditor.load(kv_path)
+        out_orig = kv_editor(slots0, scores0, h)
+        out_rel = reloaded(slots0, scores0, h)
+        for l in (1, 3):
+            assert torch.allclose(out_orig.delta_k[l], out_rel.delta_k[l], atol=1e-6)
+            assert torch.allclose(out_orig.prefix_v[l], out_rel.prefix_v[l], atol=1e-6)
+
+
+def test_position_memory_control_projector_zero_init_and_all_layers_walks_gradients(tmp_path: Path) -> None:
+    """PositionMemoryControlProjector: exact 0.0 init invariance + non-zero finite gradients across
+    ALL layers d = 2..8 AND ALL P = 8 walks (NOT restricted to coarse layers!)."""
+    torch.manual_seed(4303)
+    key_dim, value_dim, hidden_dim = 24, 16, 32
+    depths = (2, 3, 4, 5, 6, 7, 8)  # ALL 7 consecutive layers
+    num_paths = 8
+    expected_k = len(depths) + num_paths  # 15 slots
+
+    core_cfg = LatticeKBConfig(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        simplex_dim=8,
+        num_paths=num_paths,
+        dyadic_depths=depths,
+        dtype="float32",
+    ).to_core_config()
+    mem = DifferentiableLatticeMemory(core_cfg)
+    bank_k = F.normalize(torch.randn(32, key_dim), dim=-1)
+    bank_v = torch.randn(32, value_dim)
+    mem.write(bank_k, bank_v)
+
+    ctrl = PositionMemoryControlProjector(
+        hidden_dim=hidden_dim,
+        value_dim=value_dim,
+        target_layers=(1, 2, 3),
+    )
+
+    h = torch.randn(2, 4, hidden_dim, requires_grad=True)
+    q_keys = bank_k[:8].reshape(2, 4, key_dim)
+
+    # 1. Exact 0.0 at init across all target layers.
+    with torch.no_grad():
+        ro0 = mem.read(q_keys)
+        slots0, scores0 = ro0.rich_slots()
+        deltas0 = ctrl(slots0, scores0, h)
+        assert set(deltas0.keys()) == {1, 2, 3}
+        for l in (1, 2, 3):
+            assert deltas0[l].shape == (2, 4, hidden_dim)
+            assert float(deltas0[l].abs().max().item()) == 0.0
+
+    # 2. Step-0 backward yields immediate non-zero finite gate gradients.
+    ro_s0 = mem.read(q_keys)
+    s0, sc0 = ro_s0.rich_slots()
+    deltas_s0 = ctrl(s0, sc0, h)
+    loss_s0 = sum((deltas_s0[l] * torch.randn_like(deltas_s0[l])).sum() for l in (1, 2, 3))
+    loss_s0.backward()
+    assert ctrl.control_gates.grad is not None and torch.isfinite(ctrl.control_gates.grad).all()
+    assert bool((ctrl.control_gates.grad.abs() > 0.0).all().item())
+
+    # 3. Once gates are open, gradients flow across ALL 7 depths d = 2..8 AND ALL P = 8 walks + router!
+    with torch.no_grad():
+        ctrl.control_gates.copy_(torch.tensor([0.5, -0.4, 0.6]))
+
+    mem.zero_grad(set_to_none=True)
+    ctrl.zero_grad(set_to_none=True)
+    h_g = torch.randn(2, 4, hidden_dim, requires_grad=True)
+    ro_g = mem.read(q_keys)
+    slots_g, scores_g = ro_g.rich_slots()
+    slots_g.retain_grad()
+    scores_g.retain_grad()
+    deltas_g = ctrl(slots_g, scores_g, h_g)
+    loss_g = sum((deltas_g[l] ** 2).sum() for l in (1, 2, 3))
+    loss_g.backward()
+
+    assert slots_g.grad is not None and torch.isfinite(slots_g.grad).all()
+    per_slot_norms = slots_g.grad.norm(dim=-1).mean(dim=(0, 1))
+    assert per_slot_norms.shape == (expected_k,)
+    # Explicitly verify BOTH all 7 consecutive depths (0..6) AND all 8 curved walks (7..14) receive gradient!
+    assert bool((per_slot_norms[: len(depths)] > 0.0).all().item()), f"Missing depth grads: {per_slot_norms[:len(depths)]}"
+    assert bool((per_slot_norms[len(depths) :] > 0.0).all().item()), f"Missing walk grads: {per_slot_norms[len(depths):]}"
+    assert scores_g.grad is not None and float(scores_g.grad.abs().sum().item()) > 0.0
+    assert h_g.grad is not None and float(h_g.grad.abs().sum().item()) > 0.0
+    assert ctrl.slot_attn_logits.grad is not None and float(ctrl.slot_attn_logits.grad[:, :expected_k].abs().min().item()) > 0.0
+    assert mem.router.fc1.weight.grad is not None and float(mem.router.fc1.weight.grad.abs().sum().item()) > 0.0
+    assert mem.router.fc2.weight.grad is not None and float(mem.router.fc2.weight.grad.abs().sum().item()) > 0.0
+
+    # 4. Exact 0 -> 0 blank abstention + atomic weights_only save/load roundtrip.
+    with torch.no_grad():
+        deltas_blank = ctrl(torch.zeros_like(slots0), torch.zeros_like(scores0), h)
+        for l in (1, 2, 3):
+            assert float(deltas_blank[l].abs().max().item()) == 0.0
+        ctrl_path = tmp_path / CONTROL_PROJECTOR_FILENAME
+        ctrl.save(ctrl_path)
+        reloaded = PositionMemoryControlProjector.load(ctrl_path)
+        for l in (1, 2, 3):
+            assert torch.allclose(ctrl(slots0, scores0, h)[l], reloaded(slots0, scores0, h)[l], atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 9. End-to-End PositionMemoryRuntime Smoke with ALL 4 Injection Channels Active
+# ---------------------------------------------------------------------------
+
+
+def test_position_memory_runtime_all_four_injection_channels_end_to_end(tmp_path: Path) -> None:
+    """End-to-end native_step + native_step_batch + /health + metrics smoke with ALL 4 KB channels active:
+    (1) FFN HyperLoRA, (2) KV Editor + Direct KV Prefix, (3) Residual & FWEM MTR, (4) Full-Lattice Control Vectors."""
+    from hindsight_kb.models.position_reader import PositionReader
+
+    engine = _build_tiny_lfm2(tmp_path)
+    actual_ff_dim = int(engine.shared_model.port.layers[0].feed_forward.w3.out_features)
+    key_dim, value_dim = 16, 12
+    geom = SimpleNamespace(
+        hidden_dim=32, ff_dim=actual_ff_dim, kv_heads=2, head_dim=8, key_dim=key_dim, value_dim=value_dim
+    )
+    torch.manual_seed(4304)
+    reader = PositionReader(
+        geom,
+        ("conv", "full_attention", "conv", "full_attention"),
+        query_layer=1,
+        ffn_lora_rank=8,
+        ffn_lora_upper_layers=2,
+    )
+    reader.ffn_hyperlora.ffn_gate_up.data.fill_(0.8)
+    reader.ffn_hyperlora.ffn_gate_down.data.fill_(-0.7)
+
+    ids = torch.tensor([[4, 5, 6, 7]], dtype=torch.long)
+    with torch.inference_mode():
+        h_in = engine.shared_model.embed(ids)
+        q_real = reader.query(h_in).reshape(-1, key_dim)
+        bank_k = torch.cat((q_real, F.normalize(torch.randn(16, key_dim), dim=-1)), dim=0)
+        bank_v = torch.randn(bank_k.shape[0], value_dim)
+
+    lcfg = LatticeKBConfig(
+        key_dim=key_dim, value_dim=value_dim, simplex_dim=16, num_paths=8, dyadic_depths=(2, 3, 4, 5), dtype="float32"
+    )
+    lkb = LatticePositionKB(lcfg, scopes=("agentic",))
+    lkb.compile_kv_bank(bank_k, bank_v)
+
+    pm_dir = tmp_path / "pm_4ch"
+    pm_dir.mkdir()
+    lkb.save(pm_dir / "lattice-kb.pt", quantize=None)
+    reader.save(
+        pm_dir / "position-memory.pt",
+        decoder_identity="tiny-lfm2@4ch",
+        top_k=4,
+        threshold=0.0,
+        database_id="db-4ch",
+        generation=1,
+        training_lineage=("t0",),
+        extra={"lattice_kb": "lattice-kb.pt"},
+    )
+
+    # Save zero-initialized sidecars first to verify bit-exact invariance on load!
+    kv_editor = PositionMemoryKVEditor(
+        hidden_dim=32,
+        value_dim=value_dim,
+        num_kv_heads=2,
+        head_dim=8,
+        target_layers=(1, 3),
+        num_kv_prefix_tokens=4,
+    )
+    ctrl_proj = PositionMemoryControlProjector(
+        hidden_dim=32,
+        value_dim=value_dim,
+        target_layers=(1, 2, 3),
+    )
+    kv_editor.save(pm_dir / KV_EDITOR_FILENAME)
+    ctrl_proj.save(pm_dir / CONTROL_PROJECTOR_FILENAME)
+
+    mtr = UncertaintyGatedMemoryTokenReader(hidden_dim=32, key_dim=key_dim, value_dim=value_dim, tau=0.0)
+    with torch.no_grad():
+        mtr.uncertainty_gate.bias.fill_(1.2)
+        mtr.query_proj.weight.zero_()
+        mtr.query_proj.bias.copy_(bank_k[0])
+
+    # Baseline without kv_editor / control_projector:
+    pm_base = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu", memory_token_reader=mtr)
+    assert pm_base.kv_editor_active is True and pm_base.kv_prefix_tokens == 4
+    assert pm_base.control_projector_active is True
+
+    try:
+        with torch.inference_mode():
+            # 1. Bit-exact init invariance when kv_editor & control_projector gates are 0.0!
+            engine.attach_position_memory(pm_base)
+            h_zero_init = native_step(engine.shared_model, ids)["h_final"].clone()
+            pm_base.attach_kv_editor(None)
+            pm_base.attach_control_projector(None)
+            h_without = native_step(engine.shared_model, ids)["h_final"].clone()
+            assert float((h_zero_init - h_without).abs().max().item()) == 0.0
+
+            # 2. Activate trained gates on BOTH PositionMemoryKVEditor (edits + direct prefix)
+            #    AND PositionMemoryControlProjector so all 4 channels fire simultaneously!
+            kv_editor.kv_gate_k.fill_(0.6)
+            kv_editor.kv_gate_v.fill_(-0.5)
+            kv_editor.prefix_gate_k.fill_(0.7)
+            kv_editor.prefix_gate_v.fill_(-0.6)
+            ctrl_proj.control_gates.copy_(torch.tensor([0.5, -0.4, 0.6]))
+
+            id_without = pm_base.effective_cache_identity()
+            pm_base.attach_kv_editor(kv_editor.eval())
+            id_with_kv = pm_base.effective_cache_identity()
+            pm_base.attach_control_projector(ctrl_proj.eval())
+            id_with_all = pm_base.effective_cache_identity()
+            assert len({id_without, id_with_kv, id_with_all}) == 3
+
+            # Verify prefill + incremental decode == full forward AND native_step_batch parity!
+            prefill = native_step(engine.shared_model, ids[:, :3])
+            step_one = native_step(engine.shared_model, ids[:, 3:4], prefill["cache"])
+            full_all = native_step(engine.shared_model, ids)
+            assert torch.allclose(step_one["h_final"], full_all["h_final"][:, 3:4], atol=1e-5)
+            assert float((full_all["h_final"] - h_without).abs().max().item()) > 1e-3
+
+            batched = native_step_batch(
+                engine.shared_model,
+                torch.tensor([[7], [7]], dtype=torch.long),
+                [prefill["cache"], prefill["cache"]],
+            )
+            assert len(batched) == 2
+            assert torch.allclose(batched[0]["h_final"], step_one["h_final"], atol=1e-5)
+
+            # Channel 3 (FWEM memory token read) also fires cleanly alongside channels 1, 2, 4.
+            did_read, mem_tok, gate_score = pm_base.maybe_read_memory_token(
+                full_all["h_final"][:, -1:, :], state=MemoryReadSessionState()
+            )
+            assert did_read is True and mem_tok is not None and gate_score > 0.5
+
+            # /health & /metrics telemetry report all 4 active channels + live norms!
+            health = pm_base.health_payload()
+            assert health["ffn_lora_active"] is True
+            assert health["memory_token_reader_active"] is True
+            assert health["kv_editor_active"] is True
+            assert health["kv_prefix_tokens"] == 4
+            assert health["kv_editor_gate_scale"] > 0.0
+            assert health["kv_editor_delta_norm"] > 0.0
+            assert health["kv_editor_prefix_norm"] > 0.0
+            assert health["control_projector_active"] is True
+            assert health["control_projector_gate_scale"] > 0.0
+            assert health["control_projector_norm"] > 0.0
+
+            metrics = engine.progress_metrics()
+            assert metrics["natlang_position_memory_kv_editor_active"] == 1
+            assert metrics["natlang_position_memory_kv_prefix_tokens"] == 4
+            assert metrics["natlang_position_memory_control_projector_active"] == 1
+    finally:
+        engine.attach_position_memory(None)
+        pm_base.close()

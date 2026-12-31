@@ -1,15 +1,21 @@
-"""Live serving runtime for exported `hindsight-kb` Position-Memory + FFN HyperLoRA artifacts.
+"""Live serving runtime for exported `hindsight-kb` Position-Memory + FFN HyperLoRA + KV Editor + Control Projector artifacts.
 
 Loads a completed `train_position_memory.py` output directory (`position-memory.pt` + its matching
-`SQLiteKB`) onto a `natlang` native `SharedStateModel`, wiring per-token `PositionReader` retrieval,
-residual/KV edits, and differentiable upper-layer FFN/MLP HyperLoRA (`PositionMemoryFFNHyperLoRA`)
-directly into `native_step` and `native_step_batch`, with live hit counters and `/health` diagnostics.
+`SQLiteKB` / Shared Graded Lattice KB v4.3) onto a `natlang` native `SharedStateModel`, wiring
+per-token `PositionReader` retrieval, rich ``K = L + P`` multi-slot KV-cache edits + direct KB KV
+prefix entries (`PositionMemoryKVEditor`), full-lattice multi-layer residual steering/control
+vectors (`PositionMemoryControlProjector`), differentiable upper-layer FFN/MLP HyperLoRA
+(`PositionMemoryFFNHyperLoRA`), and uncertainty-gated memory-token reads directly into
+`native_step` and `native_step_batch`, with live hit counters and `/health` diagnostics.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 import contextvars
+from dataclasses import dataclass, field
+import hashlib
+import math
 import os
 from pathlib import Path
 import sys
@@ -18,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+from torch import nn
 import torch.nn.functional as F
 
 from .fwem_memory import (
@@ -36,11 +43,705 @@ from .lattice_memory import (
     LatticeReadout,
     LayeredLatticePositionKB,
     SparseLatticeDelta,
+    _atomic_save,
     compute_sqlite_kb_fingerprint,
     discover_lattice_artifact,
     ingest_sqlite_kb,
     is_lattice_stale_for_sqlite,
 )
+
+KV_EDITOR_SCHEMA = "natlang.position-memory-kv-editor/1"
+KV_EDITOR_FILENAME = "kv-editor.pt"
+CONTROL_PROJECTOR_SCHEMA = "natlang.position-memory-control-projector/1"
+CONTROL_PROJECTOR_FILENAME = "control-projector.pt"
+
+
+def _soft_rms_bound(x: torch.Tensor) -> torch.Tensor:
+    """Smooth soft-RMS bound: exact ``0 -> 0`` on blanks/misses and RMS <= 1 everywhere."""
+    xf = x.float()
+    rms_scale = xf.pow(2).mean(dim=-1, keepdim=True).add(1.0).sqrt()
+    return (xf / rms_scale).to(x.dtype)
+
+
+def _rms_norm_last(x: torch.Tensor) -> torch.Tensor:
+    xf = x.float()
+    return xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True).add(1e-6))
+
+
+def _slice_slot_prior(prior: torch.Tensor, k_slots: int) -> torch.Tensor:
+    """Slice or zero-pad a learned per-slot prior ``(..., max_slots)`` to ``k_slots``."""
+    max_s = int(prior.shape[-1])
+    if k_slots <= max_s:
+        return prior[..., :k_slots]
+    pad = prior.new_zeros((*prior.shape[:-1], k_slots - max_s))
+    return torch.cat((prior, pad), dim=-1)
+
+
+def _cross_attend_rich_slots(
+    q: torch.Tensor,
+    k_s: torch.Tensor,
+    v_s: torch.Tensor,
+    scores: torch.Tensor,
+    slot_prior: torch.Tensor,
+    score_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Differentiable cross-attention over all ``K = L + P`` lattice slots with exact ``0 -> 0`` abstention.
+
+    Args:
+        q: ``(..., context_dim)`` or ``(..., M, context_dim)`` query tensor.
+        k_s: ``(..., K, context_dim)`` projected slot keys.
+        v_s: ``(..., K, context_dim)`` projected slot values.
+        scores: ``(..., K)`` slot confidence scores in ``[0, 1]``.
+        slot_prior: ``(K,)`` or ``(M, K)`` learned per-slot logit biases.
+        score_scale: scalar parameter weighting ``scores``.
+
+    Returns:
+        ``(..., context_dim)`` or ``(..., M, context_dim)`` cross-attended memory context in fp32.
+    """
+    q_f = q.float()
+    k_f = k_s.float()
+    v_f = v_s.float()
+    scores_f = scores.float()
+    inv_sqrt_d = float(q_f.shape[-1]) ** -0.5
+
+    if q_f.ndim == k_f.ndim:
+        # Multi-query mode: q is (..., M, D), k_s/v_s are (..., K, D) -> logits (..., M, K)
+        logits = torch.einsum("...md,...kd->...mk", q_f, k_f) * inv_sqrt_d
+        logits = logits + slot_prior.float() + score_scale.float() * scores_f.unsqueeze(-2)
+        active = scores_f.unsqueeze(-2) > 0.0
+        any_active = active.any(dim=-1, keepdim=True)
+        masked_logits = logits.masked_fill(~active, -1e9)
+        attn_w = F.softmax(masked_logits, dim=-1)
+        slot_conf = scores_f.clamp(0.0, 1.0).unsqueeze(-2)
+        weighted = torch.where(any_active, attn_w * slot_conf, torch.zeros_like(attn_w))
+        denom = weighted.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        peak_conf = slot_conf.amax(dim=-1, keepdim=True)
+        eff_w = (weighted / denom) * peak_conf
+        return torch.einsum("...mk,...kd->...md", eff_w, v_f)
+
+    # Single-query mode: q is (..., D), k_s/v_s are (..., K, D) -> logits (..., K)
+    logits = (q_f.unsqueeze(-2) * k_f).sum(dim=-1) * inv_sqrt_d
+    logits = logits + slot_prior.float() + score_scale.float() * scores_f
+    active = scores_f > 0.0
+    any_active = active.any(dim=-1, keepdim=True)
+    masked_logits = logits.masked_fill(~active, -1e9)
+    attn_w = F.softmax(masked_logits, dim=-1)
+    slot_conf = scores_f.clamp(0.0, 1.0)
+    weighted = torch.where(any_active, attn_w * slot_conf, torch.zeros_like(attn_w))
+    denom = weighted.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+    peak_conf = slot_conf.amax(dim=-1, keepdim=True)
+    eff_w = (weighted / denom) * peak_conf
+    return (eff_w.unsqueeze(-1) * v_f).sum(dim=-2)
+
+
+def _module_state_fingerprint(module: nn.Module, header: str) -> str:
+    h = hashlib.sha256()
+    h.update(header.encode("utf-8"))
+    for name, tensor in sorted(module.state_dict().items()):
+        arr = tensor.detach().cpu().float().contiguous()
+        h.update(name.encode("utf-8") + str(tuple(arr.shape)).encode("utf-8"))
+        if arr.numel() > 0:
+            h.update(arr.view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()[:32]
+
+
+@dataclass
+class KVEditorOutput:
+    """Per-layer KV-cache edits ``(delta_k, delta_v)`` and direct KB KV prefix entries ``(prefix_k, prefix_v)``."""
+
+    delta_k: dict[int, torch.Tensor] = field(default_factory=dict)
+    delta_v: dict[int, torch.Tensor] = field(default_factory=dict)
+    prefix_k: dict[int, torch.Tensor] = field(default_factory=dict)
+    prefix_v: dict[int, torch.Tensor] = field(default_factory=dict)
+
+
+class PositionMemoryKVEditor(nn.Module):
+    """Rich multi-slot KV-cache editor + direct KB KV prefix generator over all ``K = L + P`` lattice slots.
+
+    Cross-attends over ALL ``K = L + P`` retrieved lattice neighborhood slots (every consecutive depth
+    ``d = 2..8`` AND every superposed curved walk) conditioned on the query hidden state ``h``, then
+    projects through zero-initialized gated linear heads into:
+      1. Per-target-layer additive pre-RoPE KV-cache edits ``(delta_k, delta_v)`` of shape
+         ``(..., num_kv_heads, head_dim)``, AND
+      2. Optional direct KB KV prefix entries ``(prefix_k, prefix_v)`` of shape
+         ``(..., num_kv_prefix_tokens, num_kv_heads, head_dim)`` that attention layers attend to directly.
+
+    Strict exact ``0.0`` at initialization (zero-init per-layer FP32 gates) guarantees 100% bit-exact
+    invariance on existing checkpoints until trained, while bias-free slot projections + confidence
+    masking preserve exact ``0 -> 0`` blank-memory abstention even after training.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        value_dim: int,
+        num_kv_heads: int,
+        head_dim: int,
+        target_layers: Sequence[int],
+        num_kv_prefix_tokens: int = 4,
+        context_dim: int | None = None,
+        max_slots: int = 64,
+        max_gate_scale: float = 0.25,
+    ) -> None:
+        super().__init__()
+        if hidden_dim <= 0 or value_dim <= 0 or num_kv_heads <= 0 or head_dim <= 0:
+            raise ValueError("PositionMemoryKVEditor requires positive hidden_dim, value_dim, num_kv_heads, head_dim")
+        if int(num_kv_prefix_tokens) < 0:
+            raise ValueError("num_kv_prefix_tokens must be >= 0")
+        layers_tuple = tuple(sorted(set(int(i) for i in target_layers)))
+        if not layers_tuple:
+            raise ValueError("PositionMemoryKVEditor requires at least one target attention layer")
+
+        self.hidden_dim = int(hidden_dim)
+        self.value_dim = int(value_dim)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.target_layers: tuple[int, ...] = layers_tuple
+        self._layer_to_slot: dict[int, int] = {idx: slot for slot, idx in enumerate(self.target_layers)}
+        self.num_layers = len(self.target_layers)
+        self.num_kv_prefix_tokens = int(num_kv_prefix_tokens)
+        self.context_dim = (
+            min(128, max(32, self.value_dim)) if context_dim is None else max(8, int(context_dim))
+        )
+        self.max_slots = max(1, int(max_slots))
+        self.max_gate_scale = float(max_gate_scale)
+
+        gen = torch.Generator(device="cpu").manual_seed(0x4B564544)
+        self.q_proj = nn.Linear(self.hidden_dim, self.context_dim, bias=False)
+        self.k_proj = nn.Linear(self.value_dim, self.context_dim, bias=False)
+        self.v_proj = nn.Linear(self.value_dim, self.context_dim, bias=False)
+        nn.init.normal_(self.q_proj.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+        nn.init.normal_(self.k_proj.weight, std=1.0 / math.sqrt(self.value_dim), generator=gen)
+        nn.init.normal_(self.v_proj.weight, std=1.0 / math.sqrt(self.value_dim), generator=gen)
+
+        self.slot_attn_logits = nn.Parameter(torch.zeros(self.num_layers, self.max_slots, dtype=torch.float32))
+        self.score_scale = nn.Parameter(torch.ones(1, dtype=torch.float32))
+
+        kv_out_dim = 2 * self.num_kv_heads * self.head_dim
+        proj_std = 1.0 / math.sqrt(self.context_dim)
+        self.kv_projs = nn.ModuleDict()
+        for layer_idx in self.target_layers:
+            proj = nn.Linear(self.context_dim, kv_out_dim, bias=False)
+            nn.init.normal_(proj.weight, std=proj_std, generator=gen)
+            self.kv_projs[str(layer_idx)] = proj
+
+        # Strict exact 0.0 at init -> 100% invariant on existing checkpoints; immediate non-zero gate grad at step 0.
+        self.kv_gate_k = nn.Parameter(torch.zeros(self.num_layers, dtype=torch.float32))
+        self.kv_gate_v = nn.Parameter(torch.zeros(self.num_layers, dtype=torch.float32))
+
+        if self.num_kv_prefix_tokens > 0:
+            self.prefix_queries = nn.Parameter(
+                torch.randn(self.num_kv_prefix_tokens, self.context_dim, generator=gen) * proj_std
+            )
+            self.prefix_slot_attn_logits = nn.Parameter(
+                torch.zeros(self.num_layers, self.num_kv_prefix_tokens, self.max_slots, dtype=torch.float32)
+            )
+            self.prefix_kv_projs = nn.ModuleDict()
+            for layer_idx in self.target_layers:
+                pproj = nn.Linear(self.context_dim, kv_out_dim, bias=False)
+                nn.init.normal_(pproj.weight, std=proj_std, generator=gen)
+                self.prefix_kv_projs[str(layer_idx)] = pproj
+            self.prefix_gate_k = nn.Parameter(torch.zeros(self.num_layers, dtype=torch.float32))
+            self.prefix_gate_v = nn.Parameter(torch.zeros(self.num_layers, dtype=torch.float32))
+        else:
+            self.prefix_queries = None
+            self.prefix_slot_attn_logits = None
+            self.prefix_kv_projs = nn.ModuleDict()
+            self.prefix_gate_k = None
+            self.prefix_gate_v = None
+
+        self._last_delta_norm_tensor: torch.Tensor | None = None
+        self._last_prefix_norm_tensor: torch.Tensor | None = None
+
+    def has_layer(self, layer_idx: int) -> bool:
+        return int(layer_idx) in self._layer_to_slot
+
+    def effective_gate(self, gate: torch.Tensor) -> torch.Tensor:
+        return float(self.max_gate_scale) * torch.tanh(gate.float())
+
+    def gate_scale(self) -> float:
+        parts = [self.kv_gate_k.detach().float(), self.kv_gate_v.detach().float()]
+        if self.prefix_gate_k is not None and self.prefix_gate_v is not None:
+            parts.extend([self.prefix_gate_k.detach().float(), self.prefix_gate_v.detach().float()])
+        gates = torch.cat(parts)
+        return float(self.effective_gate(gates).abs().mean().item())
+
+    def last_delta_norm(self) -> float:
+        return 0.0 if self._last_delta_norm_tensor is None else float(self._last_delta_norm_tensor.item())
+
+    def last_prefix_norm(self) -> float:
+        return 0.0 if self._last_prefix_norm_tensor is None else float(self._last_prefix_norm_tensor.item())
+
+    def metrics(self) -> dict[str, float]:
+        return {
+            "kv_editor_gate_scale": self.gate_scale(),
+            "kv_editor_delta_norm": self.last_delta_norm(),
+            "kv_editor_prefix_norm": self.last_prefix_norm(),
+        }
+
+    def forward(
+        self,
+        slots: torch.Tensor,
+        scores: torch.Tensor | None,
+        hidden: torch.Tensor,
+        *,
+        layers: Sequence[int] | None = None,
+    ) -> KVEditorOutput:
+        """Compute per-layer additive KV edits and optional direct KB KV prefix entries.
+
+        Args:
+            slots: ``(..., K, value_dim)`` rich multi-slot lattice readout (all ``L`` depths + all ``P`` walks).
+            scores: ``(..., K)`` per-slot confidence scores (inferred from nonzero slots when ``None``).
+            hidden: ``(..., hidden_dim)`` query hidden state.
+            layers: optional subset of target layers to compute.
+        """
+        if slots.ndim < 2 or slots.shape[-1] != self.value_dim:
+            raise ValueError(f"Expected slots shape (..., K, {self.value_dim}), got {tuple(slots.shape)}")
+        if hidden.shape[-1] != self.hidden_dim:
+            raise ValueError(f"Expected hidden shape (..., {self.hidden_dim}), got {tuple(hidden.shape)}")
+        lead_shape = hidden.shape[:-1]
+        if tuple(slots.shape[:-2]) != tuple(lead_shape):
+            raise ValueError(f"Leading shape mismatch: slots {tuple(slots.shape[:-2])} vs hidden {tuple(lead_shape)}")
+        k_slots = int(slots.shape[-2])
+        eff_scores = (
+            (slots.detach().abs().amax(dim=-1) > 0.0).float()
+            if scores is None
+            else scores.to(device=slots.device, dtype=torch.float32)
+        )
+        if tuple(eff_scores.shape) != (*lead_shape, k_slots):
+            raise ValueError(f"Expected scores shape {(*lead_shape, k_slots)}, got {tuple(eff_scores.shape)}")
+
+        selected = (
+            self.target_layers
+            if layers is None
+            else tuple(int(i) for i in layers if int(i) in self._layer_to_slot)
+        )
+        out_dtype = hidden.dtype if hidden.is_floating_point() else torch.float32
+        w_dtype = self.q_proj.weight.dtype
+
+        q_base = self.q_proj(_rms_norm_last(hidden).to(w_dtype))  # (..., D)
+        s_bounded = _soft_rms_bound(slots).to(w_dtype)  # (..., K, value_dim)
+        k_s = self.k_proj(s_bounded)  # (..., K, D)
+        v_s = self.v_proj(s_bounded)  # (..., K, D)
+
+        delta_k_map: dict[int, torch.Tensor] = {}
+        delta_v_map: dict[int, torch.Tensor] = {}
+        prefix_k_map: dict[int, torch.Tensor] = {}
+        prefix_v_map: dict[int, torch.Tensor] = {}
+        delta_norms: list[torch.Tensor] = []
+        prefix_norms: list[torch.Tensor] = []
+
+        if self.num_kv_prefix_tokens > 0 and self.prefix_queries is not None:
+            q_pref = q_base.unsqueeze(-2) + self.prefix_queries.to(device=q_base.device, dtype=q_base.dtype)
+        else:
+            q_pref = None
+
+        for layer_idx in selected:
+            slot_i = self._layer_to_slot[layer_idx]
+            name = str(layer_idx)
+            gk = self.effective_gate(self.kv_gate_k[slot_i])
+            gv = self.effective_gate(self.kv_gate_v[slot_i])
+            if (
+                not torch.is_grad_enabled()
+                and float(gk.detach().item()) == 0.0
+                and float(gv.detach().item()) == 0.0
+            ):
+                dk = hidden.new_zeros((*lead_shape, self.num_kv_heads, self.head_dim), dtype=out_dtype)
+                dv = hidden.new_zeros((*lead_shape, self.num_kv_heads, self.head_dim), dtype=out_dtype)
+            else:
+                prior = _slice_slot_prior(self.slot_attn_logits[slot_i], k_slots)
+                ctx = _cross_attend_rich_slots(q_base, k_s, v_s, eff_scores, prior, self.score_scale)
+                raw_kv = self.kv_projs[name](ctx.to(self.kv_projs[name].weight.dtype))
+                raw_k, raw_v = raw_kv.view(*lead_shape, 2, self.num_kv_heads, self.head_dim).unbind(dim=-3)
+                dk = (raw_k.float() * gk).to(out_dtype)
+                dv = (raw_v.float() * gv).to(out_dtype)
+                delta_norms.append((dk.detach().float().norm(dim=-1) + dv.detach().float().norm(dim=-1)).mean())
+            delta_k_map[layer_idx] = dk
+            delta_v_map[layer_idx] = dv
+
+            if (
+                self.num_kv_prefix_tokens > 0
+                and q_pref is not None
+                and self.prefix_slot_attn_logits is not None
+                and self.prefix_gate_k is not None
+                and self.prefix_gate_v is not None
+            ):
+                pgk = self.effective_gate(self.prefix_gate_k[slot_i])
+                pgv = self.effective_gate(self.prefix_gate_v[slot_i])
+                if (
+                    not torch.is_grad_enabled()
+                    and float(pgk.detach().item()) == 0.0
+                    and float(pgv.detach().item()) == 0.0
+                ):
+                    pk = hidden.new_zeros(
+                        (*lead_shape, self.num_kv_prefix_tokens, self.num_kv_heads, self.head_dim),
+                        dtype=out_dtype,
+                    )
+                    pv = hidden.new_zeros(
+                        (*lead_shape, self.num_kv_prefix_tokens, self.num_kv_heads, self.head_dim),
+                        dtype=out_dtype,
+                    )
+                else:
+                    p_prior = _slice_slot_prior(self.prefix_slot_attn_logits[slot_i], k_slots)
+                    p_ctx = _cross_attend_rich_slots(q_pref, k_s, v_s, eff_scores, p_prior, self.score_scale)
+                    raw_pkv = self.prefix_kv_projs[name](p_ctx.to(self.prefix_kv_projs[name].weight.dtype))
+                    raw_pk, raw_pv = raw_pkv.view(
+                        *lead_shape, self.num_kv_prefix_tokens, 2, self.num_kv_heads, self.head_dim
+                    ).unbind(dim=-3)
+                    pk = (raw_pk.float() * pgk).to(out_dtype)
+                    pv = (raw_pv.float() * pgv).to(out_dtype)
+                    prefix_norms.append((pk.detach().float().norm(dim=-1) + pv.detach().float().norm(dim=-1)).mean())
+                prefix_k_map[layer_idx] = pk
+                prefix_v_map[layer_idx] = pv
+
+        if delta_norms:
+            self._last_delta_norm_tensor = torch.stack(delta_norms).mean()
+        elif not torch.is_grad_enabled():
+            self._last_delta_norm_tensor = None
+        if prefix_norms:
+            self._last_prefix_norm_tensor = torch.stack(prefix_norms).mean()
+        elif not torch.is_grad_enabled():
+            self._last_prefix_norm_tensor = None
+
+        return KVEditorOutput(
+            delta_k=delta_k_map,
+            delta_v=delta_v_map,
+            prefix_k=prefix_k_map,
+            prefix_v=prefix_v_map,
+        )
+
+    @staticmethod
+    def attend_prefix(
+        q: torch.Tensor,
+        prefix_k: torch.Tensor,
+        prefix_v: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor | None:
+        """Vectorized GQA attention over per-position virtual KB KV prefix entries.
+
+        Args:
+            q: ``(B, Hq, T, head_dim)`` rotated or unrotated query tensor from the attention layer.
+            prefix_k: ``(B, T, M, Hkv, head_dim)`` direct KB prefix keys.
+            prefix_v: ``(B, T, M, Hkv, head_dim)`` direct KB prefix values.
+            scale: attention logit scaling factor (``1 / sqrt(head_dim)``).
+
+        Returns:
+            ``(B, Hq, T, head_dim)`` additive attention output, or ``None`` on exact zero fast-path.
+        """
+        if prefix_v.numel() == 0 or prefix_k.numel() == 0:
+            return None
+        if not torch.is_grad_enabled() and float(prefix_v.detach().abs().max().item()) == 0.0:
+            return None
+        bsz, h_q, seq_len, hd = q.shape
+        h_kv = int(prefix_k.shape[-2])
+        if h_q % h_kv != 0:
+            raise ValueError(f"Query heads ({h_q}) must be divisible by KV heads ({h_kv})")
+        groups = h_q // h_kv
+        q_g = q.float().view(bsz, h_kv, groups, seq_len, hd)
+        pk = prefix_k.float().permute(0, 3, 1, 2, 4).unsqueeze(2)  # (B, Hkv, 1, T, M, hd)
+        pv = prefix_v.float().permute(0, 3, 1, 2, 4).unsqueeze(2)  # (B, Hkv, 1, T, M, hd)
+        logits = (q_g.unsqueeze(-2) * pk).sum(dim=-1) * float(scale)  # (B, Hkv, G, T, M)
+        weights = F.softmax(logits, dim=-1)
+        out = (weights.unsqueeze(-1) * pv).sum(dim=-2)  # (B, Hkv, G, T, hd)
+        return out.reshape(bsz, h_q, seq_len, hd).to(q.dtype)
+
+    def fingerprint(self) -> str:
+        header = (
+            f"{KV_EDITOR_SCHEMA}:{self.hidden_dim}:{self.value_dim}:{self.num_kv_heads}:"
+            f"{self.head_dim}:{self.target_layers}:{self.num_kv_prefix_tokens}"
+        )
+        return _module_state_fingerprint(self, header)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "schema": KV_EDITOR_SCHEMA,
+            "config": {
+                "hidden_dim": self.hidden_dim,
+                "value_dim": self.value_dim,
+                "num_kv_heads": self.num_kv_heads,
+                "head_dim": self.head_dim,
+                "target_layers": list(self.target_layers),
+                "num_kv_prefix_tokens": self.num_kv_prefix_tokens,
+                "context_dim": self.context_dim,
+                "max_slots": self.max_slots,
+                "max_gate_scale": self.max_gate_scale,
+            },
+            "state_dict": {k: v.detach().cpu() for k, v in self.state_dict().items()},
+        }
+
+    @classmethod
+    def from_payload(
+        cls, payload: Mapping[str, Any], *, device: str | torch.device | None = None
+    ) -> PositionMemoryKVEditor:
+        if payload.get("schema") != KV_EDITOR_SCHEMA:
+            raise ValueError(f"Unsupported PositionMemoryKVEditor schema: {payload.get('schema')!r}")
+        cfg = dict(payload["config"])
+        mod = cls(**cfg)
+        mod.load_state_dict(payload["state_dict"], strict=True)
+        if device is not None:
+            mod = mod.to(torch.device(device))
+        return mod
+
+    def save(self, path: str | Path) -> Path:
+        return _atomic_save(self.to_payload(), Path(path))
+
+    @classmethod
+    def load(
+        cls, path_or_payload: str | Path | Mapping[str, Any], *, device: str | torch.device | None = None
+    ) -> PositionMemoryKVEditor:
+        payload = (
+            torch.load(Path(path_or_payload), map_location="cpu", weights_only=True)
+            if isinstance(path_or_payload, (str, Path))
+            else path_or_payload
+        )
+        return cls.from_payload(payload, device=device)
+
+
+class PositionMemoryControlProjector(nn.Module):
+    """Full-lattice multi-layer control/steering vector projector over ALL ``K = L + P`` lattice slots.
+
+    Cross-attends over **ALL ``K = L + P`` retrieved lattice neighborhood slots** (every consecutive
+    layer ``d = 2..8`` AND every superposed curved walk — NOT restricted to coarse layers!) with
+    learned per-layer, per-slot attention weights conditioned on the query hidden state ``h``, then
+    projects through zero-initialized gated linear heads into per-layer steering/control vectors
+    ``control_delta[layer]`` of shape ``(..., hidden_dim)`` added cleanly to the residual stream
+    across backbone layers.
+    """
+
+    def __init__(
+        self,
+        *,
+        hidden_dim: int,
+        value_dim: int,
+        target_layers: Sequence[int] | None = None,
+        num_layers: int | None = None,
+        query_layer: int = 0,
+        context_dim: int | None = None,
+        max_slots: int = 64,
+        max_gate_scale: float = 0.25,
+    ) -> None:
+        super().__init__()
+        if hidden_dim <= 0 or value_dim <= 0:
+            raise ValueError("PositionMemoryControlProjector requires positive hidden_dim and value_dim")
+        if target_layers is not None:
+            layers_tuple = tuple(sorted(set(int(i) for i in target_layers)))
+        elif num_layers is not None and int(num_layers) > int(query_layer):
+            layers_tuple = tuple(range(int(query_layer), int(num_layers)))
+        else:
+            raise ValueError("PositionMemoryControlProjector requires target_layers or num_layers > query_layer")
+        if not layers_tuple:
+            raise ValueError("PositionMemoryControlProjector requires at least one target layer")
+
+        self.hidden_dim = int(hidden_dim)
+        self.value_dim = int(value_dim)
+        self.target_layers: tuple[int, ...] = layers_tuple
+        self._layer_to_slot: dict[int, int] = {idx: slot for slot, idx in enumerate(self.target_layers)}
+        self.num_layers = len(self.target_layers)
+        self.context_dim = (
+            min(128, max(32, self.value_dim)) if context_dim is None else max(8, int(context_dim))
+        )
+        self.max_slots = max(1, int(max_slots))
+        self.max_gate_scale = float(max_gate_scale)
+
+        gen = torch.Generator(device="cpu").manual_seed(0x4354524C)
+        self.q_proj = nn.Linear(self.hidden_dim, self.context_dim, bias=False)
+        self.k_proj = nn.Linear(self.value_dim, self.context_dim, bias=False)
+        self.v_proj = nn.Linear(self.value_dim, self.context_dim, bias=False)
+        nn.init.normal_(self.q_proj.weight, std=1.0 / math.sqrt(self.hidden_dim), generator=gen)
+        nn.init.normal_(self.k_proj.weight, std=1.0 / math.sqrt(self.value_dim), generator=gen)
+        nn.init.normal_(self.v_proj.weight, std=1.0 / math.sqrt(self.value_dim), generator=gen)
+
+        # Learned per-layer, per-slot attention biases covering ALL K = L + P slots (all depths + all walks).
+        self.slot_attn_logits = nn.Parameter(torch.zeros(self.num_layers, self.max_slots, dtype=torch.float32))
+        self.score_scale = nn.Parameter(torch.ones(1, dtype=torch.float32))
+
+        proj_std = 1.0 / math.sqrt(self.context_dim)
+        self.layer_projs = nn.ModuleDict()
+        for layer_idx in self.target_layers:
+            proj = nn.Linear(self.context_dim, self.hidden_dim, bias=False)
+            nn.init.normal_(proj.weight, std=proj_std, generator=gen)
+            self.layer_projs[str(layer_idx)] = proj
+
+        # Strict exact 0.0 at init -> 100% invariant on existing checkpoints; immediate non-zero gate grad at step 0.
+        self.control_gates = nn.Parameter(torch.zeros(self.num_layers, dtype=torch.float32))
+        self._last_norm_tensor: torch.Tensor | None = None
+
+    def has_layer(self, layer_idx: int) -> bool:
+        return int(layer_idx) in self._layer_to_slot
+
+    def effective_gate(self, gate: torch.Tensor) -> torch.Tensor:
+        return float(self.max_gate_scale) * torch.tanh(gate.float())
+
+    def gate_scale(self) -> float:
+        return float(self.effective_gate(self.control_gates.detach().float()).abs().mean().item())
+
+    def last_norm(self) -> float:
+        return 0.0 if self._last_norm_tensor is None else float(self._last_norm_tensor.item())
+
+    def metrics(self) -> dict[str, float]:
+        return {
+            "control_projector_gate_scale": self.gate_scale(),
+            "control_projector_norm": self.last_norm(),
+        }
+
+    def forward(
+        self,
+        slots: torch.Tensor,
+        scores: torch.Tensor | None,
+        hidden: torch.Tensor,
+        *,
+        layers: Sequence[int] | None = None,
+    ) -> dict[int, torch.Tensor]:
+        """Project all ``K = L + P`` lattice slots into per-layer steering vectors ``control_delta[layer]``."""
+        if slots.ndim < 2 or slots.shape[-1] != self.value_dim:
+            raise ValueError(f"Expected slots shape (..., K, {self.value_dim}), got {tuple(slots.shape)}")
+        if hidden.shape[-1] != self.hidden_dim:
+            raise ValueError(f"Expected hidden shape (..., {self.hidden_dim}), got {tuple(hidden.shape)}")
+        lead_shape = hidden.shape[:-1]
+        if tuple(slots.shape[:-2]) != tuple(lead_shape):
+            raise ValueError(f"Leading shape mismatch: slots {tuple(slots.shape[:-2])} vs hidden {tuple(lead_shape)}")
+        k_slots = int(slots.shape[-2])
+        eff_scores = (
+            (slots.detach().abs().amax(dim=-1) > 0.0).float()
+            if scores is None
+            else scores.to(device=slots.device, dtype=torch.float32)
+        )
+        if tuple(eff_scores.shape) != (*lead_shape, k_slots):
+            raise ValueError(f"Expected scores shape {(*lead_shape, k_slots)}, got {tuple(eff_scores.shape)}")
+
+        selected = (
+            self.target_layers
+            if layers is None
+            else tuple(int(i) for i in layers if int(i) in self._layer_to_slot)
+        )
+        out_dtype = hidden.dtype if hidden.is_floating_point() else torch.float32
+        w_dtype = self.q_proj.weight.dtype
+
+        q_base = self.q_proj(_rms_norm_last(hidden).to(w_dtype))
+        s_bounded = _soft_rms_bound(slots).to(w_dtype)
+        k_s = self.k_proj(s_bounded)
+        v_s = self.v_proj(s_bounded)
+
+        control_deltas: dict[int, torch.Tensor] = {}
+        norms: list[torch.Tensor] = []
+        for layer_idx in selected:
+            slot_i = self._layer_to_slot[layer_idx]
+            name = str(layer_idx)
+            eff_g = self.effective_gate(self.control_gates[slot_i])
+            if not torch.is_grad_enabled() and float(eff_g.detach().item()) == 0.0:
+                delta = hidden.new_zeros((*lead_shape, self.hidden_dim), dtype=out_dtype)
+            else:
+                prior = _slice_slot_prior(self.slot_attn_logits[slot_i], k_slots)
+                ctx = _cross_attend_rich_slots(q_base, k_s, v_s, eff_scores, prior, self.score_scale)
+                raw = self.layer_projs[name](ctx.to(self.layer_projs[name].weight.dtype))
+                delta = (raw.float() * eff_g).to(out_dtype)
+                norms.append(delta.detach().float().norm(dim=-1).mean())
+            control_deltas[layer_idx] = delta
+
+        if norms:
+            self._last_norm_tensor = torch.stack(norms).mean()
+        elif not torch.is_grad_enabled():
+            self._last_norm_tensor = None
+        return control_deltas
+
+    @staticmethod
+    def apply_layer(
+        layer_idx: int,
+        hidden: torch.Tensor,
+        control_deltas: Mapping[int, torch.Tensor] | None,
+    ) -> torch.Tensor:
+        if control_deltas is None or layer_idx not in control_deltas:
+            return hidden
+        delta = control_deltas[layer_idx]
+        return hidden + delta.to(device=hidden.device, dtype=hidden.dtype)
+
+    def fingerprint(self) -> str:
+        header = f"{CONTROL_PROJECTOR_SCHEMA}:{self.hidden_dim}:{self.value_dim}:{self.target_layers}"
+        return _module_state_fingerprint(self, header)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "schema": CONTROL_PROJECTOR_SCHEMA,
+            "config": {
+                "hidden_dim": self.hidden_dim,
+                "value_dim": self.value_dim,
+                "target_layers": list(self.target_layers),
+                "context_dim": self.context_dim,
+                "max_slots": self.max_slots,
+                "max_gate_scale": self.max_gate_scale,
+            },
+            "state_dict": {k: v.detach().cpu() for k, v in self.state_dict().items()},
+        }
+
+    @classmethod
+    def from_payload(
+        cls, payload: Mapping[str, Any], *, device: str | torch.device | None = None
+    ) -> PositionMemoryControlProjector:
+        if payload.get("schema") != CONTROL_PROJECTOR_SCHEMA:
+            raise ValueError(f"Unsupported PositionMemoryControlProjector schema: {payload.get('schema')!r}")
+        cfg = dict(payload["config"])
+        mod = cls(**cfg)
+        mod.load_state_dict(payload["state_dict"], strict=True)
+        if device is not None:
+            mod = mod.to(torch.device(device))
+        return mod
+
+    def save(self, path: str | Path) -> Path:
+        return _atomic_save(self.to_payload(), Path(path))
+
+    @classmethod
+    def load(
+        cls, path_or_payload: str | Path | Mapping[str, Any], *, device: str | torch.device | None = None
+    ) -> PositionMemoryControlProjector:
+        payload = (
+            torch.load(Path(path_or_payload), map_location="cpu", weights_only=True)
+            if isinstance(path_or_payload, (str, Path))
+            else path_or_payload
+        )
+        return cls.from_payload(payload, device=device)
+
+
+def _discover_optional_kv_editor(
+    saved: Mapping[str, Any],
+    directory: Path,
+    *,
+    explicit: PositionMemoryKVEditor | None,
+    device: torch.device,
+) -> PositionMemoryKVEditor | None:
+    if explicit is not None:
+        return explicit.to(device).requires_grad_(False).eval()
+    inline = saved.get("kv_editor")
+    sidecar = directory / KV_EDITOR_FILENAME
+    mod: PositionMemoryKVEditor | None = None
+    if isinstance(inline, Mapping) and "state_dict" in inline:
+        mod = PositionMemoryKVEditor.from_payload(inline, device=device)
+    elif sidecar.is_file():
+        mod = PositionMemoryKVEditor.load(sidecar, device=device)
+    if mod is not None:
+        mod = mod.to(device).requires_grad_(False).eval()
+    return mod
+
+
+def _discover_optional_control_projector(
+    saved: Mapping[str, Any],
+    directory: Path,
+    *,
+    explicit: PositionMemoryControlProjector | None,
+    device: torch.device,
+) -> PositionMemoryControlProjector | None:
+    if explicit is not None:
+        return explicit.to(device).requires_grad_(False).eval()
+    inline = saved.get("control_projector")
+    sidecar = directory / CONTROL_PROJECTOR_FILENAME
+    mod: PositionMemoryControlProjector | None = None
+    if isinstance(inline, Mapping) and "state_dict" in inline:
+        mod = PositionMemoryControlProjector.from_payload(inline, device=device)
+    elif sidecar.is_file():
+        mod = PositionMemoryControlProjector.load(sidecar, device=device)
+    if mod is not None:
+        mod = mod.to(device).requires_grad_(False).eval()
+    return mod
 
 
 def _write_through_lattice_artifact(lkb: LatticePositionKB, target_path: Path) -> Path | None:
@@ -208,6 +909,8 @@ class PositionMemoryRuntime:
         cache_identity: str,
         embedding_rms: float | None = None,
         memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
+        kv_editor: PositionMemoryKVEditor | None = None,
+        control_projector: PositionMemoryControlProjector | None = None,
         loaded_scopes: Sequence[str] | None = None,
         bank_keys: torch.Tensor | None = None,
         bank_values: torch.Tensor | None = None,
@@ -243,6 +946,8 @@ class PositionMemoryRuntime:
         self._base_cache_identity = str(cache_identity)
         self.embedding_rms = None if embedding_rms is None else float(embedding_rms)
         self.memory_token_reader = memory_token_reader
+        self.kv_editor: PositionMemoryKVEditor | None = kv_editor
+        self.control_projector: PositionMemoryControlProjector | None = control_projector
         if self.memory_token_reader is not None and self.embedding_rms is not None:
             # Preserve an explicit trained target_embed_rms (e.g. post-final_norm h_final RMS ~1.0);
             # only bind backbone embedding RMS when the reader's target_embed_rms is unset (< 0).
@@ -313,19 +1018,23 @@ class PositionMemoryRuntime:
         return "none"
 
     def effective_cache_identity(self) -> str:
-        """Live prefix-cache identity combining base config, KB generation/revision, and active deltas (N2)."""
+        """Live prefix-cache identity combining base config, KB generation/revision, deltas, and active injectors (N2)."""
         delta_fps = self.active_delta_fingerprints()
-        if self.lattice_kb is None and not delta_fps:
+        has_extra = self.kv_editor is not None or self.control_projector is not None
+        if self.lattice_kb is None and not delta_fps and not has_extra:
             return self._base_cache_identity
         from ..common.hashing import canonical_json_sha256_hex
 
-        return canonical_json_sha256_hex(
-            {
-                "base_cache_identity": self._base_cache_identity,
-                "kb_generation": self.kb_generation_token(),
-                "active_deltas": delta_fps,
-            }
-        )
+        payload: dict[str, Any] = {
+            "base_cache_identity": self._base_cache_identity,
+            "kb_generation": self.kb_generation_token(),
+            "active_deltas": delta_fps,
+        }
+        if self.kv_editor is not None:
+            payload["kv_editor_fingerprint"] = self.kv_editor.fingerprint()
+        if self.control_projector is not None:
+            payload["control_projector_fingerprint"] = self.control_projector.fingerprint()
+        return canonical_json_sha256_hex(payload)
 
     @property
     def cache_identity(self) -> str:
@@ -458,6 +1167,8 @@ class PositionMemoryRuntime:
         expected_checkpoint_sha256: str | None = None,
         strict_identity: bool = False,
         memory_token_reader: UncertaintyGatedMemoryTokenReader | None = None,
+        kv_editor: PositionMemoryKVEditor | None = None,
+        control_projector: PositionMemoryControlProjector | None = None,
         lattice_backend: bool = True,
         lattice_kb_path: str | Path | None = None,
         lattice_config: LatticeConfig | None = None,
@@ -685,6 +1396,13 @@ class PositionMemoryRuntime:
                 if embed_rms is not None and float(mtr.target_embed_rms.item()) < 0.0:
                     mtr.set_target_embed_rms(target_rms=embed_rms)
 
+            resolved_kv_editor = _discover_optional_kv_editor(
+                saved, directory, explicit=kv_editor, device=target_device
+            )
+            resolved_control_proj = _discover_optional_control_projector(
+                saved, directory, explicit=control_projector, device=target_device
+            )
+
             cache_identity_fields: dict[str, Any] = {
                 "backend": "lattice",
                 "checkpoint_path": str(ckpt_path),
@@ -701,6 +1419,10 @@ class PositionMemoryRuntime:
             }
             if mtr is not None:
                 cache_identity_fields["memory_token_reader_active"] = True
+            if resolved_kv_editor is not None:
+                cache_identity_fields["kv_editor_fingerprint"] = resolved_kv_editor.fingerprint()
+            if resolved_control_proj is not None:
+                cache_identity_fields["control_projector_fingerprint"] = resolved_control_proj.fingerprint()
             cache_identity = canonical_json_sha256_hex(cache_identity_fields)
 
             runtime = cls(
@@ -718,6 +1440,8 @@ class PositionMemoryRuntime:
                 cache_identity=cache_identity,
                 embedding_rms=embed_rms,
                 memory_token_reader=mtr,
+                kv_editor=resolved_kv_editor,
+                control_projector=resolved_control_proj,
                 loaded_scopes=selected_scopes,
                 scope_to_id=dict(lkb.scope_to_id),
                 lattice_kb=lkb,
@@ -876,6 +1600,13 @@ class PositionMemoryRuntime:
                 if embed_rms is not None and float(mtr.target_embed_rms.item()) < 0.0:
                     mtr.set_target_embed_rms(target_rms=embed_rms)
 
+            resolved_kv_editor = _discover_optional_kv_editor(
+                saved, directory, explicit=kv_editor, device=target_device
+            )
+            resolved_control_proj = _discover_optional_control_projector(
+                saved, directory, explicit=control_projector, device=target_device
+            )
+
             cache_identity_fields: dict[str, Any] = {
                 "checkpoint_path": str(ckpt_path),
                 "database_id": kb.database_id,
@@ -889,6 +1620,10 @@ class PositionMemoryRuntime:
             }
             if mtr is not None:
                 cache_identity_fields["memory_token_reader_active"] = True
+            if resolved_kv_editor is not None:
+                cache_identity_fields["kv_editor_fingerprint"] = resolved_kv_editor.fingerprint()
+            if resolved_control_proj is not None:
+                cache_identity_fields["control_projector_fingerprint"] = resolved_control_proj.fingerprint()
             cache_identity = canonical_json_sha256_hex(cache_identity_fields)
 
             runtime = cls(
@@ -906,6 +1641,8 @@ class PositionMemoryRuntime:
                 cache_identity=cache_identity,
                 embedding_rms=embed_rms,
                 memory_token_reader=mtr,
+                kv_editor=resolved_kv_editor,
+                control_projector=resolved_control_proj,
                 loaded_scopes=selected_scopes,
                 bank_keys=keys_cpu.to(target_device).contiguous(),
                 bank_values=vals_cpu.to(target_device).contiguous(),
@@ -1163,6 +1900,75 @@ class PositionMemoryRuntime:
     def memory_token_reader_active(self) -> bool:
         return self.memory_token_reader is not None
 
+    @property
+    def kv_editor_active(self) -> bool:
+        return self.kv_editor is not None
+
+    @property
+    def kv_prefix_tokens(self) -> int:
+        return int(self.kv_editor.num_kv_prefix_tokens) if self.kv_editor is not None else 0
+
+    @property
+    def control_projector_active(self) -> bool:
+        return self.control_projector is not None
+
+    def attach_kv_editor(self, kv_editor: PositionMemoryKVEditor | None) -> None:
+        self.kv_editor = kv_editor
+
+    def attach_control_projector(self, control_projector: PositionMemoryControlProjector | None) -> None:
+        self.control_projector = control_projector
+
+    def rich_slots_for_lookup(
+        self,
+        retrieved: torch.Tensor,
+        hit_mask: torch.Tensor | None = None,
+        *,
+        readout: LatticeReadout | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(slots [..., K, value_dim], scores [..., K])`` from the latest rich lattice readout (or 1-slot fallback)."""
+        ro = readout if readout is not None else self.last_lattice_readout()
+        if ro is not None and tuple(ro.values.shape) == tuple(retrieved.shape):
+            slots, scores = ro.rich_slots()
+            return slots.to(device=retrieved.device, dtype=retrieved.dtype), scores.to(
+                device=retrieved.device, dtype=torch.float32
+            )
+        slots = retrieved.unsqueeze(-2)
+        if hit_mask is not None:
+            scores = hit_mask.to(device=retrieved.device, dtype=torch.float32).reshape(*retrieved.shape[:-1], 1)
+        else:
+            scores = (retrieved.detach().abs().amax(dim=-1, keepdim=True) > 0.0).float()
+        return slots, scores
+
+    def compute_kv_edits(
+        self,
+        hidden: torch.Tensor,
+        *,
+        retrieved: torch.Tensor,
+        hit_mask: torch.Tensor | None = None,
+        readout: LatticeReadout | None = None,
+        layers: Sequence[int] | None = None,
+    ) -> KVEditorOutput | None:
+        """Compute rich ``K = L + P`` KV-cache edits + optional direct KB KV prefix entries when ``kv_editor`` is attached."""
+        if self.kv_editor is None:
+            return None
+        slots, scores = self.rich_slots_for_lookup(retrieved, hit_mask, readout=readout)
+        return self.kv_editor(slots, scores, hidden, layers=layers)
+
+    def compute_control_vectors(
+        self,
+        hidden: torch.Tensor,
+        *,
+        retrieved: torch.Tensor,
+        hit_mask: torch.Tensor | None = None,
+        readout: LatticeReadout | None = None,
+        layers: Sequence[int] | None = None,
+    ) -> dict[int, torch.Tensor] | None:
+        """Compute full-lattice ``K = L + P`` per-layer steering/control vectors when ``control_projector`` is attached."""
+        if self.control_projector is None:
+            return None
+        slots, scores = self.rich_slots_for_lookup(retrieved, hit_mask, readout=readout)
+        return self.control_projector(slots, scores, hidden, layers=layers)
+
     def match_memory_rms(
         self,
         memory: torch.Tensor,
@@ -1285,6 +2091,16 @@ class PositionMemoryRuntime:
             if hasattr(self.reader, "ffn_lora_metrics")
             else {"ffn_lora_norm": 0.0, "ffn_lora_gate_scale": 0.0}
         )
+        kv_metrics = (
+            self.kv_editor.metrics()
+            if self.kv_editor is not None
+            else {"kv_editor_gate_scale": 0.0, "kv_editor_delta_norm": 0.0, "kv_editor_prefix_norm": 0.0}
+        )
+        ctrl_metrics = (
+            self.control_projector.metrics()
+            if self.control_projector is not None
+            else {"control_projector_gate_scale": 0.0, "control_projector_norm": 0.0}
+        )
         payload: dict[str, Any] = {
             "position_memory_active": True,
             "backend": "lattice" if self.lattice_kb is not None else "sqlite",
@@ -1298,6 +2114,14 @@ class PositionMemoryRuntime:
             "ffn_lora_rank": self.ffn_lora_rank,
             "ffn_lora_gate_scale": float(ffn_metrics.get("ffn_lora_gate_scale", 0.0)),
             "ffn_lora_norm": float(ffn_metrics.get("ffn_lora_norm", 0.0)),
+            "kv_editor_active": self.kv_editor_active,
+            "kv_prefix_tokens": self.kv_prefix_tokens,
+            "kv_editor_gate_scale": float(kv_metrics.get("kv_editor_gate_scale", 0.0)),
+            "kv_editor_delta_norm": float(kv_metrics.get("kv_editor_delta_norm", 0.0)),
+            "kv_editor_prefix_norm": float(kv_metrics.get("kv_editor_prefix_norm", 0.0)),
+            "control_projector_active": self.control_projector_active,
+            "control_projector_gate_scale": float(ctrl_metrics.get("control_projector_gate_scale", 0.0)),
+            "control_projector_norm": float(ctrl_metrics.get("control_projector_norm", 0.0)),
             "memory_token_reader_active": self.memory_token_reader_active,
             "memory_token_reads": mem_reads,
             "embedding_rms": self.embedding_rms,

@@ -382,6 +382,9 @@ class Engine:
             metrics.update({
                 'natlang_position_memory_active': 1,
                 'natlang_position_memory_ffn_lora_active': 1 if pm_health.get('ffn_lora_active') else 0,
+                'natlang_position_memory_kv_editor_active': 1 if pm_health.get('kv_editor_active') else 0,
+                'natlang_position_memory_kv_prefix_tokens': int(pm_health.get('kv_prefix_tokens', 0) or 0),
+                'natlang_position_memory_control_projector_active': 1 if pm_health.get('control_projector_active') else 0,
                 'natlang_position_memory_hits_total': int(pm_health.get('position_memory_hits', 0) or 0),
                 'natlang_position_memory_tokens_total': int(pm_health.get('position_memory_tokens', 0) or 0),
                 'natlang_position_memory_token_reads_total': int(pm_health.get('memory_token_reads', 0) or 0),
@@ -2819,6 +2822,9 @@ class Engine:
                 'memory_token_reads': int(seq.position_memory_token_reads),
                 'ffn_lora_active': bool(self.position_memory.ffn_lora_active),
                 'ffn_lora_rank': int(self.position_memory.ffn_lora_rank),
+                'kv_editor_active': bool(getattr(self.position_memory, 'kv_editor_active', False)),
+                'kv_prefix_tokens': int(getattr(self.position_memory, 'kv_prefix_tokens', 0) or 0),
+                'control_projector_active': bool(getattr(self.position_memory, 'control_projector_active', False)),
             }
         elif (
             getattr(self, 'sglang_position_memory_active', False)
@@ -2834,6 +2840,9 @@ class Engine:
                 'memory_token_reads': int(seq.position_memory_token_reads),
                 'ffn_lora_active': bool(sgl_info.get('ffn_lora_active', False)),
                 'ffn_lora_rank': int(sgl_info.get('ffn_lora_rank', 0) or 0),
+                'kv_editor_active': bool(sgl_info.get('kv_editor_active', False)),
+                'kv_prefix_tokens': int(sgl_info.get('kv_prefix_tokens', 0) or 0),
+                'control_projector_active': bool(sgl_info.get('control_projector_active', False)),
             }
         if seq.native_seed_honored is not None:
             # Beside the capture, not inside it: the replay validates the capture's sampling law key for key.

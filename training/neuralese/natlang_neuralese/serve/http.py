@@ -294,6 +294,12 @@ def make_handler(engine: Engine, *, compile_site_service=None, decision_head: di
                                                         + (["native.position-memory.ffn-hyperlora"]
                                                            if pm_info is not None and pm_info.get("ffn_lora_active")
                                                            else [])
+                                                        + (["native.position-memory.kv-editor"]
+                                                           if pm_info is not None and pm_info.get("kv_editor_active")
+                                                           else [])
+                                                        + (["native.position-memory.control-projector"]
+                                                           if pm_info is not None and pm_info.get("control_projector_active")
+                                                           else [])
                                                         + (["native.position-memory.lattice"]
                                                            if pm_info is not None and pm_info.get("lattice_memory_active")
                                                            else [])

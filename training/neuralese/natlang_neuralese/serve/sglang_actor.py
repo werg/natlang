@@ -937,6 +937,9 @@ class SglangEngine(Engine):
         if sglang_info is not None:
             merged = dict(sglang_info)
             merged['backend'] = 'sglang'
+            merged.setdefault('kv_editor_active', False)
+            merged.setdefault('kv_prefix_tokens', 0)
+            merged.setdefault('control_projector_active', False)
             if native_info is not None:
                 hits = int(sglang_info.get('position_memory_hits', 0) or 0) + int(native_info.get('position_memory_hits', 0) or 0)
                 tokens = int(sglang_info.get('position_memory_tokens', 0) or 0) + int(native_info.get('position_memory_tokens', 0) or 0)
@@ -949,6 +952,16 @@ class SglangEngine(Engine):
                 merged['memory_token_reads'] = mem_reads
                 merged['sglang_position_memory_hits'] = int(sglang_info.get('position_memory_hits', 0) or 0)
                 merged['native_fallback_position_memory_hits'] = int(native_info.get('position_memory_hits', 0) or 0)
+                if native_info.get('kv_editor_active'):
+                    merged['kv_editor_active'] = True
+                    merged['kv_prefix_tokens'] = int(
+                        max(int(merged.get('kv_prefix_tokens', 0) or 0), int(native_info.get('kv_prefix_tokens', 0) or 0))
+                    )
+                    merged['kv_editor_delta_norm'] = float(native_info.get('kv_editor_delta_norm', 0.0) or 0.0)
+                    merged['kv_editor_prefix_norm'] = float(native_info.get('kv_editor_prefix_norm', 0.0) or 0.0)
+                if native_info.get('control_projector_active'):
+                    merged['control_projector_active'] = True
+                    merged['control_projector_norm'] = float(native_info.get('control_projector_norm', 0.0) or 0.0)
             return merged
 
         assert native_info is not None
@@ -1345,10 +1358,20 @@ class SglangEngine(Engine):
         return None
 
     def _sglang_serves_position_memory(self) -> bool:
-        return bool(
+        if not (
             getattr(self, 'sglang_position_memory_supported', False)
             and getattr(self, 'sglang_position_memory_active', False)
-        )
+        ):
+            return False
+        native_pm = getattr(self, 'position_memory', None)
+        if native_pm is not None:
+            sgl_info = getattr(self, 'sglang_position_memory_info', None)
+            sgl_info = sgl_info if isinstance(sgl_info, dict) else {}
+            if getattr(native_pm, 'kv_editor_active', False) and not sgl_info.get('kv_editor_active', False):
+                return False
+            if getattr(native_pm, 'control_projector_active', False) and not sgl_info.get('control_projector_active', False):
+                return False
+        return True
 
     def _sglang_reason(self, request, plan):
         """Why SGLang cannot serve this request on this actor (None: it can)."""

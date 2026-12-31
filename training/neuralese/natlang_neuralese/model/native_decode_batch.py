@@ -38,6 +38,8 @@ def native_step_batch(model, ids, caches, *, producing=None, position_memory=Non
     pm_reader = pm.reader if pm is not None else None
     pm_retrieved = None
     pm_ffn_z = None
+    pm_kv_editor_out = None
+    pm_control_deltas = None
     pm_hit_mask = None
     for layer_index,layer in enumerate(port.layers):
         if pm is not None and layer_index == pm_reader.query_layer:
@@ -46,8 +48,14 @@ def native_step_batch(model, ids, caches, *, producing=None, position_memory=Non
             if pm_reader.has_ffn_hyperlora:
                 pm_ffn_val = pm.ffn_hyperlora_value(pm_retrieved) if hasattr(pm, "ffn_hyperlora_value") else pm_retrieved
                 pm_ffn_z = pm_reader.ffn_hyperlora.encode_context(pm_ffn_val)
+            if getattr(pm, "kv_editor_active", False):
+                pm_kv_editor_out = pm.compute_kv_edits(h, retrieved=pm_retrieved, hit_mask=pm_hit_mask)
+            if getattr(pm, "control_projector_active", False):
+                pm_control_deltas = pm.compute_control_vectors(h, retrieved=pm_retrieved, hit_mask=pm_hit_mask)
         pm_kv_edit = None
         if pm_retrieved is not None:
+            if pm_control_deltas is not None and layer_index in pm_control_deltas:
+                h = h + pm_control_deltas[layer_index].to(device=h.device, dtype=h.dtype)
             h, pm_kv_edit = pm_reader.apply_layer(layer_index, h, pm_retrieved)
         if shared._is_gated_delta(port,layer_index):
             from .native_gated_delta import project_inputs,replay
@@ -76,6 +84,9 @@ def native_step_batch(model, ids, caches, *, producing=None, position_memory=Non
                 dk, dv = pm_kv_edit.unbind(2)
                 k = k + dk.transpose(1, 2).to(k)
                 v = v + dv.transpose(1, 2).to(v)
+            if pm_kv_editor_out is not None and layer_index in pm_kv_editor_out.delta_k:
+                k = k + pm_kv_editor_out.delta_k[layer_index].transpose(1, 2).to(k)
+                v = v + pm_kv_editor_out.delta_v[layer_index].transpose(1, 2).to(v)
             for lane,cache in enumerate(caches):
                 q_lane=q[:,:,lane:lane+1];k_lane=k[:,:,lane:lane+1];v_lane=v[:,:,lane:lane+1]
                 captures[lane].append({'kind':'attention','raw_k':k_lane[0].transpose(0,1),'v':v_lane[0].transpose(0,1)})
@@ -96,6 +107,15 @@ def native_step_batch(model, ids, caches, *, producing=None, position_memory=Non
                         masks[key]=shared.graph_block_mask(layouts[lane],ids.device,window)if ids.is_cuda else layouts[lane].attention_mask(ids.device,window)
                     out=shared.graph_attention(query,state.k,state.v,layouts[lane],window,layer.self_attn.scaling,
                         prepared_mask=masks[key],precision=getattr(port,'native_attention_precision','ieee'))
+                if pm_kv_editor_out is not None and layer_index in pm_kv_editor_out.prefix_k:
+                    pref_lane = pm.kv_editor.attend_prefix(
+                        query,
+                        pm_kv_editor_out.prefix_k[layer_index][:, lane:lane+1],
+                        pm_kv_editor_out.prefix_v[layer_index][:, lane:lane+1],
+                        layer.self_attn.scaling,
+                    )
+                    if pref_lane is not None:
+                        out = out + pref_lane.to(out.dtype)
                 if gates:
                     out=shared._gate_heads(port,out,gates[0][:,lane:lane+1],layer.self_attn.head_dim)
                 outputs.append(out);states[lane].append(state)

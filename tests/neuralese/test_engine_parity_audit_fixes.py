@@ -139,21 +139,39 @@ def test_sglang_position_memory_health_preserves_lattice_backend_and_http_info_c
     sgl.sglang_position_memory_active = False
     sgl.sglang_position_memory_info = None
     sgl.position_memory = SimpleNamespace(
+        kv_editor_active=True,
+        kv_prefix_tokens=4,
+        control_projector_active=True,
         health_payload=lambda: {
             "position_memory_active": True,
             "backend": "lattice",
             "lattice_memory_active": True,
             "ffn_lora_active": True,
+            "kv_editor_active": True,
+            "kv_prefix_tokens": 4,
+            "kv_editor_delta_norm": 0.12,
+            "kv_editor_prefix_norm": 0.08,
+            "control_projector_active": True,
+            "control_projector_norm": 0.15,
             "memory_token_reader_active": True,
             "position_memory_hits": 7,
-        }
+        },
     )
+    # When native runtime activates kv_editor or control_projector unsupported by SGLang worker, route to native fallback.
+    sgl.sglang_position_memory_supported = True
+    sgl.sglang_position_memory_active = True
+    assert sgl._sglang_serves_position_memory() is False
+    sgl.sglang_position_memory_active = False
+
     pm_health = sgl.position_memory_health()
     assert pm_health is not None
     assert pm_health["backend"] == "lattice"
     assert pm_health["kb_backend"] == "lattice"
     assert pm_health["engine_backend"] == "native"
     assert pm_health["lattice_memory_active"] is True
+    assert pm_health["kv_editor_active"] is True
+    assert pm_health["kv_prefix_tokens"] == 4
+    assert pm_health["control_projector_active"] is True
 
     # 2. HTTP /v1/neuralese/info advertises lattice, mtr, and append-only capabilities + renderer stats.
     tok = _SimpleChatMLTokenizer()
@@ -186,6 +204,8 @@ def test_sglang_position_memory_health_preserves_lattice_backend_and_http_info_c
         caps = set(info["capabilities"])
         assert "native.position-memory" in caps
         assert "native.position-memory.ffn-hyperlora" in caps
+        assert "native.position-memory.kv-editor" in caps
+        assert "native.position-memory.control-projector" in caps
         assert "native.position-memory.lattice" in caps
         assert "native.position-memory.mtr" in caps
         assert "native.append-only" in caps
