@@ -1292,8 +1292,8 @@ class PositionMemoryRuntime:
                     value_dim=value_dim,
                     scopes=scope,
                     config=eff_lattice_cfg,
-                    device=target_device,
-                )
+                    device="cpu",
+                ).to(target_device)
                 written = _write_through_lattice_artifact(lkb, found_lattice_path)
                 lkb.metadata["rebuilt_from_corrupt_artifact"] = True
                 eff_kb_path = written or sibling_sqlite_path
@@ -1310,8 +1310,8 @@ class PositionMemoryRuntime:
                             value_dim=value_dim,
                             scopes=scope,
                             config=eff_lattice_cfg,
-                            device=target_device,
-                        )
+                            device="cpu",
+                        ).to(target_device)
                         written = _write_through_lattice_artifact(lkb, found_lattice_path)
                         lkb.metadata["rebuilt_from_stale_artifact"] = True
                         lkb.metadata["stale_reason"] = stale_reason
@@ -1340,8 +1340,8 @@ class PositionMemoryRuntime:
                 value_dim=value_dim,
                 scopes=scope,
                 config=eff_lattice_cfg,
-                device=target_device,
-            )
+                device="cpu",
+            ).to(target_device)
             target_artifact = directory / LATTICE_KB_FILENAMES[0]
             written = _write_through_lattice_artifact(lkb, target_artifact)
             eff_kb_path = written or sibling_sqlite_path
