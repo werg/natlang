@@ -16,7 +16,7 @@ Chains ALL FOUR externalization pillars cleanly through `scripts/memory_ledger.p
 
   Stage B (Differentiable Memory Seesaw + FWEM Memory-Token Reader + Variational T3 HKB + Inkling Steering):
     Runs `evolve_seesaw_driver.py` on the latest native LFM3 checkpoint across all multidomain evolve runs:
-      - Phase A:  `train_position_memory.py` (GPU Position-Memory + FFN HyperLoRA + Superposition + FWEM norms)
+      - Phase A:  `train_lattice_position_memory.py` (4-channel Shared Graded Lattice v4.5 Seesaw: FFN HyperLoRA + KV Editor + Direct KV Prefix + Control Projector + Q=4 Multi-Query + SparseNodeRMSUpdater)
       - Phase A2: `train_fwem_memory_token_reader.py` -> `<posmem_dir>/memory-token-reader.pt`
       - Phase B:  `train_kb_only_rl.py` (Variational T3 HKB posterior & query-projector RL)
       - Phase C:  `train_inkling_kb_encoder.py` (refreshed Inkling KB Steering bank + codebook)
@@ -859,8 +859,6 @@ def build_pipeline_plan(args: argparse.Namespace) -> dict[str, Any]:
         str(int(args.seesaw_cycles)),
         "--ffn-lora-rank",
         str(int(args.ffn_lora_rank)),
-        "--superposition-compression-ratio",
-        f"{float(args.superposition_compression_ratio):.2f}",
         "--freeze-backbone-mlp",
         "--warmup-fixed-reads",
         str(int(args.warmup_fixed_reads)),
@@ -1575,7 +1573,6 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seesaw-steps", type=int, default=96)
     ap.add_argument("--seesaw-cycles", type=int, default=2)
     ap.add_argument("--ffn-lora-rank", type=int, default=32, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 32, supports 32-64; 0 opts out)")
-    ap.add_argument("--superposition-compression-ratio", type=float, default=4.0)
     ap.add_argument("--warmup-fixed-reads", type=int, default=16)
     ap.add_argument("--mtr-steps", type=int, default=64)
     ap.add_argument("--mtr-warmup-fixed-reads", type=int, default=16)

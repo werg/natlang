@@ -4,10 +4,13 @@
 Closes the train/test loop between `natlang evolve` trajectories and our differentiable memory layers:
   1. Exports verified `evolve` runs into strictly source-group-disjoint `sources.jsonl` / `consumers.jsonl` /
      `held.jsonl` datasets (never leaking `held-v2/v3/v4` or domain `exclusions.json`).
-  2. Phase A (Memory Seesaw): Invokes `train_position_memory.py` with strengthened contrastive key margin
-     (`--neg-margin 0.20`), counterfactual swap pressure (`--swapped-control-prob 0.30`), wider retrieval
-     (`--top-k 16`), IVF indexing, and alternating `--seesaw-steps` cycles so positive vs negative key
-     scores separate cleanly instead of collapsing.
+  2. Phase A (Memory Seesaw): Invokes `train_lattice_position_memory.py` (Shared Graded Lattice v4.5)
+     jointly training all 4 KB injection channels (rank 32-64 FFN HyperLoRA, `PositionMemoryKVEditor`
+     pre-RoPE KV edits + direct virtual KB KV prefix, `PositionReader` residual edits, and full-lattice
+     `PositionMemoryControlProjector` multi-layer steering) over `Q=4` `MultiQueryLatticeProjector` +
+     state-conditioned `SharedSimplexRouter` with 2-pass `write_two_pass` corpus builds, 100B-scale
+     working-set `SparseNodeRMSUpdater` Seesaw (`capture_anchor=True` + O(U) `restore_anchor()` rollback),
+     and counterfactual `fact_swap` gating (`--swapped-control-prob 0.30`).
   3. Phase B (Variational KB-Only RL): When compile-site variational rollouts are present, invokes
      `train_kb_only_rl.py` to update `ScopedExperienceKB` posteriors `(mu, log_sigma, key)` and
      `query_projector`/`writer` directly from task outcomes with frozen decoder.
@@ -1330,10 +1333,11 @@ def _resolve_default_lfm_base(ckpt: Path | None, dom: Path | None) -> Path | Non
 
 def build_posmem_seesaw_command(
     *,
-    hindsight_kb_root: Path,
     checkpoint: Path,
     data_dir: Path,
     output_dir: Path,
+    hindsight_kb_root: Path | None = None,
+    lfm_base: Path | None = None,
     top_k: int = 16,
     neg_margin: float = 0.20,
     swapped_control_prob: float = 0.30,
@@ -1341,18 +1345,18 @@ def build_posmem_seesaw_command(
     cycles: int = 2,
     stage1_steps: int = 160,
     stage2_steps: int = 160,
-    superposition_compression_ratio: float | None = 4.0,
     ffn_lora_rank: int = 32,
+    kv_prefix_tokens: int = 4,
+    num_queries: int = 4,
     freeze_backbone_mlp: bool = True,
     warmup_fixed_reads: int = 16,
     match_embed_rms: bool = True,
 ) -> list[str]:
+    del hindsight_kb_root  # Lattice v4.5 trainer lives directly inside this repository.
     cmd = [
         sys.executable,
         "-u",
-        str(hindsight_kb_root / "scripts" / "train_position_memory.py"),
-        "--model",
-        str(hindsight_kb_root / "configs" / "position-memory-lfm3.json"),
+        str(REPO_ROOT / "scripts" / "neuralese_data" / "train_lattice_position_memory.py"),
         "--checkpoint",
         str(checkpoint),
         "--sources",
@@ -1365,8 +1369,6 @@ def build_posmem_seesaw_command(
         str(output_dir),
         "--stage1-steps",
         str(stage1_steps),
-        "--stage1-anchors",
-        "4",
         "--stage2-steps",
         str(stage2_steps),
         "--seesaw-steps",
@@ -1375,45 +1377,28 @@ def build_posmem_seesaw_command(
         str(cycles),
         "--stride",
         "8",
-        "--max-anchors",
-        "4",
         "--max-tokens",
-        "12288",
-        "--max-suffix-tokens",
-        "4096",
+        "1024",
         "--top-k",
         str(top_k),
-        "--calibrate-threshold",
-        "--target-neg-hit-rate",
-        "0.05",
-        "--calibration-max-queries",
-        "2048",
-        "--control-every",
-        "2",
         "--empty-call-prob",
         "0.15",
         "--neg-margin",
         f"{neg_margin:.2f}",
         "--swapped-control-prob",
         f"{swapped_control_prob:.2f}",
-        "--neg-bank-size",
-        "256",
         "--lr",
         "2e-4",
-        "--writer-lr",
-        "2e-5",
         "--record-lr",
-        "1e-3",
-        "--think-weight",
-        "0.0",
-        "--index",
-        "ivf",
-        "--sqlite-synchronous",
-        "normal",
+        "1e-2",
         "--log-every",
         "16",
         "--seed",
         "17",
+        "--num-queries",
+        str(max(1, int(num_queries))),
+        "--kv-prefix-tokens",
+        str(max(0, int(kv_prefix_tokens))),
         "--ffn-lora-rank",
         str(int(ffn_lora_rank)),
         "--freeze-backbone-mlp" if freeze_backbone_mlp else "--no-freeze-backbone-mlp",
@@ -1421,8 +1406,8 @@ def build_posmem_seesaw_command(
         str(max(0, int(warmup_fixed_reads))),
         "--match-embed-rms" if match_embed_rms else "--no-match-embed-rms",
     ]
-    if superposition_compression_ratio is not None and superposition_compression_ratio > 1.0:
-        cmd.extend(["--superposition-compression-ratio", f"{superposition_compression_ratio:.2f}"])
+    if lfm_base is not None:
+        cmd.extend(["--lfm-base", str(lfm_base)])
     return cmd
 
 
@@ -1735,13 +1720,15 @@ def build_seesaw_plan(
         checkpoint=args.checkpoint.resolve(),
         data_dir=data_dir,
         output_dir=posmem_out,
+        lfm_base=discovered["lfm_base"],
         top_k=args.top_k,
         neg_margin=args.neg_margin,
         swapped_control_prob=args.swapped_control_prob,
         seesaw_steps=args.seesaw_steps,
         cycles=args.cycles,
-        superposition_compression_ratio=args.superposition_compression_ratio,
         ffn_lora_rank=args.ffn_lora_rank,
+        kv_prefix_tokens=int(getattr(args, "kv_prefix_tokens", 4)),
+        num_queries=int(getattr(args, "num_queries", 4)),
         freeze_backbone_mlp=bool(getattr(args, "freeze_backbone_mlp", True)),
         warmup_fixed_reads=int(getattr(args, "warmup_fixed_reads", 16)),
         match_embed_rms=bool(getattr(args, "match_embed_rms", True)),
@@ -1860,10 +1847,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--swapped-control-prob", type=float, default=0.30)
     ap.add_argument("--seesaw-steps", type=int, default=96)
     ap.add_argument("--cycles", type=int, default=2)
-    ap.add_argument("--superposition-compression-ratio", type=float, default=4.0, help="Differentiable neighborhood superposition ratio (<=1 opts out)")
     ap.add_argument("--ffn-lora-rank", type=int, default=32, help="Differentiable FFN/MLP HyperLoRA rank on upper decoder layers (default: 32, supports 32-64; 0 opts out)")
+    ap.add_argument("--kv-prefix-tokens", type=int, default=4, help="Direct virtual KB KV prefix tokens per attention layer in PositionMemoryKVEditor (default: 4)")
+    ap.add_argument("--num-queries", type=int, default=4, help="Q-way MultiQueryLatticeProjector query count for Lattice v4.5 (default: 4)")
     ap.add_argument("--freeze-backbone-mlp", action=argparse.BooleanOptionalAction, default=True, help="FWEM: freeze backbone MLP/FFN weights during Position-Memory Seesaw (default: on; --no-freeze-backbone-mlp opts out)")
-    ap.add_argument("--warmup-fixed-reads", type=int, default=16, help="FWEM: fixed-read warmup steps in train_position_memory.py (default: 16)")
+    ap.add_argument("--warmup-fixed-reads", type=int, default=16, help="FWEM: fixed-read warmup steps in train_lattice_position_memory.py (default: 16)")
     ap.add_argument("--match-embed-rms", action=argparse.BooleanOptionalAction, default=True, help="FWEM: match injected memory vectors to backbone embedding RMS norm (default: on; --no-match-embed-rms opts out)")
     ap.add_argument("--memory-token-reader", action=argparse.BooleanOptionalAction, default=True, help="Phase A2: train & export FWEM UncertaintyGatedMemoryTokenReader (`memory-token-reader.pt`) into `<work-dir>/posmem` (default: on; --no-memory-token-reader opts out)")
     ap.add_argument("--mtr-steps", type=int, default=64, help="Phase A2 FWEM MemoryTokenReader training steps (default: 64)")

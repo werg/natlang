@@ -307,14 +307,18 @@ def test_sglang_hybrid_routes_explicitly_and_cli_passthroughs(tmp_path: Path, mo
     assert actor_cmd_sglang[actor_cmd_sglang.index("--engine") + 1] == "sglang"
     assert "--position-memory-dir" not in actor_cmd_sglang
 
-    # 4. evolve_seesaw_driver forwards --ffn-lora-rank (default 32, 0 opt-out).
+    # 4. evolve_seesaw_driver invokes train_lattice_position_memory.py, drops legacy superposition, and forwards --ffn-lora-rank (default 32, 0 opt-out).
     cmd_default = evolve_seesaw_driver.build_posmem_seesaw_command(
         hindsight_kb_root=tmp_path / "hkb",
         checkpoint=tmp_path / "ckpt.pt",
         data_dir=tmp_path / "data",
         output_dir=tmp_path / "out",
     )
+    assert "train_lattice_position_memory.py" in cmd_default[2]
+    assert "--superposition-compression-ratio" not in cmd_default
     assert "--ffn-lora-rank" in cmd_default and cmd_default[cmd_default.index("--ffn-lora-rank") + 1] == "32"
+    assert "--kv-prefix-tokens" in cmd_default and cmd_default[cmd_default.index("--kv-prefix-tokens") + 1] == "4"
+    assert "--num-queries" in cmd_default and cmd_default[cmd_default.index("--num-queries") + 1] == "4"
 
     cmd_opt_out = evolve_seesaw_driver.build_posmem_seesaw_command(
         hindsight_kb_root=tmp_path / "hkb",

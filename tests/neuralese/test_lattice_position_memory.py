@@ -745,12 +745,9 @@ def test_sqlite_auto_rebuild_write_through_corrupt_recovery_and_opt_out(
     finally:
         pm_corrupt.close()
 
-    # Explicit opt-out to SQLite resident bank works cleanly.
-    pm_sql = PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu", lattice_backend=False)
-    try:
-        assert pm_sql.lattice_active is False and pm_sql.kb is not None
-    finally:
-        pm_sql.close()
+    # Legacy SQLite resident-bank serving is deleted; lattice_backend=False raises ValueError.
+    with pytest.raises(ValueError, match="Legacy SQLite resident-bank serving"):
+        PositionMemoryRuntime.from_dir(pm_dir, engine.shared_model, device="cpu", lattice_backend=False)
 
     # Mutate SQLite in place -> auto-detect staleness & rebuild!
     with SQLiteKB(kb_path, key_dim, value_dim) as skb:
@@ -812,7 +809,7 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@0955df9e343e38599586c22919b46c10bccfa58b"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@104bc0fe6ff7519cae071442d6c40ccbad32bc9b"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",
@@ -1013,7 +1010,8 @@ def test_position_memory_kv_editor_zero_init_and_full_router_gradients(tmp_path:
             assert float(out0.prefix_k[layer_idx].abs().max().item()) == 0.0
             assert float(out0.prefix_v[layer_idx].abs().max().item()) == 0.0
             q_attn = torch.randn(2, 4, 5, head_dim)
-            assert kv_editor.attend_prefix(q_attn, out0.prefix_k[layer_idx], out0.prefix_v[layer_idx], head_dim**-0.5) is None
+            pref_out0 = kv_editor.attend_prefix(q_attn, out0.prefix_k[layer_idx], out0.prefix_v[layer_idx], head_dim**-0.5)
+            assert pref_out0 is not None and float(pref_out0.abs().max().item()) == 0.0
 
     # 2. Step-0 gradient immediately opens all 4 zero-init gates.
     ro_step0 = mem.read(q_keys)
@@ -1661,3 +1659,241 @@ def test_v45_sparse_working_set_leaves_step_and_exact_anchor_rollback(tmp_path: 
     with torch.no_grad():
         ro_restored = lkb.read(keys[:8]).values.clone()
         assert torch.allclose(ro_restored, ro_before, atol=1e-5)
+
+
+def test_train_lattice_position_memory_end_to_end_four_channels_smoke(tmp_path: Path) -> None:
+    """End-to-end synthetic CPU smoke of `scripts/neuralese_data/train_lattice_position_memory.py`:
+    trains ALL 4 KB injection channels over `LatticePositionKB` v4.5 (`Q=2` MultiQuery + state-conditioned
+    router + 2-pass `write_two_pass` + `SparseNodeRMSUpdater` working-set Seesaw + `fact_swap` gate),
+    exports `position-memory.pt` + `lattice_kb.pt` + `kv_editor.pt` + `control_projector.pt`,
+    and reloads ALL 4 channels live via `PositionMemoryRuntime.from_directory`."""
+    import json
+    import train_lattice_position_memory
+
+    engine = _build_tiny_lfm2(tmp_path)
+    ckpt_path = tmp_path / "native.pt"
+    assert ckpt_path.is_file()
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    out_dir = tmp_path / "trained_posmem"
+
+    def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    _write_jsonl(
+        data_dir / "sources.jsonl",
+        [
+            {"token_ids": [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 2]},
+            {"token_ids": [1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 2]},
+        ],
+    )
+    _write_jsonl(
+        data_dir / "consumers.jsonl",
+        [
+            {"token_ids": [1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 2]},
+            {"token_ids": [1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 2]},
+        ],
+    )
+    _write_jsonl(
+        data_dir / "held.jsonl",
+        [
+            {"token_ids": [1, 4, 5, 6, 7, 18, 19, 20, 21, 22, 2]},
+        ],
+    )
+
+    rc = train_lattice_position_memory.main(
+        [
+            "--checkpoint",
+            str(ckpt_path),
+            "--sources",
+            str(data_dir / "sources.jsonl"),
+            "--consumers",
+            str(data_dir / "consumers.jsonl"),
+            "--held",
+            str(data_dir / "held.jsonl"),
+            "--output",
+            str(out_dir),
+            "--key-dim",
+            "16",
+            "--value-dim",
+            "12",
+            "--simplex-dim",
+            "8",
+            "--depths",
+            "2,3,4",
+            "--num-paths",
+            "4",
+            "--step-top-k",
+            "2",
+            "--num-queries",
+            "2",
+            "--router-hidden-dim",
+            "48",
+            "--router-num-layers",
+            "2",
+            "--lattice-dtype",
+            "float32",
+            "--ffn-lora-rank",
+            "8",
+            "--kv-prefix-tokens",
+            "2",
+            "--stage1-steps",
+            "2",
+            "--stage2-steps",
+            "2",
+            "--seesaw-steps",
+            "2",
+            "--cycles",
+            "1",
+            "--stride",
+            "2",
+            "--max-tokens",
+            "32",
+            "--lr",
+            "1e-3",
+            "--router-lr",
+            "1e-3",
+            "--record-lr",
+            "1e-2",
+            "--device",
+            "cpu",
+            "--seed",
+            "4502",
+        ]
+    )
+    assert rc == 0
+
+    for fname in (
+        "position-memory.pt",
+        "lattice_kb.pt",
+        KV_EDITOR_FILENAME,
+        CONTROL_PROJECTOR_FILENAME,
+        "training_summary.json",
+    ):
+        assert (out_dir / fname).is_file(), f"Missing exported artifact: {fname}"
+
+    summary = json.loads((out_dir / "training_summary.json").read_text(encoding="utf-8"))
+    assert summary["schema"] == "natlang.lattice-position-memory-train/1"
+    assert summary["written_initial_records"] > 0
+    assert len(summary["cycles"]) == 1
+    assert summary["cycles"][0]["seesaw_steps"] == 2
+
+    # Reload ALL 4 channels live via PositionMemoryRuntime.from_directory and verify forward + batch parity!
+    pm = PositionMemoryRuntime.from_directory(out_dir, engine.shared_model, device="cpu")
+    try:
+        assert pm.lattice_active is True
+        assert pm.ffn_lora_active is True and pm.ffn_lora_rank == 8
+        assert pm.kv_editor_active is True and pm.kv_prefix_tokens == 2
+        assert pm.control_projector_active is True
+        assert pm.lattice_kb is not None and pm.lattice_kb.query_projector is not None
+
+        ids = torch.tensor([[1, 4, 5, 6, 7]], dtype=torch.long)
+        with torch.inference_mode():
+            engine.attach_position_memory(pm)
+            prefill = native_step(engine.shared_model, ids[:, :4])
+            step_one = native_step(engine.shared_model, ids[:, 4:5], prefill["cache"])
+            full = native_step(engine.shared_model, ids)
+            assert torch.allclose(step_one["h_final"], full["h_final"][:, 4:5], atol=1e-5)
+
+            # Verify rich Q*(L+P) = 2*(3+4) = 14 multi-query slots flowed through live runtime.
+            ro = pm.last_lattice_readout()
+            assert ro is not None
+            slots, scores = ro.rich_slots()
+            assert slots.shape == (1, 5, 2 * (3 + 4), 12)
+            assert scores.shape == (1, 5, 2 * (3 + 4))
+
+            batched = native_step_batch(
+                engine.shared_model,
+                torch.tensor([[7], [7]], dtype=torch.long),
+                [prefill["cache"], prefill["cache"]],
+            )
+            assert torch.allclose(batched[0]["h_final"], step_one["h_final"], atol=1e-5)
+
+            health = pm.health_payload()
+            assert health["backend"] == "lattice"
+            assert health["lattice_memory_active"] is True
+            assert health["lattice_num_queries"] == 2
+            assert health["ffn_lora_rank"] == 8
+            assert health["kv_editor_active"] is True and health["kv_prefix_tokens"] == 2
+            assert health["control_projector_active"] is True
+    finally:
+        engine.attach_position_memory(None)
+        pm.close()
+
+
+def test_decode_hot_path_has_zero_tensor_item_syncs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify the per-token decode path (LatticePositionKB.read + _record_hits + PositionMemoryKVEditor
+    + attend_prefix + PositionMemoryControlProjector) triggers ZERO Tensor.item() host-device syncs."""
+    from hindsight_kb.models.position_reader import PositionReader
+
+    engine = _build_tiny_lfm2(tmp_path)
+    actual_ff_dim = int(engine.shared_model.port.layers[0].feed_forward.w3.out_features)
+    key_dim, value_dim = 16, 12
+    geom = SimpleNamespace(
+        hidden_dim=32, ff_dim=actual_ff_dim, kv_heads=2, head_dim=8, key_dim=key_dim, value_dim=value_dim
+    )
+    reader = PositionReader(
+        geom, ("conv", "full_attention", "conv", "full_attention"), query_layer=2, ffn_lora_rank=8
+    )
+    lcfg = LatticeKBConfig(
+        key_dim=key_dim, value_dim=value_dim, simplex_dim=8, num_paths=4, dyadic_depths=(2, 3, 4), num_queries=2, dtype="float32"
+    )
+    lkb = LatticePositionKB(lcfg, scopes=("default",))
+    torch.manual_seed(4601)
+    lkb.compile_kv_bank(F.normalize(torch.randn(16, key_dim), dim=-1), F.normalize(torch.randn(16, value_dim), dim=-1))
+
+    kv_editor = PositionMemoryKVEditor(
+        hidden_dim=32, value_dim=value_dim, num_kv_heads=2, head_dim=8, target_layers=(1, 3), num_kv_prefix_tokens=2
+    )
+    ctrl_proj = PositionMemoryControlProjector(hidden_dim=32, value_dim=value_dim, target_layers=(1, 2, 3))
+
+    pm = PositionMemoryRuntime(
+        reader=reader.eval(),
+        kb=None,
+        lookup_fn=None,
+        directory=tmp_path,
+        checkpoint_path=tmp_path / "position-memory.pt",
+        kb_path=tmp_path / "lattice_kb.pt",
+        scope="default",
+        top_k=4,
+        threshold=0.0,
+        kb_records=16,
+        decoder_identity="tiny@async",
+        cache_identity="async-test",
+        kv_editor=kv_editor.eval(),
+        control_projector=ctrl_proj.eval(),
+        lattice_kb=lkb.eval(),
+        lattice_kb_path=tmp_path / "lattice_kb.pt",
+    )
+
+    sync_calls: list[tuple[int, ...]] = []
+    orig_item = torch.Tensor.item
+
+    def _forbid_item(self_t: torch.Tensor):
+        sync_calls.append(tuple(self_t.shape))
+        return orig_item(self_t)
+
+    try:
+        q_key = F.normalize(torch.randn(1, 1, key_dim), dim=-1)
+        h_tok = torch.randn(1, 1, 32)
+        q_attn = torch.randn(1, 4, 1, 8)
+        with torch.inference_mode():
+            monkeypatch.setattr(torch.Tensor, "item", _forbid_item)
+            retrieved, hit_mask, ro = pm.lookup(q_key, hidden=h_tok, return_readout=True)
+            kv_out = pm.compute_kv_edits(h_tok, retrieved=retrieved, hit_mask=hit_mask, readout=ro)
+            assert kv_out is not None
+            for layer_idx in (1, 3):
+                _ = kv_editor.attend_prefix(q_attn, kv_out.prefix_k[layer_idx], kv_out.prefix_v[layer_idx], 8**-0.5)
+            _ = pm.compute_control_vectors(h_tok, retrieved=retrieved, hit_mask=hit_mask, readout=ro)
+        monkeypatch.undo()
+        assert sync_calls == [], f"Unexpected Tensor.item() host-device syncs in decode hot path: {sync_calls}"
+
+        # Telemetry flush in health_payload() still reports exact hit/query counts!
+        health = pm.health_payload()
+        assert health["position_memory_queries"] == 1
+        assert health["position_memory_tokens"] == 1
+        assert health["lattice_memory"]["total_queries"] >= 1
+    finally:
+        monkeypatch.undo()
+        pm.close()

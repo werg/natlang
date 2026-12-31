@@ -81,7 +81,7 @@ from lattice_memory.schema import RetrievedBank
 kuhn_triangulate = kuhn_barycentric_triangulate
 LATTICE_SCHEMA_V4 = LATTICE_V4_SCHEMA
 LATTICE_DELTA_SCHEMA = "shared_graded_lattice_delta_v4"
-LATTICE_KB_FILENAMES = ("lattice-kb.pt", "lattice-memory.pt")
+LATTICE_KB_FILENAMES = ("lattice-kb.pt", "lattice_kb.pt", "lattice-memory.pt")
 LATTICE_KB_DIRNAME = "lattice_kb"
 DEFAULT_DEPTHS: tuple[int, ...] = DEFAULT_CONSECUTIVE_DEPTHS
 _GLOBAL_SCOPE_TOKENS = ("*", "all")
@@ -835,6 +835,7 @@ class LatticePositionKB(nn.Module):
         self._revision: int = 0
         self._total_queries: int = 0
         self._total_hits: int = 0
+        self._device_hits_acc: torch.Tensor | None = None
         self._lock = threading.RLock()
 
         if device is not None:
@@ -1201,7 +1202,7 @@ class LatticePositionKB(nn.Module):
         norm_sc = _norm_scopes(scope)
         with self._lock:
             banks = self._select_banks_for_scope(norm_sc)
-            if not banks or sum(self.bank.active_slot_counts().values()) == 0:
+            if not banks:
                 ro = _empty_readout(
                     query,
                     self.config.value_dim,
@@ -1259,7 +1260,14 @@ class LatticePositionKB(nn.Module):
                 )
             if record_telemetry:
                 self._total_queries += int(ro.hit_mask.numel())
-                self._total_hits += int(ro.hit_mask.sum().item())
+                hit_sum = ro.hit_mask.detach().bool().sum(dtype=torch.int64)
+                if self._device_hits_acc is None:
+                    self._device_hits_acc = hit_sum
+                elif self._device_hits_acc.device == hit_sum.device:
+                    self._device_hits_acc = self._device_hits_acc + hit_sum
+                else:
+                    self._total_hits += int(self._device_hits_acc.item())
+                    self._device_hits_acc = hit_sum
             return ro
 
     def read_multi_query(
@@ -1416,9 +1424,13 @@ class LatticePositionKB(nn.Module):
         with self._lock:
             self._total_queries = 0
             self._total_hits = 0
+            self._device_hits_acc = None
 
     def telemetry(self) -> dict[str, Any]:
         with self._lock:
+            if self._device_hits_acc is not None:
+                self._total_hits += int(self._device_hits_acc.item())
+                self._device_hits_acc = None
             tel = self.bank.telemetry()
             fp = compute_lattice_footprint(self.bank)
             q = self._total_queries

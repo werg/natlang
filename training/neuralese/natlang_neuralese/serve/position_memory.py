@@ -51,9 +51,11 @@ from .lattice_memory import (
 )
 
 KV_EDITOR_SCHEMA = "natlang.position-memory-kv-editor/1"
-KV_EDITOR_FILENAME = "kv-editor.pt"
+KV_EDITOR_FILENAME = "kv_editor.pt"
+KV_EDITOR_FILENAMES = ("kv_editor.pt", "kv-editor.pt")
 CONTROL_PROJECTOR_SCHEMA = "natlang.position-memory-control-projector/1"
-CONTROL_PROJECTOR_FILENAME = "control-projector.pt"
+CONTROL_PROJECTOR_FILENAME = "control_projector.pt"
+CONTROL_PROJECTOR_FILENAMES = ("control_projector.pt", "control-projector.pt")
 
 
 def _soft_rms_bound(x: torch.Tensor) -> torch.Tensor:
@@ -342,21 +344,13 @@ class PositionMemoryKVEditor(nn.Module):
             name = str(layer_idx)
             gk = self.effective_gate(self.kv_gate_k[slot_i])
             gv = self.effective_gate(self.kv_gate_v[slot_i])
-            if (
-                not torch.is_grad_enabled()
-                and float(gk.detach().item()) == 0.0
-                and float(gv.detach().item()) == 0.0
-            ):
-                dk = hidden.new_zeros((*lead_shape, self.num_kv_heads, self.head_dim), dtype=out_dtype)
-                dv = hidden.new_zeros((*lead_shape, self.num_kv_heads, self.head_dim), dtype=out_dtype)
-            else:
-                prior = _slice_slot_prior(self.slot_attn_logits[slot_i], k_slots)
-                ctx = _cross_attend_rich_slots(q_base, k_s, v_s, eff_scores, prior, self.score_scale)
-                raw_kv = self.kv_projs[name](ctx.to(self.kv_projs[name].weight.dtype))
-                raw_k, raw_v = raw_kv.view(*lead_shape, 2, self.num_kv_heads, self.head_dim).unbind(dim=-3)
-                dk = (raw_k.float() * gk).to(out_dtype)
-                dv = (raw_v.float() * gv).to(out_dtype)
-                delta_norms.append((dk.detach().float().norm(dim=-1) + dv.detach().float().norm(dim=-1)).mean())
+            prior = _slice_slot_prior(self.slot_attn_logits[slot_i], k_slots)
+            ctx = _cross_attend_rich_slots(q_base, k_s, v_s, eff_scores, prior, self.score_scale)
+            raw_kv = self.kv_projs[name](ctx.to(self.kv_projs[name].weight.dtype))
+            raw_k, raw_v = raw_kv.view(*lead_shape, 2, self.num_kv_heads, self.head_dim).unbind(dim=-3)
+            dk = (raw_k.float() * gk).to(out_dtype)
+            dv = (raw_v.float() * gv).to(out_dtype)
+            delta_norms.append((dk.detach().float().norm(dim=-1) + dv.detach().float().norm(dim=-1)).mean())
             delta_k_map[layer_idx] = dk
             delta_v_map[layer_idx] = dv
 
@@ -369,29 +363,15 @@ class PositionMemoryKVEditor(nn.Module):
             ):
                 pgk = self.effective_gate(self.prefix_gate_k[slot_i])
                 pgv = self.effective_gate(self.prefix_gate_v[slot_i])
-                if (
-                    not torch.is_grad_enabled()
-                    and float(pgk.detach().item()) == 0.0
-                    and float(pgv.detach().item()) == 0.0
-                ):
-                    pk = hidden.new_zeros(
-                        (*lead_shape, self.num_kv_prefix_tokens, self.num_kv_heads, self.head_dim),
-                        dtype=out_dtype,
-                    )
-                    pv = hidden.new_zeros(
-                        (*lead_shape, self.num_kv_prefix_tokens, self.num_kv_heads, self.head_dim),
-                        dtype=out_dtype,
-                    )
-                else:
-                    p_prior = _slice_slot_prior(self.prefix_slot_attn_logits[slot_i], k_slots)
-                    p_ctx = _cross_attend_rich_slots(q_pref, k_s, v_s, eff_scores, p_prior, self.score_scale)
-                    raw_pkv = self.prefix_kv_projs[name](p_ctx.to(self.prefix_kv_projs[name].weight.dtype))
-                    raw_pk, raw_pv = raw_pkv.view(
-                        *lead_shape, self.num_kv_prefix_tokens, 2, self.num_kv_heads, self.head_dim
-                    ).unbind(dim=-3)
-                    pk = (raw_pk.float() * pgk).to(out_dtype)
-                    pv = (raw_pv.float() * pgv).to(out_dtype)
-                    prefix_norms.append((pk.detach().float().norm(dim=-1) + pv.detach().float().norm(dim=-1)).mean())
+                p_prior = _slice_slot_prior(self.prefix_slot_attn_logits[slot_i], k_slots)
+                p_ctx = _cross_attend_rich_slots(q_pref, k_s, v_s, eff_scores, p_prior, self.score_scale)
+                raw_pkv = self.prefix_kv_projs[name](p_ctx.to(self.prefix_kv_projs[name].weight.dtype))
+                raw_pk, raw_pv = raw_pkv.view(
+                    *lead_shape, self.num_kv_prefix_tokens, 2, self.num_kv_heads, self.head_dim
+                ).unbind(dim=-3)
+                pk = (raw_pk.float() * pgk).to(out_dtype)
+                pv = (raw_pv.float() * pgv).to(out_dtype)
+                prefix_norms.append((pk.detach().float().norm(dim=-1) + pv.detach().float().norm(dim=-1)).mean())
                 prefix_k_map[layer_idx] = pk
                 prefix_v_map[layer_idx] = pv
 
@@ -427,11 +407,10 @@ class PositionMemoryKVEditor(nn.Module):
             scale: attention logit scaling factor (``1 / sqrt(head_dim)``).
 
         Returns:
-            ``(B, Hq, T, head_dim)`` additive attention output, or ``None`` on exact zero fast-path.
+            ``(B, Hq, T, head_dim)`` additive attention output (exact ``0.0`` when ``prefix_v == 0``),
+            or ``None`` when ``prefix_k``/``prefix_v`` is empty. Zero host-device syncs.
         """
         if prefix_v.numel() == 0 or prefix_k.numel() == 0:
-            return None
-        if not torch.is_grad_enabled() and float(prefix_v.detach().abs().max().item()) == 0.0:
             return None
         bsz, h_q, seq_len, hd = q.shape
         h_kv = int(prefix_k.shape[-2])
@@ -629,14 +608,11 @@ class PositionMemoryControlProjector(nn.Module):
             slot_i = self._layer_to_slot[layer_idx]
             name = str(layer_idx)
             eff_g = self.effective_gate(self.control_gates[slot_i])
-            if not torch.is_grad_enabled() and float(eff_g.detach().item()) == 0.0:
-                delta = hidden.new_zeros((*lead_shape, self.hidden_dim), dtype=out_dtype)
-            else:
-                prior = _slice_slot_prior(self.slot_attn_logits[slot_i], k_slots)
-                ctx = _cross_attend_rich_slots(q_base, k_s, v_s, eff_scores, prior, self.score_scale)
-                raw = self.layer_projs[name](ctx.to(self.layer_projs[name].weight.dtype))
-                delta = (raw.float() * eff_g).to(out_dtype)
-                norms.append(delta.detach().float().norm(dim=-1).mean())
+            prior = _slice_slot_prior(self.slot_attn_logits[slot_i], k_slots)
+            ctx = _cross_attend_rich_slots(q_base, k_s, v_s, eff_scores, prior, self.score_scale)
+            raw = self.layer_projs[name](ctx.to(self.layer_projs[name].weight.dtype))
+            delta = (raw.float() * eff_g).to(out_dtype)
+            norms.append(delta.detach().float().norm(dim=-1).mean())
             control_deltas[layer_idx] = delta
 
         if norms:
@@ -712,12 +688,15 @@ def _discover_optional_kv_editor(
     if explicit is not None:
         return explicit.to(device).requires_grad_(False).eval()
     inline = saved.get("kv_editor")
-    sidecar = directory / KV_EDITOR_FILENAME
     mod: PositionMemoryKVEditor | None = None
     if isinstance(inline, Mapping) and "state_dict" in inline:
         mod = PositionMemoryKVEditor.from_payload(inline, device=device)
-    elif sidecar.is_file():
-        mod = PositionMemoryKVEditor.load(sidecar, device=device)
+    else:
+        for fname in KV_EDITOR_FILENAMES:
+            sidecar = directory / fname
+            if sidecar.is_file():
+                mod = PositionMemoryKVEditor.load(sidecar, device=device)
+                break
     if mod is not None:
         mod = mod.to(device).requires_grad_(False).eval()
     return mod
@@ -733,12 +712,15 @@ def _discover_optional_control_projector(
     if explicit is not None:
         return explicit.to(device).requires_grad_(False).eval()
     inline = saved.get("control_projector")
-    sidecar = directory / CONTROL_PROJECTOR_FILENAME
     mod: PositionMemoryControlProjector | None = None
     if isinstance(inline, Mapping) and "state_dict" in inline:
         mod = PositionMemoryControlProjector.from_payload(inline, device=device)
-    elif sidecar.is_file():
-        mod = PositionMemoryControlProjector.load(sidecar, device=device)
+    else:
+        for fname in CONTROL_PROJECTOR_FILENAMES:
+            sidecar = directory / fname
+            if sidecar.is_file():
+                mod = PositionMemoryControlProjector.load(sidecar, device=device)
+                break
     if mod is not None:
         mod = mod.to(device).requires_grad_(False).eval()
     return mod
@@ -848,6 +830,12 @@ _ACTIVE_PM_SCOPE: contextvars.ContextVar[str | tuple[str, ...] | None] = context
 _ACTIVE_PM_DELTAS: contextvars.ContextVar[tuple[LatticePositionKB | SparseLatticeDelta, ...]] = contextvars.ContextVar(
     "natlang_position_memory_active_deltas", default=()
 )
+_ACTIVE_SPARSE_LEAVES: contextvars.ContextVar[list[tuple[int, torch.Tensor, torch.Tensor]] | None] = (
+    contextvars.ContextVar("natlang_position_memory_sparse_leaves", default=None)
+)
+_ACTIVE_SWAP_MEMORY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "natlang_position_memory_swap_memory", default=False
+)
 
 
 def _coerce_lattice_overlay(
@@ -912,11 +900,6 @@ class PositionMemoryRuntime:
         kv_editor: PositionMemoryKVEditor | None = None,
         control_projector: PositionMemoryControlProjector | None = None,
         loaded_scopes: Sequence[str] | None = None,
-        bank_keys: torch.Tensor | None = None,
-        bank_values: torch.Tensor | None = None,
-        bank_usefulness: torch.Tensor | None = None,
-        has_usefulness: bool = False,
-        bank_scope_ids: torch.Tensor | None = None,
         scope_to_id: dict[str, int] | None = None,
         lattice_kb: LatticePositionKB | LayeredLatticePositionKB | None = None,
         lattice_kb_path: Path | None = None,
@@ -934,11 +917,6 @@ class PositionMemoryRuntime:
         self.scope_to_id: dict[str, int] = dict(scope_to_id) if scope_to_id is not None else {
             s: i for i, s in enumerate(self.loaded_scopes)
         }
-        self._bank_keys = bank_keys
-        self._bank_values = bank_values
-        self._bank_usefulness = bank_usefulness
-        self._has_usefulness = bool(has_usefulness)
-        self._bank_scope_ids = bank_scope_ids
         self.top_k = int(top_k)
         self.threshold = float(threshold)
         self.kb_records = int(kb_records)
@@ -948,13 +926,19 @@ class PositionMemoryRuntime:
         self.memory_token_reader = memory_token_reader
         self.kv_editor: PositionMemoryKVEditor | None = kv_editor
         self.control_projector: PositionMemoryControlProjector | None = control_projector
-        if self.memory_token_reader is not None and self.embedding_rms is not None:
-            # Preserve an explicit trained target_embed_rms (e.g. post-final_norm h_final RMS ~1.0);
-            # only bind backbone embedding RMS when the reader's target_embed_rms is unset (< 0).
-            if float(self.memory_token_reader.target_embed_rms.item()) < 0.0:
+        self._mtr_uses_saved_rms: bool = False
+        if self.memory_token_reader is not None:
+            saved_mtr_rms = float(self.memory_token_reader.target_embed_rms.item())
+            if self.embedding_rms is not None and saved_mtr_rms < 0.0:
+                # Preserve an explicit trained target_embed_rms (e.g. post-final_norm h_final RMS ~1.0);
+                # only bind backbone embedding RMS when the reader's target_embed_rms is unset (< 0).
                 self.memory_token_reader.set_target_embed_rms(target_rms=self.embedding_rms)
+                self._mtr_uses_saved_rms = True
+            else:
+                self._mtr_uses_saved_rms = saved_mtr_rms >= 0.0
         self._lock = threading.Lock()
         self._total_hits = 0
+        self._device_hits_acc: torch.Tensor | None = None
         self._total_tokens = 0
         self._total_queries = 0
         self._total_memory_token_reads = 0
@@ -973,21 +957,13 @@ class PositionMemoryRuntime:
     def key_dim(self) -> int:
         if self.lattice_kb is not None:
             return int(self.lattice_kb.config.key_dim)
-        if self._bank_keys is not None:
-            return int(self._bank_keys.shape[1])
-        if self.kb is not None:
-            return int(self.kb.key_dim)
         return int(self.reader.address.weight.shape[0])
 
     @property
     def value_dim(self) -> int:
         if self.lattice_kb is not None:
             return int(self.lattice_kb.config.value_dim)
-        if self._bank_values is not None:
-            return int(self._bank_values.shape[1])
-        if self.kb is not None:
-            return int(self.kb.value_dim)
-        raise ValueError("Cannot infer value_dim without an active lattice_kb or SQLiteKB")
+        raise ValueError("Cannot infer value_dim without an active lattice_kb")
 
     @staticmethod
     def _overlay_fingerprint(overlay: LatticePositionKB | SparseLatticeDelta) -> str:
@@ -1152,6 +1128,25 @@ class PositionMemoryRuntime:
                 _ACTIVE_PM_DELTAS.reset(delta_token)
             _ACTIVE_PM_SCOPE.reset(scope_token)
 
+    @contextmanager
+    def collect_sparse_leaves(self):
+        """Collect working-set sparse lattice leaves ``(lvl, uniq_idx, v_leaf)`` during Seesaw training."""
+        leaves: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        tok = _ACTIVE_SPARSE_LEAVES.set(leaves)
+        try:
+            yield leaves
+        finally:
+            _ACTIVE_SPARSE_LEAVES.reset(tok)
+
+    @contextmanager
+    def fact_swapped(self, enabled: bool = True):
+        """Temporarily permute retrieved memory slots/values across positions for counterfactual fact-swap gating."""
+        tok = _ACTIVE_SWAP_MEMORY.set(bool(enabled))
+        try:
+            yield
+        finally:
+            _ACTIVE_SWAP_MEMORY.reset(tok)
+
     @classmethod
     def from_dir(
         cls,
@@ -1173,25 +1168,30 @@ class PositionMemoryRuntime:
         lattice_kb_path: str | Path | None = None,
         lattice_config: LatticeConfig | None = None,
     ) -> "PositionMemoryRuntime":
-        """Load an exported `train_position_memory.py` directory (or `position-memory.pt`) onto `shared_model`.
+        """Load an exported position-memory directory (or `position-memory.pt`) onto `shared_model`.
 
-        Differentiable Lattice Memory is **ON by default** (``lattice_backend=True``) with SQLite
-        preserved as the lossless source-of-truth log (D2):
-        - If a precompiled lattice artifact exists and is fresh relative to any sibling live SQLite KB,
-          loads it safely (``weights_only=True``).
-        - If no lattice artifact exists yet or the on-disk artifact is stale relative to SQLite (N6),
-          automatically compiles/refreshes the lattice index from the live SQLite KB.
+        ``LatticePositionKB`` is the sole live serving backend; SQLite is supported strictly as an
+        optional source-of-truth ingest format (auto-compiled & written through via ``ingest_sqlite_kb``):
+        - If a precompiled lattice artifact (`lattice_kb.pt` / `lattice-kb.pt`) exists and is fresh
+          relative to any sibling live SQLite KB, loads it safely (``weights_only=True``).
+        - If no lattice artifact exists yet or the on-disk artifact is stale/corrupt relative to
+          SQLite, automatically compiles/refreshes the lattice index from the live SQLite KB.
         - If neither artifact nor SQLite KB exists, initializes cleanly with an empty ``0 -> 0``
           abstaining lattice state.
-        Pass ``lattice_backend=False`` explicitly to opt out to the legacy SQLite resident bank.
         """
+        del index, resident_max_bytes
+        if lattice_backend is False:
+            raise ValueError(
+                "Legacy SQLite resident-bank serving (lattice_backend=False) has been removed; "
+                "PositionMemoryRuntime serves exclusively through LatticePositionKB "
+                "(SQLite files are auto-ingested into LatticePositionKB via ingest_sqlite_kb)."
+            )
+
         _ensure_hindsight_kb_importable()
-        from hindsight_kb.kb.sqlite import SQLiteKB
         from hindsight_kb.models.position_reader import (
             PositionReader,
             _ffn_lora_kwargs_from_saved,
             _verifier_kwargs_from_saved,
-            resident_lookup,
         )
         from ..common.hashing import canonical_json_sha256_hex
 
@@ -1237,110 +1237,54 @@ class PositionMemoryRuntime:
         if value_dim is None:
             raise ValueError(f"Could not infer value_dim from {ckpt_path} reader state_dict")
 
-        # Differentiable Lattice Memory is ON by default (lattice_backend=True).
-        # Pass lattice_backend=False explicitly to use the legacy SQLite resident bank.
-        use_lattice = (lattice_backend is not False) or (lattice_kb_path is not None)
-        found_lattice_path: Path | None = None
-        if use_lattice:
-            if lattice_kb_path is not None:
-                found_lattice_path = Path(lattice_kb_path).resolve(strict=True)
-            else:
-                found_lattice_path = discover_lattice_artifact(directory, saved_meta=saved)
+        if lattice_kb_path is not None:
+            found_lattice_path: Path | None = Path(lattice_kb_path).resolve(strict=True)
+        else:
+            found_lattice_path = discover_lattice_artifact(directory, saved_meta=saved)
 
-        if use_lattice:
-            geometry, raw_layer_types = _decoder_geometry_from_shared_model(
-                shared_model, key_dim=key_dim, value_dim=value_dim
-            )
-            reader = PositionReader(
-                geometry,
-                raw_layer_types,
-                query_layer=int(saved["query_layer"]),
-                sliding=bool(saved.get("sliding", False)),
-                pre_address_norm=bool(saved.get("pre_address_norm", False)),
-                **_verifier_kwargs_from_saved(saved),
-                **_ffn_lora_kwargs_from_saved(saved),
-                **_fwem_kwargs_from_saved(saved),
-            )
-            reader.load_state_dict(reader_sd, strict=True)
-            embed_weight = getattr(shared_model.port, "embedding_weight", None)
-            target_device = torch.device(device) if device is not None else embed_weight.device
-            reader = reader.to(target_device).requires_grad_(False).eval()
-            embed_rms = compute_embedding_rms_norm(embed_weight) if embed_weight is not None else None
+        geometry, raw_layer_types = _decoder_geometry_from_shared_model(
+            shared_model, key_dim=key_dim, value_dim=value_dim
+        )
+        reader = PositionReader(
+            geometry,
+            raw_layer_types,
+            query_layer=int(saved["query_layer"]),
+            sliding=bool(saved.get("sliding", False)),
+            pre_address_norm=bool(saved.get("pre_address_norm", False)),
+            **_verifier_kwargs_from_saved(saved),
+            **_ffn_lora_kwargs_from_saved(saved),
+            **_fwem_kwargs_from_saved(saved),
+        )
+        reader.load_state_dict(reader_sd, strict=True)
+        embed_weight = getattr(shared_model.port, "embedding_weight", None)
+        target_device = torch.device(device) if device is not None else embed_weight.device
+        reader = reader.to(target_device).requires_grad_(False).eval()
+        embed_rms = compute_embedding_rms_norm(embed_weight) if embed_weight is not None else None
 
-            # Locate any sibling live SQLite KB (D2 lossless source-of-truth log).
-            sibling_sqlite_path: Path | None = None
-            kb_name = saved.get("kb") or "kb.sqlite"
-            cand_primary = (directory / kb_name).resolve()
-            if cand_primary.is_file():
-                sibling_sqlite_path = cand_primary
-            else:
-                for cand_name in ("knowledge-best.sqlite", "kb.sqlite"):
-                    cand = directory / cand_name
-                    if cand.is_file():
-                        sibling_sqlite_path = cand.resolve()
-                        break
+        # Locate any sibling live SQLite KB (optional lossless source-of-truth ingest log).
+        sibling_sqlite_path: Path | None = None
+        kb_name = saved.get("kb") or "kb.sqlite"
+        cand_primary = (directory / kb_name).resolve()
+        if cand_primary.is_file():
+            sibling_sqlite_path = cand_primary
+        else:
+            for cand_name in ("knowledge-best.sqlite", "kb.sqlite"):
+                cand = directory / cand_name
+                if cand.is_file():
+                    sibling_sqlite_path = cand.resolve()
+                    break
 
-            eff_top_k = int(saved.get("top_k", 4)) if top_k is None else int(top_k)
-            eff_threshold = float(saved.get("threshold", 0.0)) if threshold is None else float(threshold)
-            eff_lattice_cfg = lattice_config
+        eff_top_k = int(saved.get("top_k", 4)) if top_k is None else int(top_k)
+        eff_threshold = float(saved.get("threshold", 0.0)) if threshold is None else float(threshold)
+        eff_lattice_cfg = lattice_config
 
-            if found_lattice_path is not None:
-                eff_kb_path = found_lattice_path
-                try:
-                    lkb = LatticePositionKB.load(found_lattice_path, device=target_device)
-                except Exception:
-                    if sibling_sqlite_path is None:
-                        raise
-                    _validate_sqlite_database_identity(saved, sibling_sqlite_path)
-                    lkb = ingest_sqlite_kb(
-                        sibling_sqlite_path,
-                        key_dim=key_dim,
-                        value_dim=value_dim,
-                        scopes=scope,
-                        config=eff_lattice_cfg,
-                        device=target_device,
-                    )
-                    written = _write_through_lattice_artifact(lkb, found_lattice_path)
-                    lkb.metadata["rebuilt_from_corrupt_artifact"] = True
-                    eff_kb_path = written or sibling_sqlite_path
-                else:
-                    if sibling_sqlite_path is not None:
-                        _validate_sqlite_database_identity(saved, sibling_sqlite_path)
-                        stale, stale_reason = is_lattice_stale_for_sqlite(
-                            lkb, sibling_sqlite_path, scopes=scope
-                        )
-                        if stale:
-                            # Reject stale artifact, rebuild from live SQLite KB, and write through (N6/Item 9a).
-                            lkb = ingest_sqlite_kb(
-                                sibling_sqlite_path,
-                                key_dim=key_dim,
-                                value_dim=value_dim,
-                                scopes=scope,
-                                config=eff_lattice_cfg,
-                                device=target_device,
-                            )
-                            written = _write_through_lattice_artifact(lkb, found_lattice_path)
-                            lkb.metadata["rebuilt_from_stale_artifact"] = True
-                            lkb.metadata["stale_reason"] = stale_reason
-                            eff_kb_path = written or sibling_sqlite_path
-                    else:
-                        saved_db_id = saved.get("database_id")
-                        saved_gen = saved.get("generation")
-                        art_db_id = lkb.metadata.get("database_id")
-                        art_gen = lkb.metadata.get("generation")
-                        if (
-                            saved_db_id is not None
-                            and saved_gen is not None
-                            and art_db_id is not None
-                            and art_gen is not None
-                            and (art_db_id, art_gen) != (saved_db_id, saved_gen)
-                        ):
-                            raise ValueError(
-                                f"Stale lattice artifact mismatch: checkpoint expects {(saved_db_id, saved_gen)!r}, "
-                                f"got {(art_db_id, art_gen)!r}"
-                            )
-            elif sibling_sqlite_path is not None:
-                # Auto-compile from the live SQLite source-of-truth log and write through atomically (D2/Item 9a).
+        if found_lattice_path is not None:
+            eff_kb_path = found_lattice_path
+            try:
+                lkb = LatticePositionKB.load(found_lattice_path, device=target_device)
+            except Exception:
+                if sibling_sqlite_path is None:
+                    raise
                 _validate_sqlite_database_identity(saved, sibling_sqlite_path)
                 lkb = ingest_sqlite_kb(
                     sibling_sqlite_path,
@@ -1350,423 +1294,175 @@ class PositionMemoryRuntime:
                     config=eff_lattice_cfg,
                     device=target_device,
                 )
-                target_artifact = directory / LATTICE_KB_FILENAMES[0]
-                written = _write_through_lattice_artifact(lkb, target_artifact)
+                written = _write_through_lattice_artifact(lkb, found_lattice_path)
+                lkb.metadata["rebuilt_from_corrupt_artifact"] = True
                 eff_kb_path = written or sibling_sqlite_path
             else:
-                explicit_store = (
-                    saved.get("kb") or saved.get("lattice_kb") or saved.get("lattice_memory")
-                )
-                if explicit_store:
-                    raise FileNotFoundError(
-                        f"Position memory KB file not found at {directory / str(explicit_store)} "
-                        f"(checkpoint explicitly references {explicit_store!r})"
+                if sibling_sqlite_path is not None:
+                    _validate_sqlite_database_identity(saved, sibling_sqlite_path)
+                    stale, stale_reason = is_lattice_stale_for_sqlite(
+                        lkb, sibling_sqlite_path, scopes=scope
                     )
-                # Clean empty 0 -> 0 abstaining lattice state when checkpoint names no store.
-                empty_cfg = eff_lattice_cfg or LatticeConfig(key_dim=key_dim, value_dim=value_dim)
-                empty_scopes = _normalize_scope_filter(scope) or ("default",)
-                lkb = LatticePositionKB(empty_cfg, scopes=empty_scopes, device=target_device)
-                eff_kb_path = directory / LATTICE_KB_FILENAMES[0]
-
-            lkb = lkb.to(target_device).requires_grad_(False).eval()
-            if lkb.config.key_dim != key_dim or lkb.config.value_dim != value_dim:
-                raise ValueError(
-                    f"Lattice KB dims ({lkb.config.key_dim}, {lkb.config.value_dim}) "
-                    f"do not match PositionReader dims ({key_dim}, {value_dim})"
-                )
-
-            req_scopes = _normalize_scope_filter(scope)
-            if req_scopes is None:
-                selected_scopes = tuple(lkb.scopes)
-                chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else "*"
-            else:
-                selected_scopes = tuple(req_scopes)
-                chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else ",".join(selected_scopes)
-
-            mtr = memory_token_reader
-            if mtr is None:
-                inline_mtr = saved.get("memory_token_reader")
-                sidecar_mtr = directory / MEMORY_TOKEN_READER_FILENAME
-                if isinstance(inline_mtr, dict) and "state_dict" in inline_mtr:
-                    mtr = load_memory_token_reader(inline_mtr, device=target_device)
-                elif sidecar_mtr.is_file():
-                    mtr = load_memory_token_reader(sidecar_mtr, device=target_device)
-            if mtr is not None:
-                mtr = mtr.to(target_device).requires_grad_(False).eval()
-                if embed_rms is not None and float(mtr.target_embed_rms.item()) < 0.0:
-                    mtr.set_target_embed_rms(target_rms=embed_rms)
-
-            resolved_kv_editor = _discover_optional_kv_editor(
-                saved, directory, explicit=kv_editor, device=target_device
-            )
-            resolved_control_proj = _discover_optional_control_projector(
-                saved, directory, explicit=control_projector, device=target_device
-            )
-
-            cache_identity_fields: dict[str, Any] = {
-                "backend": "lattice",
-                "checkpoint_path": str(ckpt_path),
-                "lattice_kb_path": str(eff_kb_path),
-                "lattice_router_fingerprint": lkb.router_fingerprint(),
-                "lattice_kb_generation": lkb.kb_generation_token(),
-                "source_sqlite_fingerprint": lkb.metadata.get("source_sqlite_fingerprint"),
-                "scope": chosen_scope,
-                "loaded_scopes": list(selected_scopes),
-                "top_k": eff_top_k,
-                "threshold": eff_threshold,
-                "ffn_lora_rank": int(getattr(reader, "ffn_lora_rank", 0)),
-                "embed_rms_target": getattr(reader, "embed_rms_target", None),
-            }
-            if mtr is not None:
-                cache_identity_fields["memory_token_reader_active"] = True
-            if resolved_kv_editor is not None:
-                cache_identity_fields["kv_editor_fingerprint"] = resolved_kv_editor.fingerprint()
-            if resolved_control_proj is not None:
-                cache_identity_fields["control_projector_fingerprint"] = resolved_control_proj.fingerprint()
-            cache_identity = canonical_json_sha256_hex(cache_identity_fields)
-
-            runtime = cls(
-                reader=reader,
-                kb=None,
-                lookup_fn=None,
-                directory=directory,
-                checkpoint_path=ckpt_path,
-                kb_path=eff_kb_path,
-                scope=chosen_scope,
-                top_k=eff_top_k,
-                threshold=eff_threshold,
-                kb_records=int(lkb.num_records),
-                decoder_identity=saved_identity,
-                cache_identity=cache_identity,
-                embedding_rms=embed_rms,
-                memory_token_reader=mtr,
-                kv_editor=resolved_kv_editor,
-                control_projector=resolved_control_proj,
-                loaded_scopes=selected_scopes,
-                scope_to_id=dict(lkb.scope_to_id),
-                lattice_kb=lkb,
-                lattice_kb_path=eff_kb_path,
-            )
-            runtime._lookup_fn = runtime._lattice_lookup
-            return runtime
-
-        kb_name = saved.get("kb") or "kb.sqlite"
-        kb_path = (directory / kb_name).resolve()
-        if not kb_path.is_file():
-            for cand_name in ("knowledge-best.sqlite", "kb.sqlite"):
-                cand = directory / cand_name
-                if cand.is_file():
-                    kb_path = cand.resolve()
-                    break
-            else:
-                raise FileNotFoundError(
-                    f"Position memory KB SQLite file not found at {kb_path} "
-                    f"(or {directory / 'knowledge-best.sqlite'} / {directory / 'kb.sqlite'})"
-                )
-
-        index_mode = index or str(saved.get("index") or "exact")
-        kb = SQLiteKB(kb_path, key_dim, value_dim, index=index_mode, readonly=True)
-        try:
-            saved_db_id = saved.get("database_id")
-            saved_gen = saved.get("generation")
-            if saved_db_id is not None and saved_gen is not None:
-                if (kb.database_id, kb.generation) != (saved_db_id, saved_gen):
-                    raise ValueError(
-                        f"Position memory KB mismatch: checkpoint expects {(saved_db_id, saved_gen)!r}, "
-                        f"got {(kb.database_id, kb.generation)!r}"
-                    )
-            scopes = kb.scopes()
-            if not scopes:
-                raise ValueError(f"Position memory KB {kb_path} contains zero scopes")
-            req_scopes = _normalize_scope_filter(scope)
-            if req_scopes is None:
-                selected_scopes = tuple(scopes)
-                chosen_scope = scopes[0] if len(scopes) == 1 else "*"
-            else:
-                missing = [s for s in req_scopes if s not in scopes]
-                if missing:
-                    raise ValueError(
-                        f"Requested position-memory scope {missing!r} not in KB scopes {scopes}"
-                    )
-                selected_scopes = tuple(req_scopes)
-                chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else ",".join(selected_scopes)
-
-            placeholders = ",".join("?" for _ in selected_scopes)
-            kb_records = int(
-                kb.conn.execute(
-                    f"SELECT count(*) FROM records WHERE scope IN ({placeholders})",
-                    selected_scopes,
-                ).fetchone()[0]
-            )
-            if 4 * kb_records * (key_dim + value_dim) > int(resident_max_bytes):
-                raise ValueError("Resident Position-Memory KB exceeds memory budget")
-
-            eff_top_k = int(saved["top_k"]) if top_k is None else int(top_k)
-            if threshold is not None:
-                eff_threshold = float(threshold)
-            else:
-                meta_threshold = None
-                try:
-                    from hindsight_kb.recipe.position_memory import read_calibrated_threshold
-                    for cand_scope in (chosen_scope, *selected_scopes):
-                        meta_threshold, _ = read_calibrated_threshold(kb, scope=cand_scope)
-                        if meta_threshold is not None:
-                            break
-                except Exception:
-                    meta_threshold = None
-                eff_threshold = (
-                    float(meta_threshold)
-                    if meta_threshold is not None
-                    else float(saved["threshold"])
-                )
-
-            geometry, raw_layer_types = _decoder_geometry_from_shared_model(
-                shared_model, key_dim=key_dim, value_dim=value_dim
-            )
-            reader = PositionReader(
-                geometry,
-                raw_layer_types,
-                query_layer=int(saved["query_layer"]),
-                sliding=bool(saved.get("sliding", False)),
-                pre_address_norm=bool(saved.get("pre_address_norm", False)),
-                **_verifier_kwargs_from_saved(saved),
-                **_ffn_lora_kwargs_from_saved(saved),
-                **_fwem_kwargs_from_saved(saved),
-            )
-            reader.load_state_dict(reader_sd, strict=True)
-            embed_weight = getattr(shared_model.port, "embedding_weight", None)
-            target_device = (
-                torch.device(device)
-                if device is not None
-                else embed_weight.device
-            )
-            reader = reader.to(target_device).requires_grad_(False).eval()
-            embed_rms = (
-                compute_embedding_rms_norm(embed_weight)
-                if embed_weight is not None
-                else None
-            )
-
-            # Load ALL selected scopes into ONE resident bank with per-record scope IDs so
-            # multi-scope KBs never silently drop scopes[1:] and per-request filtering is O(1).
-            scope_to_id = {s: i for i, s in enumerate(selected_scopes)}
-            keys_cpu = torch.empty(kb_records, key_dim, dtype=torch.float32)
-            vals_cpu = torch.empty(kb_records, value_dim, dtype=torch.float32)
-            use_cpu = torch.ones(kb_records, dtype=torch.float32)
-            scope_ids_cpu = torch.empty(kb_records, dtype=torch.int32)
-            has_usefulness = False
-            with kb.read_snapshot():
-                offset = 0
-                for sc_name in selected_scopes:
-                    sc_idx = scope_to_id[sc_name]
-                    for records in kb.iter_records(scope=sc_name):
-                        if not records:
-                            continue
-                        end = offset + len(records)
-                        keys_cpu[offset:end] = F.normalize(
-                            torch.stack([r.key for r in records]).float(), dim=-1
+                    if stale:
+                        lkb = ingest_sqlite_kb(
+                            sibling_sqlite_path,
+                            key_dim=key_dim,
+                            value_dim=value_dim,
+                            scopes=scope,
+                            config=eff_lattice_cfg,
+                            device=target_device,
                         )
-                        vals_cpu[offset:end] = torch.stack([r.value for r in records]).float()
-                        scope_ids_cpu[offset:end] = sc_idx
-                        u_vals = []
-                        for r in records:
-                            raw_u = r.metadata.get("slot_usefulness") if r.metadata else None
-                            if raw_u is not None:
-                                has_usefulness = True
-                                u_vals.append(float(raw_u))
-                            else:
-                                u_vals.append(1.0)
-                        use_cpu[offset:end] = torch.tensor(u_vals, dtype=torch.float32)
-                        offset = end
-                if offset < kb_records:
-                    keys_cpu = keys_cpu[:offset]
-                    vals_cpu = vals_cpu[:offset]
-                    use_cpu = use_cpu[:offset]
-                    scope_ids_cpu = scope_ids_cpu[:offset]
-                    kb_records = offset
-
-            # Opt-in/auto-enabled FWEM sparse memory-token reader when weights exist in the
-            # checkpoint directory (100% backward-compatible with posmem-v5 when absent).
-            mtr = memory_token_reader
-            if mtr is None:
-                inline_mtr = saved.get("memory_token_reader")
-                sidecar_mtr = directory / MEMORY_TOKEN_READER_FILENAME
-                if isinstance(inline_mtr, dict) and "state_dict" in inline_mtr:
-                    mtr = load_memory_token_reader(inline_mtr, device=target_device)
-                elif sidecar_mtr.is_file():
-                    mtr = load_memory_token_reader(sidecar_mtr, device=target_device)
-            if mtr is not None:
-                mtr = mtr.to(target_device).requires_grad_(False).eval()
-                if embed_rms is not None and float(mtr.target_embed_rms.item()) < 0.0:
-                    mtr.set_target_embed_rms(target_rms=embed_rms)
-
-            resolved_kv_editor = _discover_optional_kv_editor(
-                saved, directory, explicit=kv_editor, device=target_device
+                        written = _write_through_lattice_artifact(lkb, found_lattice_path)
+                        lkb.metadata["rebuilt_from_stale_artifact"] = True
+                        lkb.metadata["stale_reason"] = stale_reason
+                        eff_kb_path = written or sibling_sqlite_path
+                else:
+                    saved_db_id = saved.get("database_id")
+                    saved_gen = saved.get("generation")
+                    art_db_id = lkb.metadata.get("database_id")
+                    art_gen = lkb.metadata.get("generation")
+                    if (
+                        saved_db_id is not None
+                        and saved_gen is not None
+                        and art_db_id is not None
+                        and art_gen is not None
+                        and (art_db_id, art_gen) != (saved_db_id, saved_gen)
+                    ):
+                        raise ValueError(
+                            f"Stale lattice artifact mismatch: checkpoint expects {(saved_db_id, saved_gen)!r}, "
+                            f"got {(art_db_id, art_gen)!r}"
+                        )
+        elif sibling_sqlite_path is not None:
+            _validate_sqlite_database_identity(saved, sibling_sqlite_path)
+            lkb = ingest_sqlite_kb(
+                sibling_sqlite_path,
+                key_dim=key_dim,
+                value_dim=value_dim,
+                scopes=scope,
+                config=eff_lattice_cfg,
+                device=target_device,
             )
-            resolved_control_proj = _discover_optional_control_projector(
-                saved, directory, explicit=control_projector, device=target_device
+            target_artifact = directory / LATTICE_KB_FILENAMES[0]
+            written = _write_through_lattice_artifact(lkb, target_artifact)
+            eff_kb_path = written or sibling_sqlite_path
+        else:
+            explicit_store = (
+                saved.get("kb") or saved.get("lattice_kb") or saved.get("lattice_memory")
+            )
+            if explicit_store:
+                raise FileNotFoundError(
+                    f"Position memory KB file not found at {directory / str(explicit_store)} "
+                    f"(checkpoint explicitly references {explicit_store!r})"
+                )
+            empty_cfg = eff_lattice_cfg or LatticeConfig(key_dim=key_dim, value_dim=value_dim)
+            empty_scopes = _normalize_scope_filter(scope) or ("default",)
+            lkb = LatticePositionKB(empty_cfg, scopes=empty_scopes, device=target_device)
+            eff_kb_path = directory / LATTICE_KB_FILENAMES[0]
+
+        lkb = lkb.to(target_device).requires_grad_(False).eval()
+        if lkb.config.key_dim != key_dim or lkb.config.value_dim != value_dim:
+            raise ValueError(
+                f"Lattice KB dims ({lkb.config.key_dim}, {lkb.config.value_dim}) "
+                f"do not match PositionReader dims ({key_dim}, {value_dim})"
             )
 
-            cache_identity_fields: dict[str, Any] = {
-                "checkpoint_path": str(ckpt_path),
-                "database_id": kb.database_id,
-                "generation": kb.generation,
-                "scope": chosen_scope,
-                "loaded_scopes": list(selected_scopes),
-                "top_k": eff_top_k,
-                "threshold": eff_threshold,
-                "ffn_lora_rank": int(getattr(reader, "ffn_lora_rank", 0)),
-                "embed_rms_target": getattr(reader, "embed_rms_target", None),
-            }
-            if mtr is not None:
-                cache_identity_fields["memory_token_reader_active"] = True
-            if resolved_kv_editor is not None:
-                cache_identity_fields["kv_editor_fingerprint"] = resolved_kv_editor.fingerprint()
-            if resolved_control_proj is not None:
-                cache_identity_fields["control_projector_fingerprint"] = resolved_control_proj.fingerprint()
-            cache_identity = canonical_json_sha256_hex(cache_identity_fields)
+        req_scopes = _normalize_scope_filter(scope)
+        if req_scopes is None:
+            selected_scopes = tuple(lkb.scopes)
+            chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else "*"
+        else:
+            selected_scopes = tuple(req_scopes)
+            chosen_scope = selected_scopes[0] if len(selected_scopes) == 1 else ",".join(selected_scopes)
 
-            runtime = cls(
-                reader=reader,
-                kb=kb,
-                lookup_fn=None,
-                directory=directory,
-                checkpoint_path=ckpt_path,
-                kb_path=kb_path,
-                scope=chosen_scope,
-                top_k=eff_top_k,
-                threshold=eff_threshold,
-                kb_records=kb_records,
-                decoder_identity=saved_identity,
-                cache_identity=cache_identity,
-                embedding_rms=embed_rms,
-                memory_token_reader=mtr,
-                kv_editor=resolved_kv_editor,
-                control_projector=resolved_control_proj,
-                loaded_scopes=selected_scopes,
-                bank_keys=keys_cpu.to(target_device).contiguous(),
-                bank_values=vals_cpu.to(target_device).contiguous(),
-                bank_usefulness=use_cpu.to(target_device).contiguous(),
-                has_usefulness=has_usefulness,
-                bank_scope_ids=scope_ids_cpu.to(target_device).contiguous(),
-                scope_to_id=scope_to_id,
-            )
-            runtime._lookup_fn = runtime._resident_bank_lookup
-            return runtime
-        except BaseException:
-            kb.close()
-            raise
+        mtr = memory_token_reader
+        if mtr is None:
+            inline_mtr = saved.get("memory_token_reader")
+            sidecar_mtr = directory / MEMORY_TOKEN_READER_FILENAME
+            if isinstance(inline_mtr, dict) and "state_dict" in inline_mtr:
+                mtr = load_memory_token_reader(inline_mtr, device=target_device)
+            elif sidecar_mtr.is_file():
+                mtr = load_memory_token_reader(sidecar_mtr, device=target_device)
+        if mtr is not None:
+            mtr = mtr.to(target_device).requires_grad_(False).eval()
+            if embed_rms is not None and float(mtr.target_embed_rms.item()) < 0.0:
+                mtr.set_target_embed_rms(target_rms=embed_rms)
+
+        resolved_kv_editor = _discover_optional_kv_editor(
+            saved, directory, explicit=kv_editor, device=target_device
+        )
+        resolved_control_proj = _discover_optional_control_projector(
+            saved, directory, explicit=control_projector, device=target_device
+        )
+
+        cache_identity_fields: dict[str, Any] = {
+            "backend": "lattice",
+            "checkpoint_path": str(ckpt_path),
+            "lattice_kb_path": str(eff_kb_path),
+            "lattice_router_fingerprint": lkb.router_fingerprint(),
+            "lattice_kb_generation": lkb.kb_generation_token(),
+            "source_sqlite_fingerprint": lkb.metadata.get("source_sqlite_fingerprint"),
+            "scope": chosen_scope,
+            "loaded_scopes": list(selected_scopes),
+            "top_k": eff_top_k,
+            "threshold": eff_threshold,
+            "ffn_lora_rank": int(getattr(reader, "ffn_lora_rank", 0)),
+            "embed_rms_target": getattr(reader, "embed_rms_target", None),
+        }
+        if mtr is not None:
+            cache_identity_fields["memory_token_reader_active"] = True
+        if resolved_kv_editor is not None:
+            cache_identity_fields["kv_editor_fingerprint"] = resolved_kv_editor.fingerprint()
+        if resolved_control_proj is not None:
+            cache_identity_fields["control_projector_fingerprint"] = resolved_control_proj.fingerprint()
+        cache_identity = canonical_json_sha256_hex(cache_identity_fields)
+
+        runtime = cls(
+            reader=reader,
+            kb=None,
+            lookup_fn=None,
+            directory=directory,
+            checkpoint_path=ckpt_path,
+            kb_path=eff_kb_path,
+            scope=chosen_scope,
+            top_k=eff_top_k,
+            threshold=eff_threshold,
+            kb_records=int(lkb.num_records),
+            decoder_identity=saved_identity,
+            cache_identity=cache_identity,
+            embedding_rms=embed_rms,
+            memory_token_reader=mtr,
+            kv_editor=resolved_kv_editor,
+            control_projector=resolved_control_proj,
+            loaded_scopes=selected_scopes,
+            scope_to_id=dict(lkb.scope_to_id),
+            lattice_kb=lkb,
+            lattice_kb_path=eff_kb_path,
+        )
+        runtime._lookup_fn = runtime._lattice_lookup
+        return runtime
+
+    from_directory = from_dir
+
+    def _flush_device_hits_locked(self) -> None:
+        if self._device_hits_acc is not None:
+            self._total_hits += int(self._device_hits_acc.item())
+            self._device_hits_acc = None
 
     def _record_hits(self, hit_mask: torch.Tensor) -> None:
         mask_bool = hit_mask.detach().bool()
         self._last_hit_mask_local.mask = mask_bool
         n_tokens = int(mask_bool.numel())
-        n_hits = int(mask_bool.sum().item())
+        hit_sum = mask_bool.sum(dtype=torch.int64)
         with self._lock:
-            self._total_hits += n_hits
+            if self._device_hits_acc is None:
+                self._device_hits_acc = hit_sum
+            elif self._device_hits_acc.device == hit_sum.device:
+                self._device_hits_acc = self._device_hits_acc + hit_sum
+            else:
+                self._flush_device_hits_locked()
+                self._device_hits_acc = hit_sum
             self._total_tokens += n_tokens
             self._total_queries += 1
-
-    def _resident_bank_lookup(
-        self,
-        query: torch.Tensor,
-        *,
-        hidden: torch.Tensor | None = None,
-        reader=None,
-        scope: str | Sequence[str] | None = None,
-    ) -> torch.Tensor:
-        """Exact resident top-k cosine search + optional MatchVerifier gating with multi-scope filtering."""
-        _ensure_hindsight_kb_importable()
-        from hindsight_kb.models.position_reader import _mix_scores, _mix_verified_scores
-
-        flat_q = query.reshape(-1, query.shape[-1])
-        flat_h = hidden.reshape(-1, hidden.shape[-1]) if hidden is not None else None
-        n_tokens = int(flat_q.shape[0])
-        val_dim = int(self._bank_values.shape[1]) if self._bank_values is not None else int(self.kb.value_dim)
-
-        keys = self._bank_keys
-        vals = self._bank_values
-        use = self._bank_usefulness
-        norm_scopes = _normalize_scope_filter(scope)
-        if norm_scopes is not None and keys is not None and self._bank_scope_ids is not None:
-            allowed_ids = [self.scope_to_id[s] for s in norm_scopes if s in self.scope_to_id]
-            if not allowed_ids:
-                empty_hits = torch.zeros(n_tokens, dtype=torch.bool, device=query.device)
-                self._record_hits(empty_hits)
-                return query.new_zeros(*query.shape[:-1], val_dim, dtype=torch.float32)
-            if len(allowed_ids) == 1:
-                row_mask = self._bank_scope_ids == allowed_ids[0]
-            else:
-                id_t = torch.tensor(allowed_ids, dtype=self._bank_scope_ids.dtype, device=self._bank_scope_ids.device)
-                row_mask = (self._bank_scope_ids.unsqueeze(-1) == id_t).any(dim=-1)
-            keys = keys[row_mask]
-            vals = vals[row_mask]
-            use = use[row_mask] if use is not None else None
-
-        if keys is None or keys.shape[0] == 0 or n_tokens == 0:
-            empty_hits = torch.zeros(n_tokens, dtype=torch.bool, device=query.device)
-            self._record_hits(empty_hits)
-            return query.new_zeros(*query.shape[:-1], val_dim, dtype=torch.float32)
-
-        k_eff = min(self.top_k, int(keys.shape[0]))
-        eff_reader = reader if reader is not None else self.reader
-        use_verifier = bool(
-            eff_reader is not None
-            and getattr(eff_reader, "has_trained_verifier", False)
-            and flat_h is not None
-            and float(self.threshold) >= 0.0
-        )
-        chunks: list[torch.Tensor] = []
-        hit_chunks: list[torch.Tensor] = []
-        for offset_q in range(0, n_tokens, 256):
-            q = flat_q[offset_q : offset_q + 256]
-            qn = F.normalize(q.float(), dim=-1)
-            m = int(keys.shape[0])
-            if m <= 262144:
-                scores, idx = (qn @ keys.T).topk(k_eff, dim=-1)
-            else:
-                best_s = None
-                best_i = None
-                for start in range(0, m, 65536):
-                    stop = min(start + 65536, m)
-                    kp = min(k_eff, stop - start)
-                    sp, ip = (qn @ keys[start:stop].T).topk(kp, dim=-1)
-                    ip = ip + start
-                    if best_s is None:
-                        best_s, best_i = sp, ip
-                    else:
-                        cat_s = torch.cat((best_s, sp), dim=-1)
-                        cat_i = torch.cat((best_i, ip), dim=-1)
-                        best_s, sel = cat_s.topk(k_eff, dim=-1)
-                        best_i = cat_i.gather(-1, sel)
-                scores, idx = best_s, best_i
-            scores = scores.clamp(-1.0, 1.0)
-            if use_verifier:
-                h_chunk = flat_h[offset_q : offset_q + 256]
-                cand_valid = torch.ones_like(scores, dtype=torch.bool)
-                u_cand = use[idx] if (self._has_usefulness and use is not None) else None
-                chunks.append(
-                    _mix_verified_scores(
-                        scores,
-                        keys[idx],
-                        vals[idx],
-                        cand_valid,
-                        h_chunk,
-                        eff_reader,
-                        self.threshold,
-                        0.1,
-                        slot_usefulness=u_cand,
-                        observe_hits=hit_chunks.append,
-                    )
-                )
-            else:
-                hit_mask = scores > self.threshold
-                hit_chunks.append(hit_mask.any(-1))
-                chunks.append(_mix_scores(scores, vals[idx], hit_mask, self.threshold, 0.1))
-
-        all_hits = torch.cat(hit_chunks, dim=0)
-        self._record_hits(all_hits)
-        return torch.cat(chunks, dim=0).reshape(*query.shape[:-1], val_dim)
 
     def _lattice_lookup(
         self,
@@ -1778,21 +1474,29 @@ class PositionMemoryRuntime:
         uncertainty: torch.Tensor | None = None,
         force_max_tier: int | None = None,
     ) -> torch.Tensor:
-        """One-shot multi-path lookup over Shared Graded Lattice Memory (v4).
+        """One-shot multi-path lookup over Shared Graded Lattice Memory (v4.5).
 
-        Caches the full ``LatticeReadout`` (shallow/deep split + cumulative value) on
-        thread-local state so ``ffn_hyperlora_value(...)`` feeds the full multi-scale value
-        to ``PositionMemoryFFNHyperLoRA`` while residual edits use the same cumulative value.
+        Caches the full ``LatticeReadout`` (shallow/deep split + cumulative value + rich
+        ``K = L + P`` or ``Q * (L + P)`` slots) on thread-local state for all 4 injection channels.
         """
         del hidden, reader, uncertainty, force_max_tier
         active_kb = self._active_lattice()
         if active_kb is None:
             raise RuntimeError("Lattice lookup invoked without an attached lattice_kb")
 
+        sparse_leaves = _ACTIVE_SPARSE_LEAVES.get()
+        eff_query = query
+        if _ACTIVE_SWAP_MEMORY.get():
+            # Deterministic fact-swap counterfactual: reverse & roll query vectors across positions (or negate for T==1).
+            if eff_query.ndim >= 2 and eff_query.shape[-2] > 1:
+                eff_query = torch.roll(eff_query.flip(dims=[-2]), shifts=1, dims=-2)
+            else:
+                eff_query = -eff_query
+
         if getattr(active_kb, "query_projector", None) is not None and hasattr(active_kb, "read_multi_query"):
-            readout = active_kb.read_multi_query(query, scope=scope)
+            readout = active_kb.read_multi_query(eff_query, scope=scope, sparse_leaves=sparse_leaves)
         else:
-            readout = active_kb.read(query, scope=scope)
+            readout = active_kb.read(eff_query, scope=scope, sparse_leaves=sparse_leaves)
         self._last_readout_local.readout = readout
         self._record_hits(readout.hit_mask)
         return readout.deep_value
@@ -1845,10 +1549,6 @@ class PositionMemoryRuntime:
                 scope=eff_scope,
                 uncertainty=uncertainty,
                 force_max_tier=force_max_tier,
-            )
-        elif self._bank_keys is not None and self._lookup_fn == self._resident_bank_lookup:
-            retrieved = self._resident_bank_lookup(
-                query, hidden=hidden, reader=self.reader, scope=eff_scope
             )
         elif getattr(self._lookup_fn, "accepts_context", False):
             retrieved = self._lookup_fn(query, hidden=hidden, reader=self.reader)
@@ -2011,8 +1711,7 @@ class PositionMemoryRuntime:
                 return self.lookup(q, hidden=None, scope=scope, uncertainty=fwem_unc)
             return self.lookup(q, hidden=None, scope=scope)
 
-        saved_rms = float(self.memory_token_reader.target_embed_rms.item())
-        eff_target_rms = None if saved_rms >= 0.0 else self.embedding_rms
+        eff_target_rms = None if self._mtr_uses_saved_rms else self.embedding_rms
         out = self.memory_token_reader(
             hidden,
             _mtr_lookup,
@@ -2021,10 +1720,12 @@ class PositionMemoryRuntime:
             target_rms=eff_target_rms,
             force_read=force_read,
         )
-        triggered = bool(out["triggered"].any().item())
-        hit = bool(out["hit_mask"].any().item())
-        score = float(out["gate_score"].detach().float().mean().item())
-        if not triggered or not hit:
+        # Coalesce triggered + hit_mask + gate_score into one host transfer (instead of 4 separate CUDA syncs).
+        did_read_f = (out["triggered"].detach().any() & out["hit_mask"].detach().any()).float()
+        score_f = out["gate_score"].detach().float().mean()
+        did_read_val, score_val = torch.stack((did_read_f, score_f)).tolist()
+        score = float(score_val)
+        if did_read_val <= 0.0:
             return False, None, score
         with self._lock:
             self._total_memory_token_reads += 1
@@ -2085,6 +1786,7 @@ class PositionMemoryRuntime:
 
     def health_payload(self) -> dict[str, Any]:
         with self._lock:
+            self._flush_device_hits_locked()
             hits = int(self._total_hits)
             tokens = int(self._total_tokens)
             queries = int(self._total_queries)
