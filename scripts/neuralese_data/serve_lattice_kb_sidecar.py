@@ -512,12 +512,20 @@ class HashOrthogonalEmbedder:
         for model_path in model_paths:
             try:
                 tok = AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
-                mdl = AutoModel.from_pretrained(
-                    model_path,
-                    local_files_only=True,
-                    trust_remote_code=True,
-                    dtype=torch.float32,
-                )
+                try:
+                    mdl = AutoModel.from_pretrained(
+                        model_path,
+                        local_files_only=True,
+                        trust_remote_code=True,
+                        dtype=torch.bfloat16,
+                    )
+                except Exception:
+                    mdl = AutoModel.from_pretrained(
+                        model_path,
+                        local_files_only=True,
+                        trust_remote_code=True,
+                        dtype=torch.float32,
+                    )
                 mdl.eval()
                 self._local_tokenizer = tok
                 self._local_model = mdl
@@ -548,26 +556,30 @@ class HashOrthogonalEmbedder:
                     uncached_texts.append(key if key.strip() else " ")
             if uncached_texts:
                 try:
-                    encoded = self._local_tokenizer(
-                        uncached_texts,
-                        padding=True,
-                        truncation=True,
-                        max_length=256,
-                        return_tensors="pt",
-                    )
-                    with torch.no_grad():
-                        outputs = self._local_model(**encoded)
-                        hidden = outputs.last_hidden_state.to(torch.float32)
-                        mask = encoded["attention_mask"].unsqueeze(-1).to(torch.float32)
-                        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
-                        projected = self._project_external(pooled)
-                    for j, idx in enumerate(uncached_idx):
-                        vec = projected[j].detach().cpu()
-                        out_vecs[idx] = vec
-                        ck = texts[idx][:2000]
-                        self._local_cache[ck] = vec
-                        while len(self._local_cache) > self._local_cache_cap:
-                            self._local_cache.popitem(last=False)
+                    batch_size = 16
+                    for start in range(0, len(uncached_texts), batch_size):
+                        chunk_texts = uncached_texts[start : start + batch_size]
+                        chunk_idx = uncached_idx[start : start + batch_size]
+                        encoded = self._local_tokenizer(
+                            chunk_texts,
+                            padding=True,
+                            truncation=True,
+                            max_length=256,
+                            return_tensors="pt",
+                        )
+                        with torch.no_grad():
+                            outputs = self._local_model(**encoded)
+                            hidden = outputs.last_hidden_state.to(torch.float32)
+                            mask = encoded["attention_mask"].unsqueeze(-1).to(torch.float32)
+                            pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+                            projected = self._project_external(pooled)
+                        for j, idx in enumerate(chunk_idx):
+                            vec = projected[j].detach().cpu()
+                            out_vecs[idx] = vec
+                            ck = texts[idx][:2000]
+                            self._local_cache[ck] = vec
+                            while len(self._local_cache) > self._local_cache_cap:
+                                self._local_cache.popitem(last=False)
                 except Exception:
                     return None
             return torch.stack([v for v in out_vecs if v is not None], dim=0)

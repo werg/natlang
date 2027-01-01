@@ -2,34 +2,47 @@
   "schema": "natlang.package/v2",
   "name": "legal-contract-nda",
   "version": "0.1.0",
-  "description": "NDA and contract clause auditing for entailment, contradiction, and not-mentioned verdicts grounded in exact span citations.",
+  "description": "Contract/NDA entailment auditing, CUAD commercial clause auditing, Terms-of-Service unfairness review, and ECHR/rights adjudication with deterministic span and excerpt verification.",
   "include": [
     "SKILL.md",
-    "spanCitations.ts",
     "adjudicateNdaClause.nl",
-    "auditJson.ts",
+    "auditCommercialClause.nl",
+    "judgeTosClause.nl",
+    "adjudicateRightsCase.nl",
+    "spanCitations.ts",
     "cuadAudit.ts",
     "tosAudit.ts",
-    "evidenceVerdicts.ts"
+    "findExcerpts.ts",
+    "preFlight.ts"
   ],
   "domainPackage": {
     "domain": "legal-evidence",
     "provides": [
       "locate-contract-spans",
       "adjudicate-clause-entailment",
+      "audit-commercial-clauses",
+      "judge-tos-unfairness",
+      "adjudicate-rights-case",
       "produce-grounded-citations"
     ],
     "matches": {
       "files": [
         "nda.txt",
+        "contract.txt",
         "spans.json",
         "hypotheses.json",
+        "clauses.json",
+        "unfair_categories.json",
+        "echr_articles.json",
         "audit.json"
       ],
       "tags": [
         "legal",
         "contract",
         "nda",
+        "cuad",
+        "tos",
+        "echr",
         "contractnli",
         "entailment",
         "clause-audit"

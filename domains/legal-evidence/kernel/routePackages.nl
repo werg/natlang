@@ -1,14 +1,14 @@
 ---
-description: Route a contract review or multi-document evidence synthesis task to the minimal matching domain packages.
+description: Route a legal analysis, contract/ToS/case-law adjudication, or multi-document evidence verification task to the minimal matching domain packages.
 args:
   taskSummary: string
   candidatePackages: string[]
   matchedReasons: Record<string, string[]>
 returns: string[]
 ---
-Select the smallest set of domain packages from `candidatePackages` genuinely needed for `taskSummary`, using `matchedReasons`.
+Select the smallest set of domain packages from `candidatePackages` needed for `taskSummary`, using `matchedReasons`:
 
-1. Select `legal-contract-nda` whenever the task audits a single agreement/NDA (`nda.txt`, `spans.json`, `hypotheses.json`) for entailment, contradiction, or not-mentioned verdicts with span citations.
-2. Select `research-evidence-synthesis` whenever the task verifies claims across multiple source documents (`corpus_subset.json`, `documents/`, `claims.json`) and cites document IDs and sentence indices.
-3. Include both only when a task explicitly combines legal clause auditing with cross-document literature or evidentiary synthesis.
+1. Select `legal-contract-nda` whenever the task involves contracts, NDAs, commercial clause audits (CUAD), Terms-of-Service unfairness audits, case-law holdings, ECHR/statutory rights adjudication, or `audit.json`/`verdict.json`.
+2. Select `research-evidence-synthesis` whenever the task involves multi-document scientific, biomedical, or factual claim verification, cross-document contradiction resolution, or `verdicts.json` over `claims.json`/`corpus_subset.json`.
+3. Include `evidence-verdict-core` whenever verdict payload schema normalization or cross-format verdict validation is needed alongside either primary package.
 4. Return only package names appearing in `candidatePackages`, ordered most central first.

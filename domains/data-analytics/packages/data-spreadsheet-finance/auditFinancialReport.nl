@@ -1,13 +1,14 @@
 ---
-description: Audit a financial or operational spreadsheet reconciliation plan before emitting report.json.
+description: Audit computed financial reconciliation totals, unit scales, currency conversions, margins, and accounting cross-foot identities before emitting a final report.
 args:
-  briefSummary: string
-  inputFileHeaders: string
-  reconciliationChecks: string
-returns: "{ crossFootValid: boolean; anomalies: string[]; requiredOutputKeys: string[] }"
+  briefRequirements: string
+  computedSummaryJson: string
+  dataQualityNotes: string
+returns: { consistent: boolean; scaleIssues: string[]; discrepancies: string[]; formattingIssues: string[] }
 ---
-Inspect `briefSummary`, `inputFileHeaders`, and `reconciliationChecks`:
+Audit `computedSummaryJson` against `briefRequirements` and `dataQualityNotes`:
 
-1. Confirm every required CSV/JSON input table has been parsed with accounting-format handling (currency symbols, commas, parenthesized negatives), duplicate-ID filtering, status exclusions, and FX conversion before summation.
-2. Set `crossFootValid: false` if any department subtotal, grand total, budget variance, or margin percentage fails cross-foot verification or mixes currencies.
-3. Enumerate every discrepancy in `anomalies` and list the exact top-level and nested JSON keys required by `briefSummary` in `requiredOutputKeys`.
+1. **Scale & unit consistency (`scaleIssues`):** Verify every reported metric matches its stated unit/scale (raw vs thousands vs millions, percentage vs basis points vs decimal ratio) and never downgrades or silently rescales narrative-stated units.
+2. **Accounting identities (`discrepancies`):** Verify that subtotals sum to grand totals within rounding tolerance, `net_income == revenue - cogs - opex`, `variance == actual - budget`, parenthesized negatives were parsed with negative sign, FX conversion occurred before summation, and zero-denominator ratios are handled as specified (`null` or `0.0`).
+3. **Schema & precision (`formattingIssues`):** Check required JSON keys/types, decimal rounding precision (`roundHalfUp`), and reported counts of excluded or deduplicated rows.
+4. Set `consistent: true` only when `scaleIssues`, `discrepancies`, and `formattingIssues` are all empty.

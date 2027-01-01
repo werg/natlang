@@ -1,14 +1,17 @@
 ---
-description: Adjudicate a single NDA hypothesis against candidate contract spans and return a grounded verdict with exact span IDs.
+description: Adjudicate whether an NDA or contract text entails, contradicts, or does not mention a specific legal hypothesis, grounded in exact numbered span IDs.
 args:
-  clauseId: string
-  hypothesis: string
-  candidateSpansJson: string
-returns: "{ clause_id: string; label: \"entailed\" | \"contradicted\" | \"not_mentioned\"; evidence_spans: number[]; rationale: string }"
+  hypothesisId: string
+  hypothesisText: string
+  numberedCandidateSpans: string
+returns: { hypothesis_id: string; label: "entailed" | "contradicted" | "not_mentioned"; spans: number[]; rationale: string }
 ---
-Evaluate `hypothesis` for `clauseId` strictly against the text in `candidateSpansJson` (array of `{ span_id, text }`):
+Adjudicate `hypothesisText` (`hypothesisId`) strictly against `numberedCandidateSpans`:
 
-1. Check for both affirmative obligations, conditional permissions, and carve-outs/exceptions ("except", "unless", "notwithstanding", "shall not", "may disclose to", "solely for", "require its employees/agents to sign").
-2. Choose `"entailed"` when one or more spans establish the hypothesis directly or by necessary legal presupposition (for example, a clause requiring the Receiving Party's employees, agents, or representatives to sign confidentiality agreements or observe confidentiality obligations entails that the Receiving Party may share Confidential Information with those recipients under that condition). Choose `"contradicted"` when one or more spans negate or conflict with the hypothesis (for example, defining Confidential Information to include unmarked or reasonably confidential information contradicts "All Confidential Information shall be expressly identified"). Otherwise choose `"not_mentioned"`.
-3. Populate `evidence_spans` with all operative integer `span_id` values from `candidateSpansJson` supporting your verdict (including any lead-in obligation or definition span), or `[]` when `label` is `"not_mentioned"`.
-4. Provide a one-sentence factual `rationale` quoting the operative wording.
+1. **Inspect exact legal scope:** Check obligations, permissions, prohibitions, explicit carve-outs ("except", "unless", "notwithstanding", "shall not apply to"), party direction (disclosing vs receiving party; mutual vs unilateral), and survival/duration terms.
+2. **Apply strict three-way criteria:**
+   - `"entailed"` ONLY when one or more spans explicitly establish the hypothesis (not merely implied by general confidentiality boilerplate).
+   - `"contradicted"` ONLY when one or more spans explicitly negate, prohibit, or state a rule incompatible with the hypothesis.
+   - `"not_mentioned"` when the contract is silent on the specific right, restriction, or carve-out — do not infer prohibitions or permissions from silence.
+3. **Exact span citations:** For `"entailed"` or `"contradicted"`, list ONLY minimal exact integer `span_id` values from `numberedCandidateSpans` (sorted ascending). For `"not_mentioned"`, return `spans: []`.
+4. State the exact clause reasoning concisely in `rationale`.

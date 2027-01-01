@@ -1,15 +1,6 @@
-# sys-invoice-math
+# Invoice Math & 3-Way Match Playbook
 
-Deterministic invoice math and 3-way match helpers.
+Compose `planInvoiceReconciliation.nl` with exact integer-cent arithmetic in `invoiceMath.ts`:
 
-## Helpers (packages/sys-invoice-math/invoiceMath.ts)
-
-- `round2(n)` — round to 2 decimal places.
-- `lineTotal(line)` — line_total = qty * unit_price.
-- `computedTotal(lines, freightFee, taxAmount)` — sum(lines) + freight + tax.
-- `poVariance(computed, authorizedTotal)` — computed_total - authorized_total.
-- `threeWayMatch(lines, receiving)` — flags unreceived / shortage / damaged.
-- `isDuplicateInvoice(invoiceId, priorPaid)` — exact duplicate detection.
-- `isSplitEvasion(po, vendor, threshold, priorPaid)` — split-invoice evasion detection.
-
-Use these in eval instead of mental math.
+1. Always convert dollar amounts to integer cents before computing line totals, taxes, discounts, and grand-total variances.
+2. Reconcile PO quantity/price, received quantity, and invoiced quantity/price line by line, then pass the verified arithmetic report to `ops-invoicing` (`auditInvoiceCompliance.nl`).

@@ -1,27 +1,34 @@
 {
   "schema": "natlang.package/v2",
-  "name": "answer-writer",
+  "name": "kops-answer-writer",
   "version": "0.1.0",
-  "description": "Multi-hop and deep-research answer.json writer: build, validate, and emit the exact {\"answer\": \"...\"} artifact.",
+  "description": "Exact-granularity answer synthesis, span normalization, and validated answer.json emission for multi-hop and deep-research tasks.",
   "include": [
     "SKILL.md",
-    "answerWriterHelpers.ts",
     "answerWriter.nl",
-    "multiHopSynthesis.ts"
+    "extractExactAnswerSpan.nl",
+    "answerWriterHelpers.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",
     "provides": [
-      "extract-structured-facts",
-      "produce-audited-decision"
+      "answer-writer",
+      "extract-exact-answer-span",
+      "validate-answer-json"
     ],
     "matches": {
+      "files": [
+        "answer.json",
+        "question.md",
+        "question.json",
+        "docs/index.json"
+      ],
       "tags": [
         "answer-writer",
         "multi-hop",
-        "deep-research",
-        "answer-json",
-        "synthesis"
+        "synthesis",
+        "qa",
+        "deep-research"
       ]
     },
     "skill": "SKILL.md",

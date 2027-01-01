@@ -1,15 +1,14 @@
 ---
-description: Review a candidate SQLite analytics plan for schema mismatches, join fan-out, and NULL or rounding traps.
+description: Review a candidate SQLite query against schema structure, cardinality, NULL semantics, integer division, and output formatting requirements before writing the final SQL file.
 args:
   question: string
-  schemaDdl: string
+  schemaSummary: string
   candidateSql: string
-  sampleDiagnostics: string
-returns: "{ joinSafe: boolean; projectionMatchesQuestion: boolean; risks: string[]; revisedSteps: string[] }"
+returns: { safe: boolean; cardinalityRisks: string[]; nullAndDivisionRisks: string[]; dialectAndFormattingIssues: string[]; revisedSqlGuidance: string }
 ---
-Inspect `question`, `schemaDdl`, `candidateSql`, and `sampleDiagnostics`:
+Audit `candidateSql` against `question` and `schemaSummary`:
 
-1. Verify every table and column name in `candidateSql` exists verbatim in `schemaDdl` (respecting spaces/special characters quoted with double quotes).
-2. Set `joinSafe: false` if a JOIN can multiply rows before a `SUM`/`COUNT` aggregation without a deduplicating CTE or verified 1-to-1 key.
-3. Set `projectionMatchesQuestion: false` if column count, ordering, NULL filtering, integer-division casting, or `ROUND(...)` precision disagrees with `question`.
-4. List every concrete defect in `risks` and concrete deterministic verification actions in `revisedSteps`.
+1. **Join cardinality (`cardinalityRisks`):** Check for implicit cross joins, joining two many-side child tables without pre-aggregating in CTEs, missing `DISTINCT` on entity counts, or `INNER JOIN` dropping zero-count entities when `LEFT JOIN` is required.
+2. **NULL & division semantics (`nullAndDivisionRisks`):** Check for unguarded division by zero (`NULLIF(denom, 0)`), SQLite integer division (`a / b` instead of `CAST(a AS REAL) / NULLIF(b, 0)`), `NOT IN (SELECT ...)` with nullable subqueries (prefer `NOT EXISTS`), and `COUNT(*)` vs `COUNT(col)`.
+3. **Dialect & output contract (`dialectAndFormattingIssues`):** Reject non-SQLite syntax (`ILIKE`, `DATEDIFF`, `TOP N`, `EXTRACT`, `FULL OUTER JOIN`), verify exact column count/order, explicit `ORDER BY` tie-breaking, and single read-only statement form.
+4. Set `safe: true` only if all three risk lists are empty; otherwise explain the exact fix in `revisedSqlGuidance`.

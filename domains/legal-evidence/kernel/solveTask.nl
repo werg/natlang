@@ -1,5 +1,5 @@
 ---
-description: NatLang-native legal-evidence domain kernel that plans span-grounded auditing, checks exceptions/contradictions via mounted .nl procedures, verifies citations, and writes strict verdicts.
+description: NatLang-native legal-evidence domain kernel that indexes primary texts, applies typed .nl adjudication and evidence-synthesis procedures, validates every citation deterministically, and writes schema-checked verdicts.
 args:
   taskPrompt: string
   domainId: string
@@ -9,7 +9,12 @@ returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: 
 ---
 Solve `taskPrompt` in the legal-evidence sandbox by composing the mounted `.nl` kernel and package procedures directly:
 
-1. **Inventory documents & plan auditing with `auditEvidence`:** Inspect the corpus files and call `auditEvidence(taskPrompt, documentInventory, claimsOrHypotheses)` to establish the retrieval strategy, contradiction/exception checks, abstention criteria, and citation validation rules.
-2. **Evaluate clauses and cross-document evidence with package `.nl` procedures:** Compose `adjudicateNdaClause`, `judgeTosClause`, and `synthesizeCrossDocEvidence` with `await askBatch(prompts, { concurrency: 4, instruction })` and `await compressOutput(...)` so every claim, exception, carve-out, and survival clause is examined without truncation.
-3. **Verify every citation deterministically:** Run crisp citation verification mechanics to ensure every cited span/document ID exists, is lexically grounded, and respects abstention (empty citations when evidence is absent or insufficient).
-4. **Write and validate the final deliverable:** Confirm exact JSON/schema compliance and return a concise summary.
+1. **Inspect inputs & index evidence deterministically:** Read `README.md`/brief files and input JSON/text files inside `eval`. Use crisp indexing helpers (`spanCitations.buildClauseAuditPackets`, `evidenceIndex.buildClaimEvidencePacket`, `findExcerpts`) to build compact numbered span/sentence packets rather than dumping raw documents into shell stdout.
+2. **Adjudicate with mounted `.nl` thinking procedures:**
+   - NDA/entailment audits: `adjudicateNdaClause` + `auditEvidence`.
+   - Commercial clause audits (CUAD): `auditCommercialClause` (verified verbatim with `cuadAudit.excerptInContract`).
+   - Terms-of-Service unfairness audits: `judgeTosClause` (validated with `tosAudit.validateTosAudit`).
+   - Case-law holding alignment & ECHR/rights cases: `resolveLegalHolding` and `adjudicateRightsCase`.
+   - Multi-document factual/scientific/biomedical verification: `triageClaimDocuments` -> `synthesizeCrossDocEvidence` / `adjudicateBiomedicalEvidence`.
+3. **Enforce strict abstention and citation fidelity:** Never invent excerpts, article IDs, or sentence indices. When text is silent or only tangentially related, choose the exact abstention label (`not_mentioned`, `absent`, `NOT_ENOUGH_INFO`, `NEUTRAL`, `[]`) with empty evidence.
+4. **Validate before writing:** Call `auditVerdictPayload` plus the matching crisp validator (`spanCitations.validateVerdictMap`, `cuadAudit.validateCuadAudit`, `tosAudit.validateTosAudit`, `evidenceIndex.validateClaimVerdicts`), write the exact deliverable JSON via `write(...)`, and confirm every ID is answered with zero stray files.

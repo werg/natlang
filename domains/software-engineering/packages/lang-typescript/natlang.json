@@ -1,20 +1,19 @@
 {
   "schema": "natlang.package/v2",
-  "name": "swe-lang-typescript",
+  "name": "software-lang-typescript",
   "version": "0.1.0",
-  "description": "TypeScript/Node debugging, type-check, and minimal patch procedures.",
+  "description": "TypeScript and Node.js ESM/CJS diagnostics, type-safe patch planning, and build/test verification.",
   "include": [
     "SKILL.md",
-    "checkTypeScript.nl"
+    "checkTypeScript.nl",
+    "planTypeScriptFix.nl"
   ],
-  "dependencies": {
-    "polyglot-build-test": "0.1.0"
-  },
   "domainPackage": {
     "domain": "software-engineering",
     "provides": [
-      "reproduce-failure",
-      "verify-preserved-behavior"
+      "check-typescript",
+      "plan-typescript-fix",
+      "typescript-testing"
     ],
     "matches": {
       "files": [
@@ -24,12 +23,18 @@
       "extensions": [
         ".ts",
         ".tsx",
-        ".mts"
+        ".mts",
+        ".cts",
+        ".mjs",
+        ".js"
       ],
       "tags": [
         "typescript",
+        "tsc",
         "node",
-        "ts"
+        "esm",
+        "vitest",
+        "jest"
       ]
     },
     "skill": "SKILL.md",

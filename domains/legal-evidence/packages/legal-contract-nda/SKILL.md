@@ -1,26 +1,15 @@
-# Contract & NDA Clause Auditing Playbook
+# Contract, NDA, ToS & Legal Adjudication Playbook
 
-Detect the workspace format on Turn 1 in `eval` (`await ls()`) and use the matching helper directly—do NOT dump whole contracts via `cat`.
+Compose the mounted `.nl` thinking procedures (`adjudicateNdaClause.nl`, `auditCommercialClause.nl`, `judgeTosClause.nl`, `adjudicateRightsCase.nl`) with deterministic verifiers (`spanCitations`, `cuadAudit`, `tosAudit`, `findExcerpts`):
 
-## Format A: ContractNLI (`hypotheses.json`, `spans.json`, `nda.txt`)
-```ts
-const hypotheses = JSON.parse(String(await read('hypotheses.json')));
-const spans = JSON.parse(String(await read('spans.json')));
-const packet = spanCitations.buildClauseAuditPacket(hypotheses, spans, { topK: 5, neighborWindow: 2 });
-// Pass each clause's full candidate + neighbor span cluster to adjudicateNdaClause(clauseId, hypothesis, JSON.stringify(cluster)).
-const check = spanCitations.validateVerdictMap(verdicts, clauseIds, validSpanIds);
-await auditJson.writeValidatedAuditJson(write, 'audit.json', verdicts, clauseIds, validSpanIds);
-```
-- Pass the full candidate+neighbor cluster (not just 1–2 isolated spans) to `adjudicateNdaClause` so lead-in obligations and carve-outs are visible.
-- Write `audit.json` via `auditJson.writeValidatedAuditJson` with `{ label: "entailed" | "contradicted" | "not_mentioned", evidence_spans: number[] }` per clause ID (`evidence_spans: []` when `"not_mentioned"`).
-
-## Format B: CUAD (`clauses.json`, `contract.txt`)
-```ts
-const contractText = String(await read('contract.txt'));
-const clauses = JSON.parse(String(await read('clauses.json')));
-const clauseIds = clauses.map(c => c.clause_id);
-const verdicts = { clause_01: { present: true, evidence_excerpts: ["<verbatim quote>"] } };
-await cuadAudit.writeCuadAuditJson(write, 'audit.json', verdicts, clauseIds, contractText);
-```
-- Decide `present: true` only when `contract.txt` contains a verbatim excerpt evidencing the clause; otherwise `present: false` with `evidence_excerpts: []`.
-- Write `audit.json` as `{ verdicts: { clause_id: { present, evidence_excerpts } } }` via `cuadAudit.writeCuadAuditJson`.
+1. **NDA / Span-Citation Audits (`adjudicateNdaClause.nl` + `spanCitations`):**
+   - Build compact span packets via `spanCitations.buildClauseAuditPackets(hypotheses, spans, { topK: 6 })` inside `eval`.
+   - Distinguish silence (`not_mentioned`, `spans: []`) from explicit prohibition (`contradicted`) and explicit permission/obligation (`entailed`); always inspect carve-outs (`except`, `unless`, `notwithstanding`).
+   - Validate programmatically with `spanCitations.validateVerdictMap(verdicts, hypothesisIds, spans)` before writing `audit.json`.
+2. **Commercial Contract Clause Audits (`auditCommercialClause.nl` + `cuadAudit`):**
+   - Use `findExcerpts` to locate candidate passages, then judge presence strictly against each category definition with `auditCommercialClause.nl`.
+   - Copy `evidence_excerpts` strictly verbatim from `contract.txt` (never paraphrase or invent excerpts) and assert `cuadAudit.validateCuadAudit(...)` before writing `audit.json`.
+3. **Terms-of-Service Unfairness Audits (`judgeTosClause.nl` + `tosAudit`):**
+   - Judge every clause in `clauses.json` against the exact definitions in `unfair_categories.json` (fair clauses map to `[]`), and validate via `tosAudit.validateTosAudit` before persisting `audit.json`.
+4. **Human-Rights / Statutory Adjudication (`adjudicateRightsCase.nl`):**
+   - Map documented case facts strictly to enumerated article IDs in `echr_articles.json` (never invent article IDs) and verify the JSON schema via `evidence-verdict-core` before writing `verdict.json`.

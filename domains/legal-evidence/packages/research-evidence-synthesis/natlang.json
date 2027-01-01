@@ -2,19 +2,20 @@
   "schema": "natlang.package/v2",
   "name": "research-evidence-synthesis",
   "version": "0.1.0",
-  "description": "Multi-document scientific and factual claim verification, cross-document contradiction resolution, and exact sentence-level evidence citation.",
+  "description": "Multi-document scientific, biomedical, and factual claim verification, document triage, contradiction resolution, and exact sentence-level evidence citation.",
   "include": [
     "SKILL.md",
-    "evidenceIndex.ts",
+    "triageClaimDocuments.nl",
     "synthesizeCrossDocEvidence.nl",
-    "verdictBuilder.ts",
-    "pubmedVerdicts.ts",
-    "evidenceVerdicts.ts"
+    "adjudicateBiomedicalEvidence.nl",
+    "evidenceIndex.ts"
   ],
   "domainPackage": {
     "domain": "legal-evidence",
     "provides": [
+      "triage-claim-documents",
       "verify-cross-document-claims",
+      "adjudicate-biomedical-evidence",
       "resolve-evidence-contradictions",
       "produce-grounded-citations"
     ],
@@ -27,6 +28,8 @@
       "tags": [
         "evidence",
         "scifact",
+        "pubmed",
+        "biomedical",
         "fact-verification",
         "multi-doc",
         "synthesis",

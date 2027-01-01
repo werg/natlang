@@ -1,32 +1,37 @@
 {
   "schema": "natlang.package/v2",
-  "name": "swe-platform-linux-docker",
+  "name": "software-platform-linux-docker",
   "version": "0.1.0",
-  "description": "Linux shell, container, and workspace recovery procedures.",
+  "description": "Linux/container environment auditing, path/permission recovery, and deterministic artifact execution checks.",
   "include": [
     "SKILL.md",
-    "recoverArtifactExecution.nl"
+    "recoverArtifactExecution.nl",
+    "auditEnvironmentAndPermissions.nl"
   ],
   "domainPackage": {
     "domain": "software-engineering",
     "provides": [
-      "recover-workspace"
+      "recover-artifact-execution",
+      "audit-environment-permissions",
+      "linux-docker-sandbox"
     ],
     "matches": {
       "files": [
         "Dockerfile",
         "docker-compose.yml",
-        "Makefile"
+        "compose.yaml"
       ],
       "tags": [
         "linux",
         "docker",
-        "cli",
-        "shell",
-        "devops"
+        "container",
+        "permissions",
+        "sandbox",
+        "systemd",
+        "env"
       ]
     },
     "skill": "SKILL.md",
-    "priority": 5
+    "priority": 10
   }
 }

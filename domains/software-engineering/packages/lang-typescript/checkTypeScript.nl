@@ -1,11 +1,12 @@
 ---
-description: Classify a TypeScript build or test failure and pick the highest-signal next action.
+description: Diagnose TypeScript compiler or test runner diagnostics and prioritize the first real type or module-resolution defect.
 args:
-  errorOutput: string
-  tsconfigSummary: string
-returns: { category: "types" | "imports" | "runtime" | "test"; nextAction: string }
+  tscOutput: string
+  packageJsonSummary: string
+returns: { firstError: string; likelyCause: string; suggestedCommands: string[] }
 ---
-Classify `errorOutput` given `tsconfigSummary` and choose the single highest-signal next step.
+Inspect `tscOutput` and `packageJsonSummary`:
 
-1. Use `"imports"` for ESM/NodeNext extension or module-resolution errors, `"types"` for compiler type mismatches, `"test"` for assertion failures, and `"runtime"` for thrown runtime exceptions.
-2. Keep `nextAction` to one concrete command or file inspection step.
+1. Extract the first causal `firstError` (ignoring cascading errors from the same missing import or broken type).
+2. Explain `likelyCause` clearly (e.g. `NodeNext` missing `.js` specifier, strict `undefined` handling, mismatched overload/generic, stale build artifact in `dist/`).
+3. Return ordered `suggestedCommands` to typecheck, rebuild if needed, and run the targeted test suite cleanly.

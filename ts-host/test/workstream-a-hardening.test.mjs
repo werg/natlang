@@ -629,7 +629,7 @@ test('5. Hygiene holes closed: orphan dirs, empty stubs, single-puzzle solvers, 
     'helper proven across >=2 distinct sourceGroups is allowed',
   );
 
-  // 5c. Raised KB graduation thresholds (uses>=4, distinctTasks>=3, distinctSourceGroups>=2) + promote provenance gate
+  // 5c. KB graduation thresholds (uses>=2, distinctTasks>=2, distinctSourceGroups>=2) + promote provenance gate
   const kbWork = mkdtempSync(join(tmpdir(), 'natlang-wsa-kb-'));
   try {
     const dom = join(kbWork, 'dom');
@@ -640,10 +640,10 @@ test('5. Hygiene holes closed: orphan dirs, empty stubs, single-puzzle solvers, 
       scope: 'domain:test-domain',
       kind: 'repair',
       text: 'Verify exact numeric rounding precision before writing summary tables.',
-      taskIds: ['t1', 't2'],
-      sourceGroups: ['g1', 'g2'],
+      taskIds: ['t1'],
+      sourceGroups: ['g1'],
     });
-    kb.recordOutcomesBatch([{ recordId: lowUses.recordId, lift: 0.5 }, { recordId: lowUses.recordId, lift: 0.5 }]);
+    kb.recordOutcomesBatch([{ recordId: lowUses.recordId, lift: 0.5 }]);
 
     const singleGroup = kb.curate({
       action: 'ADD_NEW',
@@ -679,7 +679,7 @@ test('5. Hygiene holes closed: orphan dirs, empty stubs, single-puzzle solvers, 
     assert.equal(cons.graduated.length, 1);
     const skillText = readFileSync(join(dom, 'SKILL.md'), 'utf8');
     assert.ok(skillText.includes(proven.recordId), 'proven entry (uses=4, tasks=3, groups=2) must graduate');
-    assert.equal(skillText.includes(lowUses.recordId), false, 'uses=2 entry must NOT graduate under default threshold');
+    assert.equal(skillText.includes(lowUses.recordId), false, 'uses=1 entry must NOT graduate under default threshold');
     assert.equal(skillText.includes(singleGroup.recordId), false, 'single-sourceGroup entry must NOT graduate');
 
     // `evolve promote` must refuse newly graduated SKILL.md bullet lacking uses>=4 / observedLift>=0.25

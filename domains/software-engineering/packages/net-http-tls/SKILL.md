@@ -1,6 +1,7 @@
-# Networking, HTTP & TLS Playbook
+# HTTP, TLS & Network Service Playbook
 
-1. Always bind local test servers to `127.0.0.1` (and use an ephemeral port `0` when tests allow) so containers never conflict on reserved ports or fail IPv6 loopback binds.
-2. Distinguish pre-connect errors (`ECONNREFUSED`, `ENOTFOUND`, `ETIMEDOUT` before socket `connect`) from post-connect mid-stream errors (`ECONNRESET`, premature EOF) when classifying retries or idempotency.
-3. For TLS/OpenSSL tasks, verify certificate chain, SANs, key/cert modulus match, and expiry directly with `openssl x509 -noout -text` and `openssl verify -CAfile`.
-4. Test live endpoints deterministically with `curl -fsS --max-time 5 -i` and always clean up background server PIDs on exit via `trap`.
+Use `diagnoseNetworkService.nl` to isolate network and service issues cleanly by layer:
+
+1. **Walk the stack bottom-up:** Verify listening port/bind address (`ss`/`lsof`), TCP reachability, TLS cert/SAN/CA chain, HTTP status/headers/content-type, and application payload in order.
+2. **Always bound network probes:** Pass explicit timeouts (`--max-time 5`) and fail on HTTP errors (`-f`) so probes never hang or silently pass on 4xx/5xx responses.
+3. **Verify both positive and error paths:** Confirm healthy responses, expected status codes, headers, and graceful shutdown/cleanup of any temporary local test server.

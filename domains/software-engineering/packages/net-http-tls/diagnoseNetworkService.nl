@@ -1,12 +1,13 @@
 ---
-description: Diagnose a local HTTP, TCP socket, or TLS service failure and design a minimal verified fix.
+description: Diagnose HTTP, TLS, DNS, socket, or local service failures layer by layer and plan the minimal reproducible verification probe.
 args:
-  taskPrompt: string
-  observedOutput: string
-returns: "{ layer: 'tcp' | 'tls' | 'http' | 'application'; rootCause: string; verificationProbes: string[] }"
+  symptom: string
+  serviceConfig: string
+  observedLogsOrProbe: string
+returns: { failureLayer: "dns" | "tcp_socket" | "tls" | "http_protocol" | "application" | "proxy_env"; rootCause: string; fixSteps: string[]; probeCommand: string }
 ---
-Inspect `taskPrompt` and `observedOutput`:
+Diagnose the network or HTTP/TLS failure in `symptom`, `serviceConfig`, and `observedLogsOrProbe`:
 
-1. Classify whether the fault sits at TCP bind/connect, TLS handshake/certificate validation, HTTP protocol framing/headers, or application handler logic.
-2. Identify the exact mismatch (port/host bind, SAN/CA trust, content-length/chunking, socket lifecycle, or timeout).
-3. Return deterministic local `verificationProbes` (`curl`, `openssl`, or loopback client checks) that confirm the fix without hanging.
+1. **Isolate `failureLayer`:** Separate DNS resolution, TCP bind/listen/port conflict (`127.0.0.1` vs `0.0.0.0`, connection refused, timeout), TLS handshake/certificate chain/SAN/CA verification, HTTP framing/headers/status/redirects, application handler errors, and proxy environment variables (`HTTP_PROXY`, `NO_PROXY`).
+2. **Identify `rootCause` and `fixSteps`:** State the exact configuration, certificate, routing, header, or timeout defect and the minimal clean fix.
+3. **Provide `probeCommand`:** Give a bounded, deterministic verification command (e.g. `curl -fsS --max-time 5 ...` or `openssl s_client` / Python `urllib`/`ssl` check) that confirms end-to-end recovery cleanly.

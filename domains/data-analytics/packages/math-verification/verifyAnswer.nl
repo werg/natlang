@@ -1,13 +1,14 @@
 ---
-description: Verify a math/quantitative derivation and write the final answer to answer.txt.
+description: Verify that a quantitative answer matches the derivation, independent verification output, and exact formatting contract before writing the final file.
 args:
-  problemText: string
-  derivation: string
-  answer: string
-returns: "{ verified: boolean; answerFile: string; answerText: string; steps: string[] }"
+  problemSummary: string
+  derivedAnswer: string
+  verificationStdout: string
+  expectedFormat: string
+returns: { verified: boolean; finalAnswer: string; issues: string[] }
 ---
-Given problemText, derivation, and answer:
+Check `derivedAnswer` against `problemSummary`, `verificationStdout`, and `expectedFormat`:
 
-1. Confirm the derivation is consistent with the problem statement and that the final answer is the simplified result (number, fraction, or exact expression).
-2. Confirm the answer is non-empty and trimmed.
-3. Return the verified flag, the answer file path (default answer.txt), the exact trimmed answer text, and the ordered write steps (write ONLY the final answer to answer.txt, then confirm it exists).
+1. Confirm `verificationStdout` actually executed cleanly and agrees with `derivedAnswer` (including reduced fractions `gcd(p, q) == 1`, exact sign, units, and required rounding).
+2. Confirm `finalAnswer` contains ONLY the exact requested answer string (no surrounding explanation, LaTeX wrappers unless requested, or trailing stray text).
+3. Return `verified: true` only when the derivation and independent check agree completely and `issues` is empty.

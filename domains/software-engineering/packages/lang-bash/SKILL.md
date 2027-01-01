@@ -1,7 +1,8 @@
-# Bash & Shell Engineering Playbook
+# Shell & Bash Scripting Playbook
 
-1. Validate syntax immediately with `bash -n <script>` (or `sh -n` for POSIX scripts) before executing.
-2. Always quote variable expansions (`"$var"`, `"${arr[@]}"`) and use `--` before untrusted file arguments so filenames with spaces or leading dashes never break commands.
-3. Prefer `set -euo pipefail` in Bash scripts, but guard intentional non-zero exit probes (`cmd || status=$?`) so expected failures do not abort the script prematurely.
-4. For concurrent worker pools or pipelines, avoid subshell variable loss (use process substitution or temp files rather than `cmd | while read`), wait on explicit PIDs to capture exit codes, and clean up temporary files with `trap`.
-5. Check tool dialect differences (`GNU` vs `BSD`/`busybox` flags on `sed`, `awk`, `date`, `stat`, `xargs`, `find`) against the actual container binary before relying on extensions.
+Use `verifyShellScript.nl` before executing or finalizing any `.sh`/`.bash` deliverable:
+
+1. **Match dialect to shebang:** Check `sh -n` for `#!/bin/sh` and `bash -n` for `#!/bin/bash` or `#!/usr/bin/env bash`. Never rely on Bashisms in a POSIX `sh` script.
+2. **Quote rigorously and fail fast:** Always quote variable and command expansions (`"$var"`, `"$@"`), use `--` before user-supplied operands, guard pipelines and `cd` calls, and clean up temporary files with `trap`.
+3. **Verify real execution, not just syntax:** Set executable bits (`chmod +x`) when requested, run the script on actual or representative inputs, check exit code `0`, and inspect the generated output files and stderr directly.
+4. **Preserve workspace inputs:** Write only to requested output paths, create parent directories first, and avoid modifying read-only source fixtures.

@@ -41,6 +41,31 @@ export function computeMarginPct(revenue: number, cost: number, decimals: number
   return roundHalfUp(((revenue - cost) / revenue) * 100, decimals);
 }
 
+/** Compute percentage change ((current - base) / |base|) * 100 safely, returning null when base is zero. */
+export function computePercentageChange(
+  baseValue: number,
+  currentValue: number,
+  decimals: number = 2,
+): number | null {
+  if (Math.abs(baseValue) < 1e-12) return null;
+  return roundHalfUp(((currentValue - baseValue) / Math.abs(baseValue)) * 100, decimals);
+}
+
+/** Compute a weighted average sum(value * weight) / sum(weight), returning null when total weight is zero. */
+export function weightedAverage(
+  items: ReadonlyArray<{ value: number; weight: number }>,
+): number | null {
+  let num = 0;
+  let den = 0;
+  for (const item of items) {
+    if (!Number.isFinite(item.value) || !Number.isFinite(item.weight)) continue;
+    num += item.value * item.weight;
+    den += item.weight;
+  }
+  if (Math.abs(den) < 1e-12) return null;
+  return num / den;
+}
+
 /** Keep the first occurrence of each record key and report the count of dropped duplicates. */
 export function deduplicateByKey<T>(
   rows: readonly T[],

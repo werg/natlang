@@ -2,27 +2,31 @@
   "schema": "natlang.package/v2",
   "name": "kops-long-context-aggregation",
   "version": "0.1.0",
-  "description": "Coarse-batched semantic classification and deterministic aggregation over long context files and multi-document corpora.",
+  "description": "Long-context aggregation planning, coarse-batched semantic classification, multi-hop synthesis, and deterministic tallying over large files and corpora.",
   "include": [
     "SKILL.md",
+    "planLongContextAggregation.nl",
+    "classifyRecordBatch.nl",
+    "synthesizeMultiHopChain.nl",
     "chunkRecords.ts",
     "chunkedMapReduce.ts",
-    "classifyRecordBatch.nl",
     "auditRecords.ts",
-    "filterSumRecords.ts"
+    "preFlight.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",
     "provides": [
-      "extract-structured-facts",
-      "verify-exact-arithmetic",
+      "plan-long-context-aggregation",
       "coarse-batch-classification",
-      "produce-audited-decision"
+      "synthesize-multi-hop-chain",
+      "extract-structured-facts",
+      "verify-exact-arithmetic"
     ],
     "matches": {
       "files": [
         "context.txt",
         "corpus/index.json",
+        "docs/index.json",
         "question.json",
         "answer.txt",
         "answer.json"
@@ -44,6 +48,6 @@
       ]
     },
     "skill": "SKILL.md",
-    "priority": 10
+    "priority": 12
   }
 }

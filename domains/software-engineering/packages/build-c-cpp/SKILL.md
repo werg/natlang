@@ -1,8 +1,7 @@
 # C / C++ Build & Systems Playbook
 
-1. Start in `eval` with `await polyglotBuildTest.runPolyglotBuildTest(sh, await ls())` to detect CMake/Make/`g++ -std=c++17` automatically, chain build+test in one command, and get structured `firstErrors` + bounded logs. Use `polyglotBuildTest.summarizeDiagnostics(res.boundedOutput)` or `await compressOutput(output, 'compiler or linker root cause', { representation: 'text' })` to avoid context rot on large logs.
-2. Reproduce with full compiler diagnostics (`-Wall -Wextra`) and check exact toolchain versions (`gcc --version`, `cmake --version`, `pkg-config --list-all`) when configuring custom builds.
-3. Keep linker library flags (`-lm`, `-lpthread`, `-lz`, etc.) AFTER the object/source files that reference them when invoking `gcc`/`g++`.
-4. For memory/UB bugs (segfaults, `std::bad_alloc`, buffer overflows, uninitialized reads), compile a fast debug repro with `-g -O1 -fsanitize=address,undefined` when supported to pinpoint the exact source line immediately.
-5. Inspect ELF/shared-library dependencies with `ldd` / `nm -D` / `objdump` when diagnosing undefined symbols or missing runtime libraries.
-6. When a project provides starter headers/sources without a test suite, check namespace and `snake_case` class/function conventions (e.g., Exercism C++ libraries typically use `namespace foo { class foo_item { ... std::string name() const; }; }` so `const` instances compile) and run `polyglotBuildTest.compileAndRunCppSmoke(sh, sources, { driverCode })` in ONE call (verifying `const` object calls, signatures, return types, and edge cases while cleaning up `.scratch/` automatically).
+Compose `diagnoseNativeBuild.nl` with `polyglotBuildTest.runPolyglotBuildTest`:
+
+1. **Detect and chain build + test in one turn:** Start with `polyglotBuildTest.runPolyglotBuildTest(sh, await ls())` to detect CMake/CTest, Makefile, or direct `g++ -std=c++17` automatically and compress compiler error cascades.
+2. **Fix the first error by stage:** Separate CMake configure, compiler header/standard errors, linker library-order/ODR errors, and runtime UB/segfaults using `diagnoseNativeBuild.nl`.
+3. **Guard memory and UB:** Check buffer bounds, null pointers, uninitialized members, signed/unsigned comparisons, and clean resource ownership. Rebuild and re-run the binary/test suite after every edit.

@@ -2,17 +2,18 @@
   "schema": "natlang.package/v2",
   "name": "legal-ev-evidence-verdict-core",
   "version": "0.1.0",
-  "description": "Shared verdict-label normalization, evidence-index construction, and verdict-JSON validation for legal-evidence and research-evidence-synthesis.",
+  "description": "Shared verdict payload auditing, label normalization, and deterministic verdict-JSON validation.",
   "include": [
     "SKILL.md",
+    "auditVerdictPayload.nl",
     "verdictJson.ts",
     "verdictValidation.ts"
   ],
   "domainPackage": {
     "domain": "legal-evidence",
     "provides": [
+      "audit-verdict-payload",
       "normalize-verdict-labels",
-      "build-evidence-index",
       "validate-verdict-json"
     ],
     "matches": {
@@ -23,6 +24,6 @@
       ]
     },
     "skill": "SKILL.md",
-    "priority": 10
+    "priority": 8
   }
 }

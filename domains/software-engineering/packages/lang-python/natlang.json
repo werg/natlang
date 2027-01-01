@@ -1,35 +1,35 @@
 {
   "schema": "natlang.package/v2",
-  "name": "swe-lang-python",
+  "name": "software-lang-python",
   "version": "0.1.0",
-  "description": "Python debugging, pytest reproduction, and minimal patch procedures.",
+  "description": "Python failure reproduction, minimal patch design, and repo-relative path normalization.",
   "include": [
     "SKILL.md",
     "reproducePytest.nl",
+    "designPythonPatch.nl",
     "repoPath.ts"
   ],
-  "dependencies": {
-    "polyglot-build-test": "0.1.0"
-  },
   "domainPackage": {
     "domain": "software-engineering",
     "provides": [
-      "reproduce-failure",
-      "verify-preserved-behavior"
+      "reproduce-pytest",
+      "design-python-patch",
+      "python-testing"
     ],
     "matches": {
       "files": [
         "pyproject.toml",
+        "pytest.ini",
         "setup.py",
-        "requirements.txt",
-        "pytest.ini"
+        "requirements.txt"
       ],
       "extensions": [
         ".py"
       ],
       "tags": [
         "python",
-        "pytest"
+        "pytest",
+        "unittest"
       ]
     },
     "skill": "SKILL.md",

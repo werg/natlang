@@ -2,14 +2,16 @@
   "schema": "natlang.package/v2",
   "name": "sys-invoice-math",
   "version": "0.1.0",
-  "description": "Deterministic invoice math and 3-way match helpers",
+  "description": "Invoice reconciliation planning and deterministic integer-cent 3-way match arithmetic helpers.",
   "include": [
     "SKILL.md",
+    "planInvoiceReconciliation.nl",
     "invoiceMath.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",
     "provides": [
+      "plan-invoice-reconciliation",
       "verify-exact-arithmetic"
     ],
     "matches": {

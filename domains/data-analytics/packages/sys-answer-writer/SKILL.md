@@ -1,11 +1,7 @@
-# sys-answer-writer
+# Data Analytics Answer & Report Writer Playbook
 
-Write final answer/report files for data-analytics tasks with verification.
+Use `writeAnswer.nl` (and its `write.nl` / `verify.nl` stages) alongside `answerWriterHelpers.ts` (`isValidAnswerContent`, path validation):
 
-## Graduated Experience
-
-<!-- kb:kb_a43302dd29b4 -->
-- **[pkg:sys-answer-writer | lift=0.25]** Math/quantitative deliverable: compute and double-check the simplified answer, then write only the final answer to answer.txt via await write('answer.txt', answer) (or sys-answer-writer writeAnswer.nl).
-
-<!-- kb:kb_aec7f906142a -->
-- **[pkg:sys-answer-writer | lift=0.25]** Answer path: use resolveAndValidateAnswerPath from answerPathShared.ts (re-exported by answerPath.ts and math-verification/verifyAnswerHelpers.ts). Never write outside the workspace.
+1. **Validate path and content before writing:** Ensure the target path is workspace-relative and single-line, and scalar answer strings contain no stray embedded newlines or markdown fences.
+2. **Match the exact deliverable contract:** Write clean JSON for `report.json`/`answer.json`, single-statement SQL for `query.sql`, or exact plain value for `answer.txt`.
+3. **Verify on disk once:** Confirm the written file parses cleanly and matches the verified result without entering redundant read-back loops.

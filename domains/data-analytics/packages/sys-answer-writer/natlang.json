@@ -2,21 +2,18 @@
   "schema": "natlang.package/v2",
   "name": "data-ana-sys-answer-writer",
   "version": "0.1.0",
-  "description": "Write final answer/report files for data-analytics tasks with verification.",
+  "description": "Write and verify final answer and report files for data-analytics tasks.",
   "include": [
     "SKILL.md",
     "answerWriterHelpers.ts",
-    "writeReport.ts",
     "writeAnswer.nl",
     "writeAnswer/write.nl",
-    "writeAnswer/verify.nl",
-    "answerPath.ts"
+    "writeAnswer/verify.nl"
   ],
   "domainPackage": {
     "domain": "data-analytics",
     "provides": [
       "writeAnswer",
-      "writeReport",
       "answerWriterHelpers"
     ],
     "matches": {

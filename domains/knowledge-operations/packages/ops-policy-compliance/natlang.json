@@ -2,15 +2,18 @@
   "schema": "natlang.package/v2",
   "name": "kops-policy-compliance",
   "version": "0.1.0",
-  "description": "Access, expense, and compliance policy gating with explicit exception auditing and prompt-injection defense.",
+  "description": "Access, expense, and compliance policy gating, hard instruction-constraint drafting, and deterministic response verification.",
   "include": [
     "SKILL.md",
     "evaluatePolicyGate.nl",
+    "draftConstraintCompliantResponse.nl",
     "verifyResponse.ts"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",
     "provides": [
+      "evaluate-policy-gate",
+      "draft-constraint-compliant-response",
       "verify-exact-arithmetic",
       "apply-policy-rules",
       "resist-untrusted-text",

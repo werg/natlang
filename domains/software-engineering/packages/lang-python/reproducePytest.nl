@@ -1,12 +1,13 @@
 ---
-description: Build a focused Python reproduction command before editing code.
+description: Choose the narrowest pytest or Python reproduction command and isolate the first failing assertion or traceback.
 args:
-  issueDescription: string
+  issueSummary: string
   testFiles: string[]
-returns: { command: string; rationale: string }
+  recentOutput: string
+returns: { command: string; suspectFiles: string[]; failureType: string; diagnosisHint: string }
 ---
-Choose the fastest, most targeted `pytest` or `unittest` command to reproduce `issueDescription` given `testFiles`.
+Given `issueSummary`, `testFiles`, and `recentOutput`:
 
-1. Prefer running a single relevant test file from `testFiles` with `-q` over running the full suite.
-2. If no existing test covers the failure, propose a concise `python3 -c "..."` one-liner that reproduces the bug deterministically.
-3. Explain briefly in `rationale` why that command isolates the failure.
+1. Pick the narrowest deterministic `pytest` (or `python3 -m unittest`) `command` using `-q --tb=short` targeting only the failing test file/nodeid first, using workspace-relative paths via `repoPath.repoRelativePath`.
+2. Identify the primary `suspectFiles` from the innermost application frame of the traceback (skipping framework internals).
+3. Classify `failureType` (`assertion`, `exception`, `import_error`, `fixture_error`, `collection_error`, `timeout`) and provide a concise `diagnosisHint` pointing to the exact discrepancy to inspect next.
