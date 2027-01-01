@@ -2047,6 +2047,110 @@ def _run_live_llm_reasoning_rollout(
     use_logprobs = True
     last_reasoning_content = ""
 
+    def _assemble_sse_response(resp: Any) -> dict[str, Any]:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        logprobs_content: list[dict[str, Any]] = []
+        tc_by_index: dict[int, dict[str, Any]] = {}
+        for raw_line in resp:
+            line = (
+                raw_line.decode("utf-8", errors="replace")
+                if isinstance(raw_line, (bytes, bytearray))
+                else str(raw_line)
+            ).strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if payload_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload_str)
+            except ValueError:
+                continue
+            choice0 = ((chunk.get("choices") or [{}])[0]) or {}
+            delta = choice0.get("delta") or {}
+            if delta.get("content"):
+                content_parts.append(str(delta["content"]))
+            rc = delta.get("reasoning_content") or delta.get("reasoning")
+            if rc:
+                reasoning_parts.append(str(rc))
+            lp_c = ((choice0.get("logprobs") or {}).get("content")) or []
+            for tok in lp_c:
+                if isinstance(tok, Mapping):
+                    logprobs_content.append(dict(tok))
+            for tc_delta in delta.get("tool_calls") or []:
+                idx = int(tc_delta.get("index", 0))
+                slot = tc_by_index.setdefault(
+                    idx,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if tc_delta.get("id"):
+                    slot["id"] = str(tc_delta["id"])
+                fn_d = tc_delta.get("function") or {}
+                if fn_d.get("name"):
+                    slot["function"]["name"] += str(fn_d["name"])
+                if fn_d.get("arguments"):
+                    slot["function"]["arguments"] += str(fn_d["arguments"])
+        msg_out: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+        if reasoning_parts:
+            msg_out["reasoning_content"] = "".join(reasoning_parts)
+        if tc_by_index:
+            msg_out["tool_calls"] = [tc_by_index[k] for k in sorted(tc_by_index)]
+        return {
+            "choices": [
+                {
+                    "message": msg_out,
+                    "logprobs": {"content": logprobs_content} if logprobs_content else None,
+                }
+            ]
+        }
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    def _post(req_body: dict[str, Any]) -> dict[str, Any]:
+        import time as _time
+
+        stream_body = dict(req_body)
+        stream_body["stream"] = True
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(stream_body).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+                    ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    if "text/event-stream" in ctype:
+                        return _assemble_sse_response(resp)
+                    raw_bytes = resp.read().decode("utf-8")
+                    stripped = raw_bytes.lstrip()
+                    if stripped.startswith("data:"):
+                        return _assemble_sse_response(raw_bytes.splitlines(keepends=True))
+                    return dict(json.loads(raw_bytes))
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    last_exc = exc
+                    _time.sleep(min(30.0, 5.0 * (2 ** attempt)))
+                    continue
+                raise
+            except (TimeoutError, OSError) as exc:
+                if attempt < 3:
+                    last_exc = exc
+                    _time.sleep(min(30.0, 5.0 * (2 ** attempt)))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
     for _ in range(max(1, int(max_turns))):
         body: dict[str, Any] = {
             "model": model_name,
@@ -2054,41 +2158,10 @@ def _run_live_llm_reasoning_rollout(
             "tools": RESEARCH_TOOL_SCHEMAS,
             "tool_choice": "auto",
             "temperature": float(temperature),
+            "max_tokens": 3072,
         }
         if use_logprobs:
             body["logprobs"] = True
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-
-        def _post(req_body: dict[str, Any]) -> dict[str, Any]:
-            import time as _time
-
-            last_exc: Exception | None = None
-            for attempt in range(4):
-                req = urllib.request.Request(
-                    endpoint,
-                    data=json.dumps(req_body).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
-                        return dict(json.loads(resp.read().decode("utf-8")))
-                except urllib.error.HTTPError as exc:
-                    if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
-                        last_exc = exc
-                        _time.sleep(min(30.0, 5.0 * (2 ** attempt)))
-                        continue
-                    raise
-                except (TimeoutError, OSError) as exc:
-                    if attempt < 3:
-                        last_exc = exc
-                        _time.sleep(min(30.0, 5.0 * (2 ** attempt)))
-                        continue
-                    raise
-            assert last_exc is not None
-            raise last_exc
 
         try:
             data = _post(body)
@@ -2168,8 +2241,10 @@ def _run_live_llm_reasoning_rollout(
             "tools": submit_tools or RESEARCH_TOOL_SCHEMAS,
             "tool_choice": "auto",
             "temperature": float(temperature),
-            "logprobs": True,
+            "max_tokens": 2048,
         }
+        if use_logprobs:
+            final_body["logprobs"] = True
         try:
             final_data = _post(final_body)
             final_choice = ((final_data.get("choices") or [{}])[0]) or {}
@@ -2828,27 +2903,63 @@ def run_causal_best_trades_opsd_pipeline(
 
         best_rollout: ReasoningRLRollout | None = None
         if enable_reasoning_rl:
-            group, best_rollout = run_teacher_reasoning_rl_group(
-                catalog=catalog,
-                session_date=session_date,
-                t_entry=t_entry,
-                benchmark_symbol=benchmark_symbol,
-                pre_bars_by_symbol=pre_bars_by_sym,
-                student_prompt=student_prompt,
-                privileged_block=priv_block,
-                dossiers=dossiers,
-                all_visible_pre_entry_ids=all_visible_ids,
-                post_entry_forbidden_ids=post_entry_news_ids,
-                group_size=reasoning_rl_group_size,
-                max_turns=max_research_turns,
-                model_url=eff_model_url,
-                score_model_url=score_model_url,
-                model_name=eff_model_name,
-                api_key=eff_api_key,
-                temperature=temperature,
-                require_live_model=require_live_model,
-                entity_resolver=resolver,
-            )
+            try:
+                group, best_rollout = run_teacher_reasoning_rl_group(
+                    catalog=catalog,
+                    session_date=session_date,
+                    t_entry=t_entry,
+                    benchmark_symbol=benchmark_symbol,
+                    pre_bars_by_symbol=pre_bars_by_sym,
+                    student_prompt=student_prompt,
+                    privileged_block=priv_block,
+                    dossiers=dossiers,
+                    all_visible_pre_entry_ids=all_visible_ids,
+                    post_entry_forbidden_ids=post_entry_news_ids,
+                    group_size=reasoning_rl_group_size,
+                    max_turns=max_research_turns,
+                    model_url=eff_model_url,
+                    score_model_url=score_model_url,
+                    model_name=eff_model_name,
+                    api_key=eff_api_key,
+                    temperature=temperature,
+                    require_live_model=require_live_model,
+                    entity_resolver=resolver,
+                )
+            except (TimeoutError, OSError, urllib.error.URLError) as exc:
+                daily_reports.append(
+                    {
+                        "session_date": session_date,
+                        "t_entry": t_entry,
+                        "t_exit": t_exit,
+                        "skipped_reason": f"transient_model_error: {type(exc).__name__}: {exc}",
+                    }
+                )
+                with (out / "opsd_progress.jsonl").open("a", encoding="utf-8") as pfh:
+                    pfh.write(
+                        json.dumps(
+                            {
+                                "session_date": session_date,
+                                "status": "transient_error",
+                                "error": f"{type(exc).__name__}: {exc}",
+                            }
+                        )
+                        + "\n"
+                    )
+                continue
+            with (out / "opsd_progress.jsonl").open("a", encoding="utf-8") as pfh:
+                pfh.write(
+                    json.dumps(
+                        {
+                            "session_date": session_date,
+                            "status": "ok",
+                            "opsd_mode": priv_block["mode"],
+                            "best_reward": round(best_rollout.total_reward, 4),
+                            "admitted": bool(best_rollout.verification.admit_to_student_opsd),
+                            "tool_calls": len(best_rollout.tool_trace),
+                        }
+                    )
+                    + "\n"
+                )
             total_reasoning_rollouts += len(group)
             total_leakage_rejections += sum(1 for r in group if r.verification.hindsight_leakage_detected)
             if best_rollout.multi_hop_bonus > 0.0:
