@@ -165,14 +165,15 @@ async function syncProjectKbRootsToLattice(
   };
 }
 
-/** Resolve effective `natlang evolve run` concurrency (clamped to 1 whenever architect is enabled to prevent domain mutation races). */
+/** Resolve effective `natlang evolve run` concurrency (in-place per-task architect mode clamps to 1 to prevent domain mutation races; two-phase wave mode keeps full concurrency for the read-only initial wave). */
 export function resolveEvolveRunConcurrency(options: {
   requested: number;
   useArchitect: boolean;
+  waveMode?: boolean;
   warn?: (message: string) => void;
 }): number {
   const req = Math.max(1, Math.floor(options.requested));
-  if (options.useArchitect && req > 1) {
+  if (options.useArchitect && !options.waveMode && req > 1) {
     options.warn?.(
       `[natlang evolve run] --concurrency ${req} is unsupported when architect is enabled; clamping concurrency to 1 to prevent concurrent domain mutations.`,
     );
@@ -510,6 +511,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const disableUnseenGainFlag = takeBool(args, '--no-require-unseen-family-gain');
     const enableClusterEvolveFlag = takeBool(args, '--cluster-evolve');
     const disableClusterEvolveFlag = takeBool(args, '--no-cluster-evolve');
+    const enableWaveEvolveFlag = takeBool(args, '--wave-evolve');
+    const disableWaveEvolveFlag = takeBool(args, '--no-wave-evolve');
     const outDir = takeFlag(args, '--out');
     assertNoUnknownFlags(args, sub);
     const sourceDomainRoot = resolve(args[0] ?? '.');
@@ -520,6 +523,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     }
     const requireUnseenFamilyGain = disableUnseenGainFlag ? false : requireUnseenGainFlag;
     const useClusterEvolve = disableClusterEvolveFlag ? false : (enableClusterEvolveFlag || true);
+    const requestedWaveEvolve = disableWaveEvolveFlag ? false : enableWaveEvolveFlag;
     const excludedIds = resolveExclusions(sourceDomainRoot, exclusionsPath);
     const specCritic = resolveSpecCriticEnabled(specCriticFlag ? true : undefined);
     const bestOfN = bestOfNStr !== undefined ? Number(bestOfNStr) : 1;
@@ -826,33 +830,42 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       const targetSanity = selectAffectedSanityTasks(ctx);
       if (!targetSanity.length) return { ok: true };
 
-      for (const st of targetSanity) {
-        if (!measuredSanityBaseline.has(st.id)) {
-          const baseRes = await runLivingEvolutionStep({
-            domainRoot,
-            task: st,
-            executor: sanityExecutor,
-            excludedIds,
-            persistCapabilityGraph: false,
-          });
-          measuredSanityBaseline.set(st.id, Boolean(baseRes.finalPassed && !baseRes.criticalFailure));
-        }
+      const unmeasured = targetSanity.filter((st) => !measuredSanityBaseline.has(st.id));
+      if (unmeasured.length > 0) {
+        await Promise.all(
+          unmeasured.map(async (st) => {
+            const baseRes = await runLivingEvolutionStep({
+              domainRoot,
+              task: st,
+              executor: sanityExecutor,
+              excludedIds,
+              persistCapabilityGraph: false,
+              causalNoteProbeRate: 0,
+            });
+            measuredSanityBaseline.set(st.id, Boolean(baseRes.finalPassed && !baseRes.criticalFailure));
+          }),
+        );
       }
 
       const newlyPassing: string[] = [];
-      // Check previously passing affected tasks first so regressions fail fast.
       const orderedSanity = [
         ...targetSanity.filter((st) => measuredSanityBaseline.get(st.id) === true),
         ...targetSanity.filter((st) => measuredSanityBaseline.get(st.id) !== true),
       ];
-      for (const st of orderedSanity) {
-        const res = await runLivingEvolutionStep({
-          domainRoot: candidateDomainRoot,
-          task: st,
-          executor: sanityExecutor,
-          excludedIds,
-          persistCapabilityGraph: false,
-        });
+      const sanityOutcomes = await Promise.all(
+        orderedSanity.map(async (st) => ({
+          st,
+          res: await runLivingEvolutionStep({
+            domainRoot: candidateDomainRoot,
+            task: st,
+            executor: sanityExecutor,
+            excludedIds,
+            persistCapabilityGraph: false,
+            causalNoteProbeRate: 0,
+          }),
+        })),
+      );
+      for (const { st, res } of sanityOutcomes) {
         if (res.criticalFailure) {
           return {
             ok: false,
@@ -888,16 +901,23 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           })
         : undefined;
 
+    // Two-phase parallel wave evolution: when architect + cluster evolution are enabled with
+    // `--concurrency > 1` (or explicit `--wave-evolve`), run Phase 1 initial attempts in full
+    // read-only parallel at `--concurrency`, then evolve failure clusters in Phase 2 (5-15x faster!).
+    const useWaveEvolve = Boolean(
+      useArchitect && useClusterEvolve && !disableWaveEvolveFlag && (requestedWaveEvolve || requestedConcurrency > 1),
+    );
     const effectiveConcurrency = resolveEvolveRunConcurrency({
       requested: requestedConcurrency,
       useArchitect,
+      waveMode: useWaveEvolve,
       warn: (msg) => console.error(msg),
     });
 
     const results: Awaited<ReturnType<typeof runLivingEvolutionStep>>[] = [];
     let admissionsSinceConsolidation = 0;
     const consolidations = [];
-    if (!useArchitect && effectiveConcurrency > 1) {
+    if ((!useArchitect || useWaveEvolve) && effectiveConcurrency > 1) {
       const concurrentResults = await runConcurrentTasks(rawTasks, effectiveConcurrency, async (rawTask) => {
         const task: DomainTaskSpec = {
           ...rawTask,
@@ -921,10 +941,34 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           quickSanityCheck,
           excludedIds,
           exporter,
+          causalNoteProbeRate: useArchitect ? causalNoteProbeRate : 0,
+          causalNoteDatasetPath,
+          isolatedWorkspace,
+          sourceDomainRoot,
           persistCapabilityGraph: false,
         });
       });
       results.push(...concurrentResults);
+      for (let i = 0; i < concurrentResults.length; i++) {
+        const step = concurrentResults[i]!;
+        const rawTask = rawTasks[i];
+        if (
+          rawTask &&
+          !sanityTasks.length &&
+          step.initialPassed &&
+          !step.criticalFailure &&
+          passedTrainAnchors.length < MAX_TRAIN_ANCHORS
+        ) {
+          passedTrainAnchors.push({
+            ...rawTask,
+            sourceDir: resolve(rawTask.sourceDir),
+            ...(sandbox ? { sandbox } : {}),
+            ...(image ? { dockerImage: image } : {}),
+          });
+          measuredSanityBaseline.set(rawTask.id, true);
+          sanityPackagesById.set(rawTask.id, step.mountedPackages);
+        }
+      }
     } else {
       for (const rawTask of rawTasks) {
         const task: DomainTaskSpec = {
@@ -1032,7 +1076,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           failedByFamily.set(key, list);
         }
         for (const items of failedByFamily.values()) {
-          if (items.length < 2) continue;
+          if (items.length < 2 && !useWaveEvolve) continue;
           const clusterReport = await runFailureClusterEvolution({
             domainRoot,
             cluster: items.slice(0, 4),

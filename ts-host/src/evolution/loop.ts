@@ -3150,19 +3150,24 @@ export async function runFailureClusterEvolution(options: {
       };
     }
 
+    const verifyResults = await Promise.all(
+      eligibleCluster.map(async (item) => {
+        const stepRes = await runLivingEvolutionStep({
+          domainRoot: candidateDomainRoot,
+          task: item.task,
+          executor: options.executor,
+          excludedIds: mergedExclusions,
+          persistCapabilityGraph: false,
+          causalNoteProbeRate: 0,
+        });
+        return { item, stepRes };
+      }),
+    );
     let afterPassed = 0;
     let afterTotalScore = 0;
     let regressedId: string | null = null;
     let criticalId: string | null = null;
-    for (const item of eligibleCluster) {
-      const stepRes = await runLivingEvolutionStep({
-        domainRoot: candidateDomainRoot,
-        task: item.task,
-        executor: options.executor,
-        excludedIds: mergedExclusions,
-        persistCapabilityGraph: false,
-        causalNoteProbeRate: 0,
-      });
+    for (const { item, stepRes } of verifyResults) {
       if (stepRes.criticalFailure) {
         criticalId = item.task.id;
         break;
