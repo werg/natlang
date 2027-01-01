@@ -79,6 +79,10 @@ export type ModelRunnerConfig = {
   profile?: string;
   provider?: string;
   model?: string;
+  /** Optional OpenAI-compatible base URL override (e.g. for a dedicated frontier Architect or reference server). */
+  server?: string;
+  /** Optional API key override paired with `server` (never falls back to executor's key when explicitly set). */
+  apiKey?: string;
   /** Optional explicit driver (useful for deterministic testing or custom harnesses). */
   driver?: ModelDriver;
   modelId?: string;
@@ -870,10 +874,13 @@ async function acquireRuntime(
     };
   }
 
-  const hasExplicitSelector = Boolean(config.profile || config.provider || config.model);
+  const hasExplicitSelector = Boolean(config.profile || config.provider || config.model || config.server);
   const baseEnv: Record<string, string | undefined> = hasExplicitSelector
     ? { ...namedModelEnvironment(process.env) }
     : { ...process.env };
+  if (config.server) baseEnv.NATLANG_SERVER = config.server;
+  if (config.apiKey !== undefined) baseEnv.NATLANG_API_KEY = config.apiKey;
+  if (config.server && config.model) baseEnv.NATLANG_MODEL = config.model;
   const moeDiscovered = !config.weightsPath && !baseEnv.NATLANG_PROGRAM_WEIGHTS
     ? discoverMountedPackageMoERoutes(extra.programRoot, extra.mountedPackages, extra.codebase, extra.packageSites)
     : { routes: [], weightDirs: [], siteToPackage: {} };

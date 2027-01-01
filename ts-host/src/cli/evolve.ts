@@ -466,10 +466,14 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const model = takeFlag(args, '--model');
     const architectProfile = takeFlag(args, '--architect-profile');
     const architectProvider = takeFlag(args, '--architect-provider');
-    const architectModel = takeFlag(args, '--architect-model');
+    const architectModel = takeFlag(args, '--architect-model') ?? process.env.NATLANG_ARCHITECT_MODEL?.trim() ?? undefined;
+    const architectServer = takeFlag(args, '--architect-server') ?? process.env.NATLANG_ARCHITECT_SERVER?.trim() ?? undefined;
+    const architectApiKey = takeFlag(args, '--architect-api-key') ?? process.env.NATLANG_ARCHITECT_API_KEY?.trim() ?? undefined;
     const refProfile = takeFlag(args, '--reference-executor-profile');
     const refProvider = takeFlag(args, '--reference-executor-provider');
     const refModel = takeFlag(args, '--reference-executor-model');
+    const refServer = takeFlag(args, '--reference-executor-server');
+    const refApiKey = takeFlag(args, '--reference-executor-api-key');
     const disableReferenceExecutor = takeBool(args, '--no-reference-executor');
     const enableArchitect = takeBool(args, '--architect');
     const disableArchitect = takeBool(args, '--no-architect');
@@ -610,12 +614,16 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       architectProvider,
       architectModel,
     });
-    const hasDedicatedArchitect = Boolean(architectProfile || architectProvider || architectModel);
+    const hasDedicatedArchitect = Boolean(
+      architectProfile || architectProvider || architectModel || architectServer,
+    );
     const architect = useArchitect
       ? createNatlangDomainArchitect({
           ...(architectProfile ? { profile: architectProfile } : !hasDedicatedArchitect && profile ? { profile } : {}),
           ...(architectProvider ? { provider: architectProvider } : !hasDedicatedArchitect && provider ? { provider } : {}),
           ...(architectModel ? { model: architectModel } : !hasDedicatedArchitect && model ? { model } : {}),
+          ...(architectServer ? { server: architectServer } : {}),
+          ...(architectApiKey !== undefined ? { apiKey: architectApiKey } : {}),
           ...(callStoreDir ? { callStoreDir } : {}),
           ...(maxSeconds ? { maxSeconds } : {}),
           ...(rlCapture ? { rlCapture: true } : {}),
@@ -647,13 +655,15 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...localAdaptOpts,
     });
 
-    const hasExplicitReference = Boolean(refProfile || refProvider || refModel);
+    const hasExplicitReference = Boolean(refProfile || refProvider || refModel || refServer);
     const referenceExecutor =
       !disableReferenceExecutor && (hasExplicitReference || hasDedicatedArchitect)
         ? createNatlangDomainExecutor({
             ...(refProfile ? { profile: refProfile } : !hasExplicitReference && architectProfile ? { profile: architectProfile } : {}),
             ...(refProvider ? { provider: refProvider } : !hasExplicitReference && architectProvider ? { provider: architectProvider } : {}),
             ...(refModel ? { model: refModel } : !hasExplicitReference && architectModel ? { model: architectModel } : {}),
+            ...(refServer ? { server: refServer } : !hasExplicitReference && architectServer ? { server: architectServer } : {}),
+            ...(refApiKey !== undefined ? { apiKey: refApiKey } : !hasExplicitReference && architectApiKey !== undefined ? { apiKey: architectApiKey } : {}),
             ...(callStoreDir ? { callStoreDir } : {}),
             maxTurns,
             ...(maxSeconds ? { maxSeconds } : {}),
