@@ -1503,8 +1503,8 @@ export async function runLivingEvolutionStep(options: {
         initialTraceLower.includes('not available in the sandbox') ||
         initialTraceLower.includes('no sudo') ||
         initialTraceLower.includes('temporary failure in name resolution'));
-    const expensivePassMinTurns = options.expensivePassMinTurns ?? 10;
-    const expensivePassMinTokens = options.expensivePassMinTokens ?? 120_000;
+    const expensivePassMinTurns = options.expensivePassMinTurns ?? 24;
+    const expensivePassMinTokens = options.expensivePassMinTokens ?? 200_000;
     const expensivePassMinSavingsRatio = Math.max(0.05, Math.min(0.9, options.expensivePassMinSavingsRatio ?? 0.2));
     const isExpensivePass =
       initialPassed &&
@@ -2573,12 +2573,12 @@ export function consolidateDomainWorkspace(
   for (const target of targets) {
     if (!existsSync(target.dir)) continue;
     const targetMemory = domainMemory.forSubRoot(target.dir);
-    const minUses = options.minUses ?? 4;
+    const minUses = options.minUses ?? 2;
     const minDistinctTasks =
       options.minDistinctTasks ??
-      (options.minUses !== undefined ? Math.min(3, Math.max(2, Math.floor(options.minUses))) : 3);
+      (options.minUses !== undefined ? Math.min(3, Math.max(2, Math.floor(options.minUses))) : 2);
     const minDistinctSourceGroups = options.minDistinctSourceGroups ?? 2;
-    const minLift = options.minLift ?? 0.25;
+    const minLift = options.minLift ?? 0.15;
     const minUsesToPrune = options.minUsesToPrune ?? 2;
     const maxLift = options.maxLiftToPrune ?? -0.05;
 

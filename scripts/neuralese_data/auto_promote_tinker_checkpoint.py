@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Automatic Tinker checkpoint evaluator & live Evolve serving-proxy promoter.
+
+Watches a segmented distillation run's `segmented_distill_metrics.jsonl` for newly saved milestone
+checkpoints (`sampler_path`), runs a fast high-concurrency stratified held-out check using our
+quarantine-filtered benchmark, and automatically rotates the live Evolve serving proxy (`:18710`)
+whenever a new checkpoint strictly improves held-out pass count.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Sequence
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+
+
+def read_latest_milestone_sampler(metrics_path: Path, *, min_step: int = 20, step_interval: int = 20) -> tuple[int, str] | None:
+    """Return `(step, sampler_path)` for the newest milestone checkpoint in `segmented_distill_metrics.jsonl`."""
+    if not metrics_path.is_file():
+        return None
+    best: tuple[int, str] | None = None
+    for line in metrics_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        step = int(row.get("step") or 0)
+        sp = str(row.get("sampler_path") or "").strip()
+        if not sp or step < min_step:
+            continue
+        if row.get("state_path") or (step_interval > 0 and step % step_interval == 0):
+            best = (step, sp)
+    return best
+
+
+def eval_sampler_on_port(
+    *,
+    sampler_path: str,
+    model_label: str,
+    eval_port: int,
+    eval_out_dir: Path,
+    pulse_per_suite: int = 18,
+    concurrency: int = 6,
+    benchmark_root: Path | None = None,
+) -> dict[str, Any]:
+    """Spin up a temporary Tinker proxy on `eval_port`, run held-out eval, and tear down cleanly."""
+    py = sys.executable
+    tinker_key = (Path.home() / "tinker").read_text(encoding="utf-8").strip()
+    env = dict(os.environ)
+    env["TINKER_API_KEY"] = tinker_key
+    env["PYTHONPATH"] = f"{REPO}/training/neuralese:{REPO}:{REPO}/scripts:{REPO}/scripts/neuralese_data"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+
+    proxy_proc = subprocess.Popen(
+        [
+            py,
+            "-u",
+            str(HERE / "serve_tinker_openai.py"),
+            "--sampler-path",
+            sampler_path,
+            "--model-label",
+            model_label,
+            "--port",
+            str(eval_port),
+            "--temperature",
+            "0.2",
+            "--top-p",
+            "0.95",
+            "--sample-timeout-s",
+            "240",
+        ],
+        cwd=str(REPO),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        # Wait for proxy /health
+        healthy = False
+        for _ in range(45):
+            if proxy_proc.poll() is not None:
+                raise RuntimeError(f"Temp eval proxy exited early with code {proxy_proc.returncode}")
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{eval_port}/health", timeout=2.0) as resp:
+                    if int(getattr(resp, "status", 0)) == 200:
+                        healthy = True
+                        break
+            except Exception:
+                time.sleep(2.0)
+        if not healthy:
+            raise RuntimeError(f"Temp eval proxy on :{eval_port} never became healthy")
+
+        eval_out_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            py,
+            "-u",
+            str(HERE / "eval_public_10x_benchmark.py"),
+            "--arm-name",
+            model_label,
+            "--out-dir",
+            str(eval_out_dir),
+            "--server",
+            f"http://127.0.0.1:{eval_port}/v1",
+            "--model",
+            model_label,
+            "--pulse-per-suite",
+            str(int(pulse_per_suite)),
+            "--concurrency",
+            str(int(concurrency)),
+            "--max-turns",
+            "24",
+            "--max-seconds",
+            "90",
+        ]
+        if benchmark_root is not None:
+            cmd.extend(["--benchmark-root", str(benchmark_root)])
+        subprocess.run(cmd, cwd=str(REPO), env=env, check=False)
+        summary_path = eval_out_dir / "arm_summary.json"
+        if not summary_path.is_file():
+            raise RuntimeError(f"Eval did not produce {summary_path}")
+        return dict(json.loads(summary_path.read_text(encoding="utf-8")))
+    finally:
+        proxy_proc.terminate()
+        try:
+            proxy_proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proxy_proc.kill()
+
+
+def rotate_live_proxy(
+    *,
+    sampler_path: str,
+    model_label: str,
+    live_port: int = 18710,
+    unit_prefix: str = "tinker-inkling-proxy",
+) -> str:
+    """Stop existing live Evolve Tinker proxy units on `live_port` and launch a fresh ledgered unit."""
+    # Stop any existing tinker-inkling-proxy-* systemd user services cleanly
+    ls_proc = subprocess.run(
+        ["systemctl", "--user", "list-units", "--type=service", "--state=running", "--no-legend", "--plain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for line in ls_proc.stdout.splitlines():
+        unit = line.split()[0] if line.split() else ""
+        if unit.startswith(f"{unit_prefix}-") and unit.endswith(".service"):
+            subprocess.run(["systemctl", "--user", "stop", unit], check=False)
+    time.sleep(1.5)
+
+    new_unit = f"{unit_prefix}-auto-{int(time.time())}"
+    cmd_body = (
+        "set -euo pipefail\n"
+        f"cd {REPO}\n"
+        'export TINKER_API_KEY=$(cat "$HOME/tinker")\n'
+        f"export PYTHONPATH={REPO}/training/neuralese:{REPO}:{REPO}/scripts:{REPO}/scripts/neuralese_data\n"
+        f'exec {sys.executable} -u scripts/neuralese_data/serve_tinker_openai.py '
+        f'--sampler-path "{sampler_path}" '
+        f'--model-label "{model_label}" '
+        f"--port {int(live_port)} "
+        "--temperature 0.2 --top-p 0.95 --sample-timeout-s 240\n"
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "scripts" / "memory_ledger.py"),
+            "run",
+            "--unit",
+            new_unit,
+            "--class",
+            "service",
+            "--budget-gb",
+            "2",
+            "--priority",
+            "high",
+            "--workdir",
+            str(REPO),
+            "--no-resumable",
+            "--",
+            "bash",
+            "-lc",
+            cmd_body,
+        ],
+        cwd=str(REPO),
+        check=True,
+    )
+    return f"{new_unit}.service"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Auto-evaluate and promote winning Tinker checkpoints into live Evolve")
+    p.add_argument("--metrics-path", type=Path, required=True)
+    p.add_argument("--state-file", type=Path, required=True)
+    p.add_argument("--eval-root", type=Path, required=True)
+    p.add_argument("--label-prefix", default="inkling2-mini-evolve-v41")
+    p.add_argument("--live-port", type=int, default=18710)
+    p.add_argument("--eval-port", type=int, default=18719)
+    p.add_argument("--pulse-per-suite", type=int, default=18)
+    p.add_argument("--concurrency", type=int, default=6)
+    p.add_argument("--step-interval", type=int, default=20)
+    p.add_argument("--poll-seconds", type=int, default=120)
+    p.add_argument("--once", action="store_true")
+    p.add_argument("--baseline-passed", type=int, default=0)
+    args = p.parse_args(argv)
+
+    args.state_file.parent.mkdir(parents=True, exist_ok=True)
+    state: dict[str, Any] = (
+        json.loads(args.state_file.read_text(encoding="utf-8"))
+        if args.state_file.is_file()
+        else {
+            "best_passed": int(args.baseline_passed),
+            "best_sampler_path": None,
+            "evaluated_samplers": [],
+            "promotions": [],
+        }
+    )
+
+    while True:
+        cand = read_latest_milestone_sampler(
+            args.metrics_path,
+            min_step=args.step_interval,
+            step_interval=args.step_interval,
+        )
+        if cand is not None:
+            step, sampler_path = cand
+            if sampler_path not in state["evaluated_samplers"]:
+                label = f"{args.label_prefix}-step{step}"
+                print(f"[auto-promote] evaluating milestone step={step} ({sampler_path})...", flush=True)
+                try:
+                    summary = eval_sampler_on_port(
+                        sampler_path=sampler_path,
+                        model_label=label,
+                        eval_port=args.eval_port,
+                        eval_out_dir=args.eval_root / label,
+                        pulse_per_suite=args.pulse_per_suite,
+                        concurrency=args.concurrency,
+                    )
+                    passed = int(summary.get("passed") or 0)
+                    total = int(summary.get("total") or 0)
+                    state["evaluated_samplers"].append(sampler_path)
+                    rec = {
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "step": step,
+                        "sampler_path": sampler_path,
+                        "label": label,
+                        "passed": passed,
+                        "total": total,
+                        "pass_rate": round(passed / max(1, total), 4),
+                        "promoted": False,
+                    }
+                    if passed > int(state["best_passed"]):
+                        unit_name = rotate_live_proxy(
+                            sampler_path=sampler_path,
+                            model_label=label,
+                            live_port=args.live_port,
+                        )
+                        state["best_passed"] = passed
+                        state["best_sampler_path"] = sampler_path
+                        rec["promoted"] = True
+                        rec["proxy_unit"] = unit_name
+                        print(
+                            f"[auto-promote] PROMOTED {label}: {passed}/{total} passed -> rotated :{args.live_port} ({unit_name})",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[auto-promote] kept current best ({state['best_passed']}): {label} scored {passed}/{total}",
+                            flush=True,
+                        )
+                    state["promotions"].append(rec)
+                    args.state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+                except Exception as exc:
+                    print(f"[auto-promote] eval failed for {label}: {exc}", file=sys.stderr, flush=True)
+        if args.once:
+            break
+        time.sleep(max(15, int(args.poll_seconds)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1037,8 +1037,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         }
         if (consolidateEvery > 0 && results.length % consolidateEvery === 0) {
           consolidateDomainWorkspace(domainRoot, {
-            minUses: 4,
-            minLift: 0.25,
+            minUses: 2,
+            minLift: 0.15,
             maxUnusedPerScope: DEFAULT_MAX_UNUSED_PER_SCOPE,
             prune: true,
             maxLiftToPrune: -0.2,
@@ -1104,8 +1104,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         consolidations.push(consReport);
       }
       consolidateDomainWorkspace(domainRoot, {
-        minUses: 4,
-        minLift: 0.25,
+        minUses: 2,
+        minLift: 0.15,
         maxUnusedPerScope: DEFAULT_MAX_UNUSED_PER_SCOPE,
         prune: true,
         maxLiftToPrune: -0.2,
@@ -1426,6 +1426,46 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             ...tsHelperErrors.slice(0, 3),
             ...skillHygieneErrors.slice(0, 3),
           ].join('; ');
+          // Salvage valid clean files instead of discarding an entire promotion because 1 file failed hygiene:
+          // filter out only the individually rejected files, re-verify the clean subset, and promote what passes.
+          const badFileSet = new Set<string>();
+          for (const rel of changedCodeFiles) {
+            const leafName = rel.split('/').pop() ?? rel;
+            if (
+              codeRejectedReason.includes(rel) ||
+              (leafName.length >= 4 && codeRejectedReason.includes(leafName))
+            ) {
+              badFileSet.add(rel);
+            }
+          }
+          const cleanSubset = changedCodeFiles.filter((rel) => !badFileSet.has(rel));
+          const hasSubstantiveClean = cleanSubset.some((rel) => !rel.endsWith('natlang.json'));
+          if (hasSubstantiveClean && cleanSubset.length < changedCodeFiles.length) {
+            const cleanStage = mkdtempSync(join(tmpdir(), 'natlang-evolve-promote-clean-'));
+            try {
+              cpSync(targetRoot, cleanStage, { recursive: true });
+              for (const rel of cleanSubset) {
+                const dst = join(cleanStage, rel);
+                mkdirSync(dirname(dst), { recursive: true });
+                cpSync(join(sourceRoot, rel), dst);
+              }
+              const cleanCheck = checkDomainAndPackages(cleanStage, {
+                files: nodeProjectFiles,
+                write: false,
+                checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
+              });
+              if (!cleanCheck.diagnostics.some((d) => d.severity === 'error')) {
+                for (const rel of cleanSubset) {
+                  const dst = join(targetRoot, rel);
+                  mkdirSync(dirname(dst), { recursive: true });
+                  cpSync(join(sourceRoot, rel), dst);
+                }
+                codePromoted = cleanSubset;
+              }
+            } finally {
+              rmSync(cleanStage, { recursive: true, force: true });
+            }
+          }
         } else {
           for (const rel of changedCodeFiles) {
             const dst = join(targetRoot, rel);
@@ -1441,7 +1481,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       }
     }
 
-    // Merge and compact KB through UnifiedMemoryFacade only when code promotion was not rejected.
+    // Merge and compact verified KB + Lattice entries even when an individual code file was skipped
+    // (only skip KB merge when ZERO code files were promoted AND a hard domain-check error occurred on the entire bundle).
+    const allowKbMerge = !codeRejectedReason || codePromoted.length > 0 || changedCodeFiles.length === 0;
     const dstCountBefore = dstMemory.listLessons().length;
     let mergedKb: ReturnType<typeof dstMemory.mergeLessonsFrom> = {
       added: 0,
@@ -1471,14 +1513,14 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       embedded: 0,
       rootsUpdated: 0,
       skipped: true,
-      ...(codeRejectedReason ? { reason: `code promotion rejected: ${codeRejectedReason}` } : {}),
+      ...(!allowKbMerge && codeRejectedReason ? { reason: `code promotion rejected: ${codeRejectedReason}` } : {}),
     };
     let latticeMerge: ArenaLatticeMergeReport = {
       skipped: true,
-      reason: codeRejectedReason ? `code promotion rejected: ${codeRejectedReason}` : 'not run',
+      reason: !allowKbMerge && codeRejectedReason ? `code promotion rejected: ${codeRejectedReason}` : 'not run',
     };
     const packageLatticeMerged: Record<string, ArenaLatticeMergeReport> = {};
-    if (!codeRejectedReason) {
+    if (allowKbMerge) {
       // Merge arena Shared Graded Lattice (v4) state(s) into target via analytical dyadic pushdown BEFORE
       // mutating target store.json so cold-start hydration merges distinct target and source lattices.
       const allArenaSources = [sourceRoot, ...extraArenaDirs];

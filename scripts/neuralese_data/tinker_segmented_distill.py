@@ -1851,8 +1851,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--traces', nargs='+', required=True,
                         help='One or more JSONL / JSONL.GZ files (or globs) of winning multi-turn traces / OPSD twins')
     parser.add_argument('--min-val-score', type=float, default=0.5, help='Minimum episode val score to admit')
-    parser.add_argument('--max-episode-turns', type=int, default=16,
-                        help='Skip bloated context-rot episodes exceeding N turns (default 16; 0 disables)')
+    parser.add_argument('--max-episode-turns', type=int, default=64,
+                        help='Skip runaway episodes exceeding N turns (default 64 so complex 20-50 turn wins are preserved; 0 disables)')
     parser.add_argument('--target-prefixes', nargs='*', default=[],
                         help='Optional task-ID prefixes to include (e.g. da_bird le_nda le_sf bcb_nh ko_ifmulti se_trace game-arena)')
     parser.add_argument('--max-segments-per-prefix', type=int, default=0,
