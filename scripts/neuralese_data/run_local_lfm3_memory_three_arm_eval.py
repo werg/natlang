@@ -200,6 +200,8 @@ def build_three_arm_plan(
                 str(out_dir / "arm_b_text_notes"),
                 "--server",
                 base_server_url,
+                "--strip-adaptation",
+                "--no-neuralese-server",
             ],
         },
         {
