@@ -1732,6 +1732,7 @@ class ActionLikelihoodScorer:
         self.lift_scale_nats = max(0.1, float(lift_scale_nats))
         self.timeout_s = float(timeout_s)
         self._baseline_cache: dict[tuple[str, str], float] = {}
+        self._live_completions_disabled: bool = False
 
     def _query_live_completion_logp(self, *, prefix: str, target_suffix: str) -> float:
         assert self.score_model_url is not None
@@ -1825,23 +1826,29 @@ class ActionLikelihoodScorer:
     ) -> ActionLikelihoodScore:
         """Measure counterfactual action-likelihood lift ``log pi(a* | s, z) - log pi(a* | s)``."""
         target_text, contrast_text = format_target_and_contrast_actions(privileged_block)
-        if self.score_model_url:
-            base_prefix = f"{student_prompt}\n\nFINAL_ACTION_JSON:\n"
-            cache_key = (hashlib.sha256(base_prefix.encode("utf-8")).hexdigest()[:16], target_text)
-            if cache_key not in self._baseline_cache:
-                self._baseline_cache[cache_key] = self._query_live_completion_logp(
-                    prefix=base_prefix,
-                    target_suffix=target_text,
+        use_live_logp = bool(self.score_model_url) and not self._live_completions_disabled
+        if use_live_logp:
+            try:
+                base_prefix = f"{student_prompt}\n\nFINAL_ACTION_JSON:\n"
+                cache_key = (hashlib.sha256(base_prefix.encode("utf-8")).hexdigest()[:16], target_text)
+                if cache_key not in self._baseline_cache:
+                    self._baseline_cache[cache_key] = self._query_live_completion_logp(
+                        prefix=base_prefix,
+                        target_suffix=target_text,
+                    )
+                logp_base = self._baseline_cache[cache_key]
+                with_z_prefix = (
+                    f"{student_prompt}\n\nPRE_ENTRY_REASONING:\n{reasoning_text}\n"
+                    f"CITED_SOURCES: {json.dumps(list(cited_source_ids))}\n\nFINAL_ACTION_JSON:\n"
                 )
-            logp_base = self._baseline_cache[cache_key]
-            with_z_prefix = (
-                f"{student_prompt}\n\nPRE_ENTRY_REASONING:\n{reasoning_text}\n"
-                f"CITED_SOURCES: {json.dumps(list(cited_source_ids))}\n\nFINAL_ACTION_JSON:\n"
-            )
-            logp_with = self._query_live_completion_logp(prefix=with_z_prefix, target_suffix=target_text)
-            logp_contrast = self._query_live_completion_logp(prefix=with_z_prefix, target_suffix=contrast_text)
-            mode = "live_model_logprob"
-        else:
+                logp_with = self._query_live_completion_logp(prefix=with_z_prefix, target_suffix=target_text)
+                logp_contrast = self._query_live_completion_logp(prefix=with_z_prefix, target_suffix=contrast_text)
+                mode = "live_model_logprob"
+            except (OSError, ValueError, RuntimeError):
+                # Chat-completions-only proxies (e.g. Tinker / NIM) may not expose legacy /v1/completions echo=True.
+                self._live_completions_disabled = True
+                use_live_logp = False
+        if not use_live_logp:
             logp_base = self._surrogate_logp(
                 reasoning_text=reasoning_text,
                 cited_source_ids=cited_source_ids,
