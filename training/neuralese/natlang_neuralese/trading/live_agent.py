@@ -192,7 +192,7 @@ class ModelEndpointConfig:
     temperature: float = 0.7
     top_p: float = 0.95
     max_tokens: int = 768
-    timeout_s: float = 30.0
+    timeout_s: float = 120.0
     request_logprobs: bool = True
     request_rl_capture: bool = True
     use_native_state_blocks: bool = True
