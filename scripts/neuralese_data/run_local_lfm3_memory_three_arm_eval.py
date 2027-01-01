@@ -255,6 +255,15 @@ def _load_arm_task_passes(arm_dir: Path) -> tuple[dict[str, bool], dict[str, Any
         tid = str(row.get("task_id") or "").strip()
         if tid:
             passes[tid] = bool(row.get("passed"))
+    if not passes and isinstance(summary.get("suites"), dict):
+        for suite_info in summary["suites"].values():
+            if not isinstance(suite_info, dict):
+                continue
+            per_task = suite_info.get("per_task")
+            if isinstance(per_task, dict):
+                for tid, passed in per_task.items():
+                    if str(tid).strip():
+                        passes[str(tid).strip()] = bool(passed)
     return passes, summary
 
 
