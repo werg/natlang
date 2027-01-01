@@ -1955,12 +1955,16 @@ def score_reasoning_rl_teacher_episode(
     action_likelihood_scorer: ActionLikelihoodScorer | None = None,
 ) -> tuple[TeacherVerificationResult, float, float, float, ActionLikelihoodScore | None]:
     """Score a segmented Reasoning-RL rollout on action-likelihood lift + tool grounding + anti-leakage."""
+    sandbox_visible_ids = list(dict.fromkeys([
+        *(str(x) for x in all_visible_pre_entry_ids),
+        *(str(k) for k in sandbox.retrieved_source_ids.keys()),
+    ]))
     base = verify_teacher_reasoning_rollout(
         reasoning_text=reasoning_text,
         proposed_actions=proposed_actions,
         cited_source_ids=cited_source_ids,
         privileged_block=privileged_block,
-        all_visible_pre_entry_ids=all_visible_pre_entry_ids,
+        all_visible_pre_entry_ids=sandbox_visible_ids,
         post_entry_forbidden_ids=post_entry_forbidden_ids,
     )
     mode = str(privileged_block.get("mode") or "abstention_hold")
@@ -2955,6 +2959,10 @@ def run_causal_best_trades_opsd_pipeline(
                             "opsd_mode": priv_block["mode"],
                             "best_reward": round(best_rollout.total_reward, 4),
                             "admitted": bool(best_rollout.verification.admit_to_student_opsd),
+                            "trade_match": round(best_rollout.verification.trade_match_score, 3),
+                            "citation_faith": round(best_rollout.verification.citation_faithfulness, 3),
+                            "fabricated": list(best_rollout.verification.fabricated_citations),
+                            "leakage": list(best_rollout.verification.leakage_matches),
                             "tool_calls": len(best_rollout.tool_trace),
                         }
                     )
