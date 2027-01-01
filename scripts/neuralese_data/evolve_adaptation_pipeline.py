@@ -26,7 +26,12 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from datetime import datetime, timezone
 import gzip
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 import hashlib
 import json
 import os
@@ -733,64 +738,226 @@ def build_evolve_adaptation_artifacts(
         overlay.close()
 
     # 3. Empirical Adaptation Method Priors (`adaptation-priors.json`)
-    method_stats: dict[str, dict[str, float]] = defaultdict(
-        lambda: {'total': 0.0, 'admitted': 0.0, 'pass_lift_sum': 0.0, 'token_sum': 0.0}
-    )
+    # Track global, per-domain, and per-taskFamily ROI (`admissionRate`, `meanPassLift`, `liftPer1kTokens`)
+    # PLUS real paired counterfactual `causal_note_outcomes.jsonl` lift so the Architect never relies
+    # on stale global averages or fake 0.0 token efficiency.
+    def _new_bucket() -> dict[str, float]:
+        return {'total': 0.0, 'admitted': 0.0, 'pass_lift_sum': 0.0, 'score_lift_sum': 0.0, 'token_sum': 0.0}
+
+    method_stats: dict[str, dict[str, float]] = defaultdict(_new_bucket)
+    by_domain_stats: dict[str, dict[str, dict[str, float]]] = defaultdict(lambda: defaultdict(_new_bucket))
+    by_family_stats: dict[str, dict[str, dict[str, float]]] = defaultdict(lambda: defaultdict(_new_bucket))
+
     for rdir in run_dirs:
         ap = _first_existing_jsonl((
             Path(rdir) / 'converted' / 'adaptation_meta_rows.jsonl',
             Path(rdir) / 'adaptation_meta_rows.jsonl',
+            Path(rdir) / 'exports' / 'adaptation_episodes.jsonl',
+            Path(rdir) / 'adaptation_episodes.jsonl',
         ))
         for row in _iter_jsonl(ap):
             if row.get('split') != 'train':
                 counts['dropped_excluded'] += 1
                 continue
-            if _is_excluded_ids((row.get('task_id'), row.get('source_group')), excluded):
+            tid = row.get('task_id') or row.get('taskId')
+            sgrp = row.get('source_group') or row.get('sourceGroup')
+            if _is_excluded_ids((tid, sgrp), excluded):
                 counts['dropped_excluded'] += 1
                 continue
             m = str(row.get('method') or 'unknown')
-            st = method_stats[m]
-            st['total'] += 1.0
-            if row.get('admitted'):
-                st['admitted'] += 1.0
-            st['pass_lift_sum'] += float(row.get('pass_lift') or 0.0)
-            toks = row.get('after_cost_tokens') or row.get('before_cost_tokens') or 0
-            st['token_sum'] += max(0.0, float(toks))
+            dom = str(row.get('domain') or '').strip()
+            fam = str(row.get('task_family') or row.get('taskFamily') or '').strip()
+            admitted = bool(row.get('admitted'))
+            if 'pass_lift' in row and row.get('pass_lift') is not None:
+                pass_lift = float(row.get('pass_lift') or 0.0)
+            else:
+                bp = 1.0 if row.get('beforePassed') else 0.0
+                ap_v = 1.0 if row.get('afterPassed') else 0.0
+                pass_lift = ap_v - bp
+            if 'score_lift' in row and row.get('score_lift') is not None:
+                score_lift = float(row.get('score_lift') or 0.0)
+            elif row.get('afterScore') is not None and row.get('beforeScore') is not None:
+                score_lift = float(row['afterScore']) - float(row['beforeScore'])
+            else:
+                score_lift = pass_lift
+            toks = (
+                row.get('after_cost_tokens')
+                or row.get('afterCostTokens')
+                or row.get('before_cost_tokens')
+                or row.get('beforeCostTokens')
+                or row.get('tokens')
+                or 0
+            )
+            toks_f = max(0.0, float(toks))
+
+            for st in (
+                method_stats[m],
+                *([by_domain_stats[dom][m]] if dom else []),
+                *([by_family_stats[fam][m]] if fam else []),
+            ):
+                st['total'] += 1.0
+                if admitted:
+                    st['admitted'] += 1.0
+                st['pass_lift_sum'] += pass_lift
+                st['score_lift_sum'] += score_lift
+                st['token_sum'] += toks_f
             counts['adaptation_meta_rows_used'] += 1
 
-    methods_out: dict[str, dict[str, Any]] = {}
-    summary_parts: list[str] = []
-    for m, st in sorted(method_stats.items(), key=lambda kv: -(kv[1]['admitted'] / max(kv[1]['total'], 1.0))):
-        tot = int(st['total'])
-        adm = int(st['admitted'])
-        rate = adm / max(tot, 1)
-        mean_lift = st['pass_lift_sum'] / max(tot, 1)
-        lift_per_1k = (st['pass_lift_sum'] / max(st['token_sum'] / 1000.0, 1.0)) if st['token_sum'] > 0 else 0.0
-        methods_out[m] = {
-            'total': tot,
-            'admitted': adm,
-            'admissionRate': round(rate, 4),
-            'meanPassLift': round(mean_lift, 4),
-            'liftPer1kTokens': round(lift_per_1k, 6),
-        }
-        summary_parts.append(f'{m}: {adm}/{tot} admitted ({round(rate * 100, 1)}%)')
-
-    priors_payload = {
-        'schema': 'natlang.adaptation-priors/1',
-        'methods': methods_out,
-        'summary': (
-            '; '.join(summary_parts)
-            + ' — prefer typed .nl callable folders (with crisp .ts only for exact external mechanics) and scoped kb.add pointers before broad SKILL.md edits.'
-            if summary_parts
-            else ''
-        ),
-    }
-    priors_json = json.dumps(priors_payload, indent=2) + '\n'
-    (out_dir / 'adaptation-priors.json').write_text(priors_json, encoding='utf-8')
+    # Fold real paired counterfactual note outcomes (`causal_note_outcomes.jsonl`) per domain.
+    causal_by_domain: dict[str, dict[str, float]] = defaultdict(
+        lambda: {'total': 0.0, 'helped': 0.0, 'hurt': 0.0, 'neutral': 0.0, 'delta_sum': 0.0}
+    )
+    causal_seen: set[tuple[str, str, str]] = set()
+    causal_files: list[Path] = []
+    for rdir in run_dirs:
+        for cand in (
+            Path(rdir) / 'causal_note_outcomes.jsonl',
+            Path(rdir) / 'exports' / 'causal_note_outcomes.jsonl',
+        ):
+            if cand.is_file():
+                causal_files.append(cand)
     for dom_dir in sync_priors_to:
-        target = Path(dom_dir) / '.natlang' / 'adaptation-priors.json'
+        cand = Path(dom_dir) / '.natlang' / 'kb' / 'causal_note_outcomes.jsonl'
+        if cand.is_file():
+            causal_files.append(cand)
+    for cf in causal_files:
+        for row in _iter_jsonl(cf):
+            tid = str(row.get('taskId') or row.get('task_id') or '')
+            sgrp = str(row.get('sourceGroup') or row.get('source_group') or '')
+            if _is_excluded_ids((tid, sgrp), excluded):
+                continue
+            nid = str(row.get('noteId') or row.get('note_id') or '')
+            dom = str(row.get('domain') or '').strip()
+            if not dom:
+                ns = str(row.get('namespace') or '')
+                if '/domains/' in ns:
+                    dom = ns.split('/domains/', 1)[1].split('/', 1)[0]
+            dedup_k = (dom, tid, nid)
+            if tid and nid and dedup_k in causal_seen:
+                continue
+            if tid and nid:
+                causal_seen.add(dedup_k)
+            lbl = str(row.get('label') or 'neutral').strip().lower()
+            delta = float(row.get('deltaScore') if row.get('deltaScore') is not None else (row.get('delta_score') or 0.0))
+            for key in ('_global', *([dom] if dom else [])):
+                cs = causal_by_domain[key]
+                cs['total'] += 1.0
+                if lbl == 'helped':
+                    cs['helped'] += 1.0
+                elif lbl == 'hurt':
+                    cs['hurt'] += 1.0
+                else:
+                    cs['neutral'] += 1.0
+                cs['delta_sum'] += delta
+
+    def _summarize_methods(
+        raw_stats: Mapping[str, Mapping[str, float]],
+        prior_stats: Mapping[str, Mapping[str, float]] | None = None,
+        shrink_k: float = 5.0,
+    ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        all_methods = set(raw_stats.keys()) | (set(prior_stats.keys()) if prior_stats else set())
+        out_m: dict[str, dict[str, Any]] = {}
+        ordered_keys = sorted(
+            all_methods,
+            key=lambda mk: -(
+                (
+                    raw_stats.get(mk, {}).get('admitted', 0.0)
+                    + (shrink_k * (prior_stats[mk]['admitted'] / max(prior_stats[mk]['total'], 1.0)) if prior_stats and mk in prior_stats else 0.0)
+                )
+                / max(raw_stats.get(mk, {}).get('total', 0.0) + (shrink_k if prior_stats and mk in prior_stats else 0.0), 1.0)
+            ),
+        )
+        parts: list[str] = []
+        for m in ordered_keys:
+            st = raw_stats.get(m, {'total': 0.0, 'admitted': 0.0, 'pass_lift_sum': 0.0, 'score_lift_sum': 0.0, 'token_sum': 0.0})
+            tot = int(st['total'])
+            adm = int(st['admitted'])
+            if prior_stats and m in prior_stats and tot < int(shrink_k):
+                pst = prior_stats[m]
+                p_rate = pst['admitted'] / max(pst['total'], 1.0)
+                p_lift = pst['pass_lift_sum'] / max(pst['total'], 1.0)
+                rate = (adm + shrink_k * p_rate) / (tot + shrink_k)
+                mean_lift = (st['pass_lift_sum'] + shrink_k * p_lift) / (tot + shrink_k)
+            else:
+                rate = adm / max(tot, 1)
+                mean_lift = st['pass_lift_sum'] / max(tot, 1)
+            eff_lift_sum = st['pass_lift_sum'] if abs(st['pass_lift_sum']) > 1e-9 else st['score_lift_sum']
+            lift_per_1k = (eff_lift_sum / max(st['token_sum'] / 1000.0, 1.0)) if st['token_sum'] > 0 else 0.0
+            out_m[m] = {
+                'total': tot,
+                'admitted': adm,
+                'admissionRate': round(rate, 4),
+                'meanPassLift': round(mean_lift, 4),
+                'liftPer1kTokens': round(lift_per_1k, 6),
+            }
+            if tot > 0:
+                tok_tag = f', lift/1k={lift_per_1k:.4f}' if st['token_sum'] > 0 else ''
+                parts.append(f'{m}: {adm}/{tot} admitted ({round(rate * 100, 1)}%{tok_tag})')
+        return out_m, parts
+
+    def _causal_summary(key: str) -> dict[str, Any] | None:
+        cs = causal_by_domain.get(key)
+        if not cs or cs['total'] <= 0:
+            return None
+        tot = int(cs['total'])
+        helped = int(cs['helped'])
+        hurt = int(cs['hurt'])
+        neutral = int(cs['neutral'])
+        decisive = helped + hurt
+        return {
+            'total': tot,
+            'helped': helped,
+            'hurt': hurt,
+            'neutral': neutral,
+            'meanDelta': round(cs['delta_sum'] / tot, 4),
+            'causalHelpRate': round(helped / decisive, 4) if decisive > 0 else None,
+        }
+
+    methods_out, summary_parts = _summarize_methods(method_stats)
+    by_family_out: dict[str, dict[str, Any]] = {}
+    for fam, fstats in sorted(by_family_stats.items()):
+        fm, _ = _summarize_methods(fstats)
+        if fm:
+            by_family_out[fam] = fm
+
+    def _build_priors_payload(domain_name: str | None = None) -> dict[str, Any]:
+        if domain_name and domain_name in by_domain_stats:
+            dom_methods, dom_parts = _summarize_methods(by_domain_stats[domain_name], prior_stats=method_stats, shrink_k=5.0)
+            active_methods = dom_methods
+            active_parts = dom_parts or summary_parts
+        else:
+            active_methods = methods_out
+            active_parts = summary_parts
+        ckb = _causal_summary(domain_name) if domain_name else _causal_summary('_global')
+        if ckb is None:
+            ckb = _causal_summary('_global')
+        causal_note = ''
+        if ckb and (ckb['helped'] + ckb['hurt']) > 0:
+            causal_note = f" | paired causal KB: helped={ckb['helped']}, hurt={ckb['hurt']}, meanDelta={ckb['meanDelta']:+.3f}"
+        return {
+            'schema': 'natlang.adaptation-priors/1',
+            'updatedAt': _utc_now_iso(),
+            **({'domain': domain_name} if domain_name else {}),
+            'methods': active_methods,
+            **({'byTaskFamily': by_family_out} if by_family_out else {}),
+            **({'causalKb': ckb} if ckb else {}),
+            'summary': (
+                '; '.join(active_parts)
+                + causal_note
+                + ' — prefer typed .nl callable folders (with crisp .ts only for exact external mechanics) and causally verified kb.add pointers before broad SKILL.md edits.'
+                if active_parts
+                else ''
+            ),
+        }
+
+    priors_payload = _build_priors_payload(None)
+    (out_dir / 'adaptation-priors.json').write_text(json.dumps(priors_payload, indent=2) + '\n', encoding='utf-8')
+    for dom_dir in sync_priors_to:
+        dom_path = Path(dom_dir)
+        dom_payload = _build_priors_payload(dom_path.name)
+        target = dom_path / '.natlang' / 'adaptation-priors.json'
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(priors_json, encoding='utf-8')
+        target.write_text(json.dumps(dom_payload, indent=2) + '\n', encoding='utf-8')
 
     summary = {
         'schema': 'natlang.evolve-adaptation-pipeline-summary/1',

@@ -540,6 +540,7 @@ def build_soft_skill_plan_dict(
     package_id: str,
     train_turns_path: Path,
     checkpoint: str,
+    base: str | None = None,
     rl_rollouts_path: Path | None = None,
     lora_rank: int = 0,
     steps: int = 40,
@@ -595,6 +596,8 @@ def build_soft_skill_plan_dict(
         recipe['rl_share'] = 1.0 if not raw_bytes else 0.75
 
     engine_cfg: dict[str, Any] = {'device': device, 'dtype': dtype}
+    if base:
+        engine_cfg['base'] = str(base)
     if store_scratch:
         engine_cfg['store_scratch'] = store_scratch
 
@@ -645,6 +648,7 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
         train_turns_path=train_turns_path,
         rl_rollouts_path=rl_rollouts_path,
         checkpoint=args.checkpoint,
+        base=getattr(args, 'base', None),
         lora_rank=args.lora_rank,
         steps=args.steps,
         batch_rows=args.batch_rows,
@@ -740,7 +744,14 @@ def cmd_evaluate(args: argparse.Namespace) -> dict[str, Any]:
 
     prepare_gpu(args.device)
     with fit_store_context({'device': args.device}) as store:
-        engine = load_native_engine(args.checkpoint, device=args.device, dtype=getattr(torch, args.dtype), store=store)
+        engine = load_native_engine(
+            args.checkpoint,
+            base=getattr(args, 'base', None),
+            device=args.device,
+            dtype=getattr(torch, args.dtype),
+            store=store,
+            training_state=False,
+        )
         import_archive(engine, [build / 'artifacts'], [build / 'states'])
         expected = {
             k: engine.native_identity[k]
@@ -852,6 +863,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         domain=args.domain,
         package=args.package,
         checkpoint=args.checkpoint,
+        base=getattr(args, 'base', None),
         out=str(work / 'soft_skill_plan.json'),
         lora_rank=args.lora_rank,
         steps=args.steps,
@@ -873,6 +885,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         build=str(work / 'build'),
         eval_turns=prep['evalTurnsPath'],
         checkpoint=args.checkpoint,
+        base=getattr(args, 'base', None),
         device=args.device,
         dtype=args.dtype,
         max_rows=args.max_eval_rows,
@@ -911,6 +924,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument('--domain')
     pl.add_argument('--package')
     pl.add_argument('--checkpoint', required=True)
+    pl.add_argument('--base', default=None, help='Optional local Hugging Face base/tokenizer snapshot directory')
     pl.add_argument('--out')
     pl.add_argument('--lora-rank', type=int, default=0, help='0 = pure continuous soft-skill RL (frozen backbone)')
     pl.add_argument('--steps', type=int, default=40)
@@ -927,6 +941,7 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument('--build', required=True)
     pe.add_argument('--eval-turns', required=True)
     pe.add_argument('--checkpoint', required=True)
+    pe.add_argument('--base', default=None, help='Optional local Hugging Face base/tokenizer snapshot dir')
     pe.add_argument('--device', default='cuda')
     pe.add_argument('--dtype', default='bfloat16')
     pe.add_argument('--max-rows', type=int, default=64)
@@ -945,6 +960,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument('--package', required=True)
     pr.add_argument('--run-dir', action='append', required=True)
     pr.add_argument('--checkpoint', required=True)
+    pr.add_argument('--base', default=None, help='Optional local Hugging Face base/tokenizer snapshot dir')
     pr.add_argument('--work', required=True)
     pr.add_argument('--eval-fraction', type=float, default=0.2)
     pr.add_argument('--min-turn-reward', type=float, default=0.8)

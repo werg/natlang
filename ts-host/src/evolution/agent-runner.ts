@@ -3894,15 +3894,33 @@ export function createNatlangDomainArchitect(
           const priors = JSON.parse(readFileSync(priorsPath, 'utf8')) as {
             summary?: string;
             methods?: Record<string, { admitted?: number; total?: number; admissionRate?: number; liftPer1kTokens?: number }>;
+            byTaskFamily?: Record<string, Record<string, { admitted?: number; total?: number; admissionRate?: number; liftPer1kTokens?: number }>>;
+            causalKb?: { total?: number; helped?: number; hurt?: number; neutral?: number; meanDelta?: number };
           };
+          const blocks: string[] = [];
           if (priors.summary) {
-            priorsBlock = `Empirical adaptation priors: ${priors.summary}`;
+            blocks.push(`Empirical adaptation priors: ${priors.summary}`);
           } else if (priors.methods) {
             const parts = Object.entries(priors.methods).map(
               ([m, s]) => `${m}: ${s.admitted ?? 0}/${s.total ?? 0} admitted (${Math.round((s.admissionRate ?? 0) * 100)}%)`,
             );
-            if (parts.length) priorsBlock = `Empirical adaptation priors: ${parts.join(' | ')}`;
+            if (parts.length) blocks.push(`Empirical adaptation priors: ${parts.join(' | ')}`);
           }
+          const famStats = task.taskFamily ? priors.byTaskFamily?.[task.taskFamily] : undefined;
+          if (famStats && Object.keys(famStats).length > 0) {
+            const fparts = Object.entries(famStats)
+              .filter(([, s]) => (s.total ?? 0) > 0)
+              .map(([m, s]) => `${m}: ${s.admitted ?? 0}/${s.total ?? 0} (${Math.round((s.admissionRate ?? 0) * 100)}%)`);
+            if (fparts.length) {
+              blocks.push(`Task-family (${task.taskFamily}) method ROI: ${fparts.join(' | ')}`);
+            }
+          }
+          if (priors.causalKb && ((priors.causalKb.helped ?? 0) + (priors.causalKb.hurt ?? 0)) > 0) {
+            blocks.push(
+              `Paired counterfactual KB telemetry: helped=${priors.causalKb.helped ?? 0}, hurt=${priors.causalKb.hurt ?? 0}, meanDelta=${Number(priors.causalKb.meanDelta ?? 0).toFixed(3)}`,
+            );
+          }
+          priorsBlock = blocks.join('\n');
         } catch { /* ignore malformed priors */ }
       }
       const expensivePassBlock =

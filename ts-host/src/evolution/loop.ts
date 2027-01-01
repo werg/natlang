@@ -3320,6 +3320,10 @@ export async function runFailureClusterEvolution(options: {
       intervention.actionKind,
       bundle.mountedNames[0] ?? `domain:${anchor.task.domain}`,
     );
+    const clusterAfterTokens =
+      (intervention.diagnosisTokens ?? 0) +
+      (intervention.architectTokens ?? 0) +
+      verifyResults.reduce((acc, r) => acc + (r.retryRun.tokens ?? 0), 0);
 
     if (criticalId) {
       const reason = `rejected: critical failure on cluster task "${criticalId}"`;
@@ -3343,6 +3347,7 @@ export async function runFailureClusterEvolution(options: {
         afterPassed: false,
         beforeScore: beforeTotalScore / eligibleCluster.length,
         afterScore: afterTotalScore / eligibleCluster.length,
+        afterCostTokens: clusterAfterTokens,
         admitted: false,
         provenance: clusterProvenance,
       });
@@ -3381,6 +3386,7 @@ export async function runFailureClusterEvolution(options: {
         afterPassed: afterPassed === eligibleCluster.length,
         beforeScore: beforeTotalScore / eligibleCluster.length,
         afterScore: afterTotalScore / eligibleCluster.length,
+        afterCostTokens: clusterAfterTokens,
         admitted: false,
         provenance: clusterProvenance,
       });
@@ -3422,6 +3428,7 @@ export async function runFailureClusterEvolution(options: {
         afterPassed: afterPassed === eligibleCluster.length,
         beforeScore: beforeTotalScore / eligibleCluster.length,
         afterScore: afterTotalScore / eligibleCluster.length,
+        afterCostTokens: clusterAfterTokens,
         admitted: false,
         provenance: clusterProvenance,
       });
@@ -3468,6 +3475,7 @@ export async function runFailureClusterEvolution(options: {
           afterPassed: afterPassed === eligibleCluster.length,
           beforeScore: beforeTotalScore / eligibleCluster.length,
           afterScore: afterTotalScore / eligibleCluster.length,
+          afterCostTokens: clusterAfterTokens,
           admitted: false,
           provenance: clusterProvenance,
         });
@@ -3508,6 +3516,7 @@ export async function runFailureClusterEvolution(options: {
       afterPassed: afterPassed === eligibleCluster.length,
       beforeScore: beforeTotalScore / eligibleCluster.length,
       afterScore: afterTotalScore / eligibleCluster.length,
+      afterCostTokens: clusterAfterTokens,
       admitted: true,
       provenance: clusterProvenance,
     });
