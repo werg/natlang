@@ -17,10 +17,33 @@
       "validate-verdict-json"
     ],
     "matches": {
+      "files": [
+        "nda.txt",
+        "contract.txt",
+        "spans.json",
+        "hypotheses.json",
+        "clauses.json",
+        "claims.json",
+        "corpus_subset.json",
+        "audit.json",
+        "verdicts.json",
+        "verdict.json"
+      ],
       "tags": [
         "evidence-verdicts",
         "verdict-validation",
-        "evidence-index"
+        "evidence-index",
+        "legal",
+        "contract",
+        "nda",
+        "cuad",
+        "tos",
+        "echr",
+        "contractnli",
+        "evidence",
+        "scifact",
+        "pubmed",
+        "biomedical"
       ]
     },
     "skill": "SKILL.md",

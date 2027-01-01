@@ -456,8 +456,9 @@ def classify_failure_mode(rec: dict[str, Any]) -> str:
     turns = int(costs.get("initialTurns") or rec.get("turns") or 0)
     summary = str(rec.get("verifierSummary") or "")
     trace = str(rec.get("traceSummary") or "")
+    fmode = str(rec.get("failureMode") or "")
     warnings = " | ".join(str(w) for w in (rec.get("warnings") or ()))
-    blob = f"{summary} {trace} {warnings}".lower()
+    blob = f"{summary} {fmode} {trace} {warnings}".lower()
 
     if tokens == 0 and turns <= 1:
         return "zero_token_abort"

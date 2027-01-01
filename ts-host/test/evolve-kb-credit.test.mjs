@@ -1061,3 +1061,81 @@ test('retrieveFromProjectKbEntries blocks cross-language leakage and suppresses 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('runFailureClusterEvolution exports architect trajectory and paired attemptIndex=1 repair trajectory', async () => {
+  const { runFailureClusterEvolution } = await import('../dist/evolution/loop.js');
+  const { FourChannelExporter } = await import('../dist/evolution/exporter.js');
+  const tmp = mkdtempSync(join(tmpdir(), 'natlang-cluster-export-'));
+  try {
+    const domainDir = join(tmp, 'domain');
+    const wsDir = join(tmp, 'ws');
+    const outDir = join(tmp, 'exports');
+    mkdirSync(join(domainDir, 'kernel'), { recursive: true });
+    mkdirSync(join(domainDir, 'packages'), { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(
+      join(domainDir, 'natlang.json'),
+      JSON.stringify({ schema: 'natlang.package/v2', name: 'test-dom', version: '0.1.0', include: ['kernel', 'packages'] }),
+    );
+    writeFileSync(join(domainDir, 'SKILL.md'), '# Test Domain\n');
+    writeFileSync(join(wsDir, 'README.md'), 'hello\n');
+    const exporter = new FourChannelExporter({ outDir });
+
+    const task = {
+      id: 'cluster_task_1',
+      domain: 'software-engineering',
+      taskFamily: 'unit-test',
+      sourceGroup: 'grp-1',
+      split: 'train',
+      prompt: 'Fix the bug',
+      sourceDir: wsDir,
+      verifierFn: async (workspaceRoot) => {
+        const fixed = existsSync(join(workspaceRoot, 'fixed.txt'));
+        return { passed: fixed, score: fixed ? 1.0 : 0.0, summary: fixed ? 'ok' : 'missing fixed.txt' };
+      },
+    };
+
+    const report = await runFailureClusterEvolution({
+      domainRoot: domainDir,
+      cluster: [
+        {
+          task,
+          initialPassed: false,
+          initialScore: 0,
+          verifierSummary: 'missing fixed.txt',
+          initialAttemptId: 'cluster_task_1:initial-0',
+        },
+      ],
+      executor: async ({ env, domainRoot }) => {
+        const hasFix = readFileSync(join(domainRoot, 'SKILL.md'), 'utf8').includes('WRITE_FIXED');
+        if (hasFix) {
+          writeFileSync(join(env.workspaceRoot, 'fixed.txt'), 'done\n');
+        }
+        return { output: hasFix ? 'fixed' : 'failed', turns: 1, tokens: 100 };
+      },
+      architect: async ({ candidateDomainRoot }) => {
+        writeFileSync(join(candidateDomainRoot, 'SKILL.md'), '# Test Domain\n\n- WRITE_FIXED\n');
+        return { actionKind: 'shared_package_edit', decisionSummary: 'Added WRITE_FIXED rule', architectTokens: 200 };
+      },
+      exporter,
+    });
+
+    assert.equal(report.admitted, true);
+    assert.equal(report.afterPassed, 1);
+    assert.equal(report.repairedResults?.cluster_task_1?.passed, true);
+    assert.equal(exporter.counts.architect, 1);
+    assert.equal(exporter.counts.executor, 1);
+    assert.equal(exporter.counts.adaptation, 1);
+
+    const execRows = readFileSync(join(outDir, 'executor_trajectories.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(execRows.length, 1);
+    assert.equal(execRows[0].attemptIndex, 1);
+    assert.equal(execRows[0].pairedWithAttemptId, 'cluster_task_1:initial-0');
+    assert.equal(execRows[0].passed, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

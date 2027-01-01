@@ -1164,7 +1164,7 @@ function resolveDomainExecutorNlSource(domainRoot: string): string {
  * milestones, full CallStore graphs, token/turn usage, and exercised capabilities.
  */
 export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): DomainExecutorFn {
-  return async ({ task, env, bundle, attemptIndex, domainRoot, remainingSeconds }) => {
+  return async ({ task, env, bundle, attemptIndex, domainRoot, remainingSeconds, suppressKbIds }) => {
     const traces: InvocationTrace[] = [];
     const capturedTurns: Record<string, unknown>[] = [];
     const actions: Array<{ tool: string; args: unknown; ok: boolean }> = [];
@@ -2736,6 +2736,17 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       ...config,
       ...(config.maxTurns !== undefined ? { maxTurns: config.maxTurns } : !config.driver ? { maxTurns: 50 } : {}),
     };
+    const suppressedKbSet = suppressKbIds?.length ? new Set(suppressKbIds.filter(Boolean)) : null;
+    const effectiveExperienceKb =
+      bundle.compiled.experienceKb && suppressedKbSet
+        ? {
+            retrieve: async (query: Parameters<NonNullable<typeof bundle.compiled.experienceKb>['retrieve']>[0]) => {
+              const hits = await bundle.compiled.experienceKb!.retrieve(query);
+              return hits.filter((h) => !suppressedKbSet.has(h.recordId));
+            },
+          }
+        : bundle.compiled.experienceKb;
+
     const acquired = await acquireRuntime(effectiveConfig, {
       programRoot: domainRoot,
       mountedPackages: bundle.mountedNames,
@@ -2751,7 +2762,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       compiler: {
         ...(bundle.compiled.compiledDecisions.size ? { compiledDecisions: bundle.compiled.compiledDecisions } : {}),
         ...(bundle.compiled.crispFastPaths.size ? { crispFastPaths: bundle.compiled.crispFastPaths } : {}),
-        ...(bundle.compiled.experienceKb ? { experienceKb: bundle.compiled.experienceKb } : {}),
+        ...(effectiveExperienceKb ? { experienceKb: effectiveExperienceKb } : {}),
       },
       trace: (tr) => {
         traces.push(tr);
@@ -2882,7 +2893,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       const runStartedMs = Date.now();
       let rawOutput: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] } | undefined;
       let failureMode: string | undefined;
-      const baseMaxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
+      const baseMaxSeconds = config.maxSeconds ?? (config.driver ? undefined : 180);
       const maxSeconds =
         typeof remainingSeconds === 'number' && Number.isFinite(remainingSeconds) && remainingSeconds > 0
           ? (baseMaxSeconds !== undefined ? Math.min(baseMaxSeconds, remainingSeconds) : remainingSeconds)
@@ -3874,7 +3885,7 @@ export function createNatlangDomainArchitect(
       let out:
         | { actionKind: 'shared_package_edit' | 'refactor' | 'compile' | 'retire'; decisionSummary: string }
         | undefined;
-      const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 60);
+      const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 180);
       const signal = maxSeconds ? AbortSignal.timeout(maxSeconds * 1000) : undefined;
       const priorsPath = join(candidateDomainRoot, '.natlang', 'adaptation-priors.json');
       let priorsBlock = '';
@@ -4066,7 +4077,7 @@ export function createNatlangDomainConsolidator(
         .join('\n')
         .slice(0, 12_000);
       const weakSummary = JSON.stringify(weakCapabilities.slice(0, 12), null, 2).slice(0, 2000);
-      const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 120);
+      const maxSeconds = config.maxSeconds ?? (config.driver ? undefined : 180);
       const signal = maxSeconds ? AbortSignal.timeout(maxSeconds * 1000) : undefined;
       const out = await acquired.runtime.run(
         () => consolidateCandidate(domain, files, kbSummary, weakSummary),

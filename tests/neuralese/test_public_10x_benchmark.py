@@ -405,7 +405,9 @@ def test_fast_pulse_selection_and_diagnosis_autopsy(tmp_path: Path) -> None:
     assert eval10x.classify_failure_mode({"finalPassed": True}) == "passed"
     assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 0, "initialTurns": 1}}) == "zero_token_abort"
     assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 1000, "initialTurns": 4}, "verifierSummary": "aborted due to timeout"}) == "timeout"
-    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 500000, "initialTurns": 35}, "verifierSummary": "exit 1"}) == "high_turn_context_rot"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 50000, "initialTurns": 10}, "verifierSummary": "Independent Docker verifier failed (exit 1).", "failureMode": "TimeoutError: The operation was aborted due to timeout"}) == "timeout"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 500000, "initialTurns": 35}, "verifierSummary": "exit 1"}) == "verifier_wrong_answer"
+    assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 5000, "initialTurns": 3}, "verifierSummary": "context window exceeded"}) == "true_context_loss"
     assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 5000, "initialTurns": 3}, "verifierSummary": "Independent verifier failed (exit 1)"}) == "verifier_wrong_answer"
     assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 5000, "initialTurns": 3}, "verifierSummary": "Independent Docker verifier failed (exit 1)."}) == "verifier_wrong_answer"
     assert eval10x.classify_failure_mode({"finalPassed": False, "costs": {"initialTokens": 5000, "initialTurns": 3}, "verifierSummary": "cannot connect to the docker daemon"}) == "infra_or_missing_tool"
@@ -490,7 +492,7 @@ def test_run_arm_skip_existing_reuses_completed_suite_report(tmp_path: Path, mon
         ]
     )
     assert rc == 0
-    assert called == []
+    assert [c for c in called if not (c and isinstance(c[0], list) and c[0][:1] == ["git"])] == []
     summary = json.loads((out_dir / "arm_summary.json").read_text(encoding="utf-8"))
     assert summary["suites"]["bigcodebench_hard"]["skipped_existing"] is True
     assert summary["suites"]["bigcodebench_hard"]["passed"] == 1

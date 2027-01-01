@@ -725,7 +725,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
       maxTurns: Math.min(maxTurns, 50),
-      maxSeconds: Math.min(maxSeconds ?? 60, 60),
+      maxSeconds: Math.min(maxSeconds ?? 180, 180),
       // Sanity regression gating must be deterministic (greedy T=0) so stochastic RL exploration
       // temperature on the training executor does not falsely veto valid playbook evolutions.
       temperature: 0,
@@ -1055,7 +1055,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       // Multi-task failure-cluster evolution: synthesize ONE general .nl procedure across sibling
       // failures in the same (domain, taskFamily) cluster instead of only batch-size-1 retries.
       if (useClusterEvolve && architect) {
-        const failedByFamily = new Map<string, FailureClusterItem[]>();
+        const failedByFamily = new Map<string, Array<{ resultIndex: number; item: FailureClusterItem }>>();
         for (let i = 0; i < results.length; i++) {
           const r = results[i]!;
           const rawTask = rawTasks[i];
@@ -1070,28 +1070,64 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           const key = `${fullTask.domain}::${fullTask.taskFamily ?? 'general'}`;
           const list = failedByFamily.get(key) ?? [];
           list.push({
-            task: fullTask,
-            initialPassed: r.finalPassed,
-            initialScore: r.finalScore,
-            verifierSummary: r.verifierSummary,
+            resultIndex: i,
+            item: {
+              task: fullTask,
+              initialPassed: r.finalPassed,
+              initialScore: r.finalScore,
+              verifierSummary: r.verifierSummary,
+              ...(r.traceSummary ? { traceSummary: r.traceSummary } : {}),
+              ...(r.initialAttemptId ? { initialAttemptId: r.initialAttemptId } : {}),
+            },
           });
           failedByFamily.set(key, list);
         }
-        for (const items of failedByFamily.values()) {
-          if (items.length < 2 && !useWaveEvolve) continue;
-          pendingSanityPassingSets.length = 0;
-          const clusterReport = await runFailureClusterEvolution({
-            domainRoot,
-            cluster: items.slice(0, 4),
-            executor: retryExecutor,
-            architect,
-            quickSanityCheck,
-            excludedIds,
-            exporter,
-          });
-          commitPendingSanityBaseline(clusterReport.admitted);
-          clusterEvolutions.push(clusterReport);
-          if (clusterReport.admitted) admissionsSinceConsolidation++;
+        const maxClustersPerFamily = useWaveEvolve ? 3 : 1;
+        for (const entries of failedByFamily.values()) {
+          if (entries.length < 2 && !useWaveEvolve) continue;
+          // Spread failures across distinct sourceGroups so each cluster covers diverse root causes.
+          const ordered = [...entries].sort((a, b) =>
+            String(a.item.task.sourceGroup ?? a.item.task.id).localeCompare(
+              String(b.item.task.sourceGroup ?? b.item.task.id),
+            ),
+          );
+          const clustersToRun: Array<typeof entries> = [];
+          for (let start = 0; start < ordered.length && clustersToRun.length < maxClustersPerFamily; start += 4) {
+            const slice = ordered.slice(start, start + 4);
+            if (slice.length >= 2 || (useWaveEvolve && clustersToRun.length === 0)) {
+              clustersToRun.push(slice);
+            }
+          }
+          for (const clusterSlice of clustersToRun) {
+            pendingSanityPassingSets.length = 0;
+            const clusterReport = await runFailureClusterEvolution({
+              domainRoot,
+              cluster: clusterSlice.map((e) => e.item),
+              executor: retryExecutor,
+              architect,
+              quickSanityCheck,
+              excludedIds,
+              exporter,
+            });
+            commitPendingSanityBaseline(clusterReport.admitted);
+            clusterEvolutions.push(clusterReport);
+            if (clusterReport.admitted) {
+              admissionsSinceConsolidation++;
+              for (const entry of clusterSlice) {
+                const updated = clusterReport.repairedResults?.[entry.item.task.id];
+                const target = results[entry.resultIndex];
+                if (updated && target) {
+                  target.architectIntervened = true;
+                  target.architectAdmitted = true;
+                  if (updated.passed || updated.score > target.finalScore) {
+                    target.finalPassed = updated.passed;
+                    target.finalScore = updated.score;
+                    target.verifierSummary = updated.verifierSummary;
+                  }
+                }
+              }
+            }
+          }
         }
       }
       if (consolidator && admissionsSinceConsolidation > 0) {

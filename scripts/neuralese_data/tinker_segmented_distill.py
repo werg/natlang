@@ -1348,9 +1348,14 @@ def run_segmented_distill_loop(
             ordered.extend(std_pool)
         return ordered
 
-    def _select_and_prepare_batch() -> tuple[list[RenderedSegment | SegmentedTurn], int]:
-        want = max(1, int(batch_segments))
+    def _select_and_prepare_batch(
+        want_override: int | None = None,
+        exclude_keys: set[str] | None = None,
+    ) -> tuple[list[RenderedSegment | SegmentedTurn], int]:
+        want = max(1, int(want_override if want_override is not None else batch_segments))
         candidates = _ordered_eligible_candidates()
+        if exclude_keys:
+            candidates = [s for s in candidates if segment_key(s) not in exclude_keys]
         if not candidates:
             return [], 0
         if not use_batched_e_step:
@@ -1427,226 +1432,250 @@ def run_segmented_distill_loop(
             rewards_all: list[float] = []
             act_lps_all: list[float] = []
             echo_all: list[float] = []
+            probed_keys_this_step: set[str] = set()
+            total_batch_probed = 0
+            min_active_target = max(2, int(batch_segments) // 2)
+            max_refill_rounds = 2 if float(max_easy_action_logprob) < 0.0 else 0
+            cur_batch = batch
 
-            if use_batched_e_step:
-                outcomes = sample_and_score_batch(
-                    batch,
-                    sampling_client=cur_sampler,
-                    tinker_mod=tinker_mod,
-                    renderer=renderer,
-                    tokenizer=tokenizer,
-                    k_samples=k_samples,
-                    max_thought_tokens=max_thought_tokens,
-                    sample_max_thought_tokens=sample_max_thought_tokens,
-                    max_prompt_tokens=max_prompt_tokens,
-                    rpc_timeout=rpc_timeout,
-                    lambda_len=lambda_len,
-                    lambda_echo=lambda_echo,
-                    penalize_truncated_thoughts=penalize_truncated_thoughts,
-                    truncation_penalty=truncation_penalty,
-                )
-            else:
-                outcomes = []
-                for item in batch:
-                    seg = item.segment if isinstance(item, RenderedSegment) else item
-                    prompt_ids, action_ids, scored = sample_and_score_segment(
-                        seg,
+            for refill_round in range(max_refill_rounds + 1):
+                if not cur_batch:
+                    break
+                total_batch_probed += len(cur_batch)
+                for item in cur_batch:
+                    s_obj = item.segment if isinstance(item, RenderedSegment) else item
+                    probed_keys_this_step.add(segment_key(s_obj))
+
+                if use_batched_e_step:
+                    outcomes = sample_and_score_batch(
+                        cur_batch,
                         sampling_client=cur_sampler,
                         tinker_mod=tinker_mod,
                         renderer=renderer,
                         tokenizer=tokenizer,
                         k_samples=k_samples,
                         max_thought_tokens=max_thought_tokens,
+                        sample_max_thought_tokens=sample_max_thought_tokens,
                         max_prompt_tokens=max_prompt_tokens,
                         rpc_timeout=rpc_timeout,
                         lambda_len=lambda_len,
                         lambda_echo=lambda_echo,
+                        penalize_truncated_thoughts=penalize_truncated_thoughts,
+                        truncation_penalty=truncation_penalty,
                     )
-                    if not prompt_ids or not action_ids:
-                        reason = 'empty'
-                    elif max_prompt_tokens > 0 and len(prompt_ids) + len(action_ids) > max_prompt_tokens:
-                        reason = 'too_long'
-                    elif len(scored) < 2:
-                        reason = 'truncated_thought'
-                    else:
-                        reason = None
-                    outcomes.append(
-                        SegmentScoreOutcome(seg, prompt_ids, action_ids, scored, drop_reason=reason)
-                    )
-
-            for outcome in outcomes:
-                seg = outcome.segment
-                k = segment_key(seg)
-                if outcome.drop_reason == 'too_long':
-                    dropped_too_long += 1
-                    skipped_unusable_keys.add(k)
-                    continue
-                if outcome.drop_reason == 'empty':
-                    skipped_unusable_keys.add(k)
-                    continue
-                if outcome.drop_reason == 'rpc_error':
-                    dropped_rpc_error += 1
-                    continue
-                # Only bump visit ledger for segments that were actually eligible and scored.
-                visits[k] = visits.get(k, 0) + 1
-                if outcome.drop_reason == 'truncated_thought':
-                    # If exactly 1 clean thought completed on a hard teacher action, rescue Pass-2 CE
-                    # instead of throwing the segment away when low_spread_ce_fallback is enabled.
-                    clean_single = [s for s in outcome.scored if not getattr(s, 'is_truncated', False)]
-                    if (
-                        low_spread_ce_fallback
-                        and seg.include_action_nll
-                        and len(outcome.action_ids) >= int(min_action_tokens)
-                        and clean_single
-                        and max(s.mean_action_logprob for s in clean_single) < float(ce_fallback_max_logprob)
-                    ):
-                        c_specs = build_action_ce_specs(
-                            prompt_ids=outcome.prompt_ids,
-                            scored_thoughts=clean_single,
-                            action_ids=outcome.action_ids,
-                            include_action_nll=seg.include_action_nll,
-                            top_k_em=1,
-                            action_nll_weight=action_nll_weight,
-                            is_repair_turn=seg.is_repair_turn,
+                else:
+                    outcomes = []
+                    for item in cur_batch:
+                        seg = item.segment if isinstance(item, RenderedSegment) else item
+                        prompt_ids, action_ids, scored = sample_and_score_segment(
+                            seg,
+                            sampling_client=cur_sampler,
+                            tinker_mod=tinker_mod,
+                            renderer=renderer,
+                            tokenizer=tokenizer,
+                            k_samples=k_samples,
+                            max_thought_tokens=max_thought_tokens,
+                            max_prompt_tokens=max_prompt_tokens,
+                            rpc_timeout=rpc_timeout,
+                            lambda_len=lambda_len,
+                            lambda_echo=lambda_echo,
                         )
-                        if c_specs:
-                            ce_only_kept += 1
-                            if seg.is_repair_turn:
-                                repair_kept += 1
-                            rewards_all.extend(s.reward for s in clean_single)
-                            act_lps_all.extend(s.mean_action_logprob for s in clean_single)
-                            echo_all.extend(s.echo_overlap for s in clean_single)
-                            all_ce_specs.extend(c_specs)
-                            continue
-                    dropped_truncated_thought += 1
-                    continue
-
-                if len(outcome.action_ids) < int(min_action_tokens):
-                    dropped_short_action += 1
-                    dropped_low_spread += 1
-                    continue
-
-                clean_scored = [s for s in outcome.scored if not getattr(s, 'is_truncated', False)]
-                min_act_lp = min((s.mean_action_logprob for s in clean_scored), default=-999.0)
-                if (
-                    float(max_easy_action_logprob) < 0.0
-                    and clean_scored
-                    and min_act_lp > float(max_easy_action_logprob)
-                    and not seg.is_repair_turn
-                ):
-                    # Student already assigns very high probability to the teacher's action across
-                    # every thought -> skip easy mastered segments rather than flattening updates.
-                    skipped_already_mastered += 1
-                    continue
-
-                active_scored = list(outcome.scored)
-                advs, kept = filter_and_normalize_thought_group(
-                    active_scored,
-                    action_token_count=len(outcome.action_ids),
-                    min_action_tokens=min_action_tokens,
-                    min_spread=min_spread,
-                )
-                if not kept and int(resample_low_spread_k) > 0:
-                    # Low reward variance across initial thoughts: draw extra samples at higher
-                    # temperature instead of throwing away 40% of examples or falling back to plain copy.
-                    try:
-                        if use_batched_e_step:
-                            extra_outcomes = sample_and_score_batch(
-                                [RenderedSegment(seg, outcome.prompt_ids, outcome.action_ids, '')],
-                                sampling_client=cur_sampler,
-                                tinker_mod=tinker_mod,
-                                renderer=renderer,
-                                tokenizer=tokenizer,
-                                k_samples=int(resample_low_spread_k),
-                                max_thought_tokens=max_thought_tokens,
-                                sample_max_thought_tokens=sample_max_thought_tokens,
-                                max_prompt_tokens=max_prompt_tokens,
-                                rpc_timeout=rpc_timeout,
-                                temperature=float(resample_temperature),
-                                lambda_len=lambda_len,
-                                lambda_echo=lambda_echo,
-                                penalize_truncated_thoughts=penalize_truncated_thoughts,
-                                truncation_penalty=truncation_penalty,
-                            )
-                            extra_scored = list(extra_outcomes[0].scored) if extra_outcomes else []
+                        if not prompt_ids or not action_ids:
+                            reason = 'empty'
+                        elif max_prompt_tokens > 0 and len(prompt_ids) + len(action_ids) > max_prompt_tokens:
+                            reason = 'too_long'
+                        elif len(scored) < 2:
+                            reason = 'truncated_thought'
                         else:
-                            _, _, extra_scored = sample_and_score_segment(
-                                seg,
-                                sampling_client=cur_sampler,
-                                tinker_mod=tinker_mod,
-                                renderer=renderer,
-                                tokenizer=tokenizer,
-                                k_samples=int(resample_low_spread_k),
-                                max_thought_tokens=max_thought_tokens,
-                                max_prompt_tokens=max_prompt_tokens,
-                                rpc_timeout=rpc_timeout,
-                                temperature=float(resample_temperature),
-                                lambda_len=lambda_len,
-                                lambda_echo=lambda_echo,
-                            )
-                        if extra_scored:
-                            active_scored = active_scored + list(extra_scored)
-                            advs, kept = filter_and_normalize_thought_group(
-                                active_scored,
-                                action_token_count=len(outcome.action_ids),
-                                min_action_tokens=min_action_tokens,
-                                min_spread=min_spread,
-                            )
-                            if kept:
-                                low_spread_rescued_by_resample += 1
-                    except Exception:
-                        pass
-                if not kept:
-                    # Distinguish mastered low-spread (student already assigns high prob to a_t*)
-                    # from HARD low-spread (student misses a_t* across all K thoughts -> rescue Pass-2 Action CE!).
-                    clean_scored = [s for s in active_scored if not getattr(s, 'is_truncated', False)]
-                    best_act_lp = max((s.mean_action_logprob for s in clean_scored), default=0.0)
-                    if (
-                        low_spread_ce_fallback
-                        and seg.include_action_nll
-                        and clean_scored
-                        and best_act_lp < float(ce_fallback_max_logprob)
-                    ):
-                        c_specs = build_action_ce_specs(
-                            prompt_ids=outcome.prompt_ids,
-                            scored_thoughts=clean_scored,
-                            action_ids=outcome.action_ids,
-                            include_action_nll=seg.include_action_nll,
-                            top_k_em=1,
-                            action_nll_weight=action_nll_weight,
-                            is_repair_turn=seg.is_repair_turn,
+                            reason = None
+                        outcomes.append(
+                            SegmentScoreOutcome(seg, prompt_ids, action_ids, scored, drop_reason=reason)
                         )
-                        if c_specs:
-                            ce_only_kept += 1
-                            if seg.is_repair_turn:
-                                repair_kept += 1
-                            rewards_all.extend(s.reward for s in clean_scored)
-                            act_lps_all.extend(s.mean_action_logprob for s in clean_scored)
-                            echo_all.extend(s.echo_overlap for s in clean_scored)
-                            all_ce_specs.extend(c_specs)
-                            continue
-                    dropped_low_spread += 1
-                    continue
-                kept_count += 1
-                if outcome.truncated_rescued:
-                    truncated_gspo_rescued += 1
-                if seg.is_repair_turn:
-                    repair_kept += 1
-                rewards_all.extend(s.reward for s in active_scored)
-                act_lps_all.extend(s.mean_action_logprob for s in active_scored)
-                echo_all.extend(s.echo_overlap for s in active_scored)
-                g_specs, c_specs = build_two_pass_masked_arrays(
-                    prompt_ids=outcome.prompt_ids,
-                    scored_thoughts=active_scored,
-                    advantages=advs,
-                    action_ids=outcome.action_ids,
-                    include_action_nll=seg.include_action_nll,
-                    top_k_em=top_k_em,
-                    action_nll_weight=action_nll_weight,
-                    is_repair_turn=seg.is_repair_turn,
+
+                for outcome in outcomes:
+                    seg = outcome.segment
+                    k = segment_key(seg)
+                    if outcome.drop_reason == 'too_long':
+                        dropped_too_long += 1
+                        skipped_unusable_keys.add(k)
+                        continue
+                    if outcome.drop_reason == 'empty':
+                        skipped_unusable_keys.add(k)
+                        continue
+                    if outcome.drop_reason == 'rpc_error':
+                        dropped_rpc_error += 1
+                        continue
+                    # Only bump visit ledger for segments that were actually eligible and scored.
+                    visits[k] = visits.get(k, 0) + 1
+                    if outcome.drop_reason == 'truncated_thought':
+                        # If exactly 1 clean thought completed on a hard teacher action, rescue Pass-2 CE
+                        # instead of throwing the segment away when low_spread_ce_fallback is enabled.
+                        clean_single = [s for s in outcome.scored if not getattr(s, 'is_truncated', False)]
+                        if (
+                            low_spread_ce_fallback
+                            and seg.include_action_nll
+                            and len(outcome.action_ids) >= int(min_action_tokens)
+                            and clean_single
+                            and max(s.mean_action_logprob for s in clean_single) < float(ce_fallback_max_logprob)
+                        ):
+                            c_specs = build_action_ce_specs(
+                                prompt_ids=outcome.prompt_ids,
+                                scored_thoughts=clean_single,
+                                action_ids=outcome.action_ids,
+                                include_action_nll=seg.include_action_nll,
+                                top_k_em=1,
+                                action_nll_weight=action_nll_weight,
+                                is_repair_turn=seg.is_repair_turn,
+                            )
+                            if c_specs:
+                                ce_only_kept += 1
+                                if seg.is_repair_turn:
+                                    repair_kept += 1
+                                rewards_all.extend(s.reward for s in clean_single)
+                                act_lps_all.extend(s.mean_action_logprob for s in clean_single)
+                                echo_all.extend(s.echo_overlap for s in clean_single)
+                                all_ce_specs.extend(c_specs)
+                                continue
+                        dropped_truncated_thought += 1
+                        continue
+
+                    if len(outcome.action_ids) < int(min_action_tokens):
+                        dropped_short_action += 1
+                        dropped_low_spread += 1
+                        continue
+
+                    clean_scored = [s for s in outcome.scored if not getattr(s, 'is_truncated', False)]
+                    min_act_lp = min((s.mean_action_logprob for s in clean_scored), default=-999.0)
+                    if (
+                        float(max_easy_action_logprob) < 0.0
+                        and clean_scored
+                        and min_act_lp > float(max_easy_action_logprob)
+                        and not seg.is_repair_turn
+                    ):
+                        # Student already assigns very high probability to the teacher's action across
+                        # every thought -> skip easy mastered segments rather than flattening updates.
+                        skipped_already_mastered += 1
+                        continue
+
+                    active_scored = list(outcome.scored)
+                    advs, kept = filter_and_normalize_thought_group(
+                        active_scored,
+                        action_token_count=len(outcome.action_ids),
+                        min_action_tokens=min_action_tokens,
+                        min_spread=min_spread,
+                    )
+                    if not kept and int(resample_low_spread_k) > 0:
+                        # Low reward variance across initial thoughts: draw extra samples at higher
+                        # temperature instead of throwing away 40% of examples or falling back to plain copy.
+                        try:
+                            if use_batched_e_step:
+                                extra_outcomes = sample_and_score_batch(
+                                    [RenderedSegment(seg, outcome.prompt_ids, outcome.action_ids, '')],
+                                    sampling_client=cur_sampler,
+                                    tinker_mod=tinker_mod,
+                                    renderer=renderer,
+                                    tokenizer=tokenizer,
+                                    k_samples=int(resample_low_spread_k),
+                                    max_thought_tokens=max_thought_tokens,
+                                    sample_max_thought_tokens=sample_max_thought_tokens,
+                                    max_prompt_tokens=max_prompt_tokens,
+                                    rpc_timeout=rpc_timeout,
+                                    temperature=float(resample_temperature),
+                                    lambda_len=lambda_len,
+                                    lambda_echo=lambda_echo,
+                                    penalize_truncated_thoughts=penalize_truncated_thoughts,
+                                    truncation_penalty=truncation_penalty,
+                                )
+                                extra_scored = list(extra_outcomes[0].scored) if extra_outcomes else []
+                            else:
+                                _, _, extra_scored = sample_and_score_segment(
+                                    seg,
+                                    sampling_client=cur_sampler,
+                                    tinker_mod=tinker_mod,
+                                    renderer=renderer,
+                                    tokenizer=tokenizer,
+                                    k_samples=int(resample_low_spread_k),
+                                    max_thought_tokens=max_thought_tokens,
+                                    max_prompt_tokens=max_prompt_tokens,
+                                    rpc_timeout=rpc_timeout,
+                                    temperature=float(resample_temperature),
+                                    lambda_len=lambda_len,
+                                    lambda_echo=lambda_echo,
+                                )
+                            if extra_scored:
+                                active_scored = active_scored + list(extra_scored)
+                                advs, kept = filter_and_normalize_thought_group(
+                                    active_scored,
+                                    action_token_count=len(outcome.action_ids),
+                                    min_action_tokens=min_action_tokens,
+                                    min_spread=min_spread,
+                                )
+                                if kept:
+                                    low_spread_rescued_by_resample += 1
+                        except Exception:
+                            pass
+                    if not kept:
+                        # Distinguish mastered low-spread (student already assigns high prob to a_t*)
+                        # from HARD low-spread (student misses a_t* across all K thoughts -> rescue Pass-2 Action CE!).
+                        clean_scored = [s for s in active_scored if not getattr(s, 'is_truncated', False)]
+                        best_act_lp = max((s.mean_action_logprob for s in clean_scored), default=0.0)
+                        if (
+                            low_spread_ce_fallback
+                            and seg.include_action_nll
+                            and clean_scored
+                            and best_act_lp < float(ce_fallback_max_logprob)
+                        ):
+                            c_specs = build_action_ce_specs(
+                                prompt_ids=outcome.prompt_ids,
+                                scored_thoughts=clean_scored,
+                                action_ids=outcome.action_ids,
+                                include_action_nll=seg.include_action_nll,
+                                top_k_em=1,
+                                action_nll_weight=action_nll_weight,
+                                is_repair_turn=seg.is_repair_turn,
+                            )
+                            if c_specs:
+                                ce_only_kept += 1
+                                if seg.is_repair_turn:
+                                    repair_kept += 1
+                                rewards_all.extend(s.reward for s in clean_scored)
+                                act_lps_all.extend(s.mean_action_logprob for s in clean_scored)
+                                echo_all.extend(s.echo_overlap for s in clean_scored)
+                                all_ce_specs.extend(c_specs)
+                                continue
+                        dropped_low_spread += 1
+                        continue
+                    kept_count += 1
+                    if outcome.truncated_rescued:
+                        truncated_gspo_rescued += 1
+                    if seg.is_repair_turn:
+                        repair_kept += 1
+                    rewards_all.extend(s.reward for s in active_scored)
+                    act_lps_all.extend(s.mean_action_logprob for s in active_scored)
+                    echo_all.extend(s.echo_overlap for s in active_scored)
+                    g_specs, c_specs = build_two_pass_masked_arrays(
+                        prompt_ids=outcome.prompt_ids,
+                        scored_thoughts=active_scored,
+                        advantages=advs,
+                        action_ids=outcome.action_ids,
+                        include_action_nll=seg.include_action_nll,
+                        top_k_em=top_k_em,
+                        action_nll_weight=action_nll_weight,
+                        is_repair_turn=seg.is_repair_turn,
+                    )
+                    all_gspo_specs.extend(g_specs)
+                    all_ce_specs.extend(c_specs)
+
+                # Active minibatch backfill: if mastered/dropped skips starved this step below
+                # `min_active_target` non-mastered segments, pull fresh unvisited segments so we
+                # never waste a Tinker optimizer step on 0 GSPO datums.
+                if (kept_count + ce_only_kept) >= min_active_target or refill_round >= max_refill_rounds:
+                    break
+                cur_batch, extra_too_long = _select_and_prepare_batch(
+                    want_override=int(batch_segments),
+                    exclude_keys=probed_keys_this_step,
                 )
-                all_gspo_specs.extend(g_specs)
-                all_ce_specs.extend(c_specs)
+                dropped_too_long += extra_too_long
 
             save_visit_ledger(ledger_path, visits, max_epochs=epoch_cap)
 
@@ -1686,7 +1715,7 @@ def run_segmented_distill_loop(
 
             row = {
                 'step': step,
-                'batch_segments': len(batch),
+                'batch_segments': total_batch_probed,
                 'kept_segments': kept_count,
                 'ce_only_segments_kept': ce_only_kept,
                 'truncated_gspo_rescued': truncated_gspo_rescued,

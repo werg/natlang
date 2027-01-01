@@ -63,7 +63,8 @@ def eval_sampler_on_port(
     eval_port: int,
     eval_out_dir: Path,
     pulse_per_suite: int = 18,
-    concurrency: int = 6,
+    concurrency: int = 1,
+    max_seconds: int = 240,
     benchmark_root: Path | None = None,
 ) -> dict[str, Any]:
     """Spin up a temporary Tinker proxy on `eval_port`, run held-out eval, and tear down cleanly."""
@@ -135,10 +136,12 @@ def eval_sampler_on_port(
             "--fast-pulse",
             "--pulse-per-suite",
             str(int(pulse_per_suite)),
+            "--suite-workers",
+            "6",
             "--task-concurrency",
-            str(int(concurrency)),
+            str(max(1, int(concurrency))),
             "--max-seconds",
-            "90",
+            str(max(60, int(max_seconds))),
         ]
         subprocess.run(cmd, cwd=str(REPO), env=env, check=False)
         summary_path = eval_out_dir / "arm_summary.json"
@@ -223,7 +226,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--live-port", type=int, default=18710)
     p.add_argument("--eval-port", type=int, default=18719)
     p.add_argument("--pulse-per-suite", type=int, default=18)
-    p.add_argument("--concurrency", type=int, default=6)
+    p.add_argument("--concurrency", type=int, default=1, help="Per-suite task concurrency across 6 parallel suites (1 -> 6 total concurrent episodes)")
+    p.add_argument("--max-seconds", type=int, default=240, help="Per-episode wall-clock timeout in seconds")
     p.add_argument("--step-interval", type=int, default=20)
     p.add_argument("--poll-seconds", type=int, default=120)
     p.add_argument("--once", action="store_true")
@@ -284,6 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         eval_out_dir=args.eval_root / label,
                         pulse_per_suite=args.pulse_per_suite,
                         concurrency=args.concurrency,
+                        max_seconds=args.max_seconds,
                         benchmark_root=args.benchmark_root,
                     )
                     overall = summary.get("overall") if isinstance(summary.get("overall"), dict) else summary

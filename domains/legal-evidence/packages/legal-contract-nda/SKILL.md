@@ -3,7 +3,8 @@
 Compose the mounted `.nl` thinking procedures (`adjudicateNdaClause.nl`, `auditCommercialClause.nl`, `judgeTosClause.nl`, `adjudicateRightsCase.nl`) with deterministic verifiers (`spanCitations`, `cuadAudit`, `tosAudit`, `findExcerpts`):
 
 1. **NDA / Span-Citation Audits (`adjudicateNdaClause.nl` + `spanCitations`):**
-   - Build compact span packets via `spanCitations.buildClauseAuditPackets(hypotheses, spans, { topK: 6 })` inside `eval`.
+   - Build ALL compact span packets in a single `eval` call via `spanCitations.buildClauseAuditPackets(hypotheses, spans, { topK: 6 })`.
+   - **Never loop sequentially over clauses calling `adjudicateNdaClause(...)` one by one** (serial nested LLM calls exceed wall-clock budgets on multi-clause NDAs). Adjudicate the full batch of compact span packets in 1–2 turns (or parallelize independent clauses with `askBatch(...)`).
    - Distinguish silence (`not_mentioned`, `spans: []`) from explicit prohibition (`contradicted`) and explicit permission/obligation (`entailed`); always inspect carve-outs (`except`, `unless`, `notwithstanding`).
    - Validate programmatically with `spanCitations.validateVerdictMap(verdicts, hypothesisIds, spans)` before writing `audit.json`.
 2. **Commercial Contract Clause Audits (`auditCommercialClause.nl` + `cuadAudit`):**

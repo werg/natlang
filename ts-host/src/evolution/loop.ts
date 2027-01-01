@@ -198,6 +198,7 @@ export type EvolutionStepResult = {
   domain: string;
   eligibility: TaskEligibility;
   split?: EvolutionSplit;
+  initialAttemptId?: string;
   mountedPackages: string[];
   appliedKbIds?: string[];
   compiledHit?: boolean;
@@ -215,6 +216,8 @@ export type EvolutionStepResult = {
   costs: SeparatedLearningCosts;
   milestones: MilestoneEvent[];
   verifierSummary: string;
+  failureMode?: string;
+  traceSummary?: string;
   warnings: string[];
   /** Opt-in adversarial spec-critic telemetry (omitted when spec-critic is disabled). */
   specCriticRan?: boolean;
@@ -1197,6 +1200,12 @@ export async function runLivingEvolutionStep(options: {
         initialRun.traceSummary ?? '',
       );
 
+    const isTimeoutFailure = (run: ExecutorRunOutput): boolean =>
+      /TimeoutError|aborted due to timeout|proxy_timeout|ETIMEDOUT|timed out/i.test(
+        `${run.failureMode ?? ''} ${run.traceSummary ?? ''}`,
+      );
+    const initialTimedOut = !initialPassed && isTimeoutFailure(initialRun);
+
     // Causal counterfactual note credit: NEVER assign fake ±0.35 lift from raw pass/fail (which rewards
     // notes attached to easy tasks). Instead, run paired with-notes vs without-notes counterfactual probes
     // on a deterministic fraction of tasks (`causalNoteProbeRate`, default 0.25) and credit only the real
@@ -1207,7 +1216,7 @@ export async function runLivingEvolutionStep(options: {
         ? Math.max(0, Math.min(1, options.causalNoteProbeRate))
         : 0.25;
     const appliedKbIds = [...new Set((initialRun.appliedKbIds ?? []).filter(Boolean))];
-    if (elig.canLearn && !initialInfraFailure && appliedKbIds.length > 0 && probeRate > 0) {
+    if (elig.canLearn && !initialInfraFailure && !initialTimedOut && appliedKbIds.length > 0 && probeRate > 0) {
       const hashBucket =
         createHash('sha256').update(`causal-probe:${task.id}`).digest().readUInt32BE(0) / 0xffffffff;
       if (probeRate >= 1 || hashBucket < probeRate) {
@@ -1269,6 +1278,8 @@ export async function runLivingEvolutionStep(options: {
             : undefined;
           const cfPassed = cfRubric ? cfRubric.passed : cfVerify.passed;
           const cfScore = cfRubric ? cfRubric.totalScore : cfVerify.score;
+          const cfTimedOut = !cfPassed && isTimeoutFailure(cfCollected.result);
+          if (!cfTimedOut) {
           const rawDelta = Number((initialScore - cfScore).toFixed(4));
           const causalDelta = initialCritical ? Math.min(-1.0, rawDelta) : rawDelta;
           const causalLabel: 'helped' | 'hurt' | 'neutral' =
@@ -1348,6 +1359,7 @@ export async function runLivingEvolutionStep(options: {
                 clearTimeout(timer);
               } catch { /* sidecar may be offline in unit tests */ }
             }
+          }
           }
         } catch {
           /* never fail a task on causal counterfactual probe */
@@ -2446,11 +2458,14 @@ export async function runLivingEvolutionStep(options: {
         : initialRun.autoChecks && Object.keys(initialRun.autoChecks).length > 0
           ? initialRun.autoChecks
           : undefined;
+    const finalFailureMode = finalRun.failureMode ?? initialRun.failureMode;
+    const finalTraceSummary = (finalRun.traceSummary ?? initialRun.traceSummary)?.slice(0, 1200);
     return {
       taskId: task.id,
       domain: task.domain,
       eligibility: elig.eligibility,
       ...(task.split ? { split: task.split } : {}),
+      initialAttemptId,
       mountedPackages: bundle.mountedNames,
       ...(finalRun.appliedKbIds?.length ? { appliedKbIds: finalRun.appliedKbIds } : initialRun.appliedKbIds?.length ? { appliedKbIds: initialRun.appliedKbIds } : {}),
       ...(finalRun.compiledHit || initialRun.compiledHit ? { compiledHit: true } : {}),
@@ -2468,6 +2483,8 @@ export async function runLivingEvolutionStep(options: {
       costs,
       milestones: finalMilestones,
       verifierSummary: finalSummary,
+      ...(finalFailureMode ? { failureMode: finalFailureMode } : {}),
+      ...(finalTraceSummary ? { traceSummary: finalTraceSummary } : {}),
       warnings: stepWarnings,
       ...(finalSpecCriticRan
         ? {
@@ -2992,6 +3009,7 @@ export type FailureClusterItem = {
   initialScore: number;
   verifierSummary: string;
   traceSummary?: string;
+  initialAttemptId?: string;
 };
 
 export type ClusterEvolutionReport = {
@@ -3006,6 +3024,7 @@ export type ClusterEvolutionReport = {
   afterTotalScore: number;
   method?: 'nl_procedure' | 'crisp_helper' | 'kb' | 'prompt_refactor' | 'crisp_fast_path';
   targetComponent?: string;
+  repairedResults?: Record<string, { passed: boolean; score: number; verifierSummary: string }>;
 };
 
 /**
@@ -3101,12 +3120,65 @@ export async function runFailureClusterEvolution(options: {
       triggerReason: 'failure',
     });
 
+    const clusterTaskId = `cluster:${eligibleCluster.map((c) => c.task.id).slice(0, 3).join('+')}`;
+    const clusterAttemptId = `${clusterTaskId}:arch:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+    const clusterFailedAttemptId = anchor.initialAttemptId ?? `${anchor.task.id}:initial`;
+    const clusterProvenance = readGitProvenance(root);
+    const emitClusterArchitect = (args: {
+      admitted: boolean;
+      reason: string;
+      changedFiles: string[];
+      fileDiffs?: Record<string, string>;
+      sanityCheckRan: boolean;
+      afterScore: number;
+      criticalFailure: boolean;
+    }) => {
+      options.exporter?.recordArchitect({
+        domain: anchor.task.domain,
+        taskId: clusterTaskId,
+        taskFamily: anchor.task.taskFamily,
+        sourceGroup: anchor.task.sourceGroup,
+        split: 'train',
+        attemptId: clusterAttemptId,
+        failedAttemptId: clusterFailedAttemptId,
+        actionKind: intervention?.actionKind ?? 'shared_package_edit',
+        architectModelId: intervention?.architectModelId,
+        usedStrongerModel: Boolean(intervention?.usedStrongerModel),
+        callId: intervention?.callId,
+        mountedPackages: bundle.mountedNames,
+        inputSummary: clusterDigest.slice(0, 2400),
+        decisionSummary: intervention?.decisionSummary,
+        changedFiles: args.changedFiles,
+        fileDiffs: args.fileDiffs ?? {},
+        sanityCheckRan: args.sanityCheckRan,
+        admitted: args.admitted,
+        ...(args.admitted ? { admissionTier: 'student_verified' as const } : {}),
+        reason: args.reason,
+        tokens: (intervention?.diagnosisTokens ?? 0) + (intervention?.architectTokens ?? 0),
+        beforeScore: beforeTotalScore / eligibleCluster.length,
+        afterScore: args.afterScore,
+        criticalFailure: args.criticalFailure,
+        ...(intervention?.trajectory?.length ? { trajectory: intervention.trajectory } : {}),
+        ...(intervention?.executionGraph?.length ? { executionGraph: intervention.executionGraph } : {}),
+        provenance: clusterProvenance,
+      });
+    };
+
     if (!intervention || intervention.failed) {
+      const reason = intervention?.failureReason ?? 'architect returned no cluster intervention';
+      emitClusterArchitect({
+        admitted: false,
+        reason,
+        changedFiles: [],
+        sanityCheckRan: false,
+        afterScore: beforeTotalScore / eligibleCluster.length,
+        criticalFailure: false,
+      });
       return {
         domainRoot: root,
         clusterSize: eligibleCluster.length,
         admitted: false,
-        reason: intervention?.failureReason ?? 'architect returned no cluster intervention',
+        reason,
         changedFiles: [],
         beforePassed,
         afterPassed: beforePassed,
@@ -3117,11 +3189,20 @@ export async function runFailureClusterEvolution(options: {
 
     const diff = computeCandidateDiffs(root, candidateDomainRoot);
     if (!diff.changedFiles.length) {
+      const reason = 'architect made no substantive changes to candidate domain';
+      emitClusterArchitect({
+        admitted: false,
+        reason,
+        changedFiles: [],
+        sanityCheckRan: false,
+        afterScore: beforeTotalScore / eligibleCluster.length,
+        criticalFailure: false,
+      });
       return {
         domainRoot: root,
         clusterSize: eligibleCluster.length,
         admitted: false,
-        reason: 'architect made no substantive changes to candidate domain',
+        reason,
         changedFiles: [],
         beforePassed,
         afterPassed: beforePassed,
@@ -3137,11 +3218,21 @@ export async function runFailureClusterEvolution(options: {
     });
     const domainErrs = domainCheck.diagnostics.filter((d) => d.severity === 'error');
     if (domainErrs.length > 0) {
+      const reason = `candidate failed domain check: ${domainErrs[0]!.message}`;
+      emitClusterArchitect({
+        admitted: false,
+        reason,
+        changedFiles: diff.changedFiles,
+        fileDiffs: diff.fileDiffs,
+        sanityCheckRan: false,
+        afterScore: beforeTotalScore / eligibleCluster.length,
+        criticalFailure: false,
+      });
       return {
         domainRoot: root,
         clusterSize: eligibleCluster.length,
         admitted: false,
-        reason: `candidate failed domain check: ${domainErrs[0]!.message}`,
+        reason,
         changedFiles: diff.changedFiles,
         beforePassed,
         afterPassed: beforePassed,
@@ -3152,15 +3243,59 @@ export async function runFailureClusterEvolution(options: {
 
     const verifyResults = await Promise.all(
       eligibleCluster.map(async (item) => {
-        const stepRes = await runLivingEvolutionStep({
-          domainRoot: candidateDomainRoot,
-          task: item.task,
-          executor: options.executor,
-          excludedIds: mergedExclusions,
-          persistCapabilityGraph: false,
-          causalNoteProbeRate: 0,
-        });
-        return { item, stepRes };
+        const retryEnv = await createTaskEnvironment(item.task);
+        try {
+          const retryAvail = discoverDomainPackages(candidateDomainRoot);
+          const retryWsFiles = await retryEnv.listFiles();
+          const retryMatched = matchDomainPackages(retryAvail, {
+            domain: item.task.domain,
+            files: retryWsFiles,
+            tags: item.task.tags,
+            taskText: item.task.prompt,
+          });
+          const retryPkgIds = [...new Set([...retryMatched.map((m) => m.pkg.id), ...(item.task.packages ?? [])])];
+          const retryBundle = mountDomainPackages(candidateDomainRoot, retryPkgIds, {
+            domain: item.task.domain,
+            capabilityGraph: openUnifiedMemory(root).loadCapabilityGraph(),
+          });
+          const collected = await withMilestoneCollector(() =>
+            options.executor({
+              task: item.task,
+              env: retryEnv,
+              bundle: retryBundle,
+              attemptIndex: 1,
+              domainRoot: candidateDomainRoot,
+            }),
+          );
+          const verif = await retryEnv.verify();
+          const rub = item.task.rubric
+            ? await evaluateRubric(
+                item.task.rubric,
+                { output: collected.result.output, workspaceRoot: retryEnv.workspaceRoot, milestones: collected.milestones },
+                { envResult: verif },
+              )
+            : undefined;
+          const finalPassed = rub ? rub.passed : verif.passed;
+          const finalScore = rub ? rub.totalScore : verif.score;
+          const criticalFailure = Boolean(verif.criticalFailure || rub?.criticalFailure);
+          const verifierSummary = rub ? `${verif.summary} | rubric=${rub.totalScore.toFixed(2)}` : verif.summary;
+          const wsDiff = captureWorkspaceDiff(retryEnv.workspaceRoot);
+          return {
+            item,
+            retryRun: collected.result,
+            retryMilestones: collected.milestones,
+            retryBundle,
+            wsDiff,
+            stepRes: {
+              finalPassed,
+              finalScore,
+              criticalFailure,
+              verifierSummary,
+            },
+          };
+        } finally {
+          await retryEnv.dispose();
+        }
       }),
     );
     let afterPassed = 0;
@@ -3187,11 +3322,35 @@ export async function runFailureClusterEvolution(options: {
     );
 
     if (criticalId) {
+      const reason = `rejected: critical failure on cluster task "${criticalId}"`;
+      emitClusterArchitect({
+        admitted: false,
+        reason,
+        changedFiles: diff.changedFiles,
+        fileDiffs: diff.fileDiffs,
+        sanityCheckRan: false,
+        afterScore: afterTotalScore / eligibleCluster.length,
+        criticalFailure: true,
+      });
+      options.exporter?.recordAdaptation({
+        domain: anchor.task.domain,
+        taskId: clusterTaskId,
+        taskFamily: anchor.task.taskFamily,
+        split: 'train',
+        method: classified.method,
+        targetComponent: classified.targetComponent,
+        beforePassed: beforePassed === eligibleCluster.length,
+        afterPassed: false,
+        beforeScore: beforeTotalScore / eligibleCluster.length,
+        afterScore: afterTotalScore / eligibleCluster.length,
+        admitted: false,
+        provenance: clusterProvenance,
+      });
       return {
         domainRoot: root,
         clusterSize: eligibleCluster.length,
         admitted: false,
-        reason: `rejected: critical failure on cluster task "${criticalId}"`,
+        reason,
         changedFiles: diff.changedFiles,
         beforePassed,
         afterPassed,
@@ -3201,11 +3360,35 @@ export async function runFailureClusterEvolution(options: {
       };
     }
     if (regressedId) {
+      const reason = `rejected: regression on cluster task "${regressedId}"`;
+      emitClusterArchitect({
+        admitted: false,
+        reason,
+        changedFiles: diff.changedFiles,
+        fileDiffs: diff.fileDiffs,
+        sanityCheckRan: false,
+        afterScore: afterTotalScore / eligibleCluster.length,
+        criticalFailure: false,
+      });
+      options.exporter?.recordAdaptation({
+        domain: anchor.task.domain,
+        taskId: clusterTaskId,
+        taskFamily: anchor.task.taskFamily,
+        split: 'train',
+        method: classified.method,
+        targetComponent: classified.targetComponent,
+        beforePassed: beforePassed === eligibleCluster.length,
+        afterPassed: afterPassed === eligibleCluster.length,
+        beforeScore: beforeTotalScore / eligibleCluster.length,
+        afterScore: afterTotalScore / eligibleCluster.length,
+        admitted: false,
+        provenance: clusterProvenance,
+      });
       return {
         domainRoot: root,
         clusterSize: eligibleCluster.length,
         admitted: false,
-        reason: `rejected: regression on cluster task "${regressedId}"`,
+        reason,
         changedFiles: diff.changedFiles,
         beforePassed,
         afterPassed,
@@ -3218,11 +3401,35 @@ export async function runFailureClusterEvolution(options: {
     const improvedCluster =
       afterPassed > beforePassed || (afterPassed >= beforePassed && afterTotalScore > beforeTotalScore + 1e-6);
     if (!improvedCluster) {
+      const reason = `rejected: no net cluster improvement (${beforePassed}/${eligibleCluster.length} -> ${afterPassed}/${eligibleCluster.length})`;
+      emitClusterArchitect({
+        admitted: false,
+        reason,
+        changedFiles: diff.changedFiles,
+        fileDiffs: diff.fileDiffs,
+        sanityCheckRan: false,
+        afterScore: afterTotalScore / eligibleCluster.length,
+        criticalFailure: false,
+      });
+      options.exporter?.recordAdaptation({
+        domain: anchor.task.domain,
+        taskId: clusterTaskId,
+        taskFamily: anchor.task.taskFamily,
+        split: 'train',
+        method: classified.method,
+        targetComponent: classified.targetComponent,
+        beforePassed: beforePassed === eligibleCluster.length,
+        afterPassed: afterPassed === eligibleCluster.length,
+        beforeScore: beforeTotalScore / eligibleCluster.length,
+        afterScore: afterTotalScore / eligibleCluster.length,
+        admitted: false,
+        provenance: clusterProvenance,
+      });
       return {
         domainRoot: root,
         clusterSize: eligibleCluster.length,
         admitted: false,
-        reason: `rejected: no net cluster improvement (${beforePassed}/${eligibleCluster.length} -> ${afterPassed}/${eligibleCluster.length})`,
+        reason,
         changedFiles: diff.changedFiles,
         beforePassed,
         afterPassed,
@@ -3232,17 +3439,43 @@ export async function runFailureClusterEvolution(options: {
       };
     }
 
+    let sanityCheckRan = false;
     if (options.quickSanityCheck) {
+      sanityCheckRan = true;
       const sanity = await options.quickSanityCheck(candidateDomainRoot, {
         changedFiles: diff.changedFiles,
         newlyAddedKbRecords: [],
       });
       if (!sanity.ok || sanity.criticalFailure) {
+        const reason = sanity.reason ?? 'cluster candidate failed sanity check';
+        emitClusterArchitect({
+          admitted: false,
+          reason,
+          changedFiles: diff.changedFiles,
+          fileDiffs: diff.fileDiffs,
+          sanityCheckRan: true,
+          afterScore: afterTotalScore / eligibleCluster.length,
+          criticalFailure: Boolean(sanity.criticalFailure),
+        });
+        options.exporter?.recordAdaptation({
+          domain: anchor.task.domain,
+          taskId: clusterTaskId,
+          taskFamily: anchor.task.taskFamily,
+          split: 'train',
+          method: classified.method,
+          targetComponent: classified.targetComponent,
+          beforePassed: beforePassed === eligibleCluster.length,
+          afterPassed: afterPassed === eligibleCluster.length,
+          beforeScore: beforeTotalScore / eligibleCluster.length,
+          afterScore: afterTotalScore / eligibleCluster.length,
+          admitted: false,
+          provenance: clusterProvenance,
+        });
         return {
           domainRoot: root,
           clusterSize: eligibleCluster.length,
           admitted: false,
-          reason: sanity.reason ?? 'cluster candidate failed sanity check',
+          reason,
           changedFiles: diff.changedFiles,
           beforePassed,
           afterPassed,
@@ -3254,9 +3487,19 @@ export async function runFailureClusterEvolution(options: {
     }
 
     publishCandidateChanges(root, candidateDomainRoot, diff.changedFiles, diff.deletedFiles);
+    const admitReason = `admitted: cluster improved ${beforePassed}/${eligibleCluster.length} -> ${afterPassed}/${eligibleCluster.length}`;
+    emitClusterArchitect({
+      admitted: true,
+      reason: admitReason,
+      changedFiles: diff.changedFiles,
+      fileDiffs: diff.fileDiffs,
+      sanityCheckRan,
+      afterScore: afterTotalScore / eligibleCluster.length,
+      criticalFailure: false,
+    });
     options.exporter?.recordAdaptation({
       domain: anchor.task.domain,
-      taskId: `cluster:${eligibleCluster.map((c) => c.task.id).slice(0, 3).join('+')}`,
+      taskId: clusterTaskId,
       taskFamily: anchor.task.taskFamily,
       split: 'train',
       method: classified.method,
@@ -3266,19 +3509,70 @@ export async function runFailureClusterEvolution(options: {
       beforeScore: beforeTotalScore / eligibleCluster.length,
       afterScore: afterTotalScore / eligibleCluster.length,
       admitted: true,
-      provenance: readGitProvenance(root),
+      provenance: clusterProvenance,
     });
+
+    const repairedResults: Record<string, { passed: boolean; score: number; verifierSummary: string }> = {};
+    for (const { item, retryRun, retryMilestones, retryBundle, wsDiff, stepRes } of verifyResults) {
+      repairedResults[item.task.id] = {
+        passed: stepRes.finalPassed,
+        score: stepRes.finalScore,
+        verifierSummary: stepRes.verifierSummary,
+      };
+      if (stepRes.finalPassed && !item.initialPassed) {
+        const retryAttemptId = `${item.task.id}:cluster-retry:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+        options.exporter?.recordExecutor({
+          domain: item.task.domain,
+          taskId: item.task.id,
+          taskFamily: item.task.taskFamily,
+          sourceGroup: item.task.sourceGroup,
+          split: 'train',
+          attemptId: retryAttemptId,
+          attemptIndex: 1,
+          ...(item.initialAttemptId ? { pairedWithAttemptId: item.initialAttemptId } : {}),
+          modelId: retryRun.modelId,
+          callId: retryRun.callId,
+          mountedPackages: retryBundle.mountedNames,
+          mountedCapabilities: [...new Set([...(item.task.capabilities ?? []), ...retryBundle.providedCapabilities])],
+          exercisedCapabilities: retryRun.exercisedCapabilities ?? [],
+          ...(retryRun.calledProcedures?.length ? { calledProcedures: retryRun.calledProcedures } : {}),
+          ...(typeof retryRun.nestedChildCalls === 'number' ? { nestedChildCalls: retryRun.nestedChildCalls } : {}),
+          ...(retryRun.activeWeightAdapters?.length ? { activeWeightAdapters: retryRun.activeWeightAdapters } : {}),
+          ...(retryRun.activeSoftStates?.length ? { activeSoftStates: retryRun.activeSoftStates } : {}),
+          ...(retryRun.retrievedKbIds?.length ? { retrievedKbIds: retryRun.retrievedKbIds } : {}),
+          ...(retryRun.appliedKbIds?.length ? { appliedKbIds: retryRun.appliedKbIds } : {}),
+          prompt: item.task.prompt,
+          output: retryRun.output,
+          actions: retryRun.actions,
+          ...(wsDiff ? { workspaceDiff: wsDiff } : {}),
+          passed: true,
+          reward: stepRes.finalScore,
+          criticalFailure: false,
+          strongerModelAssisted: Boolean(retryRun.strongerModelAssisted || intervention.usedStrongerModel),
+          compiledHit: Boolean(retryRun.compiledHit),
+          turns: retryRun.turns ?? 1,
+          tokens: retryRun.tokens ?? 0,
+          milestones: retryMilestones,
+          verifierSummary: stepRes.verifierSummary,
+          traceSummary: retryRun.traceSummary,
+          ...(retryRun.trajectory?.length ? { trajectory: retryRun.trajectory } : {}),
+          ...(retryRun.executionGraph?.length ? { executionGraph: retryRun.executionGraph } : {}),
+          provenance: clusterProvenance,
+        });
+      }
+    }
 
     return {
       domainRoot: root,
       clusterSize: eligibleCluster.length,
       admitted: true,
-      reason: `admitted: cluster improved ${beforePassed}/${eligibleCluster.length} -> ${afterPassed}/${eligibleCluster.length}`,
+      reason: admitReason,
       changedFiles: diff.changedFiles,
       beforePassed,
       afterPassed,
       beforeTotalScore,
       afterTotalScore,
+      repairedResults,
       ...classified,
     };
   } finally {
