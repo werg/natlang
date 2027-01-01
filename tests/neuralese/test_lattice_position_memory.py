@@ -2271,3 +2271,58 @@ def test_end_to_end_cli_handoff_gx10_seesaw_lattice_fwem(tmp_path: Path) -> None
     parsed_mtr = mtr_train.build_parser().parse_args(mtr_cmd[mtr_idx + 1 :])
     assert parsed_mtr.steps == parsed_seesaw.mtr_steps
     assert parsed_mtr.warmup_fixed_reads == parsed_seesaw.mtr_warmup_fixed_reads
+
+
+def test_hindsight_position_memory_strictly_populates_kb_from_suffix_only() -> None:
+    """Verify hindsight training never populates the KB from prefixes: only suffixes enter the KB
+    while consumer edits/NLL run strictly on prefixes."""
+    import train_lattice_position_memory as lat_train
+
+    seq_a = list(range(100, 120))  # 20 tokens: prefix 100..109, suffix 110..119
+    seq_b = list(range(200, 220))  # 20 tokens: prefix 200..209, suffix 210..219
+    ext_donor = list(range(300, 316))
+
+    sources = [
+        {"id": "traj_a", "scope": "default", "token_ids": seq_a},
+        {"id": "traj_b", "scope": "default", "token_ids": seq_b},
+        {"id": "donor_c", "scope": "default", "token_ids": ext_donor},
+    ]
+
+    # Case 1: Self-hindsight (consumers omitted) -> strictly splits into suffix-only KB & prefix targets.
+    src_out, cons_out, applied = lat_train._prepare_hindsight_splits(
+        sources, [], hindsight_suffix_only=True, suffix_frac=0.5
+    )
+    assert applied is True
+    assert len(src_out) == 3 and len(cons_out) == 3
+    for s_row, c_row, orig in zip(src_out, cons_out, [seq_a, seq_b, ext_donor]):
+        assert s_row["hindsight_part"] == "suffix"
+        assert c_row["hindsight_part"] == "prefix"
+        assert c_row["token_ids"] + s_row["token_ids"] == orig
+        assert set(s_row["token_ids"]).isdisjoint(set(c_row["token_ids"]))
+
+    # Case 2: Overlapping sources & consumers -> overlapping rows split suffix->KB / prefix->consumer,
+    # while non-overlapping external donors are preserved in KB.
+    consumers_overlap = [
+        {"id": "traj_a", "scope": "default", "token_ids": seq_a},
+        {"id": "traj_b", "scope": "default", "token_ids": seq_b},
+    ]
+    src_ov, cons_ov, applied_ov = lat_train._prepare_hindsight_splits(
+        sources, consumers_overlap, hindsight_suffix_only=True, suffix_frac=0.5
+    )
+    assert applied_ov is True
+    assert len(cons_ov) == 2
+    assert len(src_ov) == 3  # 2 suffix splits + 1 external donor_c
+    src_by_id = {r["id"]: r for r in src_ov}
+    cons_by_id = {r["id"]: r for r in cons_ov}
+    assert src_by_id["traj_a"]["token_ids"] == seq_a[10:]
+    assert cons_by_id["traj_a"]["token_ids"] == seq_a[:10]
+    assert src_by_id["donor_c"]["token_ids"] == ext_donor
+
+    # Case 3: Fully disjoint external source & consumer corpora pass through untouched.
+    disjoint_cons = [{"id": "task_q", "scope": "default", "token_ids": list(range(400, 412))}]
+    src_dj, cons_dj, applied_dj = lat_train._prepare_hindsight_splits(
+        sources, disjoint_cons, hindsight_suffix_only=True
+    )
+    assert applied_dj is False
+    assert src_dj == sources and cons_dj == disjoint_cons
+

@@ -139,6 +139,76 @@ def _render_row_to_token_ids(
     return []
 
 
+def _split_hindsight_prefix_suffix(
+    token_ids: Sequence[int],
+    *,
+    suffix_frac: float = 0.5,
+) -> tuple[list[int], list[int]]:
+    """Split a trajectory into ``(prefix_ids, suffix_ids)`` for strictly suffix-only hindsight KB training.
+
+    Hindsight training MUST populate the knowledge base strictly from the suffix (never the prefix)
+    and generate edits to the prefix based on that suffix-populated KB.
+    """
+    ids = [int(t) for t in token_ids]
+    n = len(ids)
+    if n < 8:
+        mid = max(2, n // 2)
+        return ids[:mid], ids[mid:]
+    frac = max(0.2, min(0.8, float(suffix_frac)))
+    split = max(4, min(n - 4, int(round(n * (1.0 - frac)))))
+    return ids[:split], ids[split:]
+
+
+def _prepare_hindsight_splits(
+    sources: Sequence[dict[str, Any]],
+    consumers: Sequence[dict[str, Any]],
+    *,
+    hindsight_suffix_only: bool = True,
+    suffix_frac: float = 0.5,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Ensure hindsight training NEVER populates the KB from prefixes.
+
+    When ``consumers`` is empty or shares sequences with ``sources`` (self-hindsight trajectories),
+    each shared sequence is split into ``(prefix, suffix)`` so ONLY the suffix enters the KB and
+    edits/NLL are computed strictly on the prefix. Disjoint external source/consumer corpora pass
+    through unchanged.
+    """
+    src_list = [dict(r) for r in sources]
+    cons_list = [dict(r) for r in consumers]
+    if not hindsight_suffix_only:
+        return src_list, (cons_list if cons_list else list(src_list)), False
+
+    src_by_key = {(r["id"], tuple(r["token_ids"])): idx for idx, r in enumerate(src_list)}
+    self_hindsight = (not cons_list) or any(
+        (c["id"], tuple(c["token_ids"])) in src_by_key for c in cons_list
+    )
+    if not self_hindsight:
+        return src_list, cons_list, False
+
+    target_rows = cons_list if cons_list else src_list
+    new_sources: list[dict[str, Any]] = []
+    new_consumers: list[dict[str, Any]] = []
+    split_keys: set[tuple[str, tuple[int, ...]]] = set()
+    for row in target_rows:
+        key = (row["id"], tuple(row["token_ids"]))
+        if not cons_list or key in src_by_key:
+            pref_ids, suff_ids = _split_hindsight_prefix_suffix(
+                row["token_ids"], suffix_frac=suffix_frac
+            )
+            if len(pref_ids) >= 2 and len(suff_ids) >= 2:
+                new_sources.append({**row, "token_ids": suff_ids, "hindsight_part": "suffix"})
+                new_consumers.append({**row, "token_ids": pref_ids, "hindsight_part": "prefix"})
+                split_keys.add(key)
+        else:
+            new_consumers.append(row)
+    # Preserve any non-overlapping external distractor/donor sources alongside suffix entries.
+    for row in src_list:
+        key = (row["id"], tuple(row["token_ids"]))
+        if key not in split_keys:
+            new_sources.append(row)
+    return new_sources, new_consumers, True
+
+
 def _prepare_token_split(
     rows: Sequence[Mapping[str, Any]],
     tokenizer: Any,
@@ -405,8 +475,12 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
 
     if not sources:
         raise ValueError(f"No valid source sequences found in {args.sources}")
-    if not consumers:
-        consumers = list(sources)
+    sources, consumers, hindsight_suffix_applied = _prepare_hindsight_splits(
+        sources,
+        consumers,
+        hindsight_suffix_only=bool(getattr(args, "hindsight_suffix_only", True)),
+        suffix_frac=float(getattr(args, "hindsight_suffix_frac", 0.5)),
+    )
     eval_split = held if held else consumers
 
     all_scopes = tuple(dict.fromkeys([*(r["scope"] for r in sources), *(r["scope"] for r in consumers)])) or ("default",)
@@ -919,7 +993,12 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
             "control_projector": str(control_proj_path),
             "source_writer": str(source_writer_path),
         },
-        "splits": {"sources": len(sources), "consumers": len(consumers), "held": len(held)},
+        "splits": {
+            "sources": len(sources),
+            "consumers": len(consumers),
+            "held": len(held),
+            "hindsight_suffix_only_applied": hindsight_suffix_applied,
+        },
         "scopes": list(lkb.scopes),
         "scoped_bank_count": len(lkb._scope_banks),
         "written_initial_records": written_initial,
@@ -942,7 +1021,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lfm-base", "--base", dest="lfm_base", type=Path, default=None, help="Optional HF base snapshot dir")
     ap.add_argument("--model", type=Path, default=None, help="Optional legacy model spec JSON (ignored when checkpoint provides config)")
     ap.add_argument("--sources", type=Path, required=True, help="Sources split JSONL")
-    ap.add_argument("--consumers", type=Path, required=True, help="Consumers split JSONL")
+    ap.add_argument("--consumers", type=Path, default=None, help="Optional consumers split JSONL (omit for suffix-to-prefix hindsight training)")
+    ap.add_argument(
+        "--hindsight-suffix-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enforce suffix-only hindsight KB population (write ONLY suffixes to KB, generate edits strictly on prefixes; default: True)",
+    )
+    ap.add_argument(
+        "--hindsight-suffix-frac",
+        type=float,
+        default=0.5,
+        help="Fraction of each self-hindsight trajectory reserved for the suffix written to the KB (default: 0.5)",
+    )
     ap.add_argument("--held", type=Path, default=None, help="Held-out split JSONL")
     ap.add_argument("--output", type=Path, required=True, help="Export directory for position-memory.pt + lattice_kb.pt + kv_editor.pt + control_projector.pt")
 
