@@ -115,29 +115,31 @@ def eval_sampler_on_port(
             raise RuntimeError(f"Temp eval proxy on :{eval_port} never became healthy")
 
         eval_out_dir.mkdir(parents=True, exist_ok=True)
+        if benchmark_root is None:
+            raise ValueError("benchmark_root (--suite-dir) is required for eval_public_10x_benchmark.py run-arm")
         cmd = [
             py,
             "-u",
             str(HERE / "eval_public_10x_benchmark.py"),
-            "--arm-name",
+            "run-arm",
+            "--arm",
             model_label,
+            "--suite-dir",
+            str(benchmark_root),
             "--out-dir",
             str(eval_out_dir),
             "--server",
             f"http://127.0.0.1:{eval_port}/v1",
             "--model",
             model_label,
+            "--fast-pulse",
             "--pulse-per-suite",
             str(int(pulse_per_suite)),
-            "--concurrency",
+            "--task-concurrency",
             str(int(concurrency)),
-            "--max-turns",
-            "24",
             "--max-seconds",
             "90",
         ]
-        if benchmark_root is not None:
-            cmd.extend(["--benchmark-root", str(benchmark_root)])
         subprocess.run(cmd, cwd=str(REPO), env=env, check=False)
         summary_path = eval_out_dir / "arm_summary.json"
         if not summary_path.is_file():
