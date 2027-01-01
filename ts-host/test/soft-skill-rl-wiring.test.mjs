@@ -4,17 +4,21 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { parseDomainPackageAdapterConfig } from '../dist/calls/moe-routing.js';
+import { buildSoftPromptBank, parseDomainPackageAdapterConfig } from '../dist/calls/moe-routing.js';
 import { discoverMountedPackageMoERoutes } from '../dist/evolution/agent-runner.js';
+import { hexDigest } from '../dist/native/hash.js';
+import { softenMessages } from '../dist/native/system-prompts.js';
 
-test('rank-0 pure continuous soft-skill package release is discovered by MoE routing with skill target preserved', () => {
+test('rank-0 pure continuous soft-skill package release is discovered by MoE routing and softens SKILL.md into Neuralese', () => {
   const root = mkdtempSync(join(tmpdir(), 'natlang-soft-skill-moe-'));
   try {
     const pkgDir = join(root, 'packages', 'demo-pkg');
     const weightsDir = join(pkgDir, '.natlang', 'weights');
     mkdirSync(join(weightsDir, 'states'), { recursive: true });
-    writeFileSync(join(pkgDir, 'SKILL.md'), '# Demo\nPlaybook text.\n');
-    writeFileSync(join(weightsDir, 'states', 'nzs1_testskill.nzs'), 'stub');
+    const skillText = '# Demo\nPlaybook text.';
+    const stateId = 'nzs1_' + 'a'.repeat(52);
+    writeFileSync(join(pkgDir, 'SKILL.md'), skillText + '\n');
+    writeFileSync(join(weightsDir, 'states', `${stateId}.nzs`), 'stub');
     const resultManifest = {
       schema: 'natlang.tune.build-result/1',
       program: { id: 'pkg:demo/demo-pkg', buildHash: 'a'.repeat(64) },
@@ -24,11 +28,11 @@ test('rank-0 pure continuous soft-skill package release is discovered by MoE rou
           binding: 'pkg:demo/demo-pkg',
           kind: 'skill',
           target: 'packages/demo-pkg/SKILL.md',
-          state: 'nzs1_testskill',
-          textSha256: 'b'.repeat(64),
+          state: stateId,
+          textSha256: hexDigest(skillText),
         },
       ],
-      softStateFiles: { nzs1_testskill: 'states/nzs1_testskill.nzs' },
+      softStateFiles: { [stateId]: `states/${stateId}.nzs` },
     };
     writeFileSync(join(weightsDir, 'result.json'), JSON.stringify(resultManifest, null, 2));
 
@@ -42,8 +46,14 @@ test('rank-0 pure continuous soft-skill package release is discovered by MoE rou
     const discovered = discoverMountedPackageMoERoutes(root, ['demo-pkg']);
     assert.equal(discovered.routes.length, 1);
     assert.equal(discovered.routes[0]?.packageId, 'demo-pkg');
-    assert.equal(discovered.routes[0]?.softPrompts?.softStates?.[0]?.state, 'nzs1_testskill');
+    assert.equal(discovered.routes[0]?.softPrompts?.softStates?.[0]?.state, stateId);
+    assert.equal(discovered.routes[0]?.softPrompts?.softStates?.[0]?.text, skillText);
     assert.equal(discovered.weightDirs.length, 1);
+
+    const bank = buildSoftPromptBank(discovered.routes[0]?.softPrompts);
+    assert.ok(bank && bank.size === 1, 'buildSoftPromptBank must include hydrated pkg SKILL.md soft states');
+    const softened = softenMessages([{ role: 'tool', content: skillText }], bank);
+    assert.ok(softened[0]?.content.includes(stateId), 'SKILL.md disclosure must soften to its Neuralese sentinel');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

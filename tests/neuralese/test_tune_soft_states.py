@@ -270,3 +270,30 @@ def test_soft_states_alone_on_the_frozen_backbone_with_every_rank_zero(tmp_path)
     assert trainer.state['node_artifacts'] == {}
     record = trainer.step()
     assert record['updated_soft_states'] == [key] and trainer.state['soft_states'][key] != records[key]['state']
+
+
+def test_soft_state_rl_exploration_variants_are_deterministic_rms_scaled_and_immutable(tmp_path):
+    from natlang_neuralese.tune.soft import perturb_soft_state, sample_soft_state_variants
+
+    engine = soft_engine(tmp_path)
+    records = initialize_soft_states(engine, [turn()], skills=False)
+    key = soft_key('bx', 'instructions', None)
+    anchor_id = records[key]['state']
+    anchor_vals = {k: v.clone() for k, v in state_values(engine.store.get_native_state(anchor_id).block).items()}
+
+    # std=0 returns anchor unchanged
+    assert perturb_soft_state(engine, anchor_id, std=0.0, seed=7) == anchor_id
+    # deterministic for identical seed, distinct for different seeds
+    v1 = perturb_soft_state(engine, anchor_id, std=0.02, seed=42)
+    v2 = perturb_soft_state(engine, anchor_id, std=0.02, seed=42)
+    v3 = perturb_soft_state(engine, anchor_id, std=0.02, seed=43)
+    assert v1 == v2 and v1 != anchor_id and v3 != v1
+    # parent state in store is never mutated
+    for name, orig in anchor_vals.items():
+        torch.testing.assert_close(state_values(engine.store.get_native_state(anchor_id).block)[name], orig)
+    # group variant sampling keeps anchor at index 0 and perturbs remaining variants
+    variants = sample_soft_state_variants(engine, {key: anchor_id}, num_variants=4, std=0.02, seed=11, keep_anchor=True)
+    assert len(variants) == 4
+    assert variants[0][key] == anchor_id
+    assert len({v[key] for v in variants}) == 4
+

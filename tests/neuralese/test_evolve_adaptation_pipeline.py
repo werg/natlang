@@ -496,3 +496,36 @@ def test_gzipped_converted_jsonl_streams_are_read_by_pipeline_and_sleep_compiler
     assert len(by_pkg['ops-invoicing']) >= 1
     assert any(ep['task_id'] == 't_ko_gz' for ep in by_pkg['ops-invoicing'])
 
+
+def test_priors_only_mode_computes_per_domain_family_and_causal_kb_without_heavy_artifacts(tmp_path: Path):
+    run_dir = tmp_path / 'run_priors'
+    (run_dir / 'exports').mkdir(parents=True)
+    (run_dir / 'exports' / 'adaptation_episodes.jsonl').write_text(
+        '\n'.join([
+            json.dumps({'split': 'train', 'taskId': 't1', 'sourceGroup': 'g1', 'domain': 'data-analytics', 'taskFamily': 'sql_agg', 'method': 'kb', 'admitted': True, 'beforePassed': False, 'afterPassed': True, 'afterCostTokens': 2000}),
+            json.dumps({'split': 'train', 'taskId': 't2', 'sourceGroup': 'g2', 'domain': 'data-analytics', 'taskFamily': 'sql_agg', 'method': 'prompt_refactor', 'admitted': False, 'beforePassed': False, 'afterPassed': False, 'afterCostTokens': 4000}),
+        ]) + '\n',
+        encoding='utf-8',
+    )
+    (run_dir / 'exports' / 'causal_note_outcomes.jsonl').write_text(
+        json.dumps({'taskId': 't1', 'sourceGroup': 'g1', 'noteId': 'n1', 'domain': 'data-analytics', 'label': 'helped', 'deltaScore': 1.0}) + '\n',
+        encoding='utf-8',
+    )
+    out_dir = tmp_path / 'out_priors'
+    sync_dom = tmp_path / 'data-analytics'
+    summary = build_evolve_adaptation_artifacts(
+        run_dirs=[run_dir],
+        out_dir=out_dir,
+        sync_priors_to=[sync_dom],
+        priors_only=True,
+    )
+    assert not (out_dir / 'opsd_privileged_calls.jsonl').exists()
+    assert not (out_dir / 'hkb_overlay.sqlite').exists()
+    assert summary['counts']['adaptation_meta_rows_used'] == 2
+    priors = json.loads((sync_dom / '.natlang' / 'adaptation-priors.json').read_text())
+    assert priors['domain'] == 'data-analytics'
+    assert priors['methods']['kb']['liftPer1kTokens'] > 0
+    assert priors['byTaskFamily']['sql_agg']['kb']['admissionRate'] == 1.0
+    assert priors['causalKb']['helped'] == 1
+
+

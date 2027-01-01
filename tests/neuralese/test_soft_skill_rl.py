@@ -295,3 +295,56 @@ def test_prepare_strips_eval_group_leakage_from_rl_rollouts(tmp_path: Path) -> N
     assert rl_roots, 'expected non-empty train RL rollouts'
     assert eval_roots.isdisjoint(rl_roots), f'eval leakage into rl_rollouts: {eval_roots & rl_roots}'
     assert prep['counts'].get('dropped_eval_leakage_rollouts', 0) >= len(eval_roots)
+
+
+def test_prepare_includes_root_skill_and_kernel_nl_and_plan_sets_soft_exploration(tmp_path: Path) -> None:
+    dom = _make_fake_domain(tmp_path)
+    (dom / 'SKILL.md').write_text('# Root Domain Skill\nUse typed .nl workflows first.\n', encoding='utf-8')
+    (dom / 'kernel' / 'verify.nl').write_text(
+        '---\ndescription: Verify output.\nargs:\n  out: string\nreturns: string\n---\nCheck output.\n',
+        encoding='utf-8',
+    )
+    run_dir = tmp_path / 'run_root_skill'
+    run_dir.mkdir()
+    rows = [
+        {
+            'taskId': f't-root-{i}',
+            'sourceGroup': f'g-root-{i}',
+            'mountedPackages': ['demo-pkg'],
+            'passed': True,
+            'reward': 1.0,
+            'messages': [
+                {'role': 'user', 'content': f'Do task {i}'},
+                {'role': 'assistant', 'content': f'Completed task {i}'},
+            ],
+        }
+        for i in range(4)
+    ]
+    (run_dir / 'executor_trajectories.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+    work = tmp_path / 'work_root'
+    prep = soft_skill_rl.cmd_prepare(
+        soft_skill_rl.build_parser().parse_args([
+            'prepare',
+            '--domain', str(dom),
+            '--package', 'demo-pkg',
+            '--run-dir', str(run_dir),
+            '--out', str(work),
+        ])
+    )
+    assert 'SKILL.md' in prep['skillTargets']
+    assert 'kernel/verify.nl' in prep['skillTargets']
+    assert 'packages/demo-pkg/SKILL.md' in prep['skillTargets']
+    sample = json.loads(Path(prep['trainTurnsPath']).read_text().splitlines()[0])
+    assert 'SKILL.md' in sample['texts']['skills']
+    assert 'packages/demo-pkg/SKILL.md' in sample['texts']['skills']
+    plan_rep = soft_skill_rl.cmd_plan(
+        soft_skill_rl.build_parser().parse_args([
+            'plan',
+            '--work', str(work),
+            '--checkpoint', '/fake/ckpt.pt',
+            '--soft-explore-std', '0.03',
+        ])
+    )
+    plan = json.loads(Path(plan_rep['planPath']).read_text())
+    assert plan['exploration'] == {'soft_state_std': pytest.approx(0.03), 'keep_anchor': True}
+

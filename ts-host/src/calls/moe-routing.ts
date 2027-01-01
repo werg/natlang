@@ -55,6 +55,8 @@ export type SoftPromptConfig = {
     readonly target?: string | null;
     readonly state: string;
     readonly textSha256?: string;
+    /** Exact prompt/skill/procedure text hydrated from disk for non-runtime (`pkg:...`) soft states. */
+    readonly text?: string;
   }>;
   /** Pre-built `SystemPromptBank` map. */
   readonly bank?: SystemPromptBank;
@@ -136,10 +138,22 @@ export function buildSoftPromptBank(
     recordEntry(key, item.stateId, item.textSha256);
   }
 
+  const extraPieces: PromptPiece[] = [];
   for (const item of config.softStates ?? []) {
-    if (!item.binding.startsWith(PROMPT_BINDING_PREFIX) || item.kind !== 'instructions') continue;
-    const key = item.binding.slice(PROMPT_BINDING_PREFIX.length);
-    recordEntry(key, item.state, item.textSha256);
+    if (item.binding.startsWith(PROMPT_BINDING_PREFIX) && item.kind === 'instructions') {
+      const key = item.binding.slice(PROMPT_BINDING_PREFIX.length);
+      recordEntry(key, item.state, item.textSha256);
+      continue;
+    }
+    if (typeof item.text === 'string' && item.text.length > 0 && item.state.trim()) {
+      if (item.textSha256 && item.textSha256 !== hexDigest(item.text)) {
+        // Stale package/domain soft state (text edited after priming): skip cleanly so it falls back to text.
+        continue;
+      }
+      const key = `${item.binding}:${item.kind}${item.target ? `:${item.target}` : ''}`;
+      merged.set(key, { text: item.text, value: neuraleseRef(SYSTEM_PROMPT_TYPE, item.state.trim()) });
+      extraPieces.push({ id: key, text: item.text, scope: 'program' });
+    }
   }
 
   if (merged.size === 0) return undefined;
@@ -147,7 +161,7 @@ export function buildSoftPromptBank(
   for (const [k, v] of merged.entries()) {
     refs[k] = v.value;
   }
-  return systemPromptBank(refs, pieces);
+  return systemPromptBank(refs, extraPieces.length ? [...pieces, ...extraPieces] : pieces);
 }
 
 /** Merge two `SystemPromptBank` maps (entries in `override` win on conflict). */

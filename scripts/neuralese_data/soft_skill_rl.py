@@ -118,16 +118,26 @@ def _discover_domain_packages(domain_root: Path) -> list[dict[str, Any]]:
 
 
 def _read_package_texts(domain_root: Path, package_id: str) -> tuple[str, dict[str, str]]:
-    """Read package SKILL.md and .nl procedure texts for soft-state priming."""
+    """Read ALL domain root, kernel `.nl`, and package `SKILL.md` / `.nl` prompt texts for soft-state priming."""
     pkg_dir = domain_root / 'packages' / package_id
     if not pkg_dir.is_dir():
         raise FileNotFoundError(f'Package directory not found: {pkg_dir}')
+    root_skill_path = domain_root / 'SKILL.md'
+    root_skill_text = root_skill_path.read_text(encoding='utf-8').strip() if root_skill_path.is_file() else ''
     skill_path = pkg_dir / 'SKILL.md'
     skill_text = skill_path.read_text(encoding='utf-8').strip() if skill_path.is_file() else ''
-    kernel_solve = domain_root / 'kernel' / 'solveTask.nl'
+    kernel_dir = domain_root / 'kernel'
+    kernel_solve = kernel_dir / 'solveTask.nl'
     instructions_parts: list[str] = []
     if kernel_solve.is_file():
         instructions_parts.append(kernel_solve.read_text(encoding='utf-8').strip())
+    kernel_nl_map: dict[str, str] = {}
+    if kernel_dir.is_dir():
+        for nl_path in sorted(kernel_dir.rglob('*.nl')):
+            if '.natlang' in nl_path.parts or nl_path == kernel_solve:
+                continue
+            rel = str(nl_path.relative_to(domain_root)).replace('\\', '/')
+            kernel_nl_map[rel] = nl_path.read_text(encoding='utf-8').strip()
     nl_map: dict[str, str] = {}
     for nl_path in sorted(pkg_dir.rglob('*.nl')):
         if '.natlang' in nl_path.parts:
@@ -139,6 +149,10 @@ def _read_package_texts(domain_root: Path, package_id: str) -> tuple[str, dict[s
         instructions_parts.append(nl_map[first_key])
     primary_instructions = instructions_parts[0] if instructions_parts else f'Execute tasks for package {package_id}.'
     skills_map: dict[str, str] = {}
+    if root_skill_text:
+        skills_map['SKILL.md'] = root_skill_text
+    for rel, txt in kernel_nl_map.items():
+        skills_map[rel] = txt
     if skill_text:
         skills_map[f'packages/{package_id}/SKILL.md'] = skill_text
     for rel, txt in nl_map.items():
@@ -224,13 +238,16 @@ def _build_soft_skill_turn(
     if not has_system:
         messages.insert(0, {'role': 'system', 'content': primary_instructions})
 
-    skill_key = f'packages/{package_id}/SKILL.md'
-    skill_text = skills_map.get(skill_key, '')
     active_skills: dict[str, str] = {}
-    if skill_text:
+    insert_pos = 1
+    for skill_key in ('SKILL.md', f'packages/{package_id}/SKILL.md'):
+        skill_text = skills_map.get(skill_key, '')
+        if not skill_text:
+            continue
         already_disclosed = any(m.get('role') == 'tool' and m.get('content') == skill_text for m in messages)
         if not already_disclosed:
-            messages.insert(1, {'role': 'tool', 'name': 'load_skill', 'content': skill_text})
+            messages.insert(insert_pos, {'role': 'tool', 'name': 'load_skill', 'content': skill_text})
+            insert_pos += 1
         active_skills[skill_key] = skill_text
 
     passed = bool(record.get('passed'))
@@ -534,6 +551,28 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
     return summary
 
 
+def sample_rl_soft_variants(
+    engine: Any,
+    states: Mapping[str, str],
+    *,
+    num_variants: int,
+    std: float = 0.02,
+    seed: int = 0,
+    keep_anchor: bool = True,
+) -> list[dict[str, str]]:
+    """Sample continuous on-manifold Neuralese soft-prompt variants for RL rollout group exploration."""
+    from natlang_neuralese.tune.soft import sample_soft_state_variants
+
+    return sample_soft_state_variants(
+        engine,
+        dict(states),
+        num_variants=int(num_variants),
+        std=float(std),
+        seed=int(seed),
+        keep_anchor=bool(keep_anchor),
+    )
+
+
 def build_soft_skill_plan_dict(
     *,
     domain: str,
@@ -548,6 +587,7 @@ def build_soft_skill_plan_dict(
     lr: float = 1e-3,
     prox_lambda: float = 0.05,
     soft_prefix_share: float = 0.5,
+    soft_explore_std: float = 0.02,
     rl_mode: str = 'grpo',
     device: str = 'cuda',
     dtype: str = 'bfloat16',
@@ -605,6 +645,10 @@ def build_soft_skill_plan_dict(
         'schema': SOFT_SKILL_PLAN_SCHEMA,
         'manifest': manifest,
         'softStates': True,
+        'exploration': {
+            'soft_state_std': float(soft_explore_std),
+            'keep_anchor': True,
+        },
         'recipe': recipe,
         'label': f'soft-skill-rl:{domain}/{package_id}',
         'student': {
@@ -655,6 +699,7 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
         lr=args.lr,
         prox_lambda=args.prox_lambda,
         soft_prefix_share=args.soft_prefix_share,
+        soft_explore_std=getattr(args, 'soft_explore_std', 0.02),
         rl_mode=args.rl_mode,
         device=args.device,
         dtype=args.dtype,
@@ -871,6 +916,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         lr=args.lr,
         prox_lambda=args.prox_lambda,
         soft_prefix_share=args.soft_prefix_share,
+        soft_explore_std=getattr(args, 'soft_explore_std', 0.02),
         rl_mode=args.rl_mode,
         device=args.device,
         dtype=args.dtype,
@@ -932,6 +978,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument('--lr', type=float, default=1e-3)
     pl.add_argument('--prox-lambda', type=float, default=0.05)
     pl.add_argument('--soft-prefix-share', type=float, default=0.5)
+    pl.add_argument('--soft-explore-std', type=float, default=0.02, help='RMS-scaled on-manifold soft-state perturbation std for RL rollout variation')
     pl.add_argument('--rl-mode', choices=('grpo', 'rft'), default='grpo')
     pl.add_argument('--device', default='cuda')
     pl.add_argument('--dtype', default='bfloat16')
@@ -972,6 +1019,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument('--lr', type=float, default=1e-3)
     pr.add_argument('--prox-lambda', type=float, default=0.05)
     pr.add_argument('--soft-prefix-share', type=float, default=0.5)
+    pr.add_argument('--soft-explore-std', type=float, default=0.02)
     pr.add_argument('--rl-mode', choices=('grpo', 'rft'), default='grpo')
     pr.add_argument('--device', default='cuda')
     pr.add_argument('--dtype', default='bfloat16')

@@ -164,3 +164,63 @@ def soft_items_to_node(engine, prompt, target, *, prompt_weight, state_names, pr
     if weights:
         weights[0] = 0.
     return tokens, weights, imports, external
+
+
+def perturb_soft_state(engine, state_id, *, std, seed=0):
+    """Create a deterministic, RMS-scaled on-manifold Gaussian exploration variant of a soft state.
+
+    Used during RL rollout collection so group variation explores continuous Neuralese soft-prompt
+    coordinates in addition to discrete token temperature sampling. The parent state in ``engine.store``
+    is never mutated; when ``std <= 0``, returns ``state_id`` unchanged.
+    """
+    std_f = float(std)
+    if not (std_f >= 0.0):
+        raise TuneMathError('soft-state exploration std must be nonnegative')
+    if std_f == 0.0:
+        return state_id
+    import torch
+    from ..model.native_state_derivation import replace_state_values, state_values
+
+    record = engine.store.get_native_state(state_id)
+    if record is None:
+        raise TuneMathError(f'unknown soft state {state_id}')
+    parent = record.block
+    values = state_values(parent)
+    gen = torch.Generator(device='cpu').manual_seed(int(seed) & 0x7FFFFFFFFFFFFFFF)
+    perturbed = {}
+    for name in sorted(values):
+        tensor = values[name]
+        if not tensor.is_floating_point():
+            perturbed[name] = tensor
+            continue
+        t_fp32 = tensor.detach().cpu().to(torch.float32)
+        rms = float(t_fp32.pow(2).mean().sqrt().item())
+        if rms <= 0.0:
+            perturbed[name] = tensor
+            continue
+        noise = torch.randn(t_fp32.shape, generator=gen, dtype=torch.float32) * (std_f * rms)
+        perturbed[name] = (t_fp32 + noise).to(dtype=tensor.dtype, device=tensor.device)
+    variant_block = replace_state_values(parent, perturbed)
+    return engine.store.put_native_state(variant_block).id
+
+
+def sample_soft_state_variants(engine, states, *, num_variants, std=0.02, seed=0, keep_anchor=True):
+    """Sample ``num_variants`` soft-state maps for an RL rollout group.
+
+    When ``keep_anchor`` is True (default), variant 0 is the exact unperturbed ``states`` anchor and
+    variants ``1..num_variants-1`` apply deterministic RMS-scaled on-manifold perturbations per key.
+    """
+    n = int(num_variants)
+    if n < 1:
+        raise TuneMathError('num_variants must be >= 1')
+    variants = []
+    for idx in range(n):
+        if (keep_anchor and idx == 0) or float(std) <= 0.0:
+            variants.append(dict(states))
+            continue
+        cur = {}
+        for k_idx, (key, state_id) in enumerate(sorted(states.items())):
+            v_seed = int(seed) * 1000003 + idx * 1009 + k_idx * 37
+            cur[key] = perturb_soft_state(engine, state_id, std=std, seed=v_seed)
+        variants.append(cur)
+    return variants

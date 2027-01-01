@@ -369,6 +369,7 @@ def build_evolve_adaptation_artifacts(
     writer_identity: str | None = None,
     domain_filter: str | None = None,
     write_opsd_calls: bool = True,
+    priors_only: bool = False,
 ) -> dict[str, Any]:
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -389,353 +390,356 @@ def build_evolve_adaptation_artifacts(
     }
 
     # 1. OPSD Privileged Call Twins + Verifier-Guided Repair Rollouts
-    seen_calls: set[tuple[str, str, int, bool]] = set()
-    seen_repairs: set[tuple[str, str]] = set()
-    opsd_calls_path = out_dir / 'opsd_privileged_calls.jsonl'
-    if not write_opsd_calls and opsd_calls_path.exists():
-        opsd_calls_path.unlink()
-    norm_domain_filter = str(domain_filter).strip() if domain_filter else None
-    fh_calls = opsd_calls_path.open('w', encoding='utf-8', newline='\n') if write_opsd_calls else None
-    try:
-        with (out_dir / 'opsd_repair_segments.jsonl').open('w', encoding='utf-8', newline='\n') as fh_repairs:
-            for rdir in run_dirs:
-                twin_path = _first_existing_jsonl((
-                    Path(rdir) / 'converted' / 'opsd_twins.jsonl',
-                    Path(rdir) / 'opsd_twins.jsonl',
-                    Path(rdir) / 'evolve-opsd-twins.jsonl',
-                ))
-                for twin in _iter_jsonl(twin_path):
-                    if norm_domain_filter:
-                        twin_dom = str(twin.get('domain') or '').strip()
-                        if twin_dom and twin_dom != norm_domain_filter:
+    resolved_writer_identity = str(writer_identity or 'priors-only')
+    hkb_encoder_meta: dict[str, Any] = {'backend': 'priors-only', 'writer_identity': resolved_writer_identity}
+    if not priors_only:
+        seen_calls: set[tuple[str, str, int, bool]] = set()
+        seen_repairs: set[tuple[str, str]] = set()
+        opsd_calls_path = out_dir / 'opsd_privileged_calls.jsonl'
+        if not write_opsd_calls and opsd_calls_path.exists():
+            opsd_calls_path.unlink()
+        norm_domain_filter = str(domain_filter).strip() if domain_filter else None
+        fh_calls = opsd_calls_path.open('w', encoding='utf-8', newline='\n') if write_opsd_calls else None
+        try:
+            with (out_dir / 'opsd_repair_segments.jsonl').open('w', encoding='utf-8', newline='\n') as fh_repairs:
+                for rdir in run_dirs:
+                    twin_path = _first_existing_jsonl((
+                        Path(rdir) / 'converted' / 'opsd_twins.jsonl',
+                        Path(rdir) / 'opsd_twins.jsonl',
+                        Path(rdir) / 'evolve-opsd-twins.jsonl',
+                    ))
+                    for twin in _iter_jsonl(twin_path):
+                        if norm_domain_filter:
+                            twin_dom = str(twin.get('domain') or '').strip()
+                            if twin_dom and twin_dom != norm_domain_filter:
+                                continue
+                        if twin.get('split') != 'train' or not twin.get('answers_withheld', False):
+                            counts['dropped_excluded'] += 1
                             continue
-                    if twin.get('split') != 'train' or not twin.get('answers_withheld', False):
-                        counts['dropped_excluded'] += 1
-                        continue
-                    task_id = str(twin.get('task_id') or '')
-                    source_group = str(twin.get('source_group') or task_id)
-                    if _is_excluded_ids((task_id, source_group), excluded):
-                        counts['dropped_excluded'] += 1
-                        continue
-                    facts = _sanitize_facts(twin.get('diagnostic_facts') or ())
-                    if not facts:
-                        continue
-                    fact_texts = [f['text'] for f in facts]
-                    failed_id = str(twin.get('failed_attempt_id') or '')
-                    retry_id = str(twin.get('verified_retry_attempt_id') or '')
+                        task_id = str(twin.get('task_id') or '')
+                        source_group = str(twin.get('source_group') or task_id)
+                        if _is_excluded_ids((task_id, source_group), excluded):
+                            counts['dropped_excluded'] += 1
+                            continue
+                        facts = _sanitize_facts(twin.get('diagnostic_facts') or ())
+                        if not facts:
+                            continue
+                        fact_texts = [f['text'] for f in facts]
+                        failed_id = str(twin.get('failed_attempt_id') or '')
+                        retry_id = str(twin.get('verified_retry_attempt_id') or '')
 
-                    # 1a. Exact-ID student (verified=False) & verified retry (verified=True) calls for opsd_privileged.py
-                    if fh_calls is not None:
-                        for is_verified, key_name, ep_id in (
-                            (False, 'student_turns', failed_id),
-                            (True, 'verified_retry_turns', retry_id),
-                        ):
-                            for t in twin.get(key_name) or ():
-                                if bool(t.get('verified', False)) is not is_verified:
-                                    # Fail-closed invariant in both directions: failed student turns are NEVER
-                                    # verified=True, and unverified retry turns are NEVER emitted as verified=True.
+                        # 1a. Exact-ID student (verified=False) & verified retry (verified=True) calls for opsd_privileged.py
+                        if fh_calls is not None:
+                            for is_verified, key_name, ep_id in (
+                                (False, 'student_turns', failed_id),
+                                (True, 'verified_retry_turns', retry_id),
+                            ):
+                                for t in twin.get(key_name) or ():
+                                    if bool(t.get('verified', False)) is not is_verified:
+                                        # Fail-closed invariant in both directions: failed student turns are NEVER
+                                        # verified=True, and unverified retry turns are NEVER emitted as verified=True.
+                                        continue
+                                    p_ids = t.get('prompt_token_ids')
+                                    c_ids = t.get('completion_token_ids')
+                                    if not (isinstance(p_ids, list) and p_ids and isinstance(c_ids, list) and c_ids):
+                                        continue
+                                    tidx = int(t.get('turn_index', 0))
+                                    dedup_key = (task_id, ep_id, tidx, is_verified)
+                                    if dedup_key in seen_calls:
+                                        continue
+                                    seen_calls.add(dedup_key)
+                                    # Deterministic ~5% source-group-disjoint validation flag for `opsd_privileged.train_t1`.
+                                    sg_bucket = int(hashlib.blake2b(source_group.encode('utf-8'), digest_size=2).hexdigest(), 16) % 20
+                                    call_row = {
+                                        'schema': 'natlang.opsd-call-twin/1',
+                                        'source_schema': 'natlang.opsd-evolve-call/1',
+                                        'task_id': task_id,
+                                        'source_group': source_group,
+                                        'domain': twin.get('domain'),
+                                        'episode_id': ep_id,
+                                        'turn_index': tidx,
+                                        'verified': is_verified,
+                                        'validation': sg_bucket == 0,
+                                        'answers_withheld': True,
+                                        'fact_kinds': sorted({f['kind'] for f in facts}),
+                                        'facts': fact_texts,
+                                        'diagnostic_facts': fact_texts,
+                                        'prompt_ids': p_ids,
+                                        'completion_ids': c_ids,
+                                        'prompt_token_ids': p_ids,
+                                        'completion_token_ids': c_ids,
+                                    }
+                                    fh_calls.write(json.dumps(call_row, ensure_ascii=False) + '\n')
+                                    if is_verified:
+                                        counts['opsd_verified_retry_exact_calls'] += 1
+                                    else:
+                                        counts['opsd_failed_exact_calls'] += 1
+
+                        # 1b. Verifier-guided repair rollout for tinker_segmented_distill.py
+                        retry_turns = twin.get('verified_retry_turns') or []
+                        if retry_turns and retry_id and (task_id, retry_id) not in seen_repairs:
+                            seen_repairs.add((task_id, retry_id))
+                            diag_block = '\n'.join(f'- [{f["kind"]}] {f["text"]}' for f in facts)
+                            diag_note = (
+                                'Prior attempt failed verification. Non-answer diagnostic feedback:\n'
+                                f'{diag_block}\nUse this diagnosis to avoid repeating the same mistake.'
+                            )
+                            built_turns: list[dict[str, Any]] = []
+                            for rt in retry_turns:
+                                if not rt.get('verified'):
                                     continue
-                                p_ids = t.get('prompt_token_ids')
-                                c_ids = t.get('completion_token_ids')
-                                if not (isinstance(p_ids, list) and p_ids and isinstance(c_ids, list) and c_ids):
+                                msgs = list(rt.get('prompt') or ())
+                                target = rt.get('target')
+                                if not msgs or not isinstance(target, Mapping):
                                     continue
-                                tidx = int(t.get('turn_index', 0))
-                                dedup_key = (task_id, ep_id, tidx, is_verified)
-                                if dedup_key in seen_calls:
-                                    continue
-                                seen_calls.add(dedup_key)
-                                # Deterministic ~5% source-group-disjoint validation flag for `opsd_privileged.train_t1`.
-                                sg_bucket = int(hashlib.blake2b(source_group.encode('utf-8'), digest_size=2).hexdigest(), 16) % 20
-                                call_row = {
-                                    'schema': 'natlang.opsd-call-twin/1',
-                                    'source_schema': 'natlang.opsd-evolve-call/1',
+                                # Inject non-answer diagnostic context right after leading system message (matching OPSD placement).
+                                insert_idx = 1 if (msgs and msgs[0].get('role') == 'system') else 0
+                                conditioned_msgs = [*msgs[:insert_idx], {'role': 'user', 'content': diag_note}, *msgs[insert_idx:]]
+                                built_turns.append({
+                                    'turn_index': int(rt.get('turn_index', len(built_turns))),
+                                    'invocation_role': 'root',
+                                    'is_decision_score': False,
+                                    'truncated': False,
+                                    'messages': conditioned_msgs,
+                                    'tools': [],
+                                    'target': dict(target),
+                                })
+                            if built_turns:
+                                ep_row = {
+                                    'schema': 'natlang.rollout/1',
+                                    'source_schema': 'natlang.opsd-repair/1',
+                                    'episode_id': f'opsd-repair:{retry_id}',
+                                    'workflow_id': f"{twin.get('domain', 'domain')}:opsd-repair:{task_id}",
                                     'task_id': task_id,
                                     'source_group': source_group,
-                                    'domain': twin.get('domain'),
-                                    'episode_id': ep_id,
-                                    'turn_index': tidx,
-                                    'verified': is_verified,
-                                    'validation': sg_bucket == 0,
+                                    'split': 'train',
+                                    'passed': True,
+                                    'episode_val_score': 1.0,
                                     'answers_withheld': True,
-                                    'fact_kinds': sorted({f['kind'] for f in facts}),
-                                    'facts': fact_texts,
-                                    'diagnostic_facts': fact_texts,
-                                    'prompt_ids': p_ids,
-                                    'completion_ids': c_ids,
-                                    'prompt_token_ids': p_ids,
-                                    'completion_token_ids': c_ids,
+                                    'turns': built_turns,
                                 }
-                                fh_calls.write(json.dumps(call_row, ensure_ascii=False) + '\n')
-                                if is_verified:
-                                    counts['opsd_verified_retry_exact_calls'] += 1
-                                else:
-                                    counts['opsd_failed_exact_calls'] += 1
+                                fh_repairs.write(json.dumps(ep_row, ensure_ascii=False) + '\n')
+                                counts['opsd_repair_episodes'] += 1
+        finally:
+            if fh_calls is not None:
+                fh_calls.close()
 
-                    # 1b. Verifier-guided repair rollout for tinker_segmented_distill.py
-                    retry_turns = twin.get('verified_retry_turns') or []
-                    if retry_turns and retry_id and (task_id, retry_id) not in seen_repairs:
-                        seen_repairs.add((task_id, retry_id))
-                        diag_block = '\n'.join(f'- [{f["kind"]}] {f["text"]}' for f in facts)
-                        diag_note = (
-                            'Prior attempt failed verification. Non-answer diagnostic feedback:\n'
-                            f'{diag_block}\nUse this diagnosis to avoid repeating the same mistake.'
-                        )
-                        built_turns: list[dict[str, Any]] = []
-                        for rt in retry_turns:
-                            if not rt.get('verified'):
-                                continue
-                            msgs = list(rt.get('prompt') or ())
-                            target = rt.get('target')
-                            if not msgs or not isinstance(target, Mapping):
-                                continue
-                            # Inject non-answer diagnostic context right after leading system message (matching OPSD placement).
-                            insert_idx = 1 if (msgs and msgs[0].get('role') == 'system') else 0
-                            conditioned_msgs = [*msgs[:insert_idx], {'role': 'user', 'content': diag_note}, *msgs[insert_idx:]]
-                            built_turns.append({
-                                'turn_index': int(rt.get('turn_index', len(built_turns))),
-                                'invocation_role': 'root',
-                                'is_decision_score': False,
-                                'truncated': False,
-                                'messages': conditioned_msgs,
-                                'tools': [],
-                                'target': dict(target),
-                            })
-                        if built_turns:
-                            ep_row = {
-                                'schema': 'natlang.rollout/1',
-                                'source_schema': 'natlang.opsd-repair/1',
-                                'episode_id': f'opsd-repair:{retry_id}',
-                                'workflow_id': f"{twin.get('domain', 'domain')}:opsd-repair:{task_id}",
-                                'task_id': task_id,
-                                'source_group': source_group,
-                                'split': 'train',
-                                'passed': True,
-                                'episode_val_score': 1.0,
-                                'answers_withheld': True,
-                                'turns': built_turns,
-                            }
-                            fh_repairs.write(json.dumps(ep_row, ensure_ascii=False) + '\n')
-                            counts['opsd_repair_episodes'] += 1
-    finally:
-        if fh_calls is not None:
-            fh_calls.close()
-
-    # 2. HKB Dual-View SQLite Overlay + Librarian Curation SFT Rows
-    overlay_db = out_dir / 'hkb_overlay.sqlite'
-    if overlay_db.exists():
-        overlay_db.unlink()
-    # Collect unique, holdout-cleared KB entries from live domain stores + curation logs first so
-    # `HeldAdmission(known=..., excluded=...)` can fail-closed on every record's task provenance.
-    best_entries: dict[tuple[str, str], dict[str, Any]] = {}
-    seen_lib: set[tuple[str, str, str]] = set()
-    with (
-        (out_dir / 'librarian_curation_sft.jsonl').open('w', encoding='utf-8', newline='\n') as fh_lib,
-        (out_dir / 'librarian_rollouts.jsonl').open('w', encoding='utf-8', newline='\n') as fh_lib_roll,
-    ):
-        for rdir in run_dirs:
-            rpath = Path(rdir)
-            # 2a. Librarian curation rows
-            kb_cur_path = _first_existing_jsonl((
-                rpath / 'converted' / 'kb_curation_rows.jsonl',
-                rpath / 'kb_curation_rows.jsonl',
-            ))
-            for row in _iter_jsonl(kb_cur_path):
-                scope = str(row.get('scope') or '')
-                if not SCOPE.fullmatch(scope):
-                    counts['dropped_excluded'] += 1
-                    continue
-                tids = [str(x) for x in (row.get('task_ids') or ()) if x]
-                sgrps = [str(x) for x in (row.get('source_groups') or ()) if x]
-                if _is_excluded_ids([*tids, *sgrps], excluded):
-                    counts['dropped_excluded'] += 1
-                    continue
-                rid = str(row.get('record_id') or '')
-                action = str(row.get('action') or 'ADD')
-                text = str(row.get('text') or '').strip()
-                if not text:
-                    continue
-                lkey = (action, scope, rid or text[:80])
-                if lkey not in seen_lib:
-                    seen_lib.add(lkey)
-                    lib_row = {
-                        'schema': 'natlang.librarian-sft/1',
-                        'domain': row.get('domain'),
-                        'action': action,
-                        'scope': scope,
-                        'record_id': rid,
-                        'text': text,
-                        'uses': row.get('uses'),
-                        'observed_lift': row.get('observed_lift'),
-                        'reason': row.get('reason'),
-                        'task_ids': tids,
-                        'source_groups': sgrps,
-                    }
-                    fh_lib.write(json.dumps(lib_row, ensure_ascii=False) + '\n')
-                    counts['librarian_sft_rows'] += 1
-                    # Also emit a `natlang.rollout/1` segment directly consumable by `tinker_segmented_distill.py`.
-                    lift_val = row.get('observed_lift')
-                    uses_val = row.get('uses')
-                    reason_txt = str(row.get('reason') or '').strip()[:500]
-                    prompt_body = (
-                        f"Domain: {row.get('domain') or 'software-engineering'}\n"
-                        f"Candidate KB scope: {scope}\n"
-                        f"Observed uses={uses_val if uses_val is not None else 0}, "
-                        f"observedLift={lift_val if lift_val is not None else 0}\n"
-                        f"Evidence/reason: {reason_txt or 'verified counterfactual outcome'}\n"
-                        "Decide the KB curation action (ADD, GRADUATE, or RETIRE) and output concise JSON."
-                    )
-                    target_json = json.dumps(
-                        {'action': action, 'scope': scope, 'text': text[:600]},
-                        ensure_ascii=False,
-                        sort_keys=True,
-                    )
-                    lib_rollout = {
-                        'schema': 'natlang.rollout/1',
-                        'source_schema': 'natlang.librarian-sft/1',
-                        'episode_id': f'librarian:{action}:{rid or counts["librarian_sft_rows"]}',
-                        'workflow_id': f"{row.get('domain') or 'domain'}:librarian:{scope}",
-                        'task_id': tids[0] if tids else f'lib_{counts["librarian_sft_rows"]}',
-                        'source_group': sgrps[0] if sgrps else (tids[0] if tids else 'librarian'),
-                        'split': 'train',
-                        'passed': True,
-                        'episode_val_score': 1.0,
-                        'turns': [
-                            {
-                                'turn_index': 0,
-                                'invocation_role': 'root',
-                                'is_decision_score': False,
-                                'truncated': False,
-                                'messages': [
-                                    {
-                                        'role': 'system',
-                                        'content': 'You are the NatLang Experience KB Librarian. Curate concise, generalizable, scoped lessons.',
-                                    },
-                                    {'role': 'user', 'content': prompt_body},
-                                ],
-                                'tools': [],
-                                'target': {'role': 'assistant', 'content': target_json},
-                            }
-                        ],
-                    }
-                    fh_lib_roll.write(json.dumps(lib_rollout, ensure_ascii=False) + '\n')
-                    counts['librarian_rollouts'] += 1
-                if action in ('ADD', 'GRADUATE') and rid:
-                    best_entries[(scope, rid)] = {
-                        'record_id': rid,
-                        'scope': scope,
-                        'kind': 'repair',
-                        'text': text,
-                        'task_ids': tids,
-                        'source_groups': sgrps,
-                        'uses': int(row.get('uses') or 0),
-                        'observed_lift': float(row.get('observed_lift') or 0.0),
-                    }
-
-            # 2b. Live domain `.natlang/kb/store.json` (and package sub-stores)
-            store_candidates = [
-                rpath / 'domain' / '.natlang' / 'kb' / 'store.json',
-                rpath / '.natlang' / 'kb' / 'store.json',
-            ]
-            dom_pkgs = rpath / 'domain' / 'packages'
-            if dom_pkgs.is_dir():
-                store_candidates.extend(sorted(dom_pkgs.glob('*/.natlang/kb/store.json')))
-            for sp in store_candidates:
-                if not sp.is_file():
-                    continue
-                raw = json.loads(sp.read_text(encoding='utf-8'))
-                for e in raw.get('entries') or ():
-                    scope = str(e.get('scope') or '')
-                    rid = str(e.get('recordId') or '')
-                    text = str(e.get('text') or '').strip()
-                    if not (rid and text and SCOPE.fullmatch(scope)):
+        # 2. HKB Dual-View SQLite Overlay + Librarian Curation SFT Rows
+        overlay_db = out_dir / 'hkb_overlay.sqlite'
+        if overlay_db.exists():
+            overlay_db.unlink()
+        # Collect unique, holdout-cleared KB entries from live domain stores + curation logs first so
+        # `HeldAdmission(known=..., excluded=...)` can fail-closed on every record's task provenance.
+        best_entries: dict[tuple[str, str], dict[str, Any]] = {}
+        seen_lib: set[tuple[str, str, str]] = set()
+        with (
+            (out_dir / 'librarian_curation_sft.jsonl').open('w', encoding='utf-8', newline='\n') as fh_lib,
+            (out_dir / 'librarian_rollouts.jsonl').open('w', encoding='utf-8', newline='\n') as fh_lib_roll,
+        ):
+            for rdir in run_dirs:
+                rpath = Path(rdir)
+                # 2a. Librarian curation rows
+                kb_cur_path = _first_existing_jsonl((
+                    rpath / 'converted' / 'kb_curation_rows.jsonl',
+                    rpath / 'kb_curation_rows.jsonl',
+                ))
+                for row in _iter_jsonl(kb_cur_path):
+                    scope = str(row.get('scope') or '')
+                    if not SCOPE.fullmatch(scope):
+                        counts['dropped_excluded'] += 1
                         continue
-                    tids = [str(x) for x in (e.get('taskIds') or ()) if x]
-                    sgrps = [str(x) for x in (e.get('sourceGroups') or ()) if x]
+                    tids = [str(x) for x in (row.get('task_ids') or ()) if x]
+                    sgrps = [str(x) for x in (row.get('source_groups') or ()) if x]
                     if _is_excluded_ids([*tids, *sgrps], excluded):
                         counts['dropped_excluded'] += 1
                         continue
-                    uses = int(e.get('uses') or 0)
-                    lift = float(e.get('observedLift') or 0.0)
-                    prev = best_entries.get((scope, rid))
-                    if prev is None or uses >= prev['uses']:
+                    rid = str(row.get('record_id') or '')
+                    action = str(row.get('action') or 'ADD')
+                    text = str(row.get('text') or '').strip()
+                    if not text:
+                        continue
+                    lkey = (action, scope, rid or text[:80])
+                    if lkey not in seen_lib:
+                        seen_lib.add(lkey)
+                        lib_row = {
+                            'schema': 'natlang.librarian-sft/1',
+                            'domain': row.get('domain'),
+                            'action': action,
+                            'scope': scope,
+                            'record_id': rid,
+                            'text': text,
+                            'uses': row.get('uses'),
+                            'observed_lift': row.get('observed_lift'),
+                            'reason': row.get('reason'),
+                            'task_ids': tids,
+                            'source_groups': sgrps,
+                        }
+                        fh_lib.write(json.dumps(lib_row, ensure_ascii=False) + '\n')
+                        counts['librarian_sft_rows'] += 1
+                        # Also emit a `natlang.rollout/1` segment directly consumable by `tinker_segmented_distill.py`.
+                        lift_val = row.get('observed_lift')
+                        uses_val = row.get('uses')
+                        reason_txt = str(row.get('reason') or '').strip()[:500]
+                        prompt_body = (
+                            f"Domain: {row.get('domain') or 'software-engineering'}\n"
+                            f"Candidate KB scope: {scope}\n"
+                            f"Observed uses={uses_val if uses_val is not None else 0}, "
+                            f"observedLift={lift_val if lift_val is not None else 0}\n"
+                            f"Evidence/reason: {reason_txt or 'verified counterfactual outcome'}\n"
+                            "Decide the KB curation action (ADD, GRADUATE, or RETIRE) and output concise JSON."
+                        )
+                        target_json = json.dumps(
+                            {'action': action, 'scope': scope, 'text': text[:600]},
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        )
+                        lib_rollout = {
+                            'schema': 'natlang.rollout/1',
+                            'source_schema': 'natlang.librarian-sft/1',
+                            'episode_id': f'librarian:{action}:{rid or counts["librarian_sft_rows"]}',
+                            'workflow_id': f"{row.get('domain') or 'domain'}:librarian:{scope}",
+                            'task_id': tids[0] if tids else f'lib_{counts["librarian_sft_rows"]}',
+                            'source_group': sgrps[0] if sgrps else (tids[0] if tids else 'librarian'),
+                            'split': 'train',
+                            'passed': True,
+                            'episode_val_score': 1.0,
+                            'turns': [
+                                {
+                                    'turn_index': 0,
+                                    'invocation_role': 'root',
+                                    'is_decision_score': False,
+                                    'truncated': False,
+                                    'messages': [
+                                        {
+                                            'role': 'system',
+                                            'content': 'You are the NatLang Experience KB Librarian. Curate concise, generalizable, scoped lessons.',
+                                        },
+                                        {'role': 'user', 'content': prompt_body},
+                                    ],
+                                    'tools': [],
+                                    'target': {'role': 'assistant', 'content': target_json},
+                                }
+                            ],
+                        }
+                        fh_lib_roll.write(json.dumps(lib_rollout, ensure_ascii=False) + '\n')
+                        counts['librarian_rollouts'] += 1
+                    if action in ('ADD', 'GRADUATE') and rid:
                         best_entries[(scope, rid)] = {
                             'record_id': rid,
                             'scope': scope,
-                            'kind': str(e.get('kind') or 'repair'),
+                            'kind': 'repair',
                             'text': text,
                             'task_ids': tids,
                             'source_groups': sgrps,
-                            'uses': uses,
-                            'observed_lift': lift,
+                            'uses': int(row.get('uses') or 0),
+                            'observed_lift': float(row.get('observed_lift') or 0.0),
                         }
 
-    known_task_ids = frozenset(tid for e in best_entries.values() for tid in e['task_ids'])
-    admission = HeldAdmission(
-        known=known_task_ids,
-        excluded=frozenset(excluded),
-        excluded_source_groups=frozenset(excluded),
-    )
-    eligible_overlay_entries = [
-        entry
-        for entry in best_entries.values()
-        if not (entry['uses'] >= 2 and entry['observed_lift'] < min_kb_lift_for_overlay)
-    ]
-    counts['hkb_skipped_negative_lift'] += len(best_entries) - len(eligible_overlay_entries)
-    if eligible_overlay_entries or encode_fn is not None or test_trigram_encoder or encoder_mode == 'trigram':
-        resolved_encode_fn, resolved_writer_identity, hkb_encoder_meta = resolve_hkb_writer(
-            key_dim=128,
-            value_dim=256,
-            encoder_mode=encoder_mode,
-            test_trigram_encoder=test_trigram_encoder,
-            pplx_model_id=pplx_model_id,
-            pplx_revision=pplx_revision,
-            warmstart_dir=warmstart_dir,
-            writer_checkpoint=writer_checkpoint,
-            encoder_device=encoder_device,
-            encode_fn=encode_fn,
-            writer_identity=writer_identity,
-        )
-    else:
-        cached_rev = pplx_revision or discover_cached_pplx_revision(pplx_model_id)
-        resolved_writer_identity = str(
-            writer_identity
-            or (f'pplx-embed-v2-late-0.6b:{cached_rev[:12]}' if cached_rev else 'pplx-embed-v2-late-0.6b:unloaded-empty')
-        )
-        resolved_encode_fn = default_deterministic_text_encoder(key_dim=128, value_dim=256)
-        hkb_encoder_meta = {
-            'backend': 'pplx-block-encoder-deferred-empty',
-            'writer_identity': resolved_writer_identity,
-            'model_id': pplx_model_id,
-            'revision': cached_rev,
-        }
-    overlay = TransactionalKBOverlay(
-        parent_kb=None,
-        admission=admission,
-        writer_identity=resolved_writer_identity,
-        encode_fn=resolved_encode_fn,
-        allow_shared_scope_writes=True,
-        require_task_ids=False,
-        work_dir=out_dir,
-    )
-    try:
-        for entry in eligible_overlay_entries:
-            overlay.curate(
-                action='ADD_NEW',
-                scope=entry['scope'],
-                lesson_text=entry['text'],
-                kind=entry['kind'],
-                task_ids=entry['task_ids'],
-                source_group=entry['source_groups'][0] if entry['source_groups'] else None,
-                record_id=entry['record_id'],
-            )
-            counts['hkb_overlay_entries'] += 1
+                # 2b. Live domain `.natlang/kb/store.json` (and package sub-stores)
+                store_candidates = [
+                    rpath / 'domain' / '.natlang' / 'kb' / 'store.json',
+                    rpath / '.natlang' / 'kb' / 'store.json',
+                ]
+                dom_pkgs = rpath / 'domain' / 'packages'
+                if dom_pkgs.is_dir():
+                    store_candidates.extend(sorted(dom_pkgs.glob('*/.natlang/kb/store.json')))
+                for sp in store_candidates:
+                    if not sp.is_file():
+                        continue
+                    raw = json.loads(sp.read_text(encoding='utf-8'))
+                    for e in raw.get('entries') or ():
+                        scope = str(e.get('scope') or '')
+                        rid = str(e.get('recordId') or '')
+                        text = str(e.get('text') or '').strip()
+                        if not (rid and text and SCOPE.fullmatch(scope)):
+                            continue
+                        tids = [str(x) for x in (e.get('taskIds') or ()) if x]
+                        sgrps = [str(x) for x in (e.get('sourceGroups') or ()) if x]
+                        if _is_excluded_ids([*tids, *sgrps], excluded):
+                            counts['dropped_excluded'] += 1
+                            continue
+                        uses = int(e.get('uses') or 0)
+                        lift = float(e.get('observedLift') or 0.0)
+                        prev = best_entries.get((scope, rid))
+                        if prev is None or uses >= prev['uses']:
+                            best_entries[(scope, rid)] = {
+                                'record_id': rid,
+                                'scope': scope,
+                                'kind': str(e.get('kind') or 'repair'),
+                                'text': text,
+                                'task_ids': tids,
+                                'source_groups': sgrps,
+                                'uses': uses,
+                                'observed_lift': lift,
+                            }
 
-        # Copy the populated overlay SQLite out cleanly before closing temp workspace.
-        import sqlite3
-        with sqlite3.connect(str(overlay.overlay_kb.kb.path)) as src_c, sqlite3.connect(str(overlay_db)) as dst_c:
-            src_c.backup(dst_c)
-    finally:
-        overlay.close()
+        known_task_ids = frozenset(tid for e in best_entries.values() for tid in e['task_ids'])
+        admission = HeldAdmission(
+            known=known_task_ids,
+            excluded=frozenset(excluded),
+            excluded_source_groups=frozenset(excluded),
+        )
+        eligible_overlay_entries = [
+            entry
+            for entry in best_entries.values()
+            if not (entry['uses'] >= 2 and entry['observed_lift'] < min_kb_lift_for_overlay)
+        ]
+        counts['hkb_skipped_negative_lift'] += len(best_entries) - len(eligible_overlay_entries)
+        if eligible_overlay_entries or encode_fn is not None or test_trigram_encoder or encoder_mode == 'trigram':
+            resolved_encode_fn, resolved_writer_identity, hkb_encoder_meta = resolve_hkb_writer(
+                key_dim=128,
+                value_dim=256,
+                encoder_mode=encoder_mode,
+                test_trigram_encoder=test_trigram_encoder,
+                pplx_model_id=pplx_model_id,
+                pplx_revision=pplx_revision,
+                warmstart_dir=warmstart_dir,
+                writer_checkpoint=writer_checkpoint,
+                encoder_device=encoder_device,
+                encode_fn=encode_fn,
+                writer_identity=writer_identity,
+            )
+        else:
+            cached_rev = pplx_revision or discover_cached_pplx_revision(pplx_model_id)
+            resolved_writer_identity = str(
+                writer_identity
+                or (f'pplx-embed-v2-late-0.6b:{cached_rev[:12]}' if cached_rev else 'pplx-embed-v2-late-0.6b:unloaded-empty')
+            )
+            resolved_encode_fn = default_deterministic_text_encoder(key_dim=128, value_dim=256)
+            hkb_encoder_meta = {
+                'backend': 'pplx-block-encoder-deferred-empty',
+                'writer_identity': resolved_writer_identity,
+                'model_id': pplx_model_id,
+                'revision': cached_rev,
+            }
+        overlay = TransactionalKBOverlay(
+            parent_kb=None,
+            admission=admission,
+            writer_identity=resolved_writer_identity,
+            encode_fn=resolved_encode_fn,
+            allow_shared_scope_writes=True,
+            require_task_ids=False,
+            work_dir=out_dir,
+        )
+        try:
+            for entry in eligible_overlay_entries:
+                overlay.curate(
+                    action='ADD_NEW',
+                    scope=entry['scope'],
+                    lesson_text=entry['text'],
+                    kind=entry['kind'],
+                    task_ids=entry['task_ids'],
+                    source_group=entry['source_groups'][0] if entry['source_groups'] else None,
+                    record_id=entry['record_id'],
+                )
+                counts['hkb_overlay_entries'] += 1
+
+            # Copy the populated overlay SQLite out cleanly before closing temp workspace.
+            import sqlite3
+            with sqlite3.connect(str(overlay.overlay_kb.kb.path)) as src_c, sqlite3.connect(str(overlay_db)) as dst_c:
+                src_c.backup(dst_c)
+        finally:
+            overlay.close()
 
     # 3. Empirical Adaptation Method Priors (`adaptation-priors.json`)
     # Track global, per-domain, and per-taskFamily ROI (`admissionRate`, `meanPassLift`, `liftPer1kTokens`)
@@ -999,6 +1003,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--warmstart-dir', type=Path, default=None, help='Optional hindsight-kb warmstart directory containing writer_H.pt')
     parser.add_argument('--writer-checkpoint', type=Path, default=None, help='Optional trained Position-Memory / HKB writer checkpoint (.pt or dir)')
     parser.add_argument('--encoder-device', default='auto', help='Device for neural HKB writer (auto, cpu, cuda)')
+    parser.add_argument(
+        '--priors-only',
+        action='store_true',
+        help='Only compute and sync adaptation-priors.json (skip writing multi-GB OPSD/HKB/Librarian artifacts)',
+    )
     args = parser.parse_args(argv)
 
     summary = build_evolve_adaptation_artifacts(
@@ -1014,6 +1023,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         warmstart_dir=args.warmstart_dir,
         writer_checkpoint=args.writer_checkpoint,
         encoder_device=args.encoder_device,
+        priors_only=args.priors_only,
     )
     print(json.dumps(summary, indent=2))
     return 0

@@ -569,10 +569,44 @@ export function discoverMountedPackageMoERoutes(
         }
       }
     }
+    const hydratedSoftPrompts = (() => {
+      const sp = parsed.softPrompts;
+      if (!sp?.softStates?.length) return sp;
+      const hydrated = sp.softStates.map((item) => {
+        if (item.binding.startsWith('prompt:') || typeof item.text === 'string') return item;
+        const candidates: string[] = [];
+        if (item.target && typeof item.target === 'string') {
+          candidates.push(join(programRoot, item.target));
+        } else if (item.kind === 'instructions') {
+          candidates.push(join(programRoot, 'kernel', 'solveTask.nl'));
+          const pkgDir = join(programRoot, 'packages', pkg);
+          if (existsSync(pkgDir)) {
+            for (const entry of readdirSync(pkgDir).sort()) {
+              if (entry.endsWith('.nl')) candidates.push(join(pkgDir, entry));
+            }
+          }
+        }
+        for (const cand of candidates) {
+          if (!existsSync(cand)) continue;
+          try {
+            const raw = readFileSync(cand, 'utf8').trim();
+            if (!raw) continue;
+            if (!item.textSha256 || hexDigest(raw) === item.textSha256) {
+              return { ...item, text: raw };
+            }
+          } catch {
+            // Ignore unreadable candidate file.
+          }
+        }
+        return item;
+      });
+      return { ...sp, softStates: hydrated };
+    })();
     routes.push({
       ...parsed,
       packageId: pkg,
       adapters,
+      ...(hydratedSoftPrompts ? { softPrompts: hydratedSoftPrompts } : {}),
       ...(pkgSites.size ? { sites: [...pkgSites] } : {}),
     });
     weightDirs.push(dir);
@@ -1004,7 +1038,7 @@ export function windowOversizedOutput(
   return {
     text:
       `${head}\n\n... [${omitted} chars omitted; total=${totalChars} chars saved in handle "${handleId}". ` +
-      `Inspect via eval: await compressOutput("${handleId}", "<what you need>", { representation: "text" }), ` +
+      `Inspect via eval: await compressOutput("${handleId}", "<what you need>") (uses Neuralese automatically on native servers, text otherwise), ` +
       `env.sliceOutput("${handleId}", start, len), env.searchOutput("${handleId}", "pattern"), ` +
       `or read/process full content directly in eval with read(...) / chunkedMapReduce] ...\n\n${tail}`,
     truncated: true,
@@ -1074,8 +1108,8 @@ returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: 
 ---
 Solve \`taskPrompt\` inside the sandbox. Mounted \`.nl\` procedures, playbooks, and crisp mechanics are provided in the system guidance below; follow them directly.
 
-1. **Lead with mounted \`.nl\` callable folders and \`eval\` workflows:** Inside \`eval\`, call mounted domain \`.nl\` procedures (\`[nl]\`) directly for structured diagnosis, planning, triage, auditing, and verification, paired with minimal crisp TypeScript mechanics (\`[crisp TS]\`) for exact checks. Read complete untruncated files/command outputs with \`await read(path)\` and \`await sh(cmd)\`, write artifacts with \`await write(path, content)\`, fan out parallel sub-queries with \`await askBatch(prompts, { concurrency: 4, instruction })\`, compact large outputs losslessly with \`await compressOutput(handleOrText, goal, { representation: "text" })\`, delegate read-only multi-file reads with \`await spawnInspector(question, { paths })\`, reconcile 2-pass borderline classifications with \`await reconcileBorderlineConsensus(items, { taskSpec, allowedLabels })\`, refine drafts with \`await iterateOn(...)\`, load extra mounted playbooks on demand with \`await readSkill("<name>")\`, and record checkpoints with \`milestones.record('name')\`.
-2. **Use direct sandbox tools for simple single-step edits or checks:** Call \`list_files\`, \`read_file\`, \`write_file\`, or \`bash\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized \`read_file\` / \`bash\` outputs (>8 KB) are windowed at the chat boundary and saved to handles (\`"out_1"\`, etc.) that you can compact with \`await compressOutput("out_1", "<what you need>", { representation: "text" })\` or read in full inside \`eval\` with \`await read(...)\`.
+1. **Lead with mounted \`.nl\` callable folders and \`eval\` workflows:** Inside \`eval\`, call mounted domain \`.nl\` procedures (\`[nl]\`) directly for structured diagnosis, planning, triage, auditing, and verification, paired with minimal crisp TypeScript mechanics (\`[crisp TS]\`) for exact checks. Read complete untruncated files/command outputs with \`await read(path)\` and \`await sh(cmd)\`, write artifacts with \`await write(path, content)\`, fan out parallel sub-queries with \`await askBatch(prompts, { concurrency: 4, instruction })\`, compact large outputs losslessly with \`await compressOutput(handleOrText, goal)\` (defaults to Neuralese automatically on native servers and plain text otherwise; pass \`{ representation: "text" }\` only when you specifically need a raw string for regex/JSON parsing), delegate read-only multi-file reads with \`await spawnInspector(question, { paths })\`, reconcile 2-pass borderline classifications with \`await reconcileBorderlineConsensus(items, { taskSpec, allowedLabels })\`, refine drafts with \`await iterateOn(...)\`, load extra mounted playbooks on demand with \`await readSkill("<name>")\`, and record checkpoints with \`milestones.record('name')\`.
+2. **Use direct sandbox tools for simple single-step edits or checks:** Call \`list_files\`, \`read_file\`, \`write_file\`, or \`bash\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized \`read_file\` / \`bash\` outputs (>8 KB) are windowed at the chat boundary and saved to handles (\`"out_1"\`, etc.) that you can compact with \`await compressOutput("out_1", "<what you need>")\` or read in full inside \`eval\` with \`await read(...)\`.
 3. **Verify every deliverable before finishing:** Follow the mounted playbooks and any retrieved Experience KB lessons, run the relevant verifier/build/test procedure or command to confirm your output matches every contract requirement, and return a concise summary string (or \`{ summary }\`).
 `;
 
