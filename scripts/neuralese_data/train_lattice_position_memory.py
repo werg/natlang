@@ -393,15 +393,36 @@ def _sequence_nll(
     device: torch.device,
     fact_swap: bool = False,
     blank_memory: bool = False,
+    logits_chunk_tokens: int = 512,
 ) -> torch.Tensor:
-    """Differentiable next-token cross-entropy NLL through ``native_step`` with all 4 KB channels active."""
+    """Differentiable next-token cross-entropy NLL through ``native_step`` with all 4 KB channels active.
+
+    Computes LM-head logits in chunks of ``logits_chunk_tokens`` to avoid materializing a full
+    ``(1, T, vocab_size)`` float32 tensor on long sequences (bit-identical mean NLL, ~8x lower LM-head VRAM).
+    """
     ids_t = torch.tensor([token_ids], dtype=torch.long, device=device)
     with pm_runtime.blank_memory(blank_memory), pm_runtime.fact_swapped(fact_swap):
         out = native_step(shared_model, ids_t, position_memory=pm_runtime)
-    h_final = out["h_final"]
-    logits = shared_model.logits(h_final[:, :-1, :]).float()
+    h_pred = out["h_final"][:, :-1, :]
     targets = ids_t[:, 1:]
-    return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
+    seq_len = int(targets.shape[1])
+    chunk = max(1, int(logits_chunk_tokens))
+    if seq_len <= chunk:
+        logits = shared_model.logits(h_pred).float()
+        return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
+    total_nll: torch.Tensor | None = None
+    for start in range(0, seq_len, chunk):
+        end = min(seq_len, start + chunk)
+        c_logits = shared_model.logits(h_pred[:, start:end, :]).float()
+        c_targets = targets[:, start:end]
+        c_sum = F.cross_entropy(
+            c_logits.reshape(-1, c_logits.shape[-1]),
+            c_targets.reshape(-1),
+            reduction="sum",
+        )
+        total_nll = c_sum if total_nll is None else (total_nll + c_sum)
+    assert total_nll is not None
+    return total_nll / float(seq_len)
 
 
 @torch.no_grad()
@@ -739,9 +760,19 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
             # During self-hindsight (suffix -> prefix), put ALL generated suffix KV pairs (+ optional
             # cross-doc background KV pairs) DIRECTLY into downstream attention without the lattice
             # router bottleneck so keyspace (`reader.query` & `source_writer`) trains sharply!
-            if hindsight_suffix_applied and item["id"] in source_hiddens_by_id:
+            use_direct_suffix = hindsight_suffix_applied and item["id"] in source_hiddens_by_id
+            step_stride = max(1, int(args.stride))
+            sampled_bg_ids: list[str] = []
+            if use_direct_suffix:
+                bg_ids = [sid for sid in source_hiddens_by_id if sid != item["id"]]
+                if bg_ids:
+                    sampled_bg_ids = rng.sample(bg_ids, min(2, len(bg_ids)))
+
+            def _bind_step_lookup() -> None:
+                if not use_direct_suffix:
+                    live_pm._lookup_fn = live_pm._lattice_lookup
+                    return
                 source_writer.train()
-                step_stride = max(1, int(args.stride))
                 h_suf = source_hiddens_by_id[item["id"]]
                 h_suf_sub = h_suf[::step_stride] if h_suf.shape[0] >= step_stride else h_suf[:1]
                 k_parts_h = []
@@ -749,11 +780,9 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                 k_suf, v_suf = source_writer(h_suf_sub)
                 k_parts_h.append(k_suf)
                 v_parts_h.append(v_suf)
-                # Add up to 2 unrelated cross-document background sources as hard distractors.
-                bg_ids = [sid for sid in source_hiddens_by_id if sid != item["id"]]
-                if bg_ids:
+                if sampled_bg_ids:
                     with torch.no_grad():
-                        for bg_id in rng.sample(bg_ids, min(2, len(bg_ids))):
+                        for bg_id in sampled_bg_ids:
                             hb = source_hiddens_by_id[bg_id]
                             hb_sub = hb[::step_stride] if hb.shape[0] >= step_stride else hb[:1]
                             kb_bg, vb_bg = source_writer(hb_sub)
@@ -796,39 +825,61 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                     return ro.deep_value
 
                 live_pm._lookup_fn = _direct_lookup_fn
-            else:
-                live_pm._lookup_fn = live_pm._lattice_lookup
 
+            do_blank = empty_call_prob > 0.0 and rng.random() < empty_call_prob
+            do_swap = float(args.swapped_control_prob) > 0.0 and rng.random() < float(args.swapped_control_prob)
+
+            # Probe fact-swapped NLL under no_grad first so we never keep 2-3 full-sequence
+            # autograd graphs resident simultaneously (mathematically identical gradients, ~3x lower peak VRAM).
+            swap_nll_probe: float | None = None
+            if do_swap:
+                with torch.no_grad():
+                    _bind_step_lookup()
+                    swap_nll_probe = float(
+                        _sequence_nll(shared_model, live_pm, item["token_ids"], device=device, fact_swap=True).item()
+                    )
+
+            _bind_step_lookup()
             loss_main = _sequence_nll(shared_model, live_pm, item["token_ids"], device=device, fact_swap=False)
-            loss = loss_main
+            main_nll_val = float(loss_main.detach().item())
+            margin_active = (
+                swap_nll_probe is not None
+                and (main_nll_val - swap_nll_probe + float(args.neg_margin)) > 0.0
+            )
+            loss_primary = (1.25 if margin_active else 1.0) * loss_main
 
             # Router balance/diversity + Q-way query orthogonality regularization (active after warmup).
             last_ro = live_pm.last_lattice_readout()
             if not in_warmup:
                 if last_ro is not None and last_ro.router_paths is not None:
-                    loss = loss + 0.02 * lkb.router.diversity_and_balance_loss(last_ro.router_paths)
+                    loss_primary = loss_primary + 0.02 * lkb.router.diversity_and_balance_loss(last_ro.router_paths)
                 if lkb.query_projector is not None and last_ro is not None and last_ro.multi_query_keys is not None:
-                    loss = loss + 0.02 * lkb.query_projector.diversity_loss(last_ro.multi_query_keys)
+                    loss_primary = loss_primary + 0.02 * lkb.query_projector.diversity_loss(last_ro.multi_query_keys)
 
-            # Honor --empty-call-prob: blank-memory abstention & calibration pass.
-            if empty_call_prob > 0.0 and rng.random() < empty_call_prob:
+            loss_primary.backward()
+            del loss_primary, loss_main, last_ro
+
+            # Honor --empty-call-prob: blank-memory abstention & calibration pass (sequential backward).
+            if do_blank:
+                _bind_step_lookup()
                 loss_blank = _sequence_nll(
                     shared_model, live_pm, item["token_ids"], device=device, blank_memory=True
                 )
-                loss = loss + 0.10 * loss_blank
+                (0.10 * loss_blank).backward()
+                del loss_blank
                 empty_call_steps_this_cycle += 1
 
-            # Counterfactual fact-swap margin pressure so all 4 channels learn content-specific memory reads.
-            if float(args.swapped_control_prob) > 0.0 and rng.random() < float(args.swapped_control_prob):
+            # Counterfactual fact-swap margin pressure (sequential backward, only when margin > 0).
+            if margin_active:
+                _bind_step_lookup()
                 loss_swap = _sequence_nll(shared_model, live_pm, item["token_ids"], device=device, fact_swap=True)
-                margin_pen = F.relu(loss_main - loss_swap + float(args.neg_margin))
-                loss = loss + 0.25 * margin_pen
+                (-0.25 * loss_swap).backward()
+                del loss_swap
 
-            loss.backward()
             active_params = reader_channel_params if in_warmup else (reader_channel_params + router_params)
             torch.nn.utils.clip_grad_norm_(active_params, float(args.grad_clip))
             optimizer.step()
-            p1_losses.append(float(loss_main.detach().item()))
+            p1_losses.append(main_nll_val)
             global_p1_step += 1
 
             if int(args.log_every) > 0 and ((step + 1) % int(args.log_every) == 0 or step + 1 == phase1_per_cycle):

@@ -417,7 +417,7 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
 
     counts = collections.Counter()
     positive_turns: list[dict[str, Any]] = []
-    rl_rollouts: list[dict[str, Any]] = []
+    rl_rollouts: list[tuple[dict[str, Any], str]] = []
     seen_turn_keys: set[str] = set()
 
     for path in files:
@@ -448,7 +448,7 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
                 sample_index=len(rl_rollouts),
             )
             if rl_rec is not None:
-                rl_rollouts.append(rl_rec)
+                rl_rollouts.append((rl_rec, source_group or task_id))
                 counts['rl_rollouts_collected'] += 1
 
             # Collect verified passing / high-reward turns for soft-state priming & RFT/SFT turns.
@@ -482,8 +482,27 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
             counts['positive_turns_collected'] += 1
 
     train_turns, eval_turns = split_groups_train_eval(positive_turns, eval_fraction=args.eval_fraction)
+    eval_blocked_keys: set[str] = set()
     for row in eval_turns:
         row['partition'] = 'eval'
+        for k in (row.get('root'), row.get('source_group'), row.get('task_id')):
+            if k:
+                eval_blocked_keys.add(str(k).strip())
+
+    # Fail-closed anti-leakage: strip any RL rollout belonging to a held-out eval_turns group/task
+    # so GRPO/RFT never trains on the exact tasks used for held-out paired NLL acceptance.
+    filtered_rl_rollouts: list[dict[str, Any]] = []
+    for rl_rec, rl_source_group in rl_rollouts:
+        rl_keys = {
+            str(k).strip()
+            for k in (rl_rec.get('root'), rl_rec.get('group'), rl_source_group)
+            if k
+        }
+        if rl_keys & eval_blocked_keys:
+            counts['dropped_eval_leakage_rollouts'] += 1
+            continue
+        filtered_rl_rollouts.append(rl_rec)
+    rl_rollouts_out = filtered_rl_rollouts
 
     work = Path(args.out).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -493,8 +512,8 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
 
     train_turns_path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in train_turns), encoding='utf-8')
     eval_turns_path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in eval_turns), encoding='utf-8')
-    if rl_rollouts:
-        rl_rollouts_path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rl_rollouts), encoding='utf-8')
+    if rl_rollouts_out:
+        rl_rollouts_path.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rl_rollouts_out), encoding='utf-8')
 
     summary = {
         'domain': domain_name,
@@ -503,10 +522,10 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
         'workDir': str(work),
         'trainTurnsPath': str(train_turns_path),
         'evalTurnsPath': str(eval_turns_path),
-        'rlRolloutsPath': str(rl_rollouts_path) if rl_rollouts else None,
+        'rlRolloutsPath': str(rl_rollouts_path) if rl_rollouts_out else None,
         'trainTurns': len(train_turns),
         'evalTurns': len(eval_turns),
-        'rlRollouts': len(rl_rollouts),
+        'rlRollouts': len(rl_rollouts_out),
         'skillTargets': sorted(skills_map.keys()),
         'counts': dict(counts),
     }

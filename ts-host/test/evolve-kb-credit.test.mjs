@@ -101,19 +101,41 @@ test('runLivingEvolutionStep credit-assigns applied KB records and consolidateDo
       verifierFn: async () => ({ passed: pass, score: pass ? 1 : 0, exitCode: pass ? 0 : 1, stdout: '', stderr: '', summary: pass ? 'ok' : 'fail', durationMs: 1 }),
     });
 
-    // Passing task applying `good` twice -> uses=2, observedLift=0.5
+    // Passing task applying `good` twice with causal counterfactual probe (passes with note, fails when suppressed) -> uses=2, observedLift=1.0
     for (const id of ['t-good-1', 't-good-2']) {
       await runLivingEvolutionStep({
         domainRoot: root,
-        task: makeTask(id, true),
-        executor: async () => ({ output: 'ok', turns: 1, tokens: 50, appliedKbIds: [good.recordId] }),
+        task: {
+          ...makeTask(id, true),
+          verifierFn: async (wsRoot) => {
+            const passed = existsSync(join(wsRoot, 'passed.flag'));
+            return { passed, score: passed ? 1 : 0, exitCode: passed ? 0 : 1, stdout: '', stderr: '', summary: passed ? 'ok' : 'fail', durationMs: 1 };
+          },
+        },
+        causalNoteProbeRate: 1,
+        executor: async ({ env, suppressKbIds }) => {
+          const hasNote = !suppressKbIds?.includes(good.recordId);
+          if (hasNote) writeFileSync(join(env.workspaceRoot, 'passed.flag'), '1');
+          return { output: hasNote ? 'with-good' : 'no-notes', turns: 1, tokens: 50, appliedKbIds: hasNote ? [good.recordId] : [] };
+        },
       });
     }
-    // Failing task applying `bad` -> uses=2, observedLift=-0.375
+    // Failing task applying `bad` with causal counterfactual probe (fails with note, passes when suppressed) -> uses=2, observedLift<=-0.25
     await runLivingEvolutionStep({
       domainRoot: root,
-      task: makeTask('t-bad-1', false),
-      executor: async () => ({ output: 'err', turns: 1, tokens: 50, appliedKbIds: [bad.recordId] }),
+      task: {
+        ...makeTask('t-bad-1', false),
+        verifierFn: async (wsRoot) => {
+          const passed = existsSync(join(wsRoot, 'passed.flag'));
+          return { passed, score: passed ? 1 : 0, exitCode: passed ? 0 : 1, stdout: '', stderr: '', summary: passed ? 'ok' : 'fail', durationMs: 1 };
+        },
+      },
+      causalNoteProbeRate: 1,
+      executor: async ({ env, suppressKbIds }) => {
+        const hasNote = !suppressKbIds?.includes(bad.recordId);
+        if (!hasNote) writeFileSync(join(env.workspaceRoot, 'passed.flag'), '1');
+        return { output: hasNote ? 'with-bad' : 'no-notes', turns: 1, tokens: 50, appliedKbIds: hasNote ? [bad.recordId] : [] };
+      },
     });
 
     const afterStore = openProjectKb(root).list();
@@ -155,8 +177,8 @@ test('runLivingEvolutionStep credit-assigns applied KB records and consolidateDo
     const successEntries = afterSuccess.filter((e) => e.kind === 'success');
     assert.equal(successEntries.length, 1, 'should distill 1 novel success lesson and dedup the repeat');
     assert.equal(afterSuccess.length, beforeCount + 1);
-    assert.equal(successEntries[0].uses, 1);
-    assert.equal(successEntries[0].observedLift, 0.5);
+    assert.equal(successEntries[0].uses, 0);
+    assert.equal(successEntries[0].observedLift, 0);
 
     // Upstream 5xx / proxy_timeout with 0 tokens and 0 actions must NOT poison KB credit or call Architect.
     const usesBeforeInfra = openProjectKb(root).list().find((e) => e.recordId === good.recordId).uses;

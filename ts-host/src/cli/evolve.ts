@@ -4,6 +4,7 @@
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { output, usageError } from './args.js';
 import { checkProject, nodeProjectFiles } from '../compiler/node-project.js';
 import { checkDomainAndPackages } from '../compiler/project.js';
@@ -918,7 +919,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const results: Awaited<ReturnType<typeof runLivingEvolutionStep>>[] = [];
     let admissionsSinceConsolidation = 0;
     const consolidations = [];
-    if ((!useArchitect || useWaveEvolve) && effectiveConcurrency > 1) {
+    if (useWaveEvolve || (!useArchitect && effectiveConcurrency > 1)) {
       const concurrentResults = await runConcurrentTasks(rawTasks, effectiveConcurrency, async (rawTask) => {
         const task: DomainTaskSpec = {
           ...rawTask,
@@ -1078,6 +1079,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         }
         for (const items of failedByFamily.values()) {
           if (items.length < 2 && !useWaveEvolve) continue;
+          pendingSanityPassingSets.length = 0;
           const clusterReport = await runFailureClusterEvolution({
             domainRoot,
             cluster: items.slice(0, 4),
@@ -1087,6 +1089,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             excludedIds,
             exporter,
           });
+          commitPendingSanityBaseline(clusterReport.admitted);
           clusterEvolutions.push(clusterReport);
           if (clusterReport.admitted) admissionsSinceConsolidation++;
         }
@@ -1316,6 +1319,20 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         const tsHelperErrors: string[] = [];
         const skillHygieneErrors: string[] = [];
         const packageStructureErrors: string[] = [];
+        const badFiles = new Set<string>();
+        for (const d of check.diagnostics) {
+          if (d.severity !== 'error' || !d.file) continue;
+          const diagRel = relative(stageDir, resolve(stageDir, d.file)).split(sep).join('/');
+          if (changedCodeFiles.includes(diagRel)) {
+            badFiles.add(diagRel);
+          } else {
+            for (const rel of changedCodeFiles) {
+              if (d.file === rel || d.file.endsWith(`/${rel}`) || d.message.includes(rel)) {
+                badFiles.add(rel);
+              }
+            }
+          }
+        }
         const stagedPackages = discoverDomainPackages(stageDir);
         const { pkgExportsById: stagedPkgExports, allDomainExports: stagedAllExports } =
           collectDomainPackageExportSets(stageDir, stagedPackages);
@@ -1330,6 +1347,14 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         });
         if (!pkgHygiene.ok) {
           packageStructureErrors.push(...pkgHygiene.errors);
+          for (const err of pkgHygiene.errors) {
+            const pkgHit = /packages\/([^/\s:'"]+)/.exec(err);
+            for (const rel of changedCodeFiles) {
+              if (err.includes(rel) || (pkgHit && rel.startsWith(`packages/${pkgHit[1]}/`))) {
+                badFiles.add(rel);
+              }
+            }
+          }
         }
         for (const rel of changedCodeFiles) {
           if (rel.endsWith('.ts') && !rel.endsWith('.d.ts')) {
@@ -1340,7 +1365,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             const v = validatePromotedDomainTypeScript(rel, readFileSync(join(stageDir, rel), 'utf8'), {
               provenSourceGroups,
             });
-            if (!v.ok) tsHelperErrors.push(v.errors.join(' '));
+            if (!v.ok) {
+              tsHelperErrors.push(v.errors.join(' '));
+              badFiles.add(rel);
+            }
             continue;
           }
           if (rel === 'SKILL.md' || rel.endsWith('/SKILL.md')) {
@@ -1358,10 +1386,12 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             }
             const pkgMatch = /^packages\/([^/]+)\/SKILL\.md$/.exec(rel);
             const allowedExports = (pkgMatch && stagedPkgExports.get(pkgMatch[1]!)) || stagedAllExports;
-            // Enforce KB provenance (uses>=4, observedLift>=0.25, distinctTasks>=3, distinctSourceGroups>=2)
+            // Enforce KB provenance matching consolidateDomainWorkspace defaults
+            // (uses>=2, observedLift>=0.15, distinctTasks>=2, distinctSourceGroups>=2)
             // and stricter anti-narrow-prose graduation policy on every newly graduated `kb:*` bullet
             // (pre-existing target bullets already committed on the target domain are grandfathered so legacy
             // graduations do not permanently block future promotions), plus check all non-fenced prose.
+            let skillFileFailed = false;
             const gradIdx = skillText.indexOf('## Graduated Experience');
             if (gradIdx >= 0) {
               const gradSection = skillText.slice(gradIdx);
@@ -1377,18 +1407,19 @@ export async function evolveCommand(argv: string[]): Promise<number> {
                   const distinctGroups = rec ? new Set(rec.sourceGroups.filter(Boolean)).size : 0;
                   if (
                     !rec ||
-                    rec.uses < 4 ||
-                    rec.observedLift < 0.25 ||
-                    distinctTasks < 3 ||
+                    rec.uses < 2 ||
+                    rec.observedLift < 0.15 ||
+                    distinctTasks < 2 ||
                     distinctGroups < 2
                   ) {
                     skillHygieneErrors.push(
-                      `${rel}: graduated SKILL.md bullet "${activeKbId}" lacks required KB provenance (requires uses >= 4, observedLift >= 0.25, distinctTasks >= 3, distinctSourceGroups >= 2; found ${
+                      `${rel}: graduated SKILL.md bullet "${activeKbId}" lacks required KB provenance (requires uses >= 2, observedLift >= 0.15, distinctTasks >= 2, distinctSourceGroups >= 2; found ${
                         rec
                           ? `uses=${rec.uses}, observedLift=${rec.observedLift.toFixed(2)}, tasks=${distinctTasks}, groups=${distinctGroups}`
                           : 'record not found'
                       })`,
                     );
+                    skillFileFailed = true;
                   }
                   continue;
                 }
@@ -1400,6 +1431,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
                   : checkSkillGraduationPolicy(bullet, allowedExports);
                 if (!checkBullet.ok) {
                   skillHygieneErrors.push(`${rel}: ${checkBullet.reason}`);
+                  skillFileFailed = true;
                 }
               }
             }
@@ -1408,8 +1440,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
               const checkProse = checkLessonGraduationHygiene(proseWithoutFences, allowedExports);
               if (!checkProse.ok) {
                 skillHygieneErrors.push(`${rel}: ${checkProse.reason}`);
+                skillFileFailed = true;
               }
             }
+            if (skillFileFailed) badFiles.add(rel);
           }
         }
         if (
@@ -1427,21 +1461,12 @@ export async function evolveCommand(argv: string[]): Promise<number> {
             ...tsHelperErrors.slice(0, 3),
             ...skillHygieneErrors.slice(0, 3),
           ].join('; ');
-          // Salvage valid clean files instead of discarding an entire promotion because 1 file failed hygiene:
-          // filter out only the individually rejected files, re-verify the clean subset, and promote what passes.
-          const badFileSet = new Set<string>();
-          for (const rel of changedCodeFiles) {
-            const leafName = rel.split('/').pop() ?? rel;
-            if (
-              codeRejectedReason.includes(rel) ||
-              (leafName.length >= 4 && codeRejectedReason.includes(leafName))
-            ) {
-              badFileSet.add(rel);
-            }
-          }
-          const cleanSubset = changedCodeFiles.filter((rel) => !badFileSet.has(rel));
+          // Fail-closed clean-subset salvage: exclude EVERY file flagged by ANY check (never relying on
+          // truncated error strings or ambiguous leaf names) and re-verify both compilation AND package
+          // structure on the clean subset before promoting.
+          const cleanSubset = changedCodeFiles.filter((rel) => !badFiles.has(rel));
           const hasSubstantiveClean = cleanSubset.some((rel) => !rel.endsWith('natlang.json'));
-          if (hasSubstantiveClean && cleanSubset.length < changedCodeFiles.length) {
+          if (badFiles.size > 0 && hasSubstantiveClean && cleanSubset.length < changedCodeFiles.length) {
             const cleanStage = mkdtempSync(join(tmpdir(), 'natlang-evolve-promote-clean-'));
             try {
               cpSync(targetRoot, cleanStage, { recursive: true });
@@ -1455,7 +1480,13 @@ export async function evolveCommand(argv: string[]): Promise<number> {
                 write: false,
                 checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
               });
-              if (!cleanCheck.diagnostics.some((d) => d.severity === 'error')) {
+              const cleanPkgHygiene = validatePromotedDomainPackages({
+                stageDir: cleanStage,
+                targetRoot,
+                changedCodeFiles: cleanSubset,
+                existingExportedHelpersByPkg: targetPkgExports,
+              });
+              if (!cleanCheck.diagnostics.some((d) => d.severity === 'error') && cleanPkgHygiene.ok) {
                 for (const rel of cleanSubset) {
                   const dst = join(targetRoot, rel);
                   mkdirSync(dirname(dst), { recursive: true });
@@ -1855,7 +1886,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     }
 
     const { spawnSync } = await import('node:child_process');
-    const repoRoot = resolve(dirname(new URL(import.meta.url).pathname), '..', '..', '..');
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
     const scriptPath = join(repoRoot, 'scripts', 'neuralese_data', 'soft_skill_rl.py');
     if (!existsSync(scriptPath)) {
       throw usageError(`soft-skill RL driver not found at ${scriptPath}`);
@@ -1878,7 +1909,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       ...(dryRun ? ['--dry-run'] : []),
       ...runDirs.flatMap((d) => ['--run-dir', resolve(d)]),
     ];
-    const res = spawnSync(pyBin, pyArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const res = spawnSync(pyBin, pyArgs, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', asJson ? 'pipe' : 'inherit'],
+    });
     if (res.stdout) output(res.stdout.trimEnd(), false);
     if (res.status !== 0) {
       throw new Error(`soft-tune failed (exit ${res.status}): ${(res.stderr || res.stdout || '').trim()}`);

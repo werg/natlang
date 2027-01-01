@@ -126,8 +126,14 @@ def test_prepare_plan_and_group_split_builds_soft_skill_turns_and_rl_rollouts(tm
     assert prep['trainTurns'] >= 4
     assert prep['evalTurns'] >= 1
     assert prep['trainTurns'] + prep['evalTurns'] == 6
-    # Native RL rollouts include BOTH passing (6) and failing (1) training episodes for group-relative GRPO!
-    assert prep['rlRollouts'] == 7
+    # Native RL rollouts collect BOTH passing (6) and failing (1) training episodes, then strip
+    # any rollouts whose task/group landed in held-out eval_turns (fail-closed anti-leakage).
+    assert prep['counts']['rl_rollouts_collected'] == 7
+    assert prep['rlRollouts'] >= 1
+    assert prep['rlRollouts'] + prep['counts']['dropped_eval_leakage_rollouts'] == 7
+    eval_roots_1 = {json.loads(l)['root'] for l in Path(prep['evalTurnsPath']).read_text().splitlines() if l.strip()}
+    rl_roots_1 = {json.loads(l)['root'] for l in Path(prep['rlRolloutsPath']).read_text().splitlines() if l.strip()}
+    assert eval_roots_1.isdisjoint(rl_roots_1)
 
     # Verify group disjointness between train and eval splits.
     train_groups = {json.loads(l)['source_group'] for l in Path(prep['trainTurnsPath']).read_text().splitlines() if l.strip()}
@@ -235,3 +241,57 @@ def test_paired_nll_report_and_publish_merge_into_weights_dir(tmp_path: Path) ->
     )
     assert blocked['published'] is False
     assert blocked['reason'] == 'heldout_eval_not_accepted'
+
+
+def test_prepare_strips_eval_group_leakage_from_rl_rollouts(tmp_path: Path) -> None:
+    dom = _make_fake_domain(tmp_path)
+    run_dir = tmp_path / 'run_leak'
+    run_dir.mkdir()
+    rows = []
+    for idx in range(5):
+        tid = f'task-leak-{idx}'
+        grp = f'grp-leak-{idx}'
+        rows.append({
+            'taskId': tid,
+            'sourceGroup': grp,
+            'mountedPackages': ['demo-pkg'],
+            'passed': True,
+            'reward': 1.0,
+            'messages': [
+                {'role': 'user', 'content': f'Solve {tid}'},
+                {'role': 'assistant', 'content': f'Solved {tid} cleanly'},
+            ],
+            'nativeEpisode': {
+                'task_id': tid,
+                'group': grp,
+                'turns': [
+                    {
+                        'invocation_id': f'inv-{idx}',
+                        'sampling': {'token_ids': [1, 2, 3], 'logprobs': [-0.1, -0.2, -0.1]},
+                    }
+                ],
+            },
+        })
+    (run_dir / 'executor_trajectories.jsonl').write_text(
+        ''.join(json.dumps(r) + '\n' for r in rows),
+        encoding='utf-8',
+    )
+    work = tmp_path / 'work_leak'
+    prep = soft_skill_rl.cmd_prepare(
+        soft_skill_rl.build_parser().parse_args([
+            'prepare',
+            '--domain', str(dom),
+            '--package', 'demo-pkg',
+            '--run-dir', str(run_dir),
+            '--out', str(work),
+            '--eval-fraction', '0.4',
+        ])
+    )
+    eval_rows = [json.loads(l) for l in Path(prep['evalTurnsPath']).read_text().splitlines() if l.strip()]
+    rl_rows = [json.loads(l) for l in Path(prep['rlRolloutsPath']).read_text().splitlines() if l.strip()]
+    eval_roots = {r['root'] for r in eval_rows}
+    rl_roots = {r['root'] for r in rl_rows}
+    assert eval_roots, 'expected non-empty eval split'
+    assert rl_roots, 'expected non-empty train RL rollouts'
+    assert eval_roots.isdisjoint(rl_roots), f'eval leakage into rl_rollouts: {eval_roots & rl_roots}'
+    assert prep['counts'].get('dropped_eval_leakage_rollouts', 0) >= len(eval_roots)

@@ -257,11 +257,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     while True:
-        if args.wait_for_summary and not (args.metrics_path.parent / "segmented_distill_summary.json").is_file():
-            if args.once:
-                break
-            time.sleep(max(15, int(args.poll_seconds)))
-            continue
+        if args.wait_for_summary:
+            has_summary = (args.metrics_path.parent / "segmented_distill_summary.json").is_file()
+            has_latest = (args.metrics_path.parent / "latest.json").is_file()
+            if not (has_summary or has_latest):
+                if args.once:
+                    break
+                time.sleep(max(15, int(args.poll_seconds)))
+                continue
         cand = read_latest_milestone_sampler(
             args.metrics_path,
             min_step=args.step_interval,
