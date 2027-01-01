@@ -1258,13 +1258,31 @@ def run_segmented_distill_loop(
         except OSError:
             pass
 
-    def _prune_history_async(ckpt_list: list[str], *, keep: int = 1) -> None:
+    pinned_samplers_path = work_dir / 'pinned_samplers.json'
+
+    def _read_pinned_samplers() -> set[str]:
+        if not pinned_samplers_path.is_file():
+            return set()
+        try:
+            raw = json.loads(pinned_samplers_path.read_text(encoding='utf-8'))
+            if isinstance(raw, list):
+                return {str(x).strip() for x in raw if str(x).strip()}
+            if isinstance(raw, dict):
+                vals = raw.get('pinned') or raw.get('samplers') or []
+                return {str(x).strip() for x in vals if str(x).strip()}
+        except Exception:
+            pass
+        return set()
+
+    def _prune_history_async(ckpt_list: list[str], *, keep: int = 1, respect_pins: bool = False) -> None:
         if rest_client is None:
             return
+        pinned = _read_pinned_samplers() if respect_pins else set()
         with ckpt_lock:
-            if len(ckpt_list) <= keep:
+            prunable = [p for p in ckpt_list if p not in pinned]
+            if len(prunable) <= keep:
                 return
-            candidates = list(ckpt_list)
+            candidates = list(prunable)
 
         def _do_prune() -> None:
             try:
@@ -1655,7 +1673,7 @@ def run_segmented_distill_loop(
                     if sampler_path and sampler_path not in saved_samplers:
                         saved_samplers.append(sampler_path)
                 _persist_ckpts()
-                _prune_history_async(saved_samplers, keep=1)
+                _prune_history_async(saved_samplers, keep=2, respect_pins=True)
                 if int(save_every) > 0 and (step % int(save_every) == 0 or step == int(steps)):
                     st_fut = training_client.save_state(f'seg-state-{step:06d}')
                     state_path = _await_result(st_fut, 300.0).path

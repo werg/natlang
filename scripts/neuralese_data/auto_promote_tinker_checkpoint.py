@@ -227,10 +227,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--step-interval", type=int, default=20)
     p.add_argument("--poll-seconds", type=int, default=120)
     p.add_argument("--once", action="store_true")
+    p.add_argument("--wait-for-summary", action="store_true", help="Wait for segmented_distill_summary.json before evaluating so in-flight pruning cannot 404 the checkpoint")
     p.add_argument("--baseline-passed", type=int, default=0)
     args = p.parse_args(argv)
 
     args.state_file.parent.mkdir(parents=True, exist_ok=True)
+    pinned_path = args.metrics_path.parent / "pinned_samplers.json"
+
+    def _sync_pins(extra: str | None = None) -> None:
+        pins = []
+        if state.get("best_sampler_path"):
+            pins.append(str(state["best_sampler_path"]))
+        if extra and extra not in pins:
+            pins.append(extra)
+        try:
+            pinned_path.write_text(json.dumps({"pinned": pins}, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
     state: dict[str, Any] = (
         json.loads(args.state_file.read_text(encoding="utf-8"))
         if args.state_file.is_file()
@@ -243,6 +257,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     while True:
+        if args.wait_for_summary and not (args.metrics_path.parent / "segmented_distill_summary.json").is_file():
+            if args.once:
+                break
+            time.sleep(max(15, int(args.poll_seconds)))
+            continue
         cand = read_latest_milestone_sampler(
             args.metrics_path,
             min_step=args.step_interval,
@@ -253,6 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if sampler_path not in state["evaluated_samplers"]:
                 label = f"{args.label_prefix}-step{step}"
                 print(f"[auto-promote] evaluating milestone step={step} ({sampler_path})...", flush=True)
+                _sync_pins(sampler_path)
                 try:
                     summary = eval_sampler_on_port(
                         sampler_path=sampler_path,
@@ -263,8 +283,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         concurrency=args.concurrency,
                         benchmark_root=args.benchmark_root,
                     )
-                    passed = int(summary.get("passed") or 0)
-                    total = int(summary.get("total") or 0)
+                    overall = summary.get("overall") if isinstance(summary.get("overall"), dict) else summary
+                    passed = int(overall.get("passed") or 0)
+                    total = int(overall.get("total") or overall.get("tasks") or 0)
+                    if total <= 0:
+                        raise RuntimeError(f"Invalid 0-task eval summary for {label}")
                     state["evaluated_samplers"].append(sampler_path)
                     rec = {
                         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
