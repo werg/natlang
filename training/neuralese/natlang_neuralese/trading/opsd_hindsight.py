@@ -2126,6 +2126,70 @@ def _run_live_llm_reasoning_rollout(
                 plan_reasoning = str(plan.get("reasoning") or "").strip() or last_reasoning_content
                 return messages, plan_reasoning, plan["actions"], plan["cited_source_ids"], logprobs_all
 
+    # If the research loop exhausted max_turns while still calling research tools, grant one
+    # explicit final wrap-up turn restricted to `submit_causal_plan` so the teacher submits its plan.
+    if sandbox.submitted_plan is None and messages and messages[-1].get("role") == "tool":
+        submit_tools = [
+            t for t in RESEARCH_TOOL_SCHEMAS
+            if isinstance(t, Mapping) and (t.get("function") or {}).get("name") == "submit_causal_plan"
+        ]
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "Research budget reached. Call submit_causal_plan now using strictly the pre-entry "
+                    "source IDs you retrieved above, with forward-looking pre-entry reasoning and your "
+                    "proposed actions (or empty actions for HOLD)."
+                ),
+            }
+        )
+        final_body: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "tools": submit_tools or RESEARCH_TOOL_SCHEMAS,
+            "tool_choice": "auto",
+            "temperature": float(temperature),
+            "logprobs": True,
+        }
+        try:
+            final_data = _post(final_body)
+            final_choice = ((final_data.get("choices") or [{}])[0]) or {}
+            final_msg = final_choice.get("message") or {}
+            final_content = str(final_msg.get("content") or "")
+            final_reasoning = str(final_msg.get("reasoning_content") or final_msg.get("reasoning") or "").strip()
+            if final_reasoning:
+                last_reasoning_content = final_reasoning
+            final_asst: dict[str, Any] = {"role": "assistant", "content": final_content}
+            if final_reasoning:
+                final_asst["reasoning_content"] = final_reasoning
+            final_tcs = final_msg.get("tool_calls") or []
+            if final_tcs:
+                final_asst["tool_calls"] = final_tcs
+            messages.append(final_asst)
+            for tc in final_tcs:
+                fn = tc.get("function") or {}
+                fname = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except ValueError:
+                    parsed_args = {}
+                tool_out = sandbox.execute_tool_call(fname, parsed_args)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": str(tc.get("id") or f"call_{len(sandbox.tool_trace)}"),
+                        "name": fname,
+                        "content": json.dumps(tool_out, ensure_ascii=False),
+                    }
+                )
+                if sandbox.submitted_plan is not None:
+                    plan = sandbox.submitted_plan
+                    plan_reasoning = str(plan.get("reasoning") or "").strip() or last_reasoning_content
+                    return messages, plan_reasoning, plan["actions"], plan["cited_source_ids"], logprobs_all
+        except (OSError, ValueError):
+            pass
+
     # Fallback if model answered directly without calling submit_causal_plan: parse JSON plan if present
     last_text = str(messages[-1].get("content") or "")
     parsed_plan = _parse_direct_json_plan(last_text)
