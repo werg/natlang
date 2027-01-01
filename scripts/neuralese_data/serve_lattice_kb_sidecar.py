@@ -482,46 +482,53 @@ class HashOrthogonalEmbedder:
         self._ext_lock = threading.Lock()
 
     @staticmethod
-    def _discover_cached_local_embedder() -> str | None:
+    def _discover_cached_local_embedders() -> list[str]:
         hub = Path.home() / ".cache" / "huggingface" / "hub"
         candidates = (
-            ("google/embeddinggemma-2", "models--google--embeddinggemma-2"),
             ("Qwen/Qwen3-Embedding-0.6B", "models--Qwen--Qwen3-Embedding-0.6B"),
+            ("google/embeddinggemma-2", "models--google--embeddinggemma-2"),
             ("perplexity-ai/pplx-embed-v2-late-0.6b", "models--perplexity-ai--pplx-embed-v2-late-0.6b"),
         )
-        for repo_id, folder in candidates:
+        found: list[str] = []
+        for _repo_id, folder in candidates:
             snap_root = hub / folder / "snapshots"
             if snap_root.is_dir():
                 snaps = sorted(p for p in snap_root.iterdir() if p.is_dir())
                 if snaps:
-                    return str(snaps[-1])
-        return None
+                    found.append(str(snaps[-1]))
+        return found
 
     def _init_local_neural_encoder(self, spec: str) -> None:
         if self._local_load_attempted:
             return
         self._local_load_attempted = True
-        model_path = self._discover_cached_local_embedder() if spec.lower() == "auto" else spec
-        if not model_path:
+        model_paths = self._discover_cached_local_embedders() if spec.lower() == "auto" else [spec]
+        if not model_paths:
             return
         try:
             from transformers import AutoModel, AutoTokenizer
-
-            tok = AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
-            mdl = AutoModel.from_pretrained(
-                model_path,
-                local_files_only=True,
-                trust_remote_code=True,
-                torch_dtype=torch.float32,
-            )
-            mdl.eval()
-            self._local_tokenizer = tok
-            self._local_model = mdl
-            self._local_model_name = Path(model_path).parent.parent.name if "snapshots" in str(model_path) else str(model_path)
         except Exception:
-            self._local_tokenizer = None
-            self._local_model = None
-            self._local_model_name = None
+            return
+        for model_path in model_paths:
+            try:
+                tok = AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
+                mdl = AutoModel.from_pretrained(
+                    model_path,
+                    local_files_only=True,
+                    trust_remote_code=True,
+                    dtype=torch.float32,
+                )
+                mdl.eval()
+                self._local_tokenizer = tok
+                self._local_model = mdl
+                self._local_model_name = (
+                    Path(model_path).parent.parent.name if "snapshots" in str(model_path) else str(model_path)
+                )
+                return
+            except Exception:
+                self._local_tokenizer = None
+                self._local_model = None
+                self._local_model_name = None
 
     def _try_local_neural_embed(self, texts: Sequence[str]) -> torch.Tensor | None:
         if self._local_model is None or self._local_tokenizer is None or not texts:
