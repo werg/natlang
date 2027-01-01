@@ -51,6 +51,7 @@ from natlang_neuralese.serve.lattice_memory import (  # noqa: E402
     DifferentiableLatticeMemory,
     LatticeKBConfig,
     LatticePositionKB,
+    LatticeReadout,
 )
 from natlang_neuralese.serve.position_memory import (  # noqa: E402
     CONTROL_PROJECTOR_FILENAME,
@@ -163,20 +164,17 @@ def _prepare_hindsight_splits(
     sources: Sequence[dict[str, Any]],
     consumers: Sequence[dict[str, Any]],
     *,
-    hindsight_suffix_only: bool = True,
     suffix_frac: float = 0.5,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Ensure hindsight training NEVER populates the KB from prefixes.
 
     When ``consumers`` is empty or shares sequences with ``sources`` (self-hindsight trajectories),
-    each shared sequence is split into ``(prefix, suffix)`` so ONLY the suffix enters the KB and
-    edits/NLL are computed strictly on the prefix. Disjoint external source/consumer corpora pass
-    through unchanged.
+    each shared sequence is split into ``(prefix, suffix)`` so ONLY the suffix enters the KB (in
+    complete isolation, never seeing its prefix) and edits/NLL run strictly on the prefix.
+    Disjoint external source/consumer corpora pass through unchanged.
     """
     src_list = [dict(r) for r in sources]
     cons_list = [dict(r) for r in consumers]
-    if not hindsight_suffix_only:
-        return src_list, (cons_list if cons_list else list(src_list)), False
 
     src_by_key = {(r["id"], tuple(r["token_ids"])): idx for idx, r in enumerate(src_list)}
     self_hindsight = (not cons_list) or any(
@@ -207,6 +205,70 @@ def _prepare_hindsight_splits(
         if key not in split_keys:
             new_sources.append(row)
     return new_sources, new_consumers, True
+
+
+def _direct_suffix_kv_readout(
+    query: torch.Tensor,
+    k_mem: torch.Tensor,
+    v_mem: torch.Tensor,
+    *,
+    max_slots: int = 128,
+) -> LatticeReadout:
+    """Direct differentiable KV attention over generated suffix KV pairs (+ optional background).
+
+    Bypasses the lattice router during hindsight keyspace training so ALL generated suffix
+    encodings enter downstream attention directly with exact linear cosine scores
+    ``0.5 * (cos(q, k) + 1.0)`` and raw values, delivering sharp gradients into both
+    ``reader.query`` and ``LatticeSourceWriter``.
+    """
+    lead_shape = query.shape[:-1]
+    dev = query.device
+    v_dim = int(v_mem.shape[-1])
+    n_mem = int(k_mem.shape[0])
+    if n_mem == 0:
+        zeros_v = query.new_zeros((*lead_shape, v_dim))
+        zeros_s = query.new_zeros((*lead_shape, 1), dtype=torch.float32)
+        return LatticeReadout(
+            values=zeros_v,
+            shallow_values=zeros_v,
+            deep_values=zeros_v,
+            confidence=query.new_zeros(lead_shape, dtype=torch.float32),
+            occupancy=query.new_zeros(lead_shape, dtype=torch.float32),
+            hit_mask=torch.zeros(lead_shape, device=dev, dtype=torch.bool),
+            multi_query_slots=query.new_zeros((*lead_shape, 1, v_dim)),
+            multi_query_scores=zeros_s,
+        )
+
+    q_flat = F.normalize(query.reshape(-1, query.shape[-1]).float(), dim=-1, eps=1e-6)
+    k_norm = F.normalize(k_mem.to(device=dev).float(), dim=-1, eps=1e-6)
+    v_all = v_mem.to(device=dev, dtype=query.dtype)
+    cos = torch.matmul(q_flat, k_norm.T)  # (N_q, N_mem)
+    scores_all = 0.5 * (cos + 1.0)
+
+    k_sel = min(n_mem, max(1, int(max_slots)))
+    if n_mem <= k_sel:
+        scores = scores_all.view(*lead_shape, n_mem)
+        slots = v_all.view(*(1,) * len(lead_shape), n_mem, v_dim).expand(*lead_shape, n_mem, v_dim)
+    else:
+        top_idx = torch.topk(scores_all.detach(), k=k_sel, dim=-1).indices
+        scores = scores_all.gather(-1, top_idx).view(*lead_shape, k_sel)
+        slots = v_all.index_select(0, top_idx.reshape(-1)).view(*lead_shape, k_sel, v_dim)
+
+    attn = F.softmax(scores * 4.0, dim=-1).to(slots.dtype)
+    pooled = (attn.unsqueeze(-1) * slots).sum(dim=-2)
+    conf = scores.amax(dim=-1)
+    occ = scores.mean(dim=-1)
+    hit_mask = torch.ones(lead_shape, device=dev, dtype=torch.bool)
+    return LatticeReadout(
+        values=pooled,
+        shallow_values=pooled,
+        deep_values=pooled,
+        confidence=conf,
+        occupancy=occ,
+        hit_mask=hit_mask,
+        multi_query_slots=slots,
+        multi_query_scores=scores,
+    )
 
 
 def _prepare_token_split(
@@ -478,7 +540,6 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
     sources, consumers, hindsight_suffix_applied = _prepare_hindsight_splits(
         sources,
         consumers,
-        hindsight_suffix_only=bool(getattr(args, "hindsight_suffix_only", True)),
         suffix_frac=float(getattr(args, "hindsight_suffix_frac", 0.5)),
     )
     eval_split = held if held else consumers
@@ -612,7 +673,12 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
         *reader.parameters(),
         *kv_editor.parameters(),
         *control_projector.parameters(),
+        *source_writer.parameters(),
     ]
+    source_hiddens_by_id: dict[str, torch.Tensor] = {
+        src_item["id"]: h_src
+        for src_item, (_sc, h_src) in zip(sources, cached_source_hiddens)
+    }
     optimizer = torch.optim.AdamW(
         [
             {"params": reader_channel_params, "lr": float(args.lr), "weight_decay": 1e-4},
@@ -664,6 +730,69 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
             item = consumers[rng.randrange(len(consumers))]
             optimizer.zero_grad(set_to_none=True)
 
+            # During self-hindsight (suffix -> prefix), put ALL generated suffix KV pairs (+ optional
+            # cross-doc background KV pairs) DIRECTLY into downstream attention without the lattice
+            # router bottleneck so keyspace (`reader.query` & `source_writer`) trains sharply!
+            if hindsight_suffix_applied and item["id"] in source_hiddens_by_id:
+                source_writer.train()
+                step_stride = max(1, int(args.stride))
+                h_suf = source_hiddens_by_id[item["id"]]
+                h_suf_sub = h_suf[::step_stride] if h_suf.shape[0] >= step_stride else h_suf[:1]
+                k_parts_h = []
+                v_parts_h = []
+                k_suf, v_suf = source_writer(h_suf_sub)
+                k_parts_h.append(k_suf)
+                v_parts_h.append(v_suf)
+                # Add up to 2 unrelated cross-document background sources as hard distractors.
+                bg_ids = [sid for sid in source_hiddens_by_id if sid != item["id"]]
+                if bg_ids:
+                    with torch.no_grad():
+                        for bg_id in rng.sample(bg_ids, min(2, len(bg_ids))):
+                            hb = source_hiddens_by_id[bg_id]
+                            hb_sub = hb[::step_stride] if hb.shape[0] >= step_stride else hb[:1]
+                            kb_bg, vb_bg = source_writer(hb_sub)
+                            k_parts_h.append(kb_bg.detach())
+                            v_parts_h.append(vb_bg.detach())
+                k_direct = torch.cat(k_parts_h, dim=0)
+                v_direct = torch.cat(v_parts_h, dim=0)
+
+                def _direct_lookup_fn(
+                    q_in: torch.Tensor,
+                    *,
+                    hidden=None,
+                    reader=None,
+                    scope=None,
+                    uncertainty=None,
+                    force_max_tier=None,
+                    _kd: torch.Tensor = k_direct,
+                    _vd: torch.Tensor = v_direct,
+                ) -> torch.Tensor:
+                    del hidden, reader, scope, uncertainty, force_max_tier
+                    from natlang_neuralese.serve.position_memory import (
+                        _ACTIVE_BLANK_MEMORY,
+                        _ACTIVE_SWAP_MEMORY,
+                    )
+
+                    if _ACTIVE_BLANK_MEMORY.get():
+                        ro = _direct_suffix_kv_readout(
+                            q_in, _kd[:0], _vd[:0], max_slots=eff_max_slots
+                        )
+                    else:
+                        eff_q = q_in
+                        if _ACTIVE_SWAP_MEMORY.get():
+                            if eff_q.ndim >= 2 and eff_q.shape[-2] > 1:
+                                eff_q = torch.roll(eff_q.flip(dims=[-2]), shifts=1, dims=-2)
+                            else:
+                                eff_q = -eff_q
+                        ro = _direct_suffix_kv_readout(eff_q, _kd, _vd, max_slots=eff_max_slots)
+                    live_pm._last_readout_local.readout = ro
+                    live_pm._record_hits(ro.hit_mask)
+                    return ro.deep_value
+
+                live_pm._lookup_fn = _direct_lookup_fn
+            else:
+                live_pm._lookup_fn = live_pm._lattice_lookup
+
             loss_main = _sequence_nll(shared_model, live_pm, item["token_ids"], device=device, fact_swap=False)
             loss = loss_main
 
@@ -713,7 +842,8 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                     flush=True,
                 )
 
-        # Ensure router params are unfrozen after Phase 1.
+        # Ensure router params are unfrozen and lattice lookup is restored after Phase 1.
+        live_pm._lookup_fn = live_pm._lattice_lookup
         for p in router_params:
             p.requires_grad_(True)
 
@@ -1021,18 +1151,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--lfm-base", "--base", dest="lfm_base", type=Path, default=None, help="Optional HF base snapshot dir")
     ap.add_argument("--model", type=Path, default=None, help="Optional legacy model spec JSON (ignored when checkpoint provides config)")
     ap.add_argument("--sources", type=Path, required=True, help="Sources split JSONL")
-    ap.add_argument("--consumers", type=Path, default=None, help="Optional consumers split JSONL (omit for suffix-to-prefix hindsight training)")
-    ap.add_argument(
-        "--hindsight-suffix-only",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enforce suffix-only hindsight KB population (write ONLY suffixes to KB, generate edits strictly on prefixes; default: True)",
-    )
+    ap.add_argument("--consumers", type=Path, default=None, help="Optional consumers split JSONL (omit for strictly suffix-to-prefix hindsight training)")
     ap.add_argument(
         "--hindsight-suffix-frac",
         type=float,
         default=0.5,
-        help="Fraction of each self-hindsight trajectory reserved for the suffix written to the KB (default: 0.5)",
+        help="Fraction of each self-hindsight trajectory reserved for the isolated suffix written to the KB (default: 0.5)",
     )
     ap.add_argument("--held", type=Path, default=None, help="Held-out split JSONL")
     ap.add_argument("--output", type=Path, required=True, help="Export directory for position-memory.pt + lattice_kb.pt + kv_editor.pt + control_projector.pt")

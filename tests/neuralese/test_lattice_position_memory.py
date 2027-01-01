@@ -2290,7 +2290,7 @@ def test_hindsight_position_memory_strictly_populates_kb_from_suffix_only() -> N
 
     # Case 1: Self-hindsight (consumers omitted) -> strictly splits into suffix-only KB & prefix targets.
     src_out, cons_out, applied = lat_train._prepare_hindsight_splits(
-        sources, [], hindsight_suffix_only=True, suffix_frac=0.5
+        sources, [], suffix_frac=0.5
     )
     assert applied is True
     assert len(src_out) == 3 and len(cons_out) == 3
@@ -2307,7 +2307,7 @@ def test_hindsight_position_memory_strictly_populates_kb_from_suffix_only() -> N
         {"id": "traj_b", "scope": "default", "token_ids": seq_b},
     ]
     src_ov, cons_ov, applied_ov = lat_train._prepare_hindsight_splits(
-        sources, consumers_overlap, hindsight_suffix_only=True, suffix_frac=0.5
+        sources, consumers_overlap, suffix_frac=0.5
     )
     assert applied_ov is True
     assert len(cons_ov) == 2
@@ -2321,8 +2321,21 @@ def test_hindsight_position_memory_strictly_populates_kb_from_suffix_only() -> N
     # Case 3: Fully disjoint external source & consumer corpora pass through untouched.
     disjoint_cons = [{"id": "task_q", "scope": "default", "token_ids": list(range(400, 412))}]
     src_dj, cons_dj, applied_dj = lat_train._prepare_hindsight_splits(
-        sources, disjoint_cons, hindsight_suffix_only=True
+        sources, disjoint_cons
     )
     assert applied_dj is False
     assert src_dj == sources and cons_dj == disjoint_cons
+
+    # Case 4: Direct suffix KV readout puts ALL generated suffix encodings straight into attention
+    # and flows non-zero gradients into both query and suffix keys/values (bypassing lattice router).
+    q = torch.randn(1, 6, 32, requires_grad=True)
+    k_suf = torch.randn(10, 32, requires_grad=True)
+    v_suf = torch.randn(10, 16, requires_grad=True)
+    ro = lat_train._direct_suffix_kv_readout(q, k_suf, v_suf, max_slots=32)
+    assert ro.multi_query_slots is not None and ro.multi_query_slots.shape == (1, 6, 10, 16)
+    assert ro.multi_query_scores is not None and ro.multi_query_scores.shape == (1, 6, 10)
+    (ro.deep_values.square().mean() + ro.multi_query_scores.mean()).backward()
+    assert q.grad is not None and float(q.grad.abs().sum().item()) > 0.0
+    assert k_suf.grad is not None and float(k_suf.grad.abs().sum().item()) > 0.0
+    assert v_suf.grad is not None and float(v_suf.grad.abs().sum().item()) > 0.0
 
