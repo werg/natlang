@@ -216,6 +216,9 @@ class LatticeKBConfig:
     scratchpad_dim: int = 0  # 0 -> min(value_dim, 256)
     walker_ffn_mult: float = 2.0
     nav_logit_bound: float = 3.0
+    num_node_facets: int = 4
+    level_value_dims: tuple[int, ...] | None = None
+    freeze_nav_levels: int = 0
     early_exit_threshold: float = 0.0
     num_queries: int = 1  # Q=1 default for backward compat; set Q=4 for multi-query Q*(L+P) retrieval
     dtype: str = "bfloat16"  # "float32" | "bfloat16" | "float16" | "int8" | "int4"
@@ -238,6 +241,10 @@ class LatticeKBConfig:
         self.scratchpad_dim = max(0, int(self.scratchpad_dim))
         self.walker_ffn_mult = max(0.5, float(self.walker_ffn_mult))
         self.nav_logit_bound = max(0.0, float(self.nav_logit_bound))
+        self.num_node_facets = max(0, int(self.num_node_facets))
+        if self.level_value_dims is not None:
+            self.level_value_dims = tuple(int(x) for x in self.level_value_dims)
+        self.freeze_nav_levels = max(0, int(self.freeze_nav_levels))
         self.early_exit_threshold = max(0.0, float(self.early_exit_threshold))
         self.num_queries = max(1, int(self.num_queries))
         self.dtype = str(self.dtype)
@@ -318,6 +325,9 @@ class LatticeKBConfig:
             scratchpad_dim=self.scratchpad_dim,
             walker_ffn_mult=self.walker_ffn_mult,
             nav_logit_bound=self.nav_logit_bound,
+            num_node_facets=self.num_node_facets,
+            level_value_dims=self.level_value_dims,
+            freeze_nav_levels=self.freeze_nav_levels,
             early_exit_threshold=self.early_exit_threshold,
             dtype=self.dtype,
             offload_min_depth=self.offload_min_depth,
@@ -341,6 +351,9 @@ class LatticeKBConfig:
             "scratchpad_dim": self.scratchpad_dim,
             "walker_ffn_mult": self.walker_ffn_mult,
             "nav_logit_bound": self.nav_logit_bound,
+            "num_node_facets": self.num_node_facets,
+            "level_value_dims": None if self.level_value_dims is None else list(self.level_value_dims),
+            "freeze_nav_levels": self.freeze_nav_levels,
             "early_exit_threshold": self.early_exit_threshold,
             "num_queries": self.num_queries,
             "dtype": self.dtype,
@@ -359,6 +372,8 @@ class LatticeKBConfig:
             d["dyadic_depths"] = tuple(int(x) for x in d["dyadic_depths"])
         if "level_decays" in d and d["level_decays"] is not None:
             d["level_decays"] = tuple(float(x) for x in d["level_decays"])
+        if "level_value_dims" in d and d["level_value_dims"] is not None:
+            d["level_value_dims"] = tuple(int(x) for x in d["level_value_dims"])
         valid = set(cls.__dataclass_fields__.keys())
         return cls(**{k: v for k, v in d.items() if k in valid})
 
@@ -638,6 +653,7 @@ def _extract_bank_sparse(
     levels: list[SparseLevelData] = []
     dev = target.level_logits.device
     for lvl, (d, size) in enumerate(zip(target.depths, target.table_sizes)):
+        v_dim_l = target.config.level_value_dim(lvl)
         if target.is_level_offloaded(lvl):
             tbl = target._mmap_tables[lvl]
             nz_np = np.flatnonzero(np.abs(tbl.mass) > eps)
@@ -647,7 +663,7 @@ def _extract_bank_sparse(
             else:
                 idx_t = torch.empty(0, dtype=torch.int64, device=dev)
                 m_act = torch.empty(0, dtype=torch.float32, device=dev)
-                v_act = torch.empty((0, target.config.value_dim), dtype=torch.float32, device=dev)
+                v_act = torch.empty((0, v_dim_l), dtype=torch.float32, device=dev)
             if base is not None and idx_t.numel() > 0:
                 if base.is_level_offloaded(lvl):
                     bm, bv = base._mmap_tables[lvl].gather(idx_t, dev)
@@ -676,7 +692,7 @@ def _extract_bank_sparse(
                 scales = (max_abs / 127.0).to(torch.float32)
                 v_store = torch.round(x32 / scales.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
             else:
-                v_store = torch.empty((0, target.config.value_dim), dtype=torch.int8, device=v_act.device)
+                v_store = torch.empty((0, v_dim_l), dtype=torch.int8, device=v_act.device)
                 scales = torch.empty((0,), dtype=torch.float32, device=v_act.device)
         elif eff_quant in ("bf16", "bfloat16"):
             v_store = v_act.to(torch.bfloat16)
@@ -705,11 +721,11 @@ def _apply_bank_sparse(
     from lattice_memory.core import _quantize_int8_rows
 
     dev = target.level_logits.device
-    v_dim = target.config.value_dim
     scale_f = float(scale)
     for lvl, sp in enumerate(delta.levels):
         if sp.indices.numel() == 0:
             continue
+        v_dim = target.config.level_value_dim(lvl)
         idx = sp.indices.to(dev)
         dm = sp.masses.to(dev).float() * scale_f
         dv = sp.dequantized_val_sums(torch.float32).to(dev) * scale_f

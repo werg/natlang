@@ -350,7 +350,9 @@ def _compute_entries_digest(entries: Sequence[Mapping[str, Any]]) -> str:
         h.update(b"\0")
         h.update(str(e.get("text", "")).encode("utf-8"))
         h.update(b"\0")
-        h.update(str(e.get("updatedAt", "")).encode("utf-8"))
+        h.update(str(e.get("kind", "")).encode("utf-8"))
+        h.update(b"\0")
+        h.update(f"{float(e.get('weight', 1.0)):.6g}:{float(e.get('observedLift', 0.0)):.6g}".encode("utf-8"))
         h.update(b"\n")
     return h.hexdigest()[:24]
 
