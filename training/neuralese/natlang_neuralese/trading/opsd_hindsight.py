@@ -2035,7 +2035,7 @@ def _run_live_llm_reasoning_rollout(
     system_prompt: str,
     user_prompt: str,
     max_turns: int = 6,
-    timeout_s: float = 120.0,
+    timeout_s: float = 180.0,
 ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]], list[str], list[float]]:
     """Run an actual multi-turn OpenAI-compatible tool-calling reasoning loop against ``sandbox``."""
     messages: list[dict[str, Any]] = [
@@ -2062,14 +2062,33 @@ def _run_live_llm_reasoning_rollout(
             headers["Authorization"] = f"Bearer {api_key}"
 
         def _post(req_body: dict[str, Any]) -> dict[str, Any]:
-            req = urllib.request.Request(
-                endpoint,
-                data=json.dumps(req_body).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
-                return dict(json.loads(resp.read().decode("utf-8")))
+            import time as _time
+
+            last_exc: Exception | None = None
+            for attempt in range(4):
+                req = urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(req_body).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+                        return dict(json.loads(resp.read().decode("utf-8")))
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
+                        last_exc = exc
+                        _time.sleep(min(30.0, 5.0 * (2 ** attempt)))
+                        continue
+                    raise
+                except (TimeoutError, OSError) as exc:
+                    if attempt < 3:
+                        last_exc = exc
+                        _time.sleep(min(30.0, 5.0 * (2 ** attempt)))
+                        continue
+                    raise
+            assert last_exc is not None
+            raise last_exc
 
         try:
             data = _post(body)
