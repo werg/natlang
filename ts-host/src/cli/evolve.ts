@@ -67,6 +67,7 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--max-unused-per-scope N] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
   natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--max-unused-per-scope N] [--exclusions FILE] [--json]
   natlang evolve settle --ledger FILE.jsonl [--policy-version N] [--max-lag N] [--min-cluster-samples N] [--out DIR] [--exclusions FILE] [--json]
+  natlang evolve soft-tune [DOMAIN_DIR] [--package PKG] [--run-dir DIR ...] [--checkpoint CKPT.pt] [--work DIR] [--lora-rank N] [--prox-lambda F] [--rl-mode grpo|rft] [--steps N] [--dry-run] [--json]
   natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--max-turns N] [--concurrency N] [--architect|--no-architect] [--in-place|--staging-dir DIR] [--causal-note-probe-rate F] [--require-unseen-family-gain|--no-require-unseen-family-gain] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
@@ -1791,5 +1792,99 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     return 0;
   }
 
-  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, promote, settle, run, or salvage`);
+  if (sub === 'soft-tune') {
+    const dryRun = takeBool(args, '--dry-run');
+    const pkgFilter = takeFlag(args, '--package');
+    const checkpoint = takeFlag(args, '--checkpoint');
+    const workDir = takeFlag(args, '--work');
+    const loraRank = takeFlag(args, '--lora-rank') ?? '0';
+    const proxLambda = takeFlag(args, '--prox-lambda') ?? '0.05';
+    const rlMode = takeFlag(args, '--rl-mode') ?? 'grpo';
+    const steps = takeFlag(args, '--steps') ?? '40';
+    const runDirs = takeMultiFlag(args, '--run-dir');
+    assertNoUnknownFlags(args, sub);
+    const domainDir = resolve(args[0] && !args[0].startsWith('-') ? args[0] : '.');
+
+    const discovered = discoverDomainPackages(domainDir);
+    const packageStatus = discovered.map((pkg) => {
+      const weightsDir = join(pkg.root, '.natlang', 'weights');
+      let softStateCount = 0;
+      let loraArtifactCount = 0;
+      for (const fname of ['result.json', 'manifest.json']) {
+        const fp = join(weightsDir, fname);
+        if (!existsSync(fp)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(fp, 'utf8')) as { softStates?: unknown[]; artifacts?: unknown[] };
+          softStateCount = Array.isArray(parsed.softStates) ? parsed.softStates.length : 0;
+          loraArtifactCount = Array.isArray(parsed.artifacts) ? parsed.artifacts.length : 0;
+          break;
+        } catch {
+          // Ignore malformed manifest.
+        }
+      }
+      return {
+        package: pkg.id,
+        hasSkill: Boolean(pkg.skillPath && existsSync(pkg.skillPath)),
+        softStateCount,
+        loraArtifactCount,
+        weightsDir,
+      };
+    });
+
+    // Without --run-dir/--checkpoint, report continuous soft-skill readiness across the domain.
+    if (!runDirs.length || !checkpoint || !pkgFilter) {
+      const report = {
+        mode: 'inspect',
+        domainRoot: domainDir,
+        packageCount: packageStatus.length,
+        packagesWithSoftStates: packageStatus.filter((p) => p.softStateCount > 0).length,
+        packages: pkgFilter ? packageStatus.filter((p) => p.package === pkgFilter) : packageStatus,
+        nextStepHint:
+          'Pass --package <pkg> --run-dir <evolve-out> --checkpoint <ckpt.pt> --work <dir> [--dry-run] to run continuous Neuralese soft-skill RL.',
+      };
+      if (asJson) {
+        output(JSON.stringify(report, null, 2), false);
+      } else {
+        output(
+          `Soft-skill status for ${domainDir}: ${report.packagesWithSoftStates}/${report.packageCount} packages carry trained Neuralese soft states.\n` +
+            report.nextStepHint,
+          false,
+        );
+      }
+      return 0;
+    }
+
+    const { spawnSync } = await import('node:child_process');
+    const repoRoot = resolve(dirname(new URL(import.meta.url).pathname), '..', '..', '..');
+    const scriptPath = join(repoRoot, 'scripts', 'neuralese_data', 'soft_skill_rl.py');
+    if (!existsSync(scriptPath)) {
+      throw usageError(`soft-skill RL driver not found at ${scriptPath}`);
+    }
+    const pyBin = process.env.NATLANG_PYTHON
+      || (existsSync(join(repoRoot, '.venv-neuralese', 'bin', 'python'))
+        ? join(repoRoot, '.venv-neuralese', 'bin', 'python')
+        : 'python3');
+    const pyArgs = [
+      scriptPath,
+      'run',
+      '--domain', domainDir,
+      '--package', pkgFilter,
+      '--checkpoint', checkpoint,
+      '--work', resolve(workDir ?? join(tmpdir(), `natlang-soft-skill-${pkgFilter}`)),
+      '--lora-rank', loraRank,
+      '--prox-lambda', proxLambda,
+      '--rl-mode', rlMode,
+      '--steps', steps,
+      ...(dryRun ? ['--dry-run'] : []),
+      ...runDirs.flatMap((d) => ['--run-dir', resolve(d)]),
+    ];
+    const res = spawnSync(pyBin, pyArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    if (res.stdout) output(res.stdout.trimEnd(), false);
+    if (res.status !== 0) {
+      throw new Error(`soft-tune failed (exit ${res.status}): ${(res.stderr || res.stdout || '').trim()}`);
+    }
+    return 0;
+  }
+
+  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, promote, settle, soft-tune, run, or salvage`);
 }

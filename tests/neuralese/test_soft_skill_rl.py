@@ -1,0 +1,237 @@
+"""Tests for continuous Neuralese soft-prompt & soft-skill RL driver and sleep_compiler softStates preservation."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / 'scripts' / 'neuralese_data'))
+
+import sleep_compiler  # noqa: E402
+import soft_skill_rl  # noqa: E402
+
+SAMPLE_IDENTITY = {
+    'architecture': 'lfm3',
+    'checkpoint_sha256': 'a' * 64,
+    'embedding_weight_sha256': 'b' * 64,
+    'tokenizer_fingerprint': 'c' * 64,
+}
+
+
+def _make_fake_domain(tmp_path: Path) -> Path:
+    dom = tmp_path / 'demo-domain'
+    (dom / 'kernel').mkdir(parents=True)
+    (dom / 'kernel' / 'solveTask.nl').write_text(
+        '---\ndescription: Solve demo tasks.\nargs:\n  taskPrompt: string\nreturns: string\n---\nSolve carefully.\n',
+        encoding='utf-8',
+    )
+    pkg = dom / 'packages' / 'demo-pkg'
+    pkg.mkdir(parents=True)
+    (pkg / 'natlang.json').write_text(
+        json.dumps({
+            'schema': 'natlang.package/v2',
+            'name': 'demo-pkg',
+            'version': '0.1.0',
+            'include': ['SKILL.md', 'analyze.nl'],
+            'domainPackage': {'domain': 'demo-domain', 'provides': ['analyze'], 'skill': 'SKILL.md'},
+        }),
+        encoding='utf-8',
+    )
+    (pkg / 'SKILL.md').write_text('# Demo Playbook\nAlways verify outputs deterministically.\n', encoding='utf-8')
+    (pkg / 'analyze.nl').write_text(
+        '---\ndescription: Analyze input.\nargs:\n  x: string\nreturns: string\n---\nAnalyze x.\n',
+        encoding='utf-8',
+    )
+    return dom
+
+
+def test_prepare_plan_and_group_split_builds_soft_skill_turns_and_rl_rollouts(tmp_path: Path) -> None:
+    dom = _make_fake_domain(tmp_path)
+    run_dir = tmp_path / 'evolve-run-1'
+    run_dir.mkdir(parents=True)
+    traj_path = run_dir / 'executor_trajectories.jsonl'
+    rows = []
+    for idx in range(6):
+        rows.append({
+            'domain': 'demo-domain',
+            'taskId': f'task-{idx}',
+            'sourceGroup': f'grp-{idx}',
+            'split': 'train',
+            'mountedPackages': ['demo-pkg'],
+            'passed': True,
+            'reward': 1.0,
+            'trajectory': [
+                {'role': 'user', 'content': f'Solve item {idx}'},
+                {'role': 'assistant', 'content': f'Verified solution {idx}'},
+            ],
+            'nativeEpisode': {
+                'task_id': f'task-{idx}',
+                'group': f'grp-{idx // 2}',
+                'turns': [
+                    {'invocation_id': f'inv-{idx}', 'sampling': {'token_ids': [1, 2], 'logprobs': [-0.2, -0.3]}},
+                ],
+            },
+        })
+    # Also add a non-train row and a failed unverified turn (should drop from turns, keep in RL rollouts!)
+    rows.append({
+        'domain': 'demo-domain',
+        'taskId': 'held-leak-task',
+        'sourceGroup': 'held-grp',
+        'split': 'held_eval',
+        'mountedPackages': ['demo-pkg'],
+        'passed': True,
+        'reward': 1.0,
+        'trajectory': [
+            {'role': 'user', 'content': 'Held task'},
+            {'role': 'assistant', 'content': 'Held answer'},
+        ],
+    })
+    rows.append({
+        'domain': 'demo-domain',
+        'taskId': 'fail-rl-task',
+        'sourceGroup': 'grp-0',
+        'split': 'train',
+        'mountedPackages': ['demo-pkg'],
+        'passed': False,
+        'reward': 0.0,
+        'trajectory': [
+            {'role': 'user', 'content': 'Hard task'},
+            {'role': 'assistant', 'content': 'Wrong answer'},
+        ],
+        'nativeEpisode': {
+            'task_id': 'fail-rl-task',
+            'group': 'grp-0',
+            'turns': [
+                {'invocation_id': 'inv-fail', 'sampling': {'token_ids': [3, 4], 'logprobs': [-0.5, -0.6]}},
+            ],
+        },
+    })
+    traj_path.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+
+    work = tmp_path / 'work'
+    prep = soft_skill_rl.cmd_prepare(
+        soft_skill_rl.build_parser().parse_args([
+            'prepare',
+            '--domain', str(dom),
+            '--package', 'demo-pkg',
+            '--run-dir', str(run_dir),
+            '--out', str(work),
+            '--eval-fraction', '0.33',
+        ])
+    )
+    assert prep['counts']['dropped_non_train'] == 1
+    assert prep['trainTurns'] >= 4
+    assert prep['evalTurns'] >= 1
+    assert prep['trainTurns'] + prep['evalTurns'] == 6
+    # Native RL rollouts include BOTH passing (6) and failing (1) training episodes for group-relative GRPO!
+    assert prep['rlRollouts'] == 7
+
+    # Verify group disjointness between train and eval splits.
+    train_groups = {json.loads(l)['source_group'] for l in Path(prep['trainTurnsPath']).read_text().splitlines() if l.strip()}
+    eval_groups = {json.loads(l)['source_group'] for l in Path(prep['evalTurnsPath']).read_text().splitlines() if l.strip()}
+    assert train_groups.isdisjoint(eval_groups)
+
+    # Verify each turn includes both instructions AND disclosed SKILL.md for `tune.soft.place_states`.
+    sample_turn = json.loads(Path(prep['trainTurnsPath']).read_text().splitlines()[0])
+    assert sample_turn['binding'] == 'pkg:demo-domain/demo-pkg'
+    assert 'packages/demo-pkg/SKILL.md' in sample_turn['texts']['skills']
+    skill_text = sample_turn['texts']['skills']['packages/demo-pkg/SKILL.md']
+    assert any(m['role'] == 'tool' and m['content'] == skill_text for m in sample_turn['messages'])
+
+    # Plan generation: rank-0 pure continuous soft-skill RL with proximal trust-region & prefix robustness.
+    plan_rep = soft_skill_rl.cmd_plan(
+        soft_skill_rl.build_parser().parse_args([
+            'plan',
+            '--work', str(work),
+            '--checkpoint', '/fake/ckpt.pt',
+            '--lora-rank', '0',
+            '--prox-lambda', '0.08',
+            '--soft-prefix-share', '0.5',
+            '--rl-mode', 'grpo',
+        ])
+    )
+    plan = json.loads(Path(plan_rep['planPath']).read_text())
+    assert plan['softStates'] is True
+    assert plan['recipe']['ranks'] == {'tree': 0, 'folder': 0, 'lambda': 0}
+    assert plan['recipe']['prox_lambda'] == pytest.approx(0.08)
+    assert plan['recipe']['soft_prefix_share'] == pytest.approx(0.5)
+    assert plan['recipe']['rl_mode'] == 'grpo'
+    assert plan_rep['hasRlRollouts'] is True
+
+
+def test_paired_nll_report_and_publish_merge_into_weights_dir(tmp_path: Path) -> None:
+    # Acceptance gate: must beat BOTH raw text AND primed state by >= min_gain.
+    accepted = soft_skill_rl.paired_nll_report(
+        {'text': [2.0, 2.2, 1.8], 'primed': [1.95, 2.15, 1.75], 'trained': [1.70, 1.90, 1.55]},
+        min_gain=0.05,
+    )
+    assert accepted['accepted'] is True
+    assert accepted['trained_vs_text']['lower_rows'] == 3
+
+    rejected = soft_skill_rl.paired_nll_report(
+        {'text': [2.0, 2.0], 'primed': [1.9, 1.9], 'trained': [1.95, 1.95]},
+        min_gain=0.01,
+    )
+    assert rejected['accepted'] is False
+
+    # Publish accepted soft-skill states into a fresh rank-0 weights directory.
+    dom = _make_fake_domain(tmp_path)
+    build = tmp_path / 'build'
+    (build / 'states').mkdir(parents=True)
+    sid_instr = 'nzs1_' + '1' * 52
+    sid_skill = 'nzs1_' + '2' * 52
+    (build / 'states' / f'{sid_instr}.nzs').write_bytes(b'fake-nzs-instructions')
+    (build / 'states' / f'{sid_skill}.nzs').write_bytes(b'fake-nzs-skill')
+    (build / 'result.json').write_text(
+        json.dumps({
+            'schema': 'natlang.tune.build-result/1',
+            'softStates': [
+                {'binding': 'pkg:demo-domain/demo-pkg', 'kind': 'instructions', 'state': sid_instr, 'textSha256': 'd' * 64},
+                {'binding': 'pkg:demo-domain/demo-pkg', 'kind': 'skill', 'target': 'packages/demo-pkg/SKILL.md', 'state': sid_skill, 'textSha256': 'e' * 64},
+            ],
+            'receipt': {'base_native_identity': SAMPLE_IDENTITY},
+        }),
+        encoding='utf-8',
+    )
+    eval_path = tmp_path / 'eval.json'
+    eval_path.write_text(json.dumps(accepted), encoding='utf-8')
+
+    pub = soft_skill_rl.cmd_publish(
+        soft_skill_rl.build_parser().parse_args([
+            'publish',
+            '--domain', str(dom),
+            '--package', 'demo-pkg',
+            '--build', str(build),
+            '--eval-report', str(eval_path),
+        ])
+    )
+    assert pub['published'] is True
+    assert pub['soft_state_count'] == 2
+    assert pub['preserved_lora_artifacts'] == 0
+
+    wdir = dom / 'packages' / 'demo-pkg' / '.natlang' / 'weights'
+    manifest = json.loads((wdir / 'manifest.json').read_text())
+    result = json.loads((wdir / 'result.json').read_text())
+    assert manifest['schema'] == 'natlang.adapters/v1'
+    assert len(manifest['softStates']) == 2
+    assert len(result['softStates']) == 2
+    assert result['softStateFiles'][sid_skill] == f'states/{sid_skill}.nzs'
+    assert (wdir / 'states' / f'{sid_skill}.nzs').is_file()
+
+    # Refuses publication when held-out eval did NOT accept (unless --force).
+    bad_eval = tmp_path / 'eval_bad.json'
+    bad_eval.write_text(json.dumps(rejected), encoding='utf-8')
+    blocked = soft_skill_rl.cmd_publish(
+        soft_skill_rl.build_parser().parse_args([
+            'publish',
+            '--domain', str(dom),
+            '--package', 'demo-pkg',
+            '--build', str(build),
+            '--eval-report', str(bad_eval),
+        ])
+    )
+    assert blocked['published'] is False
+    assert blocked['reason'] == 'heldout_eval_not_accepted'

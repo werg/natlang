@@ -48,10 +48,11 @@ export type SoftPromptPieceSpec = {
 export type SoftPromptConfig = {
   /** Direct API/package list of trained prompt-piece soft states. */
   readonly pieces?: readonly SoftPromptPieceSpec[];
-  /** Standard `natlang.adapters/v1` / `result.json` `softStates` entries (`binding: 'prompt:<piece>'`). */
+  /** Standard `natlang.adapters/v1` / `result.json` `softStates` entries (`binding: 'prompt:<piece>'`, package `SKILL.md` skills, or `.nl` instruction bindings). */
   readonly softStates?: ReadonlyArray<{
     readonly binding: string;
     readonly kind: string;
+    readonly target?: string | null;
     readonly state: string;
     readonly textSha256?: string;
   }>;
@@ -219,7 +220,7 @@ export function parseDomainPackageAdapterConfig(
   const rawSoft = domPkg?.softPrompts ?? manifest.softPrompts ?? manifest.softStates;
   if (Array.isArray(rawSoft)) {
     const pieces: SoftPromptPieceSpec[] = [];
-    const softStates: Array<{ binding: string; kind: string; state: string; textSha256?: string }> = [];
+    const softStates: Array<{ binding: string; kind: string; target?: string | null; state: string; textSha256?: string }> = [];
     for (const item of rawSoft) {
       if (!item || typeof item !== 'object') continue;
       const obj = item as Record<string, unknown>;
@@ -234,6 +235,7 @@ export function parseDomainPackageAdapterConfig(
         softStates.push({
           binding: obj.binding,
           kind: typeof obj.kind === 'string' ? obj.kind : 'instructions',
+          ...(typeof obj.target === 'string' || obj.target === null ? { target: obj.target as string | null } : {}),
           state: obj.state,
           ...(typeof obj.textSha256 === 'string' ? { textSha256: obj.textSha256 } : {}),
         });

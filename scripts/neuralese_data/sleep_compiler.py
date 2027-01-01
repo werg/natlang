@@ -954,6 +954,63 @@ def export_lora_factors_to_weight_release(
     if policy_manifest.get('learner_step') is not None:
         receipts['learner_step'] = int(policy_manifest['learner_step'])
 
+    # Preserve any previously published soft-prompt / soft-skill states in `wdir`
+    # so repackaging LoRA factors never wipes out trained continuous Neuralese skills.
+    preserved_soft_states: list[dict[str, Any]] = []
+    preserved_soft_files: dict[str, str] = {}
+    existing_result_path = wdir / 'result.json'
+    existing_manifest_path = wdir / 'manifest.json'
+    existing_meta: Mapping[str, Any] = {}
+    for cand_path in (existing_result_path, existing_manifest_path):
+        if cand_path.is_file():
+            try:
+                loaded_meta = json.loads(cand_path.read_text(encoding='utf-8'))
+                if isinstance(loaded_meta, Mapping):
+                    existing_meta = loaded_meta
+                    break
+            except Exception:
+                pass
+    existing_soft_files_map = (
+        existing_meta.get('softStateFiles')
+        if isinstance(existing_meta.get('softStateFiles'), Mapping)
+        else {}
+    )
+    existing_binding_ids = {b['id'] for b in bindings}
+    for raw_ss in existing_meta.get('softStates') or ():
+        if not isinstance(raw_ss, Mapping):
+            continue
+        sid = str(raw_ss.get('state') or '').strip()
+        binding_id = str(raw_ss.get('binding') or '').strip()
+        kind = str(raw_ss.get('kind') or 'instructions').strip()
+        text_sha = str(raw_ss.get('textSha256') or '').strip()
+        if not sid or not binding_id:
+            continue
+        rel_file = str(existing_soft_files_map.get(sid) or f'states/{sid}.nzs')
+        if not (wdir / rel_file).is_file() and not (wdir / f'states/{sid}.nzs').is_file():
+            continue
+        actual_rel = rel_file if (wdir / rel_file).is_file() else f'states/{sid}.nzs'
+        entry: dict[str, Any] = {
+            'binding': binding_id,
+            'kind': kind,
+            'state': sid,
+            'textSha256': text_sha,
+        }
+        if raw_ss.get('target') is not None:
+            entry['target'] = raw_ss.get('target')
+        preserved_soft_states.append(entry)
+        preserved_soft_files[sid] = actual_rel
+        if binding_id not in existing_binding_ids:
+            bindings.append({
+                'id': binding_id,
+                'component': f'{program_id}::{binding_id}',
+                'definitionId': 'tree:',
+                'contextId': None,
+                'origin': 'named',
+                'ancestry': ['tree:'],
+                'semanticHash': text_sha or build_hash,
+            })
+            existing_binding_ids.add(binding_id)
+
     manifest_payload = _seal_weights_manifest({
         'schema': WEIGHTS_MANIFEST_SCHEMA,
         'program': {'id': program_id, 'buildHash': build_hash},
@@ -963,7 +1020,7 @@ def export_lora_factors_to_weight_release(
         'artifacts': artifacts_entries,
         'families': [],
         'memberships': [],
-        'softStates': [],
+        'softStates': preserved_soft_states,
         'scales': {},
         'validatedReductions': [],
         'fallback': 'base',
@@ -980,8 +1037,8 @@ def export_lora_factors_to_weight_release(
         'artifacts': artifacts_entries,
         'families': [],
         'memberships': [],
-        'softStates': [],
-        'softStateFiles': {},
+        'softStates': preserved_soft_states,
+        'softStateFiles': preserved_soft_files,
         'scales': {},
         'receipt': {
             'base_native_identity': dict(identity),
@@ -1060,6 +1117,221 @@ def export_lora_factors_to_weight_release(
         **({'trainable_rows_path': str(trainable_rows_path), 'trainable_rows_sha256': trainable_rows_sha} if trainable_rows_path is not None else {}),
         'base_native_identity': dict(identity),
         'cleaned_scratch': cleaned_scratch,
+    }
+
+
+def merge_soft_states_into_weights_dir(
+    weights_dir: Path,
+    *,
+    package_id: str,
+    soft_states: Sequence[Mapping[str, Any]],
+    source_states_dir: Path,
+    source_artifacts_dir: Path | None = None,
+    base_native_identity: Mapping[str, Any],
+    domain: str | None = None,
+    receipt_extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Atomically merge trained continuous Neuralese soft-prompt / soft-skill states into ``weights_dir``.
+
+    Preserves any existing LoRA ``artifacts`` in ``weights_dir`` (or creates a valid rank-0 pure soft-skill
+    ``natlang.adapters/v1`` + ``natlang.tune.build-result/1`` release when no LoRA artifacts exist), copies
+    the ``states/<id>.nzs`` dependency closure (plus any supporting ``.nnt`` artifacts), updates/merges
+    ``softStates`` and ``softStateFiles`` by ``(binding, kind, target)``, and seals the manifest digest.
+    """
+    wdir = Path(weights_dir).resolve()
+    wdir.mkdir(parents=True, exist_ok=True)
+    states_dir = wdir / 'states'
+    states_dir.mkdir(parents=True, exist_ok=True)
+    artifacts_dir = wdir / 'artifacts'
+
+    identity = {k: str(base_native_identity[k]) for k in NATIVE_IDENTITY_KEYS if base_native_identity.get(k)}
+    if len(identity) != len(NATIVE_IDENTITY_KEYS):
+        missing = [k for k in NATIVE_IDENTITY_KEYS if k not in identity]
+        raise ValueError(f'base_native_identity missing required keys: {missing}')
+
+    # Load any existing manifest/result to preserve LoRA artifacts, families, memberships, and unrelated soft states.
+    existing_manifest: dict[str, Any] = {}
+    existing_result: dict[str, Any] = {}
+    for path, target in ((wdir / 'manifest.json', existing_manifest), (wdir / 'result.json', existing_result)):
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict) and loaded.get('schema') in (WEIGHTS_MANIFEST_SCHEMA, TUNE_BUILD_RESULT_SCHEMA):
+                    target.update(loaded)
+            except Exception:
+                pass
+
+    program_id = (
+        str((existing_manifest.get('program') or {}).get('id') or '').strip()
+        or (f'pkg:{domain}/{package_id}' if domain else f'pkg:{package_id}')
+    )
+    tree = list(existing_manifest.get('tree') or [{'id': 'tree:', 'level': 'tree', 'path': '', 'parent': None}])
+    artifacts_entries = list(existing_manifest.get('artifacts') or [])
+    families = list(existing_manifest.get('families') or [])
+    memberships = list(existing_manifest.get('memberships') or [])
+    scales = dict(existing_manifest.get('scales') or {})
+    validated_reductions = list(existing_manifest.get('validatedReductions') or [])
+
+    # Merge softStates keyed by (binding, kind, target) so refreshed soft skills supersede stale ones cleanly.
+    merged_by_key: dict[tuple[str, str, str | None], dict[str, Any]] = {}
+    merged_files: dict[str, str] = {}
+    existing_files_map = existing_result.get('softStateFiles') if isinstance(existing_result.get('softStateFiles'), Mapping) else {}
+    for raw_ss in (existing_result.get('softStates') or existing_manifest.get('softStates') or ()):
+        if not isinstance(raw_ss, Mapping):
+            continue
+        sid = str(raw_ss.get('state') or '').strip()
+        binding_id = str(raw_ss.get('binding') or '').strip()
+        kind = str(raw_ss.get('kind') or 'instructions').strip()
+        target = raw_ss.get('target') if isinstance(raw_ss.get('target'), str) else None
+        if not sid or not binding_id:
+            continue
+        rel = str(existing_files_map.get(sid) or f'states/{sid}.nzs')
+        if not (wdir / rel).is_file():
+            continue
+        entry: dict[str, Any] = {
+            'binding': binding_id,
+            'kind': kind,
+            'state': sid,
+            'textSha256': str(raw_ss.get('textSha256') or ''),
+        }
+        if target is not None:
+            entry['target'] = target
+        merged_by_key[(binding_id, kind, target)] = entry
+        merged_files[sid] = rel
+
+    # Copy all `.nzs` state closure files (and any referenced `.nnt` gradient/optimizer lineage if present)
+    # so `hydrateReleaseObjects` and `import_archive` always resolve a complete verified closure.
+    src_states = Path(source_states_dir).resolve()
+    copied_states: list[str] = []
+    if src_states.is_dir():
+        for nzs in sorted(src_states.glob('*.nzs')):
+            dst = states_dir / nzs.name
+            if not dst.is_file() or dst.stat().st_size != nzs.stat().st_size:
+                shutil.copy2(nzs, dst)
+            copied_states.append(f'states/{nzs.name}')
+    if source_artifacts_dir is not None and Path(source_artifacts_dir).is_dir():
+        src_arts = Path(source_artifacts_dir).resolve()
+        nnt_files = sorted(src_arts.glob('*.nnt'))
+        if nnt_files:
+            artifacts_dir.mkdir(parents=True, exist_ok=True)
+            for nnt in nnt_files:
+                dst = artifacts_dir / nnt.name
+                if not dst.is_file() or dst.stat().st_size != nnt.stat().st_size:
+                    shutil.copy2(nnt, dst)
+
+    added_ids: list[str] = []
+    for raw_ss in soft_states:
+        sid = str(raw_ss.get('state') or '').strip()
+        binding_id = str(raw_ss.get('binding') or '').strip()
+        kind = str(raw_ss.get('kind') or 'instructions').strip()
+        target = raw_ss.get('target') if isinstance(raw_ss.get('target'), str) else None
+        text_sha = str(raw_ss.get('textSha256') or '').strip()
+        if not sid or not binding_id:
+            raise ValueError(f'soft_state entry missing state or binding: {raw_ss}')
+        rel = f'states/{sid}.nzs'
+        if not (wdir / rel).is_file():
+            raise FileNotFoundError(f'missing soft state payload {wdir / rel}')
+        entry = {
+            'binding': binding_id,
+            'kind': kind,
+            'state': sid,
+            'textSha256': text_sha,
+        }
+        if target is not None:
+            entry['target'] = target
+        merged_by_key[(binding_id, kind, target)] = entry
+        merged_files[sid] = rel
+        added_ids.append(sid)
+
+    merged_soft_states = [merged_by_key[k] for k in sorted(merged_by_key.keys(), key=lambda t: (t[0], t[1], t[2] or ''))]
+    active_state_ids = {item['state'] for item in merged_soft_states}
+    merged_files = {sid: rel for sid, rel in sorted(merged_files.items()) if sid in active_state_ids}
+
+    bindings_by_id: dict[str, dict[str, Any]] = {}
+    for b in existing_manifest.get('bindings') or ():
+        if isinstance(b, Mapping) and b.get('id'):
+            bindings_by_id[str(b['id'])] = dict(b)
+    for item in merged_soft_states:
+        bid = item['binding']
+        if bid not in bindings_by_id:
+            bindings_by_id[bid] = {
+                'id': bid,
+                'component': f'{program_id}::{bid}',
+                'definitionId': 'tree:',
+                'contextId': None,
+                'origin': 'named',
+                'ancestry': ['tree:'],
+                'semanticHash': item['textSha256'] or sha256_hex(bid.encode('utf-8')),
+            }
+    bindings = [bindings_by_id[k] for k in sorted(bindings_by_id.keys())]
+
+    build_hash = sha256_hex(
+        canonical_json_bytes({
+            'program': program_id,
+            'artifacts': artifacts_entries,
+            'softStates': merged_soft_states,
+        })
+    )
+    receipts: dict[str, Any] = {
+        **(dict(existing_manifest.get('receipts') or {})),
+        'soft_skill_rl_updated_at': _utc_now_iso(),
+        'soft_state_count': len(merged_soft_states),
+        'soft_state_ids': sorted(active_state_ids),
+        **(dict(receipt_extra) if receipt_extra else {}),
+    }
+    if domain:
+        receipts['domain'] = str(domain)
+    receipts['package_id'] = str(package_id)
+
+    manifest_payload = _seal_weights_manifest({
+        'schema': WEIGHTS_MANIFEST_SCHEMA,
+        'program': {'id': program_id, 'buildHash': build_hash},
+        'base': dict(identity),
+        'tree': tree,
+        'bindings': bindings,
+        'artifacts': artifacts_entries,
+        'families': families,
+        'memberships': memberships,
+        'softStates': merged_soft_states,
+        'scales': scales,
+        'validatedReductions': validated_reductions,
+        'fallback': 'base',
+        'receipts': receipts,
+    })
+    manifest_path = wdir / 'manifest.json'
+    _atomic_write_json(manifest_path, manifest_payload)
+
+    result_payload = {
+        'schema': TUNE_BUILD_RESULT_SCHEMA,
+        'program': manifest_payload['program'],
+        'tree': tree,
+        'bindings': bindings,
+        'artifacts': artifacts_entries,
+        'families': families,
+        'memberships': memberships,
+        'softStates': merged_soft_states,
+        'softStateFiles': merged_files,
+        'scales': scales,
+        'receipt': {
+            'base_native_identity': dict(identity),
+            'manifest_digest': manifest_payload['digest'],
+            **receipts,
+        },
+    }
+    result_path = wdir / 'result.json'
+    _atomic_write_json(result_path, result_payload)
+
+    return {
+        'package_id': package_id,
+        'domain': domain,
+        'weights_dir': str(wdir),
+        'manifest_path': str(manifest_path),
+        'result_path': str(result_path),
+        'manifest_digest': manifest_payload['digest'],
+        'soft_state_count': len(merged_soft_states),
+        'added_soft_states': added_ids,
+        'copied_state_files': len(copied_states),
+        'preserved_lora_artifacts': len(artifacts_entries),
     }
 
 
