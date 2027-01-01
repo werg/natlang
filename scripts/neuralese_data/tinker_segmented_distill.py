@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import glob as _glob
 import gzip
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -260,6 +261,11 @@ def extract_segments_from_trajectory(
         score = 1.0 if raw_score is None else raw_score
         episode_id = str(episode.get('episode_id') or episode.get('id') or 'trading_opsd')
         workflow_id = str(episode.get('workflow_id') or episode.get('opsd_mode') or 'trading_opsd')
+    elif schema == 'natlang.trading.opsd-execution-sft/1':
+        raw_score = episode.get('verification_reward', episode.get('reward'))
+        score = 1.0 if raw_score is None else raw_score
+        episode_id = str(episode.get('episode_id') or episode.get('task_id') or episode.get('id') or 'trading_opsd_exec')
+        workflow_id = str(episode.get('workflow_id') or f"opsd_exec_{episode.get('opsd_mode') or 'trade'}")
     elif is_trading_tool_schema:
         score = episode.get('total_reward', episode.get('reward'))
         episode_id = str(episode.get('rollout_id') or episode.get('episode_id') or episode.get('id') or 'trading_rrl')
@@ -271,8 +277,33 @@ def extract_segments_from_trajectory(
         workflow_id = str(episode.get('workflow_id') or episode.get('task_kind') or 'trading_readout')
     else:
         score = episode.get('episode_val_score', episode.get('val_score', episode.get('reward')))
-        episode_id = str(episode.get('episode_id') or episode.get('id') or 'ep')
-        workflow_id = str(episode.get('workflow_id') or episode.get('task_id') or 'workflow')
+        raw_ep_id = (
+            episode.get('episode_id')
+            or episode.get('id')
+            or episode.get('task_id')
+            or episode.get('taskId')
+            or episode.get('decision_id')
+            or episode.get('attemptId')
+            or episode.get('rollout_id')
+            or episode.get('row_id')
+        )
+        if raw_ep_id:
+            episode_id = str(raw_ep_id)
+        else:
+            # Never collapse distinct id-less SFT rows onto a shared 'ep#t0' key during deduplication.
+            digest = hashlib.sha256(
+                json.dumps(episode.get('messages') or (), sort_keys=True, ensure_ascii=False, default=str).encode('utf-8')
+            ).hexdigest()[:12]
+            episode_id = f'ep_{digest}'
+        workflow_id = str(
+            episode.get('workflow_id')
+            or episode.get('source')
+            or episode.get('taskFamily')
+            or episode.get('strategy_tag')
+            or episode.get('task_id')
+            or episode.get('taskId')
+            or 'workflow'
+        )
     if score is None:
         return []
     val_score = float(score)

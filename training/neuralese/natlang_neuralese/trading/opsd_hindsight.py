@@ -47,7 +47,7 @@ from .catalog import PointInTimeCatalog
 from .compression import MarketFirehoseCompressor
 from .execution import PaperExecutionEngine
 from .feeds import MarketQuote, NewsEvent, ReplayFrame
-from .instruments import InstrumentSpec, infer_instrument_spec
+from .instruments import infer_instrument_spec
 from .live_feeds import EntitySpilloverResolver
 from .production_oms import CorporateAction
 
@@ -365,9 +365,10 @@ def _has_unexplained_bar_discontinuity(
     if news_events:
         for ev in news_events:
             ev_syms = {s.upper() for s in ev.symbols}
-            if sym in ev_syms and "split" not in f"{ev.headline} {ev.body}".lower():
-                if ev.resolved_authority_tier >= 3 or ev.importance >= 0.75:
-                    return False
+            if sym in ev_syms and "split" not in f"{ev.headline} {ev.body}".lower() and (
+                ev.resolved_authority_tier >= 3 or ev.importance >= 0.75
+            ):
+                return False
     return True
 
 
@@ -1733,6 +1734,66 @@ class ActionLikelihoodScorer:
         self.timeout_s = float(timeout_s)
         self._baseline_cache: dict[tuple[str, str], float] = {}
         self._live_completions_disabled: bool = False
+        self._live_natlang_score_disabled: bool = False
+
+    def _query_live_natlang_score_logps(
+        self,
+        *,
+        student_prompt: str,
+        continuations: Sequence[str],
+        reasoning: str | None = None,
+    ) -> list[float]:
+        """Score continuations via NatLang's ``POST /v1/natlang/score`` (exact Tinker/SGLang compute_logprobs)."""
+        assert self.score_model_url is not None
+        base = self.score_model_url.rstrip("/")
+        if base.endswith("/v1/chat/completions"):
+            base = base[: -len("/v1/chat/completions")]
+        elif base.endswith("/v1/completions"):
+            base = base[: -len("/v1/completions")]
+        elif base.endswith("/v1"):
+            base = base[: -len("/v1")]
+        endpoint = f"{base}/v1/natlang/score"
+        item: dict[str, Any] = {
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an institutional multi-asset trading agent. Output strict JSON for the "
+                        "point-in-time action decision."
+                    ),
+                },
+                {"role": "user", "content": student_prompt},
+            ],
+            "continuations": list(continuations),
+            "native_recording": False,
+        }
+        if reasoning is not None:
+            item["reasoning"] = str(reasoning)
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps({"items": [item]}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        results = data.get("results") or []
+        if not results or not isinstance(results[0], Mapping) or results[0].get("error"):
+            err = (results[0].get("error") if results and isinstance(results[0], Mapping) else "empty results")
+            raise RuntimeError(f"natlang/score failed: {err}")
+        log_probs = results[0].get("log_probs") or []
+        tok_counts = results[0].get("tokens") or []
+        if len(log_probs) < len(continuations):
+            raise RuntimeError("natlang/score returned incomplete log_probs")
+        out: list[float] = []
+        for idx in range(len(continuations)):
+            lp = float(log_probs[idx])
+            n_tok = int(tok_counts[idx]) if idx < len(tok_counts) and int(tok_counts[idx]) > 0 else max(1, len(continuations[idx]) // 4)
+            out.append(lp / float(n_tok))
+        return out
 
     def _query_live_completion_logp(self, *, prefix: str, target_suffix: str) -> float:
         assert self.score_model_url is not None
@@ -1826,8 +1887,13 @@ class ActionLikelihoodScorer:
     ) -> ActionLikelihoodScore:
         """Measure counterfactual action-likelihood lift ``log pi(a* | s, z) - log pi(a* | s)``."""
         target_text, contrast_text = format_target_and_contrast_actions(privileged_block)
-        use_live_logp = bool(self.score_model_url) and not self._live_completions_disabled
-        if use_live_logp:
+        scored_live = False
+        logp_base = 0.0
+        logp_with = 0.0
+        logp_contrast = 0.0
+        mode = "surrogate_causal_logprob"
+
+        if self.score_model_url and not self._live_completions_disabled:
             try:
                 base_prefix = f"{student_prompt}\n\nFINAL_ACTION_JSON:\n"
                 cache_key = (hashlib.sha256(base_prefix.encode("utf-8")).hexdigest()[:16], target_text)
@@ -1844,11 +1910,36 @@ class ActionLikelihoodScorer:
                 logp_with = self._query_live_completion_logp(prefix=with_z_prefix, target_suffix=target_text)
                 logp_contrast = self._query_live_completion_logp(prefix=with_z_prefix, target_suffix=contrast_text)
                 mode = "live_model_logprob"
+                scored_live = True
             except (OSError, ValueError, RuntimeError):
                 # Chat-completions-only proxies (e.g. Tinker / NIM) may not expose legacy /v1/completions echo=True.
                 self._live_completions_disabled = True
-                use_live_logp = False
-        if not use_live_logp:
+
+        if not scored_live and self.score_model_url and not self._live_natlang_score_disabled:
+            try:
+                cache_key = ("natlang_score_" + hashlib.sha256(student_prompt.encode("utf-8")).hexdigest()[:16], target_text)
+                if cache_key not in self._baseline_cache:
+                    base_lps = self._query_live_natlang_score_logps(
+                        student_prompt=student_prompt,
+                        continuations=[target_text, contrast_text],
+                        reasoning=None,
+                    )
+                    self._baseline_cache[cache_key] = base_lps[0]
+                logp_base = self._baseline_cache[cache_key]
+                z_block = f"{reasoning_text}\nCITED_SOURCES: {json.dumps(list(cited_source_ids))}"
+                with_lps = self._query_live_natlang_score_logps(
+                    student_prompt=student_prompt,
+                    continuations=[target_text, contrast_text],
+                    reasoning=z_block,
+                )
+                logp_with = with_lps[0]
+                logp_contrast = with_lps[1]
+                mode = "live_model_logprob"
+                scored_live = True
+            except (OSError, ValueError, RuntimeError):
+                self._live_natlang_score_disabled = True
+
+        if not scored_live:
             logp_base = self._surrogate_logp(
                 reasoning_text=reasoning_text,
                 cited_source_ids=cited_source_ids,
@@ -1957,7 +2048,7 @@ def score_reasoning_rl_teacher_episode(
     """Score a segmented Reasoning-RL rollout on action-likelihood lift + tool grounding + anti-leakage."""
     sandbox_visible_ids = list(dict.fromkeys([
         *(str(x) for x in all_visible_pre_entry_ids),
-        *(str(k) for k in sandbox.retrieved_source_ids.keys()),
+        *(str(k) for k in sandbox.retrieved_source_ids),
     ]))
     base = verify_teacher_reasoning_rollout(
         reasoning_text=reasoning_text,
@@ -3182,7 +3273,11 @@ def run_causal_best_trades_opsd_pipeline(
     jolt_path.write_text(json.dumps(jolt_packet, indent=2), encoding="utf-8")
 
     sft_path = out / "opsd_teacher_verified_sft.jsonl"
-    with sft_path.open("w", encoding="utf-8") as fh:
+    exec_sft_path = out / "opsd_execution_sft.jsonl"
+    with (
+        sft_path.open("w", encoding="utf-8") as fh,
+        exec_sft_path.open("w", encoding="utf-8") as fh_exec,
+    ):
         for ep in admitted_episodes:
             tv = ep["teacher_view"]
             sft_row = {
@@ -3215,6 +3310,11 @@ def run_causal_best_trades_opsd_pipeline(
                 "verification_reward": tv["verification"]["reward"],
             }
             fh.write(json.dumps(sft_row, ensure_ascii=False) + "\n")
+            exec_row = convert_opsd_episode_to_execution_sft_row(
+                ep,
+                horizon_seconds=max(300.0, float(ep.get("t_exit", 0.0)) - float(ep.get("t_entry", 0.0))),
+            )
+            fh_exec.write(json.dumps(exec_row, ensure_ascii=False) + "\n")
 
     grpo_path = out / "reasoning_rl_grpo_batch.json"
     grpo_path.write_text(
@@ -3244,8 +3344,115 @@ def run_causal_best_trades_opsd_pipeline(
         "ok": True,
         "jolt_packet_path": str(jolt_path),
         "verified_sft_path": str(sft_path),
+        "execution_sft_path": str(exec_sft_path),
         "reasoning_rl_grpo_path": str(grpo_path),
         "reasoning_rl_tool_sft_path": str(tool_sft_path),
         "daily_report_path": str(report_path),
         "counts": counts,
+    }
+
+
+def convert_opsd_episode_to_execution_sft_row(
+    episode: Mapping[str, Any],
+    *,
+    horizon_seconds: float = 14400.0,
+) -> dict[str, Any]:
+    """Convert an admitted OPSD episode into exact live-execution schema SFT (``natlang.trading.opsd-execution-sft/1``).
+
+    Eliminates schema drift between OPSD hindsight distillation and ``ModelTradingPolicyDriver``'s
+    strict live/walk-forward JSON contract (``action``, ``strategyTag``, ``horizonSeconds``, ``orders``,
+    ``multiLegStrategies``, ``thesis``, ``invalidationCondition``).
+    """
+    from .live_agent import TRADING_SYSTEM_PROMPT
+
+    tv = episode.get("teacher_view") or {}
+    sv = episode.get("student_view") or {}
+    mode = str(episode.get("opsd_mode") or "abstention_hold")
+    raw_actions = list(tv.get("proposed_actions") or ())
+    cited = [str(c) for c in (tv.get("cited_source_ids") or ()) if c]
+    reasoning = str(tv.get("reasoning") or "").strip()
+    eff_h = round(max(300.0, float(horizon_seconds)))
+
+    orders: list[dict[str, Any]] = []
+    multi_leg: list[dict[str, Any]] = []
+    for act in raw_actions:
+        if not isinstance(act, Mapping):
+            continue
+        side = str(act.get("side") or "").strip().lower()
+        sym = str(act.get("symbol") or "").strip().upper()
+        if side not in ("buy", "sell") or not sym:
+            continue
+        pair_sym = str(act.get("pair_short_symbol") or "").strip().upper()
+        if pair_sym and pair_sym != sym:
+            multi_leg.append(
+                {
+                    "strategyType": "pairs_spread",
+                    "symbols": [sym, pair_sym] if side == "buy" else [pair_sym, sym],
+                    "ratios": [1, -1],
+                    "strikes": [],
+                    "daysToExpiry": 30,
+                    "right": "call",
+                }
+            )
+            continue
+        raw_w = act.get("target_weight", act.get("targetWeightDelta", 0.08))
+        try:
+            w = max(0.02, min(0.15, abs(float(raw_w))))
+        except (TypeError, ValueError):
+            w = 0.08
+        orders.append(
+            {
+                "symbol": sym,
+                "side": side,
+                "targetWeightDelta": round(w, 4),
+                "orderType": "market",
+                "stopLossPct": 0.03,
+                "takeProfitPct": 0.06,
+            }
+        )
+
+    is_trade = bool(orders or multi_leg) and mode == "positive_best_trades"
+    strat_tag = (
+        "opsd_causal_pairs"
+        if (is_trade and multi_leg and not orders)
+        else "opsd_causal_catalyst"
+        if is_trade
+        else "opsd_causal_abstention_hold"
+    )
+    thesis_prefix = f"Cited pre-entry sources: {', '.join(cited[:6])}. " if cited else ""
+    thesis = (thesis_prefix + reasoning)[:600] if reasoning else (
+        "Verified pre-entry causal edge supports bounded execution."
+        if is_trade
+        else "No verifiable pre-entry causal edge exceeds transaction costs; remain flat."
+    )
+    exec_payload = {
+        "action": "trade" if is_trade else "hold",
+        "strategyTag": strat_tag,
+        "horizonSeconds": eff_h,
+        "orders": orders if is_trade else [],
+        "multiLegStrategies": multi_leg if is_trade else [],
+        "thesis": thesis,
+        "invalidationCondition": (
+            "Stop-loss breach or authoritative superseding catalyst invalidating pre-entry thesis"
+            if is_trade
+            else "Confirmed authoritative catalyst or structural dislocation with positive risk-adjusted edge"
+        ),
+    }
+    sys_prompt = TRADING_SYSTEM_PROMPT.replace('"horizonSeconds":14400', f'"horizonSeconds":{eff_h}')
+    user_prompt = f"TARGET_HORIZON_SECONDS: {eff_h}\n{sv.get('prompt', '')}\n\nEmit your typed multi-horizon JSON trade plan now."
+    verif = tv.get("verification") if isinstance(tv.get("verification"), Mapping) else {}
+    return {
+        "schema": "natlang.trading.opsd-execution-sft/1",
+        "episode_id": f"{episode.get('episode_id', 'opsd')}_exec",
+        "workflow_id": f"opsd_exec_{mode}",
+        "custody_split": "train",
+        "opsd_mode": mode,
+        "active": is_trade,
+        "passed": True,
+        "verification_reward": float(verif.get("reward", 1.0)),
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": json.dumps(exec_payload, ensure_ascii=False)},
+        ],
     }

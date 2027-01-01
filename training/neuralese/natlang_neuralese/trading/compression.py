@@ -322,6 +322,9 @@ class MarketFirehoseCompressor:
         self._ingested_news_ids: set[str] = set()
         self._rolling_news: list[NewsEvent] = []
         self._last_superseded_ids: list[str] = []
+        self.total_lattice_writes: int = 0
+        self.total_lattice_hits: int = 0
+        self.last_lattice_write_report: dict[str, Any] = {}
 
     def observe_frame(self, frame: ReplayFrame) -> list[str]:
         """Record new point-in-time quotes and news (strictly <= frame.timestamp); return newly superseded IDs."""
@@ -429,9 +432,14 @@ class MarketFirehoseCompressor:
         breadth_parts = [
             f"{sec}:{np.mean(vals):+.2%}" for sec, vals in sorted(sector_rets.items()) if vals
         ]
+        stale_syms = [
+            sym for sym, q in sorted(quotes.items())
+            if now_ts - float(q.timestamp) > 7200.0
+        ]
+        stale_note = f" stale_closed=[{','.join(stale_syms)}]" if stale_syms else ""
         lines = [
-            f"MARKET_BREADTH ts={int(now_ts)} adv={advancers} dec={decliners} sectors=[{', '.join(breadth_parts)}]",
-            "SYM|LAST|R1|R5|R20|RVOL|IV|RSI|Z20|VOLZ|SP_BPS|LAST_SPIKE",
+            f"MARKET_BREADTH ts={int(now_ts)} adv={advancers} dec={decliners} sectors=[{', '.join(breadth_parts)}]{stale_note}",
+            "SYM|LAST|R1|R5|R20|RVOL|IV|RSI|Z20|VOLZ|SP_BPS|LAST_SPIKE|SESSION",
         ]
         for sym, f in sorted(feats.items(), key=lambda kv: abs(kv[1]["ret_1"]), reverse=True):
             sp_str = (
@@ -439,10 +447,12 @@ class MarketFirehoseCompressor:
                 if "last_spike_age_s" in f
                 else "-"
             )
+            q_age = max(0.0, now_ts - float(quotes[sym].timestamp))
+            sess_str = f"STALE({format_age_human(q_age)})" if q_age > 7200.0 else "LIVE"
             lines.append(
                 f"{sym}|{f['last']:.2f}|{f['ret_1']:+.2%}|{f['ret_5']:+.2%}|{f['ret_20']:+.2%}|"
                 f"{f['realized_vol']:.2f}|{f['iv']:.2f}|{f['rsi_14']:.0f}|{f['zscore_20']:+.1f}|"
-                f"{f['vol_zscore']:+.1f}|{f['spread_bps']:.1f}|{sp_str}"
+                f"{f['vol_zscore']:+.1f}|{f['spread_bps']:.1f}|{sp_str}|{sess_str}"
             )
         return "\n".join(lines), feats
 
@@ -639,9 +649,14 @@ class MarketFirehoseCompressor:
                 headers={"Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=5.0) as resp:
-                return dict(json.loads(resp.read().decode("utf-8")))
+                result = dict(json.loads(resp.read().decode("utf-8")))
+                self.total_lattice_writes += int(result.get("written") or 0)
+                self.last_lattice_write_report = result
+                return result
         except (OSError, ValueError) as exc:
-            return {"ok": False, "skipped": True, "error": str(exc), "written": 0, "removed": 0}
+            err_rep = {"ok": False, "skipped": True, "error": str(exc), "written": 0, "removed": 0}
+            self.last_lattice_write_report = err_rep
+            return err_rep
 
     def query_lattice_sidecar(
         self,
@@ -676,7 +691,9 @@ class MarketFirehoseCompressor:
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 hits = data.get("hits")
-                return list(hits) if isinstance(hits, list) else []
+                out_hits = list(hits) if isinstance(hits, list) else []
+                self.total_lattice_hits += len(out_hits)
+                return out_hits
         except (OSError, ValueError):
             return []
 

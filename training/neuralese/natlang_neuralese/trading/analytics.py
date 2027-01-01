@@ -150,7 +150,11 @@ def compute_portfolio_metrics(
 
     downside = np.minimum(0.0, excess_rf)
     down_std = float(np.sqrt(np.mean(downside ** 2)))
-    sortino = float((np.mean(excess_rf) / down_std) * math.sqrt(periods_per_year)) if down_std > 1e-12 else 0.0
+    sortino = (
+        float((np.mean(excess_rf) / down_std) * math.sqrt(periods_per_year))
+        if (std > 1e-12 and down_std > 1e-12)
+        else 0.0
+    )
 
     active = rets - bm_rets
     te = float(np.std(active, ddof=1)) if n > 1 else 0.0

@@ -56,7 +56,14 @@ except ImportError:
             return None
         return [None if (r is None or not math.isfinite(float(r))) else (float(r) - mean) for r in rewards]
 from .analytics import compute_portfolio_metrics
-from .execution import ContingencyType, MarketQuote, Order, OrderSide, OrderStatus, PaperExecutionEngine
+from .execution import (
+    ContingencyType,
+    MarketQuote,
+    Order,
+    OrderSide,
+    OrderStatus,
+    PaperExecutionEngine,
+)
 from .feeds import (
     NewsEvent,
     PointInTimeReplayStream,
@@ -95,6 +102,23 @@ def classify_horizon_bucket(horizon_seconds: float) -> str:
         if h <= upper * 1.15:
             return name
     return "position_long"
+
+
+def _compact_compressed_state_ref(ref: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Strip bulky raw ``sites`` text payloads from persisted state refs while keeping IDs, digests, and hits."""
+    if not ref:
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in ref.items():
+        if k in ("market_view_plan", "news_view_plan") and isinstance(v, Mapping):
+            out[k] = {
+                pk: pv
+                for pk, pv in v.items()
+                if pk != "sites"
+            }
+        else:
+            out[k] = v
+    return out
 
 
 def score_trading_horizon_outcome(
@@ -181,7 +205,10 @@ class PendingHorizonDecision:
     retrieved_kb_ids: list[str] = field(default_factory=list)
     start_equity: float = 1_000_000.0
     benchmark_symbol: str = "SPY"
-    benchmark_start_price: float = 100.0
+    benchmark_start_price: float = 0.0
+    benchmark_anchored: bool = True
+    start_total_costs: float = 0.0
+    start_rms_rejections: int = 0
     window_vol_estimate: float = 0.015
     checkpoint_offsets: list[float] = field(default_factory=list)
     checkpoints_recorded: list[dict[str, Any]] = field(default_factory=list)
@@ -215,6 +242,9 @@ class PendingHorizonDecision:
             "start_equity": self.start_equity,
             "benchmark_symbol": self.benchmark_symbol,
             "benchmark_start_price": self.benchmark_start_price,
+            "benchmark_anchored": self.benchmark_anchored,
+            "start_total_costs": self.start_total_costs,
+            "start_rms_rejections": self.start_rms_rejections,
             "window_vol_estimate": self.window_vol_estimate,
             "checkpoint_offsets": self.checkpoint_offsets,
             "checkpoints_recorded": self.checkpoints_recorded,
@@ -248,7 +278,10 @@ class PendingHorizonDecision:
             retrieved_kb_ids=[str(x) for x in (row.get("retrieved_kb_ids") or [])],
             start_equity=float(row.get("start_equity", 1_000_000.0)),
             benchmark_symbol=str(row.get("benchmark_symbol") or "SPY"),
-            benchmark_start_price=float(row.get("benchmark_start_price", 100.0)),
+            benchmark_start_price=float(row.get("benchmark_start_price", 0.0)),
+            benchmark_anchored=bool(row.get("benchmark_anchored", float(row.get("benchmark_start_price", 0.0)) > 0.0)),
+            start_total_costs=float(row.get("start_total_costs", 0.0)),
+            start_rms_rejections=int(row.get("start_rms_rejections", 0)),
             window_vol_estimate=float(row.get("window_vol_estimate", 0.015)),
             checkpoint_offsets=[float(x) for x in (row.get("checkpoint_offsets") or [])],
             checkpoints_recorded=list(row.get("checkpoints_recorded") or []),
@@ -427,8 +460,16 @@ class ShadowPortfolioGroupManager:
                         )
 
         bm_q = base_engine.quotes.get(self.benchmark_symbol)
-        bm_start = bm_q.mid if bm_q else 100.0
+        bm_anchored = bool(bm_q is not None and bm_q.mid > 0.0)
+        bm_start = float(bm_q.mid) if bm_anchored else 0.0
         base_eq = base_engine.equity()
+        base_total_costs = (
+            float(base_engine.total_commissions)
+            + float(base_engine.total_slippage)
+            + float(base_engine.total_borrow_cost)
+        )
+        base_rms_rejections = int(base_engine.rms_rejections)
+        compact_state_ref = _compact_compressed_state_ref(compressed_state_ref)
         decisions: list[PendingHorizonDecision] = []
 
         for idx, plan in enumerate(plans):
@@ -565,7 +606,7 @@ class ShadowPortfolioGroupManager:
                 strategy_tag=plan.strategy_tag,
                 catalyst_category=plan.catalyst_category,
                 actions=submitted_actions,
-                compressed_state_ref=dict(compressed_state_ref or {}),
+                compressed_state_ref=compact_state_ref,
                 trajectory=list(plan.trajectory),
                 execution_graph=list(plan.execution_graph),
                 sampling_logprobs=list(plan.sampling_logprobs),
@@ -573,6 +614,9 @@ class ShadowPortfolioGroupManager:
                 start_equity=base_eq,
                 benchmark_symbol=self.benchmark_symbol,
                 benchmark_start_price=bm_start,
+                benchmark_anchored=bm_anchored,
+                start_total_costs=base_total_costs,
+                start_rms_rejections=base_rms_rejections,
                 window_vol_estimate=vol_est,
                 checkpoint_offsets=ckpts,
             )
@@ -580,7 +624,7 @@ class ShadowPortfolioGroupManager:
             self._shadows[dec_id] = shadow
             # Record pre-fill start equity so entry commissions & slippage are captured in return
             self._equity_paths[dec_id] = [base_eq]
-            self._benchmark_paths[dec_id] = [bm_start]
+            self._benchmark_paths[dec_id] = [bm_start] if bm_anchored else []
             self._timestamps[dec_id] = [base_engine.now_ts]
             decisions.append(dec)
 
@@ -609,11 +653,17 @@ class ShadowPortfolioGroupManager:
             cur_eq = shadow.equity()
             self._equity_paths[dec.decision_id].append(cur_eq)
             bm_path = self._benchmark_paths[dec.decision_id]
-            if bm_px is not None:
-                bm_path.append(bm_px)
-            else:
+            if bm_px is not None and bm_px > 0.0:
+                if not dec.benchmark_anchored or dec.benchmark_start_price <= 0.0:
+                    # Anchor lazily on first real benchmark quote instead of dividing by a synthetic 100.0 placeholder
+                    dec.benchmark_start_price = float(bm_px)
+                    dec.benchmark_anchored = True
+                    bm_path[:] = [float(bm_px)] * len(self._equity_paths[dec.decision_id])
+                else:
+                    bm_path.append(float(bm_px))
+            elif bm_path:
                 # Forward-fill last known benchmark price on mixed-schedule ticks (e.g. CME futures / 24/7 crypto)
-                bm_path.append(bm_path[-1] if bm_path else dec.benchmark_start_price)
+                bm_path.append(bm_path[-1])
             ts_path = self._timestamps.setdefault(dec.decision_id, [dec.decision_ts])
             ts_path.append(now_ts)
             if new_events:
@@ -624,33 +674,42 @@ class ShadowPortfolioGroupManager:
             recorded_count = len(dec.checkpoints_recorded)
             if recorded_count < len(dec.checkpoint_offsets) and elapsed >= dec.checkpoint_offsets[recorded_count]:
                 eff_bm_px = bm_path[-1] if bm_path else dec.benchmark_start_price
+                bm_ret_ckpt = (
+                    (eff_bm_px / dec.benchmark_start_price) - 1.0
+                    if (dec.benchmark_anchored and dec.benchmark_start_price > 0.0 and eff_bm_px > 0.0)
+                    else 0.0
+                )
                 self.ledger.record_checkpoint(
                     dec.decision_id,
                     {
                         "ts": now_ts,
                         "elapsed_seconds": elapsed,
                         "mark_return": (cur_eq / max(1e-6, dec.start_equity)) - 1.0,
-                        "benchmark_return": (eff_bm_px / max(1e-6, dec.benchmark_start_price)) - 1.0,
+                        "benchmark_return": bm_ret_ckpt,
                     },
                 )
 
             if now_ts >= dec.settle_ts:
                 eq_path = self._equity_paths[dec.decision_id]
                 periods_per_year = _infer_periods_per_year(ts_path)
+                use_bm = dec.benchmark_anchored and len(bm_path) == len(eq_path) and all(p > 0.0 for p in bm_path)
                 metrics = compute_portfolio_metrics(
                     eq_path,
-                    bm_path if len(bm_path) == len(eq_path) else None,
+                    bm_path if use_bm else None,
                     periods_per_year=periods_per_year,
                 )
-                total_costs = shadow.total_commissions + shadow.total_slippage + shadow.total_borrow_cost
-                cost_ratio = total_costs / max(1e-6, dec.start_equity)
+                # Charge only incremental costs and RMS rejections incurred during THIS horizon (never prior lifetime totals)
+                cum_costs = float(shadow.total_commissions) + float(shadow.total_slippage) + float(shadow.total_borrow_cost)
+                horizon_costs = max(0.0, cum_costs - float(dec.start_total_costs))
+                horizon_rms = max(0, int(shadow.rms_rejections) - int(dec.start_rms_rejections))
+                cost_ratio = horizon_costs / max(1e-6, dec.start_equity)
                 scored = score_trading_horizon_outcome(
                     portfolio_return=metrics.total_return,
                     benchmark_return=metrics.benchmark_return,
                     window_volatility=dec.window_vol_estimate,
                     max_intra_horizon_drawdown=metrics.max_drawdown,
                     cost_drag_ratio=cost_ratio,
-                    rms_rejections=shadow.rms_rejections,
+                    rms_rejections=horizon_rms,
                     kill_switch_triggered=shadow.kill_switch_active,
                     is_hold_action=dec.is_anchor_hold,
                 )
@@ -666,7 +725,9 @@ class ShadowPortfolioGroupManager:
                     "periods_per_year": periods_per_year,
                     "end_equity": cur_eq,
                     "cost_drag_ratio": cost_ratio,
-                    "rms_rejections": shadow.rms_rejections,
+                    "horizon_costs_usd": horizon_costs,
+                    "rms_rejections": horizon_rms,
+                    "benchmark_anchored": use_bm,
                     "kill_switch_active": shadow.kill_switch_active,
                     "privileged_hindsight_block": hindsight_block,
                 }

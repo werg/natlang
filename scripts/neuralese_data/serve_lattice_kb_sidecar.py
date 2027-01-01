@@ -129,7 +129,7 @@ _STEM_RULES: tuple[tuple[str, str, int], ...] = (
 
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_./:-]+")
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
-_EXPERIENCE_SCOPE_RE = re.compile(r"^(?:natlang:global|(?:domain|pkg|group|repo|fn):[^\s\0]+)$")
+_EXPERIENCE_SCOPE_RE = re.compile(r"^(?:natlang:global|(?:domain|pkg|group|repo|fn|pit|pit_day):[^\s\0]+)$")
 _EPHEMERAL_NAMESPACE_RE = re.compile(
     r"(?:^/tmp/|^/var/tmp/|/natlang-(?:candidate-domain|consolidate|evolve-promote)-"
     r"|/evolve-(?:hindsight-)?s\d+/domain(?:/|$)"
@@ -1382,6 +1382,15 @@ class LatticeKbSidecarEngine:
             for x in (body.get("excludeSourceGroups") or body.get("exclude_source_groups") or [])
             if str(x).strip()
         }
+        as_of_ts_raw = body.get("as_of_ts", body.get("asOfTs"))
+        as_of_ts_val: float | None = None
+        if as_of_ts_raw is not None:
+            try:
+                parsed_as_of = float(as_of_ts_raw)
+                if math.isfinite(parsed_as_of):
+                    as_of_ts_val = parsed_as_of
+            except (TypeError, ValueError):
+                as_of_ts_val = None
         top_k = max(1, min(32, int(body.get("topK", body.get("top_k", 6)))))
         min_sim_override = body.get("minSimilarity", body.get("min_similarity"))
         min_sim_override_val = (
@@ -1465,6 +1474,15 @@ class LatticeKbSidecarEngine:
                     continue
                 if exclude_groups and any(g in exclude_groups for g in entry["sourceGroups"]):
                     continue
+                if as_of_ts_val is not None:
+                    created_raw = entry.get("createdAt")
+                    if created_raw is not None:
+                        try:
+                            entry_ts = float(created_raw)
+                            if math.isfinite(entry_ts) and entry_ts > as_of_ts_val + 1e-6:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
                 if (
                     int(entry.get("uses", 0)) >= NEGATIVE_LIFT_SUPPRESS_MIN_USES
                     and float(entry.get("observedLift", 0.0)) <= NEGATIVE_LIFT_SUPPRESS_THRESHOLD
@@ -1582,6 +1600,59 @@ class LatticeKbSidecarEngine:
             "retrievalMode": "lattice",
             "hits": scored_hits,
             "telemetry": telemetry,
+        }
+
+    def record_outcome(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Apply delayed outcome feedback (e.g. settled trading horizon reward) to retrieved KB entries."""
+        domain_root_raw = body.get("domain_root") or body.get("domainRoot") or body.get("project_root") or body.get("projectRoot")
+        namespace = _normalize_namespace(body.get("namespace"), domain_root_raw)
+        domain_root = _resolve_domain_root(namespace, domain_root_raw)
+        raw_ids = (
+            body.get("retrieved_kb_ids")
+            or body.get("retrievedKbIds")
+            or body.get("record_ids")
+            or body.get("recordIds")
+            or []
+        )
+        record_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+        if not record_ids:
+            return {"ok": True, "namespace": namespace, "updated": 0}
+        raw_reward = body.get("reward")
+        passed = body.get("passed")
+        if raw_reward is not None and math.isfinite(float(raw_reward)):
+            signal = max(-1.0, min(1.0, float(raw_reward)))
+        elif passed is not None:
+            signal = 0.25 if bool(passed) else -0.25
+        else:
+            signal = 0.0
+
+        with self._registry_lock:
+            bank = self._banks.get(namespace) or self._ephemeral_banks.get(namespace)
+        if bank is None:
+            bank = self._get_or_create_bank(namespace, domain_root)
+
+        updated = 0
+        with bank.lock:
+            self._ensure_hydrated_locked(bank, allow_disk_hydrate=True)
+            for rid in dict.fromkeys(record_ids):
+                entry = bank.entries.get(rid)
+                if entry is None:
+                    continue
+                prev_uses = int(entry.get("uses", 0))
+                prev_lift = float(entry.get("observedLift", 0.0))
+                new_uses = prev_uses + 1
+                alpha = max(0.15, 1.0 / float(new_uses))
+                entry["uses"] = new_uses
+                entry["observedLift"] = round((1.0 - alpha) * prev_lift + alpha * signal, 6)
+                updated += 1
+            if updated > 0:
+                bank.updated_at = time.time()
+                bank.entries_digest = _compute_entries_digest([bank.entries[r] for r in bank.record_order])
+        return {
+            "ok": True,
+            "namespace": namespace,
+            "updated": updated,
+            "signal": round(signal, 6),
         }
 
     def merge(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -2106,6 +2177,9 @@ class _LatticeKbRequestHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/v1/kb/query":
                 self._send_json(HTTPStatus.OK, engine.query(body))
+                return
+            if parsed.path == "/v1/kb/outcome":
+                self._send_json(HTTPStatus.OK, engine.record_outcome(body))
                 return
             if parsed.path == "/v1/kb/merge":
                 self._send_json(HTTPStatus.OK, engine.merge(body))

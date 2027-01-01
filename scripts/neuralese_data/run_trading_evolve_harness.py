@@ -70,7 +70,7 @@ def _parse_date_ts(date_str: str | None, *, end_of_day: bool = False) -> float |
         return float(s)
     except ValueError:
         pass
-    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    dt = datetime.fromisoformat(s)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     if end_of_day and len(s) <= 10:
@@ -453,16 +453,17 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
         max_steps = int(args.steps) if args.steps is not None and int(args.steps) > 0 else 0
 
         def _catalog_stream() -> Iterator[tuple[ReplayFrame, list[CorporateAction]]]:
-            count = 0
-            for fr, cas in cat.iter_frames(
-                start_ts=start_ts,
-                end_ts=end_ts,
-                benchmark_symbol=args.benchmark_symbol,
+            for count, (fr, cas) in enumerate(
+                cat.iter_frames(
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    benchmark_symbol=args.benchmark_symbol,
+                ),
+                start=1,
             ):
                 if anon is not None:
                     fr, cas = _anonymize_catalog_step(fr, cas, anon)
                 yield fr, cas
-                count += 1
                 if max_steps > 0 and count >= max_steps:
                     break
 
@@ -532,7 +533,7 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
         ticker_text, feats = compressor.format_full_market_ticker(frame.quotes, instruments)
         news_text, news_items = compressor.format_news_firehose(now_ts=frame.timestamp)
 
-        if frame.step_index >= 6 and frame.step_index % max(1, args.decision_every) == 0:
+        if frame.step_index >= 6 and frame.step_index % max(1, args.decision_every) == 0 and benchmark_symbol in engine.quotes:
             sft_rows.extend(
                 r.to_jsonl_record()
                 for r in sft_builder.generate_rows_for_snapshot(
@@ -554,6 +555,7 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
                     quotes=frame.quotes,
                     instruments=instruments,
                     default_horizon_seconds=horizon_seconds,
+                    strict_horizon=True,
                 )
             else:
                 candidates = _propose_candidate_group(
@@ -749,7 +751,10 @@ def cmd_live_paper(args: argparse.Namespace) -> int:
         orch.register_news_source("alpaca_news", lambda: alpaca.fetch_news(symbols, limit=30))
     if use_crypto:
         crypto = PublicCryptoPerpClient()
-        orch.register_quote_source("binance_perps", lambda: crypto.fetch_perp_quotes(("BTCUSDT", "ETHUSDT")))
+        orch.register_quote_source(
+            "binance_perps",
+            lambda: crypto.fetch_perp_quotes(("BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "LINKUSDT")),
+        )
     edgar = SECEdgarLiveFeed()
     orch.register_news_source("sec_edgar_8k", lambda: edgar.fetch_recent_filings("8-K", count=15))
     rss = MultiRSSFeedAggregator()
@@ -841,7 +846,9 @@ def cmd_scale_archive(args: argparse.Namespace) -> int:
 
 
 def cmd_repair_pit(args: argparse.Namespace) -> int:
-    from natlang_neuralese.trading.historical_acquire import repair_catalog_pit_timestamps
+    from natlang_neuralese.trading.historical_acquire import (
+        repair_catalog_pit_timestamps,
+    )
 
     report = repair_catalog_pit_timestamps(Path(args.db).resolve())
     print(json.dumps(report, indent=2))

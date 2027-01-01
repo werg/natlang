@@ -190,9 +190,11 @@ class ModelEndpointConfig:
     model: str = "lfm3-trading"
     api_key: str = ""
     temperature: float = 0.7
+    top_p: float = 0.95
     max_tokens: int = 768
     timeout_s: float = 30.0
     request_logprobs: bool = True
+    request_rl_capture: bool = True
     use_native_state_blocks: bool = True
 
 
@@ -218,6 +220,7 @@ class ModelTradingPolicyDriver:
         compressed_state: CompressedMarketState,
         risk_limits_summary: str,
         extra_playbook: str = "",
+        default_horizon_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
         """Assemble chat messages using native_state parts when available, else compact text views."""
         kb_lines = [
@@ -225,10 +228,12 @@ class ModelTradingPolicyDriver:
             for h in compressed_state.lattice_hits[:6]
         ]
         kb_block = "LATTICE_KB_RECALL:\n" + ("\n".join(kb_lines) if kb_lines else "(none)")
+        horizon_val = round(default_horizon_seconds) if default_horizon_seconds is not None and default_horizon_seconds > 0 else 14400
+        horizon_line = f"TARGET_HORIZON_SECONDS: {horizon_val}\n" if default_horizon_seconds is not None else ""
 
         if self.config.use_native_state_blocks and compressed_state.market_state_block_id and compressed_state.news_state_block_id:
             user_content: Any = [
-                {"type": "text", "text": f"{compressed_state.crisp_portfolio_anchor}\nRISK_LIMITS: {risk_limits_summary}\n{kb_block}\nMarket State: "},
+                {"type": "text", "text": f"{compressed_state.crisp_portfolio_anchor}\n{horizon_line}RISK_LIMITS: {risk_limits_summary}\n{kb_block}\nMarket State: "},
                 {"type": "native_state", "id": compressed_state.market_state_block_id},
                 {"type": "text", "text": "\nNews Firehose State: "},
                 {"type": "native_state", "id": compressed_state.news_state_block_id},
@@ -242,6 +247,7 @@ class ModelTradingPolicyDriver:
             )
             user_content = (
                 f"{compressed_state.crisp_portfolio_anchor}\n"
+                f"{horizon_line}"
                 f"RISK_LIMITS: {risk_limits_summary}\n"
                 f"{kb_block}\n\n"
                 f"{mkt_text}\n\n"
@@ -250,23 +256,35 @@ class ModelTradingPolicyDriver:
             )
 
         playbook = extra_playbook if extra_playbook else self.default_playbook
-        sys_text = TRADING_SYSTEM_PROMPT + (f"\n\nDOMAIN_PLAYBOOK:\n{playbook[:8000]}" if playbook else "")
+        base_sys = TRADING_SYSTEM_PROMPT.replace('"horizonSeconds":14400', f'"horizonSeconds":{horizon_val}')
+        sys_text = base_sys + (f"\n\nDOMAIN_PLAYBOOK:\n{playbook[:8000]}" if playbook else "")
         return [
             {"role": "system", "content": sys_text},
             {"role": "user", "content": user_content},
         ]
 
-    def _call_chat_completion(self, messages: list[dict[str, Any]], *, temperature: float) -> dict[str, Any]:
+    def _call_chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
         url = _chat_completions_url(self.base_url)
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
             "temperature": float(temperature),
+            "top_p": float(self.config.top_p),
             "max_tokens": int(self.config.max_tokens),
         }
+        if seed is not None:
+            payload["seed"] = int(seed)
         if self.config.request_logprobs:
             payload["logprobs"] = True
             payload["top_logprobs"] = 4
+        if self.config.request_rl_capture:
+            payload["x_natlang_rl_capture"] = True
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
@@ -284,8 +302,12 @@ class ModelTradingPolicyDriver:
         try:
             return _post(payload)
         except urllib.error.HTTPError as exc:
-            if exc.code in (400, 422) and "logprobs" in payload:
-                retry_payload = {k: v for k, v in payload.items() if k not in ("logprobs", "top_logprobs")}
+            if exc.code in (400, 422) and any(k in payload for k in ("logprobs", "top_logprobs", "x_natlang_rl_capture")):
+                retry_payload = {
+                    k: v
+                    for k, v in payload.items()
+                    if k not in ("logprobs", "top_logprobs", "x_natlang_rl_capture")
+                }
                 return _post(retry_payload)
             raise
 
@@ -294,7 +316,13 @@ class ModelTradingPolicyDriver:
         logprobs: list[float] = []
         capture: dict[str, Any] = {}
         # Native / Tinker exact RL capture fields if returned by server
-        rl_cap = choice.get("rl_capture") or resp.get("rl_capture") or choice.get("native_capture")
+        rl_cap = (
+            resp.get("x_natlang_rl_capture")
+            or choice.get("x_natlang_rl_capture")
+            or choice.get("rl_capture")
+            or resp.get("rl_capture")
+            or choice.get("native_capture")
+        )
         if isinstance(rl_cap, Mapping):
             capture.update(rl_cap)
             raw_lps = rl_cap.get("sampling_logprobs") or rl_cap.get("logprobs")
@@ -310,9 +338,9 @@ class ModelTradingPolicyDriver:
                             logprobs.append(float(tok_entry["logprob"]))
                 elif isinstance(lp_obj.get("token_logprobs"), list):
                     logprobs = [float(x) for x in lp_obj["token_logprobs"] if isinstance(x, (int, float))]
-        if isinstance(resp.get("prompt_token_ids"), list):
+        if "prompt_ids" not in capture and isinstance(resp.get("prompt_token_ids"), list):
             capture["prompt_ids"] = [int(x) for x in resp["prompt_token_ids"]]
-        if isinstance(choice.get("token_ids"), list):
+        if "completion_ids" not in capture and isinstance(choice.get("token_ids"), list):
             capture["completion_ids"] = [int(x) for x in choice["token_ids"]]
         return logprobs, capture
 
@@ -324,9 +352,23 @@ class ModelTradingPolicyDriver:
         quotes: Mapping[str, MarketQuote],
         instruments: Mapping[str, InstrumentSpec],
         default_horizon_seconds: float,
+        strict_horizon: bool = False,
     ) -> CandidateTradePlan:
         action = str(parsed.get("action") or "hold").strip().lower()
-        horizon_s = max(300.0, float(parsed.get("horizonSeconds") or default_horizon_seconds))
+        def_h = max(300.0, float(default_horizon_seconds))
+        if strict_horizon:
+            horizon_s = def_h
+        else:
+            raw_h = parsed.get("horizonSeconds")
+            try:
+                parsed_h = float(raw_h) if raw_h is not None else def_h
+            except (TypeError, ValueError):
+                parsed_h = def_h
+            # Clamp horizon around the configured target window so a hardcoded prompt example
+            # (e.g. 14400) never collapses a 5-day swing or explodes a 1-hour live loop.
+            lo_h = max(300.0, def_h * 0.25)
+            hi_h = max(lo_h, def_h * 4.0)
+            horizon_s = max(lo_h, min(hi_h, parsed_h))
         strat_tag = str(parsed.get("strategyTag") or ("hold" if action == "hold" else "model_policy"))
         thesis = str(parsed.get("thesis") or "")
 
@@ -499,21 +541,31 @@ class ModelTradingPolicyDriver:
         default_horizon_seconds: float = 14400.0,
         risk_limits_summary: str = "maxSingle=20%, maxSector=40%, maxGross=2.0x, maxNet=1.25x",
         extra_playbook: str = "",
+        strict_horizon: bool = False,
     ) -> list[CandidateTradePlan]:
         """Sample ``G`` live model candidate trade plans with full trajectory & sampling logprob capture."""
         messages = self.build_messages(
             compressed_state=compressed_state,
             risk_limits_summary=risk_limits_summary,
             extra_playbook=extra_playbook,
+            default_horizon_seconds=default_horizon_seconds,
         )
         retrieved_kb_ids = [str(h.get("recordId") or "") for h in compressed_state.lattice_hits if h.get("recordId")]
         plans: list[CandidateTradePlan] = []
+        base_seed = int(compressed_state.timestamp) & 0x7FFFFFFF
 
         for idx in range(max(1, int(num_candidates))):
             self.total_calls += 1
-            temp = 0.0 if (idx == 0 and num_candidates == 1) else max(0.2, self.config.temperature)
+            if idx == 0 and num_candidates == 1:
+                temp = 0.0
+            elif idx == 0:
+                temp = max(0.2, float(self.config.temperature))
+            else:
+                # Mild temperature diversity on shadow exploration branches avoids zero-spread GRPO collapse
+                temp = min(0.85, max(0.45, float(self.config.temperature) + 0.15 * idx))
+            cand_seed = base_seed + idx * 997
             try:
-                resp = self._call_chat_completion(messages, temperature=temp)
+                resp = self._call_chat_completion(messages, temperature=temp, seed=cand_seed)
                 choices = resp.get("choices") or []
                 choice = choices[0] if choices else {}
                 msg = choice.get("message") or {}
@@ -525,6 +577,28 @@ class ModelTradingPolicyDriver:
                 parsed = _extract_json_object(content)
                 if parsed is None and reasoning_fallback and reasoning_fallback != content:
                     parsed = _extract_json_object(reasoning_fallback)
+                if parsed is None:
+                    # Single low-temperature recovery retry when sampling hits malformed JSON / token degeneration
+                    retry_msgs = [
+                        *messages,
+                        {
+                            "role": "user",
+                            "content": "Return ONLY one valid JSON object matching the schema starting with '{' and ending with '}'.",
+                        },
+                    ]
+                    try:
+                        self.total_calls += 1
+                        retry_resp = self._call_chat_completion(retry_msgs, temperature=0.1, seed=cand_seed + 17)
+                        r_choice = (retry_resp.get("choices") or [{}])[0]
+                        r_msg = r_choice.get("message") or {}
+                        r_content = str(r_msg.get("content") or r_msg.get("reasoning_content") or "").strip()
+                        r_parsed = _extract_json_object(r_content)
+                        if r_parsed is not None:
+                            parsed = r_parsed
+                            content = r_content
+                            logprobs, capture = self._extract_rl_capture(retry_resp, r_choice)
+                    except (OSError, ValueError):
+                        pass
                 if parsed is None:
                     self.parse_failures += 1
                     plan = CandidateTradePlan(
@@ -540,6 +614,7 @@ class ModelTradingPolicyDriver:
                         quotes=quotes,
                         instruments=instruments,
                         default_horizon_seconds=default_horizon_seconds,
+                        strict_horizon=strict_horizon,
                     )
                 plan.sampling_logprobs = logprobs
                 plan.retrieved_kb_ids = list(retrieved_kb_ids)
@@ -615,6 +690,47 @@ def report_delayed_outcomes_to_t3(
         except (OSError, ValueError):
             failed += 1
     return {"posted": posted, "failed": failed}
+
+
+def report_delayed_outcomes_to_lattice(
+    settled_decisions: Sequence[PendingHorizonDecision],
+    *,
+    lattice_sidecar_url: str,
+    namespace: str = "trading-firehose",
+    timeout_s: float = 5.0,
+) -> dict[str, int]:
+    """POST settled horizon outcomes directly to the Lattice KB sidecar ``POST /v1/kb/outcome`` endpoint."""
+    base = lattice_sidecar_url.rstrip("/")
+    posted = 0
+    failed = 0
+    updated_entries = 0
+    for rec in settled_decisions:
+        if not rec.settled or rec.settlement_result is None or rec.split != "train" or not rec.retrieved_kb_ids:
+            continue
+        payload = {
+            "namespace": namespace,
+            "retrieved_kb_ids": list(rec.retrieved_kb_ids),
+            "reward": float(rec.settlement_result["reward"]),
+            "passed": bool(rec.settlement_result["passed"]),
+            "task_id": rec.decision_id,
+        }
+        try:
+            req = urllib.request.Request(
+                f"{base}/v1/kb/outcome",
+                data=json.dumps(payload).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if 200 <= resp.status < 300:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    posted += 1
+                    updated_entries += int(data.get("updated") or 0)
+                else:
+                    failed += 1
+        except (OSError, ValueError):
+            failed += 1
+    return {"posted": posted, "failed": failed, "updated_entries": updated_entries}
 
 
 def export_seesaw_lattice_dataset(
@@ -751,6 +867,15 @@ class DaemonTelemetry:
     kill_switch_active: bool = False
     reconciliation_halted: bool = False
     rl_packets_exported: int = 0
+    non_empty_rl_packets: int = 0
+    empty_rl_packets: int = 0
+    active_trade_decisions: int = 0
+    hold_decisions: int = 0
+    parse_failures: int = 0
+    transport_failures: int = 0
+    lattice_writes: int = 0
+    lattice_hits: int = 0
+    exact_rl_captures: int = 0
     sft_rows_generated: int = 0
     kb_outcomes_posted: int = 0
     extra: dict[str, Any] = field(default_factory=dict)
@@ -805,8 +930,9 @@ class TradingLiveDaemon:
             bm_hist = saved_bm_paths.get(pid)
             ts_hist = saved_ts_paths.get(pid)
             self.shadows._equity_paths[pid] = [float(x) for x in eq_hist] if eq_hist else [sh_eng.equity()]
+            bm_mark = self.engine.mark_price(benchmark_symbol)
             self.shadows._benchmark_paths[pid] = (
-                [float(x) for x in bm_hist] if bm_hist else [self.engine.mark_price(benchmark_symbol) or 100.0]
+                [float(x) for x in bm_hist] if bm_hist else ([float(bm_mark)] if bm_mark and bm_mark > 0.0 else [])
             )
             self.shadows._timestamps[pid] = [float(x) for x in ts_hist] if ts_hist else [sh_eng.now_ts]
 
@@ -832,7 +958,7 @@ class TradingLiveDaemon:
 
     def _is_broker_routable_symbol(self, symbol: str, instruments: Mapping[str, InstrumentSpec]) -> bool:
         sym = str(symbol or "").strip().upper()
-        if not sym or sym.endswith("-PERP") or sym.endswith("USDT") or sym.endswith("USDC") or ".C." in sym or sym.endswith("=F"):
+        if not sym or sym.endswith(("-PERP", "USDT", "USDC", "=F")) or ".C." in sym:
             return False
         spec = instruments.get(sym) or self.engine.instruments.get(sym) or infer_instrument_spec(sym)
         return spec.asset_class in (AssetClass.EQUITY, AssetClass.ETF)
@@ -1081,15 +1207,26 @@ class TradingLiveDaemon:
             self.step_counter += 1
             self.telemetry.decisions_settled += len(newly_settled)
             export_settled_to_four_channel(newly_settled, self.work_dir / "four_channel")
-            export_disaggregated_rl_packet(
+            rl_packet = export_disaggregated_rl_packet(
                 newly_settled,
                 self.work_dir / "rl_packets" / f"step_{self.step_counter:06d}.json",
                 step=self.step_counter,
                 current_policy_version=self.policy_version,
             )
             self.telemetry.rl_packets_exported += 1
+            if int((rl_packet.get("summary") or {}).get("datum_count", 0)) > 0:
+                self.telemetry.non_empty_rl_packets += 1
+            else:
+                self.telemetry.empty_rl_packets += 1
             if self.t3_server_url:
                 res_kb = report_delayed_outcomes_to_t3(newly_settled, t3_server_url=self.t3_server_url)
+                self.telemetry.kb_outcomes_posted += res_kb["posted"]
+            elif self.compressor.lattice_sidecar_url:
+                res_kb = report_delayed_outcomes_to_lattice(
+                    newly_settled,
+                    lattice_sidecar_url=self.compressor.lattice_sidecar_url,
+                    namespace=self.compressor.namespace,
+                )
                 self.telemetry.kb_outcomes_posted += res_kb["posted"]
 
         # 4. Compress market & news state + query Lattice KB + generate & persist live SFT readout rehearsal rows
@@ -1144,7 +1281,7 @@ class TradingLiveDaemon:
                     horizon_seconds=self.default_horizon_seconds,
                 )
             if candidates:
-                opened_group_id, _ = self.shadows.open_shadow_group(
+                opened_group_id, opened_decs = self.shadows.open_shadow_group(
                     base_engine=self.engine,
                     candidates=candidates,
                     policy_version=self.policy_version,
@@ -1153,6 +1290,19 @@ class TradingLiveDaemon:
                     include_hold_anchor=True,
                 )
                 self.telemetry.groups_opened += 1
+                self.telemetry.active_trade_decisions += sum(1 for c in candidates if not c.is_hold)
+                self.telemetry.hold_decisions += sum(1 for c in candidates if c.is_hold)
+                self.telemetry.exact_rl_captures += sum(
+                    1
+                    for d in opened_decs
+                    if d.sampling_logprobs
+                    or any(
+                        isinstance(t, Mapping)
+                        and isinstance(t.get("rl_capture"), Mapping)
+                        and bool((t.get("rl_capture") or {}).get("prompt_ids"))
+                        for t in d.trajectory
+                    )
+                )
                 # Execute primary candidate (candidate 0) on the guarded live paper engine (orders + brackets + strategies)
                 primary_plan = candidates[0]
                 if not primary_plan.is_hold:
@@ -1224,6 +1374,11 @@ class TradingLiveDaemon:
         self.telemetry.last_tick_ts = frame.timestamp
         self.telemetry.last_equity = self.engine.equity()
         self.telemetry.kill_switch_active = self.engine.kill_switch_active
+        self.telemetry.lattice_writes = self.compressor.total_lattice_writes
+        self.telemetry.lattice_hits = self.compressor.total_lattice_hits
+        if self.policy_driver is not None:
+            self.telemetry.parse_failures = self.policy_driver.parse_failures
+            self.telemetry.transport_failures = self.policy_driver.transport_failures
 
         return {
             "timestamp": frame.timestamp,

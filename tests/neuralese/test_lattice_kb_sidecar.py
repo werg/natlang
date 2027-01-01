@@ -387,7 +387,11 @@ def test_live_smoke_against_software_engineering_store(sidecar_url: str, tmp_pat
     assert (sandbox_dom / LATTICE_STATE_RELATIVE_PATH).is_file()
 
     raw_entries = json.loads((sandbox_dom / ".natlang" / "kb" / "store.json").read_text(encoding="utf-8")).get("entries", [])
-    corpus_lower = " ".join(str(e.get("text", "")).lower() for e in raw_entries)
+    corpus_lower = " ".join(
+        str(e.get("text", "")).lower()
+        for e in raw_entries
+        if float(e.get("observedLift", 0.0) or 0.0) >= 0.0
+    )
     candidate_queries = [
         ("How do I configure Apache HTTP to HTTPS redirect with VirtualHost and apachectl -t?", "apache"),
         ("How to install Android SDK cmdline-tools and platform-tools on Ubuntu with ANDROID_HOME?", "android"),
