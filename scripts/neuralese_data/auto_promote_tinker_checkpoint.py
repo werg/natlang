@@ -218,6 +218,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--metrics-path", type=Path, required=True)
     p.add_argument("--state-file", type=Path, required=True)
     p.add_argument("--eval-root", type=Path, required=True)
+    p.add_argument("--benchmark-root", type=Path, required=True)
     p.add_argument("--label-prefix", default="inkling2-mini-evolve-v41")
     p.add_argument("--live-port", type=int, default=18710)
     p.add_argument("--eval-port", type=int, default=18719)
@@ -260,6 +261,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         eval_out_dir=args.eval_root / label,
                         pulse_per_suite=args.pulse_per_suite,
                         concurrency=args.concurrency,
+                        benchmark_root=args.benchmark_root,
                     )
                     passed = int(summary.get("passed") or 0)
                     total = int(summary.get("total") or 0)
