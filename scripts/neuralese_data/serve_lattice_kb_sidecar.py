@@ -688,6 +688,29 @@ class HashOrthogonalEmbedder:
         return self.embed_texts([f"scope {scope}"])[0]
 
 
+_LANG_SIGNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ruby", re.compile(r"\b(?:ruby|rspec|gemfile|rubyEnsureDemo|rubySafeWriter)\b|\.rb\b", re.IGNORECASE)),
+    ("cpp", re.compile(r"\b(?:c\+\+|cmake|ctest|g\+\+|clang\+\+|catch2)\b|\.(?:cpp|cc|cxx|hpp)\b", re.IGNORECASE)),
+    ("rust", re.compile(r"\b(?:rust|rustc|cargo)\b|\.rs\b", re.IGNORECASE)),
+    ("go", re.compile(r"\b(?:golang|go\s+test|go\.mod)\b|\.go\b", re.IGNORECASE)),
+    ("java", re.compile(r"\b(?:javac|maven|gradle|junit)\b|\.java\b", re.IGNORECASE)),
+    ("python", re.compile(r"\b(?:python|python3|pytest|unittest|pip|def\s+task_func)\b|\.py\b", re.IGNORECASE)),
+    ("javascript", re.compile(r"\b(?:javascript|typescript|nodejs|npm\s+test|jest|vitest|package\.json)\b|\.(?:js|mjs|cjs|ts|tsx)\b", re.IGNORECASE)),
+)
+NEGATIVE_LIFT_SUPPRESS_MIN_USES = 6
+NEGATIVE_LIFT_SUPPRESS_THRESHOLD = -0.15
+
+
+def _has_cross_language_mismatch(query_text: str, entry_text: str) -> bool:
+    q_langs = {lang for lang, pat in _LANG_SIGNAL_PATTERNS if pat.search(query_text)}
+    if not q_langs or len(q_langs) > 2:
+        return False
+    e_langs = {lang for lang, pat in _LANG_SIGNAL_PATTERNS if pat.search(entry_text)}
+    if not e_langs or len(e_langs) > 2:
+        return False
+    return q_langs.isdisjoint(e_langs)
+
+
 def _entry_omega(entry: Mapping[str, Any]) -> float:
     weight = float(entry.get("weight", 1.0))
     uses = int(entry.get("uses", 0))
@@ -1441,6 +1464,13 @@ class LatticeKbSidecarEngine:
                 if exclude_tasks and any(t in exclude_tasks for t in entry["taskIds"]):
                     continue
                 if exclude_groups and any(g in exclude_groups for g in entry["sourceGroups"]):
+                    continue
+                if (
+                    int(entry.get("uses", 0)) >= NEGATIVE_LIFT_SUPPRESS_MIN_USES
+                    and float(entry.get("observedLift", 0.0)) <= NEGATIVE_LIFT_SUPPRESS_THRESHOLD
+                ):
+                    continue
+                if _has_cross_language_mismatch(query_text, str(entry.get("text") or "")):
                     continue
                 eligible_indices.append(idx)
                 eligible_entries.append(entry)

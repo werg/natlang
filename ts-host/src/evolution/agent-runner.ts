@@ -1317,6 +1317,9 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       /\b(?:pytest|unittest|python3?|node|npm\s+test|pnpm\s+test|yarn\s+test|jest|vitest|ctest|cmake|make|g\+\+|clang\+\+|gcc|cargo\s+test|cargo\s+run|go\s+test|go\s+run|ruby|java|sqlite3)\b|(?:^|\s)\.\/[^\s]+/i;
     const SYNTAX_ONLY_CHECK_RE =
       /\b(?:py_compile|ast\.parse|node\s+--check|bash\s+-n|sh\s+-n|tsc\s+--noEmit|flake8|ruff|mypy)\b/i;
+    // Read-only version/import probes never prove edited code behaves correctly and must not disarm the guard.
+    const NON_BEHAVIORAL_PROBE_RE =
+      /(?:^|\s)(?:python3?|node|ruby|java|g\+\+|clang\+\+|gcc|cmake|cargo|go|sqlite3)\s+(?:--version|-V|-v|--help|-h)\b|(?:^|\s)python3?\s+-c\s+["']\s*(?:import|from)\s+[\w.,\s*]+(?:;\s*(?:import|from)\s+[\w.,\s*]+)*\s*["']\s*$|(?:^|\s)node\s+-e\s+["']\s*(?:require\([^)]+\)|import\s+[^;]+)\s*;?\s*["']\s*$/i;
     const markWorkspaceCodeEdited = (relPath?: string): void => {
       const clean = relPath ? normalizeWorkspaceRelPath(relPath, env.workspaceRoot) || relPath : '';
       if (!clean || CODE_VERIFY_REQUIRED_EXT_RE.test(clean)) {
@@ -2134,7 +2137,8 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
           if (
             res.exitCode === 0 &&
             BEHAVIORAL_VERIFY_CMD_RE.test(trimmedCmd) &&
-            !SYNTAX_ONLY_CHECK_RE.test(trimmedCmd)
+            !SYNTAX_ONLY_CHECK_RE.test(trimmedCmd) &&
+            !NON_BEHAVIORAL_PROBE_RE.test(trimmedCmd)
           ) {
             markBehavioralVerificationRun();
           }

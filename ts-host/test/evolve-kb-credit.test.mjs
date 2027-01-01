@@ -961,3 +961,81 @@ test('isTaskDiaryNoise rejects ContractNLI/multi-constraint episode summaries wh
     false,
   );
 });
+
+test('checkKbLessonHygiene rejects anti-verification shortcuts and single-document FinQA page overfit lessons', async () => {
+  const { checkKbLessonHygiene } = await import('../dist/memory/project-kb.js');
+  assert.equal(
+    checkKbLessonHygiene(
+      'When the task asks to create a Python file, immediately write the file with the required function and return the result. Avoid running ls or other commands repeatedly.',
+    ).ok,
+    false,
+  );
+  assert.equal(
+    checkKbLessonHygiene(
+      'SEC Financial Table Analytics (FinQA DVN/2014/page_88.pdf-3): compute ratio from table.',
+    ).ok,
+    false,
+  );
+  assert.equal(
+    checkKbLessonHygiene(
+      'Before finishing a C++ CMake exercise, build with cmake --build build and run ctest --test-dir build --output-on-failure.',
+    ).ok,
+    true,
+  );
+});
+
+test('retrieveFromProjectKbEntries blocks cross-language leakage and suppresses sustained negative-lift lessons', async () => {
+  const { hasCrossLanguageMismatch } = await import('../dist/memory/project-kb.js');
+  assert.equal(
+    hasCrossLanguageMismatch(
+      'Fix C++ CMake project robot_name.cpp and run ctest',
+      'Ruby begin rescue ensure exception handling: call rubyEnsureDemo(logPath)',
+    ),
+    true,
+  );
+  assert.equal(
+    hasCrossLanguageMismatch(
+      'Fix C++ CMake project robot_name.cpp and run ctest',
+      'Always inspect CMakeLists.txt and compile with g++ or cmake --build before finishing.',
+    ),
+    false,
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'natlang-kb-lang-neg-'));
+  try {
+    const kb = openProjectKb(dir);
+    const rubyBad = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'domain:software-engineering',
+      kind: 'success',
+      text: 'Ruby begin rescue ensure exception handling: call rubyEnsureDemo(logPath) for file handling.',
+    });
+    const cppGood = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'domain:software-engineering',
+      kind: 'repair',
+      text: 'For C++ CMake tasks, compile and run ctest --output-on-failure before returning.',
+    });
+    const negCpp = kb.curate({
+      action: 'ADD_NEW',
+      scope: 'domain:software-engineering',
+      kind: 'repair',
+      text: 'For C++ CMake tasks, use stale broken flag -DOLD_BROKEN=1.',
+    });
+    for (let i = 0; i < 6; i++) {
+      kb.recordOutcome(negCpp.recordId, -0.35);
+    }
+
+    const hits = kb.retrieve({
+      query: 'Fix C++ CMake project robot_name.cpp with exception handling and file handling',
+      domain: 'software-engineering',
+      topK: 5,
+    });
+    const hitIds = hits.map((h) => h.recordId);
+    assert.equal(hitIds.includes(rubyBad.recordId), false, 'Ruby lesson must never leak into C++ query');
+    assert.equal(hitIds.includes(negCpp.recordId), false, 'Sustained negative-lift lesson must be suppressed');
+    assert.equal(hitIds.includes(cppGood.recordId), true, 'Relevant C++ lesson should be retrieved');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

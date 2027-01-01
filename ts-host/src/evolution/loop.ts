@@ -1134,10 +1134,11 @@ export async function runLivingEvolutionStep(options: {
         initialRun.traceSummary ?? '',
       );
 
-    // Credit-assign Experience KB records actually injected into the initial attempt so
-    // `uses` and `observedLift` accumulate across unseen tasks (enabling liftBoost, graduation & pruning).
+    // Credit-assign Experience KB records actually injected into the initial attempt with symmetric
+    // pass/fail lift (+0.35 / -0.35) so noisy lessons cannot drift positive on low pass rates and
+    // genuinely harmful lessons accumulate negative lift and get suppressed from retrieval.
     if (elig.canLearn && !initialInfraFailure && initialRun.appliedKbIds?.length) {
-      const initialKbLift = initialCritical ? -1.0 : initialPassed ? 0.5 : -0.25;
+      const initialKbLift = initialCritical ? -1.0 : initialPassed ? 0.35 : -0.35;
       recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, initialRun.appliedKbIds, initialKbLift, {
         queryText: task.prompt.slice(0, 480),
         heldExcluded: !elig.canLearn,

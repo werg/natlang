@@ -929,8 +929,57 @@ export function checkKbLessonHygiene(text: string): { ok: true } | { ok: false; 
   ) {
     return { ok: false, reason: 'references single-task puzzle helper or scratch probe file' };
   }
+  if (
+    /\bimmediately\s+write\b[\s\S]{0,90}\band\s+return\b/i.test(trimmed) ||
+    /\b(?:skip|avoid)\s+(?:running\s+)?(?:tests?|verification|checks?|testing)\b/i.test(trimmed) ||
+    /\bavoid\s+running\s+ls\s+or\s+other\s+commands\b/i.test(trimmed)
+  ) {
+    return { ok: false, reason: 'contains anti-verification shortcut advising the model to skip checks' };
+  }
+  if (
+    /\bFinQA\s+[A-Z0-9_-]+\/\d{4}\/page_\d+/i.test(trimmed) ||
+    /\b[A-Z]{2,6}\/\d{4}\/page_\d+\.pdf\b/i.test(trimmed)
+  ) {
+    return { ok: false, reason: 'contains single-document FinQA/SEC page reference overfit to one task' };
+  }
   return { ok: true };
 }
+
+const LANG_SIGNAL_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  ['ruby', /\b(?:ruby|rspec|gemfile|rubyEnsureDemo|rubySafeWriter)\b|\.rb\b/i],
+  ['cpp', /\b(?:c\+\+|cmake|ctest|g\+\+|clang\+\+|catch2|robot_name\.cpp)\b|\.(?:cpp|cc|cxx|hpp)\b/i],
+  ['rust', /\b(?:rust|rustc|cargo)\b|\.rs\b/i],
+  ['go', /\b(?:golang|go\s+test|go\.mod)\b|\.go\b/i],
+  ['java', /\b(?:javac|maven|gradle|junit)\b|\.java\b/i],
+  ['python', /\b(?:python|python3|pytest|unittest|pip|def\s+task_func)\b|\.py\b/i],
+  ['javascript', /\b(?:javascript|typescript|nodejs|npm\s+test|jest|vitest|package\.json)\b|\.(?:js|mjs|cjs|ts|tsx)\b/i],
+];
+
+function detectExplicitLanguages(text: string): Set<string> {
+  const langs = new Set<string>();
+  for (const [lang, re] of LANG_SIGNAL_PATTERNS) {
+    if (re.test(text)) langs.add(lang);
+  }
+  return langs;
+}
+
+/**
+ * Return true when both query and KB lesson explicitly signal distinct programming languages
+ * with zero overlap (e.g., a Ruby helper lesson retrieved on a C++ task).
+ */
+export function hasCrossLanguageMismatch(queryText: string, entryText: string): boolean {
+  const qLangs = detectExplicitLanguages(queryText);
+  if (qLangs.size === 0 || qLangs.size > 2) return false;
+  const eLangs = detectExplicitLanguages(entryText);
+  if (eLangs.size === 0 || eLangs.size > 2) return false;
+  for (const lang of eLangs) {
+    if (qLangs.has(lang)) return false;
+  }
+  return true;
+}
+
+export const NEGATIVE_LIFT_SUPPRESS_MIN_USES = 6;
+export const NEGATIVE_LIFT_SUPPRESS_THRESHOLD = -0.15;
 
 const STOP_WORDS = new Set([
   'a', 'an', 'as', 'at', 'be', 'by', 'do', 'go', 'he', 'if', 'in', 'is', 'it', 'me', 'my', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
@@ -1088,6 +1137,8 @@ export function retrieveFromProjectKbEntries(
     }
     if (excludeTasks.size && entry.taskIds.some((id) => excludeTasks.has(id))) continue;
     if (excludeGroups.size && entry.sourceGroups.some((g) => excludeGroups.has(g))) continue;
+    if (entry.uses >= NEGATIVE_LIFT_SUPPRESS_MIN_USES && entry.observedLift <= NEGATIVE_LIFT_SUPPRESS_THRESHOLD) continue;
+    if (hasCrossLanguageMismatch(options.query, entry.text)) continue;
     eligible.push(entry);
   }
 
