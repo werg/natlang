@@ -46,6 +46,7 @@ from lattice_memory import (
     LATTICE_V4_SCHEMA,
     DifferentiableLatticeMemory,
     LatticeConfig,
+    LatticeValueWalker,
     ResidualLatticeMerger,
     SharedSimplexRouter,
     SparseDeltaLattice,
@@ -60,7 +61,7 @@ from lattice_memory import (
 from lattice_memory.compression import SparseLevelData
 from lattice_memory.core import _quantize_int8_rows, dequantize_int4_rows, quantize_int4_rows
 
-SIDECAR_VERSION = "4.6.2"
+SIDECAR_VERSION = "4.7.0"
 LATTICE_STATE_SCHEMA = "natlang.lattice-kb-state/4.2"
 LATTICE_STATE_RELATIVE_PATH = Path(".natlang") / "kb" / "lattice_state.pt"
 STORE_JSON_RELATIVE_PATH = Path(".natlang") / "kb" / "store.json"
@@ -235,124 +236,13 @@ def _sparse_pushdown_merge(
     mem_b: DifferentiableLatticeMemory,
     *,
     router: SharedSimplexRouter,
+    walker: LatticeValueWalker | None = None,
 ) -> DifferentiableLatticeMemory:
-    """Exact analytical coarse-to-fine pushdown merge operating strictly on active sparse rows (<10 MB RAM)."""
-    alpha = float(mem_a.config.alpha)
-    scales = mem_a.level_scales().detach().float()
-    k = int(mem_a.config.simplex_dim)
-    v_dim = int(mem_a.config.value_dim)
-
-    push_a: tuple[torch.Tensor, torch.Tensor] | None = None
-    push_b: tuple[torch.Tensor, torch.Tensor] | None = None
-    merged_levels: list[SparseLevelData] = []
-
-    for lvl in range(mem_a.num_levels):
-        ma_tbl = mem_a.mass_table(lvl)
-        mb_tbl = mem_b.mass_table(lvl)
-        idx_a = torch.nonzero(ma_tbl > 1e-6, as_tuple=False).squeeze(-1)
-        idx_b = torch.nonzero(mb_tbl > 1e-6, as_tuple=False).squeeze(-1)
-
-        ma_sub, va_sub = _read_sparse_level_rows(mem_a, lvl, idx_a)
-        mb_sub, vb_sub = _read_sparse_level_rows(mem_b, lvl, idx_b)
-
-        if push_a is not None and idx_a.numel() > 0:
-            _, delta_add_a = _lookup_sorted_sparse(push_a[0], push_a[1], idx_a)
-            va_sub = va_sub + delta_add_a
-        if push_b is not None and idx_b.numel() > 0:
-            _, delta_add_b = _lookup_sorted_sparse(push_b[0], push_b[1], idx_b)
-            vb_sub = vb_sub + delta_add_b
-
-        if idx_a.numel() == 0 and idx_b.numel() == 0:
-            u_idx = torch.empty((0,), dtype=torch.int64)
-            mm_u = torch.empty((0,), dtype=torch.float32)
-            vm_u = torch.empty((0, v_dim), dtype=torch.float32)
-        elif idx_b.numel() == 0:
-            u_idx, mm_u, vm_u = idx_a, ma_sub, va_sub
-        elif idx_a.numel() == 0:
-            u_idx, mm_u, vm_u = idx_b, mb_sub, vb_sub
-        else:
-            u_idx = torch.unique(torch.cat((idx_a, idx_b), dim=0), sorted=True)
-            pos_a = torch.searchsorted(u_idx, idx_a)
-            pos_b = torch.searchsorted(u_idx, idx_b)
-            mm_u = torch.zeros(u_idx.numel(), dtype=torch.float32)
-            vm_u = torch.zeros((u_idx.numel(), v_dim), dtype=torch.float32)
-            mm_u.index_add_(0, pos_a, ma_sub)
-            mm_u.index_add_(0, pos_b, mb_sub)
-            vm_u.index_add_(0, pos_a, va_sub)
-            vm_u.index_add_(0, pos_b, vb_sub)
-
-        merged_levels.append(
-            SparseLevelData(
-                depth=int(mem_a.depths[lvl]),
-                table_size=int(mem_a.table_sizes[lvl]),
-                indices=u_idx.cpu(),
-                masses=mm_u.cpu(),
-                val_sums=vm_u.float().cpu(),
-                val_scales=None,
-            )
-        )
-
-        push_a = None
-        push_b = None
-        if lvl + 1 < mem_a.num_levels and u_idx.numel() > 0:
-            occ_m = mm_u / (mm_u + alpha)
-            eff_m = (occ_m / mm_u.clamp(min=1e-6)).unsqueeze(-1) * vm_u
-            p_scale = float(scales[lvl].item())
-            c_scale = max(float(scales[lvl + 1].item()), 1e-4)
-            d_parent = int(mem_a.depths[lvl])
-            d_child = int(mem_a.depths[lvl + 1])
-
-            def _compute_child_push(
-                src_mem: DifferentiableLatticeMemory,
-                src_idx: torch.Tensor,
-                src_m: torch.Tensor,
-                src_v: torch.Tensor,
-            ) -> tuple[torch.Tensor, torch.Tensor] | None:
-                if src_idx.numel() == 0:
-                    return None
-                c_idx = torch.nonzero(src_mem.mass_table(lvl + 1) > 1e-6, as_tuple=False).squeeze(-1)
-                if c_idx.numel() == 0:
-                    return None
-                pos_u = torch.searchsorted(u_idx, src_idx)
-                occ_s = src_m / (src_m + alpha)
-                eff_s = (occ_s / src_m.clamp(min=1e-6)).unsqueeze(-1) * src_v
-                delta_s = eff_s - eff_m[pos_u]
-
-                coords = combinatorial_unrank(c_idx, d_child, k, src_mem._binom)
-                if d_child == d_parent + 1:
-                    eye = torch.eye(k, dtype=torch.int64, device=coords.device)
-                    p_coords = (coords.unsqueeze(1) - eye.unsqueeze(0)).clamp(min=0)
-                    valid_edge = (coords > 0).float()
-                    p_slots = src_mem._level_indices(p_coords, lvl).clamp(0, src_mem.table_sizes[lvl] - 1)
-                    _, src_pm_raw = _lookup_sorted_sparse(src_idx, src_m, p_slots)
-                    src_pm = src_pm_raw * valid_edge
-                    has_pop = (src_pm.sum(dim=-1, keepdim=True) > 1e-6).float()
-                    w_pop = src_pm / src_pm.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-                    w_unif = coords.float() / float(d_child)
-                    p_w = has_pop * w_pop + (1.0 - has_pop) * w_unif
-                else:
-                    p_child = coords.float() / float(max(d_child, 1))
-                    p_verts, p_w = kuhn_barycentric_triangulate(p_child, d_parent)
-                    p_slots = src_mem._level_indices(p_verts, lvl)
-
-                _, g_delta = _lookup_sorted_sparse(src_idx, delta_s, p_slots)
-                shift = torch.einsum("ak,akm->am", p_w, g_delta) * p_scale
-                m_c = src_mem.mass_table(lvl + 1)[c_idx].detach().float()
-                occ_c = (m_c / (m_c + alpha)).clamp(min=0.50)
-                val_delta = shift / (occ_c.unsqueeze(-1) * c_scale)
-                return c_idx, m_c.unsqueeze(-1) * val_delta
-
-            push_a = _compute_child_push(mem_a, idx_a, ma_sub, va_sub)
-            push_b = _compute_child_push(mem_b, idx_b, mb_sub, vb_sub)
-
-    out = DifferentiableLatticeMemory(mem_a.config, router=router).to(device="cpu").eval()
-    out.level_logits.copy_(mem_a.level_logits)
-    sp = SparseDeltaLattice(
-        config=mem_a.config,
-        levels=tuple(merged_levels),
-        schema=LATTICE_V4_SCHEMA,
-    )
-    _apply_sparse_rows_inplace(out, sp, scale=1.0)
+    """Delegate directly to core v4.5 sparse salience-preserving DAG pushdown ``merge_memories``."""
+    out = merge_memories(mem_a, mem_b, pushdown=True).to(device="cpu").eval()
+    out.router = router
+    if walker is not None:
+        out.walker = walker
     return out
 
 
@@ -853,7 +743,6 @@ class LatticeKbSidecarEngine:
             alpha=0.05,
             router_temp=0.5,
             router_num_layers=2,
-            state_conditioned_router=True,
             step_top_k=2,
             dtype="int4",
             seed=int(router_seed),
@@ -865,11 +754,14 @@ class LatticeKbSidecarEngine:
             embedding_api_key=embedding_api_key,
         )
 
-        # Canonical shared SharedSimplexRouter so all domain/arena lattices share exact
-        # algebraic coordinates for analytical dyadic pushdown & ResidualLatticeMerger.
+        # Canonical shared SharedSimplexRouter + LatticeValueWalker so all domain/arena lattices
+        # share exact algebraic coordinates & neural walker state for merging.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(router_seed))
             self.shared_router = SharedSimplexRouter(self.config).to(device="cpu").eval()
+            self.shared_walker = LatticeValueWalker(
+                self.config, router_hidden_dim=self.shared_router.hidden_dim
+            ).to(device="cpu").eval()
         self.router_fingerprint = self._compute_router_fingerprint(self.shared_router)
 
         with torch.random.fork_rng(devices=[]):
@@ -898,7 +790,13 @@ class LatticeKbSidecarEngine:
         return h.hexdigest()[:24]
 
     def _new_memory(self) -> DifferentiableLatticeMemory:
-        return DifferentiableLatticeMemory(self.config, router=self.shared_router).to(device="cpu").eval()
+        return (
+            DifferentiableLatticeMemory(
+                self.config, router=self.shared_router, walker=self.shared_walker
+            )
+            .to(device="cpu")
+            .eval()
+        )
 
     def _all_banks_snapshot(self) -> list[LatticeDomainBank]:
         with self._registry_lock:
@@ -1229,7 +1127,8 @@ class LatticeKbSidecarEngine:
             "simplex_dim": self.config.simplex_dim,
             "depths": list(self.config.dyadic_depths),
             "router_num_layers": self.config.router_num_layers,
-            "state_conditioned_router": self.config.state_conditioned_router,
+            "neural_walker": True,
+            "scratchpad_dim": self.config.resolved_scratchpad_dim,
             "consecutive_dag": self.config.is_consecutive,
             "pid": os.getpid(),
             "rss_mb": _rss_mb(),
@@ -1717,6 +1616,7 @@ class LatticeKbSidecarEngine:
                 )
                 src_mem = src_bank.mem.clone_detached()
                 src_mem.router = self.shared_router
+                src_mem.walker = self.shared_walker
                 src_entries = [dict(src_bank.entries[rid]) for rid in src_bank.record_order if rid in src_bank.entries]
                 source_snapshots.append((src_ns, src_mem, src_entries, _active_slots(src_mem)))
 
@@ -1735,6 +1635,7 @@ class LatticeKbSidecarEngine:
             with torch.no_grad():
                 acc_mem = target_bank.mem.clone_detached()
                 acc_mem.router = self.shared_router
+                acc_mem.walker = self.shared_walker
                 acc_slots_before = _active_slots(acc_mem)
                 acc_slots = acc_slots_before
                 pushed_levels = max(0, acc_mem.num_levels - 1) if merge_mode != "mass_weighted" else 0
@@ -1754,6 +1655,7 @@ class LatticeKbSidecarEngine:
                     elif acc_slots == 0:
                         acc_mem = src_mem.clone_detached()
                         acc_mem.router = self.shared_router
+                        acc_mem.walker = self.shared_walker
                         acc_slots = src_slots
                         per_merge_diags.append(
                             {
@@ -1772,8 +1674,11 @@ class LatticeKbSidecarEngine:
                         elif merge_mode == "mass_weighted":
                             acc_mem = merge_mass_weighted(acc_mem, src_mem)
                         else:
-                            acc_mem = _sparse_pushdown_merge(acc_mem, src_mem, router=self.shared_router)
+                            acc_mem = _sparse_pushdown_merge(
+                                acc_mem, src_mem, router=self.shared_router, walker=self.shared_walker
+                            )
                         acc_mem.router = self.shared_router
+                        acc_mem.walker = self.shared_walker
                         acc_slots = _active_slots(acc_mem)
                         per_merge_diags.append(
                             {
@@ -2230,7 +2135,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--simplex-dim", type=int, default=16)
     p.add_argument("--depths", default="2,3,4,5,6,7", help="Comma-separated consecutive +1 DAG depths (default 2,3,4,5,6,7)")
     p.add_argument("--router-num-layers", type=int, default=2, help="Residual MLP blocks in SharedSimplexRouter (default 2)")
-    p.add_argument("--state-conditioned-router", action=argparse.BooleanOptionalAction, default=True, help="Condition SharedSimplexRouter on cumulative walk state (default: on)")
+    p.add_argument("--scratchpad-dim", type=int, default=0, help="LatticeValueWalker scratchpad width (0 -> auto min(value_dim, 256))")
+    p.add_argument("--nav-logit-bound", type=float, default=3.0, help="Closed-loop scratchpad-to-router logit bound (default 3.0)")
     p.add_argument("--step-top-k", type=int, default=2, help="Fuzzy +1 step top-k components per layer (default 2)")
     p.add_argument("--dtype", default="int4", choices=("float32", "bfloat16", "float16", "int8", "int4"))
     p.add_argument("--embedding-url", default=os.environ.get("NATLANG_EMBEDDING_URL") or None)
@@ -2257,7 +2163,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         alpha=0.05,
         router_temp=0.5,
         router_num_layers=args.router_num_layers,
-        state_conditioned_router=bool(args.state_conditioned_router),
+        scratchpad_dim=args.scratchpad_dim,
+        nav_logit_bound=args.nav_logit_bound,
         step_top_k=args.step_top_k,
         dtype=args.dtype,
         seed=DEFAULT_ROUTER_SEED,

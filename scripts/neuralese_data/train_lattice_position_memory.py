@@ -475,7 +475,8 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
                 "num_queries": int(args.num_queries),
                 "router_hidden_dim": int(args.router_hidden_dim),
                 "router_num_layers": int(args.router_num_layers),
-                "state_conditioned_router": bool(args.state_conditioned_router),
+                "scratchpad_dim": int(args.scratchpad_dim),
+                "nav_logit_bound": float(args.nav_logit_bound),
                 "dtype": str(args.lattice_dtype),
                 "offload_min_depth": args.offload_min_depth,
                 "mmap_dir": str(args.mmap_dir) if args.mmap_dir else None,
@@ -607,7 +608,8 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
         dyadic_depths=depths,
         router_hidden_dim=int(args.router_hidden_dim),
         router_num_layers=int(args.router_num_layers),
-        state_conditioned_router=bool(args.state_conditioned_router),
+        scratchpad_dim=int(args.scratchpad_dim),
+        nav_logit_bound=float(args.nav_logit_bound),
         step_top_k=int(args.step_top_k),
         num_queries=int(args.num_queries),
         dtype=str(args.lattice_dtype),
@@ -665,8 +667,12 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
         stride=int(args.stride),
     )
 
-    # Joint optimizer over ALL 4 channels + state-conditioned SharedSimplexRouter + Q-way MultiQueryLatticeProjector.
-    router_params: list[nn.Parameter] = [*lkb.router.parameters(), lkb.bank.level_logits]
+    # Joint optimizer over ALL 4 channels + closed-loop SharedSimplexRouter + LatticeValueWalker + Q-way MultiQueryLatticeProjector.
+    router_params: list[nn.Parameter] = [
+        *lkb.router.parameters(),
+        *lkb.walker.parameters(),
+        lkb.bank.level_logits,
+    ]
     if lkb.query_projector is not None:
         router_params.extend(lkb.query_projector.parameters())
     reader_channel_params: list[nn.Parameter] = [
@@ -962,7 +968,9 @@ def train_lattice_position_memory(args: argparse.Namespace) -> dict[str, Any]:
             regen_tmp_mmap = Path(regen_lcfg.mmap_dir) / f"_regen_cycle_{cycle}"
             shutil.rmtree(regen_tmp_mmap, ignore_errors=True)
             regen_lcfg.mmap_dir = str(regen_tmp_mmap)
-        regen_bank = DifferentiableLatticeMemory(regen_lcfg.to_core_config(), router=lkb.router).to(device)
+        regen_bank = DifferentiableLatticeMemory(
+            regen_lcfg.to_core_config(), router=lkb.router, walker=lkb.walker
+        ).to(device)
         with torch.no_grad():
             regen_bank.level_logits.copy_(lkb.bank.level_logits)
         regen_lkb = LatticePositionKB(
@@ -1171,7 +1179,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--num-queries", type=int, default=4, help="Q-way MultiQueryLatticeProjector queries (default: 4)")
     ap.add_argument("--router-hidden-dim", type=int, default=1024)
     ap.add_argument("--router-num-layers", type=int, default=2)
-    ap.add_argument("--state-conditioned-router", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--scratchpad-dim", type=int, default=0, help="LatticeValueWalker scratchpad width (0 -> auto min(value_dim, 256))")
+    ap.add_argument("--nav-logit-bound", type=float, default=3.0, help="Closed-loop scratchpad-to-router logit bound (default: 3.0)")
     ap.add_argument("--lattice-dtype", choices=("float32", "bfloat16", "float16", "int8", "int4"), default="int4")
     ap.add_argument("--offload-min-depth", type=int, default=None)
     ap.add_argument("--mmap-dir", type=Path, default=None)

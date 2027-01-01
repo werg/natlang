@@ -811,7 +811,7 @@ def test_weights_only_true_audit_and_pinned_v4_commit() -> None:
             assert "weights_only" in kw, f"torch.load missing weights_only=True in {rel_path}:{call.lineno}"
             assert isinstance(kw["weights_only"], ast.Constant) and kw["weights_only"].value is True
 
-    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@a7dc78d47648de9ff6769a1b3c32ac5eaf07850c"
+    pinned = "lattice-memory @ git+https://github.com/werg/lattice-memory.git@c6e332db804c000b85aeb4b1a755ce9b3bc0235d"
     for rel in (
         "pyproject.toml",
         "training/neuralese/docker/requirements.txt",
@@ -1370,7 +1370,6 @@ def test_v44_multi_query_state_conditioned_router_two_pass_and_sparse_rms(tmp_pa
         step_top_k=3,
         router_hidden_dim=512,
         router_num_layers=2,
-        state_conditioned_router=True,
         dyadic_depths=depths,
         dtype="int4",
         offload_min_depth=4,
@@ -1378,8 +1377,9 @@ def test_v44_multi_query_state_conditioned_router_two_pass_and_sparse_rms(tmp_pa
     )
     lkb = LatticePositionKB(cfg, scopes=("v44",))
     assert isinstance(lkb.query_projector, MultiQueryLatticeProjector)
-    assert lkb.router.state_conditioned is True
     assert lkb.router.pos_to_step is not None
+    assert lkb.router.nav_to_step is not None
+    assert lkb.walker.erase_proj is not None
     assert len(lkb.router.res_blocks) == 1
 
     # 1. 2-pass streaming corpus build (`write_two_pass`) over chunked batches (including mmap levels!).
@@ -1393,7 +1393,7 @@ def test_v44_multi_query_state_conditioned_router_two_pass_and_sparse_rms(tmp_pa
     assert float(F.cosine_similarity(ro_single.values.float(), all_v[:16], dim=-1).mean().item()) >= 0.88
 
     tel = lkb.telemetry()
-    assert tel["state_conditioned_router"] is True
+    assert tel["neural_walker"] is True
     assert tel["router_num_layers"] == 2
     assert tel["num_queries"] == 4
     assert tel["multi_query_active"] is True
@@ -1449,7 +1449,6 @@ def test_v44_multi_query_state_conditioned_router_two_pass_and_sparse_rms(tmp_pa
         dyadic_depths=(2, 3, 4, 5),
         router_hidden_dim=256,
         router_num_layers=2,
-        state_conditioned_router=True,
         step_top_k=3,
         num_queries=4,
         dtype="float32",
@@ -1543,7 +1542,6 @@ def test_v44_rank32_ffn_lora_and_q4_multi_query_runtime_end_to_end(tmp_path: Pat
         dyadic_depths=(2, 3, 4),
         router_hidden_dim=256,
         router_num_layers=2,
-        state_conditioned_router=True,
         num_queries=4,
         dtype="float32",
     )

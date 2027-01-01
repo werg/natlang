@@ -80,7 +80,8 @@ export type LatticeKbHealthResult = {
   keyDim?: number;
   simplexDim?: number;
   depths?: number[];
-  stateConditionedRouter?: boolean;
+  neuralWalker?: boolean;
+  scratchpadDim?: number;
   pid: number;
   rssMb: number;
   loadedBanks: number;
@@ -435,9 +436,8 @@ export class LatticeKbSidecarClient {
       ...(typeof raw.key_dim === 'number' ? { keyDim: raw.key_dim } : {}),
       ...(typeof raw.simplex_dim === 'number' ? { simplexDim: raw.simplex_dim } : {}),
       ...(Array.isArray(raw.depths) ? { depths: raw.depths.map((d) => asNum(d)) } : {}),
-      ...(typeof raw.state_conditioned_router === 'boolean'
-        ? { stateConditionedRouter: raw.state_conditioned_router }
-        : {}),
+      ...(typeof raw.neural_walker === 'boolean' ? { neuralWalker: raw.neural_walker } : {}),
+      ...(typeof raw.scratchpad_dim === 'number' ? { scratchpadDim: raw.scratchpad_dim } : {}),
       pid: asNum(raw.pid),
       rssMb: asNum(raw.rss_mb),
       loadedBanks: asNum(raw.loaded_banks),

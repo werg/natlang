@@ -55,6 +55,7 @@ from lattice_memory.core import (
     LatticeConfig as CoreLatticeConfig,
     LatticeMemoryState,
     LatticeReadout as CoreLatticeReadout,
+    LatticeValueWalker,
     LayeredLatticeBank,
     MultiOrderLatticeBank,
     MultiQueryLatticeProjector,
@@ -65,6 +66,7 @@ from lattice_memory.core import (
     combinatorial_unrank,
     dequantize_int4_rows,
     kuhn_barycentric_triangulate,
+    kuhn_rank_and_weights_level,
     level_cardinality,
     promote_delta_into,
     quantize_int4_rows,
@@ -72,6 +74,7 @@ from lattice_memory.core import (
 from lattice_memory.merger import (
     MergeDiagnostics,
     ResidualLatticeMerger,
+    calibrate_merged_lattice,
     merge_many,
     merge_mass_weighted,
     merge_memories,
@@ -197,7 +200,7 @@ def _write_chunked(
 
 @dataclass
 class LatticeKBConfig:
-    """NatLang serving configuration over ``lattice_memory.LatticeConfig`` (v4.4)."""
+    """NatLang serving configuration over ``lattice_memory.LatticeConfig`` (v4.5)."""
 
     key_dim: int = 128
     value_dim: int = 1024
@@ -208,9 +211,12 @@ class LatticeKBConfig:
     level_decays: tuple[float, ...] | None = None
     router_hidden_dim: int = 512
     router_num_layers: int = 2
-    state_conditioned_router: bool = True
     router_temp: float = 0.5
     step_top_k: int = 2
+    scratchpad_dim: int = 0  # 0 -> min(value_dim, 256)
+    walker_ffn_mult: float = 2.0
+    nav_logit_bound: float = 3.0
+    early_exit_threshold: float = 0.0
     num_queries: int = 1  # Q=1 default for backward compat; set Q=4 for multi-query Q*(L+P) retrieval
     dtype: str = "bfloat16"  # "float32" | "bfloat16" | "float16" | "int8" | "int4"
     offload_min_depth: int | None = None
@@ -227,9 +233,12 @@ class LatticeKBConfig:
         self.alpha = float(self.alpha)
         self.router_hidden_dim = int(self.router_hidden_dim)
         self.router_num_layers = max(1, int(self.router_num_layers))
-        self.state_conditioned_router = bool(self.state_conditioned_router)
         self.router_temp = float(self.router_temp)
         self.step_top_k = int(self.step_top_k)
+        self.scratchpad_dim = max(0, int(self.scratchpad_dim))
+        self.walker_ffn_mult = max(0.5, float(self.walker_ffn_mult))
+        self.nav_logit_bound = max(0.0, float(self.nav_logit_bound))
+        self.early_exit_threshold = max(0.0, float(self.early_exit_threshold))
         self.num_queries = max(1, int(self.num_queries))
         self.dtype = str(self.dtype)
         self.offload_min_depth = None if self.offload_min_depth is None else int(self.offload_min_depth)
@@ -238,6 +247,10 @@ class LatticeKBConfig:
         self.seed = int(self.seed)
         if self.level_decays is not None:
             self.level_decays = tuple(float(x) for x in self.level_decays)
+
+    @property
+    def resolved_scratchpad_dim(self) -> int:
+        return self.scratchpad_dim if self.scratchpad_dim > 0 else min(max(self.value_dim // 2, 32), 256)
 
     @classmethod
     def v44_multi_query(
@@ -250,14 +263,16 @@ class LatticeKBConfig:
         step_top_k: int = 3,
         router_hidden_dim: int = 1024,
         router_num_layers: int = 2,
-        state_conditioned_router: bool = True,
+        scratchpad_dim: int = 0,
+        walker_ffn_mult: float = 2.0,
+        nav_logit_bound: float = 3.0,
         dyadic_depths: tuple[int, ...] = DEFAULT_DEPTHS,
         dtype: str = "int4",
         offload_min_depth: int | None = None,
         mmap_dir: str | None = None,
         seed: int = 0,
     ) -> LatticeKBConfig:
-        """Recommended v4.4 10B-100B+ multi-query preset (256D keys, Q=4, P=16, step_top_k=3)."""
+        """Recommended 10B-100B+ multi-query preset (256D keys, Q=4, P=16, step_top_k=3, v4.5 neural walker)."""
         return cls(
             key_dim=key_dim,
             value_dim=value_dim,
@@ -266,7 +281,9 @@ class LatticeKBConfig:
             step_top_k=step_top_k,
             router_hidden_dim=router_hidden_dim,
             router_num_layers=router_num_layers,
-            state_conditioned_router=state_conditioned_router,
+            scratchpad_dim=scratchpad_dim,
+            walker_ffn_mult=walker_ffn_mult,
+            nav_logit_bound=nav_logit_bound,
             dyadic_depths=dyadic_depths,
             dtype=dtype,
             offload_min_depth=offload_min_depth,
@@ -296,9 +313,12 @@ class LatticeKBConfig:
             level_decays=self.level_decays,
             router_hidden_dim=self.router_hidden_dim,
             router_num_layers=self.router_num_layers,
-            state_conditioned_router=self.state_conditioned_router,
             router_temp=self.router_temp,
             step_top_k=self.step_top_k,
+            scratchpad_dim=self.scratchpad_dim,
+            walker_ffn_mult=self.walker_ffn_mult,
+            nav_logit_bound=self.nav_logit_bound,
+            early_exit_threshold=self.early_exit_threshold,
             dtype=self.dtype,
             offload_min_depth=self.offload_min_depth,
             mmap_dir=self.mmap_dir,
@@ -316,9 +336,12 @@ class LatticeKBConfig:
             "level_decays": None if self.level_decays is None else list(self.level_decays),
             "router_hidden_dim": self.router_hidden_dim,
             "router_num_layers": self.router_num_layers,
-            "state_conditioned_router": self.state_conditioned_router,
             "router_temp": self.router_temp,
             "step_top_k": self.step_top_k,
+            "scratchpad_dim": self.scratchpad_dim,
+            "walker_ffn_mult": self.walker_ffn_mult,
+            "nav_logit_bound": self.nav_logit_bound,
+            "early_exit_threshold": self.early_exit_threshold,
             "num_queries": self.num_queries,
             "dtype": self.dtype,
             "offload_min_depth": self.offload_min_depth,
@@ -361,6 +384,7 @@ class LatticeReadout:
     multi_query_slots: torch.Tensor | None = None  # (..., Q * (L + P), value_dim) when Q > 1
     multi_query_scores: torch.Tensor | None = None  # (..., Q * (L + P)) when Q > 1
     multi_query_keys: torch.Tensor | None = None  # (..., Q, key_dim) when Q > 1
+    scratchpad: torch.Tensor | None = None
     core_readout: CoreLatticeReadout | None = None
 
     @property
@@ -469,6 +493,7 @@ def _wrap_readout(core_ro: CoreLatticeReadout, min_hit_confidence: float) -> Lat
         level_confidences=lvl_confs,
         path_confidences=path_confs,
         router_paths=core_ro.router_paths,
+        scratchpad=core_ro.scratchpad,
         core_readout=core_ro,
     )
 
@@ -759,7 +784,7 @@ class SparseLatticeDelta:
         cfg = CoreLatticeConfig.from_dict(base_bank.config.to_dict())
         cfg.offload_min_depth = None
         cfg.mmap_dir = None
-        mem = DifferentiableLatticeMemory(cfg, router=base_bank.router).to(
+        mem = DifferentiableLatticeMemory(cfg, router=base_bank.router, walker=base_bank.walker).to(
             device=base_bank.level_logits.device
         )
         with torch.no_grad():
@@ -861,6 +886,10 @@ class LatticePositionKB(nn.Module):
         return self.bank.router
 
     @property
+    def walker(self) -> LatticeValueWalker:
+        return self.bank.walker
+
+    @property
     def device(self) -> torch.device:
         return self.bank.level_logits.device
 
@@ -882,6 +911,8 @@ class LatticePositionKB(nn.Module):
         h = hashlib.sha256()
         h.update(f"{LATTICE_SCHEMA_V4}:rev={self._revision}:n={self.num_records}:q={self.config.num_queries}".encode("utf-8"))
         h.update(self.router_fingerprint().encode("utf-8"))
+        for name, tensor in sorted(self.walker.state_dict().items()):
+            h.update(name.encode("utf-8") + _tensor_bytes(tensor.detach().cpu().float()))
         if self.query_projector is not None:
             for name, tensor in sorted(self.query_projector.state_dict().items()):
                 h.update(name.encode("utf-8") + _tensor_bytes(tensor.detach().cpu().float()))
@@ -907,7 +938,7 @@ class LatticePositionKB(nn.Module):
                 else uuid.uuid4().hex[:16]
             )
             cfg.mmap_dir = str(Path(cfg.mmap_dir) / "scoped" / tag)
-        sb = DifferentiableLatticeMemory(cfg, router=self.router).to(self.device)
+        sb = DifferentiableLatticeMemory(cfg, router=self.router, walker=self.walker).to(self.device)
         with torch.no_grad():
             sb.level_logits.copy_(self.bank.level_logits)
         return sb.eval()
@@ -1515,7 +1546,7 @@ class LatticePositionKB(nn.Module):
             query_projector=qp_copy,
         )
         for sc, sb in self._scope_banks.items():
-            sb_copy = DifferentiableLatticeMemory(out.bank.config, router=out.router).to(out.device)
+            sb_copy = DifferentiableLatticeMemory(out.bank.config, router=out.router, walker=out.walker).to(out.device)
             sb_copy.load_memory_state(sb.current_state())
             with torch.no_grad():
                 sb_copy.level_logits.copy_(sb.level_logits)
@@ -1575,6 +1606,7 @@ class LatticePositionKB(nn.Module):
                 "revision": int(self._revision),
                 "metadata": dict(self.metadata),
                 "router_state_dict": {k: v.detach().cpu() for k, v in self.router.state_dict().items()},
+                "walker_state_dict": {k: v.detach().cpu() for k, v in self.walker.state_dict().items()},
                 "level_logits": self.bank.level_logits.detach().cpu(),
                 "bank_sparse": bank_sp,
                 "scope_banks_sparse": scope_sp,
@@ -1607,7 +1639,9 @@ class LatticePositionKB(nn.Module):
             device=device,
         )
         if "router_state_dict" in payload and payload["router_state_dict"] is not None:
-            kb.router.load_state_dict(payload["router_state_dict"])
+            kb.router.load_state_dict(payload["router_state_dict"], strict=False)
+        if "walker_state_dict" in payload and payload["walker_state_dict"] is not None:
+            kb.walker.load_state_dict(payload["walker_state_dict"], strict=False)
         if (
             kb.query_projector is not None
             and "query_projector_state_dict" in payload
@@ -2221,6 +2255,7 @@ __all__ = [
     "LatticeMemoryState",
     "LatticePositionKB",
     "LatticeReadout",
+    "LatticeValueWalker",
     "LayeredLatticeBank",
     "LayeredLatticePositionKB",
     "MergeDiagnostics",
@@ -2237,6 +2272,7 @@ __all__ = [
     "apply_core_sparse_delta",
     "apply_sparse_delta",
     "build_binomial_table",
+    "calibrate_merged_lattice",
     "combinatorial_rank",
     "combinatorial_unrank",
     "compute_lattice_footprint",
@@ -2251,6 +2287,7 @@ __all__ = [
     "ingest_sqlite_kb",
     "is_lattice_stale_for_sqlite",
     "kuhn_barycentric_triangulate",
+    "kuhn_rank_and_weights_level",
     "kuhn_triangulate",
     "level_cardinality",
     "load_compressed_lattice",

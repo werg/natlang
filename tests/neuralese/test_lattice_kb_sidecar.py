@@ -51,12 +51,13 @@ def test_health_write_query_hygiene_and_telemetry(sidecar_url: str, tmp_path: Pa
     status, health = _http_json(f"{sidecar_url}/health")
     assert status == 200
     assert health["ok"] is True
-    assert health["version"] == "4.6.2"
+    assert health["version"] == "4.7.0"
     assert health["key_dim"] == 256
     assert health["simplex_dim"] == 16
     assert health["depths"] == [2, 3, 4, 5, 6, 7]
     assert health["router_num_layers"] == 2
-    assert health["state_conditioned_router"] is True
+    assert health["neural_walker"] is True
+    assert health["scratchpad_dim"] == 128
     assert health["consecutive_dag"] is True
     assert health["rss_mb"] < 2048.0
 
@@ -65,7 +66,7 @@ def test_health_write_query_hygiene_and_telemetry(sidecar_url: str, tmp_path: Pa
     assert cli_args.key_dim == 256
     assert cli_args.depths == "2,3,4,5,6,7"
     assert cli_args.router_num_layers == 2
-    assert cli_args.state_conditioned_router is True
+    assert cli_args.nav_logit_bound == 3.0
 
     dom = tmp_path / "domain-se"
     dom.mkdir()
@@ -634,14 +635,13 @@ def test_sparse_pushdown_merge_matches_core_merge_memories(dtype: str) -> None:
         alpha=0.05,
         router_hidden_dim=64,
         router_num_layers=2,
-        state_conditioned_router=True,
         step_top_k=2,
         dtype=dtype,
         seed=901,
     )
     router = SharedSimplexRouter(cfg).eval()
     mem_a = DifferentiableLatticeMemory(cfg, router=router).eval()
-    mem_b = DifferentiableLatticeMemory(cfg, router=router).eval()
+    mem_b = DifferentiableLatticeMemory(cfg, router=router, walker=mem_a.walker).eval()
 
     g = torch.Generator().manual_seed(902)
     ka = F.normalize(torch.randn(16, 32, generator=g), dim=-1)
@@ -652,7 +652,7 @@ def test_sparse_pushdown_merge_matches_core_merge_memories(dtype: str) -> None:
         mem_a.write(ka, va)
         mem_b.write(kb, vb)
         ref = merge_memories(mem_a, mem_b, pushdown=True)
-        sparse = sidecar._sparse_pushdown_merge(mem_a, mem_b, router=router)
+        sparse = sidecar._sparse_pushdown_merge(mem_a, mem_b, router=router, walker=mem_a.walker)
 
         queries = torch.cat([ka, kb], dim=0)
         ro_ref = ref.read(queries).values.float()
