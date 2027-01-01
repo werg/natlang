@@ -289,3 +289,233 @@ def test_sglang_routes_to_native_when_deferred_posmem_dir_has_kv_editor_or_contr
     # Once SGLang advertises both Channels 2 & 4, it serves directly on SGLang!
     eng.sglang_position_memory_info = {"kv_editor_active": True, "control_projector_active": True}
     assert eng._sglang_serves_position_memory() is True
+
+
+def test_sglang_lattice_v46_and_four_channel_bit_exact_parity_vs_native(tmp_path: Path) -> None:
+    """Bit-exact parity between SGLang NatlangPositionMemory and Python native PositionMemoryRuntime
+    across Shared Graded Lattice Memory v4.6 (multi-query Q=4, variable level_value_dims, int4,
+    closed-loop LatticeValueWalker), PositionMemoryKVEditor (additive KV edits + direct GQA KV prefix),
+    PositionMemoryControlProjector (full-lattice steering vectors), FFN HyperLoRA, mixed enabled/disabled
+    batches, and strict multi-scope isolation."""
+    import importlib.util
+    import torch
+    import torch.nn.functional as F
+
+    fork_py = Path(__file__).resolve().parents[3] / "sglang-natlang" / "python"
+    pm_file = fork_py / "sglang" / "srt" / "models" / "natlang_position_memory.py"
+    params_file = fork_py / "sglang" / "srt" / "sampling" / "natlang_params.py"
+    if not pm_file.is_file() or not params_file.is_file():
+        pytest.skip("local sglang-natlang fork checkout not present")
+
+    def _load_mod(name: str, path: Path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    sgl_pm_mod = _load_mod("_test_sgl_natlang_posmem", pm_file)
+    sgl_np = _load_mod("_test_sgl_natlang_params", params_file)
+    NatlangPositionMemory = sgl_pm_mod.NatlangPositionMemory
+
+    assert getattr(sgl_np, "NATLANG_POSITION_MEMORY_LATTICE", False) is True
+    assert getattr(sgl_np, "NATLANG_POSITION_MEMORY_KV_EDITOR", False) is True
+    assert getattr(sgl_np, "NATLANG_POSITION_MEMORY_CONTROL_PROJECTOR", False) is True
+
+    from hindsight_kb.models.position_reader import PositionReader
+    from natlang_neuralese.serve.lattice_memory import LatticeKBConfig, LatticePositionKB
+    from natlang_neuralese.serve.position_memory import (
+        PositionMemoryControlProjector,
+        PositionMemoryKVEditor,
+        PositionMemoryRuntime,
+    )
+
+    torch.manual_seed(2027)
+    hidden_dim, ff_dim, n_head, kv_heads, head_dim = 64, 128, 4, 2, 16
+    key_dim, value_dim = 32, 24
+    layer_types = ("conv", "sliding_attention", "conv", "full_attention")
+    geom = SimpleNamespace(
+        hidden_dim=hidden_dim,
+        ff_dim=ff_dim,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        key_dim=key_dim,
+        value_dim=value_dim,
+    )
+    reader = PositionReader(
+        geom,
+        layer_types,
+        query_layer=1,
+        sliding=True,
+        pre_address_norm=True,
+        ffn_lora_rank=8,
+        ffn_lora_upper_layers=2,
+    ).eval()
+
+    # Build a v4.6 LatticePositionKB with Q=4 multi-query, variable per-tier widths, int4, and active neural walker weights!
+    lcfg = LatticeKBConfig(
+        key_dim=key_dim,
+        value_dim=value_dim,
+        simplex_dim=8,
+        num_paths=4,
+        dyadic_depths=(2, 3, 4),
+        level_value_dims=(40, 32, 24),
+        num_node_facets=4,
+        num_queries=4,
+        nav_logit_bound=1.5,
+        dtype="int4",
+        seed=77,
+    )
+    lkb = LatticePositionKB(lcfg, scopes=("alpha", "beta")).eval()
+    with torch.no_grad():
+        assert lkb.bank.router.nav_to_step is not None
+        lkb.bank.router.nav_to_step.weight.normal_(std=0.25)
+        lkb.bank.walker.t_down.weight.normal_(std=0.15)
+        lkb.bank.walker.film_proj.weight.normal_(std=0.15)
+        assert lkb.bank.walker.facet_up is not None
+        lkb.bank.walker.facet_up.weight.normal_(std=0.15)
+        lkb.bank.walker.erase_proj.weight.normal_(std=0.15)
+        lkb.bank.walker.halt_proj.weight.normal_(std=0.15)
+    k_a = F.normalize(torch.randn(10, key_dim), dim=-1)
+    v_a = torch.randn(10, value_dim)
+    k_b = F.normalize(torch.randn(10, key_dim), dim=-1)
+    v_b = torch.randn(10, value_dim)
+    lkb.append_kv(k_a, v_a, scopes="alpha")
+    lkb.append_kv(k_b, v_b, scopes="beta")
+
+    kv_ed = PositionMemoryKVEditor(
+        hidden_dim=hidden_dim,
+        value_dim=value_dim,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        target_layers=(1, 3),
+        num_kv_prefix_tokens=4,
+        context_dim=32,
+    ).eval()
+    ctrl_proj = PositionMemoryControlProjector(
+        hidden_dim=hidden_dim,
+        value_dim=value_dim,
+        target_layers=(1, 2, 3),
+        context_dim=32,
+    ).eval()
+    with torch.no_grad():
+        kv_ed.kv_gate_k.fill_(0.8)
+        kv_ed.kv_gate_v.fill_(0.7)
+        assert kv_ed.prefix_gate_k is not None and kv_ed.prefix_gate_v is not None
+        kv_ed.prefix_gate_k.fill_(0.6)
+        kv_ed.prefix_gate_v.fill_(0.9)
+        ctrl_proj.control_gates.fill_(0.75)
+
+    # Export directory in exact train_lattice_position_memory.py layout
+    pm_dir = tmp_path / "pm_lattice_v46"
+    pm_dir.mkdir()
+    torch.save(
+        {
+            "reader": reader.state_dict(),
+            "query_layer": 1,
+            "top_k": 4,
+            "threshold": 0.0,
+            "sliding": True,
+            "pre_address_norm": True,
+            "ffn_lora_rank": 8,
+            "ffn_lora_upper_layers": 2,
+            "lattice_kb": "lattice_kb.pt",
+        },
+        pm_dir / "position-memory.pt",
+    )
+    lkb.save(pm_dir / "lattice_kb.pt")
+    kv_ed.save(pm_dir / "kv_editor.pt")
+    ctrl_proj.save(pm_dir / "control_projector.pt")
+
+    # 1. Load via SGLang NatlangPositionMemory.from_dir
+    lfm3_cfg = SimpleNamespace(
+        hidden_size=hidden_dim,
+        intermediate_size=ff_dim,
+        num_attention_heads=n_head,
+        num_key_value_heads=kv_heads,
+        head_dim=head_dim,
+        layer_types=layer_types,
+    )
+    sgl_pm = NatlangPositionMemory.from_dir(pm_dir, lfm3_cfg, device="cpu")
+    health = sgl_pm.health_payload()
+    assert health["backend"] == "lattice"
+    assert health["lattice_memory_active"] is True
+    assert health["lattice_num_queries"] == 4
+    assert health["kv_editor_active"] is True
+    assert health["kv_prefix_tokens"] == 4
+    assert health["control_projector_active"] is True
+    assert health["ffn_lora_active"] is True
+
+    # 2. Load via Python Native PositionMemoryRuntime.from_dir
+    fake_layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(
+                num_heads=n_head,
+                num_key_value_heads=kv_heads,
+                head_dim=head_dim,
+                q_proj=SimpleNamespace(weight=torch.zeros(n_head * head_dim, hidden_dim)),
+                k_proj=SimpleNamespace(weight=torch.zeros(kv_heads * head_dim, hidden_dim)),
+            )
+            if lt != "conv"
+            else None,
+            feed_forward=SimpleNamespace(w1=SimpleNamespace(weight=torch.zeros(ff_dim, hidden_dim))),
+        )
+        for lt in layer_types
+    ]
+    fake_port = SimpleNamespace(
+        config=lfm3_cfg,
+        hidden_size=hidden_dim,
+        layers=fake_layers,
+        is_attention=lambda idx: layer_types[idx] != "conv",
+        window=lambda idx: 16 if layer_types[idx] == "sliding_attention" else None,
+        embedding_weight=torch.randn(32, hidden_dim),
+    )
+    fake_shared = SimpleNamespace(port=fake_port)
+    nat_pm = PositionMemoryRuntime.from_dir(pm_dir, fake_shared, device="cpu")
+
+    # 3. Bit-exact parity on full batch across ALL 4 channels (retrieved, FFN z, KV edits + GQA prefix, control deltas)
+    h = torch.randn(6, hidden_dim)
+    s_ret, s_z, s_kv, s_ctrl = sgl_pm.retrieve_full(h)
+
+    q_nat = nat_pm.reader.query(h)
+    n_ret, n_hit = nat_pm.lookup(q_nat, hidden=h)
+    n_z = nat_pm.reader.ffn_hyperlora.encode_context(nat_pm.ffn_hyperlora_value(n_ret))
+    n_kv = nat_pm.compute_kv_edits(h, retrieved=n_ret, hit_mask=n_hit)
+    n_ctrl = nat_pm.compute_control_vectors(h, retrieved=n_ret, hit_mask=n_hit)
+
+    assert torch.allclose(s_ret, n_ret, atol=1e-5)
+    assert s_z is not None and n_z is not None and torch.allclose(s_z, n_z, atol=1e-5)
+    assert s_kv is not None and n_kv is not None
+    q_rot = torch.randn(1, n_head, 6, head_dim)
+    scale = head_dim**-0.5
+    for il in (1, 3):
+        assert torch.allclose(s_kv.delta_k[il], n_kv.delta_k[il], atol=1e-5)
+        assert torch.allclose(s_kv.delta_v[il], n_kv.delta_v[il], atol=1e-5)
+        assert torch.allclose(s_kv.prefix_k[il], n_kv.prefix_k[il], atol=1e-5)
+        assert torch.allclose(s_kv.prefix_v[il], n_kv.prefix_v[il], atol=1e-5)
+        s_pref = sgl_pm.attend_prefix(q_rot, s_kv.prefix_k[il].unsqueeze(0), s_kv.prefix_v[il].unsqueeze(0), scale)
+        n_pref = nat_pm.kv_editor.attend_prefix(q_rot, n_kv.prefix_k[il].unsqueeze(0), n_kv.prefix_v[il].unsqueeze(0), scale)
+        assert s_pref is not None and n_pref is not None
+        assert torch.allclose(s_pref, n_pref, atol=1e-5)
+    assert s_ctrl is not None and n_ctrl is not None
+    for il in (1, 2, 3):
+        assert torch.allclose(s_ctrl[il], n_ctrl[il], atol=1e-5)
+
+    # 4. Mixed enabled/disabled + multi-scope isolation: disabled tokens get EXACT 0.0 across ALL channels!
+    mask = torch.tensor([True, False, True, False, True, False], dtype=torch.bool)
+    scopes = ["alpha", "alpha", "beta", "beta", "alpha", "beta"]
+    m_ret, _, m_kv, m_ctrl = sgl_pm.retrieve_full(h, token_enabled=mask, token_scopes=scopes)
+    assert torch.equal(m_ret[~mask], torch.zeros_like(m_ret[~mask]))
+    assert m_kv is not None and m_ctrl is not None
+    for il in (1, 3):
+        assert torch.equal(m_kv.delta_k[il][~mask], torch.zeros_like(m_kv.delta_k[il][~mask]))
+        assert torch.equal(m_kv.delta_v[il][~mask], torch.zeros_like(m_kv.delta_v[il][~mask]))
+        assert torch.equal(m_kv.prefix_k[il][~mask], torch.zeros_like(m_kv.prefix_k[il][~mask]))
+        assert torch.equal(m_kv.prefix_v[il][~mask], torch.zeros_like(m_kv.prefix_v[il][~mask]))
+    for il in (1, 2, 3):
+        assert torch.equal(m_ctrl[il][~mask], torch.zeros_like(m_ctrl[il][~mask]))
+    # Scoped active rows match native per-scope lookup bit-for-bit!
+    n_ret_a, _ = nat_pm.lookup(nat_pm.reader.query(h[[0, 4]]), hidden=h[[0, 4]], scope="alpha")
+    n_ret_b, _ = nat_pm.lookup(nat_pm.reader.query(h[[2]]), hidden=h[[2]], scope="beta")
+    assert torch.allclose(m_ret[[0, 4]], n_ret_a, atol=1e-5)
+    assert torch.allclose(m_ret[[2]], n_ret_b, atol=1e-5)

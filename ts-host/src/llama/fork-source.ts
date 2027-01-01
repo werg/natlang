@@ -6,5 +6,5 @@
 export const LLAMA_FORK_SOURCE = Object.freeze({
   repository: 'werg/llama.cpp-neuralese',
   branch: 'neuralese',
-  commit: '9cbf65e47f78768df727c6068e226b7f5bf10194',
+  commit: 'aead839d92ea64fb0a72d6e14734e1d78fb8e228',
 });
