@@ -1,0 +1,50 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-lang-rust-go",
+  "version": "0.1.0",
+  "description": "First-principles Rust and Go implementation, ownership/borrow/trait diagnostics, concurrency/slice safety, and cargo/go test verification.",
+  "include": [
+    "SKILL.md",
+    "designRustPatch.nl",
+    "diagnoseBorrowAndTraitErrors.nl",
+    "designGoPatch.nl",
+    "debugGoConcurrencyAndSlices.nl"
+  ],
+  "dependencies": {
+    "polyglot-build-test": "0.1.0"
+  },
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "design-rust-patch",
+      "diagnose-rust-borrow-errors",
+      "design-go-patch",
+      "debug-go-concurrency"
+    ],
+    "matches": {
+      "files": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "go.mod",
+        "go.sum"
+      ],
+      "extensions": [
+        ".rs",
+        ".go"
+      ],
+      "tags": [
+        "rust",
+        "cargo",
+        "rustc",
+        "clippy",
+        "borrow-checker",
+        "go",
+        "golang",
+        "goroutine",
+        "go-test"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 11
+  }
+}

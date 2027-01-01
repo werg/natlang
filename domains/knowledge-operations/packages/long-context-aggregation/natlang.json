@@ -6,7 +6,11 @@
   "include": [
     "SKILL.md",
     "planLongContextAggregation.nl",
+    "designDeterministicMapReduceSchema.nl",
     "classifyRecordBatch.nl",
+    "reconcileChunkBoundaryAmbiguities.nl",
+    "verifyAggregateCountsAndRankings.nl",
+    "extractExactTimelineAndOrdering.nl",
     "synthesizeMultiHopChain.nl",
     "chunkRecords.ts",
     "chunkedMapReduce.ts",

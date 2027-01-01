@@ -5,7 +5,8 @@
   "description": "Arbitrage timing, inventory and power-grid balancing, crisis reserve buffering, ecological carrying-capacity management, and industrial compounding for guild markets, colony frontier, and ecological dominion arenas.",
   "include": [
     "SKILL.md",
-    "balanceEconomyDoctrine.nl"
+    "balanceEconomyDoctrine.nl",
+    "optimizeGrowthVsDefensePivot.nl"
   ],
   "domainPackage": {
     "domain": "game-arenas",

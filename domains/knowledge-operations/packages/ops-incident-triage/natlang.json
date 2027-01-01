@@ -6,7 +6,9 @@
   "include": [
     "SKILL.md",
     "triageIncident.nl",
+    "correlateTimelineAndRootCause.nl",
     "planIncidentMitigation.nl",
+    "verifyRollbackAndBlastRadius.nl",
     "triageIncidentHelpers.ts"
   ],
   "domainPackage": {

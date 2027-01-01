@@ -1,8 +1,19 @@
-# Financial Spreadsheet & CSV Reconciliation Playbook
+# Financial Tables, Spreadsheets & Accounting Reconciliation Playbook
 
-Compose the `.nl` thinking procedures (`interpretFinancialTable.nl`, `reconcileLedgerAndVariance.nl`, `auditFinancialReport.nl`) with exact arithmetic in `financeMath.ts` (`parseAccountingNumber`, `roundHalfUp`, `convertToBaseCurrency`, `computeMarginPct`, `computePercentageChange`, `weightedAverage`, `deduplicateByKey`):
+Compose the mounted `.nl` procedures (`interpretFinancialTable.nl`, `reconcileLedgerAndVariance.nl`, `auditFinancialReport.nl`, `resolveAccountingBasisAndPeriod.nl`, `verifyMultiTableCrossFoot.nl`) with exact arithmetic helpers in `financeMath.ts` (and Python `decimal.Decimal` / `fractions.Fraction`).
 
-1. **Interpret table structure & units before computing (`interpretFinancialTable.nl`):** Check for multi-row headers (unit banners + years), indented subtotal/total rows (never double-count totals into averages or sums), footnote scale qualifiers (`in thousands`, `in millions`), and parenthesized negatives `($1,250.50)` -> `-1250.5`.
-2. **Deduplicate, filter, and convert FX in exact order (`reconcileLedgerAndVariance.nl`):** Deduplicate by transaction ID and drop voided/excluded records first; convert native currencies to base currency before summing across regions; keep full precision during intermediate arithmetic and round only final reported values via `roundHalfUp`.
-3. **Never downgrade or drop stated units:** Preserve the exact scale requested by the prompt and table/narrative context (e.g. `million` vs `thousand`, percentage vs decimal ratio).
-4. **Cross-foot every output (`auditFinancialReport.nl`):** Verify department subtotals sum to the grand total, `net_income == revenue - cogs - opex`, `variance == actual - budget`, and zero-denominator guards hold before writing `report.json` or `answer.json`.
+## First-Principles Financial & Spreadsheet Craft
+
+1. **Decode Table Structure, Units & Signs Before Computing (`interpretFinancialTable.nl`, `resolveAccountingBasisAndPeriod.nl`):**
+   - Inspect multi-row headers, merged period labels (`Three Months Ended` vs `Year Ended`, `FY2024` vs `Q4 2024`), footnote markers (`(1)`, `*`), currency codes (`$`, `€`, `£`), and scale notes (`in thousands`, `in millions`, `except per share data`).
+   - Treat accounting parentheses `(1,234)` as **negative `-1234`** and dashes `-` / `—` as zero/not-applicable depending on column context; strip currency symbols, commas, and footnote superscripts cleanly via `financeMath`.
+   - Never mix unit scales (e.g., dividing millions by raw share count or adding thousands to units) without normalizing every operand to a single explicit base unit first!
+
+2. **Exact Accounting & Metric Formulas:**
+   - **Growth / Variance:** `YoY % = (current - prior) / abs(prior) * 100` (check sign when prior is negative — flag basis shift explicitly!).
+   - **Margins & Ratios:** `Gross Margin = (Revenue - COGS) / Revenue`; `Operating Margin = Operating Income / Revenue`; `Basis Points (bps) = percentage_points * 100` (`1% = 100 bps`).
+   - **Ledgers & FX Reconciliation:** Deduplicate exact duplicate postings, separate credits/refunds/reversals from gross revenue, apply period-matched FX rates with explicit base/quote direction (`USD/EUR` vs `EUR/USD` — verify direction by magnitude!), and check `sum(lines) == subtotal == total` (`verifyMultiTableCrossFoot.nl`).
+
+3. **Zero Rounding Drift:**
+   - Perform ALL intermediate calculations in exact `Decimal` or full float precision; round ONLY at the final presentation step according to the exact precision requested by the prompt.
+   - Cross-foot every horizontal and vertical subtotal (`auditFinancialReport.nl`) before writing the final report or answer file.

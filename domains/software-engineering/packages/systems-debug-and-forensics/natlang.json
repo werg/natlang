@@ -1,0 +1,63 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-systems-debug-and-forensics",
+  "version": "0.1.0",
+  "description": "First-principles Linux systems debugging, async/concurrency cancellation & deadlock diagnosis, binary/encoding forensics, and broken toolchain/environment repair.",
+  "include": [
+    "SKILL.md",
+    "diagnoseAsyncAndConcurrencyBug.nl",
+    "debugBinaryAndEncodingFormat.nl",
+    "diagnoseProcessAndFilesystemState.nl",
+    "repairBrokenToolchainOrEnv.nl"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "diagnose-async-concurrency",
+      "debug-binary-encoding",
+      "diagnose-process-filesystem",
+      "repair-toolchain-env"
+    ],
+    "matches": {
+      "files": [
+        "Makefile",
+        "Dockerfile",
+        "docker-compose.yml",
+        "requirements.txt",
+        "pyproject.toml"
+      ],
+      "extensions": [
+        ".sh",
+        ".py",
+        ".c",
+        ".cpp",
+        ".bin",
+        ".dat",
+        ".log",
+        ".conf",
+        ".service",
+        ".png",
+        ".jpg",
+        ".wav",
+        ".pcap"
+      ],
+      "tags": [
+        "systems",
+        "linux",
+        "terminal",
+        "async",
+        "concurrency",
+        "deadlock",
+        "process",
+        "filesystem",
+        "binary",
+        "forensics",
+        "encoding",
+        "toolchain",
+        "debugging"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 11
+  }
+}

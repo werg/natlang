@@ -6,7 +6,9 @@
   "include": [
     "SKILL.md",
     "checkTypeScript.nl",
-    "planTypeScriptFix.nl"
+    "planTypeScriptFix.nl",
+    "designJsTsModuleContract.nl",
+    "debugNodeRuntimeAndAsync.nl"
   ],
   "domainPackage": {
     "domain": "software-engineering",

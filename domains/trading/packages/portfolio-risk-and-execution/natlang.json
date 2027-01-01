@@ -6,6 +6,7 @@
   "include": [
     "SKILL.md",
     "sizeAndRouteExecution.nl",
+    "evaluateCorrelationAndDrawdownBudget.nl",
     "riskMath.ts"
   ],
   "domainPackage": {

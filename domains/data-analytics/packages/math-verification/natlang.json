@@ -6,6 +6,8 @@
   "include": [
     "SKILL.md",
     "planQuantitativeDerivation.nl",
+    "designIndependentCrossCheck.nl",
+    "auditUnitsBoundsAndSymmetry.nl",
     "verifyAnswer.nl",
     "verifyAnswerHelpers.ts",
     "verifyScript.ts"

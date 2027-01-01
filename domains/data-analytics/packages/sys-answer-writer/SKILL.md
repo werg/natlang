@@ -1,7 +1,8 @@
-# Data Analytics Answer & Report Writer Playbook
+# Analytical Answer & Report Writer Playbook
 
-Use `writeAnswer.nl` (and its `write.nl` / `verify.nl` stages) alongside `answerWriterHelpers.ts` (`isValidAnswerContent`, path validation):
+Compose `writeAnswer.nl` and `validateDeliverableContract.nl` with `answerWriterHelpers` before finalizing any deliverable file (`answer.txt`, `answer.json`, `answer.sql`, `report.json`, `summary.csv`).
 
-1. **Validate path and content before writing:** Ensure the target path is workspace-relative and single-line, and scalar answer strings contain no stray embedded newlines or markdown fences.
-2. **Match the exact deliverable contract:** Write clean JSON for `report.json`/`answer.json`, single-statement SQL for `query.sql`, or exact plain value for `answer.txt`.
-3. **Verify on disk once:** Confirm the written file parses cleanly and matches the verified result without entering redundant read-back loops.
+## First-Principles Output Contract Hygiene
+1. **Exact Path & File Format:** Match the exact relative path, filename, extension, JSON keys/types, CSV header/delimiter, or plain-text single-value format requested in the prompt.
+2. **No Extra Noise:** Never wrap raw answers in markdown code fences (` ```sql ` / ` ```json `) or explanatory prose when the verifier parses the file directly as SQL, JSON, CSV, or a single number/string.
+3. **Read-Back Verification:** After writing the deliverable, read the file back and validate syntax (`JSON.parse`, CSV row count, or read-only SQLite execution for `.sql`) and confirm zero stray scratch files remain in the workspace.

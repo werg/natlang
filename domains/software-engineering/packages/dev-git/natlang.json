@@ -5,7 +5,8 @@
   "description": "Git repository inspection, history rewriting, branching, merging, submodules, and patch hygiene.",
   "include": [
     "SKILL.md",
-    "planGitOperation.nl"
+    "planGitOperation.nl",
+    "recoverGitStateAndHistory.nl"
   ],
   "domainPackage": {
     "domain": "software-engineering",

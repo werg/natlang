@@ -6,6 +6,7 @@
   "include": [
     "SKILL.md",
     "planInvoiceReconciliation.nl",
+    "reconcileThreeWayMatch.nl",
     "invoiceMath.ts"
   ],
   "domainPackage": {

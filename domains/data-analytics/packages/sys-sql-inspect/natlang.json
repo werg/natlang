@@ -8,8 +8,8 @@
     "sqlInspectHelpers.ts",
     "runReadOnlyQuery.ts",
     "inspectSchema.nl",
-    "inspectSchema/inspect.nl",
-    "inspectSchema/verify.nl"
+    "inspectSchema",
+    "mapNaturalLanguageToSchemaValues.nl"
   ],
   "domainPackage": {
     "domain": "data-analytics",

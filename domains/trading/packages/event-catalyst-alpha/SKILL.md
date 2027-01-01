@@ -1,5 +1,11 @@
-# Event-Driven Catalyst Alpha Playbook
+# Event-Driven & Catalyst Alpha Playbook
 
-- **Verify primary disclosure first:** Prioritize SEC 8-K, 10-Q/10-K, official earnings guidance, and central-bank/CPI prints over unconfirmed chatter. Discount or fade rumors unless corroborated by abnormal volume and official filings.
-- **Check priced-in move:** Compare the already-realized 1-bar return and volume z-score against the magnitude of the fundamental surprise. Avoid chasing exhausted 3-sigma gaps; prefer slower-moving sector peers or post-consolidation drift entries.
-- **Match horizon to drift decay:** Microstructure surprises settle in 15m–4h; earnings guidance revisions and macro regime shifts drift over 1d–5d. Always pair directional catalyst bets with a sector ETF hedge when macro beta is volatile.
+Compose `evaluateCatalystTrade.nl` and `evaluatePricedInExpectations.nl` for SEC filings (8-K, 10-Q, Form 4), earnings/guidance revisions, regulatory/FDA decisions, M&A spreads, and macro releases.
+
+## First-Principles Catalyst Trading
+1. **Surprise Relative to Consensus — Not Raw Headlines:** Markets move on the **delta vs priced-in expectations** (`evaluatePricedInExpectations.nl`), not whether a number looks "good" in isolation. Forward guidance, unit economics, and margin trajectory almost always dominate backward-looking headline EPS beats.
+2. **Source Quality & Rumor Hygiene:** Separate audited primary disclosures (SEC filings, official company/central-bank/agency releases) from unconfirmed rumors or recycled commentary. Never chase thin after-hours spikes on unverified headlines.
+3. **Drift vs Overreaction & Sympathy Spillovers:**
+   - High-conviction multi-quarter fundamental revisions (guidance raises, major contract wins, regulatory approvals) tend to exhibit **post-announcement drift** (PEAD) over days/weeks.
+   - Purely technical, misread-headline, or crowded positioning spikes often mean-revert once liquidity normalizes; check second-order sector/supplier/competitor sympathy plays where adjustment lags.
+4. **Point-in-Time Discipline:** Condition strictly on facts available at or before the current bar timestamp — zero lookahead.

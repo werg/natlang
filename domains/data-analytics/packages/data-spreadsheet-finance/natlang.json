@@ -8,6 +8,8 @@
     "interpretFinancialTable.nl",
     "reconcileLedgerAndVariance.nl",
     "auditFinancialReport.nl",
+    "resolveAccountingBasisAndPeriod.nl",
+    "verifyMultiTableCrossFoot.nl",
     "financeMath.ts"
   ],
   "domainPackage": {

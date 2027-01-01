@@ -7,8 +7,8 @@
     "SKILL.md",
     "answerWriterHelpers.ts",
     "writeAnswer.nl",
-    "writeAnswer/write.nl",
-    "writeAnswer/verify.nl"
+    "writeAnswer",
+    "validateDeliverableContract.nl"
   ],
   "domainPackage": {
     "domain": "data-analytics",

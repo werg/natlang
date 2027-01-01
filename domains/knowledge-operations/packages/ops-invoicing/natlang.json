@@ -6,7 +6,8 @@
   "include": [
     "SKILL.md",
     "reviewInvoiceNotes.nl",
-    "auditInvoiceCompliance.nl"
+    "auditInvoiceCompliance.nl",
+    "detectDuplicateAndTaxDiscrepancies.nl"
   ],
   "domainPackage": {
     "domain": "knowledge-operations",

@@ -5,7 +5,8 @@
   "description": "Structuring ctx.delegate calls, cleanly tokenized option menus, compact evidence payloads, and concise <360-char worker_directives.json rubrics so weaker tactical worker models stay reliable under fog of war.",
   "include": [
     "SKILL.md",
-    "designWorkerDirectives.nl"
+    "designWorkerDirectives.nl",
+    "auditDirectiveSignalCoverage.nl"
   ],
   "domainPackage": {
     "domain": "game-arenas",

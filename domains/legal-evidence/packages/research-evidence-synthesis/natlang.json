@@ -8,6 +8,9 @@
     "triageClaimDocuments.nl",
     "synthesizeCrossDocEvidence.nl",
     "adjudicateBiomedicalEvidence.nl",
+    "evaluateStudyDesignAndDirectionality.nl",
+    "resolveConflictingFindings.nl",
+    "verifySentenceCitationMinimality.nl",
     "evidenceIndex.ts"
   ],
   "domainPackage": {

@@ -5,7 +5,8 @@
   "description": "Territory chokepoint control, supply-line preservation, fog-of-war scouting and memory, sea-lane dominance, and coordinated multi-unit assaults for hex empires, maritime archipelagos, and fleet armadas.",
   "include": [
     "SKILL.md",
-    "planSpatialCampaign.nl"
+    "planSpatialCampaign.nl",
+    "planChokepointAndFlankControl.nl"
   ],
   "domainPackage": {
     "domain": "game-arenas",

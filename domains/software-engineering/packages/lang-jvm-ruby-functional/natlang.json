@@ -1,0 +1,59 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-lang-jvm-ruby-functional",
+  "version": "0.1.0",
+  "description": "First-principles Java/Gradle/Maven, Ruby/Minitest/RSpec, and functional/immutable software engineering playbooks and .nl procedures.",
+  "include": [
+    "SKILL.md",
+    "designJavaPatch.nl",
+    "designRubyPatch.nl",
+    "designFunctionalTransform.nl"
+  ],
+  "dependencies": {
+    "polyglot-build-test": "0.1.0"
+  },
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "design-java-patch",
+      "design-ruby-patch",
+      "design-functional-transform"
+    ],
+    "matches": {
+      "files": [
+        "build.gradle",
+        "build.gradle.kts",
+        "pom.xml",
+        "Gemfile",
+        "Rakefile",
+        "mix.exs",
+        "stack.yaml"
+      ],
+      "extensions": [
+        ".java",
+        ".kt",
+        ".rb",
+        ".ex",
+        ".exs",
+        ".hs",
+        ".ml",
+        ".scala"
+      ],
+      "tags": [
+        "java",
+        "gradle",
+        "maven",
+        "junit",
+        "ruby",
+        "minitest",
+        "rspec",
+        "bundler",
+        "functional",
+        "elixir",
+        "haskell"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

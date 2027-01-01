@@ -6,6 +6,8 @@
   "include": [
     "SKILL.md",
     "auditVerdictPayload.nl",
+    "reconcileBorderlineVerdicts.nl",
+    "auditSchemaCompleteness.nl",
     "verdictJson.ts",
     "verdictValidation.ts"
   ],

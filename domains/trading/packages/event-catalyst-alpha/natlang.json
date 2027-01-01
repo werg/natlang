@@ -5,7 +5,8 @@
   "description": "Event-driven catalyst trading over SEC 8-K/10-Q/Form-4 filings, earnings revisions, M&A spreads, regulatory events, and macro surprises with rumor filtering and post-announcement drift horizons.",
   "include": [
     "SKILL.md",
-    "evaluateCatalystTrade.nl"
+    "evaluateCatalystTrade.nl",
+    "evaluatePricedInExpectations.nl"
   ],
   "domainPackage": {
     "domain": "trading",

@@ -1,0 +1,47 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "swe-algorithms-and-spec-design",
+  "version": "0.1.0",
+  "description": "First-principles algorithm selection, complexity analysis, parser/state-machine design, and numeric/Unicode/boundary-case auditing.",
+  "include": [
+    "SKILL.md",
+    "selectAlgorithmAndComplexity.nl",
+    "designParserAndStateMachine.nl",
+    "auditNumericAndUnicodeEdgeCases.nl"
+  ],
+  "domainPackage": {
+    "domain": "software-engineering",
+    "provides": [
+      "select-algorithm-complexity",
+      "design-parser-state-machine",
+      "audit-numeric-unicode-edges"
+    ],
+    "matches": {
+      "extensions": [
+        ".py",
+        ".ts",
+        ".js",
+        ".cpp",
+        ".cc",
+        ".rs",
+        ".go",
+        ".java",
+        ".rb"
+      ],
+      "tags": [
+        "algorithm",
+        "parser",
+        "graph",
+        "dp",
+        "state-machine",
+        "regex",
+        "math",
+        "unicode",
+        "numeric",
+        "spec"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 9
+  }
+}

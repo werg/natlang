@@ -5,7 +5,8 @@
   "description": "POSIX and Bash shell script auditing, quoting hygiene, and deterministic execution verification.",
   "include": [
     "SKILL.md",
-    "verifyShellScript.nl"
+    "verifyShellScript.nl",
+    "debugShellAndPipelineFailure.nl"
   ],
   "domainPackage": {
     "domain": "software-engineering",

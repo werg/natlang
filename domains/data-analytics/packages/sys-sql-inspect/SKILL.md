@@ -1,8 +1,10 @@
-# Read-Only SQLite Inspection Playbook
+# Read-Only SQLite Schema Inspection Playbook
 
-Use `sqlInspectHelpers` (`buildTableListSql`, `buildColumnListSql`, `validateQueryAgainstSchema`) and `runReadOnlyQuery` (`isReadOnlyQuery`, `isSafeDbFile`, `buildSqlite3Command`) alongside `inspectSchema.nl` to inspect SQLite schemas safely without mutating the database.
+Compose `inspectSchema.nl` and `mapNaturalLanguageToSchemaValues.nl` with `runReadOnlyQuery` (`isSafeDbFile`, `isReadOnlyQuery`) and `sqlInspectHelpers` (`validateQueryAgainstSchema`).
 
-1. Confirm the database filename is workspace-relative (`runReadOnlyQuery.isSafeDbFile(dbFile)`).
-2. Inspect all tables and columns once in read-only mode before running ad-hoc filter probes; avoid repeating wide `PRAGMA table_info` or full-table dumps across multiple shell turns.
-3. Validate that every candidate query is read-only (`runReadOnlyQuery.isReadOnlyQuery(sql)`) and references real schema tables (`sqlInspectHelpers.validateQueryAgainstSchema(sql, tables)`) before finalizing.
-
+## First-Principles Schema Discovery
+1. **Verify DB Path & Safety First:** Only open existing relative SQLite paths passing `runReadOnlyQuery.isSafeDbFile`, and run strictly read-only queries (`SELECT` / `WITH` / `PRAGMA table_info` / `PRAGMA foreign_key_list`).
+2. **Map Every Phrase to Real Schema & Values (`mapNaturalLanguageToSchemaValues.nl`):**
+   - Inspect `sqlite_master` DDL, foreign keys, primary keys, and row counts for every table before drafting joins.
+   - Probe `SELECT DISTINCT <col> FROM <tbl> LIMIT 30` on EVERY categorical/status/date column referenced in the question so filters never fail silently on `'YES'` vs `'Y'` vs `1`, casing, trailing spaces, or date formatting.
+   - Validate candidate SQL against the live schema with `sqlInspectHelpers.validateQueryAgainstSchema` before writing deliverables.

@@ -5,7 +5,8 @@
   "description": "HTTP/HTTPS servers, TCP sockets, TLS certificates, curl/openssl diagnostics, and network error handling.",
   "include": [
     "SKILL.md",
-    "diagnoseNetworkService.nl"
+    "diagnoseNetworkService.nl",
+    "debugHttpTlsAndSocketService.nl"
   ],
   "domainPackage": {
     "domain": "software-engineering",

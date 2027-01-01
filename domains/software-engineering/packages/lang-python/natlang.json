@@ -7,6 +7,8 @@
     "SKILL.md",
     "reproducePytest.nl",
     "designPythonPatch.nl",
+    "auditPythonLibraryContract.nl",
+    "debugPythonPackagingAndImports.nl",
     "repoPath.ts"
   ],
   "domainPackage": {

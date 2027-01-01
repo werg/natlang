@@ -6,7 +6,8 @@
   "include": [
     "SKILL.md",
     "recoverArtifactExecution.nl",
-    "auditEnvironmentAndPermissions.nl"
+    "auditEnvironmentAndPermissions.nl",
+    "diagnoseContainerAndDaemonState.nl"
   ],
   "domainPackage": {
     "domain": "software-engineering",

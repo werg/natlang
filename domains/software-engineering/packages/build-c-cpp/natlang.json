@@ -5,7 +5,9 @@
   "description": "C/C++ compilation, CMake/Make builds, header/linker diagnostics, memory safety, and binary verification.",
   "include": [
     "SKILL.md",
-    "diagnoseNativeBuild.nl"
+    "diagnoseNativeBuild.nl",
+    "designCppHeaderAndApiContract.nl",
+    "debugMemoryAndUndefinedBehavior.nl"
   ],
   "dependencies": {
     "polyglot-build-test": "0.1.0"

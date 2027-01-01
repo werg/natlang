@@ -5,7 +5,8 @@
   "description": "Options and volatility surface strategies: implied-vs-realized volatility spreads, earnings vol crush, defined-risk vertical spreads, iron condors, delta-hedged gamma, and tail hedging.",
   "include": [
     "SKILL.md",
-    "structureOptionsTrade.nl"
+    "structureOptionsTrade.nl",
+    "auditGreeksAndTailConvexity.nl"
   ],
   "domainPackage": {
     "domain": "trading",

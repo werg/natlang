@@ -5,7 +5,8 @@
   "description": "Market-neutral cointegrated pairs trading, sector-neutral factor baskets, and cross-asset macro dispersion strategies.",
   "include": [
     "SKILL.md",
-    "evaluatePairsSpread.nl"
+    "evaluatePairsSpread.nl",
+    "diagnoseCointegrationBreak.nl"
   ],
   "domainPackage": {
     "domain": "trading",

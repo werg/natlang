@@ -5,7 +5,8 @@
   "description": "Coalition diplomacy via mailbox messaging, leader containment, endgame betrayal timing, civic stability floors, and asymmetric overlord-vs-party adaptation for civic chronicle and dungeon lords arenas.",
   "include": [
     "SKILL.md",
-    "planCoalitionStrategy.nl"
+    "planCoalitionStrategy.nl",
+    "evaluateBetrayalAndKingmakerRisk.nl"
   ],
   "domainPackage": {
     "domain": "game-arenas",

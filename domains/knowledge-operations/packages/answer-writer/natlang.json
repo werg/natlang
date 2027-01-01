@@ -7,6 +7,7 @@
     "SKILL.md",
     "answerWriter.nl",
     "extractExactAnswerSpan.nl",
+    "auditExactAnswerFormat.nl",
     "answerWriterHelpers.ts"
   ],
   "domainPackage": {
