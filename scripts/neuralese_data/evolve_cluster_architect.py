@@ -540,19 +540,21 @@ def _call_frontier_architect_proposal(
     api_key: str = "local",
     timeout_s: float = 180.0,
 ) -> dict[str, Any]:
-    """Ask the Frontier Architect (e.g. free NVIDIA NIM Nemotron-3-Ultra-550B) for a cross-task TS/NL edit plan."""
+    """Ask the Frontier Architect (e.g. free NVIDIA NIM Nemotron-3-Ultra-550B) for a cross-task NL-first edit plan."""
     sys_prompt = (
-        "You are a Frontier Systems Architect evolving a NatLang living domain codebase for a small local executor.\n"
+        "You are a Frontier Systems Architect evolving a NatLang-native living domain codebase for a local executor.\n"
+        "Core rule: Policy, workflows, planning, triage, and verification are natural language (.nl); exact external mechanics are crisp (.ts).\n"
         "You are given an AGGREGATED FAILURE CLUSTER across multiple tasks (never optimize for a single task).\n"
         "Design ONE focused, domain-general, executable improvement — strongly preferring:\n"
-        "  1. Upgrading or adding a `packages/<pkg>/preFlight.ts` hook (automatically executed before Turn 1!)\n"
-        "  2. Strengthening a parameterized crisp TypeScript helper (`packages/<pkg>/*.ts`)\n"
-        "  3. Tightening a compact `SKILL.md` (<=4500 chars) ONLY to wire a concrete helper.\n"
+        "  1. Creating or strengthening a typed `.nl` callable folder (`packages/<pkg>/<name>.nl` + optional `<name>/<step>.{nl,ts}`) with numbered steps over named data so small local models call it directly and compiled weights / in-model lattice memory can attach to it.\n"
+        "  2. Adding or strengthening a minimal crisp TypeScript helper (`packages/<pkg>/*.ts` or `preFlight.ts`) ONLY where exact deterministic mechanics or outside-world plumbing requires it.\n"
+        "  3. Tightening a compact `SKILL.md` (<=4500 chars) ONLY to surface the new `.nl` procedure or mechanic.\n"
         "STRICT RULES:\n"
         "- NEVER write task-specific answers, single-puzzle solvers, or benchmark filenames.\n"
-        "- Keep TypeScript strictly typed (NodeNext ESM relative imports MUST end with `.js`, e.g. `./sqliteVerifier.js`; no external npm imports).\n"
+        "- For any `.nl` file, include valid YAML frontmatter (`description`, `args`, `returns`) and clear numbered steps.\n"
+        "- For any `.ts` file, keep TypeScript strictly typed (NodeNext ESM relative imports MUST end with `.js`; no external npm imports).\n"
         "- Output your response using EXACTLY these XML tags (no JSON escaping needed):\n"
-        "  <RATIONALE>concise explanation of the cross-task root cause and fix</RATIONALE>\n"
+        "  <RATIONALE>concise explanation of the cross-task root cause and NatLang-native fix</RATIONALE>\n"
         '  <FILE path="packages/<pkg>/<file>">\n'
         "  ...complete file contents...\n"
         "  </FILE>\n"

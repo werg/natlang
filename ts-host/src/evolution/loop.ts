@@ -708,7 +708,7 @@ export function checkSkillGraduationPolicy(
   if (NARROW_TASK_HARNESS_PROSE_RE.test(trimmed)) {
     return {
       ok: false,
-      reason: 'contains narrow single-task harness filename recipe or micro-task prose; encode reusable mechanics as a crisp .ts helper instead of graduating to SKILL.md',
+      reason: 'contains narrow single-task harness filename recipe or micro-task prose; encode reusable workflows as a typed .nl callable folder (or minimal crisp .ts mechanic where exactness requires it) instead of graduating to SKILL.md',
     };
   }
   const bodyWithoutPrefix = trimmed.replace(/^-\s*\*\*\[[^\]]+\]\*\*\s*/, '').trim();
@@ -725,7 +725,7 @@ export function checkSkillGraduationPolicy(
     if (!referencesExportedHelper) {
       return {
         ok: false,
-        reason: `graduated prose bullet is ${bodyWithoutPrefix.length} chars (>${MAX_GRADUATED_PROSE_BULLET_CHARS}) and references zero exported package helpers; extract deterministic mechanics into a crisp .ts helper instead`,
+        reason: `graduated prose bullet is ${bodyWithoutPrefix.length} chars (>${MAX_GRADUATED_PROSE_BULLET_CHARS}) and references zero exported package procedures/helpers; extract recurring workflows into a typed .nl callable folder (or minimal crisp .ts mechanic) instead`,
       };
     }
   }
@@ -2326,7 +2326,7 @@ export async function runLivingEvolutionStep(options: {
             copyDomainForCandidate(domainRoot, candidateDomainRoot);
             previousRoundFeedback =
               `Pareto exploration: round ${round} reached quality=${effectiveAfterScore.toFixed(3)} with servingCost=${(latestCand?.servingCostMultiplier ?? 1).toFixed(2)}x. ` +
-              `Propose a cleaner or more compact alternative (e.g. crisp TS helper or concise scoped KB lesson) targeting higher quality or lower serving tokens.`;
+              `Propose a cleaner or more compact NatLang-native alternative (e.g. typed .nl callable folder or concise scoped KB pointer) targeting higher quality or lower serving tokens.`;
             continue;
           }
 
@@ -2354,7 +2354,7 @@ export async function runLivingEvolutionStep(options: {
               const appliedNew = newlyAddedKbRecords.filter((r) => appliedSet.has(r.recordId));
               const kbNote =
                 newlyAddedKbRecords.length && matchedInFull.length === 0 && appliedNew.length === 0
-                  ? `WARNING: Your new KB entry did NOT make top-4 retrieval in the full domain KB (top-4 competitors: ${fullTopK.map((h) => `${h.recordId}[sim=${h.similarity.toFixed(2)}]`).join(', ') || 'none'}). REPLACE it with sharper topic/tool keywords or extract a crisp .ts helper so it surfaces on retry!`
+                  ? `WARNING: Your new KB entry did NOT make top-4 retrieval in the full domain KB (top-4 competitors: ${fullTopK.map((h) => `${h.recordId}[sim=${h.similarity.toFixed(2)}]`).join(', ') || 'none'}). REPLACE it with sharper topic/tool keywords or extract a reusable typed .nl callable folder so it surfaces on retry!`
                   : newlyAddedKbRecords.length
                     ? `Your new KB entry WAS retrieved by the student (sim=${(matchedInFull[0]?.similarity ?? 0).toFixed(2)}), but the student still failed—inspect the retry workspace/verifier below for a missing detail or secondary bug.`
                     : 'No new KB entry was added.';

@@ -25,11 +25,14 @@ import {
   resolveSpecCriticEnabled,
   resolveTaskEligibility,
   runArchitecturalConsolidation,
+  runFailureClusterEvolution,
   runLivingEvolutionStep,
   salvageRejectedArchitectRuns,
   selectBestCandidateWithCritic,
+  type ClusterEvolutionReport,
   type DomainTaskSpec,
   type EvolutionSelectionStrategy,
+  type FailureClusterItem,
   type QuickSanityCheckContext,
 } from '../evolution/index.js';
 import { natlangRuntime } from '../configured-runtime.js';
@@ -505,6 +508,8 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const causalNoteProbeRateStr = takeFlag(args, '--causal-note-probe-rate');
     const requireUnseenGainFlag = takeBool(args, '--require-unseen-family-gain');
     const disableUnseenGainFlag = takeBool(args, '--no-require-unseen-family-gain');
+    const enableClusterEvolveFlag = takeBool(args, '--cluster-evolve');
+    const disableClusterEvolveFlag = takeBool(args, '--no-cluster-evolve');
     const outDir = takeFlag(args, '--out');
     assertNoUnknownFlags(args, sub);
     const sourceDomainRoot = resolve(args[0] ?? '.');
@@ -514,6 +519,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       throw usageError(`--causal-note-probe-rate must be in [0, 1] (received "${causalNoteProbeRateStr}")`);
     }
     const requireUnseenFamilyGain = disableUnseenGainFlag ? false : requireUnseenGainFlag;
+    const useClusterEvolve = disableClusterEvolveFlag ? false : (enableClusterEvolveFlag || true);
     const excludedIds = resolveExclusions(sourceDomainRoot, exclusionsPath);
     const specCritic = resolveSpecCriticEnabled(specCriticFlag ? true : undefined);
     const bestOfN = bestOfNStr !== undefined ? Number(bestOfNStr) : 1;
@@ -998,7 +1004,48 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         }
       }
     }
+    const clusterEvolutions: ClusterEvolutionReport[] = [];
     if (results.length > 0 && useArchitect) {
+      // Multi-task failure-cluster evolution: synthesize ONE general .nl procedure across sibling
+      // failures in the same (domain, taskFamily) cluster instead of only batch-size-1 retries.
+      if (useClusterEvolve && architect) {
+        const failedByFamily = new Map<string, FailureClusterItem[]>();
+        for (let i = 0; i < results.length; i++) {
+          const r = results[i]!;
+          const rawTask = rawTasks[i];
+          if (!rawTask || r.finalPassed || r.criticalFailure) continue;
+          const fullTask: DomainTaskSpec = {
+            ...rawTask,
+            sourceDir: resolve(rawTask.sourceDir),
+            ...(sandbox ? { sandbox } : {}),
+            ...(image ? { dockerImage: image } : {}),
+          };
+          if (!resolveTaskEligibility(fullTask, excludedIds).canLearn) continue;
+          const key = `${fullTask.domain}::${fullTask.taskFamily ?? 'general'}`;
+          const list = failedByFamily.get(key) ?? [];
+          list.push({
+            task: fullTask,
+            initialPassed: r.finalPassed,
+            initialScore: r.finalScore,
+            verifierSummary: r.verifierSummary,
+          });
+          failedByFamily.set(key, list);
+        }
+        for (const items of failedByFamily.values()) {
+          if (items.length < 2) continue;
+          const clusterReport = await runFailureClusterEvolution({
+            domainRoot,
+            cluster: items.slice(0, 4),
+            executor: retryExecutor,
+            architect,
+            quickSanityCheck,
+            excludedIds,
+            exporter,
+          });
+          clusterEvolutions.push(clusterReport);
+          if (clusterReport.admitted) admissionsSinceConsolidation++;
+        }
+      }
       if (consolidator && admissionsSinceConsolidation > 0) {
         admissionsSinceConsolidation = 0;
         pendingSanityPassingSets.length = 0;
@@ -1039,6 +1086,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       passed: results.filter((r) => r.finalPassed).length,
       criticalFailures,
       exported: exporter?.counts ?? null,
+      ...(clusterEvolutions.length ? { clusterEvolutions } : {}),
       ...(consolidations.length ? { consolidations } : {}),
       results,
     };

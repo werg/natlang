@@ -239,7 +239,8 @@ function safeIdentifier(raw: string): string {
 }
 
 function formatItemSignatures(prefix: string, items: Record<string, ItemRecord>, out: string[]): void {
-  for (const [name, item] of Object.entries(items).sort(([a], [b]) => a.localeCompare(b))) {
+  const rankKind = (item: ItemRecord): number => (item.kind === 'natlang' ? 0 : item.kind === 'module' ? 1 : 2);
+  for (const [name, item] of Object.entries(items).sort(([a, ai], [b, bi]) => rankKind(ai) - rankKind(bi) || a.localeCompare(b))) {
     const qualified = prefix ? `${prefix}.${name}` : name;
     if (item.kind === 'natlang') {
       const nl = item as NatlangRecord;
@@ -249,7 +250,7 @@ function formatItemSignatures(prefix: string, items: Record<string, ItemRecord>,
       const childNames = Object.keys(nl.codebase ?? {});
       const childNote = childNames.length ? ` [callable-folder children: ${childNames.join(', ')}]` : '';
       const desc = nl.description ? `: ${nl.description}` : '';
-      out.push(`${qualified}(${argSig}) -> ${nl.returns}${desc}${childNote}`);
+      out.push(`${qualified}(${argSig}) -> ${nl.returns} [nl]${desc}${childNote}`);
     } else if (item.kind === 'module') {
       const mod = item as ModuleRecord;
       const fnExports = Object.entries(mod.exports ?? {}).sort(([a], [b]) => a.localeCompare(b));
@@ -1063,7 +1064,7 @@ async function resolveTextBoundaryString(value: unknown): Promise<string> {
 }
 
 const EXECUTOR_NL_SOURCE = `---
-description: Solve a domain task inside the resettable sandbox using eval helper workflows, mounted crisp TS helpers, .nl callable folders, package playbooks, and sandbox tools.
+description: Solve a domain task inside the resettable sandbox using mounted .nl callable folders and procedures first, crisp TS mechanics for exact checks/plumbing, package playbooks, and sandbox tools.
 args:
   taskPrompt: string
   domainId: string
@@ -1071,11 +1072,11 @@ args:
   workspaceFiles: string[]
 returns: string | { summary: string; editedFiles?: string[]; capabilitiesUsed?: string[] }
 ---
-Solve \`taskPrompt\` inside the sandbox. Mounted playbooks and helper recipes are provided in the system guidance below; follow them directly.
+Solve \`taskPrompt\` inside the sandbox. Mounted \`.nl\` procedures, playbooks, and crisp mechanics are provided in the system guidance below; follow them directly.
 
-1. **Lead with \`eval\` helper workflows for structured, multi-file, or data-heavy tasks:** Inside \`eval\`, call mounted crisp TypeScript helpers (\`[crisp TS]\`) and \`.nl\` procedures directly, read complete untruncated files/command outputs with \`await read(path)\` and \`await sh(cmd)\`, write artifacts with \`await write(path, content)\`, fan out parallel sub-queries with \`await askBatch(prompts, { concurrency: 4, instruction })\`, compact large outputs losslessly with \`await compressOutput(handleOrText, goal, { representation: "text" })\`, delegate read-only multi-file reads with \`await spawnInspector(question, { paths })\`, reconcile 2-pass borderline classifications with \`await reconcileBorderlineConsensus(items, { taskSpec, allowedLabels })\`, refine drafts with \`await iterateOn(...)\`, load extra mounted playbooks on demand with \`await readSkill("<name>")\`, and record checkpoints with \`milestones.record('name')\`.
+1. **Lead with mounted \`.nl\` callable folders and \`eval\` workflows:** Inside \`eval\`, call mounted domain \`.nl\` procedures (\`[nl]\`) directly for structured diagnosis, planning, triage, auditing, and verification, paired with minimal crisp TypeScript mechanics (\`[crisp TS]\`) for exact checks. Read complete untruncated files/command outputs with \`await read(path)\` and \`await sh(cmd)\`, write artifacts with \`await write(path, content)\`, fan out parallel sub-queries with \`await askBatch(prompts, { concurrency: 4, instruction })\`, compact large outputs losslessly with \`await compressOutput(handleOrText, goal, { representation: "text" })\`, delegate read-only multi-file reads with \`await spawnInspector(question, { paths })\`, reconcile 2-pass borderline classifications with \`await reconcileBorderlineConsensus(items, { taskSpec, allowedLabels })\`, refine drafts with \`await iterateOn(...)\`, load extra mounted playbooks on demand with \`await readSkill("<name>")\`, and record checkpoints with \`milestones.record('name')\`.
 2. **Use direct sandbox tools for simple single-step edits or checks:** Call \`list_files\`, \`read_file\`, \`write_file\`, or \`bash\` directly (shebang scripts starting with \`#!\` are automatically made executable). Oversized \`read_file\` / \`bash\` outputs (>8 KB) are windowed at the chat boundary and saved to handles (\`"out_1"\`, etc.) that you can compact with \`await compressOutput("out_1", "<what you need>", { representation: "text" })\` or read in full inside \`eval\` with \`await read(...)\`.
-3. **Verify every deliverable before finishing:** Follow the mounted playbooks and any retrieved Experience KB lessons, run the relevant verifier/build/test helper or command to confirm your output matches every contract requirement, and return a concise summary string (or \`{ summary }\`).
+3. **Verify every deliverable before finishing:** Follow the mounted playbooks and any retrieved Experience KB lessons, run the relevant verifier/build/test procedure or command to confirm your output matches every contract requirement, and return a concise summary string (or \`{ summary }\`).
 `;
 
 const INSPECTOR_NL_SOURCE = `---

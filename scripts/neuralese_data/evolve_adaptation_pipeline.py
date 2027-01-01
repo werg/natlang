@@ -780,7 +780,7 @@ def build_evolve_adaptation_artifacts(
         'methods': methods_out,
         'summary': (
             '; '.join(summary_parts)
-            + ' — prefer scoped kb.add or crisp .ts helpers before broad SKILL.md edits.'
+            + ' — prefer typed .nl callable folders (with crisp .ts only for exact external mechanics) and scoped kb.add pointers before broad SKILL.md edits.'
             if summary_parts
             else ''
         ),
