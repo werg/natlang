@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import time
 import re
 import urllib.error
 import urllib.request
@@ -1726,15 +1727,21 @@ class ActionLikelihoodScorer:
         api_key: str = "",
         lift_scale_nats: float = 0.75,
         timeout_s: float = 30.0,
+        require_live_score: bool = False,
     ) -> None:
         self.score_model_url = (score_model_url or "").strip() or None
         self.model_name = model_name
         self.api_key = api_key
         self.lift_scale_nats = max(0.1, float(lift_scale_nats))
         self.timeout_s = float(timeout_s)
+        self.require_live_score = bool(require_live_score)
         self._baseline_cache: dict[tuple[str, str], float] = {}
         self._live_completions_disabled: bool = False
+        self._live_natlang_score_unsupported_count: int = 0
         self._live_natlang_score_disabled: bool = False
+        self.live_natlang_score_calls: int = 0
+        self.live_completions_calls: int = 0
+        self.surrogate_fallback_calls: int = 0
 
     def _query_live_natlang_score_logps(
         self,
@@ -1893,7 +1900,47 @@ class ActionLikelihoodScorer:
         logp_contrast = 0.0
         mode = "surrogate_causal_logprob"
 
-        if self.score_model_url and not self._live_completions_disabled:
+        # 1. Prefer NatLang's exact POST /v1/natlang/score FIRST (Tinker/SGLang/llama-server compute_logprobs),
+        #    retrying once on transient errors and only disabling after 3 consecutive 404/405 unsupported errors.
+        if self.score_model_url and not self._live_natlang_score_disabled:
+            for attempt in range(2):
+                try:
+                    cache_key = ("natlang_score_" + hashlib.sha256(student_prompt.encode("utf-8")).hexdigest()[:16], target_text)
+                    if cache_key not in self._baseline_cache:
+                        base_lps = self._query_live_natlang_score_logps(
+                            student_prompt=student_prompt,
+                            continuations=[target_text, contrast_text],
+                            reasoning=None,
+                        )
+                        self._baseline_cache[cache_key] = base_lps[0]
+                    logp_base = self._baseline_cache[cache_key]
+                    z_block = f"{reasoning_text}\nCITED_SOURCES: {json.dumps(list(cited_source_ids))}"
+                    with_lps = self._query_live_natlang_score_logps(
+                        student_prompt=student_prompt,
+                        continuations=[target_text, contrast_text],
+                        reasoning=z_block,
+                    )
+                    logp_with = with_lps[0]
+                    logp_contrast = with_lps[1]
+                    mode = "live_model_logprob"
+                    scored_live = True
+                    self.live_natlang_score_calls += 1
+                    self._live_natlang_score_unsupported_count = 0
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (404, 405, 501):
+                        self._live_natlang_score_unsupported_count += 1
+                        if self._live_natlang_score_unsupported_count >= 3:
+                            self._live_natlang_score_disabled = True
+                        break
+                    if attempt == 0:
+                        time.sleep(0.5)
+                except (OSError, ValueError, RuntimeError):
+                    if attempt == 0:
+                        time.sleep(0.5)
+
+        # 2. Secondary live fallback: legacy OpenAI /v1/completions echo=True logprobs.
+        if not scored_live and self.score_model_url and not self._live_completions_disabled:
             try:
                 base_prefix = f"{student_prompt}\n\nFINAL_ACTION_JSON:\n"
                 cache_key = (hashlib.sha256(base_prefix.encode("utf-8")).hexdigest()[:16], target_text)
@@ -1911,35 +1958,17 @@ class ActionLikelihoodScorer:
                 logp_contrast = self._query_live_completion_logp(prefix=with_z_prefix, target_suffix=contrast_text)
                 mode = "live_model_logprob"
                 scored_live = True
+                self.live_completions_calls += 1
             except (OSError, ValueError, RuntimeError):
-                # Chat-completions-only proxies (e.g. Tinker / NIM) may not expose legacy /v1/completions echo=True.
                 self._live_completions_disabled = True
 
-        if not scored_live and self.score_model_url and not self._live_natlang_score_disabled:
-            try:
-                cache_key = ("natlang_score_" + hashlib.sha256(student_prompt.encode("utf-8")).hexdigest()[:16], target_text)
-                if cache_key not in self._baseline_cache:
-                    base_lps = self._query_live_natlang_score_logps(
-                        student_prompt=student_prompt,
-                        continuations=[target_text, contrast_text],
-                        reasoning=None,
-                    )
-                    self._baseline_cache[cache_key] = base_lps[0]
-                logp_base = self._baseline_cache[cache_key]
-                z_block = f"{reasoning_text}\nCITED_SOURCES: {json.dumps(list(cited_source_ids))}"
-                with_lps = self._query_live_natlang_score_logps(
-                    student_prompt=student_prompt,
-                    continuations=[target_text, contrast_text],
-                    reasoning=z_block,
-                )
-                logp_with = with_lps[0]
-                logp_contrast = with_lps[1]
-                mode = "live_model_logprob"
-                scored_live = True
-            except (OSError, ValueError, RuntimeError):
-                self._live_natlang_score_disabled = True
-
         if not scored_live:
+            if self.require_live_score:
+                raise RuntimeError(
+                    f"Live action-likelihood scoring required (score_model_url={self.score_model_url}) "
+                    "but both /v1/natlang/score and /v1/completions failed; refusing surrogate fallback."
+                )
+            self.surrogate_fallback_calls += 1
             logp_base = self._surrogate_logp(
                 reasoning_text=reasoning_text,
                 cited_source_ids=cited_source_ids,

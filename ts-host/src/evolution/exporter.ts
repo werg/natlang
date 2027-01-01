@@ -125,6 +125,11 @@ export function loadExclusionIds(filePath: string): Set<string> {
 export type RunProvenance = {
   codeRevision?: string;
   codeDirty?: boolean;
+  isolatedWorkspace?: boolean;
+  sourceDomainRoot?: string;
+  workingDomainRoot?: string;
+  memoryVersion?: string;
+  notesStoreDigest?: string;
   packageVersions?: Record<string, string>;
   environmentKind?: string;
   dockerImage?: string;
@@ -285,6 +290,27 @@ export type KbCurationEpisodeRecord = {
   reason?: string;
 };
 
+export type CausalNoteOutcomeRecord = {
+  schema: 'natlang.causal-note-outcome/v1';
+  timestamp: string;
+  domain: string;
+  taskId: string;
+  taskFamily?: string;
+  sourceGroup?: string;
+  split?: EvolutionSplit;
+  query: string;
+  noteId: string;
+  noteScope?: string;
+  noteText?: string;
+  passedWithNotes: boolean;
+  passedWithoutNotes: boolean;
+  scoreWithNotes: number;
+  scoreWithoutNotes: number;
+  deltaScore: number;
+  label: 'helped' | 'hurt' | 'neutral';
+  provenance?: RunProvenance;
+};
+
 export type FourChannelExporterOptions = {
   outDir: string;
   /** Task IDs, source groups, or task families forbidden from training export. */
@@ -299,6 +325,7 @@ export class FourChannelExporter {
     executor: 0,
     adaptation: 0,
     kbCuration: 0,
+    causalNoteOutcomes: 0,
     skippedIneligible: 0,
   };
 
@@ -385,6 +412,20 @@ export class FourChannelExporter {
       ...record,
     });
     this.counts.kbCuration++;
+    return true;
+  }
+
+  recordCausalNoteOutcome(record: Omit<CausalNoteOutcomeRecord, 'schema' | 'timestamp'>): boolean {
+    if (this.isBlocked({ ...record, allowUnassignedSplit: true })) {
+      this.counts.skippedIneligible++;
+      return false;
+    }
+    this.write('causal_note_outcomes.jsonl', {
+      schema: 'natlang.causal-note-outcome/v1',
+      timestamp: new Date().toISOString(),
+      ...record,
+    });
+    this.counts.causalNoteOutcomes++;
     return true;
   }
 }

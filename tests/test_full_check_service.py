@@ -141,3 +141,11 @@ def test_isolated_test_runner_terminal_file_is_routed(monkeypatch, tmp_path, sta
     result = module.failures(text)
     assert result['failed_tests'] == ['test/neuralese-learning.test.mjs']
     assert result['failed_steps'] == ['ts-tests'] and result['exit'] == 1
+
+
+def test_clean_temporary_ignores_already_absent_tmpfs_directory(monkeypatch, tmp_path):
+    """After a reboot clears /dev/shm, clean_temporary must succeed instead of crashing every 30 min."""
+    module = service(monkeypatch, tmp_path)
+    missing = tmp_path / ('e' * 10)
+    assert not missing.exists()
+    module.clean_temporary({'sha': 'e' * 40, 'temporary_directory': str(missing)})

@@ -544,6 +544,8 @@ def test_decoupled_sample_cap_truncated_gspo_rescue_and_hard_low_spread_ce(tmp_p
         min_spread=0.05,
         low_spread_ce_fallback=True,
         ce_fallback_max_logprob=-0.10,
+        max_easy_action_logprob=0.0,
+        resample_low_spread_k=0,
         max_epochs=1,
     )
     assert hist_on[0]['kept_segments'] == 0
@@ -568,6 +570,8 @@ def test_decoupled_sample_cap_truncated_gspo_rescue_and_hard_low_spread_ce(tmp_p
         k_samples=2,
         min_action_tokens=4,
         min_spread=0.05,
+        max_easy_action_logprob=0.0,
+        resample_low_spread_k=0,
         low_spread_ce_fallback=False,
         max_epochs=1,
     )

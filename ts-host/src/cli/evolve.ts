@@ -64,7 +64,7 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--max-unused-per-scope N] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
   natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--max-unused-per-scope N] [--exclusions FILE] [--json]
   natlang evolve settle --ledger FILE.jsonl [--policy-version N] [--max-lag N] [--min-cluster-samples N] [--out DIR] [--exclusions FILE] [--json]
-  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--max-turns N] [--concurrency N] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
+  natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--max-turns N] [--concurrency N] [--architect|--no-architect] [--in-place|--staging-dir DIR] [--causal-note-probe-rate F] [--require-unseen-family-gain|--no-require-unseen-family-gain] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
   const root = resolve(rootDir);
@@ -500,10 +500,21 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const specCriticFlag = takeBool(args, '--spec-critic');
     const bestOfNStr = takeFlag(args, '--best-of-n');
     const concurrencyStr = takeFlag(args, '--concurrency');
+    const inPlace = takeBool(args, '--in-place');
+    const stagingDirFlag = takeFlag(args, '--staging-dir');
+    const causalNoteProbeRateStr = takeFlag(args, '--causal-note-probe-rate');
+    const requireUnseenGainFlag = takeBool(args, '--require-unseen-family-gain');
+    const disableUnseenGainFlag = takeBool(args, '--no-require-unseen-family-gain');
     const outDir = takeFlag(args, '--out');
     assertNoUnknownFlags(args, sub);
-    const domainRoot = resolve(args[0] ?? '.');
-    const excludedIds = resolveExclusions(domainRoot, exclusionsPath);
+    const sourceDomainRoot = resolve(args[0] ?? '.');
+    const causalNoteProbeRate =
+      causalNoteProbeRateStr !== undefined ? Number(causalNoteProbeRateStr) : 0.1;
+    if (!Number.isFinite(causalNoteProbeRate) || causalNoteProbeRate < 0 || causalNoteProbeRate > 1) {
+      throw usageError(`--causal-note-probe-rate must be in [0, 1] (received "${causalNoteProbeRateStr}")`);
+    }
+    const requireUnseenFamilyGain = disableUnseenGainFlag ? false : requireUnseenGainFlag;
+    const excludedIds = resolveExclusions(sourceDomainRoot, exclusionsPath);
     const specCritic = resolveSpecCriticEnabled(specCriticFlag ? true : undefined);
     const bestOfN = bestOfNStr !== undefined ? Number(bestOfNStr) : 1;
     if (!Number.isInteger(bestOfN) || bestOfN < 1) {
@@ -521,6 +532,32 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const rawTasks = JSON.parse(readFileSync(resolve(tasksPath), 'utf8')) as DomainTaskSpec[];
     if (!Array.isArray(rawTasks)) throw usageError('--tasks JSON must be an array of task specs');
     const exporter = outDir ? new FourChannelExporter({ outDir, excludedIds }) : undefined;
+
+    const useArchitectEarly = shouldEnableEvolveArchitect({
+      tasks: rawTasks,
+      excludedIds,
+      enableArchitect,
+      disableArchitect,
+      architectProfile,
+      architectProvider,
+      architectModel,
+    });
+    // Isolate self-improvement edits into a separate staging checkout by default so live git
+    // checkouts are never mutated directly; promote vetted edits via `natlang evolve promote`.
+    const isolatedWorkspace = Boolean(useArchitectEarly && !inPlace);
+    let domainRoot = sourceDomainRoot;
+    if (isolatedWorkspace) {
+      domainRoot = stagingDirFlag
+        ? resolve(stagingDirFlag)
+        : outDir
+          ? join(resolve(outDir), 'isolated-domain')
+          : mkdtempSync(join(tmpdir(), 'natlang-evolve-isolated-'));
+      mkdirSync(domainRoot, { recursive: true });
+      cpSync(sourceDomainRoot, domainRoot, { recursive: true });
+    }
+    const causalNoteDatasetPath = outDir
+      ? join(resolve(outDir), 'causal_note_outcomes.jsonl')
+      : join(domainRoot, '.natlang', 'kb', 'causal_note_outcomes.jsonl');
 
     const maxSeconds = maxSecondsStr ? Number(maxSecondsStr) : undefined;
     const architectRounds = architectRoundsStr ? Math.max(1, Math.min(4, Number(architectRoundsStr))) : 2;
@@ -907,6 +944,17 @@ export async function evolveCommand(argv: string[]): Promise<number> {
           quickSanityCheck,
           excludedIds,
           exporter,
+          causalNoteProbeRate,
+          causalNoteDatasetPath,
+          unseenFamilyTasks: sanityTasks.filter(
+            (st) =>
+              st.id !== task.id &&
+              (!task.sourceGroup || !st.sourceGroup || st.sourceGroup !== task.sourceGroup) &&
+              (!task.taskFamily || !st.taskFamily || st.taskFamily === task.taskFamily),
+          ),
+          requireUnseenFamilyGain,
+          isolatedWorkspace,
+          sourceDomainRoot,
         });
         commitPendingSanityBaseline(step.architectAdmitted);
         results.push(step);
@@ -982,6 +1030,10 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     const criticalFailures = results.filter((r) => r.criticalFailure).length;
     const summary = {
       domainRoot,
+      sourceDomainRoot,
+      isolatedWorkspace,
+      causalNoteProbeRate,
+      causalNoteDatasetPath,
       strategy,
       total: results.length,
       passed: results.filter((r) => r.finalPassed).length,

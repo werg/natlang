@@ -51,6 +51,119 @@ SUITE_CATEGORY: dict[str, str] = {
     **{s: "knowledge_work" for s in KNOWLEDGE_SUITES},
 }
 
+# Tasks empirically verified as unfair / unsolvable under the current sandbox or specification
+# (0/127..128 across all checkpoints; audited 2027-01-01):
+#   - tb21_extract-moves-from-video: requires video decoding + OCR on /app/video.mp4; sandbox has no ffmpeg/cv2/tesseract.
+#   - aider_polyglot_cpp_robot-name: empty starter header and INSTRUCTIONS.md never names the C++ class/methods tested by robot_name_test.cpp.
+#   - bcb_hard_1042: requires exact unmentioned interactive prompt/SMTP mock strings.
+#   - bird_dev_california_schools_q0: gold_sql expects 10 specific result columns never spelled out in question.md.
+UNFAIR_OR_UNSOLVABLE_TASKS: dict[str, str] = {
+    "tb21_extract-moves-from-video": "sandbox_missing_video_ocr_tools",
+    "aider_polyglot_cpp_robot-name": "unspecified_cpp_class_and_method_names",
+    "bcb_hard_1042": "unmentioned_exact_interactive_prompt_and_message",
+    "bird_dev_california_schools_q0": "unspecified_ten_result_columns",
+}
+
+BENCHMARK_SERIES_VERSION = "public-10x-v2-clean-quarantine-" + hashlib.sha256(
+    json.dumps(sorted(UNFAIR_OR_UNSOLVABLE_TASKS.items()), separators=(",", ":")).encode("utf-8")
+).hexdigest()[:12]
+
+DEFAULT_PULSE_PER_SUITE = 18  # ~108 stratified held-out tasks across 6 suites (eliminates +-1.7-task n=30 noise)
+MIN_PROMOTION_TASKS = 100
+
+
+def collect_eval_provenance(
+    *,
+    domains_dir: Path | None = None,
+    lattice_url: str | None = None,
+    include_quarantined: bool = False,
+) -> dict[str, Any]:
+    """Capture exact code revision, dirty state, memory/sidecar identity, and notes-store snapshot."""
+    git_sha = "unknown"
+    git_branch = "unknown"
+    git_dirty = False
+    dirty_count = 0
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        git_branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=REPO_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        st = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=REPO_ROOT, text=True, stderr=subprocess.DEVNULL
+        ).splitlines()
+        dirty_count = len(st)
+        git_dirty = dirty_count > 0
+    except Exception:
+        pass
+
+    notes_hasher = hashlib.sha256()
+    notes_files = 0
+    notes_entries = 0
+    dom_root = domains_dir or (REPO_ROOT / "domains")
+    if dom_root.is_dir():
+        for rel_glob in (
+            "*/.natlang/kb/store.json",
+            "*/packages/*/.natlang/kb/store.json",
+            "*/.natlang/project_kb.json",
+            "*/packages/*/.natlang/project_kb.json",
+            "*/SKILL.md",
+            "*/packages/*/SKILL.md",
+        ):
+            for p in sorted(dom_root.glob(rel_glob)):
+                if not p.is_file():
+                    continue
+                notes_files += 1
+                raw = p.read_bytes()
+                notes_hasher.update(str(p.relative_to(dom_root)).encode("utf-8") + b"\0" + raw + b"\0")
+                if p.name in ("project_kb.json", "store.json"):
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                        entries = parsed.get("entries") if isinstance(parsed, dict) else parsed
+                        if isinstance(entries, list):
+                            notes_entries += len(entries)
+                    except Exception:
+                        pass
+
+    sidecar_info: dict[str, Any] | None = None
+    eff_lat = (lattice_url or os.environ.get("NATLANG_LATTICE_KB_URL") or "http://127.0.0.1:8765").strip().rstrip("/")
+    if eff_lat:
+        try:
+            with urllib.request.urlopen(f"{eff_lat}/health", timeout=2.0) as resp:
+                if int(getattr(resp, "status", 0)) == 200:
+                    hb = json.loads(resp.read().decode("utf-8"))
+                    sidecar_info = {
+                        "url": eff_lat,
+                        "status": hb.get("status"),
+                        "embedder_backend": hb.get("embedder_backend") or hb.get("embedder"),
+                        "router_trained": bool(hb.get("router_trained", False)),
+                        "router_fingerprint": hb.get("router_fingerprint"),
+                        "entries_digest": hb.get("entries_digest"),
+                        "total_entries": hb.get("total_entries") or hb.get("entries"),
+                        "banks": hb.get("banks"),
+                    }
+        except Exception:
+            sidecar_info = None
+
+    return {
+        "benchmark_series_version": (
+            "public-10x-v1-unfiltered" if include_quarantined else BENCHMARK_SERIES_VERSION
+        ),
+        "quarantined_task_count": 0 if include_quarantined else len(UNFAIR_OR_UNSOLVABLE_TASKS),
+        "git_sha": git_sha,
+        "git_branch": git_branch,
+        "git_dirty": git_dirty,
+        "dirty_files_count": dirty_count,
+        "notes_store_snapshot": {
+            "domains_dir": str(dom_root),
+            "files_hashed": notes_files,
+            "kb_entries": notes_entries,
+            "sha256": notes_hasher.hexdigest()[:16],
+        },
+        "memory_version": sidecar_info,
+    }
+
 
 def _save_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -276,17 +389,24 @@ def _extract_suite_metrics(report: dict[str, Any]) -> dict[str, Any]:
 def select_fast_pulse_tasks(
     tasks: Sequence[dict[str, Any]],
     *,
-    per_suite: int = 5,
-    seed: str = "pulse-v1",
+    per_suite: int = DEFAULT_PULSE_PER_SUITE,
+    seed: str = "pulse-v2",
+    exclude_quarantined: bool = True,
 ) -> list[dict[str, Any]]:
-    """Deterministically pick a stratified fast-pulse subset (~5 tasks/suite = 30 total).
+    """Deterministically pick a stratified held-out pulse subset (default 18/suite ≈ 108 total).
 
-    Stratifies round-robin across ``taskFamily`` (or ``difficulty``) using stable SHA-256
-    hashes of ``seed:task_id`` so every checkpoint / codebase / memory revision is evaluated
-    on the exact same compact, representative task set in ~10-15 minutes.
+    Filters out empirically verified unfair/unsolvable tasks by default (`exclude_quarantined=True`)
+    and stratifies round-robin across ``taskFamily`` (or ``difficulty``) using stable SHA-256
+    hashes of ``seed:task_id`` so every checkpoint / codebase / memory revision is ranked with
+    low variance on a fair, reproducible yardstick.
     """
-    if per_suite <= 0 or len(tasks) <= per_suite:
-        return list(tasks)
+    filtered = [
+        t for t in tasks
+        if (not exclude_quarantined)
+        or str(t.get("id") or t.get("taskId") or t.get("task_id") or "") not in UNFAIR_OR_UNSOLVABLE_TASKS
+    ]
+    if per_suite <= 0 or len(filtered) <= per_suite:
+        return list(filtered)
 
     def _task_id(t: dict[str, Any], idx: int) -> str:
         return str(t.get("id") or t.get("taskId") or t.get("task_id") or f"idx_{idx}")
@@ -295,7 +415,7 @@ def select_fast_pulse_tasks(
         return hashlib.sha256(f"{seed}:{tid}".encode("utf-8")).hexdigest()
 
     buckets: dict[str, list[tuple[str, dict[str, Any]]]] = collections.defaultdict(list)
-    for idx, t in enumerate(tasks):
+    for idx, t in enumerate(filtered):
         tid = _task_id(t, idx)
         stratum = str(t.get("taskFamily") or t.get("difficulty") or "default").strip() or "default"
         buckets[stratum].append((_stable_rank(tid), t))
@@ -322,7 +442,13 @@ def select_fast_pulse_tasks(
 
 
 def classify_failure_mode(rec: dict[str, Any]) -> str:
-    """Classify a failed evolve task result into an actionable hill-climbing failure bucket."""
+    """Classify a failed evolve task result into a causal, evidence-backed failure bucket.
+
+    Deliberately does NOT use raw turn/token counts (`turns >= 20` or `tokens >= 250k`) as
+    "context rot", because empirical audits showed ~60% of passing episodes share the exact
+    same turn/token profile. Actual failure evidence (missing tools, timeouts, loops, missing
+    artifacts, compile/syntax errors, contract mismatches, wrong answers) is checked first.
+    """
     if bool(rec.get("finalPassed") if "finalPassed" in rec else rec.get("passed")):
         return "passed"
     costs = rec.get("costs") or {}
@@ -333,10 +459,6 @@ def classify_failure_mode(rec: dict[str, Any]) -> str:
     warnings = " | ".join(str(w) for w in (rec.get("warnings") or ()))
     blob = f"{summary} {trace} {warnings}".lower()
 
-    if "timeout" in blob or "aborted due to timeout" in blob or "timed out" in blob:
-        return "timeout"
-    if "loop detected" in blob or "repeated_failed_action" in blob or "quiesced" in blob:
-        return "loop_breaker"
     if tokens == 0 and turns <= 1:
         return "zero_token_abort"
     if any(
@@ -358,8 +480,64 @@ def classify_failure_mode(rec: dict[str, Any]) -> str:
         )
     ):
         return "infra_or_missing_tool"
-    if turns >= 20 or tokens >= 250_000:
-        return "high_turn_context_rot"
+    if "timeout" in blob or "aborted due to timeout" in blob or "timed out" in blob:
+        return "timeout"
+    if "loop detected" in blob or "repeated_failed_action" in blob or "quiesced" in blob:
+        return "loop_breaker"
+    if any(
+        needle in blob
+        for needle in (
+            "missing answer",
+            "no such file or directory: 'answer",
+            "answer.json not found",
+            "answer.txt not found",
+            "answer.sql not found",
+            "solution.py not found",
+            "file not found",
+            "empty answer",
+        )
+    ):
+        return "missing_output_artifact"
+    if any(
+        needle in blob
+        for needle in (
+            "syntaxerror",
+            "indentationerror",
+            "compilation failed",
+            "compile error",
+            "undefined reference",
+            "cannot find module",
+            "error ts",
+            "parse error",
+            "operationalerror",
+        )
+    ):
+        return "syntax_or_compile_error"
+    if any(
+        needle in blob
+        for needle in (
+            "nameerror",
+            "attributeerror",
+            "keyerror",
+            "importerror",
+            "column count",
+            "schema mismatch",
+            "wrong format",
+            "jsondecodeerror",
+        )
+    ):
+        return "spec_or_contract_mismatch"
+    if any(
+        needle in blob
+        for needle in (
+            "contradicted earlier",
+            "re-read same file",
+            "lost earlier fact",
+            "context window exceeded",
+            "maximum context length",
+        )
+    ):
+        return "true_context_loss"
     if "verifier failed" in blob or "assertionerror" in blob or "expected" in blob or "mismatch" in blob or "exit 1" in blob:
         return "verifier_wrong_answer"
     if bool(rec.get("criticalFailure")):
@@ -688,9 +866,21 @@ def diagnose_arm(
             recommendations.append(
                 f"Fix `zero_token_abort` ({cnt} tasks): episodes aborted at turn 1 with 0 tokens — inspect server/sandbox startup errors before tuning prompts."
             )
-        elif mode == "high_turn_context_rot":
+        elif mode == "missing_output_artifact":
             recommendations.append(
-                f"Fix `high_turn_context_rot` ({cnt} tasks >=20 turns or >=250k tokens): enable learned output compaction, crisp helper scaffolding, and early answer drafting."
+                f"Fix `missing_output_artifact` ({cnt} tasks): agent did not write the expected output file — enforce explicit pre-return artifact existence checks."
+            )
+        elif mode == "syntax_or_compile_error":
+            recommendations.append(
+                f"Fix `syntax_or_compile_error` ({cnt} tasks): agent returned code or SQL that failed to parse/compile — enforce pre-return execution check."
+            )
+        elif mode == "spec_or_contract_mismatch":
+            recommendations.append(
+                f"Fix `spec_or_contract_mismatch` ({cnt} tasks): agent missed an interface name, schema column, or output contract — inspect task prompt vs verifier."
+            )
+        elif mode == "true_context_loss":
+            recommendations.append(
+                f"Fix `true_context_loss` ({cnt} tasks): explicit context-window exhaustion or repeated redundant re-reads detected."
             )
         elif mode == "timeout":
             recommendations.append(
@@ -891,6 +1081,12 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         raise ValueError(f"--best-of-n must be >= 1 (received {best_of_n})")
     spec_critic = bool(getattr(args, "spec_critic", False))
 
+    include_quarantined = bool(getattr(args, "include_quarantined", False))
+    provenance = collect_eval_provenance(
+        domains_dir=domains_dir,
+        include_quarantined=include_quarantined,
+    )
+
     def _run_one_suite(suite: str) -> dict[str, Any]:
         tasks_src = suite_dir / suite / "tasks.json"
         if not tasks_src.is_file():
@@ -898,9 +1094,16 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         raw_tasks = json.loads(tasks_src.read_text(encoding="utf-8"))
         if not isinstance(raw_tasks, list):
             raise ValueError(f"Expected JSON list in {tasks_src}")
+        if not include_quarantined:
+            raw_tasks = [
+                t for t in raw_tasks
+                if str(t.get("id") or t.get("taskId") or t.get("task_id") or "") not in UNFAIR_OR_UNSOLVABLE_TASKS
+            ]
         if getattr(args, "fast_pulse", False):
-            per_suite = int(getattr(args, "pulse_per_suite", 5) or 5)
-            raw_tasks = select_fast_pulse_tasks(raw_tasks, per_suite=per_suite)
+            per_suite = int(getattr(args, "pulse_per_suite", DEFAULT_PULSE_PER_SUITE) or DEFAULT_PULSE_PER_SUITE)
+            raw_tasks = select_fast_pulse_tasks(
+                raw_tasks, per_suite=per_suite, exclude_quarantined=not include_quarantined
+            )
         elif args.limit and args.limit > 0:
             raw_tasks = raw_tasks[: args.limit]
 
@@ -1019,8 +1222,21 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         for suite in suites:
             arm_suites[suite] = _run_one_suite(suite)
 
+    total_eval_tasks = sum(int(v.get("total", 0)) for v in arm_suites.values() if isinstance(v, dict))
+    total_eval_passed = sum(int(v.get("passed", 0)) for v in arm_suites.values() if isinstance(v, dict))
+    by_domain: dict[str, dict[str, Any]] = {}
+    for sname, sdata in arm_suites.items():
+        if not isinstance(sdata, dict):
+            continue
+        dom = str(sdata.get("domain") or SUITE_DEFAULT_DOMAIN.get(sname, "unknown"))
+        bucket = by_domain.setdefault(dom, {"passed": 0, "total": 0})
+        bucket["passed"] += int(sdata.get("passed", 0))
+        bucket["total"] += int(sdata.get("total", 0))
+    for bucket in by_domain.values():
+        bucket["pass_pct"] = round(100.0 * bucket["passed"] / max(1, bucket["total"]), 2)
+
     arm_summary = {
-        "schema": "natlang.public-10x-arm-summary/v1",
+        "schema": "natlang.public-10x-arm-summary/v2",
         "generated_at": _utc_timestamp(),
         "arm": args.arm,
         "server": args.server,
@@ -1035,6 +1251,14 @@ def cmd_run_arm(args: argparse.Namespace) -> int:
         **({"spec_critic": True} if getattr(args, "spec_critic", False) else {}),
         **({"best_of_n": int(getattr(args, "best_of_n", 1))} if int(getattr(args, "best_of_n", 1) or 1) > 1 else {}),
         "suite_dir": str(suite_dir),
+        "provenance": provenance,
+        "overall": {
+            "passed": total_eval_passed,
+            "total": total_eval_tasks,
+            "pass_pct": round(100.0 * total_eval_passed / max(1, total_eval_tasks), 2),
+        },
+        "by_domain": by_domain,
+        "promotion_eligible": (total_eval_tasks >= MIN_PROMOTION_TASKS) and (not include_quarantined),
         "suites": arm_suites,
     }
     _save_json(out_dir / "arm_summary.json", arm_summary)
@@ -1369,7 +1593,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument(
         "--fast-pulse",
         action="store_true",
-        help="Run a deterministic stratified fast-pulse subset (~5 tasks/suite = 30 total) for rapid hill-climbing",
+        help="Run a deterministic stratified held-out pulse subset (default 18 tasks/suite ≈ 108 total across 6 suites, quarantined unfair tasks excluded)",
     )
     p_run.add_argument(
         "--skip-existing",
@@ -1379,8 +1603,13 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument(
         "--pulse-per-suite",
         type=int,
-        default=5,
-        help="Tasks per suite when --fast-pulse is enabled (default: 5 -> 30 tasks across 6 suites)",
+        default=DEFAULT_PULSE_PER_SUITE,
+        help=f"Tasks per suite when --fast-pulse is enabled (default: {DEFAULT_PULSE_PER_SUITE} -> ~108 tasks across 6 suites; <100 marks promotion_eligible=false)",
+    )
+    p_run.add_argument(
+        "--include-quarantined",
+        action="store_true",
+        help="Include quarantined unfair/unsolvable tasks for historical series comparison only (marks promotion_eligible=false)",
     )
     p_run.add_argument(
         "--suite-workers",

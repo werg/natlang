@@ -15,12 +15,16 @@ import glob
 import json
 import os
 import re
+import sys
 import time
 
 from data_service import handler, QueryError, DATA, REPO, DASH
 from data_items import OPS, CACHE, read_json, jsonl, sig, line_index, task_summary, manifest_summary, is_held
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+_NEURALESE_SRC = os.path.join(REPO, 'training', 'neuralese')
+if os.path.isdir(_NEURALESE_SRC) and _NEURALESE_SRC not in sys.path:
+    sys.path.insert(0, _NEURALESE_SRC)
 from natlang_neuralese.common.paths import root as _root  # noqa: E402  (machine roots; the catalog never hard-codes them)
 ROOTS = {name: str(_root(name)) for name in ('data_nvme', 'data_hdd', 'repo', 'archive')}
 HDD = ROOTS['data_hdd']

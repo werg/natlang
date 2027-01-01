@@ -41,16 +41,26 @@ import torch
 import torch.nn.functional as F
 
 _REPO_PARENT = Path(__file__).resolve().parents[2].parent
-LLAMA_CPP_DIR = Path(os.environ.get("NATLANG_LLAMA_CPP_DIR") or (_REPO_PARENT / "llama.cpp-neuralese"))
+_LLAMA_CANDIDATES = (
+    Path(os.environ["NATLANG_LLAMA_CPP_DIR"]) if os.environ.get("NATLANG_LLAMA_CPP_DIR") else None,
+    _REPO_PARENT / "llama.cpp-neuralese",
+    Path.home() / "llama.cpp-neuralese",
+)
+LLAMA_CPP_DIR = next((p for p in _LLAMA_CANDIDATES if p is not None and p.is_dir()), _REPO_PARENT / "llama.cpp-neuralese")
 LLAMA_SERVER_BIN = LLAMA_CPP_DIR / "build-cpu" / "bin" / "llama-server"
 GGUF_PY_DIR = LLAMA_CPP_DIR / "gguf-py"
-HINDSIGHT_KB_SRC = Path(os.environ.get("NATLANG_HINDSIGHT_KB") or (_REPO_PARENT / "hindsight-kb")) / "src"
+_HINDSIGHT_CANDIDATES = (
+    Path(os.environ["NATLANG_HINDSIGHT_KB"]) if os.environ.get("NATLANG_HINDSIGHT_KB") else None,
+    _REPO_PARENT / "hindsight-kb",
+    Path.home() / "hindsight-kb",
+)
+HINDSIGHT_KB_SRC = next((p for p in _HINDSIGHT_CANDIDATES if p is not None and p.is_dir()), _REPO_PARENT / "hindsight-kb") / "src"
 
 for _p in (GGUF_PY_DIR, LLAMA_CPP_DIR, HINDSIGHT_KB_SRC):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import gguf  # noqa: E402
+gguf = pytest.importorskip("gguf")
 from safetensors.torch import save_file  # noqa: E402
 
 from convert_position_memory_to_gguf import export_position_memory_to_gguf  # noqa: E402

@@ -441,15 +441,38 @@ class HashOrthogonalEmbedder:
         embedding_model: str = "text-embedding-3-small",
         embedding_api_key: str | None = None,
         embedding_timeout_s: float = 5.0,
+        local_embedding_model: str | None = None,
     ) -> None:
         self.dim = int(dim)
         self.vocab_buckets = int(vocab_buckets)
         self.seed = int(seed)
-        self.version = f"hash_orth_v1_d{self.dim}_b{self.vocab_buckets}_s{self.seed}"
         self.embedding_url = embedding_url.strip() if embedding_url else None
         self.embedding_model = embedding_model
         self.embedding_api_key = embedding_api_key
         self.embedding_timeout_s = float(embedding_timeout_s)
+        self._local_model_spec = (local_embedding_model or "").strip() or None
+        self._local_tokenizer: Any = None
+        self._local_model: Any = None
+        self._local_model_name: str | None = None
+        self._local_lock = threading.Lock()
+        self._local_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
+        self._local_cache_cap = 4096
+        self._local_load_attempted = False
+        if self._local_model_spec and self._local_model_spec.lower() not in ("none", "hash", "off"):
+            self._init_local_neural_encoder(self._local_model_spec)
+
+        if self._local_model is not None and self._local_model_name:
+            self.backend = f"local_neural:{self._local_model_name}"
+            self.is_neural = True
+            self.version = f"neural_local_v1_{re.sub(r'[^a-zA-Z0-9._-]+', '_', self._local_model_name)}_d{self.dim}"
+        elif self.embedding_url:
+            self.backend = f"remote_openai:{self.embedding_model}"
+            self.is_neural = True
+            self.version = f"neural_remote_v1_{re.sub(r'[^a-zA-Z0-9._-]+', '_', self.embedding_model)}_d{self.dim}"
+        else:
+            self.backend = "hash_fallback"
+            self.is_neural = False
+            self.version = f"hash_orth_v1_d{self.dim}_b{self.vocab_buckets}_s{self.seed}"
 
         gen = torch.Generator(device="cpu").manual_seed(self.seed)
         raw = torch.randn(self.vocab_buckets, self.dim, generator=gen, dtype=torch.float32)
@@ -457,6 +480,90 @@ class HashOrthogonalEmbedder:
         self._proj: torch.Tensor = q.contiguous()  # (vocab_buckets, dim)
         self._ext_proj_cache: dict[int, torch.Tensor] = {}
         self._ext_lock = threading.Lock()
+
+    @staticmethod
+    def _discover_cached_local_embedder() -> str | None:
+        hub = Path.home() / ".cache" / "huggingface" / "hub"
+        candidates = (
+            ("google/embeddinggemma-2", "models--google--embeddinggemma-2"),
+            ("Qwen/Qwen3-Embedding-0.6B", "models--Qwen--Qwen3-Embedding-0.6B"),
+            ("perplexity-ai/pplx-embed-v2-late-0.6b", "models--perplexity-ai--pplx-embed-v2-late-0.6b"),
+        )
+        for repo_id, folder in candidates:
+            snap_root = hub / folder / "snapshots"
+            if snap_root.is_dir():
+                snaps = sorted(p for p in snap_root.iterdir() if p.is_dir())
+                if snaps:
+                    return str(snaps[-1])
+        return None
+
+    def _init_local_neural_encoder(self, spec: str) -> None:
+        if self._local_load_attempted:
+            return
+        self._local_load_attempted = True
+        model_path = self._discover_cached_local_embedder() if spec.lower() == "auto" else spec
+        if not model_path:
+            return
+        try:
+            from transformers import AutoModel, AutoTokenizer
+
+            tok = AutoTokenizer.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
+            mdl = AutoModel.from_pretrained(
+                model_path,
+                local_files_only=True,
+                trust_remote_code=True,
+                torch_dtype=torch.float32,
+            )
+            mdl.eval()
+            self._local_tokenizer = tok
+            self._local_model = mdl
+            self._local_model_name = Path(model_path).parent.parent.name if "snapshots" in str(model_path) else str(model_path)
+        except Exception:
+            self._local_tokenizer = None
+            self._local_model = None
+            self._local_model_name = None
+
+    def _try_local_neural_embed(self, texts: Sequence[str]) -> torch.Tensor | None:
+        if self._local_model is None or self._local_tokenizer is None or not texts:
+            return None
+        with self._local_lock:
+            out_vecs: list[torch.Tensor | None] = [None] * len(texts)
+            uncached_idx: list[int] = []
+            uncached_texts: list[str] = []
+            for i, txt in enumerate(texts):
+                key = txt[:2000]
+                cached = self._local_cache.get(key)
+                if cached is not None:
+                    self._local_cache.move_to_end(key)
+                    out_vecs[i] = cached
+                else:
+                    uncached_idx.append(i)
+                    uncached_texts.append(key if key.strip() else " ")
+            if uncached_texts:
+                try:
+                    encoded = self._local_tokenizer(
+                        uncached_texts,
+                        padding=True,
+                        truncation=True,
+                        max_length=256,
+                        return_tensors="pt",
+                    )
+                    with torch.no_grad():
+                        outputs = self._local_model(**encoded)
+                        hidden = outputs.last_hidden_state.to(torch.float32)
+                        mask = encoded["attention_mask"].unsqueeze(-1).to(torch.float32)
+                        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+                        projected = self._project_external(pooled)
+                    for j, idx in enumerate(uncached_idx):
+                        vec = projected[j].detach().cpu()
+                        out_vecs[idx] = vec
+                        ck = texts[idx][:2000]
+                        self._local_cache[ck] = vec
+                        while len(self._local_cache) > self._local_cache_cap:
+                            self._local_cache.popitem(last=False)
+                except Exception:
+                    return None
+            return torch.stack([v for v in out_vecs if v is not None], dim=0)
 
     def _project_external(self, vec: torch.Tensor) -> torch.Tensor:
         src_dim = int(vec.shape[-1])
@@ -565,10 +672,12 @@ class HashOrthogonalEmbedder:
                     missing_idx.append(i)
             if missing_idx:
                 missing_texts = [texts[i] for i in missing_idx]
-                remote = self._try_remote_embed(missing_texts)
-                if remote is not None:
+                dense = self._try_local_neural_embed(missing_texts)
+                if dense is None:
+                    dense = self._try_remote_embed(missing_texts)
+                if dense is not None:
                     for j, idx in enumerate(missing_idx):
-                        out[idx] = remote[j]
+                        out[idx] = dense[j]
                 else:
                     bags = torch.stack([self._featurize_single(t) for t in missing_texts], dim=0)
                     vecs = F.normalize(bags @ self._proj, dim=-1, eps=1e-8)
@@ -730,6 +839,8 @@ class LatticeKbSidecarEngine:
         embedding_url: str | None = None,
         embedding_model: str = "text-embedding-3-small",
         embedding_api_key: str | None = None,
+        local_embedding_model: str | None = None,
+        causal_outcomes_path: str | Path | None = None,
         torch_threads: int = 1,
     ) -> None:
         torch.set_num_threads(max(1, int(torch_threads)))
@@ -754,7 +865,16 @@ class LatticeKbSidecarEngine:
             embedding_url=embedding_url,
             embedding_model=embedding_model,
             embedding_api_key=embedding_api_key,
+            local_embedding_model=local_embedding_model,
         )
+        self.causal_outcomes_path: Path | None = (
+            Path(causal_outcomes_path).resolve() if causal_outcomes_path else None
+        )
+        self._causal_outcomes_logged = 0
+        self._router_trained = False
+        self._router_train_steps = 0
+        self._router_eval_vs_bm25: dict[str, Any] | None = None
+        self._causal_lock = threading.Lock()
 
         # Canonical shared SharedSimplexRouter + LatticeValueWalker so all domain/arena lattices
         # share exact algebraic coordinates & neural walker state for merging.
@@ -1147,7 +1267,13 @@ class LatticeKbSidecarEngine:
             "shared_bank_hits": shared_hits,
             "store_resyncs": store_resyncs,
             "router_fingerprint": self.router_fingerprint,
+            "router_trained": self._router_trained,
+            "router_train_steps": self._router_train_steps,
+            "router_eval_vs_bm25": self._router_eval_vs_bm25,
+            "causal_outcomes_logged": self._causal_outcomes_logged,
             "embedder_version": self.embedder.version,
+            "embedder_backend": self.embedder.backend,
+            "embedder_is_neural": self.embedder.is_neural,
             "uptime_s": round(time.time() - self.started_at, 2),
         }
 
@@ -1492,6 +1618,9 @@ class LatticeKbSidecarEngine:
                 "query_ms": round(query_ms, 2),
                 "entry_count": len(bank.entries),
                 "eligible_count": len(eligible_entries),
+                "embedder_backend": self.embedder.backend,
+                "embedder_is_neural": self.embedder.is_neural,
+                "router_trained": self._router_trained,
                 **nodes,
             }
 
@@ -1554,6 +1683,290 @@ class LatticeKbSidecarEngine:
             "namespace": namespace,
             "updated": updated,
             "signal": round(signal, 6),
+        }
+
+    def record_causal_outcome(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Record a counterfactual `(query, note, helped/hurt, delta_score)` label for causal KB credit & router training."""
+        domain_root_raw = body.get("domain_root") or body.get("domainRoot") or body.get("project_root") or body.get("projectRoot")
+        namespace = _normalize_namespace(body.get("namespace"), domain_root_raw)
+        domain_root = _resolve_domain_root(namespace, domain_root_raw)
+        query_text = str(body.get("query") or "").strip()
+        note_id = str(body.get("note_id") or body.get("noteId") or body.get("record_id") or body.get("recordId") or "").strip()
+        if not query_text or not note_id:
+            raise ValueError("causal-outcome requires non-empty 'query' and 'note_id'")
+        delta_score = float(body.get("delta_score", body.get("deltaScore", 0.0)))
+        if not math.isfinite(delta_score):
+            delta_score = 0.0
+        raw_label = str(body.get("label") or "").strip().lower()
+        if raw_label not in ("helped", "hurt", "neutral"):
+            raw_label = "helped" if delta_score > 0.01 else ("hurt" if delta_score < -0.01 else "neutral")
+
+        with self._registry_lock:
+            bank = self._banks.get(namespace) or self._ephemeral_banks.get(namespace)
+        if bank is None:
+            bank = self._get_or_create_bank(namespace, domain_root)
+
+        note_text = str(body.get("note_text") or body.get("noteText") or "").strip()
+        note_scope = str(body.get("note_scope") or body.get("noteScope") or "").strip()
+        updated = 0
+        with bank.lock:
+            self._ensure_hydrated_locked(bank, allow_disk_hydrate=True)
+            entry = bank.entries.get(note_id)
+            if entry is not None:
+                if not note_text:
+                    note_text = str(entry.get("text") or "")
+                if not note_scope:
+                    note_scope = str(entry.get("scope") or "")
+                trials = int(entry.get("causalTrials", 0)) + 1
+                helped = int(entry.get("causalHelped", 0)) + (1 if raw_label == "helped" else 0)
+                hurt = int(entry.get("causalHurt", 0)) + (1 if raw_label == "hurt" else 0)
+                prev_mean = float(entry.get("causalMeanDelta", entry.get("observedLift", 0.0)))
+                new_mean = ((prev_mean * (trials - 1)) + delta_score) / float(trials)
+                entry["causalTrials"] = trials
+                entry["causalHelped"] = helped
+                entry["causalHurt"] = hurt
+                entry["causalMeanDelta"] = round(new_mean, 6)
+                entry["uses"] = max(int(entry.get("uses", 0)) + 1, trials)
+                entry["observedLift"] = round(max(-1.0, min(1.0, new_mean)), 6)
+                bank.updated_at = time.time()
+                bank.entries_digest = _compute_entries_digest([bank.entries[r] for r in bank.record_order])
+                updated = 1
+
+        row = {
+            "schema": "natlang.causal-note-outcome/1",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "namespace": namespace,
+            "query": query_text[:1000],
+            "note_id": note_id,
+            "note_scope": note_scope,
+            "note_text": note_text[:1200],
+            "task_id": str(body.get("task_id") or body.get("taskId") or ""),
+            "source_group": str(body.get("source_group") or body.get("sourceGroup") or ""),
+            "score_with_notes": float(body.get("score_with_notes", body.get("scoreWithNotes", 0.0))),
+            "score_without_notes": float(body.get("score_without_notes", body.get("scoreWithoutNotes", 0.0))),
+            "delta_score": round(delta_score, 6),
+            "label": raw_label,
+        }
+        target_log = self.causal_outcomes_path
+        if target_log is None and domain_root is not None:
+            target_log = domain_root / ".natlang" / "kb" / "causal_note_outcomes.jsonl"
+        if target_log is not None:
+            with self._causal_lock:
+                target_log.parent.mkdir(parents=True, exist_ok=True)
+                with target_log.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                self._causal_outcomes_logged += 1
+        else:
+            with self._causal_lock:
+                self._causal_outcomes_logged += 1
+        return {
+            "ok": True,
+            "namespace": namespace,
+            "updated": updated,
+            "label": raw_label,
+            "delta_score": round(delta_score, 6),
+            "causal_outcomes_logged": self._causal_outcomes_logged,
+            "log_path": str(target_log) if target_log is not None else None,
+        }
+
+    def train_router(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Train SharedSimplexRouter + LatticeValueWalker on causal `(query, note, helped/hurt)` labels and benchmark vs BM25."""
+        domain_root_raw = body.get("domain_root") or body.get("domainRoot") or body.get("project_root") or body.get("projectRoot")
+        namespace = _normalize_namespace(body.get("namespace"), domain_root_raw)
+        domain_root = _resolve_domain_root(namespace, domain_root_raw)
+        steps = max(1, min(200, int(body.get("steps", 30))))
+        lr = max(1e-5, min(1e-1, float(body.get("lr", 3e-3))))
+
+        rows: list[dict[str, Any]] = []
+        raw_outcomes = body.get("outcomes")
+        if isinstance(raw_outcomes, list):
+            for item in raw_outcomes:
+                if isinstance(item, Mapping):
+                    rows.append(dict(item))
+        dataset_path_raw = body.get("dataset_path") or body.get("datasetPath")
+        candidate_paths: list[Path] = []
+        if dataset_path_raw:
+            candidate_paths.append(Path(str(dataset_path_raw)).resolve())
+        elif self.causal_outcomes_path is not None:
+            candidate_paths.append(self.causal_outcomes_path)
+        elif domain_root is not None:
+            candidate_paths.append(domain_root / ".natlang" / "kb" / "causal_note_outcomes.jsonl")
+        for path in candidate_paths:
+            if path.is_file():
+                for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                        if isinstance(parsed, dict):
+                            rows.append(parsed)
+                    except json.JSONDecodeError:
+                        continue
+
+        # Keep informative helped/hurt causal pairs with non-empty query and note text.
+        labeled: list[dict[str, Any]] = []
+        for r in rows:
+            q = str(r.get("query") or "").strip()
+            nt = str(r.get("note_text") or r.get("noteText") or "").strip()
+            lbl = str(r.get("label") or "").strip().lower()
+            delta = float(r.get("delta_score", r.get("deltaScore", 0.0)))
+            if not q or not nt:
+                continue
+            if lbl not in ("helped", "hurt"):
+                if delta > 0.01:
+                    lbl = "helped"
+                elif delta < -0.01:
+                    lbl = "hurt"
+                else:
+                    continue
+            labeled.append({
+                "query": q,
+                "note_id": str(r.get("note_id") or r.get("noteId") or ""),
+                "note_text": nt,
+                "delta_score": delta,
+                "positive": lbl == "helped",
+            })
+
+        if len(labeled) < 4:
+            return {
+                "ok": False,
+                "error": f"Need at least 4 helped/hurt causal pairs to train router (found {len(labeled)})",
+                "pairs_found": len(labeled),
+            }
+
+        # Deterministic 80/20 train/val split by query+note hash.
+        train_rows: list[dict[str, Any]] = []
+        val_rows: list[dict[str, Any]] = []
+        for r in labeled:
+            bucket = int(hashlib.sha256(f"{r['query']}|{r['note_text']}".encode("utf-8")).hexdigest()[:8], 16) % 5
+            if bucket == 0:
+                val_rows.append(r)
+            else:
+                train_rows.append(r)
+        if not val_rows:
+            val_rows = train_rows[-max(2, len(train_rows) // 5):]
+            train_rows = train_rows[:-len(val_rows)]
+        if not train_rows:
+            train_rows = list(labeled)
+
+        def _compute_auc(scores: Sequence[float], labels: Sequence[bool]) -> float:
+            pos = [s for s, y in zip(scores, labels) if y]
+            neg = [s for s, y in zip(scores, labels) if not y]
+            if not pos or not neg:
+                return 0.5
+            wins = 0.0
+            for p in pos:
+                for n in neg:
+                    if p > n:
+                        wins += 1.0
+                    elif abs(p - n) <= 1e-12:
+                        wins += 0.5
+            return wins / float(len(pos) * len(neg))
+
+        # Plain BM25/IDF lexical baseline on validation pairs.
+        val_entries_fake = [
+            {"recordId": f"v{i}", "text": r["note_text"], "scope": "domain:eval"}
+            for i, r in enumerate(val_rows)
+        ]
+        bm25_scores: list[float] = []
+        for i, r in enumerate(val_rows):
+            s_vec = _build_idf_scores(r["query"], [val_entries_fake[i]])
+            bm25_scores.append(float(s_vec[0]) if s_vec else 0.0)
+        val_labels = [bool(r["positive"]) for r in val_rows]
+        bm25_val_auc = _compute_auc(bm25_scores, val_labels)
+
+        # Embed train + val queries and notes.
+        tr_q = self.embedder.embed_texts([r["query"] for r in train_rows])
+        tr_n = self.embedder.embed_texts([r["note_text"] for r in train_rows])
+        tr_y = torch.tensor([1.0 if r["positive"] else -1.0 for r in train_rows], dtype=torch.float32)
+        va_q = self.embedder.embed_texts([r["query"] for r in val_rows])
+        va_n = self.embedder.embed_texts([r["note_text"] for r in val_rows])
+
+        # Build a scratch memory populated with the positive training notes so router/walker learn to
+        # route helpful queries toward helpful note payloads and suppress harmful ones.
+        pos_mask = tr_y > 0
+        if not bool(pos_mask.any()):
+            return {"ok": False, "error": "Need at least 1 'helped' pair to train router", "pairs_found": len(labeled)}
+
+        train_mem = self._new_memory()
+        with torch.no_grad():
+            train_mem.write(tr_n[pos_mask], tr_n[pos_mask])
+
+        def _eval_lattice_val() -> tuple[float, float]:
+            self.shared_router.eval()
+            self.shared_walker.eval()
+            with torch.no_grad():
+                ro = train_mem.read(va_q, return_details=False)
+                pred = F.normalize(ro.values.float(), dim=-1, eps=1e-8)
+                sims = (pred * va_n).sum(dim=-1).tolist()
+            auc = _compute_auc(sims, val_labels)
+            pos_mean = sum(s for s, y in zip(sims, val_labels) if y) / max(1, sum(1 for y in val_labels if y))
+            neg_mean = sum(s for s, y in zip(sims, val_labels) if not y) / max(1, sum(1 for y in val_labels if not y))
+            return auc, float(pos_mean - neg_mean)
+
+        pre_val_auc, pre_gap = _eval_lattice_val()
+
+        params = list(self.shared_router.parameters()) + list(self.shared_walker.parameters())
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+        self.shared_router.train()
+        self.shared_walker.train()
+        final_loss = 0.0
+        for _ in range(steps):
+            opt.zero_grad(set_to_none=True)
+            ro = train_mem.read(tr_q, return_details=False)
+            pred = F.normalize(ro.values.float(), dim=-1, eps=1e-8)
+            cos = (pred * tr_n).sum(dim=-1)
+            # Push helped pairs toward +1.0 and hurt pairs below 0.0 with margin.
+            pos_loss = F.relu(0.85 - cos[pos_mask]).mean()
+            neg_mask = ~pos_mask
+            neg_loss = F.relu(cos[neg_mask] - 0.10).mean() if bool(neg_mask.any()) else torch.tensor(0.0)
+            loss = pos_loss + neg_loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+            final_loss = float(loss.detach().item())
+
+        self.shared_router.eval()
+        self.shared_walker.eval()
+        # Re-populate train_mem under updated router coordinates before measuring held-out val AUC.
+        with torch.no_grad():
+            train_mem = self._new_memory()
+            train_mem.write(tr_n[pos_mask], tr_n[pos_mask])
+        post_val_auc, post_gap = _eval_lattice_val()
+
+        self.router_fingerprint = self._compute_router_fingerprint(self.shared_router)
+        self._router_trained = True
+        self._router_train_steps += steps
+        eval_report = {
+            "train_pairs": len(train_rows),
+            "val_pairs": len(val_rows),
+            "pre_train_val_auc": round(pre_val_auc, 4),
+            "post_train_val_auc": round(post_val_auc, 4),
+            "bm25_val_auc": round(bm25_val_auc, 4),
+            "pre_train_helped_minus_hurt": round(pre_gap, 4),
+            "post_train_helped_minus_hurt": round(post_gap, 4),
+            "lattice_beats_bm25": bool(post_val_auc >= bm25_val_auc),
+            "final_loss": round(final_loss, 6),
+        }
+        self._router_eval_vs_bm25 = eval_report
+
+        # Re-index loaded banks under the updated router coordinates so subsequent reads match.
+        rebuilt_banks = 0
+        for b in self._all_banks_snapshot():
+            with b.lock:
+                if b.entries:
+                    self._rebuild_bank_from_entries_locked(b, [b.entries[rid] for rid in b.record_order])
+                    rebuilt_banks += 1
+
+        return {
+            "ok": True,
+            "namespace": namespace,
+            "router_trained": True,
+            "router_train_steps": self._router_train_steps,
+            "router_fingerprint": self.router_fingerprint,
+            "rebuilt_banks": rebuilt_banks,
+            "eval_vs_bm25": eval_report,
         }
 
     def merge(self, body: Mapping[str, Any]) -> dict[str, Any]:
@@ -2088,6 +2501,12 @@ class _LatticeKbRequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/v1/kb/outcome":
                 self._send_json(HTTPStatus.OK, engine.record_outcome(body))
                 return
+            if parsed.path == "/v1/kb/causal-outcome":
+                self._send_json(HTTPStatus.OK, engine.record_causal_outcome(body))
+                return
+            if parsed.path == "/v1/kb/train-router":
+                self._send_json(HTTPStatus.OK, engine.train_router(body))
+                return
             if parsed.path == "/v1/kb/merge":
                 self._send_json(HTTPStatus.OK, engine.merge(body))
                 return
@@ -2144,6 +2563,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--embedding-url", default=os.environ.get("NATLANG_EMBEDDING_URL") or None)
     p.add_argument("--embedding-model", default=os.environ.get("NATLANG_EMBEDDING_MODEL", "text-embedding-3-small"))
     p.add_argument(
+        "--local-embedding-model",
+        default=os.environ.get("NATLANG_LOCAL_EMBEDDING_MODEL", "auto"),
+        help="Local HuggingFace dense embedding model ('auto' discovers cached EmbeddingGemma/Qwen3-Embedding; 'hash' forces hash fallback)",
+    )
+    p.add_argument(
+        "--causal-outcomes-path",
+        default=os.environ.get("NATLANG_CAUSAL_NOTE_OUTCOMES_PATH") or None,
+        help="Shared JSONL path where counterfactual (query, note, helped/hurt) outcomes are logged (defaults to per-domain .natlang/kb/causal_note_outcomes.jsonl)",
+    )
+    p.add_argument(
         "--preload-domain",
         action="append",
         default=[],
@@ -2178,6 +2607,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         embedding_url=args.embedding_url,
         embedding_model=args.embedding_model,
         embedding_api_key=os.environ.get("NATLANG_EMBEDDING_API_KEY") or os.environ.get("OPENAI_API_KEY"),
+        local_embedding_model=args.local_embedding_model,
+        causal_outcomes_path=args.causal_outcomes_path,
         torch_threads=args.torch_threads,
     )
     for dom in args.preload_domain:

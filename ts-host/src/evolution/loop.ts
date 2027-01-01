@@ -12,7 +12,9 @@
  *  - Capability scores separate mounted availability from actual exercised invocations/milestones.
  */
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
+  appendFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -136,6 +138,8 @@ export type DomainExecutorFn = (ctx: {
   domainRoot: string;
   /** Optional remaining wall-clock budget in seconds (set for staged best-of-N candidate >= 1). */
   remainingSeconds?: number;
+  /** Optional KB record IDs suppressed during paired causal counterfactual note evaluation. */
+  suppressKbIds?: readonly string[];
 }) => Promise<ExecutorRunOutput> | ExecutorRunOutput;
 
 export type ArchitectInterventionResult = {
@@ -891,6 +895,20 @@ export async function runLivingEvolutionStep(options: {
       milestones: MilestoneEvent[];
     }>
   >;
+  /**
+   * Fraction in `[0, 1]` of tasks with applied KB notes that run a paired counterfactual no-note probe
+   * to measure true causal lift `score_with_notes - score_without_notes` (default `0.25`; `0` disables).
+   */
+  causalNoteProbeRate?: number;
+  /** Optional JSONL path where measured `(query, note, helped/hurt, deltaScore)` causal pairs are appended. */
+  causalNoteDatasetPath?: string;
+  /** Optional unseen sibling tasks (same family/domain, distinct id & sourceGroup) used to gate shared edits. */
+  unseenFamilyTasks?: readonly DomainTaskSpec[];
+  /** When `unseenFamilyTasks` are supplied, require non-regressing and (when any unseen sibling fails baseline) strictly positive unseen-family lift before admitting shared edits (default true). */
+  requireUnseenFamilyGain?: boolean;
+  /** Provenance metadata recording whether self-improvement is running in an isolated staging copy. */
+  isolatedWorkspace?: boolean;
+  sourceDomainRoot?: string;
 }): Promise<EvolutionStepResult> {
   const domainRoot = resolve(options.domainRoot);
   const { task } = options;
@@ -937,6 +955,9 @@ export async function runLivingEvolutionStep(options: {
     const packageVersions = Object.fromEntries(bundle.mounted.map((p) => [p.id, p.version]));
     const baseProvenance: RunProvenance = {
       ...gitProv,
+      ...(options.isolatedWorkspace !== undefined ? { isolatedWorkspace: options.isolatedWorkspace } : {}),
+      ...(options.sourceDomainRoot ? { sourceDomainRoot: resolve(options.sourceDomainRoot) } : {}),
+      workingDomainRoot: domainRoot,
       packageVersions,
       environmentKind: env.kind,
       ...(task.dockerImage ? { dockerImage: task.dockerImage } : {}),
@@ -1134,17 +1155,164 @@ export async function runLivingEvolutionStep(options: {
         initialRun.traceSummary ?? '',
       );
 
-    // Credit-assign Experience KB records actually injected into the initial attempt with symmetric
-    // pass/fail lift (+0.35 / -0.35) so noisy lessons cannot drift positive on low pass rates and
-    // genuinely harmful lessons accumulate negative lift and get suppressed from retrieval.
-    if (elig.canLearn && !initialInfraFailure && initialRun.appliedKbIds?.length) {
-      const initialKbLift = initialCritical ? -1.0 : initialPassed ? 0.35 : -0.35;
-      recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, initialRun.appliedKbIds, initialKbLift, {
-        queryText: task.prompt.slice(0, 480),
-        heldExcluded: !elig.canLearn,
-        taskId: task.id,
-        sourceGroup: task.sourceGroup,
-      });
+    // Causal counterfactual note credit: NEVER assign fake ±0.35 lift from raw pass/fail (which rewards
+    // notes attached to easy tasks). Instead, run paired with-notes vs without-notes counterfactual probes
+    // on a deterministic fraction of tasks (`causalNoteProbeRate`, default 0.25) and credit only the real
+    // causal delta `scoreWithNotes - scoreWithoutNotes`, exporting `(query, note, helped/hurt)` labels to
+    // both `causal_note_outcomes.jsonl` and the live Lattice KB sidecar for retriever training.
+    const probeRate =
+      typeof options.causalNoteProbeRate === 'number' && Number.isFinite(options.causalNoteProbeRate)
+        ? Math.max(0, Math.min(1, options.causalNoteProbeRate))
+        : 0.25;
+    const appliedKbIds = [...new Set((initialRun.appliedKbIds ?? []).filter(Boolean))];
+    if (elig.canLearn && !initialInfraFailure && appliedKbIds.length > 0 && probeRate > 0) {
+      const hashBucket =
+        createHash('sha256').update(`causal-probe:${task.id}`).digest().readUInt32BE(0) / 0xffffffff;
+      if (probeRate >= 1 || hashBucket < probeRate) {
+        const strippedDomainRoot = mkdtempSync(join(tmpdir(), 'natlang-causal-nonote-'));
+        try {
+          copyDomainForCandidate(domainRoot, strippedDomainRoot);
+          const appliedSet = new Set(appliedKbIds);
+          const noteMetaById = new Map<string, { scope: string; text: string }>();
+          const kbRoots = [
+            strippedDomainRoot,
+            ...bundle.mountedNames.map((pkg) => join(strippedDomainRoot, 'packages', pkg)),
+          ];
+          for (const kbDir of kbRoots) {
+            const storePath = join(kbDir, '.natlang', 'kb', 'store.json');
+            if (!existsSync(storePath)) continue;
+            try {
+              const raw = JSON.parse(readFileSync(storePath, 'utf8')) as {
+                entries?: Array<{ recordId?: string; scope?: string; text?: string }>;
+              };
+              if (Array.isArray(raw.entries)) {
+                const kept: typeof raw.entries = [];
+                for (const entry of raw.entries) {
+                  const rid = String(entry?.recordId ?? '');
+                  if (appliedSet.has(rid)) {
+                    noteMetaById.set(rid, {
+                      scope: String(entry?.scope ?? ''),
+                      text: String(entry?.text ?? ''),
+                    });
+                  } else {
+                    kept.push(entry);
+                  }
+                }
+                raw.entries = kept;
+                writeFileSync(storePath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+              }
+            } catch { /* ignore unreadable store during counterfactual strip */ }
+          }
+
+          const cfEnv = await createTaskEnvironment(task);
+          extraEnvs.push(cfEnv);
+          const cfBundle = mountForRoot(strippedDomainRoot);
+          const cfCollected = await withMilestoneCollector(() =>
+            options.executor({
+              task,
+              env: cfEnv,
+              bundle: cfBundle,
+              attemptIndex: 0,
+              domainRoot: strippedDomainRoot,
+              suppressKbIds: appliedKbIds,
+            }),
+          );
+          const cfVerify = await cfEnv.verify();
+          const cfRubric = task.rubric
+            ? await evaluateRubric(
+                task.rubric,
+                { output: cfCollected.result.output, workspaceRoot: cfEnv.workspaceRoot, milestones: cfCollected.milestones },
+                { envResult: cfVerify },
+              )
+            : undefined;
+          const cfPassed = cfRubric ? cfRubric.passed : cfVerify.passed;
+          const cfScore = cfRubric ? cfRubric.totalScore : cfVerify.score;
+          const rawDelta = Number((initialScore - cfScore).toFixed(4));
+          const causalDelta = initialCritical ? Math.min(-1.0, rawDelta) : rawDelta;
+          const causalLabel: 'helped' | 'hurt' | 'neutral' =
+            causalDelta > 0.01 || (initialPassed && !cfPassed)
+              ? 'helped'
+              : causalDelta < -0.01 || (!initialPassed && cfPassed)
+                ? 'hurt'
+                : 'neutral';
+
+          recordKbOutcomesAcrossDomain(domainRoot, bundle.mountedNames, appliedKbIds, causalDelta, {
+            queryText: task.prompt.slice(0, 480),
+            heldExcluded: !elig.canLearn,
+            taskId: task.id,
+            sourceGroup: task.sourceGroup,
+          });
+
+          const sidecarUrl = (process.env.NATLANG_LATTICE_KB_URL ?? 'http://127.0.0.1:8765').replace(/\/+$/, '');
+          for (const noteId of appliedKbIds) {
+            const meta = noteMetaById.get(noteId);
+            const recordPayload = {
+              domain: task.domain,
+              taskId: task.id,
+              taskFamily: task.taskFamily,
+              sourceGroup: task.sourceGroup,
+              split: 'train' as const,
+              query: task.prompt.slice(0, 600),
+              noteId,
+              noteScope: meta?.scope ?? '',
+              noteText: meta?.text ?? '',
+              passedWithNotes: initialPassed,
+              passedWithoutNotes: cfPassed,
+              scoreWithNotes: initialScore,
+              scoreWithoutNotes: cfScore,
+              deltaScore: causalDelta,
+              label: causalLabel,
+              provenance: baseProvenance,
+            };
+            const wroteViaExporter = Boolean(options.exporter?.recordCausalNoteOutcome(recordPayload));
+            const exporterCausalPath = options.exporter
+              ? resolve(join(options.exporter.outDir, 'causal_note_outcomes.jsonl'))
+              : undefined;
+            if (
+              options.causalNoteDatasetPath &&
+              (!wroteViaExporter || resolve(options.causalNoteDatasetPath) !== exporterCausalPath)
+            ) {
+              try {
+                mkdirSync(dirname(resolve(options.causalNoteDatasetPath)), { recursive: true });
+                appendFileSync(
+                  resolve(options.causalNoteDatasetPath),
+                  `${JSON.stringify({ schema: 'natlang.causal-note-outcome/v1', timestamp: new Date().toISOString(), ...recordPayload })}\n`,
+                  'utf8',
+                );
+              } catch { /* non-fatal causal log write */ }
+            }
+            if (sidecarUrl && typeof fetch === 'function') {
+              try {
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), 1500);
+                await fetch(`${sidecarUrl}/v1/kb/causal-outcome`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    domain_root: options.sourceDomainRoot ?? domainRoot,
+                    query: recordPayload.query,
+                    note_id: noteId,
+                    note_scope: recordPayload.noteScope,
+                    note_text: recordPayload.noteText,
+                    task_id: task.id,
+                    source_group: task.sourceGroup ?? '',
+                    score_with_notes: initialScore,
+                    score_without_notes: cfScore,
+                    delta_score: causalDelta,
+                    label: causalLabel,
+                  }),
+                  signal: ctrl.signal,
+                });
+                clearTimeout(timer);
+              } catch { /* sidecar may be offline in unit tests */ }
+            }
+          }
+        } catch {
+          /* never fail a task on causal counterfactual probe */
+        } finally {
+          rmSync(strippedDomainRoot, { recursive: true, force: true });
+        }
+      }
     }
 
     // Feed verified oracle outcomes back to live JIT site support (`recordDelayedOutcome` / `recordVerifiedJitSupport`)
@@ -1162,7 +1330,8 @@ export async function runLivingEvolutionStep(options: {
       } catch { /* never fail a task on JIT support recording */ }
     }
 
-    // Zero-LLM-cost 'success' KB distillation on clean multi-step passes (with novelty guard so we never bloat).
+    // Zero-LLM-cost 'success' KB distillation on clean multi-step passes (starts at observedLift=0, uses=0;
+    // earns credit ONLY through counterfactual causal note probes on unseen tasks).
     if (elig.canLearn && initialPassed && !initialCritical && costs.initialTurns >= 2) {
       const summaryText =
         typeof initialRun.output === 'string'
@@ -1193,10 +1362,10 @@ export async function runLivingEvolutionStep(options: {
               text: candidate.text,
               taskIds: [task.id],
               ...(task.sourceGroup ? { sourceGroups: [task.sourceGroup] } : {}),
-              reason: `auto-distilled from clean pass on ${task.id}`,
-              verified: true,
-              observedLift: 0.5,
-              recordOutcome: true,
+              reason: `auto-distilled from clean pass on ${task.id} (uncredited until causal probe)`,
+              verified: false,
+              observedLift: 0,
+              recordOutcome: false,
               queryText: task.prompt.slice(0, 480),
             });
             if (added.recordId) {
@@ -1212,9 +1381,9 @@ export async function runLivingEvolutionStep(options: {
                   scope: candidate.scope,
                   recordId: added.recordId,
                   text: candidate.text,
-                  uses: 1,
-                  observedLift: 0.5,
-                  reason: `auto-distilled success pattern (${costs.initialTurns} turns)`,
+                  uses: 0,
+                  observedLift: 0,
+                  reason: `auto-distilled success pattern (${costs.initialTurns} turns; awaiting causal probe)`,
                 });
               }
             }
@@ -1797,6 +1966,71 @@ export async function runLivingEvolutionStep(options: {
             } else if (requireSanity) {
               sanityOk = false;
               rejectReason = 'blocked: shared package edit requires quickSanityCheck';
+            }
+
+            // Unseen-family transfer gate: prevent 617-vs-619 single-task overfit churn by evaluating
+            // shared edits on unseen sibling tasks from the same family (distinct task.id & sourceGroup).
+            if (sanityOk && options.unseenFamilyTasks?.length) {
+              const siblings = options.unseenFamilyTasks
+                .filter(
+                  (sib) =>
+                    sib.id !== task.id &&
+                    (!task.sourceGroup || !sib.sourceGroup || sib.sourceGroup !== task.sourceGroup),
+                )
+                .slice(0, 2);
+              if (siblings.length > 0) {
+                let baseScoreSum = 0;
+                let candScoreSum = 0;
+                let basePasses = 0;
+                let candPasses = 0;
+                let regressedId: string | null = null;
+                let critId: string | null = null;
+                for (const sib of siblings) {
+                  const baseSib = await runLivingEvolutionStep({
+                    domainRoot,
+                    task: sib,
+                    executor: options.executor,
+                    excludedIds: mergedExclusions,
+                    persistCapabilityGraph: false,
+                    causalNoteProbeRate: 0,
+                  });
+                  const candSib = await runLivingEvolutionStep({
+                    domainRoot: candidateDomainRoot,
+                    task: sib,
+                    executor: options.executor,
+                    excludedIds: mergedExclusions,
+                    persistCapabilityGraph: false,
+                    causalNoteProbeRate: 0,
+                  });
+                  baseScoreSum += baseSib.finalScore;
+                  candScoreSum += candSib.finalScore;
+                  if (baseSib.finalPassed) basePasses += 1;
+                  if (candSib.finalPassed) candPasses += 1;
+                  if (candSib.criticalFailure) {
+                    critId = sib.id;
+                    break;
+                  }
+                  if (baseSib.finalPassed && !candSib.finalPassed) {
+                    regressedId = sib.id;
+                    break;
+                  }
+                }
+                if (critId) {
+                  sanityOk = false;
+                  rejectReason = `unseen-family gate rejected: critical failure on unseen sibling "${critId}"`;
+                } else if (regressedId) {
+                  sanityOk = false;
+                  rejectReason = `unseen-family gate rejected: regression on unseen sibling "${regressedId}"`;
+                } else if (
+                  options.requireUnseenFamilyGain !== false &&
+                  basePasses < siblings.length &&
+                  candPasses <= basePasses &&
+                  candScoreSum <= baseScoreSum + 1e-6
+                ) {
+                  sanityOk = false;
+                  rejectReason = `unseen-family gate rejected: edit did not improve unseen siblings (${basePasses}/${siblings.length} -> ${candPasses}/${siblings.length}, score ${baseScoreSum.toFixed(2)} -> ${candScoreSum.toFixed(2)})`;
+                }
+              }
             }
           }
 

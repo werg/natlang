@@ -47,6 +47,9 @@ from typing import Any, Mapping, Sequence
 
 DEFAULT_MAX_PROMPT_TOKENS = 48000
 DEFAULT_CE_FALLBACK_MAX_LOGPROB = -0.10
+DEFAULT_MAX_EASY_ACTION_LOGPROB = -0.12
+DEFAULT_RESAMPLE_LOW_SPREAD_K = 4
+DEFAULT_RESAMPLE_TEMPERATURE = 1.05
 DEFAULT_TRUNCATION_PENALTY = 0.50
 
 
@@ -80,12 +83,30 @@ _COLL_STEERING_RE = re.compile(
 )
 _BROKEN_TURN_PATTERNS = (
     'syntax error',
+    'syntaxerror',
     'type error',
+    'typeerror',
     'compile-error',
     '"ok": false',
     '"ok":false',
     'no-such-path',
     'rejected',
+    'traceback (most recent call last)',
+    'assertionerror',
+    'importerror',
+    'modulenotfounderror',
+    'nameerror',
+    'attributeerror',
+    'valueerror',
+    'keyerror',
+    'command failed',
+    'exit_code": 1',
+    'exit_code":1',
+    'exitcode": 1',
+    'exitcode":1',
+    'exit status 1',
+    'exit code 1',
+    'verifier_failed',
 )
 
 
@@ -102,6 +123,8 @@ class SegmentedTurn:
     include_action_nll: bool
     is_repair_turn: bool
     episode_val_score: float
+    teacher_demonstration: bool = False
+    student_failed_prior: bool = False
 
 
 def strip_reasoning_from_message(msg: Mapping[str, Any]) -> dict[str, Any]:
@@ -154,10 +177,17 @@ def _turn_triggered_syntax_or_check_error(tool_results_after_turn: Sequence[Mapp
             result = json.loads(text)
         except ValueError:
             result = None
-        if isinstance(result, dict) and isinstance(result.get('ok'), bool):
-            if not result['ok']:
+        if isinstance(result, dict):
+            if isinstance(result.get('ok'), bool) and not result['ok']:
                 return True
-            continue
+            for ec_key in ('exit_code', 'exitcode', 'returncode', 'status_code'):
+                ec = result.get(ec_key)
+                if isinstance(ec, int) and ec != 0:
+                    return True
+            if isinstance(result.get('ok'), bool) and result['ok'] and not any(
+                pat in text for pat in ('traceback (most recent call last)', 'assertionerror', 'syntaxerror')
+            ):
+                continue
         if re.search(r'\bts[0-9]{4}\b', text) or any(pat in text for pat in _BROKEN_TURN_PATTERNS):
             return True
     return False
@@ -248,6 +278,57 @@ def extract_segments_from_trajectory(
                 include_action_nll=not broken,
                 is_repair_turn=bool((repair or index == len(raw_retry) - 1) and not broken),
                 episode_val_score=1.0,
+            ))
+            repair = broken
+        return segments
+
+    if schema == 'natlang.train.executor/v1':
+        if episode.get('passed') is not True or episode.get('criticalFailure') is True:
+            return []
+        raw_score = episode.get('reward', 1.0)
+        val_score = float(raw_score) if raw_score is not None else 1.0
+        if not math.isfinite(val_score) or val_score < float(min_val_score):
+            return []
+        traj = [t for t in (episode.get('trajectory') or ()) if isinstance(t, Mapping)]
+        if not traj:
+            return []
+        if int(max_episode_turns) > 0 and len(traj) > int(max_episode_turns):
+            return []
+        ep_id = str(episode.get('attemptId') or episode.get('taskId') or 'evolve_exec')
+        wf_id = str(episode.get('taskFamily') or episode.get('taskId') or episode.get('domain') or 'evolve')
+        is_repaired_retry = bool(int(episode.get('attemptIndex') or 0) >= 1 or episode.get('pairedWithAttemptId'))
+        is_teacher_demo = bool(episode.get('teacherDemonstration') or episode.get('strongerModelAssisted'))
+        segments = []
+        repair = False
+        for index, turn in enumerate(traj):
+            if turn.get('truncated'):
+                continue
+            target = turn.get('target') or turn.get('assistant') or turn.get('response')
+            if not isinstance(target, Mapping):
+                continue
+            msgs = [
+                m for m in (turn.get('messages') or turn.get('prompt') or ())
+                if isinstance(m, Mapping) and m.get('collection_steering') is not True
+            ]
+            ids = {c['id'] for c in (target.get('tool_calls') or ()) if isinstance(c, Mapping) and c.get('id')}
+            nxt_msgs = (traj[index + 1].get('messages') or traj[index + 1].get('prompt') or ()) if index + 1 < len(traj) else ()
+            replies = [
+                m for m in nxt_msgs
+                if isinstance(m, Mapping) and m.get('role') == 'tool' and (not ids or m.get('tool_call_id') in ids)
+            ]
+            broken = bool(target.get('broken_edit_turn') or _turn_triggered_syntax_or_check_error(replies))
+            segments.append(SegmentedTurn(
+                episode_id=ep_id,
+                workflow_id=wf_id,
+                turn_index=index,
+                history_messages=tuple(strip_reasoning_from_message(m) for m in msgs),
+                tools=tuple(dict(t) for t in (turn.get('tools') or ()) if isinstance(t, Mapping)),
+                teacher_action=strip_reasoning_from_message(target),
+                include_action_nll=not broken,
+                is_repair_turn=bool((repair or is_repaired_retry) and not broken),
+                episode_val_score=val_score,
+                teacher_demonstration=is_teacher_demo,
+                student_failed_prior=is_repaired_retry,
             ))
             repair = broken
         return segments
@@ -1126,6 +1207,11 @@ def run_segmented_distill_loop(
     truncation_penalty: float = DEFAULT_TRUNCATION_PENALTY,
     low_spread_ce_fallback: bool = True,
     ce_fallback_max_logprob: float = DEFAULT_CE_FALLBACK_MAX_LOGPROB,
+    max_easy_action_logprob: float = DEFAULT_MAX_EASY_ACTION_LOGPROB,
+    resample_low_spread_k: int = DEFAULT_RESAMPLE_LOW_SPREAD_K,
+    resample_temperature: float = DEFAULT_RESAMPLE_TEMPERATURE,
+    eval_every_steps: int = 0,
+    eval_cmd: str | None = None,
     lr: float = 5e-5,
     grad_clip_norm: float = 1.0,
     rl_loss_fn: str = 'gspo',
@@ -1225,16 +1311,23 @@ def run_segmented_distill_loop(
         ]
         if not eligible:
             return []
-        # Always train lowest-visit-count segments first (epoch 1 before epoch 2, fresh traces first).
+        # Always train lowest-visit-count segments first (epoch 1 before epoch 2, fresh traces first),
+        # and within each tier prioritize repair turns, student-failed retries, and frontier teacher
+        # demonstrations ahead of easy self-plays so the student focuses on hard examples first.
         by_tier: dict[int, list[SegmentedTurn]] = {}
         for s in eligible:
             by_tier.setdefault(visits.get(segment_key(s), 0), []).append(s)
         ordered: list[SegmentedTurn] = []
         for tier in sorted(by_tier):
             pool = by_tier[tier]
-            if len(pool) > 1:
-                rng.shuffle(pool)
-            ordered.extend(pool)
+            hard_pool = [s for s in pool if s.is_repair_turn or s.student_failed_prior or s.teacher_demonstration]
+            std_pool = [s for s in pool if not (s.is_repair_turn or s.student_failed_prior or s.teacher_demonstration)]
+            if len(hard_pool) > 1:
+                rng.shuffle(hard_pool)
+            if len(std_pool) > 1:
+                rng.shuffle(std_pool)
+            ordered.extend(hard_pool)
+            ordered.extend(std_pool)
         return ordered
 
     def _select_and_prepare_batch() -> tuple[list[RenderedSegment | SegmentedTurn], int]:
@@ -1305,6 +1398,8 @@ def run_segmented_distill_loop(
             kept_count = 0
             ce_only_kept = 0
             truncated_gspo_rescued = 0
+            low_spread_rescued_by_resample = 0
+            skipped_already_mastered = 0
             repair_kept = 0
             dropped_too_long = prefilter_too_long
             dropped_truncated_thought = 0
@@ -1413,16 +1508,80 @@ def run_segmented_distill_loop(
                     dropped_low_spread += 1
                     continue
 
+                clean_scored = [s for s in outcome.scored if not getattr(s, 'is_truncated', False)]
+                min_act_lp = min((s.mean_action_logprob for s in clean_scored), default=-999.0)
+                if (
+                    float(max_easy_action_logprob) < 0.0
+                    and clean_scored
+                    and min_act_lp > float(max_easy_action_logprob)
+                    and not seg.is_repair_turn
+                ):
+                    # Student already assigns very high probability to the teacher's action across
+                    # every thought -> skip easy mastered segments rather than flattening updates.
+                    skipped_already_mastered += 1
+                    continue
+
+                active_scored = list(outcome.scored)
                 advs, kept = filter_and_normalize_thought_group(
-                    outcome.scored,
+                    active_scored,
                     action_token_count=len(outcome.action_ids),
                     min_action_tokens=min_action_tokens,
                     min_spread=min_spread,
                 )
+                if not kept and int(resample_low_spread_k) > 0:
+                    # Low reward variance across initial thoughts: draw extra samples at higher
+                    # temperature instead of throwing away 40% of examples or falling back to plain copy.
+                    try:
+                        if use_batched_e_step:
+                            extra_outcomes = sample_and_score_batch(
+                                [RenderedSegment(seg, outcome.prompt_ids, outcome.action_ids, '')],
+                                sampling_client=cur_sampler,
+                                tinker_mod=tinker_mod,
+                                renderer=renderer,
+                                tokenizer=tokenizer,
+                                k_samples=int(resample_low_spread_k),
+                                max_thought_tokens=max_thought_tokens,
+                                sample_max_thought_tokens=sample_max_thought_tokens,
+                                max_prompt_tokens=max_prompt_tokens,
+                                rpc_timeout=rpc_timeout,
+                                temperature=float(resample_temperature),
+                                lambda_len=lambda_len,
+                                lambda_echo=lambda_echo,
+                                penalize_truncated_thoughts=penalize_truncated_thoughts,
+                                truncation_penalty=truncation_penalty,
+                            )
+                            extra_scored = list(extra_outcomes[0].scored) if extra_outcomes else []
+                        else:
+                            _, _, extra_scored = sample_and_score_segment(
+                                seg,
+                                sampling_client=cur_sampler,
+                                tinker_mod=tinker_mod,
+                                renderer=renderer,
+                                tokenizer=tokenizer,
+                                k_samples=int(resample_low_spread_k),
+                                max_thought_tokens=max_thought_tokens,
+                                max_prompt_tokens=max_prompt_tokens,
+                                rpc_timeout=rpc_timeout,
+                                temperature=float(resample_temperature),
+                                lambda_len=lambda_len,
+                                lambda_echo=lambda_echo,
+                            )
+                        if extra_scored:
+                            active_scored = active_scored + list(extra_scored)
+                            advs, kept = filter_and_normalize_thought_group(
+                                active_scored,
+                                action_token_count=len(outcome.action_ids),
+                                min_action_tokens=min_action_tokens,
+                                min_spread=min_spread,
+                            )
+                            if kept:
+                                low_spread_rescued_by_resample += 1
+                    except Exception:
+                        pass
                 if not kept:
                     # Distinguish mastered low-spread (student already assigns high prob to a_t*)
                     # from HARD low-spread (student misses a_t* across all K thoughts -> rescue Pass-2 Action CE!).
-                    clean_scored = [s for s in outcome.scored if not getattr(s, 'is_truncated', False)]
+                    clean_scored = [s for s in active_scored if not getattr(s, 'is_truncated', False)]
                     best_act_lp = max((s.mean_action_logprob for s in clean_scored), default=0.0)
                     if (
                         low_spread_ce_fallback
@@ -1455,12 +1614,12 @@ def run_segmented_distill_loop(
                     truncated_gspo_rescued += 1
                 if seg.is_repair_turn:
                     repair_kept += 1
-                rewards_all.extend(s.reward for s in outcome.scored)
-                act_lps_all.extend(s.mean_action_logprob for s in outcome.scored)
-                echo_all.extend(s.echo_overlap for s in outcome.scored)
+                rewards_all.extend(s.reward for s in active_scored)
+                act_lps_all.extend(s.mean_action_logprob for s in active_scored)
+                echo_all.extend(s.echo_overlap for s in active_scored)
                 g_specs, c_specs = build_two_pass_masked_arrays(
                     prompt_ids=outcome.prompt_ids,
-                    scored_thoughts=outcome.scored,
+                    scored_thoughts=active_scored,
                     advantages=advs,
                     action_ids=outcome.action_ids,
                     include_action_nll=seg.include_action_nll,
@@ -1513,6 +1672,8 @@ def run_segmented_distill_loop(
                 'kept_segments': kept_count,
                 'ce_only_segments_kept': ce_only_kept,
                 'truncated_gspo_rescued': truncated_gspo_rescued,
+                'low_spread_rescued_by_resample': low_spread_rescued_by_resample,
+                'skipped_already_mastered': skipped_already_mastered,
                 'repair_segments_kept': repair_kept,
                 'dropped_too_long': dropped_too_long,
                 'dropped_truncated_thought': dropped_truncated_thought,
@@ -1533,6 +1694,21 @@ def run_segmented_distill_loop(
                 'sampler_path': sampler_path,
                 'state_path': state_path,
             }
+            if eval_cmd and int(eval_every_steps) > 0 and sampler_path and (step % int(eval_every_steps) == 0 or step == int(steps)):
+                import subprocess as _subproc
+                cmd_str = str(eval_cmd).replace('{sampler_path}', str(sampler_path)).replace('{step}', str(step))
+                try:
+                    ev_proc = _subproc.run(cmd_str, shell=True, capture_output=True, text=True, timeout=3600)
+                    row['heldout_eval_exit_code'] = int(ev_proc.returncode)
+                    try:
+                        ev_out = json.loads(ev_proc.stdout.strip().splitlines()[-1]) if ev_proc.stdout.strip() else None
+                        if isinstance(ev_out, dict):
+                            row['heldout_eval'] = ev_out
+                    except Exception:
+                        pass
+                except Exception as exc:
+                    row['heldout_eval_error'] = str(exc)
+
             with metrics_path.open('a', encoding='utf-8') as fh:
                 fh.write(json.dumps(row, sort_keys=True) + '\n')
             history.append(row)
@@ -1703,6 +1879,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help='Keep Pass-2 masked Action CE on hard low-spread segments where student fails across all K thoughts (default: on)')
     parser.add_argument('--ce-fallback-max-logprob', type=float, default=DEFAULT_CE_FALLBACK_MAX_LOGPROB,
                         help=f'Max mean action logprob to treat a low-spread segment as hard for Pass-2 CE rescue (default: {DEFAULT_CE_FALLBACK_MAX_LOGPROB})')
+    parser.add_argument('--max-easy-action-logprob', type=float, default=DEFAULT_MAX_EASY_ACTION_LOGPROB,
+                        help=f'Skip already-mastered non-repair segments whose min thought action logprob exceeds this threshold (default: {DEFAULT_MAX_EASY_ACTION_LOGPROB}; 0 disables)')
+    parser.add_argument('--resample-low-spread-k', type=int, default=DEFAULT_RESAMPLE_LOW_SPREAD_K,
+                        help=f'Extra thoughts to resample at higher temperature when initial K thoughts have low reward spread (default: {DEFAULT_RESAMPLE_LOW_SPREAD_K}; 0 disables)')
+    parser.add_argument('--resample-temperature', type=float, default=DEFAULT_RESAMPLE_TEMPERATURE,
+                        help=f'Sampling temperature for low-spread rescue resampling (default: {DEFAULT_RESAMPLE_TEMPERATURE})')
+    parser.add_argument('--eval-every-steps', type=int, default=0,
+                        help='Run held-out --eval-cmd every N steps on a single long merged-pool run (0 disables)')
+    parser.add_argument('--eval-cmd', default=None,
+                        help='Shell command template with {sampler_path} and {step} placeholders for periodic held-out checkpoint selection')
     parser.add_argument('--max-prompt-tokens', type=int, default=DEFAULT_MAX_PROMPT_TOKENS)
     parser.add_argument('--rpc-timeout', type=float, default=180.0)
     parser.add_argument('--seed', type=int, default=42)
@@ -1790,6 +1976,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         truncation_penalty=float(args.truncation_penalty),
         low_spread_ce_fallback=bool(args.low_spread_ce_fallback),
         ce_fallback_max_logprob=float(args.ce_fallback_max_logprob),
+        max_easy_action_logprob=float(args.max_easy_action_logprob),
+        resample_low_spread_k=int(args.resample_low_spread_k),
+        resample_temperature=float(args.resample_temperature),
+        eval_every_steps=int(args.eval_every_steps),
+        eval_cmd=args.eval_cmd,
         lr=float(args.lr),
         save_every=int(args.save_every),
         rest_client=rc,

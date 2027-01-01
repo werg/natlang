@@ -23,8 +23,10 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import re
 import signal
+import subprocess
 import threading
 import time
 import urllib.error
@@ -108,7 +110,12 @@ def load_trading_domain_playbook(
     *,
     max_chars: int = 8000,
 ) -> str:
-    """Load the living natural-language trading playbooks from ``domains/trading/``."""
+    """Load the living natural-language SKILL.md playbooks from ``domains/trading/``.
+
+    Note: Executable ``.nl`` functions (``classifyMarketRegime.nl``, ``triageNewsFirehose.nl``,
+    ``constructTradePlan.nl``, etc.) are invoked directly via :class:`NatLangFunctionRuntime`
+    rather than pasted as raw text into a Python prompt.
+    """
     root = Path(domain_root) if domain_root is not None else _default_trading_domain_root()
     if not root.is_dir():
         return ""
@@ -117,13 +124,6 @@ def load_trading_domain_playbook(
     root_skill = root / "SKILL.md"
     if root_skill.is_file():
         sections.append(root_skill.read_text(encoding="utf-8", errors="ignore").strip())
-
-    plan_nl = root / "kernel" / "constructTradePlan.nl"
-    if plan_nl.is_file():
-        raw_nl = plan_nl.read_text(encoding="utf-8", errors="ignore").strip()
-        body = _FRONTMATTER_RE.sub("", raw_nl, count=1).strip()
-        if body:
-            sections.append(f"## Trade Plan Construction Steps (constructTradePlan.nl)\n{body}")
 
     pkgs_dir = root / "packages"
     if pkgs_dir.is_dir():
@@ -136,6 +136,155 @@ def load_trading_domain_playbook(
     if len(combined) > max_chars:
         return combined[:max_chars]
     return combined
+
+
+@dataclass(frozen=True)
+class ParsedNatLangFunction:
+    """Parsed specification of an executable ``.nl`` natural-language function."""
+
+    rel_name: str
+    path: Path
+    description: str
+    returns_spec: str
+    readout: str
+    arg_names: tuple[str, ...]
+    body: str
+
+
+def parse_nl_function(nl_path: Path, *, domain_root: Path | None = None) -> ParsedNatLangFunction:
+    """Parse a NatLang ``.nl`` file's frontmatter contract and instruction body."""
+    raw = nl_path.read_text(encoding="utf-8", errors="ignore").strip()
+    fm_match = _FRONTMATTER_RE.match(raw)
+    fm_text = fm_match.group(0) if fm_match else ""
+    body = _FRONTMATTER_RE.sub("", raw, count=1).strip()
+
+    description = ""
+    returns_spec = ""
+    readout = "json"
+    arg_names: list[str] = []
+    in_args = False
+    for line in fm_text.splitlines():
+        s = line.strip()
+        if s == "---" or not s:
+            continue
+        if line.startswith("  ") and in_args and ":" in s:
+            arg_names.append(s.split(":", 1)[0].strip())
+            continue
+        in_args = False
+        if s.startswith("description:"):
+            description = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("returns:"):
+            returns_spec = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s.startswith("readout:"):
+            readout = s.split(":", 1)[1].strip().strip('"').strip("'")
+        elif s == "args:":
+            in_args = True
+
+    rel_name = str(nl_path.relative_to(domain_root)) if domain_root and nl_path.is_relative_to(domain_root) else nl_path.name
+    return ParsedNatLangFunction(
+        rel_name=rel_name.replace("\\", "/"),
+        path=nl_path,
+        description=description,
+        returns_spec=returns_spec,
+        readout=readout,
+        arg_names=tuple(arg_names),
+        body=body,
+    )
+
+
+class NatLangFunctionRuntime:
+    """Executes real NatLang ``.nl`` functions from ``domains/trading/``.
+
+    Supports two execution backends:
+      1. ``use_cli=True``: invokes the real TypeScript NatLang CLI (``node ts-host/bin/natlang.mjs call <file.nl> --json``)
+         pointed at the configured OpenAI-compatible server via ``NATLANG_SERVER`` / ``NATLANG_MODEL``.
+      2. ``use_cli=False`` (default for exact ``x_natlang_rl_capture`` token/logprob capture): compiles the ``.nl``
+         frontmatter contract + body into a typed JSON function call against the live endpoint while preserving
+         full ``prompt_ids``, ``completion_ids``, and ``sampling_logprobs``.
+    """
+
+    def __init__(
+        self,
+        *,
+        domain_root: Path,
+        base_url: str,
+        model: str,
+        api_key: str = "",
+        timeout_s: float = 120.0,
+        use_cli: bool = False,
+    ) -> None:
+        self.domain_root = domain_root
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.timeout_s = float(timeout_s)
+        self.use_cli = bool(use_cli)
+        self._repo_root = Path(__file__).resolve().parents[4]
+        self._natlang_bin = self._repo_root / "ts-host" / "bin" / "natlang.mjs"
+        self._cache: dict[str, ParsedNatLangFunction] = {}
+
+    def resolve_fn(self, rel_path: str) -> ParsedNatLangFunction | None:
+        if rel_path in self._cache:
+            return self._cache[rel_path]
+        full = self.domain_root / rel_path
+        if not full.is_file():
+            return None
+        parsed = parse_nl_function(full, domain_root=self.domain_root)
+        self._cache[rel_path] = parsed
+        return parsed
+
+    def invoke_via_cli(
+        self,
+        fn: ParsedNatLangFunction,
+        inputs: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """Invoke a ``.nl`` file through ``node ts-host/bin/natlang.mjs call <file.nl> --json``."""
+        if not self._natlang_bin.is_file():
+            return None
+        env = dict(os.environ)
+        env["NATLANG_SERVER"] = self.base_url
+        env["NATLANG_MODEL"] = self.model
+        if self.api_key:
+            env["OPENAI_API_KEY"] = self.api_key
+        try:
+            proc = subprocess.run(
+                ["node", str(self._natlang_bin), "call", str(fn.path), "--json"],
+                input=json.dumps(dict(inputs), ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                timeout=max(10.0, self.timeout_s),
+                cwd=str(self.domain_root),
+                env=env,
+            )
+            if proc.returncode != 0:
+                return None
+            return _extract_json_object(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def build_nl_messages(
+        self,
+        fn: ParsedNatLangFunction,
+        inputs: Mapping[str, Any],
+        *,
+        extra_system_note: str = "",
+    ) -> list[dict[str, Any]]:
+        """Compile a parsed ``.nl`` function and typed input bindings into exact NatLang JSON messages."""
+        sys_parts = [
+            f"Execute NatLang function `{fn.rel_name}`.",
+            f"Description: {fn.description}" if fn.description else "",
+            f"Required JSON return type: {fn.returns_spec}" if fn.returns_spec else "",
+            "Instructions:",
+            fn.body,
+            extra_system_note,
+            "Return STRICT JSON ONLY matching the declared return type.",
+        ]
+        sys_text = "\n".join(p for p in sys_parts if p).strip()
+        user_payload = json.dumps(dict(inputs), ensure_ascii=False)
+        return [
+            {"role": "system", "content": sys_text},
+            {"role": "user", "content": user_payload},
+        ]
 
 
 def _slice_preserving_authoritative_claims(text: str, max_chars: int = 16000) -> str:
@@ -196,10 +345,12 @@ class ModelEndpointConfig:
     request_logprobs: bool = True
     request_rl_capture: bool = True
     use_native_state_blocks: bool = True
+    use_natlang_pipeline: bool = True
+    use_natlang_cli: bool = False
 
 
 class ModelTradingPolicyDriver:
-    """Live model-backed trading policy sampling ``G`` candidate trade plans with exact token/logprob capture."""
+    """Live model-backed trading policy executing the NatLang ``.nl`` trading kernel and sampling ``G`` candidate plans."""
 
     def __init__(
         self,
@@ -209,10 +360,47 @@ class ModelTradingPolicyDriver:
     ) -> None:
         self.config = config
         self.base_url = config.base_url.rstrip("/")
-        self.default_playbook = load_trading_domain_playbook(domain_root=domain_root)
+        self.domain_root = Path(domain_root) if domain_root is not None else _default_trading_domain_root()
+        self.default_playbook = load_trading_domain_playbook(domain_root=self.domain_root)
+        self.nl_runtime = NatLangFunctionRuntime(
+            domain_root=self.domain_root,
+            base_url=self.base_url,
+            model=config.model,
+            api_key=config.api_key,
+            timeout_s=config.timeout_s,
+            use_cli=config.use_natlang_cli,
+        )
+        self.nl_function_calls: dict[str, int] = {}
         self.total_calls = 0
         self.parse_failures = 0
         self.transport_failures = 0
+
+    def _invoke_nl_stage(
+        self,
+        rel_path: str,
+        inputs: Mapping[str, Any],
+        *,
+        temperature: float = 0.1,
+        seed: int | None = None,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str, list[float], dict[str, Any]]:
+        """Execute a single ``.nl`` function and return ``(parsed_json, messages, raw_text, logprobs, rl_capture)``."""
+        fn = self.nl_runtime.resolve_fn(rel_path)
+        if fn is None:
+            return None, [], "", [], {}
+        self.nl_function_calls[fn.rel_name] = self.nl_function_calls.get(fn.rel_name, 0) + 1
+        messages = self.nl_runtime.build_nl_messages(fn, inputs)
+        if self.config.use_natlang_cli:
+            cli_out = self.nl_runtime.invoke_via_cli(fn, inputs)
+            if cli_out is not None:
+                return cli_out, messages, json.dumps(cli_out, ensure_ascii=False), [], {}
+        self.total_calls += 1
+        resp = self._call_chat_completion(messages, temperature=temperature, seed=seed)
+        choice = (resp.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        content = str(msg.get("content") or msg.get("reasoning_content") or "").strip()
+        logprobs, capture = self._extract_rl_capture(resp, choice)
+        parsed = _extract_json_object(content)
+        return parsed, messages, content, logprobs, capture
 
     def build_messages(
         self,
@@ -543,19 +731,97 @@ class ModelTradingPolicyDriver:
         extra_playbook: str = "",
         strict_horizon: bool = False,
     ) -> list[CandidateTradePlan]:
-        """Sample ``G`` live model candidate trade plans with full trajectory & sampling logprob capture."""
-        messages = self.build_messages(
-            compressed_state=compressed_state,
-            risk_limits_summary=risk_limits_summary,
-            extra_playbook=extra_playbook,
-            default_horizon_seconds=default_horizon_seconds,
-        )
+        """Execute the NatLang ``.nl`` trading kernel and sample ``G`` candidate trade plans with RL capture."""
         retrieved_kb_ids = [str(h.get("recordId") or "") for h in compressed_state.lattice_hits if h.get("recordId")]
-        plans: list[CandidateTradePlan] = []
+        kb_lines = [
+            f"- [{h.get('recordId', 'kb')}] {str(h.get('text', ''))[:240]}"
+            for h in compressed_state.lattice_hits[:6]
+        ]
+        kb_block = "\n".join(kb_lines) if kb_lines else "(none)"
+        playbook = extra_playbook if extra_playbook else self.default_playbook
+        horizon_val = round(default_horizon_seconds) if default_horizon_seconds > 0 else 14400
         base_seed = int(compressed_state.timestamp) & 0x7FFFFFFF
+
+        called_nl_fns: list[str] = []
+        stage_graph_nodes: list[dict[str, Any]] = []
+        plan_fn = self.nl_runtime.resolve_fn("kernel/constructTradePlan.nl") if self.config.use_natlang_pipeline else None
+
+        if plan_fn is not None:
+            mkt_summary = compressed_state.raw_market_ticker_text[:10000]
+            news_summary = _slice_preserving_authoritative_claims(
+                compressed_state.raw_news_firehose_text,
+                max_chars=10000,
+            )
+            regime_json: dict[str, Any] = {}
+            triage_json: dict[str, Any] = {}
+            # Stage 1: kernel/classifyMarketRegime.nl
+            if self.nl_runtime.resolve_fn("kernel/classifyMarketRegime.nl") is not None:
+                try:
+                    r_parsed, _, _, _, _ = self._invoke_nl_stage(
+                        "kernel/classifyMarketRegime.nl",
+                        {
+                            "portfolioAnchor": compressed_state.crisp_portfolio_anchor,
+                            "compressedMarketSummary": mkt_summary,
+                            "compressedNewsSummary": news_summary,
+                        },
+                        temperature=0.1,
+                        seed=base_seed + 11,
+                    )
+                    if r_parsed is not None:
+                        regime_json = r_parsed
+                    called_nl_fns.append("kernel/classifyMarketRegime.nl")
+                    stage_graph_nodes.append({"kind": "nl_call", "function": "kernel/classifyMarketRegime.nl", "ok": r_parsed is not None})
+                except (OSError, ValueError):
+                    pass
+
+            # Stage 2: kernel/triageNewsFirehose.nl
+            if self.nl_runtime.resolve_fn("kernel/triageNewsFirehose.nl") is not None:
+                try:
+                    t_parsed, _, _, _, _ = self._invoke_nl_stage(
+                        "kernel/triageNewsFirehose.nl",
+                        {
+                            "compressedNewsSummary": news_summary,
+                            "latticeRecallHits": kb_block,
+                            "activeRegime": json.dumps(regime_json, ensure_ascii=False) if regime_json else "unknown",
+                        },
+                        temperature=0.1,
+                        seed=base_seed + 23,
+                    )
+                    if t_parsed is not None:
+                        triage_json = t_parsed
+                    called_nl_fns.append("kernel/triageNewsFirehose.nl")
+                    stage_graph_nodes.append({"kind": "nl_call", "function": "kernel/triageNewsFirehose.nl", "ok": t_parsed is not None})
+                except (OSError, ValueError):
+                    pass
+
+            # Stage 3 inputs for kernel/constructTradePlan.nl (typed contract from .nl frontmatter)
+            plan_inputs = {
+                "portfolioAnchor": f"{compressed_state.crisp_portfolio_anchor}\nTARGET_HORIZON_SECONDS: {horizon_val}",
+                "regimeAssessment": json.dumps(regime_json, ensure_ascii=False) if regime_json else mkt_summary[:4000],
+                "triagedCatalysts": json.dumps(triage_json, ensure_ascii=False) if triage_json else f"{news_summary[:4000]}\nLATTICE_KB:\n{kb_block}",
+                "riskLimitsSummary": risk_limits_summary,
+                "mountedPlaybooks": playbook[:6000],
+            }
+            messages = self.nl_runtime.build_nl_messages(
+                plan_fn,
+                plan_inputs,
+                extra_system_note=f"Target horizonSeconds is around {horizon_val}.",
+            )
+            called_nl_fns.append(plan_fn.rel_name)
+        else:
+            messages = self.build_messages(
+                compressed_state=compressed_state,
+                risk_limits_summary=risk_limits_summary,
+                extra_playbook=extra_playbook,
+                default_horizon_seconds=default_horizon_seconds,
+            )
+
+        plans: list[CandidateTradePlan] = []
 
         for idx in range(max(1, int(num_candidates))):
             self.total_calls += 1
+            if plan_fn is not None:
+                self.nl_function_calls[plan_fn.rel_name] = self.nl_function_calls.get(plan_fn.rel_name, 0) + 1
             if idx == 0 and num_candidates == 1:
                 temp = 0.0
             elif idx == 0:
@@ -624,16 +890,20 @@ class ModelTradingPolicyDriver:
                         "assistant": {"role": "assistant", "content": content},
                         "rl_capture": capture,
                         "sampling_logprobs": logprobs,
+                        "called_nl_functions": list(called_nl_fns),
                     }
                 ]
                 plan.execution_graph = [
+                    *stage_graph_nodes,
                     {
-                        "kind": "model_turn",
+                        "kind": "nl_call" if plan_fn is not None else "model_turn",
+                        **({"function": plan_fn.rel_name} if plan_fn is not None else {}),
                         "candidate_index": idx,
+                        "called_nl_functions": list(called_nl_fns),
                         "market_state_block_id": compressed_state.market_state_block_id,
                         "news_state_block_id": compressed_state.news_state_block_id,
                         "lattice_scope": compressed_state.lattice_scope,
-                    }
+                    },
                 ]
                 plans.append(plan)
             except (OSError, ValueError) as exc:

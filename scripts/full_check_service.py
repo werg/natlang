@@ -115,6 +115,9 @@ def clean_temporary(run: dict) -> None:
     if not run.get('temporary_directory'):
         return
     path = Path(run['temporary_directory'])
+    if not path.exists() and not path.is_symlink():
+        # tmpfs (/dev/shm) is cleared across reboots; an already-absent directory needs no removal.
+        return
     marker = path / '.full-check-owner'
     if (path.name != run['sha'][:10] or path.is_symlink()
             or not marker.is_file() or marker.read_text() != run['sha']):

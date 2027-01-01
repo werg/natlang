@@ -40,18 +40,23 @@ import torch
 import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-LLAMA_CPP = REPO_ROOT.parent / "llama.cpp-neuralese"
+_LLAMA_CANDIDATES = (
+    Path(os.environ["NATLANG_LLAMA_CPP_DIR"]) if os.environ.get("NATLANG_LLAMA_CPP_DIR") else None,
+    REPO_ROOT.parent / "llama.cpp-neuralese",
+    Path.home() / "llama.cpp-neuralese",
+)
+LLAMA_CPP = next((p for p in _LLAMA_CANDIDATES if p is not None and p.is_dir()), REPO_ROOT.parent / "llama.cpp-neuralese")
 LLAMA_SERVER = LLAMA_CPP / "build-cpu" / "bin" / "llama-server"
 LIB_MTMD = LLAMA_CPP / "build-cpu" / "bin" / "libmtmd.so"
 LIB_LLAMA = LLAMA_CPP / "build-cpu" / "bin" / "libllama.so"
 
 if str(REPO_ROOT / "scripts" / "neuralese_data") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts" / "neuralese_data"))
-if str(LLAMA_CPP / "gguf-py") not in sys.path:
+if (LLAMA_CPP / "gguf-py").is_dir() and str(LLAMA_CPP / "gguf-py") not in sys.path:
     sys.path.insert(0, str(LLAMA_CPP / "gguf-py"))
 
 import export_vision_bridge_mmproj as exporter  # noqa: E402
-import gguf  # noqa: E402
+gguf = pytest.importorskip("gguf")
 
 
 def _find_free_port() -> int:
