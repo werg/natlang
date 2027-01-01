@@ -178,6 +178,13 @@ export type ArchitectTrajectoryRecord = {
   trajectory?: readonly Record<string, unknown>[];
   /** Whole-episode execution graph nodes (`model_turn`, `block_write`, `block_read`). */
   executionGraph?: readonly Record<string, unknown>[];
+  /** Optional asynchronous horizon settlement metadata (multi-horizon trading / delayed RL). */
+  horizonMs?: number;
+  settledAt?: number;
+  shadowGroupId?: string;
+  policyVersion?: number;
+  regimeTag?: string;
+  portfolioMetrics?: Record<string, unknown>;
   provenance?: RunProvenance;
 };
 
@@ -228,6 +235,13 @@ export type ExecutorTrajectoryRecord = {
   trajectory?: readonly Record<string, unknown>[];
   /** Whole-episode execution graph nodes (`model_turn`, `block_write`, `block_read`). */
   executionGraph?: readonly Record<string, unknown>[];
+  /** Optional asynchronous horizon settlement metadata (multi-horizon trading / delayed RL). */
+  horizonMs?: number;
+  settledAt?: number;
+  shadowGroupId?: string;
+  policyVersion?: number;
+  regimeTag?: string;
+  portfolioMetrics?: Record<string, unknown>;
   provenance?: RunProvenance;
 };
 

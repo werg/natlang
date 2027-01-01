@@ -1,0 +1,36 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "trading-portfolio-risk-and-execution",
+  "version": "0.1.0",
+  "description": "Portfolio construction, risk budgeting, fractional Kelly & volatility-targeted sizing, execution slicing (TWAP/VWAP/limit), and crisp pre-trade risk & Black-Scholes Greeks math.",
+  "include": [
+    "SKILL.md",
+    "sizeAndRouteExecution.nl",
+    "riskMath.ts"
+  ],
+  "domainPackage": {
+    "domain": "trading",
+    "provides": [
+      "size-position-kelly-vol",
+      "select-execution-algo",
+      "verify-pretrade-risk-limits",
+      "compute-black-scholes-greeks"
+    ],
+    "matches": {
+      "tags": [
+        "risk",
+        "execution",
+        "sizing",
+        "kelly",
+        "twap",
+        "vwap",
+        "hedge",
+        "portfolio",
+        "greeks",
+        "trading"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 15
+  }
+}

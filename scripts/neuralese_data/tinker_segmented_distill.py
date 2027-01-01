@@ -166,13 +166,14 @@ def _episode_is_held_or_non_train(
     episode: Mapping[str, Any],
     excluded: frozenset[str] = frozenset(),
 ) -> bool:
-    """Fail-closed guard blocking non-train splits and held-v2/v3/v4 task/source IDs."""
-    split_val = episode.get('split')
-    if split_val is not None and str(split_val).strip().lower() not in ('', 'train', 'student_train'):
-        return True
+    """Fail-closed guard blocking non-train splits (``split`` / ``custody_split``) and held-v2/v3/v4 task/source IDs."""
+    for split_key in ('split', 'custody_split'):
+        split_val = episode.get(split_key)
+        if split_val is not None and str(split_val).strip().lower() not in ('', 'train', 'student_train'):
+            return True
     if not excluded:
         return False
-    for key in ('task_id', 'taskId', 'id', 'episode_id', 'workflow_id', 'source_group', 'sourceGroup', 'group'):
+    for key in ('task_id', 'taskId', 'id', 'episode_id', 'rollout_id', 'row_id', 'workflow_id', 'source_group', 'sourceGroup', 'group'):
         val = episode.get(key)
         if val is not None and str(val) in excluded:
             return True
@@ -253,7 +254,25 @@ def extract_segments_from_trajectory(
     recorded = schema == 'natlang.rollout/1'
     if episode.get('timed_out') or episode.get('passed') is False or (recorded and episode.get('passed') is not True):
         return []
-    score = episode.get('episode_val_score', episode.get('val_score', episode.get('reward')))
+    is_trading_tool_schema = schema == 'natlang.trading.reasoning-rl-tool-sft/1'
+    if schema == 'natlang.trading.opsd-verified-sft/1':
+        raw_score = episode.get('verification_reward')
+        score = 1.0 if raw_score is None else raw_score
+        episode_id = str(episode.get('episode_id') or episode.get('id') or 'trading_opsd')
+        workflow_id = str(episode.get('workflow_id') or episode.get('opsd_mode') or 'trading_opsd')
+    elif is_trading_tool_schema:
+        score = episode.get('total_reward', episode.get('reward'))
+        episode_id = str(episode.get('rollout_id') or episode.get('episode_id') or episode.get('id') or 'trading_rrl')
+        workflow_id = str(episode.get('workflow_id') or episode.get('strategy_name') or episode.get('opsd_mode') or 'trading_reasoning_rl')
+    elif schema in ('natlang.trading.readout-sft/1', 'natlang.trading.readout-sft/2'):
+        raw_score = episode.get('reward')
+        score = 1.0 if raw_score is None else raw_score
+        episode_id = str(episode.get('row_id') or episode.get('id') or episode.get('episode_id') or 'trading_readout')
+        workflow_id = str(episode.get('workflow_id') or episode.get('task_kind') or 'trading_readout')
+    else:
+        score = episode.get('episode_val_score', episode.get('val_score', episode.get('reward')))
+        episode_id = str(episode.get('episode_id') or episode.get('id') or 'ep')
+        workflow_id = str(episode.get('workflow_id') or episode.get('task_id') or 'workflow')
     if score is None:
         return []
     val_score = float(score)
@@ -261,8 +280,6 @@ def extract_segments_from_trajectory(
         return []
     messages = list(episode.get('messages') or ())
     tools = tuple(dict(t) for t in (episode.get('tools') or ()))
-    episode_id = str(episode.get('episode_id') or episode.get('id') or 'ep')
-    workflow_id = str(episode.get('workflow_id') or episode.get('task_id') or 'workflow')
 
     if recorded:
         # Recorder snapshots contain the prompt and one target. Concatenating prompts
@@ -322,7 +339,20 @@ def extract_segments_from_trajectory(
                 break
             if str(nxt.get('role') or '') == 'tool':
                 following_tools.append(nxt)
-        caused_error = _turn_triggered_syntax_or_check_error(following_tools)
+        if is_trading_tool_schema:
+            # In trading research tool traces, news headlines may legitimately contain words like "rejected";
+            # only treat explicit JSON tool failures ({"ok": false}) as broken turns.
+            caused_error = False
+            for tmsg in following_tools:
+                try:
+                    tjson = json.loads(str(tmsg.get('content') or ''))
+                except ValueError:
+                    tjson = None
+                if isinstance(tjson, dict) and tjson.get('ok') is False:
+                    caused_error = True
+                    break
+        else:
+            caused_error = _turn_triggered_syntax_or_check_error(following_tools)
         # Mask out broken edit turns from action-NLL while keeping them in subsequent h_t!
         explicit_broken = bool(raw_msg.get('broken_edit_turn', False)) or caused_error
         segments.append(

@@ -117,3 +117,23 @@ export type {
   SimulatedToolsHostOptions,
   UpdateOptions,
 } from './simulated-tools.js';
+export {
+  HorizonSettlementLedger,
+  classifyHorizonBucket,
+  computeHorizonStratifiedDrGrpo,
+  detectSettledFailureClusters,
+  evaluateWalkForwardRegimeGate,
+  scoreTradingHorizonOutcome,
+  settleDueHorizonsAndExport,
+} from './horizon-ledger.js';
+export type {
+  HorizonBucket,
+  HorizonSettlementResult,
+  PendingHorizonRecord,
+  SettledFailureCluster,
+  SettledGrpoBatch,
+  SettledGrpoDatum,
+  TradingPortfolioMetrics,
+  WalkForwardAdmissionReport,
+  WalkForwardRegimeResult,
+} from './horizon-ledger.js';

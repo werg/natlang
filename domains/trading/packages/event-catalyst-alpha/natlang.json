@@ -1,0 +1,32 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "trading-event-catalyst-alpha",
+  "version": "0.1.0",
+  "description": "Event-driven catalyst trading over SEC 8-K/10-Q/Form-4 filings, earnings revisions, M&A spreads, regulatory events, and macro surprises with rumor filtering and post-announcement drift horizons.",
+  "include": [
+    "SKILL.md",
+    "evaluateCatalystTrade.nl"
+  ],
+  "domainPackage": {
+    "domain": "trading",
+    "provides": [
+      "evaluate-event-catalyst",
+      "filter-rumors",
+      "price-sector-spillover"
+    ],
+    "matches": {
+      "tags": [
+        "event",
+        "catalyst",
+        "earnings",
+        "filing",
+        "8-k",
+        "news",
+        "macro",
+        "guidance"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

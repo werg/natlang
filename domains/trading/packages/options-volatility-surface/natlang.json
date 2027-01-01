@@ -1,0 +1,32 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "trading-options-volatility-surface",
+  "version": "0.1.0",
+  "description": "Options and volatility surface strategies: implied-vs-realized volatility spreads, earnings vol crush, defined-risk vertical spreads, iron condors, delta-hedged gamma, and tail hedging.",
+  "include": [
+    "SKILL.md",
+    "structureOptionsTrade.nl"
+  ],
+  "domainPackage": {
+    "domain": "trading",
+    "provides": [
+      "structure-options-combo",
+      "hedge-portfolio-greeks",
+      "harvest-volatility-risk-premium"
+    ],
+    "matches": {
+      "tags": [
+        "options",
+        "volatility",
+        "greeks",
+        "gamma",
+        "vega",
+        "skew",
+        "condor",
+        "spread"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

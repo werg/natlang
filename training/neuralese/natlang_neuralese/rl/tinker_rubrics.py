@@ -31,6 +31,8 @@ RUBRIC_FAMILIES = (
     'evolve_swe',
     'evolve_architect',
     'evolve_game_arena',
+    'evolve_trading',
+    'evolve_trading_opsd_teacher',
 )
 ADVANCED_RUBRIC_FAMILIES = (
     'repo_swe',
@@ -47,6 +49,8 @@ DEFAULT_RUBRIC_MIX: dict[str, float] = {
     'evolve_swe': 0.0,
     'evolve_architect': 0.0,
     'evolve_game_arena': 0.0,
+    'evolve_trading': 0.0,
+    'evolve_trading_opsd_teacher': 0.0,
 }
 
 _NL_CALL_RE = re.compile(r'\bnl(?:\.with)?\s*(?:<|`|\()')
@@ -158,6 +162,12 @@ _RUBRIC_ALIASES = {
     'game_arena': 'evolve_game_arena',
     'game_arenas': 'evolve_game_arena',
     'selfplay_arena': 'evolve_game_arena',
+    'evolve_trading': 'evolve_trading',
+    'trading': 'evolve_trading',
+    'paper_trading': 'evolve_trading',
+    'evolve_trading_opsd_teacher': 'evolve_trading_opsd_teacher',
+    'trading_opsd': 'evolve_trading_opsd_teacher',
+    'trading_opsd_teacher': 'evolve_trading_opsd_teacher',
 }
 
 
@@ -2439,6 +2449,112 @@ def _extract_outcome_fields(
     return outcome, quality, graded, passed, is_to
 
 
+def score_evolve_trading_rubric(
+    *,
+    portfolio_return: float,
+    benchmark_return: float = 0.0,
+    window_volatility: float = 0.015,
+    max_intra_horizon_drawdown: float = 0.0,
+    cost_drag_ratio: float = 0.0,
+    rms_rejections: int = 0,
+    kill_switch_triggered: bool = False,
+    is_hold_action: bool = False,
+    timed_out: bool = False,
+    truncated: bool = False,
+    critical_failure: bool = False,
+) -> RubricScore:
+    """Alpha-, drawdown-, cost-, and RMS-compliance trading rubric for live & replay multi-horizon RL."""
+    if timed_out or truncated or critical_failure or kill_switch_triggered:
+        return RubricScore(
+            family='evolve_trading',
+            reward=-1.0 if (critical_failure or kill_switch_triggered) else 0.0,
+            passed=False,
+            timed_out=bool(timed_out or truncated),
+            components={
+                'excess_return': float(portfolio_return - benchmark_return),
+                'max_drawdown': float(max_intra_horizon_drawdown),
+                'rms_rejections': float(rms_rejections),
+                'kill_switch': 1.0 if kill_switch_triggered else 0.0,
+            },
+        )
+    from ..trading.horizon_ledger import score_trading_horizon_outcome
+
+    out = score_trading_horizon_outcome(
+        portfolio_return=float(portfolio_return),
+        benchmark_return=float(benchmark_return),
+        window_volatility=float(window_volatility),
+        max_intra_horizon_drawdown=float(max_intra_horizon_drawdown),
+        cost_drag_ratio=float(cost_drag_ratio),
+        rms_rejections=int(rms_rejections),
+        kill_switch_triggered=bool(kill_switch_triggered),
+        is_hold_action=bool(is_hold_action),
+    )
+    return RubricScore(
+        family='evolve_trading',
+        reward=float(out['reward']),
+        passed=bool(out['passed']),
+        timed_out=False,
+        components={
+            'excess_return': float(out['excess_return']),
+            'vol_normalized_alpha': float(out['vol_normalized_alpha']),
+            'drawdown_penalty': float(out['drawdown_penalty']),
+            'cost_penalty': float(out['cost_penalty']),
+            'rms_penalty': float(out['rms_penalty']),
+        },
+    )
+
+
+def score_evolve_trading_opsd_teacher_rubric(
+    *,
+    reasoning_text: str,
+    proposed_actions: Sequence[Mapping[str, Any]],
+    cited_source_ids: Sequence[str],
+    privileged_block: Mapping[str, Any],
+    all_visible_pre_entry_ids: Sequence[str],
+    post_entry_forbidden_ids: Sequence[str] = (),
+    action_likelihood_lift_nats: float | None = None,
+    contrast_margin_nats: float | None = None,
+    timed_out: bool = False,
+    truncated: bool = False,
+) -> RubricScore:
+    """Crisp Segmented Reasoning-RL verifier rubric for Causal Best-Trades OPSD Teacher trajectories."""
+    if timed_out or truncated:
+        return RubricScore(
+            family='evolve_trading_opsd_teacher',
+            reward=0.0,
+            passed=False,
+            timed_out=True,
+            components={'hindsight_leakage': 0.0, 'trade_match_score': 0.0, 'citation_faithfulness': 0.0},
+        )
+    from ..trading.opsd_hindsight import verify_teacher_reasoning_rollout
+
+    verdict = verify_teacher_reasoning_rollout(
+        reasoning_text=reasoning_text,
+        proposed_actions=proposed_actions,
+        cited_source_ids=cited_source_ids,
+        privileged_block=privileged_block,
+        all_visible_pre_entry_ids=all_visible_pre_entry_ids,
+        post_entry_forbidden_ids=post_entry_forbidden_ids,
+    )
+    comps = dict(verdict.components)
+    reward = float(verdict.reward)
+    if not verdict.hindsight_leakage_detected and action_likelihood_lift_nats is not None:
+        lift_term = math.tanh(float(action_likelihood_lift_nats) / 0.75)
+        margin_term = math.tanh(float(contrast_margin_nats or 0.0) / 0.75)
+        seg_ll = 0.78 * lift_term + 0.22 * margin_term
+        reward = max(-1.0, min(1.0, 0.55 * seg_ll + 0.45 * reward))
+        comps['action_likelihood_lift_nats'] = float(action_likelihood_lift_nats)
+        comps['contrast_margin_nats'] = float(contrast_margin_nats or 0.0)
+        comps['segmented_likelihood_reward'] = float(seg_ll)
+    return RubricScore(
+        family='evolve_trading_opsd_teacher',
+        reward=reward,
+        passed=bool(verdict.passed),
+        timed_out=False,
+        components=comps,
+    )
+
+
 def score_episode_by_rubric(
     rubric_kind: str,
     *,
@@ -2478,6 +2594,59 @@ def score_episode_by_rubric(
     eff_comp_tokens = completion_tokens if completion_tokens is not None else inkling_tokens
     eff_tok_budget = token_budget if token_budget is not None else inkling_token_budget
     eff_cap_05 = 0.05 if efficiency_bonus_cap is None else max(0.0, float(efficiency_bonus_cap))
+
+    if canon == 'evolve_trading_opsd_teacher':
+        sc = scored_row or {}
+        rep = sc.get('opsd_teacher_report') if isinstance(sc.get('opsd_teacher_report'), Mapping) else sc
+        explicit_to = bool(
+            any_truncated
+            or sc.get('timed_out')
+            or str(sc.get('outcome') or '') in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded')
+        )
+        score = score_evolve_trading_opsd_teacher_rubric(
+            reasoning_text=str(rep.get('reasoning_text', '') or ''),
+            proposed_actions=list(rep.get('proposed_actions') or ()),
+            cited_source_ids=[str(x) for x in (rep.get('cited_source_ids') or ())],
+            privileged_block=dict(rep.get('privileged_block') or {}),
+            all_visible_pre_entry_ids=[str(x) for x in (rep.get('all_visible_pre_entry_ids') or ())],
+            post_entry_forbidden_ids=[str(x) for x in (rep.get('post_entry_forbidden_ids') or ())],
+            action_likelihood_lift_nats=(
+                None if rep.get('action_likelihood_lift_nats') is None else float(rep['action_likelihood_lift_nats'])
+            ),
+            contrast_margin_nats=(
+                None if rep.get('contrast_margin_nats') is None else float(rep['contrast_margin_nats'])
+            ),
+            timed_out=explicit_to,
+            truncated=any_truncated,
+        )
+        return ('pass' if score.passed else 'fail'), score
+
+    if canon == 'evolve_trading':
+        sc = scored_row or {}
+        crit = bool(sc.get('critical_failure') or sc.get('criticalFailure'))
+        tr = sc.get('trading_report') if isinstance(sc.get('trading_report'), Mapping) else {}
+        explicit_to = bool(
+            any_truncated
+            or sc.get('timed_out')
+            or sc.get('unscored')
+            or str(sc.get('outcome') or '') in ('timeout', 'timed_out', 'budget_exhaustion', 'budget_exceeded')
+            or (not tr and str(sc.get('outcome') or 'missing') == 'missing')
+        )
+        score = score_evolve_trading_rubric(
+            portfolio_return=float(tr.get('portfolio_return', sc.get('portfolio_return', 0.0)) or 0.0),
+            benchmark_return=float(tr.get('benchmark_return', sc.get('benchmark_return', 0.0)) or 0.0),
+            window_volatility=float(tr.get('window_volatility', sc.get('window_volatility', 0.015)) or 0.015),
+            max_intra_horizon_drawdown=float(tr.get('max_drawdown', sc.get('max_drawdown', 0.0)) or 0.0),
+            cost_drag_ratio=float(tr.get('cost_drag_ratio', sc.get('cost_drag_ratio', 0.0)) or 0.0),
+            rms_rejections=int(tr.get('rms_rejections', sc.get('rms_rejections', 0)) or 0),
+            kill_switch_triggered=bool(tr.get('kill_switch_active', sc.get('kill_switch_active', False))),
+            is_hold_action=bool(tr.get('is_hold_action', sc.get('is_hold_action', False))),
+            timed_out=explicit_to,
+            truncated=any_truncated,
+            critical_failure=crit,
+        )
+        eff_outcome = 'task_success' if (score.passed and outcome == 'missing') else outcome
+        return eff_outcome, score
 
     if canon == 'evolve_game_arena':
         sc = scored_row or {}

@@ -17,6 +17,9 @@ import {
   createNatlangDomainConsolidator,
   createNatlangDomainExecutor,
   FourChannelExporter,
+  HorizonSettlementLedger,
+  computeHorizonStratifiedDrGrpo,
+  detectSettledFailureClusters,
   loadExclusionIds,
   preflightDomainTask,
   resolveSpecCriticEnabled,
@@ -60,6 +63,7 @@ export const EVOLVE_HELP = `Living domain-expert evolution commands:
   natlang evolve preflight [DOMAIN_DIR] --tasks FILE.json [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--json]
   natlang evolve consolidate [DOMAIN_DIR] [--min-uses N] [--min-lift X] [--max-unused-per-scope N] [--prune|--no-prune] [--exclusions FILE] [--out DIR] [--json]
   natlang evolve promote SOURCE_DOMAIN_DIR [--into] TARGET_DOMAIN_DIR [--max-unused-per-scope N] [--exclusions FILE] [--json]
+  natlang evolve settle --ledger FILE.jsonl [--policy-version N] [--max-lag N] [--min-cluster-samples N] [--out DIR] [--exclusions FILE] [--json]
   natlang evolve run [DOMAIN_DIR] --tasks FILE.json [--profile NAME] [--provider ID] [--model ID] [--max-turns N] [--concurrency N] [--architect|--no-architect] [--architect-profile NAME] [--strategy pareto|greedy] [--spec-critic] [--best-of-n N] [--sandbox git|docker] [--image IMG] [--exclusions FILE] [--call-store DIR] [--out DIR] [--json]`;
 
 function listRelativeFiles(rootDir: string, maxFiles = 500): string[] {
@@ -1498,5 +1502,98 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     return 0;
   }
 
-  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, promote, run, or salvage`);
+  if (sub === 'settle') {
+    const ledgerPath = takeFlag(args, '--ledger');
+    const policyVerRaw = takeFlag(args, '--policy-version');
+    const maxLagRaw = takeFlag(args, '--max-lag');
+    const minClusterSamplesRaw = takeFlag(args, '--min-cluster-samples');
+    const outDir = takeFlag(args, '--out');
+    const exclusionsPath = takeFlag(args, '--exclusions');
+    assertNoUnknownFlags(args, sub);
+    if (!ledgerPath) {
+      throw usageError('natlang evolve settle requires --ledger FILE.jsonl');
+    }
+    const ledger = new HorizonSettlementLedger(resolve(ledgerPath));
+    const pending = ledger.pending();
+    const settled = ledger.settled();
+    const currentPolicyVersion = policyVerRaw
+      ? Number(policyVerRaw)
+      : settled.reduce((acc, r) => Math.max(acc, r.policyVersion), 0);
+    const maxPolicyLag = maxLagRaw ? Number(maxLagRaw) : 32;
+    const minClusterSamples = minClusterSamplesRaw ? Math.max(1, Math.floor(Number(minClusterSamplesRaw))) : undefined;
+    const excludedIds = exclusionsPath ? loadExclusionIds(exclusionsPath) : new Set<string>();
+    const grpoBatch = computeHorizonStratifiedDrGrpo(settled, {
+      currentPolicyVersion,
+      maxPolicyLag,
+      excludedIds,
+    });
+    const failureClusters = detectSettledFailureClusters(
+      settled,
+      minClusterSamples !== undefined ? { minSamples: minClusterSamples } : {},
+    );
+    let exportedCount = 0;
+    if (outDir) {
+      const exporter = new FourChannelExporter({ outDir: resolve(outDir), excludedIds });
+      for (const rec of settled) {
+        if (!rec.settlement || rec.split !== 'train') continue;
+        const ok = exporter.recordExecutor({
+          domain: rec.domain,
+          taskId: rec.decisionId,
+          taskFamily: `trading_${rec.horizonBucket}`,
+          sourceGroup: rec.shadowGroupId,
+          split: rec.split,
+          attemptId: rec.decisionId,
+          attemptIndex: rec.candidateIndex,
+          mountedPackages: [...(rec.mountedPackages ?? ['domain-trading'])],
+          mountedCapabilities: ['multi-asset-execution', 'firehose-compression'],
+          exercisedCapabilities: [rec.strategyTag],
+          activeSoftStates: rec.activeSoftStates ? [...rec.activeSoftStates] : undefined,
+          retrievedKbIds: rec.retrievedKbIds ? [...rec.retrievedKbIds] : undefined,
+          prompt: rec.prompt,
+          actions: rec.actions,
+          passed: rec.settlement.passed,
+          reward: rec.settlement.reward,
+          criticalFailure: Boolean(rec.settlement.metrics.killSwitchTriggered),
+          strongerModelAssisted: false,
+          compiledHit: false,
+          turns: Math.max(1, rec.trajectory?.length ?? 1),
+          tokens: 0,
+          milestones: [],
+          verifierSummary: `horizon=${rec.horizonBucket} excess=${rec.settlement.excessReturn.toFixed(4)} reward=${rec.settlement.reward.toFixed(4)}`,
+          trajectory: rec.trajectory,
+          executionGraph: rec.executionGraph,
+          horizonMs: rec.horizonMs,
+          settledAt: rec.settledTsMs,
+          shadowGroupId: rec.shadowGroupId,
+          policyVersion: rec.policyVersion,
+          regimeTag: rec.regimeTag,
+          portfolioMetrics: rec.settlement.metrics,
+          provenance: rec.provenance,
+        });
+        if (ok) exportedCount++;
+      }
+    }
+    const report = {
+      ledgerPath: ledger.filePath,
+      pendingCount: pending.length,
+      settledCount: settled.length,
+      currentPolicyVersion,
+      exportedCount,
+      grpoBatch,
+      failureClusters,
+    };
+    if (asJson) {
+      output(JSON.stringify(report, null, 2), false);
+      return 0;
+    }
+    output(
+      `Horizon ledger ${ledger.filePath}: ${settled.length} settled, ${pending.length} pending, ` +
+        `${grpoBatch.datumCount} GRPO datums across ${grpoBatch.groupCount} shadow groups, ` +
+        `${failureClusters.length} failure cluster(s) requiring Architect review.`,
+      false,
+    );
+    return 0;
+  }
+
+  throw usageError(`unknown evolve subcommand "${sub}"; use inspect, route, preflight, consolidate, promote, settle, run, or salvage`);
 }

@@ -1,0 +1,30 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "trading-cross-asset-stat-arb",
+  "version": "0.1.0",
+  "description": "Market-neutral cointegrated pairs trading, sector-neutral factor baskets, and cross-asset macro dispersion strategies.",
+  "include": [
+    "SKILL.md",
+    "evaluatePairsSpread.nl"
+  ],
+  "domainPackage": {
+    "domain": "trading",
+    "provides": [
+      "evaluate-cointegrated-pair",
+      "construct-market-neutral-basket"
+    ],
+    "matches": {
+      "tags": [
+        "pairs",
+        "stat-arb",
+        "mean-reversion",
+        "spread",
+        "dispersion",
+        "neutral",
+        "cointegration"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

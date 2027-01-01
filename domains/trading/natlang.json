@@ -1,0 +1,24 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "domain-trading",
+  "version": "0.1.0",
+  "description": "Living multi-asset institutional trading superagent kernel and composable event-catalyst, options/volatility surface, cross-asset stat-arb, and portfolio risk & execution packages.",
+  "include": [
+    "SKILL.md",
+    "DECOMPOSITION.md",
+    "kernel",
+    "packages"
+  ],
+  "domainPackage": {
+    "domain": "trading",
+    "skill": "SKILL.md",
+    "provides": [
+      "classify-market-regime",
+      "triage-news-firehose",
+      "construct-multi-horizon-trade-plan",
+      "diagnose-settled-horizon-cohort",
+      "analyze-best-trades-hindsight",
+      "route-trading-packages"
+    ]
+  }
+}

@@ -48,4 +48,12 @@ export type DomainTaskSpec = {
    * mounted into the Executor's `services` scope with privileged hidden state isolated outside `workspaceRoot`.
    */
   simulatedServices?: SimulatedServicesInput;
+  /** Optional asynchronous settlement horizon in milliseconds (e.g., multi-horizon trading tasks). */
+  horizonMs?: number;
+  /** Optional counterfactual shadow-portfolio group size (`G >= 2`) evaluated on identical future tape. */
+  shadowGroupSize?: number;
+  /** Optional market or environment regime tag for regime-aware KB curation and cluster diagnosis. */
+  regimeTag?: string;
+  /** Optional hard point-in-time cutoff timestamp (epoch ms) forbidding any look-ahead data access. */
+  pointInTimeCutoffMs?: number;
 };
