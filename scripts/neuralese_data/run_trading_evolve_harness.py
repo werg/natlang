@@ -762,7 +762,7 @@ def cmd_live_paper(args: argparse.Namespace) -> int:
             broker_snapshot_fn=broker_snapshot_fn,
             poll_interval_seconds=float(getattr(args, "poll_seconds", 60.0)),
             decision_every_ticks=int(getattr(args, "decision_every_ticks", 1)),
-            max_ticks=int(getattr(args, "max_ticks", 1)),
+            max_ticks=(None if int(getattr(args, "max_ticks", 1)) <= 0 else int(getattr(args, "max_ticks", 1))),
             install_signal_handlers=True,
         )
     finally:
