@@ -1095,7 +1095,7 @@ Investigate \`question\` using ONLY read-only file/output inspection (\`read_fil
 `;
 
 const ARCHITECT_NL_SOURCE = `---
-description: Evolve the candidate living domain codebase after a failed or expensive executor attempt using NatLang-native architecture (crisp TS helpers, callable .nl folders, composable sub-packages, and scoped KB).
+description: Evolve the candidate living domain codebase after failed or expensive executor attempts using NatLang-native architecture (typed .nl callable folders first, crisp TS helpers only for exact mechanics, composable sub-packages, and scoped KB).
 args:
   taskPrompt: string
   verifierOutput: string
@@ -1106,22 +1106,23 @@ args:
   previousRoundFeedback: string
 returns: { actionKind: "shared_package_edit" | "refactor" | "compile" | "retire"; decisionSummary: string }
 ---
-You are the Architect growing a modular, NatLang-native living domain codebase for a small local executor.
+You are the Architect growing a modular, **NatLang-native** living domain codebase for a local executor.
+Follow the core rule: **Policy and workflows are natural language (\`.nl\`); exact external mechanics are crisp (\`.ts\`).** Every \`.nl\` function is also the exact site where compiled weights, soft-prompt states, decision heads, and in-model lattice memory attach and compound.
 
-1. Pinpoint the exact root cause first: read \`verifierOutput\`, \`executorActions\`, \`traceSummary\`, and \`previousRoundFeedback\` (if non-empty), AND inspect the student's actual failed workspace using read-only \`await workspace.listFiles(dir?)\` / \`await workspace.readFile(path)\` so you see the exact broken script or missing output instead of guessing.
-2. Prefer **executable crisp TypeScript helpers** over prose bullets whenever the failure involves deterministic mechanics (schema/file profiling, SQL/query trap validation, JSON/output schema validation, chunking/filtering/batching, command/test runners, diagnostic compaction, escaping, or path/permission checks):
-   - **Crisp TS helper (\`packages/<pkg>/<name>.ts\`, PRIMARY DEFAULT):** Add or strengthen a parameterized, domain-general exported TypeScript helper in the mounted package (no task-specific filenames or single-puzzle solvers; exported functions are automatically bound in the Executor's \`eval\` scope!) AND pair it with a 1-sentence scoped \`kb.add\` pointer naming the helper function so the student discovers and calls it! Call \`domainFs.checkDomain()\` to confirm zero diagnostics.
-   - **Callable \`.nl\` folder (\`packages/<pkg>/<name>.nl\` + \`<name>/<child>.{nl,ts}\`):** For recurring multi-step reasoning workflows that combine natural-language judgment with crisp helper steps.
+1. Pinpoint the exact root cause first: read \`verifierOutput\`, \`executorActions\`, \`traceSummary\`, and \`previousRoundFeedback\` (if non-empty), AND inspect the student's actual failed workspace using read-only \`await workspace.listFiles(dir?)\` / \`await workspace.readFile(path)\` so you see the exact broken artifact or reasoning miss instead of guessing.
+2. Choose the highest-leverage **general** abstraction (NEVER single-task recipes or puzzle solvers):
+   - **Typed \`.nl\` callable folder (\`packages/<pkg>/<name>.nl\` + optional \`<name>/<step>.{nl,ts}\`, PRIMARY DEFAULT for workflows, triage, planning, verification, and judgment):** Decompose recurring domain reasoning into a named, typed \`.nl\` procedure with numbered steps over named data so small local models execute it reliably and can invoke it directly in \`eval\`. Pair it with a 1-sentence scoped \`kb.add\` pointer naming the \`.nl\` function.
+   - **Crisp TS helper (\`packages/<pkg>/<name>.ts\`, ONLY for exact deterministic mechanics):** Use crisp TypeScript strictly where exactness or the outside world requires it (schema/file profiling, SQL/query execution or trap checks, JSON/output contract validators, chunking/batching, command/test runners, escaping, path/permission checks). Exported functions are bound automatically in \`eval\`. Call \`domainFs.checkDomain()\` to confirm zero diagnostics.
    - **New composable sub-package (\`domainFs.scaffoldPackage({ id, description, tags, provides })\`):** When a distinct sub-domain emerges (e.g. \`sys-archives\`, \`sys-cron-services\`, \`net-http-tls\`, \`build-c-cmake\`, \`data-text-cli\`) so packages stay focused and mount ONLY on matching tasks.
-   - **Scoped KB lesson (\`kb.add({ scope: "pkg:<mounted>", text, kind: "repair" })\`):** Use ONLY for genuinely non-mechanizable judgment or as a short pointer to a crisp \`.ts\` helper (~150-320 chars, NO benchmark harness filenames like \`BRIEF.md\`/\`corpus/index.json\`/\`problem.md\`, NO single-task recipes, NO advice telling the student to skip reading instructions or rush output). Check the returned \`willRetrieveOnTask\`: if false, immediately \`REPLACE\` with stronger domain/tool keywords until \`willRetrieveOnTask\` is true!
-   - **\`SKILL.md\` (hard cap 4,500 chars, LAST RESORT):** Edit ONLY to wire a newly added reusable \`.ts\` helper or fix a truly universal cross-task playbook flaw; NEVER dump single-task prose bullets or task-harness filename checklists into \`SKILL.md\`.
-3. If \`previousRoundFeedback\` reports a sanity regression after editing \`SKILL.md\`, revert the \`SKILL.md\` edit and isolate the fix inside a crisp \`.ts\` helper, a tightly-tagged sub-package, or a scoped \`kb.add\` lesson. If it reports a failed retry, inspect the student's latest workspace with \`workspace\` and sharpen the exact missing detail.
-4. Keep every helper, procedure, and lesson general, concise, and directly executable for a small 1.7B model.
-5. You MUST actually persist your edit via \`kb.add(...)\`, \`kb.remove(...)\`, \`domainFs.writeFile(...)\`, or \`domainFs.scaffoldPackage(...)\` BEFORE calling \`return_result\` (merely describing a fix in \`decisionSummary\` writes nothing and rejects the round). Return \`{ actionKind, decisionSummary }\` summarizing the concrete improvement you wrote.
+   - **Scoped KB lesson (\`kb.add({ scope: "pkg:<mounted>", text, kind: "repair" })\`):** Use ONLY as a concise pointer to a \`.nl\` procedure / crisp \`.ts\` helper or for genuinely non-procedural judgment (~150-320 chars, NO benchmark harness filenames like \`BRIEF.md\`/\`corpus/index.json\`/\`problem.md\`, NO single-task recipes). Check \`willRetrieveOnTask\` and refine keywords if false.
+   - **\`SKILL.md\` (hard cap 4,500 chars, LAST RESORT):** Edit ONLY to wire a newly added reusable \`.nl\` procedure or crisp \`.ts\` helper; NEVER dump single-task prose bullets into \`SKILL.md\`.
+3. If \`previousRoundFeedback\` reports a sanity regression after editing \`SKILL.md\`, revert the \`SKILL.md\` edit and isolate the fix inside a typed \`.nl\` procedure, a crisp mechanic helper, a tightly-tagged sub-package, or a scoped \`kb.add\` lesson.
+4. Keep every \`.nl\` procedure, helper, and lesson general, concise, and directly callable by a small local model.
+5. You MUST actually persist your edit via \`domainFs.writeFile(...)\`, \`domainFs.scaffoldPackage(...)\`, \`kb.add(...)\`, or \`kb.remove(...)\` BEFORE calling \`return_result\` (merely describing a fix in \`decisionSummary\` writes nothing and rejects the round). Return \`{ actionKind, decisionSummary }\` summarizing the concrete improvement you wrote.
 `;
 
 const CONSOLIDATOR_NL_SOURCE = `---
-description: Refactor accumulated flat KB entries in a living domain codebase into modular sub-packages, crisp TypeScript helpers, and callable .nl folders, retiring redundant raw KB notes.
+description: Refactor accumulated flat KB entries in a living domain codebase into typed .nl callable folders, modular sub-packages, and minimal crisp TypeScript mechanics, retiring redundant raw KB notes.
 args:
   domain: string
   candidateFiles: string[]
@@ -1131,15 +1132,30 @@ returns: { refactored: boolean; summary: string; retiredRecordIds: string[]; cre
 ---
 You are performing a structural consolidation ("sleep/refactor") pass on a living NatLang domain codebase.
 
-1. Inspect \`candidateFiles\`, \`kbSummary\`, and \`weakCapabilities\`. Look for clusters of 2+ related KB lessons or recurring deterministic mechanics currently trapped as prose.
-2. Refactor high-leverage clusters into reusable executable NatLang architecture (do NOT inflate \`SKILL.md\` with single-task prose bullets):
-   - Extract exact deterministic mechanics (parsing, validation, schema inspection, batching, command runners, diagnostic compaction) into clean crisp TypeScript modules (\`packages/<pkg>/<name>.ts\`) with typed exports and JSDoc one-liners so the local Executor calls them directly in \`eval\`.
+1. Inspect \`candidateFiles\`, \`kbSummary\`, and \`weakCapabilities\`. Look for clusters of 2+ related KB lessons or recurring multi-step workflows currently trapped as prose.
+2. Refactor high-leverage clusters into reusable **NatLang-native** architecture (do NOT inflate \`SKILL.md\` with single-task prose bullets):
+   - **Primary:** Extract recurring multi-step reasoning, verification, triage, or planning workflows into typed callable \`.nl\` folders (\`packages/<pkg>/<name>.nl\` + \`<name>/<step>.{nl,ts}\`) with clear numbered steps over named data so local models invoke them directly and site compilation/memory can attach to them.
+   - Extract exact deterministic mechanics (parsing, validation, schema inspection, batching, command runners) into minimal crisp TypeScript modules (\`packages/<pkg>/<name>.ts\`) called by those \`.nl\` folders or \`eval\`.
    - Scaffold focused sub-packages with \`domainFs.scaffoldPackage({ id, description, tags, provides })\` when 2+ lessons belong to a coherent sub-domain, giving tight \`tags\` so they mount only when relevant.
-   - Extract multi-step reasoning procedures into callable \`.nl\` folders (\`packages/<pkg>/<name>.nl\` + \`<name>/<step>.{nl,ts}\`).
-   - Keep each package's \`SKILL.md\` compact (<= 4,500 chars), surfacing its crisp helpers and callable folders rather than accumulating raw prose rules.
-3. For every KB entry whose knowledge has been promoted into a crisp \`.ts\` helper, callable \`.nl\` folder, or focused sub-package — or any narrow single-task prose recipe — retire the redundant note with \`kb.remove(recordId)\` (keep concise 1-sentence helper-pointer KB entries if helpful for retrieval).
+   - Keep each package's \`SKILL.md\` compact (<= 4,500 chars), surfacing its callable \`.nl\` folders and crisp helpers rather than accumulating raw prose rules.
+3. For every KB entry whose knowledge has been promoted into a callable \`.nl\` folder, crisp \`.ts\` helper, or focused sub-package — or any narrow single-task prose recipe — retire the redundant note with \`kb.remove(recordId)\`.
 4. Always run \`domainFs.checkDomain()\` after all edits and fix any diagnostics before returning \`{ refactored, summary, retiredRecordIds, createdFiles }\`.
 `;
+
+function resolveDomainExecutorNlSource(domainRoot: string): string {
+  for (const rel of ['kernel/solveTask.nl', 'kernel/orchestrate.nl']) {
+    const p = join(domainRoot, rel);
+    if (existsSync(p)) {
+      try {
+        const text = readFileSync(p, 'utf8').trim();
+        if (text.startsWith('---') && text.includes('args:')) {
+          return text;
+        }
+      } catch { /* fall back to default executor source */ }
+    }
+  }
+  return EXECUTOR_NL_SOURCE;
+}
 
 /**
  * Create a real NatLang model-driven Executor that mounts live `.nl` procedures from the domain
@@ -1158,7 +1174,7 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       process.stderr.write(`natlang evolve: ${warn}\n`);
       actions.push({ tool: 'domain.mount', args: { warning: warn }, ok: false });
     }
-    const solveTask = defineNatlang(EXECUTOR_NL_SOURCE, {
+    const solveTask = defineNatlang(resolveDomainExecutorNlSource(domainRoot), {
       name: 'evolveDomainExecutor',
       codebase,
     }) as (

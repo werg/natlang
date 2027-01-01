@@ -3,7 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { FourChannelExporter, runLivingEvolutionStep } from '../dist/evolution/index.js';
+import {
+  FourChannelExporter,
+  classifyAdaptationTarget,
+  runFailureClusterEvolution,
+  runLivingEvolutionStep,
+} from '../dist/evolution/index.js';
 import { validatePromotedDomainTypeScript } from '../dist/evolution/promotion-hygiene.js';
 import { openUnifiedMemory } from '../dist/memory/unified-store.js';
 
@@ -213,5 +218,90 @@ test('promotion hygiene blocks single-puzzle helpers like findPresident.ts and g
       `export function ${name.replace(/\.ts$/, '')}(xs: number[]): number { return xs.length; }\n`,
     );
     assert.equal(res.ok, false, `expected ${name} to be blocked as single-puzzle helper`);
+  }
+});
+
+test('classifyAdaptationTarget prioritizes .nl/.ts code over store.json and ignores jit-support telemetry', () => {
+  const nlRes = classifyAdaptationTarget(
+    ['.natlang/jit-support.jsonl', '.natlang/kb/store.json', 'packages/sql/planQuery.nl'],
+    'shared_package_edit',
+    'domain:data-analytics',
+  );
+  assert.equal(nlRes.method, 'nl_procedure');
+  assert.equal(nlRes.targetComponent, 'packages/sql/planQuery.nl');
+
+  const tsRes = classifyAdaptationTarget(
+    ['.natlang/capabilities/graph.json', '.natlang/kb/store.json', 'packages/sql/schemaCheck.ts'],
+    'shared_package_edit',
+    'domain:data-analytics',
+  );
+  assert.equal(tsRes.method, 'crisp_helper');
+  assert.equal(tsRes.targetComponent, 'packages/sql/schemaCheck.ts');
+
+  const kbRes = classifyAdaptationTarget(
+    ['.natlang/jit-support.jsonl', '.natlang/kb/store.json'],
+    'shared_package_edit',
+    'domain:data-analytics',
+  );
+  assert.equal(kbRes.method, 'kb');
+  assert.equal(kbRes.targetComponent, '.natlang/kb/store.json');
+});
+
+test('runFailureClusterEvolution synthesizes general .nl fix verified across entire failure cluster', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'natlang-cluster-evolve-'));
+  const domainDir = join(base, 'domain');
+  const taskRepo = join(base, 'repo');
+  createMinimalDomain(domainDir);
+  createTaskRepo(taskRepo);
+
+  try {
+    const cluster = ['fam_t1', 'fam_t2', 'fam_t3'].map((id) => ({
+      task: {
+        id,
+        domain: 'software-engineering',
+        split: 'train',
+        taskFamily: 'schema_join',
+        sourceGroup: `grp_${id}`,
+        sourceDir: taskRepo,
+        prompt: `Solve ${id} using domain workflow`,
+        verifierFn: async (workspaceRoot) => {
+          const ok = existsSync(join(workspaceRoot, 'CLUSTER_SOLVED.txt'));
+          return { passed: ok, score: ok ? 1.0 : 0.0, summary: ok ? 'passed' : 'missing workflow' };
+        },
+      },
+      initialPassed: false,
+      initialScore: 0.0,
+      verifierSummary: 'missing workflow',
+    }));
+
+    const report = await runFailureClusterEvolution({
+      domainRoot: domainDir,
+      cluster,
+      executor: async ({ env, domainRoot }) => {
+        if (existsSync(join(domainRoot, 'kernel', 'verifyJoin.nl'))) {
+          await env.writeFile('CLUSTER_SOLVED.txt', 'ok\n');
+        }
+        return { output: 'done', turns: 1, tokens: 40 };
+      },
+      architect: async ({ candidateDomainRoot, task }) => {
+        assert.ok(task.prompt.includes('fam_t1') && task.prompt.includes('fam_t2') && task.prompt.includes('fam_t3'));
+        writeFileSync(
+          join(candidateDomainRoot, 'kernel', 'verifyJoin.nl'),
+          '---\ndescription: Verify join keys before running query.\nargs:\n  sql: string\nreturns: string\n---\nCheck join keys.\n',
+          'utf8',
+        );
+        return { actionKind: 'shared_package_edit', decisionSummary: 'Added reusable verifyJoin.nl procedure for cluster' };
+      },
+    });
+
+    assert.equal(report.admitted, true);
+    assert.equal(report.clusterSize, 3);
+    assert.equal(report.beforePassed, 0);
+    assert.equal(report.afterPassed, 3);
+    assert.equal(report.method, 'nl_procedure');
+    assert.equal(report.targetComponent, 'kernel/verifyJoin.nl');
+    assert.ok(existsSync(join(domainDir, 'kernel', 'verifyJoin.nl')));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });

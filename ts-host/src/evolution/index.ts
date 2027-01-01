@@ -19,6 +19,7 @@ export {
   captureWorkspaceDiff,
   checkLessonGraduationHygiene,
   checkSkillGraduationPolicy,
+  classifyAdaptationTarget,
   collectDomainPackageExportSets,
   collectPackageExportedHelpers,
   consolidateDomainWorkspace,
@@ -27,11 +28,13 @@ export {
   normalizeVerifierCommand,
   preflightDomainTask,
   runArchitecturalConsolidation,
+  runFailureClusterEvolution,
   runLivingEvolutionStep,
 } from './loop.js';
 export type {
   ArchitecturalConsolidationReport,
   ArchitectInterventionResult,
+  ClusterEvolutionReport,
   ConsolidationReport,
   DomainArchitectFn,
   DomainConsolidatorFn,
@@ -41,6 +44,7 @@ export type {
   EvolutionSelectionStrategy,
   EvolutionStepResult,
   ExecutorRunOutput,
+  FailureClusterItem,
   PreflightTaskResult,
   QuickSanityCheckContext,
 } from './loop.js';

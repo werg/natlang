@@ -370,6 +370,46 @@ function listTreeFiles(root: string): Map<string, string> {
   return map;
 }
 
+const INTERNAL_BOOKKEEPING_DIFF_RE =
+  /(?:^|\/)\.natlang\/(?:jit-support\.jsonl|capabilities\/graph\.json|kb\/lattice_state\.pt|kb\/causal_note_outcomes\.jsonl)$/;
+
+function isInternalBookkeepingPath(rel: string): boolean {
+  return INTERNAL_BOOKKEEPING_DIFF_RE.test(rel.replace(/\\/g, '/'));
+}
+
+export function classifyAdaptationTarget(
+  changedFiles: readonly string[],
+  actionKind: ArchitectInterventionResult['actionKind'],
+  fallbackTarget: string,
+): {
+  method: 'nl_procedure' | 'crisp_helper' | 'kb' | 'prompt_refactor' | 'crisp_fast_path';
+  targetComponent: string;
+} {
+  const substantive = changedFiles.filter((f) => !isInternalBookkeepingPath(f));
+  const nlFile = substantive.find((f) => f.endsWith('.nl'));
+  const tsFile = substantive.find((f) => f.endsWith('.ts') && !f.endsWith('.d.ts'));
+  const skillFile = substantive.find((f) => f === 'SKILL.md' || f.endsWith('/SKILL.md'));
+  const kbFile = substantive.find((f) => f.endsWith('.natlang/kb/store.json'));
+  const targetComponent = nlFile ?? tsFile ?? skillFile ?? kbFile ?? substantive[0] ?? fallbackTarget;
+
+  if (actionKind === 'compile') {
+    return { method: 'crisp_fast_path', targetComponent };
+  }
+  if (nlFile) {
+    return { method: 'nl_procedure', targetComponent };
+  }
+  if (tsFile) {
+    return { method: 'crisp_helper', targetComponent };
+  }
+  if (
+    actionKind === 'local_repair' ||
+    (substantive.length > 0 && substantive.every((f) => f.endsWith('.natlang/kb/store.json')))
+  ) {
+    return { method: 'kb', targetComponent };
+  }
+  return { method: 'prompt_refactor', targetComponent };
+}
+
 function computeCandidateDiffs(
   liveRoot: string,
   candidateRoot: string,
@@ -381,6 +421,7 @@ function computeCandidateDiffs(
   const fileDiffs: Record<string, string> = {};
 
   for (const [rel, nextText] of after.entries()) {
+    if (isInternalBookkeepingPath(rel)) continue;
     const prevText = before.get(rel);
     if (prevText !== nextText) {
       changedFiles.push(rel);
@@ -396,6 +437,7 @@ function computeCandidateDiffs(
     }
   }
   for (const rel of before.keys()) {
+    if (isInternalBookkeepingPath(rel)) continue;
     if (!after.has(rel)) {
       deletedFiles.push(rel);
       changedFiles.push(rel);
@@ -2243,30 +2285,32 @@ export async function runLivingEvolutionStep(options: {
                   ...(intervention.callStoreDir ? { callStoreDir: intervention.callStoreDir } : {}),
                 },
               },
-              adaptationRecord: {
-                domain: task.domain,
-                taskId: task.id,
-                taskFamily: task.taskFamily,
-                sourceGroup: task.sourceGroup,
-                split: 'train',
-                beforeAttemptId: initialAttemptId,
-                afterAttemptId: !studentImproved && referenceImproved && referenceAttemptId ? referenceAttemptId : retryAttemptId,
-                method:
-                  intervention.actionKind === 'compile'
-                    ? 'crisp_fast_path'
-                    : changedFiles.every((f) => f.endsWith('.natlang/kb/store.json')) || intervention.actionKind === 'local_repair'
-                      ? 'kb'
-                      : 'prompt_refactor',
-                targetComponent: (changedFiles[0] ?? activeCandidateBundle.mountedNames[0] ?? `domain:${task.domain}`),
-                beforePassed: initialPassed,
-                afterPassed: studentImproved ? secondPassed : referencePassed,
-                beforeScore: initialScore,
-                afterScore: effectiveAfterScore,
-                beforeCostTokens: costs.initialTokens,
-                afterCostTokens: !studentImproved && referenceImproved ? (referenceRun?.tokens ?? roundRetryTokens) : roundRetryTokens,
-                admitted: roundAdmitted,
-                provenance: baseProvenance,
-              },
+              adaptationRecord: (() => {
+                const classified = classifyAdaptationTarget(
+                  changedFiles,
+                  intervention.actionKind,
+                  activeCandidateBundle.mountedNames[0] ?? `domain:${task.domain}`,
+                );
+                return {
+                  domain: task.domain,
+                  taskId: task.id,
+                  taskFamily: task.taskFamily,
+                  sourceGroup: task.sourceGroup,
+                  split: 'train' as const,
+                  beforeAttemptId: initialAttemptId,
+                  afterAttemptId: !studentImproved && referenceImproved && referenceAttemptId ? referenceAttemptId : retryAttemptId,
+                  method: classified.method,
+                  targetComponent: classified.targetComponent,
+                  beforePassed: initialPassed,
+                  afterPassed: studentImproved ? secondPassed : referencePassed,
+                  beforeScore: initialScore,
+                  afterScore: effectiveAfterScore,
+                  beforeCostTokens: costs.initialTokens,
+                  afterCostTokens: !studentImproved && referenceImproved ? (referenceRun?.tokens ?? roundRetryTokens) : roundRetryTokens,
+                  admitted: roundAdmitted,
+                  provenance: baseProvenance,
+                };
+              })(),
             });
           }
 
@@ -2938,6 +2982,302 @@ export async function runArchitecturalConsolidation(options: {
       tokens: res.tokens ?? 0,
     };
   } finally {
+    rmSync(candidateDomainRoot, { recursive: true, force: true });
+  }
+}
+
+export type FailureClusterItem = {
+  task: DomainTaskSpec;
+  initialPassed: boolean;
+  initialScore: number;
+  verifierSummary: string;
+  traceSummary?: string;
+};
+
+export type ClusterEvolutionReport = {
+  domainRoot: string;
+  clusterSize: number;
+  admitted: boolean;
+  reason: string;
+  changedFiles: string[];
+  beforePassed: number;
+  afterPassed: number;
+  beforeTotalScore: number;
+  afterTotalScore: number;
+  method?: 'nl_procedure' | 'crisp_helper' | 'kb' | 'prompt_refactor' | 'crisp_fast_path';
+  targetComponent?: string;
+};
+
+/**
+ * Multi-task failure-cluster evolution pass: instead of hill-climbing on batch-size-1 stochastic
+ * retries (which admits sampling-luck noise and single-task overfits), feeds a cluster of 2+ failing
+ * sibling tasks to the Architect together, verifies the candidate across the entire cluster, and
+ * admits ONLY when net cluster passes/score strictly improve with zero regressions or critical errors.
+ */
+export async function runFailureClusterEvolution(options: {
+  domainRoot: string;
+  cluster: readonly FailureClusterItem[];
+  executor: DomainExecutorFn;
+  architect: DomainArchitectFn;
+  quickSanityCheck?: (
+    candidateDomainRoot: string,
+    context?: QuickSanityCheckContext,
+  ) => Promise<{ ok: boolean; criticalFailure?: boolean; reason?: string }>;
+  excludedIds?: ReadonlySet<string> | readonly string[];
+  exporter?: FourChannelExporter;
+}): Promise<ClusterEvolutionReport> {
+  const root = resolve(options.domainRoot);
+  const mergedExclusions = new Set<string>([
+    ...(options.excludedIds ?? []),
+    ...(options.exporter?.excluded ?? []),
+  ]);
+  const eligibleCluster = options.cluster.filter(
+    (item) => resolveTaskEligibility(item.task, mergedExclusions).canLearn,
+  );
+  if (eligibleCluster.length === 0) {
+    return {
+      domainRoot: root,
+      clusterSize: 0,
+      admitted: false,
+      reason: 'no eligible trainable tasks in failure cluster',
+      changedFiles: [],
+      beforePassed: 0,
+      afterPassed: 0,
+      beforeTotalScore: 0,
+      afterTotalScore: 0,
+    };
+  }
+
+  const anchor = eligibleCluster[0]!;
+  const beforePassed = eligibleCluster.filter((c) => c.initialPassed).length;
+  const beforeTotalScore = eligibleCluster.reduce((acc, c) => acc + c.initialScore, 0);
+  const candidateDomainRoot = mkdtempSync(join(tmpdir(), 'natlang-cluster-cand-'));
+  copyDomainForCandidate(root, candidateDomainRoot);
+  const anchorEnv = await createTaskEnvironment(anchor.task);
+
+  try {
+    const available = discoverDomainPackages(candidateDomainRoot);
+    const workspaceFiles = await anchorEnv.listFiles();
+    const matched = matchDomainPackages(available, {
+      domain: anchor.task.domain,
+      files: workspaceFiles,
+      tags: anchor.task.tags,
+      taskText: eligibleCluster.map((c) => c.task.prompt).join('\n'),
+    });
+    const reqPkgs = [...new Set([...matched.map((m) => m.pkg.id), ...(anchor.task.packages ?? [])])];
+    const bundle = mountDomainPackages(candidateDomainRoot, reqPkgs, {
+      domain: anchor.task.domain,
+      capabilityGraph: openUnifiedMemory(root).loadCapabilityGraph(),
+    });
+
+    const clusterDigest = eligibleCluster
+      .map(
+        (c, i) =>
+          `[Cluster Task ${i + 1}/${eligibleCluster.length}: ${c.task.id} (family=${c.task.taskFamily ?? 'none'}, score=${c.initialScore.toFixed(2)})]\n` +
+          `Prompt: ${c.task.prompt.slice(0, 320)}\n` +
+          `Verifier: ${c.verifierSummary.slice(0, 320)}\n` +
+          (c.traceSummary ? `Trace: ${c.traceSummary.slice(0, 220)}` : ''),
+      )
+      .join('\n\n');
+
+    const synthTask: DomainTaskSpec = {
+      ...anchor.task,
+      prompt: `FAILURE CLUSTER (${eligibleCluster.length} sibling failures — synthesize ONE general .nl procedure / domain improvement that fixes the shared root cause across ALL of them):\n\n${clusterDigest}`,
+    };
+
+    const intervention = await options.architect({
+      task: synthTask,
+      env: anchorEnv,
+      candidateDomainRoot,
+      bundle,
+      initialRun: { output: '', turns: 0, tokens: 0, traceSummary: clusterDigest },
+      initialVerification: {
+        passed: false,
+        score: beforeTotalScore / eligibleCluster.length,
+        summary: `Cluster baseline: ${beforePassed}/${eligibleCluster.length} passed (${beforeTotalScore.toFixed(2)} total score)`,
+      },
+      milestones: [],
+      round: 1,
+      triggerReason: 'failure',
+    });
+
+    if (!intervention || intervention.failed) {
+      return {
+        domainRoot: root,
+        clusterSize: eligibleCluster.length,
+        admitted: false,
+        reason: intervention?.failureReason ?? 'architect returned no cluster intervention',
+        changedFiles: [],
+        beforePassed,
+        afterPassed: beforePassed,
+        beforeTotalScore,
+        afterTotalScore: beforeTotalScore,
+      };
+    }
+
+    const diff = computeCandidateDiffs(root, candidateDomainRoot);
+    if (!diff.changedFiles.length) {
+      return {
+        domainRoot: root,
+        clusterSize: eligibleCluster.length,
+        admitted: false,
+        reason: 'architect made no substantive changes to candidate domain',
+        changedFiles: [],
+        beforePassed,
+        afterPassed: beforePassed,
+        beforeTotalScore,
+        afterTotalScore: beforeTotalScore,
+      };
+    }
+
+    const domainCheck = checkDomainAndPackages(candidateDomainRoot, {
+      files: nodeProjectFiles,
+      write: false,
+      checkRoot: (dir) => checkProject(dir, { write: false, validateDomainPackages: false }),
+    });
+    const domainErrs = domainCheck.diagnostics.filter((d) => d.severity === 'error');
+    if (domainErrs.length > 0) {
+      return {
+        domainRoot: root,
+        clusterSize: eligibleCluster.length,
+        admitted: false,
+        reason: `candidate failed domain check: ${domainErrs[0]!.message}`,
+        changedFiles: diff.changedFiles,
+        beforePassed,
+        afterPassed: beforePassed,
+        beforeTotalScore,
+        afterTotalScore: beforeTotalScore,
+      };
+    }
+
+    let afterPassed = 0;
+    let afterTotalScore = 0;
+    let regressedId: string | null = null;
+    let criticalId: string | null = null;
+    for (const item of eligibleCluster) {
+      const stepRes = await runLivingEvolutionStep({
+        domainRoot: candidateDomainRoot,
+        task: item.task,
+        executor: options.executor,
+        excludedIds: mergedExclusions,
+        persistCapabilityGraph: false,
+        causalNoteProbeRate: 0,
+      });
+      if (stepRes.criticalFailure) {
+        criticalId = item.task.id;
+        break;
+      }
+      if (item.initialPassed && !stepRes.finalPassed) {
+        regressedId = item.task.id;
+        break;
+      }
+      if (stepRes.finalPassed) afterPassed += 1;
+      afterTotalScore += stepRes.finalScore;
+    }
+
+    const classified = classifyAdaptationTarget(
+      diff.changedFiles,
+      intervention.actionKind,
+      bundle.mountedNames[0] ?? `domain:${anchor.task.domain}`,
+    );
+
+    if (criticalId) {
+      return {
+        domainRoot: root,
+        clusterSize: eligibleCluster.length,
+        admitted: false,
+        reason: `rejected: critical failure on cluster task "${criticalId}"`,
+        changedFiles: diff.changedFiles,
+        beforePassed,
+        afterPassed,
+        beforeTotalScore,
+        afterTotalScore,
+        ...classified,
+      };
+    }
+    if (regressedId) {
+      return {
+        domainRoot: root,
+        clusterSize: eligibleCluster.length,
+        admitted: false,
+        reason: `rejected: regression on cluster task "${regressedId}"`,
+        changedFiles: diff.changedFiles,
+        beforePassed,
+        afterPassed,
+        beforeTotalScore,
+        afterTotalScore,
+        ...classified,
+      };
+    }
+
+    const improvedCluster =
+      afterPassed > beforePassed || (afterPassed >= beforePassed && afterTotalScore > beforeTotalScore + 1e-6);
+    if (!improvedCluster) {
+      return {
+        domainRoot: root,
+        clusterSize: eligibleCluster.length,
+        admitted: false,
+        reason: `rejected: no net cluster improvement (${beforePassed}/${eligibleCluster.length} -> ${afterPassed}/${eligibleCluster.length})`,
+        changedFiles: diff.changedFiles,
+        beforePassed,
+        afterPassed,
+        beforeTotalScore,
+        afterTotalScore,
+        ...classified,
+      };
+    }
+
+    if (options.quickSanityCheck) {
+      const sanity = await options.quickSanityCheck(candidateDomainRoot, {
+        changedFiles: diff.changedFiles,
+        newlyAddedKbRecords: [],
+      });
+      if (!sanity.ok || sanity.criticalFailure) {
+        return {
+          domainRoot: root,
+          clusterSize: eligibleCluster.length,
+          admitted: false,
+          reason: sanity.reason ?? 'cluster candidate failed sanity check',
+          changedFiles: diff.changedFiles,
+          beforePassed,
+          afterPassed,
+          beforeTotalScore,
+          afterTotalScore,
+          ...classified,
+        };
+      }
+    }
+
+    publishCandidateChanges(root, candidateDomainRoot, diff.changedFiles, diff.deletedFiles);
+    options.exporter?.recordAdaptation({
+      domain: anchor.task.domain,
+      taskId: `cluster:${eligibleCluster.map((c) => c.task.id).slice(0, 3).join('+')}`,
+      taskFamily: anchor.task.taskFamily,
+      split: 'train',
+      method: classified.method,
+      targetComponent: classified.targetComponent,
+      beforePassed: beforePassed === eligibleCluster.length,
+      afterPassed: afterPassed === eligibleCluster.length,
+      beforeScore: beforeTotalScore / eligibleCluster.length,
+      afterScore: afterTotalScore / eligibleCluster.length,
+      admitted: true,
+      provenance: readGitProvenance(root),
+    });
+
+    return {
+      domainRoot: root,
+      clusterSize: eligibleCluster.length,
+      admitted: true,
+      reason: `admitted: cluster improved ${beforePassed}/${eligibleCluster.length} -> ${afterPassed}/${eligibleCluster.length}`,
+      changedFiles: diff.changedFiles,
+      beforePassed,
+      afterPassed,
+      beforeTotalScore,
+      afterTotalScore,
+      ...classified,
+    };
+  } finally {
+    await anchorEnv.dispose();
     rmSync(candidateDomainRoot, { recursive: true, force: true });
   }
 }

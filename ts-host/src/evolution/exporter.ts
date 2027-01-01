@@ -260,7 +260,7 @@ export type AdaptationEpisodeRecord = {
   split: EvolutionSplit;
   beforeAttemptId?: string;
   afterAttemptId?: string;
-  method: 'kb' | 'prompt_refactor' | 'decision_calibration' | 'crisp_fast_path' | 'latent_ttt' | 'weight_adapter';
+  method: 'nl_procedure' | 'crisp_helper' | 'kb' | 'prompt_refactor' | 'decision_calibration' | 'crisp_fast_path' | 'latent_ttt' | 'weight_adapter';
   targetComponent: string;
   beforePassed: boolean;
   afterPassed: boolean;
