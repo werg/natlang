@@ -27,7 +27,7 @@ import pickle
 import sqlite3
 import threading
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -441,18 +441,43 @@ class ProductionOrderGuard:
         broker_cash: float,
         broker_positions: Mapping[str, float],
         auto_adopt_on_drift: bool = False,
+        reconciled_symbols: Sequence[str] | set[str] | None = None,
     ) -> ReconciliationReport:
-        """Compare local OMS against live paper/real broker snapshot; halt new entries on material drift."""
+        """Compare local OMS against live paper/real broker snapshot; halt new entries on material drift.
+
+        When ``reconciled_symbols`` is provided (multi-venue portfolios where this broker only
+        custodies a subset of symbols, e.g. US equities on Alpaca while crypto perps are simulated
+        locally), reconciliation scopes position drift checks and adoption strictly to
+        ``reconciled_symbols | set(broker_positions.keys())`` and preserves non-broker positions
+        and local cash accounting while non-broker positions are open.
+        """
         reasons: list[str] = []
+        scoped_syms = (
+            {str(s).upper() for s in reconciled_symbols} | {str(s).upper() for s in broker_positions.keys()}
+            if reconciled_symbols is not None
+            else None
+        )
+        has_unscoped_local_positions = (
+            scoped_syms is not None
+            and any(
+                str(s).upper() not in scoped_syms and abs(p.qty) > self.config.position_drift_tolerance_qty
+                for s, p in self.engine.positions.items()
+            )
+        )
+
         cash_drift = float(broker_cash) - float(self.engine.cash)
         eq = max(1.0, self.engine.equity())
-        if abs(cash_drift) / eq > self.config.cash_drift_tolerance_ratio:
+        if not has_unscoped_local_positions and abs(cash_drift) / eq > self.config.cash_drift_tolerance_ratio:
             reasons.append(f"cash_drift:${cash_drift:+.2f}")
 
         drifts: dict[str, dict[str, float]] = {}
-        all_syms = set(broker_positions.keys()) | {
-            s for s, p in self.engine.positions.items() if abs(p.qty) > self.config.position_drift_tolerance_qty
+        local_syms = {
+            s
+            for s, p in self.engine.positions.items()
+            if abs(p.qty) > self.config.position_drift_tolerance_qty
+            and (scoped_syms is None or str(s).upper() in scoped_syms)
         }
+        all_syms = set(broker_positions.keys()) | local_syms
         for sym in sorted(all_syms):
             b_qty = float(broker_positions.get(sym, 0.0))
             l_qty = self.engine.positions[sym].qty if sym in self.engine.positions else 0.0
@@ -464,7 +489,8 @@ class ProductionOrderGuard:
         ok = len(reasons) == 0
         if not ok:
             if auto_adopt_on_drift:
-                self.engine.cash = float(broker_cash)
+                if not has_unscoped_local_positions:
+                    self.engine.cash = float(broker_cash)
                 for sym, info in drifts.items():
                     b_qty = info["broker_qty"]
                     if sym not in self.engine.instruments:

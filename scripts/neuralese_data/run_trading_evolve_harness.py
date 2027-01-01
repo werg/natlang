@@ -711,13 +711,19 @@ def cmd_live_paper(args: argparse.Namespace) -> int:
 
     broker_snapshot_fn = None
     if alpaca.configured() and bool(getattr(args, "reconcile_broker", False)):
+        alpaca_reconciled_syms = [str(s).upper() for s in symbols]
+
         def _fetch_alpaca_snapshot() -> dict[str, Any]:
             if AlpacaVenueAdapter.sdk_available():
-                return AlpacaVenueAdapter(
-                    api_key=alpaca.api_key,
-                    api_secret=alpaca.api_secret,
-                    paper=True,
-                ).fetch_broker_snapshot()
+                snap = dict(
+                    AlpacaVenueAdapter(
+                        api_key=alpaca.api_key,
+                        api_secret=alpaca.api_secret,
+                        paper=True,
+                    ).fetch_broker_snapshot()
+                )
+                snap["reconciled_symbols"] = alpaca_reconciled_syms
+                return snap
             acct = alpaca.get_account()
             raw_positions = alpaca._request(alpaca.trading_base, "/v2/positions")
             pos_map = {
@@ -729,6 +735,7 @@ def cmd_live_paper(args: argparse.Namespace) -> int:
                 "cash": float(acct.get("cash", 0.0)),
                 "equity": float(acct.get("equity", 0.0)),
                 "positions": pos_map,
+                "reconciled_symbols": alpaca_reconciled_syms,
             }
 
         broker_snapshot_fn = _fetch_alpaca_snapshot

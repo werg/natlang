@@ -1062,12 +1062,13 @@ class TradingLiveDaemon:
 
         # 2. Optional broker reconciliation before allowing new risk
         if broker_snapshot is not None:
-            rec = self.guard.reconcile_with_broker_snapshot(
+            self.guard.reconcile_with_broker_snapshot(
                 broker_cash=float(broker_snapshot.get("cash", self.engine.cash)),
                 broker_positions=broker_snapshot.get("positions") or {},
                 auto_adopt_on_drift=self.auto_adopt_broker_drift,
+                reconciled_symbols=broker_snapshot.get("reconciled_symbols"),
             )
-            self.telemetry.reconciliation_halted = not rec.ok
+            self.telemetry.reconciliation_halted = self.guard.reconciliation_halted
 
         # 3. Advance primary engine & all active shadow portfolios; settle mature horizons
         self.engine.on_market_update(frame.quotes)

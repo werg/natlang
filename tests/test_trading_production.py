@@ -18,6 +18,7 @@ from natlang_neuralese.trading import (
     CorporateAction,
     DurableTradingStateStore,
     InstrumentSpec,
+    infer_instrument_spec,
     LiveSafetyConfig,
     MarketQuote,
     ModelEndpointConfig,
@@ -412,4 +413,27 @@ def test_production_oms_dst_holidays_short_cover_adoption_and_idempotency_persis
     )
     assert o_dup.order_id == o_entry.order_id
     assert abs(restored_engine.positions["MSFT"].qty - 10.0) < 1e-9
+
+    # 5. Multi-venue scoped reconciliation (Alpaca equities vs local simulated crypto perps):
+    #    ETH-PERP position and local cash must NOT be clobbered by an equity-only broker snapshot.
+    eth_spec = infer_instrument_spec("ETH-PERP")
+    restored_engine.register_instrument(eth_spec)
+    restored_engine.on_market_update({
+        "ETH-PERP": MarketQuote("ETH-PERP", t0 + 20.0, 2000.0, 2010.0, 1990.0, 2000.0, volume=100_000.0),
+    })
+    eth_ord = guard_restarted.submit_idempotent(
+        Order("ETH-PERP", OrderSide.BUY, 2.5), client_order_id="cid_eth_perp_1", wall_now_ts=t0 + 21.0
+    )
+    assert eth_ord.status == OrderStatus.FILLED
+    cash_after_eth = restored_engine.cash
+    rec_scoped = guard_restarted.reconcile_with_broker_snapshot(
+        broker_cash=100_000.0,
+        broker_positions={"MSFT": 10.0, "SPY": 25.0},
+        auto_adopt_on_drift=True,
+        reconciled_symbols=("MSFT", "SPY"),
+    )
+    assert rec_scoped.ok is True
+    assert guard_restarted.reconciliation_halted is False
+    assert abs(restored_engine.positions["ETH-PERP"].qty - 2.5) < 1e-9
+    assert abs(restored_engine.cash - cash_after_eth) < 1e-6
 
