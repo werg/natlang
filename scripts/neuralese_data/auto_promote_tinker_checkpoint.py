@@ -23,10 +23,16 @@ REPO = HERE.parents[1]
 
 
 def read_latest_milestone_sampler(metrics_path: Path, *, min_step: int = 20, step_interval: int = 20) -> tuple[int, str] | None:
-    """Return `(step, sampler_path)` for the newest milestone checkpoint in `segmented_distill_metrics.jsonl`."""
+    """Return `(step, sampler_path)` for the freshest live checkpoint once `step >= min_step`.
+
+    Tinker retains only recent ephemeral `sampler_weights` on disk, so once a run passes the next
+    milestone threshold (`step >= min_step`), we prefer the newest recorded `sampler_path` rather
+    than retrying an older modulo-aligned step that may already have been pruned (HTTP 404).
+    """
     if not metrics_path.is_file():
         return None
-    best: tuple[int, str] | None = None
+    latest_any: tuple[int, str] | None = None
+    best_milestone: tuple[int, str] | None = None
     for line in metrics_path.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = line.strip()
         if not line:
@@ -37,11 +43,17 @@ def read_latest_milestone_sampler(metrics_path: Path, *, min_step: int = 20, ste
             continue
         step = int(row.get("step") or 0)
         sp = str(row.get("sampler_path") or "").strip()
-        if not sp or step < min_step:
+        if not sp:
+            continue
+        if latest_any is None or step >= latest_any[0]:
+            latest_any = (step, sp)
+        if step < min_step:
             continue
         if row.get("state_path") or (step_interval > 0 and step % step_interval == 0):
-            best = (step, sp)
-    return best
+            best_milestone = (step, sp)
+    if latest_any is not None and latest_any[0] >= min_step:
+        return latest_any
+    return best_milestone
 
 
 def eval_sampler_on_port(
