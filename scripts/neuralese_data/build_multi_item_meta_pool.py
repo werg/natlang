@@ -143,13 +143,21 @@ def build_output_only_graph_row(
     )
     if hasattr(tokenizer, 'apply_chat_template'):
         try:
-            prompt_ids = tokenizer.apply_chat_template(
+            rendered = tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
                 add_generation_prompt=True,
             )
-            if not isinstance(prompt_ids, list):
-                prompt_ids = list(prompt_ids)
+            if hasattr(rendered, 'get') and 'input_ids' in rendered:
+                prompt_ids = list(rendered['input_ids'])
+            elif hasattr(rendered, 'input_ids'):
+                prompt_ids = list(rendered.input_ids)
+            elif isinstance(rendered, list):
+                prompt_ids = rendered
+            else:
+                prompt_ids = list(rendered)
+            if prompt_ids and isinstance(prompt_ids[0], list):
+                prompt_ids = prompt_ids[0]
         except Exception:
             prompt_text = f"{messages[0]['content']}\n\n{messages[1]['content']}\n\nResult:\n"
             prompt_ids = list(tokenizer.encode(prompt_text, add_special_tokens=True))
@@ -547,6 +555,136 @@ def _fetch_bbh_families(
     return out
 
 
+def _fetch_spider_db_grouped_families(
+    *,
+    max_train: int,
+    max_held: int,
+    items_per_family: int,
+    min_unique_targets: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Inverse grouped-task lambdas from ``xlangai/spider``: each DB schema groups dozens of distinct SQL tasks."""
+    from huggingface_hub import hf_hub_download
+    import pyarrow.parquet as pq
+
+    out: list[dict[str, Any]] = []
+    for role, rfile, limit in (
+        ('meta-train', 'spider/train-00000-of-00001.parquet', max_train),
+        ('held', 'spider/validation-00000-of-00001.parquet', max_held),
+    ):
+        if limit <= 0:
+            continue
+        try:
+            local_path = hf_hub_download('xlangai/spider', rfile, repo_type='dataset')
+            tbl = pq.read_table(local_path)
+        except Exception:
+            continue
+        by_db: dict[str, list[tuple[str, str]]] = {}
+        dbs = tbl['db_id'].to_pylist()
+        qs = tbl['question'].to_pylist()
+        sqls = tbl['query'].to_pylist()
+        for db, q, sql in zip(dbs, qs, sqls):
+            if db and q and sql:
+                by_db.setdefault(str(db), []).append((str(q).strip(), str(sql).strip()))
+        ordered_dbs = sorted(by_db.keys(), key=lambda d: _stable_hash(f'{seed}:spider:{role}:{d}'))
+        collected = 0
+        for db in ordered_dbs:
+            if collected >= limit:
+                break
+            selected = select_diverse_family_items(
+                by_db[db],
+                max_items=items_per_family,
+                min_unique_targets=min_unique_targets,
+                seed=seed,
+                family_salt=f'spider:{db}',
+            )
+            if not selected:
+                continue
+            out.append({
+                'family_id': f'spider_db_{_slug(db)}',
+                'role': role,
+                'source': f'xlangai/spider:{rfile}:{db}',
+                'definition': (
+                    f'You are the SQL analytics lambda for database "{db}". '
+                    'Given any natural-language analytical question over this database, return only the exact valid SQL query.'
+                ),
+                'items': selected,
+            })
+            collected += 1
+    return out
+
+
+def group_individual_tasks_into_composite_lambdas(
+    single_task_families: Sequence[Mapping[str, Any]],
+    *,
+    tasks_per_lambda: int = 5,
+    items_per_subtask: int = 6,
+    seed: int = 0,
+) -> list[dict[str, Any]]:
+    """INVERSE grouping: pack several distinct individual task prompts into ONE composite NatLang lambda.
+
+    Groups tasks sharing the same role (``meta-train`` or ``held``) and capability cluster (inferred from
+    task-name keywords: qa, extraction, classification, generation, translation, summarization, reasoning,
+    entailment, rewriting, code/math) so ONE NatLang lambda ``dispatch_<cluster>_<idx>(taskSpec, input)``
+    handles ``tasks_per_lambda`` distinct sub-tasks. Items are interleaved by sub-task so support items cover
+    a few sub-tasks while query items test generalization across ALL sub-tasks in that composite lambda!
+    """
+    cluster_rules = (
+        ('qa_generation', ('question_generation', 'qg', 'ask_question')),
+        ('question_answering', ('question_answering', 'answer_generation', 'qa', 'quoref', 'squad', 'drop', 'boolq')),
+        ('classification', ('classification', 'sentiment', 'toxicity', 'stance', 'intent', 'detect', 'identify')),
+        ('entailment_nli', ('nli', 'entailment', 'contradiction', 'verification', 'fact_check', 'premise')),
+        ('extraction', ('extraction', 'ner', 'entity', 'span', 'keyword', 'keyphrase', 'slot')),
+        ('rewriting_paraphrase', ('paraphrase', 'rewrite', 'style', 'grammar', 'correction', 'simplify', 'edit')),
+        ('summarization_title', ('summarization', 'summary', 'title', 'headline', 'abstract')),
+        ('coreference_dialogue', ('coref', 'dialogue', 'conversation', 'chat', 'response', 'reply', 'winogrande')),
+        ('symbolic_math_code', ('math', 'arithmetic', 'code', 'program', 'sql', 'logic', 'sort', 'count', 'date', 'dyck')),
+    )
+
+    def _cluster_of(fid: str, definition: str) -> str:
+        hay = f'{fid} {definition[:200]}'.lower()
+        for cname, kws in cluster_rules:
+            if any(kw in hay for kw in kws):
+                return cname
+        return 'general_nl_ops'
+
+    buckets: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for fam in single_task_families:
+        role = str(fam['role'])
+        cname = _cluster_of(str(fam['family_id']), str(fam['definition']))
+        buckets.setdefault((role, cname), []).append(fam)
+
+    grouped: list[dict[str, Any]] = []
+    for (role, cname), members in sorted(buckets.items()):
+        ordered = sorted(members, key=lambda m: _stable_hash(f'{seed}:inv:{cname}:{m["family_id"]}'))
+        # Chunk into composite lambdas of size `tasks_per_lambda` (allow tail >= 3).
+        chunks = [ordered[i:i + tasks_per_lambda] for i in range(0, len(ordered), tasks_per_lambda)]
+        for c_idx, chunk in enumerate(chunks):
+            if len(chunk) < 3:
+                continue
+            subtask_names = [str(m['family_id']) for m in chunk]
+            # Order sub-tasks so support worlds (first `support_worlds` items) come from the first sub-tasks
+            # and query/dev worlds come from the REMAINING distinct sub-tasks (cross-subtask generalization!).
+            composite_items: list[tuple[str, str]] = []
+            for m in chunk:
+                sub_def = str(m['definition']).strip()[:320]
+                for inp, tgt in list(m['items'])[:items_per_subtask]:
+                    packed_input = f'[Subtask: {m["family_id"]}]\nSubtask Rule: {sub_def}\nInput: {inp}'
+                    composite_items.append((packed_input, tgt))
+            grouped.append({
+                'family_id': f'composite_{cname}_{role[:2]}_{c_idx:02d}',
+                'role': role,
+                'source': f'composite:{cname}:' + ','.join(subtask_names),
+                'definition': (
+                    f'You are a composite multi-task NatLang module for "{cname.replace("_", " ")}" '
+                    f'handling {len(chunk)} distinct sub-tasks ({", ".join(subtask_names[:5])}). '
+                    'Read the [Subtask] rule and Input in Arguments and return only the exact target output.'
+                ),
+                'items': composite_items,
+            })
+    return grouped
+
+
 def cmd_build(args: argparse.Namespace) -> dict[str, Any]:
     from transformers import AutoTokenizer
     from natlang_neuralese.data.text_corpus import tokenizer_fingerprint as compute_tok_fp
@@ -603,6 +741,33 @@ def cmd_build(args: argparse.Namespace) -> dict[str, Any]:
             min_unique_targets=need_min_items,
             seed=args.seed,
         ))
+    if 'spider' in sources or 'all' in sources:
+        print(f'[build] Fetching Spider DB-grouped inverse lambdas (target train={args.spider_train}, held={args.spider_held})...', flush=True)
+        families_raw.extend(_fetch_spider_db_grouped_families(
+            max_train=args.spider_train,
+            max_held=args.spider_held,
+            items_per_family=items_per_family,
+            min_unique_targets=need_min_items,
+            seed=args.seed,
+        ))
+    if 'ni-grouped' in sources or 'all' in sources:
+        ni_base = [f for f in families_raw if str(f.get('family_id', '')).startswith('ni_')]
+        if not ni_base:
+            ni_base = _fetch_super_ni_families(
+                max_train=max(args.ni_train, 40),
+                max_held=max(args.ni_held, 12),
+                items_per_family=max(8, args.items_per_subtask + 2),
+                min_unique_targets=max(6, args.items_per_subtask),
+                seed=args.seed,
+            )
+        composites = group_individual_tasks_into_composite_lambdas(
+            ni_base,
+            tasks_per_lambda=args.tasks_per_lambda,
+            items_per_subtask=args.items_per_subtask,
+            seed=args.seed,
+        )
+        print(f'[build] Composed {len(composites)} inverse multi-task NatLang lambdas from {len(ni_base)} Super-NI tasks.', flush=True)
+        families_raw.extend(composites)
 
     family_rows: dict[str, tuple[str, list[dict[str, Any]]]] = {}
     catalog: list[dict[str, Any]] = []
@@ -837,13 +1002,17 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument('--out', required=True)
     pb.add_argument('--checkpoint', required=True)
     pb.add_argument('--base', default=None)
-    pb.add_argument('--sources', default='super-ni,bigbench,bbh', help='Comma-separated: super-ni,bigbench,bbh,all')
+    pb.add_argument('--sources', default='super-ni,bigbench,bbh,spider,ni-grouped', help='Comma-separated: super-ni,bigbench,bbh,spider,ni-grouped,all')
     pb.add_argument('--ni-train', type=int, default=64)
     pb.add_argument('--ni-held', type=int, default=16)
     pb.add_argument('--bb-train', type=int, default=20)
     pb.add_argument('--bb-held', type=int, default=6)
     pb.add_argument('--bbh-train', type=int, default=12)
     pb.add_argument('--bbh-held', type=int, default=4)
+    pb.add_argument('--spider-train', type=int, default=24)
+    pb.add_argument('--spider-held', type=int, default=6)
+    pb.add_argument('--tasks-per-lambda', type=int, default=5)
+    pb.add_argument('--items-per-subtask', type=int, default=7)
     pb.add_argument('--items-per-family', type=int, default=32)
     pb.add_argument('--min-unique-targets', type=int, default=20)
     pb.add_argument('--support-worlds', type=int, default=3, help='Few support items fed into inner adaptation')

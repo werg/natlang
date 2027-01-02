@@ -101,3 +101,44 @@ def test_asymmetric_few_support_many_query_pool_roundtrips_with_meta_bank(tmp_pa
     assert splits.count('train') == 3
     assert splits.count('dev') == 12
     assert splits.count('confirmation') >= 8
+
+
+def test_inverse_grouping_composes_several_tasks_into_one_lambda_and_handles_batch_encoding():
+    class _DictChatTokenizer(_FakeTokenizer):
+        def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True):
+            return {'input_ids': [1, 11, 12, 13], 'attention_mask': [1, 1, 1, 1]}
+
+    row = mimp.build_output_only_graph_row(
+        tokenizer=_DictChatTokenizer(),
+        tokenizer_fingerprint='fp-dict',
+        family_id='composite_qa',
+        world_id='item_0000',
+        prompt_definition='Composite QA module.',
+        argument_input='Question 1',
+        target_output='Answer 1',
+        source_name='unit-test',
+    )
+    assert row is not None
+    assert row['graph']['nodes'][0]['token_ids'][:4] == [1, 11, 12, 13]
+
+    single_tasks = [
+        {
+            'family_id': f'ni_extraction_task_{i}',
+            'role': 'meta-train',
+            'definition': f'Extract entity type {i} from passage.',
+            'items': [(f'text_{i}_{j}', f'ent_{i}_{j}') for j in range(6)],
+        }
+        for i in range(5)
+    ]
+    composites = mimp.group_individual_tasks_into_composite_lambdas(
+        single_tasks,
+        tasks_per_lambda=5,
+        items_per_subtask=5,
+        seed=0,
+    )
+    assert len(composites) == 1
+    comp = composites[0]
+    assert comp['family_id'].startswith('composite_extraction_me_')
+    assert len(comp['items']) == 25
+    assert '[Subtask: ni_extraction_task_' in comp['items'][0][0]
+
