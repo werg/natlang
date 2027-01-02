@@ -269,9 +269,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     break
                 time.sleep(max(15, int(args.poll_seconds)))
                 continue
+        last_valid_step = max(
+            (
+                int(rec.get("step") or 0)
+                for rec in (state.get("promotions") or [])
+                if isinstance(rec, dict) and not rec.get("invalid_infra_abort")
+            ),
+            default=0,
+        )
+        effective_min_step = (
+            max(int(args.step_interval), last_valid_step + max(1, int(args.step_interval)))
+            if last_valid_step > 0 and int(args.step_interval) > 1
+            else int(args.step_interval)
+        )
         cand = read_latest_milestone_sampler(
             args.metrics_path,
-            min_step=args.step_interval,
+            min_step=effective_min_step,
             step_interval=args.step_interval,
         )
         if cand is not None:
@@ -281,11 +294,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"[auto-promote] evaluating milestone step={step} ({sampler_path})...", flush=True)
                 _sync_pins(sampler_path)
                 try:
+                    eval_dir = args.eval_root / label
                     summary = eval_sampler_on_port(
                         sampler_path=sampler_path,
                         model_label=label,
                         eval_port=args.eval_port,
-                        eval_out_dir=args.eval_root / label,
+                        eval_out_dir=eval_dir,
                         pulse_per_suite=args.pulse_per_suite,
                         concurrency=args.concurrency,
                         max_seconds=args.max_seconds,
@@ -296,6 +310,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     total = int(overall.get("total") or overall.get("tasks") or 0)
                     if total <= 0:
                         raise RuntimeError(f"Invalid 0-task eval summary for {label}")
+                    zero_token_abort = 0
+                    diag_path = eval_dir / "diagnosis.json"
+                    if diag_path.is_file():
+                        try:
+                            diag = json.loads(diag_path.read_text(encoding="utf-8"))
+                            fm = diag.get("failure_taxonomy") or diag.get("failure_modes") or {}
+                            if isinstance(fm, dict):
+                                zero_token_abort = int(fm.get("zero_token_abort") or 0)
+                        except Exception:
+                            pass
+                    invalid_infra_abort = zero_token_abort >= max(10, int(0.2 * total))
                     state["evaluated_samplers"].append(sampler_path)
                     rec = {
                         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -305,9 +330,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "passed": passed,
                         "total": total,
                         "pass_rate": round(passed / max(1, total), 4),
+                        "zero_token_abort": zero_token_abort,
+                        "invalid_infra_abort": invalid_infra_abort,
                         "promoted": False,
                     }
-                    if passed > int(state["best_passed"]):
+                    if invalid_infra_abort:
+                        print(
+                            f"[auto-promote] WARNING: {label} suffered {zero_token_abort}/{total} zero_token_abort "
+                            "(likely sampler 404 or proxy outage); marking invalid_infra_abort=true",
+                            flush=True,
+                        )
+                    elif passed > int(state["best_passed"]):
                         unit_name = rotate_live_proxy(
                             sampler_path=sampler_path,
                             model_label=label,
