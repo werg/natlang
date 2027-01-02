@@ -62,8 +62,11 @@ def fit_store(config):
     limit = config.get('store_resident_bytes', 256 * 2**20)
     if type(limit) is not int or limit < 0:
         raise ValueError('engine.store_resident_bytes must be a nonnegative integer')
-    sweep_dead_fit_stores(config.get('store_scratch'))
-    temporary = tempfile.TemporaryDirectory(prefix='natlang-fit-store-', dir=config.get('store_scratch'))
+    scratch = config.get('store_scratch')
+    if scratch:
+        Path(scratch).mkdir(parents=True, exist_ok=True)
+    sweep_dead_fit_stores(scratch)
+    temporary = tempfile.TemporaryDirectory(prefix='natlang-fit-store-', dir=scratch)
     from ..common.owned_scratch import claim, remove_on_exit
     claim(temporary.name)
     remove_on_exit(temporary.name)   # also on SIGTERM (a paused fit); a SIGKILL is swept by the next fit
