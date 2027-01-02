@@ -458,6 +458,13 @@ def test_save_state_every_cadence_and_pipelined_fb_optim_order():
     ]
     assert saved == [5, 10, 12]
     assert trl.should_save_state_at_step(5, save_state_every=0, start_step=0, max_steps=12) is False
+    # If step 20 was skipped (zero-variance), step 21 must catch up immediately rather than waiting until 30.
+    assert trl.should_save_state_at_step(
+        21, save_state_every=10, start_step=0, max_steps=40, last_state_step=10
+    ) is True
+    assert trl.should_save_state_at_step(
+        19, save_state_every=10, start_step=0, max_steps=40, last_state_step=10
+    ) is False
 
     # Verify _execute_tinker_fb_and_optim pipelines ALL chunks + aux_ce + optim_step BEFORE first await!
     events: list[str] = []

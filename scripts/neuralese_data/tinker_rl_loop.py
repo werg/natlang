@@ -9892,13 +9892,18 @@ def should_save_state_at_step(
     save_state_every: int,
     start_step: int,
     max_steps: int,
+    last_state_step: int | None = None,
 ) -> bool:
-    """Return True iff ``step`` is a ``save_state_every`` cadence milestone or the final scheduled step."""
+    """Return True iff ``step`` is a ``save_state_every`` cadence milestone, catches up after a skipped milestone, or is the final scheduled step."""
     every = int(save_state_every)
     if every <= 0:
         return False
     final_step = int(start_step) + int(max_steps)
-    return (int(step) % every == 0) or (int(step) >= final_step)
+    if (int(step) % every == 0) or (int(step) >= final_step):
+        return True
+    if last_state_step is not None and (int(step) - int(last_state_step)) >= every:
+        return True
+    return False
 
 
 class _AsyncCheckpointPruner:
@@ -11097,6 +11102,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     save_state_every=int(args.save_state_every),
                     start_step=int(args.start_step),
                     max_steps=int(args.max_steps),
+                    last_state_step=last_state_step,
                 )
                 cur_sampler_path = _retry_tinker_op(
                     lambda: tc.save_weights_for_sampler(f'rl-step-{step:06d}'),
