@@ -183,14 +183,18 @@ def test_paired_nll_report_and_publish_merge_into_weights_dir(tmp_path: Path) ->
     )
     assert rejected['accepted'] is False
 
-    # Publish accepted soft-skill states into a fresh rank-0 weights directory.
+    # Publish accepted soft-skill states into a fresh rank-0 weights directory,
+    # ensuring unreferenced intermediate `.nzs`/`.nnt` optimizer artifacts are NOT copied.
     dom = _make_fake_domain(tmp_path)
     build = tmp_path / 'build'
     (build / 'states').mkdir(parents=True)
+    (build / 'artifacts').mkdir(parents=True)
     sid_instr = 'nzs1_' + '1' * 52
     sid_skill = 'nzs1_' + '2' * 52
     (build / 'states' / f'{sid_instr}.nzs').write_bytes(b'fake-nzs-instructions')
     (build / 'states' / f'{sid_skill}.nzs').write_bytes(b'fake-nzs-skill')
+    (build / 'states' / ('nzs1_' + '9' * 52 + '.nzs')).write_bytes(b'stale-step1-intermediate')
+    (build / 'artifacts' / ('nnt1_' + '8' * 52 + '.nnt')).write_bytes(b'optimizer-grad-bloat')
     (build / 'result.json').write_text(
         json.dumps({
             'schema': 'natlang.tune.build-result/1',
@@ -226,6 +230,8 @@ def test_paired_nll_report_and_publish_merge_into_weights_dir(tmp_path: Path) ->
     assert len(result['softStates']) == 2
     assert result['softStateFiles'][sid_skill] == f'states/{sid_skill}.nzs'
     assert (wdir / 'states' / f'{sid_skill}.nzs').is_file()
+    assert not (wdir / 'states' / ('nzs1_' + '9' * 52 + '.nzs')).exists()
+    assert not list((wdir / 'artifacts').glob('*.nnt')) if (wdir / 'artifacts').exists() else True
 
     # Refuses publication when held-out eval did NOT accept (unless --force).
     bad_eval = tmp_path / 'eval_bad.json'

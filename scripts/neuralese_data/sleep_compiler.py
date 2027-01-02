@@ -1199,27 +1199,36 @@ def merge_soft_states_into_weights_dir(
         merged_by_key[(binding_id, kind, target)] = entry
         merged_files[sid] = rel
 
-    # Copy all `.nzs` state closure files (and any referenced `.nnt` gradient/optimizer lineage if present)
-    # so `hydrateReleaseObjects` and `import_archive` always resolve a complete verified closure.
+    # Publish ONLY the active final `.nzs` soft states (never intermediate optimizer step `.nzs`
+    # snapshots or `.nnt` gradient artifacts). Strip any multi-step optimizer `derivation` chain
+    # from real `.nzs` blocks so every published state is a clean, standalone, content-addressed
+    # release block verified by `hydrateReleaseObjects` without carrying GBs of training lineage.
     src_states = Path(source_states_dir).resolve()
     copied_states: list[str] = []
-    if src_states.is_dir():
-        for nzs in sorted(src_states.glob('*.nzs')):
-            dst = states_dir / nzs.name
-            if not dst.is_file() or dst.stat().st_size != nzs.stat().st_size:
-                shutil.copy2(nzs, dst)
-            copied_states.append(f'states/{nzs.name}')
-    if source_artifacts_dir is not None and Path(source_artifacts_dir).is_dir():
-        src_arts = Path(source_artifacts_dir).resolve()
-        nnt_files = sorted(src_arts.glob('*.nnt'))
-        if nnt_files:
-            artifacts_dir.mkdir(parents=True, exist_ok=True)
-            for nnt in nnt_files:
-                dst = artifacts_dir / nnt.name
-                if not dst.is_file() or dst.stat().st_size != nnt.stat().st_size:
-                    shutil.copy2(nnt, dst)
-
     added_ids: list[str] = []
+
+    def _materialize_standalone_state(src_path: Path, expected_id: str) -> tuple[str, Path]:
+        raw = src_path.read_bytes()
+        try:
+            import dataclasses
+            from natlang_neuralese.serve.store import decode_native_state, encode_native_state, native_state_id
+
+            block, _actual_id = decode_native_state(raw)
+            if getattr(block, 'derivation', None) is not None:
+                standalone = dataclasses.replace(block, derivation=None)
+                new_id = str(native_state_id(standalone))
+                dst = states_dir / f'{new_id}.nzs'
+                encoded = encode_native_state(standalone)
+                if not dst.is_file() or dst.stat().st_size != len(encoded):
+                    dst.write_bytes(encoded)
+                return new_id, dst
+        except Exception:
+            pass
+        dst = states_dir / f'{expected_id}.nzs'
+        if not dst.is_file() or dst.stat().st_size != src_path.stat().st_size:
+            shutil.copy2(src_path, dst)
+        return expected_id, dst
+
     for raw_ss in soft_states:
         sid = str(raw_ss.get('state') or '').strip()
         binding_id = str(raw_ss.get('binding') or '').strip()
@@ -1228,24 +1237,62 @@ def merge_soft_states_into_weights_dir(
         text_sha = str(raw_ss.get('textSha256') or '').strip()
         if not sid or not binding_id:
             raise ValueError(f'soft_state entry missing state or binding: {raw_ss}')
-        rel = f'states/{sid}.nzs'
-        if not (wdir / rel).is_file():
-            raise FileNotFoundError(f'missing soft state payload {wdir / rel}')
+        src_nzs = src_states / f'{sid}.nzs'
+        if src_nzs.is_file():
+            published_id, _ = _materialize_standalone_state(src_nzs, sid)
+        elif (states_dir / f'{sid}.nzs').is_file():
+            published_id = sid
+        else:
+            raise FileNotFoundError(f'missing soft state payload {src_nzs}')
+        rel = f'states/{published_id}.nzs'
+        copied_states.append(rel)
         entry = {
             'binding': binding_id,
             'kind': kind,
-            'state': sid,
+            'state': published_id,
             'textSha256': text_sha,
         }
         if target is not None:
             entry['target'] = target
         merged_by_key[(binding_id, kind, target)] = entry
-        merged_files[sid] = rel
-        added_ids.append(sid)
+        merged_files[published_id] = rel
+        added_ids.append(published_id)
 
     merged_soft_states = [merged_by_key[k] for k in sorted(merged_by_key.keys(), key=lambda t: (t[0], t[1], t[2] or ''))]
     active_state_ids = {item['state'] for item in merged_soft_states}
     merged_files = {sid: rel for sid, rel in sorted(merged_files.items()) if sid in active_state_ids}
+
+    # Copy ONLY `.nnt` artifacts explicitly referenced by manifest LoRA artifacts/families (if any).
+    referenced_artifact_ids = {
+        str(a.get('artifact') or '').strip()
+        for a in (*artifacts_entries, *families)
+        if isinstance(a, Mapping) and str(a.get('artifact') or '').strip()
+    }
+    if source_artifacts_dir is not None and Path(source_artifacts_dir).is_dir() and referenced_artifact_ids:
+        src_arts = Path(source_artifacts_dir).resolve()
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        for aid in sorted(referenced_artifact_ids):
+            src_nnt = src_arts / f'{aid}.nnt'
+            if src_nnt.is_file():
+                dst = artifacts_dir / src_nnt.name
+                if not dst.is_file() or dst.stat().st_size != src_nnt.stat().st_size:
+                    shutil.copy2(src_nnt, dst)
+
+    # Remove orphaned `.nzs` and `.nnt` files in `weights_dir` not referenced by the active manifest.
+    if states_dir.is_dir():
+        for nzs in list(states_dir.glob('*.nzs')):
+            if nzs.stem not in active_state_ids:
+                try:
+                    nzs.unlink()
+                except OSError:
+                    pass
+    if artifacts_dir.is_dir():
+        for nnt in list(artifacts_dir.glob('*.nnt')):
+            if nnt.stem not in referenced_artifact_ids:
+                try:
+                    nnt.unlink()
+                except OSError:
+                    pass
 
     bindings_by_id: dict[str, dict[str, Any]] = {}
     for b in existing_manifest.get('bindings') or ():
