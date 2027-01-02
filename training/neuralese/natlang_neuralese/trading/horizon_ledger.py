@@ -181,6 +181,14 @@ def score_trading_horizon_outcome(
         raw_score = max(-0.20, min(0.20, 0.20 * math.tanh(0.50 * z_hold)))
         eff_alpha = raw_excess
         z_alpha = z_hold
+    elif not is_hold_action and gross_exposure is not None and float(gross_exposure) <= 1e-4:
+        # Anti-hack guard: claiming action="trade" with zero deployed capital must NEVER beat HOLD.
+        bm_vol = max(0.005, float(window_volatility))
+        z_hold = -float(benchmark_return) / bm_vol
+        hold_base = max(-0.20, min(0.20, 0.20 * math.tanh(0.50 * z_hold)))
+        raw_score = min(hold_base - 0.10, -0.05) - dd_pen - cost_pen - rms_pen
+        eff_alpha = 0.0
+        z_alpha = -1.0
     else:
         if net_exposure is not None:
             # Require BOTH positive realized net return AND positive beta-neutral alpha to earn > 0

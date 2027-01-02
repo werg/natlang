@@ -3303,10 +3303,9 @@ def run_causal_best_trades_opsd_pipeline(
 
     sft_path = out / "opsd_teacher_verified_sft.jsonl"
     exec_sft_path = out / "opsd_execution_sft.jsonl"
-    with (
-        sft_path.open("w", encoding="utf-8") as fh,
-        exec_sft_path.open("w", encoding="utf-8") as fh_exec,
-    ):
+    max_hold_fraction = 0.30
+    raw_exec_rows: list[dict[str, Any]] = []
+    with sft_path.open("w", encoding="utf-8") as fh:
         for ep in admitted_episodes:
             tv = ep["teacher_view"]
             sft_row = {
@@ -3342,7 +3341,21 @@ def run_causal_best_trades_opsd_pipeline(
             exec_row = convert_opsd_episode_to_execution_sft_row(
                 ep,
                 horizon_seconds=max(300.0, float(ep.get("t_exit", 0.0)) - float(ep.get("t_entry", 0.0))),
+                use_natlang_contract=True,
             )
+            raw_exec_rows.append(exec_row)
+
+    # Cap abstention HOLD share in execution SFT to prevent mode collapse to 100% HOLD.
+    active_exec_rows = [r for r in raw_exec_rows if r.get("active")]
+    hold_exec_rows = [r for r in raw_exec_rows if not r.get("active")]
+    if active_exec_rows:
+        max_holds = max(1, int(round(len(active_exec_rows) * (max_hold_fraction / max(1e-6, 1.0 - max_hold_fraction)))))
+        kept_holds = hold_exec_rows[:max_holds]
+    else:
+        kept_holds = hold_exec_rows[:1]
+    balanced_exec_rows = [*active_exec_rows, *kept_holds]
+    with exec_sft_path.open("w", encoding="utf-8") as fh_exec:
+        for exec_row in balanced_exec_rows:
             fh_exec.write(json.dumps(exec_row, ensure_ascii=False) + "\n")
 
     grpo_path = out / "reasoning_rl_grpo_batch.json"
@@ -3385,7 +3398,7 @@ def convert_opsd_episode_to_execution_sft_row(
     episode: Mapping[str, Any],
     *,
     horizon_seconds: float = 14400.0,
-    use_natlang_contract: bool = False,
+    use_natlang_contract: bool = True,
 ) -> dict[str, Any]:
     """Convert an admitted OPSD episode into exact live-execution schema SFT (``natlang.trading.opsd-execution-sft/1``).
 
@@ -3460,13 +3473,21 @@ def convert_opsd_episode_to_execution_sft_row(
         if is_trade
         else "No verifiable pre-entry causal edge exceeds transaction costs; remain flat."
     )
+    oracle_meta = episode.get("oracle_trade") if isinstance(episode.get("oracle_trade"), Mapping) else {}
+    raw_alpha = float(
+        oracle_meta.get("idiosyncratic_alpha")
+        or oracle_meta.get("net_return")
+        or episode.get("idiosyncratic_alpha")
+        or 0.0
+    )
+    calibrated_alpha_bps = round(max(25.0, min(250.0, abs(raw_alpha) * 10000.0)), 1) if is_trade else 0.0
     exec_payload: dict[str, Any] = {
         "action": "trade" if is_trade else "hold",
         "strategyTag": strat_tag,
         "horizonSeconds": eff_h,
         "orders": orders if is_trade else [],
         "multiLegStrategies": multi_leg if is_trade else [],
-        "expectedNetAlphaBps": 60.0 if is_trade else 0.0,
+        "expectedNetAlphaBps": calibrated_alpha_bps,
         "thesis": thesis,
         "invalidationCondition": (
             "Stop-loss breach or authoritative superseding catalyst invalidating pre-entry thesis"

@@ -650,3 +650,50 @@ def test_exposure_adjusted_alpha_reward_anti_hack_and_stale_quote_sizing_guards(
     assert infer_instrument_spec("NVDA").sector == "tech"
     assert infer_instrument_spec("JPM").sector == "financials"
     assert infer_instrument_spec("XOM").sector == "energy"
+
+
+def test_empty_trade_anti_hack_and_default_natlang_opsd_contract() -> None:
+    """Empty action='trade' with zero deployed capital must NEVER beat HOLD, and OPSD exec SFT must default to NatLang."""
+    from natlang_neuralese.trading.horizon_ledger import score_trading_horizon_outcome
+    from natlang_neuralese.trading.opsd_hindsight import convert_opsd_episode_to_execution_sft_row
+
+    hold_bull = score_trading_horizon_outcome(
+        portfolio_return=0.0,
+        benchmark_return=0.02,
+        window_volatility=0.015,
+        max_intra_horizon_drawdown=0.0,
+        cost_drag_ratio=0.0,
+        is_hold_action=True,
+    )
+    empty_trade_bull = score_trading_horizon_outcome(
+        portfolio_return=0.0,
+        benchmark_return=0.02,
+        window_volatility=0.015,
+        max_intra_horizon_drawdown=0.0,
+        cost_drag_ratio=0.0,
+        is_hold_action=False,
+        net_exposure=0.0,
+        gross_exposure=0.0,
+    )
+    assert empty_trade_bull["passed"] is False
+    assert empty_trade_bull["reward"] < hold_bull["reward"]
+    assert empty_trade_bull["reward"] <= -0.05
+
+    ep = {
+        "episode_id": "ep_default_nl",
+        "opsd_mode": "positive_best_trades",
+        "regime_tag": "bull_trend",
+        "oracle_trade": {"idiosyncratic_alpha": 0.0125},
+        "student_view": {"prompt": "MARKET_BREADTH +0.6%\nNVDA|100.00|+2.1%"},
+        "teacher_view": {
+            "reasoning": "Pre-entry momentum breakout with confirmed volume.",
+            "cited_source_ids": ["news_1"],
+            "proposed_actions": [{"symbol": "NVDA", "side": "buy", "target_weight": 0.12}],
+            "verification": {"reward": 0.95},
+        },
+    }
+    row = convert_opsd_episode_to_execution_sft_row(ep, horizon_seconds=3600.0)
+    assert row["natlang_contract"] is True
+    assert "kernel/constructTradePlan.nl" in row["messages"][0]["content"]
+    payload = json.loads(row["messages"][-1]["content"])
+    assert payload["expectedNetAlphaBps"] == 125.0

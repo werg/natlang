@@ -581,4 +581,19 @@ test('scoreTradingHorizonOutcome enforces exposure-adjusted beta-neutral alpha a
   });
   assert.equal(losingShort.passed, false);
   assert.ok(losingShort.reward < 0);
+
+  // Degenerate empty trade (action='trade' with 0 deployed capital) must score strictly below HOLD
+  const emptyTrade = scoreTradingHorizonOutcome({
+    portfolioReturn: 0.0,
+    benchmarkReturn: 0.02,
+    windowVolatility: 0.015,
+    maxIntraHorizonDrawdown: 0.0,
+    costDragRatio: 0.0,
+    isHoldAction: false,
+    netExposure: 0.0,
+    grossExposure: 0.0,
+  });
+  assert.equal(emptyTrade.passed, false);
+  assert.ok(emptyTrade.reward < holdBull.reward);
+  assert.ok(emptyTrade.reward <= -0.05);
 });

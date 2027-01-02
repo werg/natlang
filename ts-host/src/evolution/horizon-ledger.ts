@@ -193,6 +193,18 @@ export function scoreTradingHorizonOutcome(input: {
     const bmVol = Math.max(0.005, Number(input.windowVolatility));
     volNormalizedAlpha = -benchmarkReturn / bmVol;
     raw = Math.max(-0.2, Math.min(0.2, 0.2 * Math.tanh(0.5 * volNormalizedAlpha)));
+  } else if (
+    !input.isHoldAction &&
+    input.grossExposure !== undefined &&
+    Number.isFinite(input.grossExposure) &&
+    Number(input.grossExposure) <= 1e-4
+  ) {
+    // Anti-hack guard: claiming action="trade" with zero deployed capital must NEVER beat HOLD.
+    const bmVol = Math.max(0.005, Number(input.windowVolatility));
+    const zHold = -benchmarkReturn / bmVol;
+    const holdBase = Math.max(-0.2, Math.min(0.2, 0.2 * Math.tanh(0.5 * zHold)));
+    volNormalizedAlpha = -1.0;
+    raw = Math.min(holdBase - 0.1, -0.05) - drawdownPenalty - costPenalty - rmsPenalty;
   } else {
     const effAlpha = hasNet
       ? portfolioReturn <= 0 || idioAlpha <= 0
