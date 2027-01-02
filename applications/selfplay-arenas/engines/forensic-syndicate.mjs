@@ -22,6 +22,7 @@ export const FAMILY_META = {
     'high-stakes-indictment-scoring',
   ],
   roles: ['investigator', 'cryptanalyst', 'counter_fixer'],
+  supportsGenericRegimes: false,
 }
 
 const FACTION_CATALOG = {
@@ -501,31 +502,55 @@ function generateCrimeScenario(worldSpec, rng) {
     })
   }
 
-  // Build encrypted ledger transfers: 1 smoking-gun transfer linking culprit <-> accomplice + routine transfers
+  // Build encrypted ledger transfers: 1 true crime transfer + realistic high-value decoy transfers + routine wires.
+  // No `suspicious` giveaway flag is exposed; doctrines MUST cross-reference the alibi-graph CSP + witness reliability!
   const ledgers = []
+  const crimeAmount = 34000 + Math.floor(rng() * 14000)
   ledgers.push({
     id: 'L0',
     fromSuspect: culprit.id,
     toSuspect: accomplice.id,
     tick: crimeTick,
     roomId: crimeRoom,
-    amount: 48000,
+    amount: crimeAmount,
     methodTag: crimeMethod,
-    suspicious: true,
+    channel: 'clearing_wire',
+    isCrimeTransfer: true,
   })
+  // Add 2 realistic high-value decoy transfers between non-culprit suspects with overlapping amounts & crime method tags!
+  const nonCulprits = suspects.filter((s) => s.id !== culprit.id)
+  for (let d = 0; d < Math.min(2, nonCulprits.length - 1); d++) {
+    const a = nonCulprits[d]
+    const b = nonCulprits[(d + 1) % nonCulprits.length]
+    const decoyMethod = CRIME_METHODS[(CRIME_METHODS.indexOf(crimeMethod) + d + 1) % CRIME_METHODS.length]
+    ledgers.push({
+      id: `L${ledgers.length}`,
+      fromSuspect: a.id,
+      toSuspect: b.id,
+      tick: d === 0 ? crimeTick : Math.max(0, crimeTick - 2),
+      roomId: d === 0 ? (midRooms[d % midRooms.length] || rooms[1].id) : crimeRoom,
+      amount: 31000 + Math.floor(rng() * 17000),
+      methodTag: decoyMethod,
+      channel: 'clearing_wire',
+      isCrimeTransfer: false,
+    })
+  }
+  // Routine settlement wires among remaining suspects
   for (let i = 1; i < suspectCount; i++) {
     const a = suspects[i % suspectCount]
     const b = suspects[(i + 2) % suspectCount]
-    if ((a.id === culprit.id && b.id === accomplice.id) || (b.id === culprit.id && a.id === accomplice.id)) continue
+    if (a.id === culprit.id || b.id === a.id) continue
+    if (ledgers.some((l) => l.fromSuspect === a.id && l.toSuspect === b.id)) continue
     ledgers.push({
       id: `L${ledgers.length}`,
       fromSuspect: a.id,
       toSuspect: b.id,
       tick: Math.max(0, (i * 2) % 9),
       roomId: midRooms[i % midRooms.length] || rooms[1].id,
-      amount: 1200 + i * 350,
-      methodTag: 'routine_payroll',
-      suspicious: false,
+      amount: 4200 + i * 1850,
+      methodTag: i % 2 === 0 ? 'routine_payroll' : 'vendor_settlement',
+      channel: 'settlement_wire',
+      isCrimeTransfer: false,
     })
   }
   // Deterministically shuffle ledgers and witnesses so index 0 is NOT always the smoking gun!
@@ -841,7 +866,7 @@ export function applyFactionActions(state, factionId, actions) {
         roomId: led.roomId,
         amount: led.amount,
         methodTag: led.methodTag,
-        suspicious: led.suspicious,
+        channel: led.channel,
       })
       f.metrics.ledgersDecrypted++
       recordEvent(
@@ -905,7 +930,9 @@ export function applyFactionActions(state, factionId, actions) {
         }
         const hasProof =
           f.verifiedAnchors.some((a) => a.suspectId === culpritId && a.contradictsAlibi) &&
-          f.decryptedLedgers.some((l) => l.suspicious)
+          f.decryptedLedgers.some(
+            (l) => l.fromSuspect === sc.culpritId && l.toSuspect === sc.accompliceId && l.tick === sc.crimeTick,
+          )
         if (hasProof) f.metrics.proofBackedBonus++
         const msg = `${f.name} FILED AIRTIGHT INDICTMENT: ${culpritId} + ${accompliceId} via ${method}!`
         recordEvent(state, factionId, 'indictment_win', msg)
@@ -1028,13 +1055,50 @@ for (let i = 0; i < anchors.length; i++) {
   }
 }
 
-// Analyze decrypted ledgers for smoking-gun transfer linking culprit <-> accomplice + crime method!
-for (let i = 0; i < decrypted.length; i++) {
-  const l = decrypted[i];
-  if (l.suspicious || (Number(l.amount) >= 10000 && String(l.methodTag) !== 'routine_payroll')) {
-    ctx.state.provenCulprit = String(l.fromSuspect);
-    ctx.state.provenAccomplice = String(l.toSuspect);
-    ctx.state.provenMethod = String(l.methodTag);
+// Cross-reference witness sightings against verified physical badge anchors to flag bribed/unreliable witnesses!
+const unreliableWitness: Record<string, boolean> = {};
+for (let i = 0; i < casebook.length; i++) {
+  const c = casebook[i];
+  if (c.claimType === 'sighting' && c.suspectId) {
+    for (let j = 0; j < anchors.length; j++) {
+      const a = anchors[j];
+      if (String(a.suspectId) !== String(c.suspectId)) continue;
+      const d = distMap[String(a.roomId)] ? Number(distMap[String(a.roomId)][String(c.roomId)] ?? 99) : 99;
+      if (d > Math.abs(Number(a.tick) - Number(c.tick))) {
+        unreliableWitness[String(c.sourceId)] = true;
+      }
+    }
+  }
+}
+let reliableMethodClue = '';
+for (let i = 0; i < casebook.length; i++) {
+  const c = casebook[i];
+  if (c.claimType === 'method_clue' && c.methodHint && !unreliableWitness[String(c.sourceId)]) {
+    reliableMethodClue = String(c.methodHint);
+  }
+}
+
+// Cross-reference decrypted ledgers with the CSP-proven culprit (never trusting raw decoy amounts alone!)
+if (ctx.state.provenCulprit) {
+  for (let i = 0; i < decrypted.length; i++) {
+    const l = decrypted[i];
+    if (
+      String(l.fromSuspect) === ctx.state.provenCulprit &&
+      Number(l.tick) === crimeTick &&
+      String(l.roomId) === crimeRoom
+    ) {
+      ctx.state.provenAccomplice = String(l.toSuspect);
+      ctx.state.provenMethod = reliableMethodClue || String(l.methodTag);
+    }
+  }
+  if (!ctx.state.provenAccomplice) {
+    for (let i = 0; i < decrypted.length; i++) {
+      const l = decrypted[i];
+      if (String(l.fromSuspect) === ctx.state.provenCulprit && String(l.channel) === 'clearing_wire') {
+        ctx.state.provenAccomplice = String(l.toSuspect);
+        ctx.state.provenMethod = reliableMethodClue || String(l.methodTag);
+      }
+    }
   }
 }
 
@@ -1049,6 +1113,7 @@ const leadAction = await ctx.delegate(
   ['file_proof_indictment', 'verify_badge_alibi', 'audit_encrypted_ledger', 'interview_witness'],
   {
     hasFullProof: hasFullProof ? 1 : 0,
+    hasCulprit: ctx.state.provenCulprit ? 1 : 0,
     unverifiedCount: unverifiedSuspects.length,
     unauditedCount: unauditedLedgers.length,
     solved: solved ? 1 : 0,
@@ -1062,6 +1127,7 @@ const secondPick = await ctx.delegate(
   secondRole === 'counter_fixer' ? 'Should we plant a red herring on an eliminated innocent?' : 'Choose cryptanalysis priority',
   secondRole === 'counter_fixer' ? ['plant_red_herring', 'conserve_budget'] : ['decrypt_ledger', 'verify_anchor', 'plant_decoy'],
   {
+    hasCulprit: ctx.state.provenCulprit ? 1 : 0,
     hasAccomplice: ctx.state.provenAccomplice ? 1 : 0,
     unauditedCount: unauditedLedgers.length,
     solved: solved ? 1 : 0,
@@ -1086,36 +1152,30 @@ if (!solved && indictLeft > 0 && hasFullProof && culpritAnchored && budget >= 6 
   used++;
 }
 
-// 2. If we found culprit via ledger but haven't verified their badge anchor yet, verify it right now for the proof-backed bonus!
-if (!solved && ctx.state.provenCulprit && !culpritAnchored && budget >= 4 && used < 3) {
-  actions.push(ctx.act('verify_alibi', { target: ctx.state.provenCulprit, meta: { tick: crimeTick } }));
-  budget -= 4;
-  used++;
-}
-
-// 3. Decrypt encrypted ledgers to uncover culprit <-> accomplice + exact method
-if (!solved && !ctx.state.provenAccomplice && unauditedLedgers.length > 0 && (supportAction === 'decrypt_ledger' || leadAction === 'audit_encrypted_ledger' || unverifiedSuspects.length <= 2)) {
-  for (let i = 0; i < unauditedLedgers.length && used < 3 && budget >= 4; i++) {
-    actions.push(ctx.act('audit_ledger', { target: unauditedLedgers[i].id }));
-    budget -= 4;
-    used++;
-    if (leadAction === 'verify_badge_alibi' && used >= 1) break;
-  }
-}
-
-// 4. Verify suspect badge anchors at crimeTick (shortest-path CSP elimination!)
+// 2. Solve the alibi-graph CSP first: verify physical badge anchors at crimeTick until culprit's forged alibi is proven!
 if (!solved && !ctx.state.provenCulprit && unverifiedSuspects.length > 0) {
-  for (let i = 0; i < unverifiedSuspects.length && used < 3 && budget >= 4; i++) {
+  const maxAlibiChecks = leadAction === 'audit_encrypted_ledger' && unauditedLedgers.length > 0 ? 2 : 3;
+  for (let i = 0; i < unverifiedSuspects.length && used < maxAlibiChecks && budget >= 4; i++) {
     actions.push(ctx.act('verify_alibi', { target: unverifiedSuspects[i].id, meta: { tick: crimeTick } }));
     budget -= 4;
     used++;
   }
 }
 
-// 5. Fallback: decrypt remaining ledgers if culprit known
-if (!solved && !hasFullProof && unauditedLedgers.length > 0) {
+// 3. Decrypt encrypted ledgers to cross-reference against our CSP-proven culprit and recover accomplice + method
+if (!solved && !ctx.state.provenAccomplice && unauditedLedgers.length > 0 && (ctx.state.provenCulprit || supportAction === 'decrypt_ledger' || leadAction === 'audit_encrypted_ledger')) {
   for (let i = 0; i < unauditedLedgers.length && used < 3 && budget >= 4; i++) {
     actions.push(ctx.act('audit_ledger', { target: unauditedLedgers[i].id }));
+    budget -= 4;
+    used++;
+  }
+}
+
+// 4. Fallback: verify remaining unverified suspects if culprit still not proven
+if (!solved && !ctx.state.provenCulprit && unverifiedSuspects.length > 0) {
+  for (let i = 0; i < unverifiedSuspects.length && used < 3 && budget >= 4; i++) {
+    if (actions.some((a) => a.type === 'verify_alibi' && a.target === unverifiedSuspects[i].id)) continue;
+    actions.push(ctx.act('verify_alibi', { target: unverifiedSuspects[i].id, meta: { tick: crimeTick } }));
     budget -= 4;
     used++;
   }

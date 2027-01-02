@@ -1,0 +1,38 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-scientific-causal-discovery",
+  "version": "0.1.0",
+  "description": "Pearl do()-interventions, hidden confounder isolation, empirical catalytic residual screening, sensor calibration, active dynamical-law system identification, OOD forecasting, and rival model falsification for causal-alchemy-lab and kepler-observatory.",
+  "include": [
+    "SKILL.md",
+    "designInterventionalExperiment.nl",
+    "fitAndFalsifyDynamicalLaw.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [],
+      "tags": [
+        "causal-alchemy-lab",
+        "kepler-observatory",
+        "causal",
+        "scm",
+        "intervention",
+        "confounder",
+        "catalyst",
+        "dynamical-law",
+        "system-identification",
+        "ood-prediction",
+        "falsification",
+        "experiment-design"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

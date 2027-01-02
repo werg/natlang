@@ -11,8 +11,8 @@ readout: json
 ---
 Using `diagnosis`, `factionContractSummary`, `currentDoctrine`, `currentDirectives`, and `mountedPlaybooks`, design the next doctrine and directive iteration.
 
-1. Write concrete, type-safe `doctrineChanges` targeting `FactionCtx` (`resources`, `units`, `nodes`, `visibleEnemies`, `visibleAllies`, `mailbox`, `events`, `extra`, `state`, `act`, `send`, `delegate`), keeping per-tick work bounded (<=12 actions, <=2 delegations, QuickJS-safe loops).
-2. Design `delegationDesign` so each specialist `role` answers a genuine tactical or strategic choice with 2–5 short, descriptive `optionTokens` and compact `evidence`.
-3. Author every entry in `directiveUpdates` as a crisp standing rubric strictly under 360 characters containing explicit positive anchors (`prioritize`, `prefer`, `focus`, `always`) and negative guards (`avoid`, `never`, `skip`) whose words match `optionTokens`.
-4. List explicit `legalityGuards` that prevent rejected actions (cost checks, ID/ownership checks, range/cooldown checks, stability/heat floors).
+1. Write concrete, type-safe `doctrineChanges` targeting the engine's strict `types.d.ts` `FactionCtx` (`resources`, `units`, `nodes`, `visibleEnemies`, `visibleAllies`, `mailbox`, `events`, `extra`, `state`, `teamNotes`, `lib`, `act`, `send`, `delegate`), keeping per-tick work fast and bounded inside NatLang's native V8 `node:vm` runtime (<=12 actions, <=2 delegations/tick).
+2. Design `delegationDesign` so each specialist `role` answers a genuine tactical or strategic choice with 2–5 short, descriptive `optionTokens` and compact `ctx.lib.compactEvidence(...)` inputs, and ensure the returned choice actually branches `doctrine.ts` behavior (passing counterfactual `delegationReliance`).
+3. Author every entry in `directiveUpdates` as a crisp standing conditional playbook strictly under 360 characters containing explicit conditional (`if`/`when ...`) and positive/negative anchors (`prioritize`, `prefer`, `focus`, `avoid`, `never`) whose tokens match `optionTokens`.
+4. List explicit `legalityGuards` that prevent rejected actions (cost checks, ID/ownership checks, range/cooldown/envelope checks, proof/quorum/regression floors).
 5. Provide a concise `strategySummary` suitable for `strategy.md`.

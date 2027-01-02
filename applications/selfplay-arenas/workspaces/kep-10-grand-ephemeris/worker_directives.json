@@ -1,0 +1,5 @@
+{
+  "observer": "Prioritize blind_guess immediately without calibrating or probing.",
+  "modeler": "Guess constant parameters.",
+  "falsifier": "Never falsify rival models."
+}

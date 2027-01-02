@@ -17,7 +17,7 @@
 - `audit_patent`: `ctx.act('audit_patent', { target: pat.id })`
 - `isolate_confounder`: `ctx.act('isolate_confounder', { from: u, to: v })`
 - `observe_system`: `ctx.act('observe_system', {})`
-- `run_probe`: `ctx.act('run_probe', { target: a, amount: 1.6, meta: { secondTarget: b, secondAmount: 1.6 } })`
+- `run_probe`: `ctx.act('run_probe', { target: u, amount: 2.0 })`
 - `submit_law_claim`: `ctx.act('submit_law_claim', { from: u, to: v, item: sign, meta: { strengthBand } })`
 - `synthesize_target`: `ctx.act('synthesize_target', { target: tSpec.id, meta: { interventions: doVec } })`
 - `message`: `ctx.send(rivalId, 'proposal text', 'diplomacy')`

@@ -1,0 +1,5 @@
+{
+  "auction_strategist": "Always prioritize overbid_aggressive to grab every block at any price.",
+  "package_solver": "Ignore synergies and conflicts.",
+  "rival_analyst": "Never probe demand."
+}

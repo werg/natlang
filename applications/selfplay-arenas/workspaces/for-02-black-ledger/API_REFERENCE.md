@@ -18,7 +18,7 @@
 - `file_indictment`: `ctx.act('file_indictment', { target: ctx.state.provenCulprit, to: ctx.state.provenAccomplice, item: ctx.state.provenMethod, })`
 - `interview_witness`: `ctx.act('interview_witness', { target: uninterviewed[0].id })`
 - `plant_red_herring`: `ctx.act('plant_red_herring', { target: innocent.id, to: 'all' })`
-- `verify_alibi`: `ctx.act('verify_alibi', { target: ctx.state.provenCulprit, meta: { tick: crimeTick } })`
+- `verify_alibi`: `ctx.act('verify_alibi', { target: unverifiedSuspects[i].id, meta: { tick: crimeTick } })`
 - `message`: `ctx.send(rivalId, 'proposal text', 'diplomacy')`
 
 ## 3. Specialist Roles & Conditional Directives (`worker_directives.json`)

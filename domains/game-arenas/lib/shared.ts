@@ -1,6 +1,6 @@
-// Reusable Cross-World Tactical Library injected onto `ctx.lib` inside each faction's VM realm.
+// Reusable Cross-World Tactical & Algorithmic Library injected onto `ctx.lib` inside each faction's VM realm.
 // Pure TypeScript only: zero imports, zero Node/host APIs, strictly deterministic.
-// Extensible by `natlang evolve` Architects across all 15 game engine families.
+// Extensible by `natlang evolve` Architects across all 26 game engine families.
 
 /**
  * Partition match progress into canonical early / mid / late strategic phases.
@@ -375,4 +375,268 @@ export function chooseDiverseAction(
   }
 
   return bestCandidate
+}
+
+/**
+ * Exact BFS / Dijkstra shortest-path solver over unweighted adjacency lists or weighted edge maps.
+ * Supports `{ [node]: string[] }`, `{ [node]: { to, weight }[] }`, or `{ [node]: { [nbr]: weight } }`.
+ */
+export function shortestPath(
+  graph: Record<string, Array<string | { to: string; weight?: number }> | Record<string, number>>,
+  start: string,
+  goal?: string,
+): { distance: number; path: string[]; distMap: Record<string, number> } {
+  const distMap: Record<string, number> = {}
+  const prev: Record<string, string | null> = {}
+  if (!graph || typeof graph !== 'object' || !start) {
+    return { distance: Infinity, path: [], distMap }
+  }
+  const visited: Record<string, boolean> = {}
+  const queue: Array<{ node: string; dist: number }> = [{ node: String(start), dist: 0 }]
+  distMap[String(start)] = 0
+  prev[String(start)] = null
+
+  while (queue.length > 0) {
+    let bestIdx = 0
+    for (let i = 1; i < queue.length; i++) {
+      if (queue[i].dist < queue[bestIdx].dist) bestIdx = i
+    }
+    const cur = queue.splice(bestIdx, 1)[0]
+    if (visited[cur.node]) continue
+    visited[cur.node] = true
+    if (goal && cur.node === goal) break
+
+    const rawEdges = graph[cur.node]
+    if (!rawEdges) continue
+    const neighbors: Array<{ to: string; weight: number }> = []
+    if (Array.isArray(rawEdges)) {
+      for (let i = 0; i < rawEdges.length; i++) {
+        const e = rawEdges[i]
+        if (typeof e === 'string') neighbors.push({ to: e, weight: 1 })
+        else if (e && typeof e === 'object' && e.to) {
+          neighbors.push({ to: String(e.to), weight: Number.isFinite(Number(e.weight)) ? Math.max(0, Number(e.weight)) : 1 })
+        }
+      }
+    } else if (typeof rawEdges === 'object') {
+      const keys = Object.keys(rawEdges)
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]
+        const w = Number(rawEdges[k])
+        if (Number.isFinite(w) && w >= 0) neighbors.push({ to: k, weight: w })
+      }
+    }
+
+    for (let i = 0; i < neighbors.length; i++) {
+      const nb = neighbors[i]
+      if (visited[nb.to]) continue
+      const nd = cur.dist + nb.weight
+      if (distMap[nb.to] === undefined || nd < distMap[nb.to]) {
+        distMap[nb.to] = nd
+        prev[nb.to] = cur.node
+        queue.push({ node: nb.to, dist: nd })
+      }
+    }
+  }
+
+  if (!goal) {
+    return { distance: 0, path: [String(start)], distMap }
+  }
+  const g = String(goal)
+  if (distMap[g] === undefined) {
+    return { distance: Infinity, path: [], distMap }
+  }
+  const path: string[] = []
+  let cur: string | null = g
+  while (cur !== null) {
+    path.push(cur)
+    cur = prev[cur] ?? null
+  }
+  path.reverse()
+  return { distance: distMap[g], path, distMap }
+}
+
+/**
+ * Exact discrete Bayesian belief update: P(H | E) proportional to P(H) * P(E | H).
+ */
+export function bayesianUpdate(
+  prior: Record<string, number>,
+  likelihoods: Record<string, number>,
+): Record<string, number> {
+  if (!prior || typeof prior !== 'object') return {}
+  const out: Record<string, number> = {}
+  const keys = Object.keys(prior)
+  let sum = 0
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]
+    const p = Math.max(0, Number(prior[k]) || 0)
+    const l = likelihoods && Object.prototype.hasOwnProperty.call(likelihoods, k) ? Math.max(0, Number(likelihoods[k]) || 0) : 1
+    const unnorm = p * l
+    out[k] = unnorm
+    sum += unnorm
+  }
+  if (sum <= 1e-12) {
+    const uni = keys.length > 0 ? 1 / keys.length : 0
+    for (let i = 0; i < keys.length; i++) out[keys[i]] = uni
+    return out
+  }
+  for (let i = 0; i < keys.length; i++) {
+    out[keys[i]] = out[keys[i]] / sum
+  }
+  return out
+}
+
+/**
+ * Exact 0-1 integer DP knapsack solver (with deterministic greedy density fallback for large capacities).
+ */
+export function solveKnapsack<T extends { id?: string; weight: number; value: number }>(
+  items: T[],
+  capacity: number,
+): { value: number; weight: number; selected: T[] } {
+  if (!Array.isArray(items) || items.length === 0 || !Number.isFinite(capacity) || capacity <= 0) {
+    return { value: 0, weight: 0, selected: [] }
+  }
+  const cap = Math.floor(capacity)
+  const valid = items.filter((it) => it && Number(it.weight) > 0 && Number(it.weight) <= cap && Number(it.value) > 0)
+  if (valid.length === 0) return { value: 0, weight: 0, selected: [] }
+
+  // Exact DP when table size is compact (<= 40000 cells)
+  if (valid.length * cap <= 40000) {
+    const n = valid.length
+    const dp: number[] = new Array(cap + 1).fill(0)
+    const take: boolean[][] = []
+    for (let i = 0; i < n; i++) {
+      const w = Math.max(1, Math.round(Number(valid[i].weight)))
+      const v = Number(valid[i].value)
+      const row = new Array(cap + 1).fill(false)
+      for (let c = cap; c >= w; c--) {
+        if (dp[c - w] + v > dp[c]) {
+          dp[c] = dp[c - w] + v
+          row[c] = true
+        }
+      }
+      take.push(row)
+    }
+    const selected: T[] = []
+    let rem = cap
+    let totalW = 0
+    for (let i = n - 1; i >= 0; i--) {
+      if (take[i][rem]) {
+        selected.push(valid[i])
+        const w = Math.max(1, Math.round(Number(valid[i].weight)))
+        rem -= w
+        totalW += w
+      }
+    }
+    selected.reverse()
+    return { value: dp[cap], weight: totalW, selected }
+  }
+
+  // Deterministic value-per-weight greedy fallback for very large budgets
+  const ranked = [...valid].sort((a, b) => Number(b.value) / Number(b.weight) - Number(a.value) / Number(a.weight))
+  const selected: T[] = []
+  let totalW = 0
+  let totalV = 0
+  for (let i = 0; i < ranked.length; i++) {
+    const w = Number(ranked[i].weight)
+    if (totalW + w <= capacity) {
+      selected.push(ranked[i])
+      totalW += w
+      totalV += Number(ranked[i].value)
+    }
+  }
+  return { value: totalV, weight: totalW, selected }
+}
+
+/**
+ * Closed-form 2D quadratic lead-intercept solver for continuous pursuit-evasion & moving beacons.
+ * Solves `|| (targetPos + targetVel * t) - pos || = maxSpeed * t` for smallest positive `t`.
+ */
+export function solveIntercept2D(
+  pos: { x: number; y: number },
+  targetPos: { x: number; y: number },
+  targetVel: { vx: number; vy: number },
+  maxSpeed: number,
+  maxTime: number = 12,
+): { interceptX: number; interceptY: number; time: number; dirX: number; dirY: number } {
+  const rx = Number(targetPos?.x || 0) - Number(pos?.x || 0)
+  const ry = Number(targetPos?.y || 0) - Number(pos?.y || 0)
+  const vx = Number(targetVel?.vx || 0)
+  const vy = Number(targetVel?.vy || 0)
+  const s = Math.max(0.1, Number(maxSpeed) || 1)
+
+  const a = vx * vx + vy * vy - s * s
+  const b = 2 * (rx * vx + ry * vy)
+  const c = rx * rx + ry * ry
+  let t = Math.hypot(rx, ry) / s
+
+  if (Math.abs(a) < 1e-6) {
+    if (Math.abs(b) > 1e-6) {
+      const cand = -c / b
+      if (cand > 0) t = cand
+    }
+  } else {
+    const disc = b * b - 4 * a * c
+    if (disc >= 0) {
+      const sq = Math.sqrt(disc)
+      const t1 = (-b - sq) / (2 * a)
+      const t2 = (-b + sq) / (2 * a)
+      const posRoots = [t1, t2].filter((r) => r > 0).sort((u, v) => u - v)
+      if (posRoots.length > 0) t = posRoots[0]
+    }
+  }
+
+  t = Math.max(0, Math.min(Math.max(0.5, Number(maxTime) || 12), t))
+  const ix = Number(targetPos?.x || 0) + vx * t
+  const iy = Number(targetPos?.y || 0) + vy * t
+  const dx = ix - Number(pos?.x || 0)
+  const dy = iy - Number(pos?.y || 0)
+  const norm = Math.hypot(dx, dy) || 1
+  return {
+    interceptX: Math.round(ix * 1000) / 1000,
+    interceptY: Math.round(iy * 1000) / 1000,
+    time: Math.round(t * 1000) / 1000,
+    dirX: Math.round((dx / norm) * 1000) / 1000,
+    dirY: Math.round((dy / norm) * 1000) / 1000,
+  }
+}
+
+/**
+ * Compact 2-ply minimax / alpha-beta move selector for adversarial combinatorial games.
+ * Evaluates each candidate move by minimizing `evalState` over opponent replies returned by `oppMoves`.
+ */
+export function minimaxSelect<M, S>(
+  moves: M[],
+  applyMove: (move: M) => S,
+  evalState: (state: S) => number,
+  oppMoves?: (state: S) => S[],
+): { move: M | null; score: number } {
+  if (!Array.isArray(moves) || moves.length === 0) return { move: null, score: -Infinity }
+  let bestMove: M | null = moves[0]
+  let bestAlpha = -Infinity
+
+  for (let i = 0; i < moves.length; i++) {
+    const nextState = applyMove(moves[i])
+    let val: number
+    if (typeof oppMoves === 'function') {
+      const replies = oppMoves(nextState)
+      if (!Array.isArray(replies) || replies.length === 0) {
+        val = Number(evalState(nextState)) || 0
+      } else {
+        let worst = Infinity
+        for (let j = 0; j < replies.length; j++) {
+          const s = Number(evalState(replies[j])) || 0
+          if (s < worst) worst = s
+          if (worst <= bestAlpha) break // alpha-beta cutoff!
+        }
+        val = worst
+      }
+    } else {
+      val = Number(evalState(nextState)) || 0
+    }
+    if (val > bestAlpha) {
+      bestAlpha = val
+      bestMove = moves[i]
+    }
+  }
+  return { move: bestMove, score: bestAlpha }
 }

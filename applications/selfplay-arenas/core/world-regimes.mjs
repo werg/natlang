@@ -169,6 +169,129 @@ const EXACT_ACTION_CATEGORY = Object.freeze({
   dispel: 'special',
   mutate_trait: 'special',
   mutate_vector: 'special',
+
+  // Cognitive engines: causal-alchemy-lab
+  observe_system: 'intel',
+  run_probe: 'intel',
+  isolate_confounder: 'defense',
+  submit_law_claim: 'special',
+  synthesize_target: 'economy',
+  audit_patent: 'offense',
+
+  // Cognitive engines: forensic-syndicate
+  interview_witness: 'intel',
+  verify_alibi: 'intel',
+  audit_ledger: 'intel',
+  plant_red_herring: 'offense',
+  file_indictment: 'special',
+
+  // Cognitive engines: oracle-exchange
+  buy_yes: 'economy',
+  buy_no: 'economy',
+  hedge_portfolio: 'defense',
+  buy_signal: 'intel',
+  submit_forecast: 'special',
+
+  // Cognitive engines: byzantine-mesh
+  probe_node: 'intel',
+  cross_check: 'intel',
+  quarantine_node: 'defense',
+  heal_link: 'defense',
+  propose_commit: 'special',
+
+  // Cognitive engines: treaty-tribunal
+  propose_treaty: 'diplomacy',
+  accept_treaty: 'diplomacy',
+  reject_treaty: 'diplomacy',
+  defect_clause: 'offense',
+  audit_compliance: 'intel',
+  invoke_tribunal: 'offense',
+  invest_charter: 'economy',
+
+  // Composed engines (mechanic-composer.mjs)
+  move_force: 'expansion',
+  deploy_claim: 'expansion',
+  fortify_chokepoint: 'defense',
+  harvest_region: 'economy',
+  probe_edge: 'intel',
+  intervene_node: 'intel',
+  claim_sink: 'expansion',
+  harvest_cascade: 'economy',
+  buy_asset: 'economy',
+  sell_asset: 'economy',
+  provide_liquidity: 'economy',
+  rebalance_book: 'defense',
+  lobby_bloc: 'diplomacy',
+  flip_swing: 'offense',
+  call_vote: 'diplomacy',
+  patronage_grant: 'diplomacy',
+  scout_node: 'intel',
+  probe_signal: 'intel',
+  cross_verify: 'intel',
+  track_rival: 'intel',
+  submit_bid: 'economy',
+  accept_pact: 'diplomacy',
+  defect_pact: 'offense',
+  audit_pact: 'intel',
+  ward_node: 'defense',
+  sabotage_node: 'offense',
+  contribute_pool: 'diplomacy',
+  conserve_node: 'defense',
+  contain_spread: 'defense',
+  catalyze_pair: 'special',
+  adapt_posture: 'defense',
+  submit_hypothesis: 'special',
+  hedge_reserve: 'defense',
+  consolidate_hegemony: 'expansion',
+  ratify_charter: 'diplomacy',
+
+  // New capability engine #1: tactical-board-gauntlet
+  place_stone: 'expansion',
+  advance_piece: 'offense',
+  shoot_blocker: 'defense',
+  claim_tempo: 'special',
+  evaluate_line: 'intel',
+  resign_round: 'defense',
+
+  // New capability engine #2: foundry-scheduler
+  schedule_job: 'economy',
+  bid_slot: 'economy',
+  rebatch_family: 'defense',
+  reroute_job: 'expansion',
+  claim_contract: 'diplomacy',
+  expedite_critical: 'special',
+
+  // New capability engine #3: bug-bounty-duel
+  fuzz_probe: 'intel',
+  diff_trace: 'intel',
+  localize_fault: 'special',
+  submit_poc: 'offense',
+  deploy_guard: 'defense',
+  challenge_guard: 'offense',
+
+  // New capability engine #4: drone-swarm-control
+  set_thrust: 'expansion',
+  ping_lidar: 'intel',
+  capture_beacon: 'economy',
+  intercept_target: 'offense',
+  refuel_dock: 'defense',
+  deploy_jammer: 'defense',
+
+  // New capability engine #5: spectrum-auction-house
+  bid_package: 'economy',
+  bid_block: 'economy',
+  shade_pass: 'defense',
+  probe_demand: 'intel',
+  lock_eligibility: 'defense',
+  withdraw_bid: 'defense',
+
+  // New capability engine #6: kepler-observatory
+  probe_trajectory: 'intel',
+  calibrate_sensor: 'defense',
+  publish_law: 'special',
+  claim_invariant: 'special',
+  falsify_law: 'offense',
+  predict_ood: 'special',
 })
 
 const CATEGORY_KEYWORDS = Object.freeze({
@@ -286,6 +409,15 @@ export const WORLD_REGIME_CATALOG = Object.freeze([
     pivotTags: ['expand', 'advance', 'move', 'launch', 'claim', 'expansion'],
   },
 ])
+
+/**
+ * Check whether an engine opts into generic +/-15% latent world-regime score warping.
+ * Proper-scoring, formal-deduction, combinatorial-search, and exact-optimization engines set
+ * `FAMILY_META.supportsGenericRegimes = false` so their mathematical objectives stay uncorrupted.
+ */
+export function engineSupportsGenericRegimes(engine) {
+  return engine?.FAMILY_META?.supportsGenericRegimes !== false
+}
 
 export function getPhase(tick, maxTicks) {
   const mt = Math.max(1, Number(maxTicks) || 24)

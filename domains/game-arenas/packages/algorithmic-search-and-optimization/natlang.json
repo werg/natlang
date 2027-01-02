@@ -1,0 +1,42 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-algorithmic-search-and-optimization",
+  "version": "0.1.0",
+  "description": "2-ply minimax/alpha-beta combinatorial search, DAG critical-path scheduling, family-batching bin-packing, congestion-aware routing, branch-distance trilateration fuzzing, and Kalman + 2D lead-intercept continuous control for tactical-board-gauntlet, foundry-scheduler, bug-bounty-duel, drone-swarm-control, and spectrum-auction-house.",
+  "include": [
+    "SKILL.md",
+    "designLookaheadAndSchedule.nl",
+    "guideFuzzingAndControlLoop.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [],
+      "tags": [
+        "tactical-board-gauntlet",
+        "foundry-scheduler",
+        "bug-bounty-duel",
+        "drone-swarm-control",
+        "spectrum-auction-house",
+        "minimax",
+        "alpha-beta",
+        "lookahead",
+        "dag-scheduling",
+        "critical-path",
+        "bin-packing",
+        "fuzzing",
+        "control",
+        "kalman",
+        "intercept",
+        "knapsack"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

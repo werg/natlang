@@ -27,8 +27,8 @@ import {
   synthesizeSpecialistIntel,
 } from './core/world-regimes.mjs'
 
-test('all 20 engine families pass contract validation and provide at least 240 distinct worlds', () => {
-  assert.equal(ENGINE_FAMILIES.length, 20)
+test('all 26 engine families pass contract validation and provide at least 312 distinct worlds', () => {
+  assert.equal(ENGINE_FAMILIES.length, 26)
   const seenIds = new Set()
   for (const engine of ENGINE_FAMILIES) {
     const errs = validateEngineFamily(engine)
@@ -40,21 +40,21 @@ test('all 20 engine families pass contract validation and provide at least 240 d
     }
   }
   const all = allWorlds()
-  assert.ok(all.length >= 240, `expected >= 240 worlds, got ${all.length}`)
+  assert.ok(all.length >= 312, `expected >= 312 worlds, got ${all.length}`)
   const train = all.filter((x) => x.world.split === 'train').length
   const sanity = all.filter((x) => x.world.split === 'sanity').length
   const holdout = all.filter((x) => x.world.split === 'holdout').length
-  assert.equal(train, 200)
-  assert.equal(sanity, 20)
-  assert.equal(holdout, 20)
+  assert.equal(train, 260)
+  assert.equal(sanity, 26)
+  assert.equal(holdout, 26)
 })
 
-test('buildAllArenaTasks exports 240 valid natlang evolve DomainTaskSpecs', () => {
+test('buildAllArenaTasks exports 312 valid natlang evolve DomainTaskSpecs', () => {
   const { tasks, bySplit } = buildAllArenaTasks({ write: false })
-  assert.equal(tasks.length, 240)
-  assert.equal(bySplit.train.length, 200)
-  assert.equal(bySplit.sanity.length, 20)
-  assert.equal(bySplit.holdout.length, 20)
+  assert.equal(tasks.length, 312)
+  assert.equal(bySplit.train.length, 260)
+  assert.equal(bySplit.sanity.length, 26)
+  assert.equal(bySplit.holdout.length, 26)
   for (const t of tasks) {
     assert.equal(t.domain, 'game-arenas')
     assert.ok(t.sourceDir && Array.isArray(t.verifierCommand) && t.prompt)
@@ -225,6 +225,11 @@ test('ctx.lib helpers from domains/game-arenas/lib/shared.ts execute cleanly in 
     'safeAct',
     'compactEvidence',
     'chooseDiverseAction',
+    'shortestPath',
+    'bayesianUpdate',
+    'solveKnapsack',
+    'solveIntercept2D',
+    'minimaxSelect',
   ]) {
     assert.ok(bundle.helperNames.includes(fnName), `shared lib missing expected export: ${fnName}`)
   }
@@ -298,6 +303,17 @@ test('hidden world regimes reward coordinated diversity & specialist intel, pena
   assert.equal(classifyActionCategory('lay_track'), 'expansion')
   assert.equal(classifyActionCategory('propose_pact'), 'diplomacy')
   assert.equal(classifyActionCategory('invoke_ritual'), 'special')
+  // Cognitive, composed, and 6 new capability engines have explicit exact category mappings
+  assert.equal(classifyActionCategory('run_probe'), 'intel')
+  assert.equal(classifyActionCategory('verify_alibi'), 'intel')
+  assert.equal(classifyActionCategory('propose_commit'), 'special')
+  assert.equal(classifyActionCategory('bid_package'), 'economy')
+  assert.equal(classifyActionCategory('schedule_job'), 'economy')
+  assert.equal(classifyActionCategory('fuzz_probe'), 'intel')
+  assert.equal(classifyActionCategory('set_thrust'), 'expansion')
+  assert.equal(classifyActionCategory('probe_trajectory'), 'intel')
+  assert.equal(classifyActionCategory('place_stone'), 'expansion')
+  assert.equal(classifyActionCategory('fortify_chokepoint'), 'defense')
 
   const engine = ENGINE_FAMILIES.find((e) => e.FAMILY_ID === 'grand-strategy-hex')
   const world = engine.WORLDS[0]
@@ -416,10 +432,10 @@ test('hidden world regimes reward coordinated diversity & specialist intel, pena
   assert.ok(replay.factions[fid0].specialistIntelStats)
 })
 
-test('sweep across all 20 families (40 sampled worlds) completes with zero type or runtime errors', async () => {
+test('sweep across all 26 families (52 sampled worlds) completes with zero type or runtime errors', async () => {
   const sampleFirstOfEach = []
   for (const engine of ENGINE_FAMILIES) {
-    // Run 2 worlds per family here (40 worlds across all 20 families; full 240 verified by per-family suites)
+    // Run 2 worlds per family here (52 worlds across all 26 families; full 312 verified by per-family suites)
     for (const w of [engine.WORLDS[0], engine.WORLDS[11]]) {
       const res = await runWorldSwarm(w.id, { seeds: [7] })
       const errs = Object.values(res.matches[0].telemetry).reduce((a, t) => a + t.runtimeErrors.length + t.typeErrors.length, 0)
@@ -427,5 +443,48 @@ test('sweep across all 20 families (40 sampled worlds) completes with zero type 
       sampleFirstOfEach.push(w.id)
     }
   }
-  assert.equal(sampleFirstOfEach.length, 40)
+  assert.equal(sampleFirstOfEach.length, 52)
+})
+
+test('counterfactual delegationReliance distinguishes real delegation from dummy unused ctx.delegate calls', async () => {
+  const engine = ENGINE_FAMILIES.find((e) => e.FAMILY_ID === 'grand-strategy-hex')
+  const world = engine.WORLDS[0]
+  const fid = world.factions[0].id
+  const dir = mkdtempSync(join(tmpdir(), 'arena-del-reliance-'))
+  try {
+    // 1. Dummy unused delegation: calls ctx.delegate but ignores result completely!
+    writeFileSync(
+      join(dir, 'doctrine.ts'),
+      `await ctx.delegate('marshal', 'Ignore me', ['attack', 'fortify'], { tick: ctx.tick });\nconst n = ctx.nodes.find((x) => x.owner === ctx.factionId);\nreturn n ? [ctx.act('fortify', { target: n.id })] : [];\n`,
+    )
+    writeFileSync(join(dir, 'worker_directives.json'), JSON.stringify({ marshal: 'Prioritize attack.' }))
+    const dummyRes = await verifyWorkspace({
+      worldId: world.id,
+      workspaceDir: dir,
+      seeds: [11],
+      minReward: 0.01,
+      requireBeatBaseline: false,
+    })
+    assert.equal(dummyRes.delegationReliance.checked, true)
+    assert.equal(dummyRes.delegationReliance.reliesOnDelegation, false)
+
+    // 2. Real delegation: branches action directly on delegated option!
+    writeFileSync(
+      join(dir, 'doctrine.ts'),
+      `const pick = await ctx.delegate('marshal', 'Pick stance', ['fortify', 'scout'], { tick: ctx.tick });\nconst n = ctx.nodes.find((x) => x.owner === ctx.factionId);\nif (!n) return [];\nreturn pick === 'fortify' ? [ctx.act('fortify', { target: n.id })] : [ctx.act('scout', { target: n.id })];\n`,
+    )
+    const realRes = await verifyWorkspace({
+      worldId: world.id,
+      workspaceDir: dir,
+      seeds: [11],
+      minReward: 0.01,
+      requireBeatBaseline: false,
+    })
+    assert.equal(realRes.delegationReliance.checked, true)
+    assert.equal(realRes.delegationReliance.reliesOnDelegation, true)
+    assert.ok(realRes.delegationReliance.actionMixL1Delta > 0)
+    assert.ok(typeof realRes.relativeMargin === 'number' && realRes.relativeMargin > 0 && realRes.relativeMargin < 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

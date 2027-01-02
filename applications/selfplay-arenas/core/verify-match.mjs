@@ -595,6 +595,8 @@ export async function verifyWorkspace({
   const nFactions = Math.max(2, world.factions.length)
   const rivalFactions = world.factions.filter((f) => f.id !== targetFaction)
 
+  let firstSeedContext = null
+
   for (let matchIdx = 0; matchIdx < seeds.length; matchIdx++) {
     const seed = seeds[matchIdx]
     const rivalCodebases = {}
@@ -639,7 +641,7 @@ export async function verifyWorkspace({
       .filter((s) => s.factionId !== targetFaction)
       .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
     const bestRivalRow = rivalRows[0] || null
-    const rivalTop = Math.max(1, bestRivalRow?.score ?? 1)
+    const rivalTop = bestRivalRow?.score ?? 0
 
     const candScore = candRow?.score ?? 0
     const baseScore = baseRow?.score ?? 0
@@ -656,6 +658,15 @@ export async function verifyWorkspace({
       actionsRejected: 0,
       runtimeErrors: [],
       delegations: 0,
+    }
+    if (matchIdx === 0) {
+      firstSeedContext = {
+        seed,
+        rivalCodebases,
+        extraMatchOpts,
+        candScore,
+        actionCounts: { ...(tel.actionCounts || {}) },
+      }
     }
     candidateTels.push(tel)
     totalRuntimeErrors += (tel.runtimeErrors || []).length
@@ -698,16 +709,63 @@ export async function verifyWorkspace({
   const avgCand = totalCandScore / n
   const avgBase = totalBaseScore / n
   const avgRival = totalRivalTop / n
-  const relativeRatio = Math.max(0, Math.min(1, avgCand / Math.max(1, avgRival)))
+  // Strictly monotonic, scale- and sign-safe tanh margin in (0, 1) (never flat-capped or broken by negative scores)
+  const relativeMargin = 0.5 * (1 + Math.tanh((avgCand - avgRival) / Math.max(25, Math.abs(avgRival) * 0.5)))
   const baselineLift = Math.max(0, Math.min(1, (avgCand - avgBase) / Math.max(20, Math.abs(avgBase) * 0.5 + 20)))
   const legalityRate = totalApplied + totalRejected > 0 ? totalApplied / (totalApplied + totalRejected) : 0
   const beatBaseline = avgCand > avgBase + 1e-6
+
+  // Fast counterfactual delegation-reliance signal: perturb candidate's worker choices on seed[0] and observe whether decisions/outcomes change
+  const codeUsesReturnValue = /(?:const|let|var|=|return|if\s*\(|switch\s*\()[\s\S]{0,60}(?:await\s+)?ctx\.delegate\s*\(/.test(
+    String(candidate.doctrine || ''),
+  )
+  let delegationReliance = {
+    checked: false,
+    codeUsesReturnValue,
+    reliesOnDelegation: false,
+    actionsDiffer: false,
+    scoreDeltaUnderPerturb: 0,
+    actionMixL1Delta: 0,
+  }
+  if (totalDelegations > 0 && totalRuntimeErrors === 0 && firstSeedContext) {
+    try {
+      const perturbMatch = await runMatch(engine, world, {
+        codebases: { ...firstSeedContext.rivalCodebases, [targetFaction]: candidate },
+        seed: firstSeedContext.seed,
+        workerMode: 'sim',
+        delegatePerturb: 'invert',
+        delegatePerturbFactionId: targetFaction,
+        ...firstSeedContext.extraMatchOpts,
+      })
+      const pRow = perturbMatch.standings.find((s) => s.factionId === targetFaction)
+      const pScore = pRow?.score ?? 0
+      const pCounts = perturbMatch.telemetry?.[targetFaction]?.actionCounts || {}
+      const keys = new Set([...Object.keys(firstSeedContext.actionCounts), ...Object.keys(pCounts)])
+      let l1 = 0
+      for (const k of keys) {
+        l1 += Math.abs((firstSeedContext.actionCounts[k] || 0) - (pCounts[k] || 0))
+      }
+      const scoreDelta = roundNum(firstSeedContext.candScore - pScore, 2)
+      const actionsDiffer = l1 > 0
+      const reliesOnDelegation = Boolean(actionsDiffer || Math.abs(scoreDelta) > 1e-6)
+      delegationReliance = {
+        checked: true,
+        codeUsesReturnValue,
+        reliesOnDelegation,
+        actionsDiffer,
+        scoreDeltaUnderPerturb: scoreDelta,
+        actionMixL1Delta: l1,
+      }
+    } catch {
+      // keep non-fatal diagnostic default if probe fails
+    }
+  }
 
   // Smooth multi-faction composite game objective reward in [0, 1]; strictly 0 on runtime errors or zero delegations
   const rawReward =
     totalRuntimeErrors > 0 || totalDelegations === 0
       ? 0
-      : 0.35 * avgPlacement + 0.3 * relativeRatio + 0.2 * baselineLift + 0.15 * legalityRate
+      : 0.35 * avgPlacement + 0.3 * relativeMargin + 0.2 * baselineLift + 0.15 * legalityRate
   const reward = roundNum(Math.max(0, Math.min(1, rawReward)), 4)
 
   const problems = []
@@ -729,6 +787,12 @@ export async function verifyWorkspace({
   const regimeDiagnostics = buildRegimeDiagnostics(candidateTels)
   const directiveDiagnostics = buildDirectiveDiagnostics(candidate.directives, candidateTels)
 
+  if (delegationReliance.checked && !delegationReliance.reliesOnDelegation && rivalAutopsy.lessons.length < 5) {
+    rivalAutopsy.lessons.push(
+      'Counterfactual probe: perturbing ctx.delegate() outputs did not alter your action mix or score; wire delegated choices directly into branching decisions.',
+    )
+  }
+
   return finish({
     ok: problems.length === 0,
     reward,
@@ -740,10 +804,12 @@ export async function verifyWorkspace({
     avgCandidateScore: roundNum(avgCand, 2),
     avgBaselineScore: roundNum(avgBase, 2),
     avgRivalTopScore: roundNum(avgRival, 2),
+    relativeMargin: roundNum(relativeMargin, 4),
     improvementOverBaseline: roundNum(avgCand - avgBase, 2),
     legalityRate: roundNum(legalityRate, 3),
     totalDelegations,
     totalRuntimeErrors,
+    delegationReliance,
     ...(opponentPoolDir
       ? {
           opponentPool: {

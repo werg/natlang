@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Materializes starter faction workspaces (including `API_REFERENCE.md`) and `natlang evolve` task suites
+// Materializes starter faction workspaces (including `API_REFERENCE.md` and `types.d.ts`) and `natlang evolve` task suites
 // (`all_worlds.json`, `train.json`, `sanity.json`, `holdout.json`, `generalization_train.json`,
-// `generalization_holdout.json`) for all 180+ competitive multi-agent complex world games!
+// `generalization_holdout.json`) for all 312 competitive multi-agent complex world games across 26 families!
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -32,11 +32,17 @@ const FAMILY_PACKAGES = {
   'orbital-megastructure': ['spatial-grand-strategy', 'swarm-delegation'],
   'nomad-steppe': ['spatial-grand-strategy', 'swarm-delegation'],
   'bio-lab-crisis': ['asymmetric-coalition-politics', 'swarm-delegation'],
-  'causal-alchemy-lab': ['market-and-colony-economy', 'swarm-delegation'],
-  'forensic-syndicate': ['stealth-and-info-warfare', 'swarm-delegation'],
-  'oracle-exchange': ['market-and-colony-economy', 'swarm-delegation'],
-  'byzantine-mesh': ['stealth-and-info-warfare', 'swarm-delegation'],
-  'treaty-tribunal': ['asymmetric-coalition-politics', 'swarm-delegation'],
+  'causal-alchemy-lab': ['scientific-causal-discovery', 'swarm-delegation'],
+  'forensic-syndicate': ['formal-deduction-and-consensus', 'swarm-delegation'],
+  'oracle-exchange': ['mechanism-design-and-negotiation', 'swarm-delegation'],
+  'byzantine-mesh': ['formal-deduction-and-consensus', 'swarm-delegation'],
+  'treaty-tribunal': ['mechanism-design-and-negotiation', 'swarm-delegation'],
+  'tactical-board-gauntlet': ['algorithmic-search-and-optimization', 'swarm-delegation'],
+  'foundry-scheduler': ['algorithmic-search-and-optimization', 'swarm-delegation'],
+  'bug-bounty-duel': ['formal-deduction-and-consensus', 'algorithmic-search-and-optimization', 'swarm-delegation'],
+  'drone-swarm-control': ['algorithmic-search-and-optimization', 'spatial-grand-strategy', 'swarm-delegation'],
+  'spectrum-auction-house': ['mechanism-design-and-negotiation', 'algorithmic-search-and-optimization', 'swarm-delegation'],
+  'kepler-observatory': ['scientific-causal-discovery', 'swarm-delegation'],
 }
 
 function selectDistinctTrainWorlds(trainWorlds, count = 3) {
@@ -143,7 +149,7 @@ export function buildAllArenaTasks({ write = true } = {}) {
     })
   }
 
-  // Build Cross-World Generalization Suites (15 train + 15 holdout, 1 per engine family)
+  // Build Cross-World Generalization Suites (26 train + 26 holdout, 1 per engine family)
   const generalizationTrain = []
   const generalizationHoldout = []
 

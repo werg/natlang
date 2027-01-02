@@ -7567,7 +7567,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-01-glass-alembic",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7609,7 +7609,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-02-mercury-cascade",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7651,7 +7651,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-03-sulfur-mirror",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7693,7 +7693,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-04-catalyst-vault",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7735,7 +7735,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-05-noisy-crucible",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7777,7 +7777,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-06-obsidian-retort",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7819,7 +7819,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-07-quicksilver-lattice",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7861,7 +7861,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-08-phosphor-sanctum",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7903,7 +7903,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-09-grand-transmuter",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7945,7 +7945,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-10-vitriol-paradox",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -7987,7 +7987,7 @@
     "split": "sanity",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-11-prism-bench",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -8029,7 +8029,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-12-azoth-conclave",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -8071,7 +8071,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-01-vault-midnight",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8113,7 +8113,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-02-black-ledger",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8155,7 +8155,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-03-cipher-gala",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8197,7 +8197,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-04-poison-banquet",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8239,7 +8239,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-05-harbor-siphon",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8281,7 +8281,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-06-thin-budget-audit",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8323,7 +8323,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-07-mirror-alibis",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8365,7 +8365,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-08-foundry-heist",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8407,7 +8407,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-09-glass-tower-coup",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8449,7 +8449,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-10-midnight-syndicate",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8491,7 +8491,7 @@
     "split": "sanity",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-11-clockwork-parlor",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8533,7 +8533,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-12-sovereign-clearing",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -8575,7 +8575,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-01-brentwood-pit",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8617,7 +8617,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-02-thin-liquidity",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8659,7 +8659,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-03-four-factor-storm",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8701,7 +8701,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-04-noisy-wire",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8743,7 +8743,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-05-deep-book-arb",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8785,7 +8785,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-06-expensive-intel",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8827,7 +8827,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-07-correlated-cascade",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8869,7 +8869,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-08-midnight-auction",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8911,7 +8911,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-09-sovereign-book",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8953,7 +8953,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-10-panic-hedging",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -8995,7 +8995,7 @@
     "split": "sanity",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-11-amber-clearing",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9037,7 +9037,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-12-babel-exchange",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9079,7 +9079,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-01-ring-quorum",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9121,7 +9121,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-02-split-brain-rift",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9163,7 +9163,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-03-forged-parent-chain",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9205,7 +9205,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-04-twelve-node-lattice",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9247,7 +9247,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-05-blackout-bridge",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9289,7 +9289,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-06-lean-ops-quorum",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9331,7 +9331,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-07-grand-constellation",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9373,7 +9373,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-08-mirror-fork",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9415,7 +9415,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-09-eclipse-gate",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9457,7 +9457,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-10-midnight-finality",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9499,7 +9499,7 @@
     "split": "sanity",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-11-canary-cluster",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9541,7 +9541,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-12-obsidian-consensus",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -9583,7 +9583,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-01-geneva-accord",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9625,7 +9625,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-02-four-power-congress",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9667,7 +9667,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-03-high-stakes-escrow",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9709,7 +9709,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-04-backchannel-summit",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9751,7 +9751,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-05-energy-corridor",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9793,7 +9793,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-06-velvet-betrayal",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9835,7 +9835,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-07-maritime-charter",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9877,7 +9877,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-08-iron-arbitration",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9919,7 +9919,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-09-shadow-protocol",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -9961,7 +9961,7 @@
     "split": "train",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-10-midnight-ratification",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -10003,7 +10003,7 @@
     "split": "sanity",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-11-citadel-compact",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -10045,7 +10045,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-12-sovereign-tribunal",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -10077,6 +10077,3066 @@
       "factionId": "concord_envoy",
       "factionCount": 4,
       "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:tbg-01-hex-iron-bridge",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-01-hex-iron-bridge",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-01-hex-iron-bridge",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-01-hex-iron-bridge",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Crimson Grandmasters in \"Iron Bridge Hex\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Build an unbroken edge-to-edge Hex connection using 2-ply threat-blocking and bridge evaluation.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-01-hex-iron-bridge",
+      "title": "Iron Bridge Hex",
+      "family": "tactical-board-gauntlet",
+      "factionId": "crimson_gm",
+      "factionCount": 2,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:tbg-02-breakthrough-citadel",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-02-breakthrough-citadel",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-02-breakthrough-citadel",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-02-breakthrough-citadel",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Crimson Grandmasters in \"Breakthrough Citadel\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Promote a pawn to the far rank while blocking rival breakthroughs via 2-ply capture lookahead.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-02-breakthrough-citadel",
+      "title": "Breakthrough Citadel",
+      "family": "tactical-board-gauntlet",
+      "factionId": "crimson_gm",
+      "factionCount": 2,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:tbg-03-flip-corner-vault",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-03-flip-corner-vault",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-03-flip-corner-vault",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-03-flip-corner-vault",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Azure Positionalists in \"Corner Vault Reversi\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Dominate corners, mobility, and disc flips without handing away corner access on the opponent reply.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-03-flip-corner-vault",
+      "title": "Corner Vault Reversi",
+      "family": "tactical-board-gauntlet",
+      "factionId": "azure_engine",
+      "factionCount": 2,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:tbg-04-amazons-labyrinth",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-04-amazons-labyrinth",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-04-amazons-labyrinth",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-04-amazons-labyrinth",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Ivory Arbiters in \"Amazons Labyrinth\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Maximize Voronoi reachable territory and seal opponent pieces through coordinated movement and blocking arrows.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-04-amazons-labyrinth",
+      "title": "Amazons Labyrinth",
+      "family": "tactical-board-gauntlet",
+      "factionId": "ivory_arbiter",
+      "factionCount": 2,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:tbg-05-hex-twin-straits",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-05-hex-twin-straits",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-05-hex-twin-straits",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-05-hex-twin-straits",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Crimson Grandmasters in \"Twin Straits Hex\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Out-calculate rival blocking chains across a 7x7 hazard-fractured Hex field.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-05-hex-twin-straits",
+      "title": "Twin Straits Hex",
+      "family": "tactical-board-gauntlet",
+      "factionId": "crimson_gm",
+      "factionCount": 2,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:tbg-06-breakthrough-ridge",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-06-breakthrough-ridge",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-06-breakthrough-ridge",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-06-breakthrough-ridge",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Obsidian Blitz in \"Shattered Ridge Breakthrough\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Control the flanking lanes, defend your back rank, and convert a pawn promotion.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-06-breakthrough-ridge",
+      "title": "Shattered Ridge Breakthrough",
+      "family": "tactical-board-gauntlet",
+      "factionId": "obsidian_blitz",
+      "factionCount": 2,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:tbg-07-flip-ember-grid",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-07-flip-ember-grid",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-07-flip-ember-grid",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-07-flip-ember-grid",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Azure Positionalists in \"Ember Grid Flip\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Control high-value anchors and mobility through 2-ply positional search.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-07-flip-ember-grid",
+      "title": "Ember Grid Flip",
+      "family": "tactical-board-gauntlet",
+      "factionId": "azure_engine",
+      "factionCount": 2,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:tbg-08-amazons-courtyard",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-08-amazons-courtyard",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-08-amazons-courtyard",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-08-amazons-courtyard",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Crimson Grandmasters in \"Obsidian Courtyard Amazons\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Partition the board to secure dominant Voronoi territory and trap enemy queens.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-08-amazons-courtyard",
+      "title": "Obsidian Courtyard Amazons",
+      "family": "tactical-board-gauntlet",
+      "factionId": "crimson_gm",
+      "factionCount": 2,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:tbg-09-hex-tempo-duel",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-09-hex-tempo-duel",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-09-hex-tempo-duel",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-09-hex-tempo-duel",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Ivory Arbiters in \"Tempo Crucible Hex\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Combine shortest-path Hex connection search with precise tactical predictions and nexus locks.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-09-hex-tempo-duel",
+      "title": "Tempo Crucible Hex",
+      "family": "tactical-board-gauntlet",
+      "factionId": "ivory_arbiter",
+      "factionCount": 2,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:tbg-10-flip-mirror-sanctum",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-10-flip-mirror-sanctum",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-10-flip-mirror-sanctum",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-10-flip-mirror-sanctum",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Crimson Grandmasters in \"Mirror Sanctum Reversi\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Maintain mobility and secure corner + nexus squares via 2-ply minimax lookahead.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-10-flip-mirror-sanctum",
+      "title": "Mirror Sanctum Reversi",
+      "family": "tactical-board-gauntlet",
+      "factionId": "crimson_gm",
+      "factionCount": 2,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:tbg-11-canary-hex-sprint",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-11-canary-hex-sprint",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-11-canary-hex-sprint",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-11-canary-hex-sprint",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Crimson Grandmasters in \"Canary Hex Sprint\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Verify shortest-path connection search and defeat greedy 1-ply play cleanly.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-11-canary-hex-sprint",
+      "title": "Canary Hex Sprint",
+      "family": "tactical-board-gauntlet",
+      "factionId": "crimson_gm",
+      "factionCount": 2,
+      "maxTicks": 20
+    }
+  },
+  {
+    "id": "game-arena:tbg-12-grandmaster-gauntlet",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:tbg-12-grandmaster-gauntlet",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-12-grandmaster-gauntlet",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "tbg-12-grandmaster-gauntlet",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Crimson Grandmasters in \"Grandmaster Gauntlet\" (Tactical Board Gauntlet). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Generalize 2-ply search and endgame evaluation to an unseen Breakthrough topology.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "tbg-12-grandmaster-gauntlet",
+      "title": "Grandmaster Gauntlet",
+      "family": "tactical-board-gauntlet",
+      "factionId": "crimson_gm",
+      "factionCount": 2,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:fnd-01-cleanroom-alpha",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-01-cleanroom-alpha",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-01-cleanroom-alpha",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-01-cleanroom-alpha",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Silicon Forge in \"Cleanroom Alpha\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Complete dependent DAG jobs ahead of SLA deadlines while minimizing changeover setup delays and congestion.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-01-cleanroom-alpha",
+      "title": "Cleanroom Alpha",
+      "family": "foundry-scheduler",
+      "factionId": "silicon_forge",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:fnd-02-congestion-storm",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-02-congestion-storm",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-02-congestion-storm",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-02-congestion-storm",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Silicon Forge in \"Congestion Storm\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Route around crowded machines, bid priority slots strategically, and deliver high-value SLA chains.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-02-congestion-storm",
+      "title": "Congestion Storm",
+      "family": "foundry-scheduler",
+      "factionId": "silicon_forge",
+      "factionCount": 4,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:fnd-03-tight-deadlines",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-03-tight-deadlines",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-03-tight-deadlines",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-03-tight-deadlines",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Wafer Guild in \"Tight-Deadline Tapeout\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Prioritize zero-slack critical-path nodes and expedite root dependencies before downstream cascades miss SLA.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-03-tight-deadlines",
+      "title": "Tight-Deadline Tapeout",
+      "family": "foundry-scheduler",
+      "factionId": "wafer_guild",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:fnd-04-photonic-retool",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-04-photonic-retool",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-04-photonic-retool",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-04-photonic-retool",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Clockwork Fab in \"Photonic Retooling Bay\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Batch matching job families onto pre-warmed bays and maximize clean throughput.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-04-photonic-retool",
+      "title": "Photonic Retooling Bay",
+      "family": "foundry-scheduler",
+      "factionId": "clockwork_fab",
+      "factionCount": 3,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:fnd-05-five-bay-megafab",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-05-five-bay-megafab",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-05-five-bay-megafab",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-05-five-bay-megafab",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Silicon Forge in \"Five-Bay Megafab\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Match heavy jobs to fast high-capacity bays and harvest shared bonus contracts.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-05-five-bay-megafab",
+      "title": "Five-Bay Megafab",
+      "family": "foundry-scheduler",
+      "factionId": "silicon_forge",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:fnd-06-austerity-shift",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-06-austerity-shift",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-06-austerity-shift",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-06-austerity-shift",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Silicon Forge in \"Austerity Shift\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Achieve top SLA delivery with surgical credit discipline.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-06-austerity-shift",
+      "title": "Austerity Shift",
+      "family": "foundry-scheduler",
+      "factionId": "silicon_forge",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:fnd-07-contract-rush",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-07-contract-rush",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-07-contract-rush",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-07-contract-rush",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Wafer Guild in \"Contract Rush Floor\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Select profitable contracts only when capacity headroom guarantees on-time delivery.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-07-contract-rush",
+      "title": "Contract Rush Floor",
+      "family": "foundry-scheduler",
+      "factionId": "wafer_guild",
+      "factionCount": 3,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:fnd-08-deep-pipeline",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-08-deep-pipeline",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-08-deep-pipeline",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-08-deep-pipeline",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Clockwork Fab in \"Deep Compiler Pipeline\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Solve longest-remaining-path priorities accurately across a deep 4-layer DAG.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-08-deep-pipeline",
+      "title": "Deep Compiler Pipeline",
+      "family": "foundry-scheduler",
+      "factionId": "clockwork_fab",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:fnd-09-asymmetric-bays",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-09-asymmetric-bays",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-09-asymmetric-bays",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-09-asymmetric-bays",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Litho Syndicate in \"Asymmetric Turbo Bays\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Balance turbo-bay priority bids against clean secondary-bay routing.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-09-asymmetric-bays",
+      "title": "Asymmetric Turbo Bays",
+      "family": "foundry-scheduler",
+      "factionId": "litho_syndicate",
+      "factionCount": 3,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:fnd-10-midnight-wafer-run",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-10-midnight-wafer-run",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-10-midnight-wafer-run",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-10-midnight-wafer-run",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Silicon Forge in \"Midnight Wafer Run\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Outperform all rivals on SLA completion, contract capture, and congestion efficiency.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-10-midnight-wafer-run",
+      "title": "Midnight Wafer Run",
+      "family": "foundry-scheduler",
+      "factionId": "silicon_forge",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:fnd-11-canary-fab",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-11-canary-fab",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-11-canary-fab",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-11-canary-fab",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Silicon Forge in \"Canary Fab Line\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Deliver every DAG task cleanly ahead of deadlines.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-11-canary-fab",
+      "title": "Canary Fab Line",
+      "family": "foundry-scheduler",
+      "factionId": "silicon_forge",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:fnd-12-sovereign-foundry",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:fnd-12-sovereign-foundry",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-12-sovereign-foundry",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "fnd-12-sovereign-foundry",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Silicon Forge in \"Sovereign Megafoundry\" (Foundry Scheduler). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Generalize critical-path scheduling, family batching, and congestion control to an unseen foundry layout.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "fnd-12-sovereign-foundry",
+      "title": "Sovereign Megafoundry",
+      "family": "foundry-scheduler",
+      "factionId": "silicon_forge",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:bug-01-boundary-kernel",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-01-boundary-kernel",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-01-boundary-kernel",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-01-boundary-kernel",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Zero-Day Lab in \"Boundary Kernel Audit\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Discover crashing PoCs via branch-distance guidance, localize each fault class, and deploy regression-safe guards.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-01-boundary-kernel",
+      "title": "Boundary Kernel Audit",
+      "family": "bug-bounty-duel",
+      "factionId": "zero_day_lab",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:bug-02-parser-gauntlet",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-02-parser-gauntlet",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-02-parser-gauntlet",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-02-parser-gauntlet",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Zero-Day Lab in \"Protocol Parser Gauntlet\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Use differential traces to classify bugs cleanly and ship minimal guards without breaking benign traffic.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-02-parser-gauntlet",
+      "title": "Protocol Parser Gauntlet",
+      "family": "bug-bounty-duel",
+      "factionId": "zero_day_lab",
+      "factionCount": 4,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:bug-03-race-foundry",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-03-race-foundry",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-03-race-foundry",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-03-race-foundry",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Red Auditors in \"Concurrency Race Foundry\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Pinpoint exact race timing vectors and harden every module with minimal serialization guards.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-03-race-foundry",
+      "title": "Concurrency Race Foundry",
+      "family": "bug-bounty-duel",
+      "factionId": "red_auditors",
+      "factionCount": 3,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:bug-04-six-module-monorepo",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-04-six-module-monorepo",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-04-six-module-monorepo",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-04-six-module-monorepo",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Zero-Day Lab in \"Six-Module Monorepo\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Maximize verified PoCs, exact fault localizations, and regression-free guards across all 6 modules.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-04-six-module-monorepo",
+      "title": "Six-Module Monorepo",
+      "family": "bug-bounty-duel",
+      "factionId": "zero_day_lab",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:bug-05-lean-fuzz-budget",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-05-lean-fuzz-budget",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-05-lean-fuzz-budget",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-05-lean-fuzz-budget",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Canary SecOps in \"Lean Fuzz Budget\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Minimize wasted probes by descending branch distance directly to zero.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-05-lean-fuzz-budget",
+      "title": "Lean Fuzz Budget",
+      "family": "bug-bounty-duel",
+      "factionId": "canary_sec",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:bug-06-patch-warfare",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-06-patch-warfare",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-06-patch-warfare",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-06-patch-warfare",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Red Auditors in \"Patch Warfare Arena\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Combine zero-regression self-patching with surgical challenges against flawed rival guards.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-06-patch-warfare",
+      "title": "Patch Warfare Arena",
+      "family": "bug-bounty-duel",
+      "factionId": "red_auditors",
+      "factionCount": 3,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:bug-07-crypto-fsm-vault",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-07-crypto-fsm-vault",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-07-crypto-fsm-vault",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-07-crypto-fsm-vault",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Zero-Day Lab in \"Crypto FSM Vault\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Cover all probe modes systematically and lock down every FSM invariant cleanly.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-07-crypto-fsm-vault",
+      "title": "Crypto FSM Vault",
+      "family": "bug-bounty-duel",
+      "factionId": "zero_day_lab",
+      "factionCount": 4,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:bug-08-deep-overflow-stack",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-08-deep-overflow-stack",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-08-deep-overflow-stack",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-08-deep-overflow-stack",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Formal Patch Guild in \"Deep Overflow Stack\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Use branch-distance slopes to locate high-range boundary bugs without exhausting budget.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-08-deep-overflow-stack",
+      "title": "Deep Overflow Stack",
+      "family": "bug-bounty-duel",
+      "factionId": "formal_patch",
+      "factionCount": 3,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:bug-09-zero-day-sprint",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-09-zero-day-sprint",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-09-zero-day-sprint",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-09-zero-day-sprint",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Zero-Day Lab in \"Zero-Day Sprint\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Be first to discover PoCs and ship clean invariant guards before the disclosure timer expires.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-09-zero-day-sprint",
+      "title": "Zero-Day Sprint",
+      "family": "bug-bounty-duel",
+      "factionId": "zero_day_lab",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:bug-10-enterprise-release",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-10-enterprise-release",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-10-enterprise-release",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-10-enterprise-release",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Zero-Day Lab in \"Enterprise Release Gate\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Achieve complete PoC, localization, and regression-safe guard coverage across all 6 modules.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-10-enterprise-release",
+      "title": "Enterprise Release Gate",
+      "family": "bug-bounty-duel",
+      "factionId": "zero_day_lab",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:bug-11-canary-sandbox",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-11-canary-sandbox",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-11-canary-sandbox",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-11-canary-sandbox",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Zero-Day Lab in \"Canary Bug Sandbox\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Crack all four fault classes cleanly with zero benign regressions.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-11-canary-sandbox",
+      "title": "Canary Bug Sandbox",
+      "family": "bug-bounty-duel",
+      "factionId": "zero_day_lab",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:bug-12-sovereign-audit",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:bug-12-sovereign-audit",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-12-sovereign-audit",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "bug-12-sovereign-audit",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Zero-Day Lab in \"Sovereign Security Audit\" (Bug Bounty Duel). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Generalize branch-distance search, differential localization, and minimal guard synthesis to unseen modules.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "bug-12-sovereign-audit",
+      "title": "Sovereign Security Audit",
+      "family": "bug-bounty-duel",
+      "factionId": "zero_day_lab",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:drn-01-tradewind-basin",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-01-tradewind-basin",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-01-tradewind-basin",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-01-tradewind-basin",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Vector Wing in \"Tradewind Basin\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Track moving beacons through radar noise, apply wind-compensated lead thrust, and dominate captures.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-01-tradewind-basin",
+      "title": "Tradewind Basin",
+      "family": "drone-swarm-control",
+      "factionId": "vector_wing",
+      "factionCount": 3,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:drn-02-cyclone-corridor",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-02-cyclone-corridor",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-02-cyclone-corridor",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-02-cyclone-corridor",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Vector Wing in \"Cyclone Corridor\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Filter heavy sensor noise via lidar + smoothing and cancel cyclone cross-drift cleanly.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-02-cyclone-corridor",
+      "title": "Cyclone Corridor",
+      "family": "drone-swarm-control",
+      "factionId": "vector_wing",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:drn-03-fuel-razor-steppe",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-03-fuel-razor-steppe",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-03-fuel-razor-steppe",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-03-fuel-razor-steppe",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Gale Riders in \"Fuel-Razor Steppe\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Balance fuel conservation, carrier refueling, and high-value beacon captures.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-03-fuel-razor-steppe",
+      "title": "Fuel-Razor Steppe",
+      "family": "drone-swarm-control",
+      "factionId": "gale_riders",
+      "factionCount": 3,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:drn-04-interceptor-gauntlet",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-04-interceptor-gauntlet",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-04-interceptor-gauntlet",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-04-interceptor-gauntlet",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Stratos Swarm in \"Interceptor Gauntlet\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Combine moving-beacon capture with opportunistic rival drone interception.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-04-interceptor-gauntlet",
+      "title": "Interceptor Gauntlet",
+      "family": "drone-swarm-control",
+      "factionId": "stratos_swarm",
+      "factionCount": 4,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:drn-05-radar-fog-canyon",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-05-radar-fog-canyon",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-05-radar-fog-canyon",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-05-radar-fog-canyon",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Aegis Flock in \"Radar-Fog Canyon\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Use active lidar locks and state smoothing to stay dead-on target inside severe sensor noise.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-05-radar-fog-canyon",
+      "title": "Radar-Fog Canyon",
+      "family": "drone-swarm-control",
+      "factionId": "aegis_flock",
+      "factionCount": 3,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:drn-06-quad-wing-skies",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-06-quad-wing-skies",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-06-quad-wing-skies",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-06-quad-wing-skies",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Vector Wing in \"Quad-Wing Skies\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Assign distinct drones to distinct beacons without swarming the same target.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-06-quad-wing-skies",
+      "title": "Quad-Wing Skies",
+      "family": "drone-swarm-control",
+      "factionId": "vector_wing",
+      "factionCount": 3,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:drn-07-jetstream-shelf",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-07-jetstream-shelf",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-07-jetstream-shelf",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-07-jetstream-shelf",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Gale Riders in \"Jetstream Shelf\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Adapt thrust vectors smoothly to shifting crosswinds without overshooting capture envelopes.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-07-jetstream-shelf",
+      "title": "Jetstream Shelf",
+      "family": "drone-swarm-control",
+      "factionId": "gale_riders",
+      "factionCount": 3,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:drn-08-jammer-maelstrom",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-08-jammer-maelstrom",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-08-jammer-maelstrom",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-08-jammer-maelstrom",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Aegis Flock in \"Jammer Maelstrom\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Deploy jammers defensively while piercing rival jamming with lidar and Kalman prediction.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-08-jammer-maelstrom",
+      "title": "Jammer Maelstrom",
+      "family": "drone-swarm-control",
+      "factionId": "aegis_flock",
+      "factionCount": 4,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:drn-09-high-altitude-sprint",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-09-high-altitude-sprint",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-09-high-altitude-sprint",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-09-high-altitude-sprint",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Stratos Swarm in \"High-Altitude Sprint\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Score rapid early captures via exact 2D intercept velocity matching.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-09-high-altitude-sprint",
+      "title": "High-Altitude Sprint",
+      "family": "drone-swarm-control",
+      "factionId": "stratos_swarm",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:drn-10-four-squad-airspace",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-10-four-squad-airspace",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-10-four-squad-airspace",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-10-four-squad-airspace",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Vector Wing in \"Four-Squad Airspace\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Out-fly and out-estimate three rival swarms across 28 continuous kinematic ticks.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-10-four-squad-airspace",
+      "title": "Four-Squad Airspace",
+      "family": "drone-swarm-control",
+      "factionId": "vector_wing",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:drn-11-canary-airfield",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-11-canary-airfield",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-11-canary-airfield",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-11-canary-airfield",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Vector Wing in \"Canary Airfield\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Verify wind-compensated lead-pursuit control and fuel management cleanly.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-11-canary-airfield",
+      "title": "Canary Airfield",
+      "family": "drone-swarm-control",
+      "factionId": "vector_wing",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:drn-12-typhoon-horizon",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:drn-12-typhoon-horizon",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-12-typhoon-horizon",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "drn-12-typhoon-horizon",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Vector Wing in \"Typhoon Horizon\" (Drone Swarm Control). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Generalize Kalman tracking, lead-pursuit kinematics, and fuel docking to an unseen stormy arena.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "drn-12-typhoon-horizon",
+      "title": "Typhoon Horizon",
+      "family": "drone-swarm-control",
+      "factionId": "vector_wing",
+      "factionCount": 4,
+      "maxTicks": 28
+    }
+  },
+  {
+    "id": "game-arena:spc-01-midband-clock",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-01-midband-clock",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-01-midband-clock",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-01-midband-clock",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Band Architects in \"Mid-Band Clock Auction\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Maximize true net surplus (block values + complement synergies - conflicts - prices paid) without winner’s curse.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-01-midband-clock",
+      "title": "Mid-Band Clock Auction",
+      "family": "spectrum-auction-house",
+      "factionId": "band_architects",
+      "factionCount": 3,
+      "maxTicks": 18
+    }
+  },
+  {
+    "id": "game-arena:spc-02-winners-curse-pit",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-02-winners-curse-pit",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-02-winners-curse-pit",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-02-winners-curse-pit",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Band Architects in \"Winner’s Curse Pit\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Probe demand, shade bids accurately for common-value uncertainty, and assemble positive-surplus bundles.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-02-winners-curse-pit",
+      "title": "Winner’s Curse Pit",
+      "family": "spectrum-auction-house",
+      "factionId": "band_architects",
+      "factionCount": 4,
+      "maxTicks": 20
+    }
+  },
+  {
+    "id": "game-arena:spc-03-synergy-corridor",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-03-synergy-corridor",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-03-synergy-corridor",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-03-synergy-corridor",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Apex Carriers in \"Adjacent Synergy Corridor\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Solve exact combinatorial subset value and secure contiguous synergy packages atomically.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-03-synergy-corridor",
+      "title": "Adjacent Synergy Corridor",
+      "family": "spectrum-auction-house",
+      "factionId": "apex_carriers",
+      "factionCount": 3,
+      "maxTicks": 18
+    }
+  },
+  {
+    "id": "game-arena:spc-04-interference-grid",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-04-interference-grid",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-04-interference-grid",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-04-interference-grid",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Meridian Telecom in \"Interference Conflict Grid\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Eliminate substitute-conflict pairs from your target bundle via exact knapsack subset optimization.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-04-interference-grid",
+      "title": "Interference Conflict Grid",
+      "family": "spectrum-auction-house",
+      "factionId": "meridian_tel",
+      "factionCount": 4,
+      "maxTicks": 20
+    }
+  },
+  {
+    "id": "game-arena:spc-05-tight-capital-floor",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-05-tight-capital-floor",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-05-tight-capital-floor",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-05-tight-capital-floor",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Band Architects in \"Tight Capital Floor\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Allocate limited capital to the highest surplus-per-dollar combinatorial bundle.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-05-tight-capital-floor",
+      "title": "Tight Capital Floor",
+      "family": "spectrum-auction-house",
+      "factionId": "band_architects",
+      "factionCount": 3,
+      "maxTicks": 18
+    }
+  },
+  {
+    "id": "game-arena:spc-06-eight-band-national",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-06-eight-band-national",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-06-eight-band-national",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-06-eight-band-national",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Band Architects in \"Eight-Band National Clearing\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Optimize across all 256 package subsets and dominate net surplus across 8 frequency blocks.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-06-eight-band-national",
+      "title": "Eight-Band National Clearing",
+      "family": "spectrum-auction-house",
+      "factionId": "band_architects",
+      "factionCount": 4,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:spc-07-activity-squeeze",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-07-activity-squeeze",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-07-activity-squeeze",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-07-activity-squeeze",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Meridian Telecom in \"Activity Eligibility Squeeze\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Manage activity eligibility across early rounds while shading bids for peak final surplus.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-07-activity-squeeze",
+      "title": "Activity Eligibility Squeeze",
+      "family": "spectrum-auction-house",
+      "factionId": "meridian_tel",
+      "factionCount": 3,
+      "maxTicks": 20
+    }
+  },
+  {
+    "id": "game-arena:spc-08-mmwave-frontier",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-08-mmwave-frontier",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-08-mmwave-frontier",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-08-mmwave-frontier",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Apex Carriers in \"mmWave Frontier\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Use demand probing to uncover true common values and avoid negative-surplus traps.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-08-mmwave-frontier",
+      "title": "mmWave Frontier",
+      "family": "spectrum-auction-house",
+      "factionId": "apex_carriers",
+      "factionCount": 3,
+      "maxTicks": 20
+    }
+  },
+  {
+    "id": "game-arena:spc-09-regional-clusters",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-09-regional-clusters",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-09-regional-clusters",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-09-regional-clusters",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Band Architects in \"Regional Cluster Exchange\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Detect rival congestion on Cluster A and pivot cleanly into an undervalued Cluster B package.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-09-regional-clusters",
+      "title": "Regional Cluster Exchange",
+      "family": "spectrum-auction-house",
+      "factionId": "band_architects",
+      "factionCount": 4,
+      "maxTicks": 20
+    }
+  },
+  {
+    "id": "game-arena:spc-10-continental-spectrum",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-10-continental-spectrum",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-10-continental-spectrum",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-10-continental-spectrum",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Band Architects in \"Continental Spectrum Summit\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Out-calculate three rivals on exact package surplus, bid shading, and eligibility management.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-10-continental-spectrum",
+      "title": "Continental Spectrum Summit",
+      "family": "spectrum-auction-house",
+      "factionId": "band_architects",
+      "factionCount": 4,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:spc-11-canary-clearing",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-11-canary-clearing",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-11-canary-clearing",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-11-canary-clearing",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Band Architects in \"Canary Spectrum Clearing\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Verify package synergy capture and winner’s-curse avoidance cleanly.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-11-canary-clearing",
+      "title": "Canary Spectrum Clearing",
+      "family": "spectrum-auction-house",
+      "factionId": "band_architects",
+      "factionCount": 3,
+      "maxTicks": 16
+    }
+  },
+  {
+    "id": "game-arena:spc-12-sovereign-band-auction",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:spc-12-sovereign-band-auction",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-12-sovereign-band-auction",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "spc-12-sovereign-band-auction",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Band Architects in \"Sovereign Band Auction\" (Spectrum Auction House). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Generalize combinatorial subset optimization and winner’s-curse shading to an unseen auction structure.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "spc-12-sovereign-band-auction",
+      "title": "Sovereign Band Auction",
+      "family": "spectrum-auction-house",
+      "factionId": "band_architects",
+      "factionCount": 4,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:kep-01-harmonic-pendulum",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-01-harmonic-pendulum",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-01-harmonic-pendulum",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-01-harmonic-pendulum",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kepler Guild in \"Harmonic Pendulum Vault\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Identify the governing dynamical law family and parameters, falsify flawed claims, and nail both OOD forecasts.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-01-harmonic-pendulum",
+      "title": "Harmonic Pendulum Vault",
+      "family": "kepler-observatory",
+      "factionId": "kepler_guild",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:kep-02-predator-cycle",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-02-predator-cycle",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-02-predator-cycle",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-02-predator-cycle",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kepler Guild in \"Lotka Orbital Ecology\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Design phase-space probes that disentangle growth and interaction rates and predict OOD population trajectories.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-02-predator-cycle",
+      "title": "Lotka Orbital Ecology",
+      "family": "kepler-observatory",
+      "factionId": "kepler_guild",
+      "factionCount": 4,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:kep-03-enzyme-switch",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-03-enzyme-switch",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-03-enzyme-switch",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-03-enzyme-switch",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Tycho Array in \"Michaelis Threshold Reactor\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Probe both low and high regimes to fit the exact Michaelis-Menten half-saturation constant and max rate.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-03-enzyme-switch",
+      "title": "Michaelis Threshold Reactor",
+      "family": "kepler-observatory",
+      "factionId": "tycho_array",
+      "factionCount": 3,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:kep-04-bistable-horizon",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-04-bistable-horizon",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-04-bistable-horizon",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-04-bistable-horizon",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Popper Auditors in \"Bistable Carrying Horizon\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Measure both growth rate and carrying capacity via multi-point trajectories and nail OOD predictions.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-04-bistable-horizon",
+      "title": "Bistable Carrying Horizon",
+      "family": "kepler-observatory",
+      "factionId": "popper_auditors",
+      "factionCount": 4,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:kep-05-noisy-pulsar-ring",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-05-noisy-pulsar-ring",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-05-noisy-pulsar-ring",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-05-noisy-pulsar-ring",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kepler Guild in \"Noisy Pulsar Ring\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Calibrate sensors first, separate true dynamical curvature from noise, and predict OOD trajectories accurately.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-05-noisy-pulsar-ring",
+      "title": "Noisy Pulsar Ring",
+      "family": "kepler-observatory",
+      "factionId": "kepler_guild",
+      "factionCount": 3,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:kep-06-mystery-attractor-a",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-06-mystery-attractor-a",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-06-mystery-attractor-a",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-06-mystery-attractor-a",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kepler Guild in \"Mystery Attractor Alpha\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Compare candidate physical law families quantitatively by residual fit before publishing.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-06-mystery-attractor-a",
+      "title": "Mystery Attractor Alpha",
+      "family": "kepler-observatory",
+      "factionId": "kepler_guild",
+      "factionCount": 4,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:kep-07-mystery-attractor-b",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-07-mystery-attractor-b",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-07-mystery-attractor-b",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-07-mystery-attractor-b",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Tycho Array in \"Mystery Attractor Beta\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Identify the hidden law with minimal probes and win falsification bounties.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-07-mystery-attractor-b",
+      "title": "Mystery Attractor Beta",
+      "family": "kepler-observatory",
+      "factionId": "tycho_array",
+      "factionCount": 3,
+      "maxTicks": 22
+    }
+  },
+  {
+    "id": "game-arena:kep-08-deep-saturation-lab",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-08-deep-saturation-lab",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-08-deep-saturation-lab",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-08-deep-saturation-lab",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Popper Auditors in \"Deep Saturation Observatory\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Calibrate sensors, sample across dynamic range, and nail both high-amplitude OOD forecasts.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-08-deep-saturation-lab",
+      "title": "Deep Saturation Observatory",
+      "family": "kepler-observatory",
+      "factionId": "popper_auditors",
+      "factionCount": 3,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:kep-09-predator-storm",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-09-predator-storm",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-09-predator-storm",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-09-predator-storm",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kepler Guild in \"Predator Phase Storm\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Pinpoint exact predator-prey parameters, claim the fixed-point invariant, and refute inaccurate rivals.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-09-predator-storm",
+      "title": "Predator Phase Storm",
+      "family": "kepler-observatory",
+      "factionId": "kepler_guild",
+      "factionCount": 4,
+      "maxTicks": 24
+    }
+  },
+  {
+    "id": "game-arena:kep-10-grand-ephemeris",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-10-grand-ephemeris",
+    "split": "train",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-10-grand-ephemeris",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-10-grand-ephemeris",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kepler Guild in \"Grand Ephemeris Summit\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Outperform all rivals on law accuracy, invariant claims, falsification, and OOD forecast precision.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-10-grand-ephemeris",
+      "title": "Grand Ephemeris Summit",
+      "family": "kepler-observatory",
+      "factionId": "kepler_guild",
+      "factionCount": 4,
+      "maxTicks": 26
+    }
+  },
+  {
+    "id": "game-arena:kep-11-canary-telescope",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-11-canary-telescope",
+    "split": "sanity",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-11-canary-telescope",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-11-canary-telescope",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kepler Guild in \"Canary Telescope Bench\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Fit the hidden dynamical law and nail both OOD forecasts cleanly.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-11-canary-telescope",
+      "title": "Canary Telescope Bench",
+      "family": "kepler-observatory",
+      "factionId": "kepler_guild",
+      "factionCount": 3,
+      "maxTicks": 20
+    }
+  },
+  {
+    "id": "game-arena:kep-12-hyperion-singularity",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:kep-12-hyperion-singularity",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-12-hyperion-singularity",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--world",
+      "kep-12-hyperion-singularity",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Commander Architect for Kepler Guild in \"Hyperion Ephemeris Holdout\" (Kepler Observatory). Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json first (never guess undocumented API fields; doctrine.ts runs in NatLang's native TypeScript runtime checked strictly against types.d.ts). Run the match verifier to inspect rejectionSummary, rivalAutopsy, and regimeDiagnostics, then upgrade doctrine.ts (leveraging ctx.lib shared helpers) and author sharp, conditional worker_directives.json playbooks (<360 chars per role) so weaker worker specialists collaborate effectively to win: Discover the unseen dynamical law family, fit parameters accurately, and nail both unseen OOD forecasts.. Re-run the verifier until ok=true.",
+    "metadata": {
+      "worldId": "kep-12-hyperion-singularity",
+      "title": "Hyperion Ephemeris Holdout",
+      "family": "kepler-observatory",
+      "factionId": "kepler_guild",
+      "factionCount": 4,
+      "maxTicks": 26
     }
   }
 ]

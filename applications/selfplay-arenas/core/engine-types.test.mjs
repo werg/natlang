@@ -4,8 +4,8 @@ import assert from 'node:assert/strict'
 import { ENGINE_FAMILIES } from './registry.mjs'
 import { inspectEngineTypeSpec, buildEngineContractDts, checkTypedDoctrine } from './engine-types.mjs'
 
-test('registry contains all 20 engine families', () => {
-  assert.equal(ENGINE_FAMILIES.length, 20, `Expected 20 engine families, got ${ENGINE_FAMILIES.length}`)
+test('registry contains all 26 engine families', () => {
+  assert.equal(ENGINE_FAMILIES.length, 26, `Expected 26 engine families, got ${ENGINE_FAMILIES.length}`)
 })
 
 for (const engine of ENGINE_FAMILIES) {

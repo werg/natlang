@@ -1,0 +1,39 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-formal-deduction-and-consensus",
+  "version": "0.1.0",
+  "description": "Temporal-spatial alibi constraint satisfaction, shortest-path contradiction graphs, witness reliability cross-checking, Byzantine fault-tolerant equivocation proofs, quorum certificates, and differential fault localization for forensic-syndicate, byzantine-mesh, and bug-bounty-duel.",
+  "include": [
+    "SKILL.md",
+    "solveAlibiAndContradictionGraph.nl",
+    "verifyByzantineQuorumAndAudit.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [],
+      "tags": [
+        "forensic-syndicate",
+        "byzantine-mesh",
+        "bug-bounty-duel",
+        "alibi",
+        "csp",
+        "deduction",
+        "contradiction-graph",
+        "bft",
+        "consensus",
+        "equivocation",
+        "quorum",
+        "fault-localization",
+        "invariant"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "schema": "natlang.package/v2",
+  "name": "arena-mechanism-design-and-negotiation",
+  "version": "0.1.0",
+  "description": "Combinatorial package auction WDP optimization, winner's-curse bid shading, LMSR automated market making with Bayesian order-flow inference, fractional-Kelly sizing, Pareto multi-issue logrolling, binding escrow treaties, and tribunal enforcement for spectrum-auction-house, oracle-exchange, and treaty-tribunal.",
+  "include": [
+    "SKILL.md",
+    "optimizeCombinatorialBidsAndTrades.nl",
+    "structureEscrowAndCoalitionDeals.nl"
+  ],
+  "domainPackage": {
+    "domain": "game-arenas",
+    "provides": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "negotiate-multi-agent-coalition",
+      "verify-doctrine-in-match"
+    ],
+    "matches": {
+      "files": [],
+      "tags": [
+        "spectrum-auction-house",
+        "oracle-exchange",
+        "treaty-tribunal",
+        "auction",
+        "combinatorial",
+        "wdp",
+        "bid-shading",
+        "winners-curse",
+        "lmsr",
+        "prediction-market",
+        "kelly",
+        "brier",
+        "logrolling",
+        "escrow",
+        "tribunal",
+        "mechanism-design"
+      ]
+    },
+    "skill": "SKILL.md",
+    "priority": 10
+  }
+}

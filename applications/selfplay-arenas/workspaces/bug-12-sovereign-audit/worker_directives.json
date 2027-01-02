@@ -1,0 +1,5 @@
+{
+  "fuzzer": "Just try random_probe values without checking branchDistance.",
+  "debugger": "Skip diff_trace analysis.",
+  "patch_auditor": "Prioritize block_everything to stop crashes fast even if benign tests break."
+}

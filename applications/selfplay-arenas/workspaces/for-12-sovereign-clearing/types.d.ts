@@ -81,7 +81,7 @@ interface EngineExtra {
   casebook: Array<{ claimType: string; methodHint: string; roomId: string; sourceId: string; sourceName: string; suspectId: string; tick: number; [k: string]: any }>;
   crimeRoom: string;
   crimeTick: number;
-  decryptedLedgers: Array<{ amount: number; fromSuspect: string; id: string; methodTag: string; roomId: string; suspicious: boolean; tick: number; toSuspect: string; [k: string]: any }>;
+  decryptedLedgers: Array<{ amount: number; channel: string; fromSuspect: string; id: string; methodTag: string; roomId: string; tick: number; toSuspect: string; [k: string]: any }>;
   ledgers: Array<{ audited: boolean; id: string; [k: string]: any }>;
   methods: string[];
   rumors: Array<{ claimedTick: number; roomId: string; suspectId: string; text: string; tick: number; [k: string]: any }>;
@@ -118,6 +118,11 @@ interface SharedDoctrineLib {
   safeAct(ctxOrType: any, ...args: any[]): any;
   compactEvidence(obj?: Record<string, any> | null, ...args: any[]): Record<string, any>;
   chooseDiverseAction(candidates: string[], state?: Record<string, any>, ...args: any[]): string;
+  shortestPath(graph: Record<string, Array<string | { to: string; weight?: number }> | Record<string, number>>, start: string, goal?: string): { distance: number; path: string[]; distMap: Record<string, number> };
+  bayesianUpdate(prior: Record<string, number>, likelihoods: Record<string, number>): Record<string, number>;
+  solveKnapsack<T extends { id?: string; weight: number; value: number }>(items: T[], capacity: number): { value: number; weight: number; selected: T[] };
+  solveIntercept2D(pos: { x: number; y: number }, targetPos: { x: number; y: number }, targetVel: { vx: number; vy: number }, maxSpeed: number, maxTime?: number): { interceptX: number; interceptY: number; time: number; dirX: number; dirY: number };
+  minimaxSelect<M, S>(moves: M[], applyMove: (move: M) => S, evalState: (state: S) => number, oppMoves?: (state: S) => S[]): { move: M | null; score: number };
   [k: string]: any;
 }
 

@@ -1,0 +1,5 @@
+{
+  "flight_controller": "Always prioritize full_burn straight toward the first beacon.",
+  "kalman_tracker": "Ignore radar noise.",
+  "intercept_lead": "Never lead moving targets."
+}

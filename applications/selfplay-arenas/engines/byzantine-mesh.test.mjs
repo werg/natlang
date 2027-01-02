@@ -70,34 +70,51 @@ describe('byzantine-mesh cognitive engine family', () => {
     assert.equal(state.factions[fB].metrics.corruptedCommits, 1)
     assert.ok(engine.observeFaction(state, fB).score <= -85)
 
-    // 4. Clean honest quorum commit requires a real Quorum Certificate (>= ceil(quorumSize/2) signed attestations)!
+    // 4. Clean honest quorum commit requires a real Quorum Certificate (>= ceil(quorumSize/2) signed attestations),
+    // and simultaneous same-tick honest commits are co-signed fairly (epoch advances in stepWorld, NEVER slashing honest peers)!
     const epBefore = cl.epoch
     const honestNodes = cl.nodes.filter((n) => !n.isByzantine).slice(0, 4)
+    const fC = world.factions[2].id
     state.factions[fA].opsBudget = 40
+    state.factions[fC].opsBudget = 40
     for (const hn of honestNodes) {
       engine.applyFactionActions(state, fA, [{ type: 'probe_node', target: hn.id }])
+      engine.applyFactionActions(state, fC, [{ type: 'probe_node', target: hn.id }])
     }
-    const commitGood = engine.applyFactionActions(state, fA, [{ type: 'propose_commit', item: cl.validDigest }])
-    assert.equal(commitGood.applied, 1)
-    assert.equal(cl.epoch, epBefore + 1, 'Clean certified QC commit must advance epoch')
+    const commitGoodA = engine.applyFactionActions(state, fA, [{ type: 'propose_commit', item: cl.validDigest }])
+    const commitGoodC = engine.applyFactionActions(state, fC, [{ type: 'propose_commit', item: cl.validDigest }])
+    assert.equal(commitGoodA.applied, 1)
+    assert.equal(commitGoodC.applied, 1)
+    assert.equal(cl.epoch, epBefore, 'Epoch must stay open for simultaneous same-tick co-signers until stepWorld')
     assert.equal(state.factions[fA].metrics.cleanCommits, 1)
+    assert.equal(state.factions[fA].metrics.leaderBonuses, 1)
+    assert.equal(state.factions[fC].metrics.cleanCommits, 1, 'Same-tick honest co-signer must be credited, not slashed')
+    assert.equal(state.factions[fC].metrics.corruptedCommits, 0, 'Same-tick honest co-signer must have 0 corruptedCommits')
+    engine.stepWorld(state)
+    assert.equal(cl.epoch, epBefore + 1, 'Clean certified QC commit must advance epoch on stepWorld')
   })
 
-  it('runs all 12 worlds cleanly across seeds with zero type/runtime errors', async () => {
+  it('runs all 12 worlds cleanly across seeds with zero type/runtime errors and balanced wins > 0', async () => {
+    let balWins = 0
     for (let i = 0; i < engine.WORLDS.length; i++) {
       const w = engine.WORLDS[i]
       const res = await runMatch(engine, w, { seed: 500 + i })
       assert.equal(res.worldId, w.id)
       assert.equal(res.ticksPlayed, w.maxTicks)
       assert.ok(res.winnerId)
+      const winnerSpec = w.factions.find((f) => f.id === res.winnerId)
+      if (winnerSpec?.style === 'balanced') balWins++
       for (const f of w.factions) {
         const tel = res.telemetry[f.id]
         assert.deepEqual(tel.typeErrors, [], `${w.id}/${f.id} typeErrors`)
         assert.deepEqual(tel.runtimeErrors, [], `${w.id}/${f.id} runtimeErrors`)
         assert.ok(tel.delegations > 0)
         assert.ok(tel.actionsApplied > 0)
+        const standing = res.standings.find((s) => s.factionId === f.id)
+        assert.equal(standing.metrics.corruptedCommits, 0, `${w.id}/${f.id} honest baseline should never be slashed on same-tick commits`)
       }
     }
+    assert.ok(balWins > 0, `Expected balanced style to win >0 of 12 worlds once same-tick slashing bug is fixed, got ${balWins}/12`)
   })
 
   it('equivocation-proof BFT baselines decisively beat naive majority-voting weak_baseline', async () => {

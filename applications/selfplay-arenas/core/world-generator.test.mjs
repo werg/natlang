@@ -149,10 +149,10 @@ test('generateNovelBatch evenly stratifies 60 & 100 unique worlds across all 10 
   assert.equal(new Set(batch100.map((x) => x.world.id)).size, 100)
 })
 
-test('generated novel worlds across ALL 10 engine families run cleanly through runMatch with 0 errors', async () => {
-  // Generate 20 novel worlds (2 per engine family across all 10 registered engine families)
-  const batch = generateNovelBatch(ENGINE_FAMILIES, 20, 7331)
-  assert.equal(batch.length, 20)
+test('generated novel worlds across ALL 26 engine families run cleanly through runMatch with 0 errors', async () => {
+  // Generate 1 novel world per registered engine family across all 26 engine families
+  const batch = generateNovelBatch(ENGINE_FAMILIES, ENGINE_FAMILIES.length, 7331)
+  assert.equal(batch.length, ENGINE_FAMILIES.length)
 
   const coveredFamilies = new Set()
   for (const item of batch) {

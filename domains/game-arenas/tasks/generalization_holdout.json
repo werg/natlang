@@ -727,7 +727,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/lab-12-azoth-conclave",
     "packages": [
-      "market-and-colony-economy",
+      "scientific-causal-discovery",
       "swarm-delegation"
     ],
     "tags": [
@@ -775,7 +775,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/for-12-sovereign-clearing",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -823,7 +823,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/orc-12-babel-exchange",
     "packages": [
-      "market-and-colony-economy",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -871,7 +871,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/byz-12-obsidian-consensus",
     "packages": [
-      "stealth-and-info-warfare",
+      "formal-deduction-and-consensus",
       "swarm-delegation"
     ],
     "tags": [
@@ -919,7 +919,7 @@
     "split": "holdout",
     "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/trt-12-sovereign-tribunal",
     "packages": [
-      "asymmetric-coalition-politics",
+      "mechanism-design-and-negotiation",
       "swarm-delegation"
     ],
     "tags": [
@@ -957,6 +957,297 @@
       ],
       "primaryWorldId": "trt-12-sovereign-tribunal",
       "factionId": "concord_envoy"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:tactical-board-gauntlet",
+    "domain": "game-arenas",
+    "taskFamily": "tactical-board-gauntlet",
+    "sourceGroup": "tactical-board-gauntlet:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/tbg-12-grandmaster-gauntlet",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "tactical-board-gauntlet",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "tbg-12-grandmaster-gauntlet,tbg-12-grandmaster-gauntlet@mut:701,tbg-12-grandmaster-gauntlet@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Tactical Board Gauntlet\" (tactical-board-gauntlet) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (tbg-12-grandmaster-gauntlet, tbg-12-grandmaster-gauntlet@mut:701, tbg-12-grandmaster-gauntlet@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "tactical-board-gauntlet",
+      "worldIds": [
+        "tbg-12-grandmaster-gauntlet",
+        "tbg-12-grandmaster-gauntlet@mut:701",
+        "tbg-12-grandmaster-gauntlet@mut:919"
+      ],
+      "primaryWorldId": "tbg-12-grandmaster-gauntlet",
+      "factionId": "crimson_gm"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:foundry-scheduler",
+    "domain": "game-arenas",
+    "taskFamily": "foundry-scheduler",
+    "sourceGroup": "foundry-scheduler:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/fnd-12-sovereign-foundry",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "foundry-scheduler",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "fnd-12-sovereign-foundry,fnd-12-sovereign-foundry@mut:701,fnd-12-sovereign-foundry@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Foundry Scheduler\" (foundry-scheduler) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (fnd-12-sovereign-foundry, fnd-12-sovereign-foundry@mut:701, fnd-12-sovereign-foundry@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "foundry-scheduler",
+      "worldIds": [
+        "fnd-12-sovereign-foundry",
+        "fnd-12-sovereign-foundry@mut:701",
+        "fnd-12-sovereign-foundry@mut:919"
+      ],
+      "primaryWorldId": "fnd-12-sovereign-foundry",
+      "factionId": "silicon_forge"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:bug-bounty-duel",
+    "domain": "game-arenas",
+    "taskFamily": "bug-bounty-duel",
+    "sourceGroup": "bug-bounty-duel:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/bug-12-sovereign-audit",
+    "packages": [
+      "formal-deduction-and-consensus",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "bug-bounty-duel",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "bug-12-sovereign-audit,bug-12-sovereign-audit@mut:701,bug-12-sovereign-audit@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Bug Bounty Duel\" (bug-bounty-duel) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (bug-12-sovereign-audit, bug-12-sovereign-audit@mut:701, bug-12-sovereign-audit@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "bug-bounty-duel",
+      "worldIds": [
+        "bug-12-sovereign-audit",
+        "bug-12-sovereign-audit@mut:701",
+        "bug-12-sovereign-audit@mut:919"
+      ],
+      "primaryWorldId": "bug-12-sovereign-audit",
+      "factionId": "zero_day_lab"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:drone-swarm-control",
+    "domain": "game-arenas",
+    "taskFamily": "drone-swarm-control",
+    "sourceGroup": "drone-swarm-control:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/drn-12-typhoon-horizon",
+    "packages": [
+      "algorithmic-search-and-optimization",
+      "spatial-grand-strategy",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "drone-swarm-control",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "drn-12-typhoon-horizon,drn-12-typhoon-horizon@mut:701,drn-12-typhoon-horizon@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Drone Swarm Control\" (drone-swarm-control) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (drn-12-typhoon-horizon, drn-12-typhoon-horizon@mut:701, drn-12-typhoon-horizon@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "drone-swarm-control",
+      "worldIds": [
+        "drn-12-typhoon-horizon",
+        "drn-12-typhoon-horizon@mut:701",
+        "drn-12-typhoon-horizon@mut:919"
+      ],
+      "primaryWorldId": "drn-12-typhoon-horizon",
+      "factionId": "vector_wing"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:spectrum-auction-house",
+    "domain": "game-arenas",
+    "taskFamily": "spectrum-auction-house",
+    "sourceGroup": "spectrum-auction-house:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/spc-12-sovereign-band-auction",
+    "packages": [
+      "mechanism-design-and-negotiation",
+      "algorithmic-search-and-optimization",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "spectrum-auction-house",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "spc-12-sovereign-band-auction,spc-12-sovereign-band-auction@mut:701,spc-12-sovereign-band-auction@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Spectrum Auction House\" (spectrum-auction-house) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (spc-12-sovereign-band-auction, spc-12-sovereign-band-auction@mut:701, spc-12-sovereign-band-auction@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "spectrum-auction-house",
+      "worldIds": [
+        "spc-12-sovereign-band-auction",
+        "spc-12-sovereign-band-auction@mut:701",
+        "spc-12-sovereign-band-auction@mut:919"
+      ],
+      "primaryWorldId": "spc-12-sovereign-band-auction",
+      "factionId": "band_architects"
+    }
+  },
+  {
+    "id": "game-arena:gen-holdout:kepler-observatory",
+    "domain": "game-arenas",
+    "taskFamily": "kepler-observatory",
+    "sourceGroup": "kepler-observatory:generalization-holdout",
+    "split": "holdout",
+    "sourceDir": "/home/werg/natlang/applications/selfplay-arenas/workspaces/kep-12-hyperion-singularity",
+    "packages": [
+      "scientific-causal-discovery",
+      "swarm-delegation"
+    ],
+    "tags": [
+      "kepler-observatory",
+      "multi-agent",
+      "self-play",
+      "cross-world-generalization",
+      "holdout",
+      "weak-model-delegation"
+    ],
+    "capabilities": [
+      "diagnose-match-replay",
+      "evolve-faction-doctrine",
+      "direct-weak-worker-swarm",
+      "verify-doctrine-in-match",
+      "cross-world-generalization"
+    ],
+    "sandbox": "git",
+    "verifierCommand": [
+      "node",
+      "/home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs",
+      "--multi-world",
+      "kep-12-hyperion-singularity,kep-12-hyperion-singularity@mut:701,kep-12-hyperion-singularity@mut:919",
+      "--workspace",
+      "."
+    ],
+    "prompt": "You are the Cross-World Holdout Commander Architect for the \"Kepler Observatory\" (kepler-observatory) family. Read BRIEF.md, types.d.ts, API_REFERENCE.md, doctrine.ts, and worker_directives.json. Your single doctrine.ts + worker_directives.json is evaluated across the unseen holdout world and 2 mutated variants (kep-12-hyperion-singularity, kep-12-hyperion-singularity@mut:701, kep-12-hyperion-singularity@mut:919). Use ctx.lib shared helpers, conditional <360-char directives, and replay forensics (rejectionSummary, rivalAutopsy, regimeDiagnostics) to achieve robust cross-world victory until ok=true.",
+    "metadata": {
+      "mode": "multi-world-generalization-holdout",
+      "family": "kepler-observatory",
+      "worldIds": [
+        "kep-12-hyperion-singularity",
+        "kep-12-hyperion-singularity@mut:701",
+        "kep-12-hyperion-singularity@mut:919"
+      ],
+      "primaryWorldId": "kep-12-hyperion-singularity",
+      "factionId": "kepler_guild"
     }
   }
 ]

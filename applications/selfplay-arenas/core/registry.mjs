@@ -1,4 +1,4 @@
-// Central Registry for all 20 Competitive Multi-Agent Complex World Game Engine Families (240+ worlds).
+// Central Registry for all 26 Competitive Multi-Agent Complex World Game Engine Families (312 worlds).
 import * as grandStrategyHex from '../engines/grand-strategy-hex.mjs'
 import * as guildMarkets from '../engines/guild-markets.mjs'
 import * as fleetArmada from '../engines/fleet-armada.mjs'
@@ -15,6 +15,21 @@ import * as orbitalMegastructure from '../engines/orbital-megastructure.mjs'
 import * as nomadSteppe from '../engines/nomad-steppe.mjs'
 import * as bioLabCrisis from '../engines/bio-lab-crisis.mjs'
 import { COGNITIVE_ENGINE_FAMILIES } from '../engines/cognitive-families.mjs'
+import * as tacticalBoardGauntlet from '../engines/tactical-board-gauntlet.mjs'
+import * as foundryScheduler from '../engines/foundry-scheduler.mjs'
+import * as bugBountyDuel from '../engines/bug-bounty-duel.mjs'
+import * as droneSwarmControl from '../engines/drone-swarm-control.mjs'
+import * as spectrumAuctionHouse from '../engines/spectrum-auction-house.mjs'
+import * as keplerObservatory from '../engines/kepler-observatory.mjs'
+
+export const CAPABILITY_ENGINE_FAMILIES = [
+  tacticalBoardGauntlet,
+  foundryScheduler,
+  bugBountyDuel,
+  droneSwarmControl,
+  spectrumAuctionHouse,
+  keplerObservatory,
+]
 
 export const ENGINE_FAMILIES = [
   grandStrategyHex,
@@ -33,6 +48,7 @@ export const ENGINE_FAMILIES = [
   nomadSteppe,
   bioLabCrisis,
   ...COGNITIVE_ENGINE_FAMILIES,
+  ...CAPABILITY_ENGINE_FAMILIES,
 ]
 
 export const ENGINE_BY_ID = new Map(ENGINE_FAMILIES.map((e) => [e.FAMILY_ID, e]))

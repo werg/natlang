@@ -71,17 +71,24 @@ describe('forensic-syndicate cognitive engine family', () => {
     assert.equal(state.factions[fB].metrics.falseIndictments, 1)
     assert.ok(engine.observeFaction(state, fB).score <= -45)
 
-    // Verifying culprit's badge anchor exposes contradictsAlibi === true; decrypting smoking-gun ledger reveals accomplice + method
-    const smokingLedger = sc.ledgers.find((l) => l.suspicious)
+    // Verifying culprit's badge anchor exposes contradictsAlibi === true; decrypting ledgers reveals realistic transfer clues WITHOUT any `suspicious` giveaway flag!
+    const crimeLedger = sc.ledgers.find((l) => l.isCrimeTransfer)
+    const decoyLedgers = sc.ledgers.filter((l) => !l.isCrimeTransfer && l.amount >= 30000)
+    assert.ok(crimeLedger, 'Scenario must contain crime transfer')
+    assert.ok(decoyLedgers.length >= 2, 'Scenario must contain >=2 high-value decoy transfers to prevent ledger-only shortcuts')
+
     const solveRes = engine.applyFactionActions(state, fA, [
       { type: 'verify_alibi', target: sc.culpritId, meta: { tick: sc.crimeTick } },
-      { type: 'audit_ledger', target: smokingLedger.id },
+      { type: 'audit_ledger', target: crimeLedger.id },
       { type: 'file_indictment', target: sc.culpritId, to: sc.accompliceId, item: sc.crimeMethod },
     ])
     assert.equal(solveRes.applied, 3)
+    const obsAfter = engine.observeFaction(state, fA)
+    assert.equal(obsAfter.extra.decryptedLedgers[0].suspicious, undefined, 'decryptedLedgers must NOT leak a suspicious giveaway flag')
+    assert.equal(obsAfter.extra.decryptedLedgers[0].isCrimeTransfer, undefined, 'decryptedLedgers must NOT leak isCrimeTransfer')
     assert.equal(state.factions[fA].solved, true)
     assert.equal(state.factions[fA].metrics.proofBackedBonus, 1)
-    assert.ok(engine.observeFaction(state, fA).score >= 150)
+    assert.ok(obsAfter.score >= 150)
   })
 
   it('runs all 12 worlds cleanly across seeds with zero type/runtime errors', async () => {

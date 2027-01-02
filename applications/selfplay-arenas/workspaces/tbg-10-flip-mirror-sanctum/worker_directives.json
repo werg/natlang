@@ -1,0 +1,5 @@
+{
+  "tactician": "Just pick first_edge without lookahead; occasionally pass_turn.",
+  "strategist": "Skip tempo management.",
+  "endgame_arbiter": "Never evaluate endgames."
+}

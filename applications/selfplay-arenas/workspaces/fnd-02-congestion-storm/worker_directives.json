@@ -1,0 +1,5 @@
+{
+  "dag_planner": "Just queue_bay_zero one job at a time or wait_tick.",
+  "bin_packer": "Ignore family batching.",
+  "congestion_router": "Never check bay load."
+}

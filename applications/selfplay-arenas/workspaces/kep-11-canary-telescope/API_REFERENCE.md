@@ -1,0 +1,50 @@
+# API Reference — Canary Telescope Bench (`kepler-observatory`)
+
+> **Family**: Kepler Observatory | **World**: `kep-11-canary-telescope` | **Faction**: `kepler_guild` | **Ticks**: 20
+> **Scoring**: Fit the hidden dynamical law and nail both OOD forecasts cleanly. Key mechanics: hidden-nonlinear-dynamical-laws, active-experiment-design, sensor-precision-calibration, continuous-parameter-identification, equilibrium-and-invariant-claims, adversarial-model-falsification.
+
+## 1. Live Tick-0 Observation Schema (`ctx`)
+- **`ctx.resources`**: `{"budget":44,"sensorSigma":0.03,"calibrations":0,"probesRun":0,"lawPublished":0}`
+- **`ctx.nodes[0]` fields** (5): `id, x0, y0, steps, submittedByMe`
+  - Sample: `{"id":"OOD_0","x0":3.2502,"y0":0.6846,"steps":5,"submittedByMe":false}`
+- **`ctx.units[0]` fields** (4): `id, role, status, done`
+  - Sample: `{"id":"kepler_guild_obs","role":"observer","status":"active","done":0}`
+- **`ctx.extra` keys** (4): `dt, candidateFamilies, probeLog, publishedLaws`
+  - Sample: `{"dt":0.25,"candidateFamilies":"[4 items]","probeLog":[],"publishedLaws":[]}`
+- **Core fields**: `ctx.tick`, `ctx.maxTicks`, `ctx.score`, `ctx.visibleEnemies`, `ctx.visibleAllies`, `ctx.mailbox`, `ctx.events`, `ctx.state`, `ctx.teamNotes`, `ctx.note(k, v)`.
+
+## 2. Legal `ctx.act(type, params)` Actions (7)
+- `calibrate_sensor`: `ctx.act('calibrate_sensor', { amount: 1 })`
+- `claim_invariant`: `ctx.act('claim_invariant', { item: 'characteristic_invariant', amount: Math.round(invVal * 1000) / 1000 })`
+- `falsify_law`: `ctx.act('falsify_law', { target: String(rl.id), x: 3.0, y: 2.0 })`
+- `predict_ood`: `ctx.act('predict_ood', { target: String(ch.id), x: Number(ch.x0) * 0.85, y: Number(ch.y0) * 0.85 })`
+- `probe_trajectory`: `ctx.act('probe_trajectory', { x: 1.2 + probeLog.length, y: 1.1, amount: 4 })`
+- `publish_law`: `ctx.act('publish_law', { item: fam, meta: { p1: 1.0, p2: 1.5, p3: 0.3 } })`
+- `message`: `ctx.send(rivalId, 'proposal text', 'diplomacy')`
+
+## 3. Specialist Roles & Conditional Directives (`worker_directives.json`)
+- **Roles**: `observer`, `modeler`, `falsifier`
+- Keep **every role directive strictly under 360 chars** and use `await ctx.delegate(role, question, options, evidence)` (max 2 delegations/tick; zero delegations fails verification).
+- **Conditional playbook syntax** (evaluated against numeric/boolean keys in `evidence` + specialist-only intel cues like `hazard_imminent`, `pivot_soon`, `leader_gap`, `rival_posture`, `spam_risk`, `regime_hint`):
+  - `if <key> >= <num> prioritize <option>` (supports `>=`, `<=`, `==`, `!=`, `>`, `<`, `=`)
+  - `when <signal> avoid <option>` / `when <signal> prioritize <option>` / `when !signal ...`
+  - Always pair `prioritize`/`prefer` anchors with `avoid`/`never` guards matching exact option tokens.
+  - Example directive: `"if tick >= 18 prioritize endgame_push; when hazard_imminent prioritize defend; when spam_risk avoid repeat; prefer scout_frontier."`
+
+## 4. Shared Tactical Library (`ctx.lib`)
+- `ctx.lib.phase(ctx.tick, ctx.maxTicks)` — returns `"early" | "mid" | "late"` progress phase for timing builds vs endgame pivots.
+- `ctx.lib.trackFog(ctx.state, ctx.nodes, ctx.visibleEnemies, ctx.tick)` — persists `seenNodes`, `lastSeenEnemies`, and `unexploredAdj` across fog-of-war ticks.
+- `ctx.lib.rankTargets(items, scorer, limit?)` — deterministic top-K target ranking with stable tie-breaking.
+- `ctx.lib.profileRivals(ctx.state, ctx.events, ctx.mailbox, ctx.factionId)` — tracks rival `{ actions, aggression, economy, lastTick }` profiles.
+- `ctx.lib.safeAct(ctx, acts, proposal, maxActions?)` — guarded action push with cap, affordability (`meta.cost`), and same-tick deduplication.
+- `ctx.lib.compactEvidence(obj, maxKeys?)` — trims delegation `evidence` to small high-signal numeric/boolean keys for weak workers.
+- `ctx.lib.chooseDiverseAction(ctx.state, candidates, maxStreak?)` — penalizes single-action streaks to avoid hidden-regime spam decay.
+
+## 5. Typed Runtime & Live Forensics
+- `doctrine.ts` executes in NatLang's native TypeScript runtime and is strictly type-checked against **`types.d.ts`** (exact `Resources`, `NodeInfo`, `UnitInfo`, `ExtraState`, `WorkerRole`, `ActionType`, and `ctx.lib`).
+- Return `ActionProposal[]` (max **12 actions/tick**); max **2 `ctx.delegate(...)` calls/tick**; guard array lookups to keep `runtimeErrors === 0`.
+```sh
+# Print live tick-0 observation & legal action manual JSON:
+node /home/werg/natlang/applications/selfplay-arenas/core/verify-match.mjs --world kep-11-canary-telescope --inspect-obs
+```
+- Inspect `rejectionSummary`, `rivalAutopsy`, `regimeDiagnostics`, and `directiveDiagnostics` in `verify-match.mjs` JSON to eliminate illegal moves, counter winning rival phase mixes, and exploit hidden world regimes.

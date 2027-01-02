@@ -93,6 +93,16 @@ describe('causal-alchemy-lab cognitive engine family', () => {
       { type: 'synthesize_target', target: tSpec.id, meta: { interventions: { [tSpec.targetReagent]: tSpec.minVal } } },
     ])
     assert.equal(cheatSynth.rejected, 1, 'Direct intervention on target variable itself must be rejected')
+
+    // Catalyst parent pairs MUST be deterministically randomized per (world, seed), NOT hardcoded to (R0, R2)
+    const distinctPairs = new Set()
+    for (let s = 1; s <= 12; s++) {
+      const st = engine.createWorld(engine.WORLDS[3], s * 17)
+      for (const c of st.scm.catalysts) {
+        distinctPairs.add(`${c.reagentA}+${c.reagentB}->${c.target}`)
+      }
+    }
+    assert.ok(distinctPairs.size >= 4, `Catalyst parent pairs must vary deterministically across seeds, got only: ${[...distinctPairs].join(', ')}`)
   })
 
   it('runs all 12 worlds cleanly across seeds with zero type/runtime errors', async () => {

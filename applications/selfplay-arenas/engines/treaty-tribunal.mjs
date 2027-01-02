@@ -22,6 +22,7 @@ export const FAMILY_META = {
     'reputation-and-diplomatic-signaling',
   ],
   roles: ['negotiator', 'arbiter', 'intelligence_aid'],
+  supportsGenericRegimes: false,
 }
 
 const FACTION_CATALOG = {

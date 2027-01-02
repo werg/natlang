@@ -17,6 +17,7 @@ import {
   applyRegimeScoreAdjustments,
   createRegimeTracker,
   deriveWorldRegime,
+  engineSupportsGenericRegimes,
   getPhase,
   scoreRegimeTick,
   synthesizeSpecialistIntel,
@@ -826,8 +827,17 @@ async function resolveWorkerDelegation({
   options,
   evidence,
   specialistIntel = null,
+  delegatePerturb = 'none',
   seed,
 }) {
+  const maybePerturb = (res) => {
+    if (delegatePerturb === 'invert' && Array.isArray(options) && options.length >= 2) {
+      const idx = options.indexOf(res.option)
+      const altIdx = idx >= 0 ? (idx + 1) % options.length : 1
+      return { ...res, option: options[altIdx], perturbed: true }
+    }
+    return res
+  }
   if (workerMode === 'tinker' && workerTier) {
     try {
       const fn = getWeakWorkerFn().among(options)
@@ -847,7 +857,7 @@ async function resolveWorkerDelegation({
         const chosenTokens = chosenLow.split(/[^a-z0-9_]+/).filter((t) => t.length >= 2)
         const recTags = Array.isArray(specialistIntel?.recommendedTags) ? specialistIntel.recommendedTags : []
         const intelAligned = Boolean(recTags.some((tag) => optionMatchesToken(chosenLow, chosenTokens, tag)))
-        return {
+        return maybePerturb({
           option: d.value,
           confidence: extractTinkerConfidence(d),
           mode: 'tinker',
@@ -856,13 +866,13 @@ async function resolveWorkerDelegation({
           fallback: false,
           timedOut: false,
           warning: null,
-        }
+        })
       }
       throw new Error(`Tinker worker returned invalid choice: ${String(d?.value)}`)
     } catch (err) {
       const timedOut = err?.code === 'ETIMEDOUT' || /timed out|timeout|abort/i.test(String(err?.message || ''))
       const sim = simulateWeakWorker({ role, directive, question, options, evidence, specialistIntel, seed })
-      return {
+      return maybePerturb({
         option: sim.option,
         confidence: sim.confidence,
         mode: 'tinker-fallback',
@@ -871,11 +881,11 @@ async function resolveWorkerDelegation({
         fallback: true,
         timedOut,
         warning: `${role}: ${timedOut ? 'Tinker timeout' : 'Tinker error'} (${err?.message || String(err)}); fell back to sim worker.`,
-      }
+      })
     }
   }
   const sim = simulateWeakWorker({ role, directive, question, options, evidence, specialistIntel, seed })
-  return {
+  return maybePerturb({
     option: sim.option,
     confidence: sim.confidence,
     mode: sim.mode,
@@ -884,7 +894,7 @@ async function resolveWorkerDelegation({
     fallback: false,
     timedOut: false,
     warning: null,
-  }
+  })
 }
 
 function createWorkerTracker(directives = {}) {
@@ -1012,7 +1022,16 @@ function recordRejectionReasons(bucket, acts, res) {
   const remaining = rejectedCount - attributed
   if (remaining > 0) {
     const validActs = Array.isArray(acts) ? acts : []
-    if ((res?.applied ?? 0) === 0 && validActs.length > 0) {
+    if (Array.isArray(res?.appliedIndices) && validActs.length > 0) {
+      const appliedSet = new Set(res.appliedIndices.filter((i) => Number.isInteger(i)))
+      const rejectedActs = validActs.filter((_, i) => !appliedSet.has(i))
+      const pool = rejectedActs.length > 0 ? rejectedActs : validActs
+      for (let i = 0; i < remaining; i++) {
+        const a = pool[i % pool.length]
+        const key = `rejected:${String(a?.type || 'unknown').slice(0, 48)}`
+        bucket[key] = (bucket[key] || 0) + 1
+      }
+    } else if ((res?.applied ?? 0) === 0 && validActs.length > 0) {
       for (let i = 0; i < remaining; i++) {
         const a = validActs[i % validActs.length]
         const key = `rejected:${String(a?.type || 'unknown').slice(0, 48)}`
@@ -1059,13 +1078,16 @@ export async function runMatch(
     concurrentPlanning = workerMode === 'tinker',
     workerTimeoutMs = 8000,
     libDir = undefined,
-    enableRegimes = true,
+    enableRegimes = undefined,
+    delegatePerturb = 'none',
+    delegatePerturbFactionId = null,
   } = {},
 ) {
   const state = engine.createWorld(worldSpec, seed)
   const factionIds = worldSpec.factions.map((f) => f.id)
   const sharedLib = loadSharedDoctrineLib(libDir)
-  const worldRegime = enableRegimes ? deriveWorldRegime(engine, worldSpec, seed) : null
+  const regimesActive = enableRegimes === undefined ? engineSupportsGenericRegimes(engine) : Boolean(enableRegimes)
+  const worldRegime = regimesActive ? deriveWorldRegime(engine, worldSpec, seed) : null
 
   const activeCodebases = {}
   const factionRealms = {}
@@ -1173,6 +1195,10 @@ export async function runMatch(
         const specialistIntel = worldRegime
           ? synthesizeSpecialistIntel(engine, worldSpec, state, fid, roleStr, t, seed, worldRegime, regimeTrackers[fid])
           : null
+        const perturbMode =
+          delegatePerturb !== 'none' && (!delegatePerturbFactionId || delegatePerturbFactionId === fid)
+            ? delegatePerturb
+            : 'none'
         const resolved = await resolveWorkerDelegation({
           workerMode,
           workerTier,
@@ -1183,6 +1209,7 @@ export async function runMatch(
           options: options.map((o) => String(o)),
           evidence: evidence === undefined ? null : safeClonePlain(evidence, null),
           specialistIntel,
+          delegatePerturb: perturbMode,
           seed: seed + t * 977 + delCount * 31 + hashString(fid),
         })
         const matchedRulesCount = Array.isArray(resolved.matchedRules) ? resolved.matchedRules.length : 0
@@ -1232,8 +1259,16 @@ export async function runMatch(
         asyncTimeoutMs: Math.max(2000, workerTimeoutMs * (maxDelegationsPerTick + 1)),
       })
 
+      const prevStateJson = JSON.stringify(factionState[fid] || {})
+      const prevNotesJson = JSON.stringify(notesSnapshot || {})
       const nextState = ctx.state && typeof ctx.state === 'object' ? safeClonePlain(ctx.state, factionState[fid]) : { ...factionState[fid] }
       const updatedNotes = sanitizeTeamNotes(ctx.teamNotes ?? notesSnapshot)
+      const userNotesJson = JSON.stringify(updatedNotes || {})
+      const stateDeltaText = (
+        (JSON.stringify(nextState) !== prevStateJson ? JSON.stringify(nextState) : '') +
+        ' ' +
+        (userNotesJson !== prevNotesJson ? userNotesJson : '')
+      ).toLowerCase()
       if (Object.keys(tickSpecialists).length) {
         const prevSpecs =
           updatedNotes._specialists && typeof updatedNotes._specialists === 'object' && !Array.isArray(updatedNotes._specialists)
@@ -1245,12 +1280,12 @@ export async function runMatch(
       factionTeamNotes[fid] = sanitizeTeamNotes(updatedNotes)
 
       const rawActs = Array.isArray(result) ? result : result && typeof result === 'object' ? [result] : []
-      return { acts: safeClonePlain(rawActs.slice(0, 12), []), tickDelegations }
+      return { acts: safeClonePlain(rawActs.slice(0, 12), []), tickDelegations, stateDeltaText }
     } catch (err) {
       if (telemetry[fid].runtimeErrors.length < 8) {
         telemetry[fid].runtimeErrors.push(`Tick ${t}: ${err?.message || String(err)}`)
       }
-      return { acts: [], tickDelegations }
+      return { acts: [], tickDelegations, stateDeltaText: '' }
     }
   }
 
@@ -1275,7 +1310,7 @@ export async function runMatch(
       const order = factionIds.map((_, i) => factionIds[(i + t) % factionIds.length])
       const tickEvents = []
       for (const fid of order) {
-        const plan = plannedByFaction.get(fid) || { acts: [], tickDelegations: [] }
+        const plan = plannedByFaction.get(fid) || { acts: [], tickDelegations: [], stateDeltaText: '' }
         const acts = plan.acts || []
         const tickDelegations = plan.tickDelegations || []
         const res = engine.applyFactionActions(state, fid, acts)
@@ -1286,7 +1321,18 @@ export async function runMatch(
         telemetry[fid].messagesSent += acts.filter((a) => a?.type === 'message').length
         recordRejectionReasons(telemetry[fid].rejectionReasons, acts, res)
 
-        const appliedList = appliedCount >= acts.length ? acts : acts.slice(0, appliedCount)
+        let appliedList
+        if (Array.isArray(res?.appliedIndices)) {
+          appliedList = res.appliedIndices
+            .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < acts.length)
+            .map((idx) => acts[idx])
+        } else if (Array.isArray(res?.rejections) && res.rejections.some((r) => r && Number.isInteger(r.index))) {
+          const rejIdxSet = new Set(res.rejections.filter((r) => r && Number.isInteger(r.index)).map((r) => r.index))
+          appliedList = acts.filter((_, idx) => !rejIdxSet.has(idx)).slice(0, appliedCount)
+        } else {
+          appliedList = appliedCount >= acts.length ? acts : acts.slice(0, appliedCount)
+        }
+
         for (const a of appliedList) {
           const type = String(a?.type || 'unknown')
           telemetry[fid].actionCounts[type] = (telemetry[fid].actionCounts[type] || 0) + 1
@@ -1302,7 +1348,27 @@ export async function runMatch(
               const typeTokens = typeLow.split(/[^a-z0-9_]+/).filter((x) => x.length >= 2)
               return allRecTags.some((tag) => optionMatchesToken(typeLow, typeTokens, tag))
             })
-          const specialistAligned = Boolean(tickDelegations.some((d) => d.intelAligned) || actionMatchesIntel)
+          const actionMatchesOption =
+            tickDelegations.length > 0 &&
+            appliedList.some((a) => {
+              const actStr = `${a?.type || ''} ${a?.target || ''} ${a?.item || ''}`.toLowerCase()
+              const actTokens = actStr.split(/[^a-z0-9_]+/).filter((x) => x.length >= 2)
+              return tickDelegations.some((d) => {
+                const optLow = String(d.option || '').toLowerCase()
+                const optTokens = optLow.split(/[^a-z0-9_]+/).filter((x) => x.length >= 2)
+                return optTokens.some((tok) => optionMatchesToken(actStr, actTokens, tok))
+              })
+            })
+          const stateReflectedOption =
+            Boolean(plan.stateDeltaText) &&
+            tickDelegations.some((d) => {
+              const optLow = String(d.option || '').toLowerCase()
+              return optLow.length >= 2 && plan.stateDeltaText.includes(optLow)
+            })
+          const doctrineReflectedDelegation = actionMatchesIntel || actionMatchesOption || stateReflectedOption
+          const specialistAligned = Boolean(
+            tickDelegations.some((d) => d.intelAligned) && doctrineReflectedDelegation,
+          )
           scoreRegimeTick({
             actionsAppliedList: appliedList,
             delegations: tickDelegations,

@@ -22,6 +22,7 @@ export const FAMILY_META = {
     'proper-brier-calibration-scoring',
   ],
   roles: ['quant_analyst', 'signal_scout', 'risk_officer'],
+  supportsGenericRegimes: false,
 }
 
 const FACTION_CATALOG = {

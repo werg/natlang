@@ -47,8 +47,8 @@ const EXPECTED_HOLDOUT_IDS = [
   'bio-12-global-nexus-holdout',
 ]
 
-test('introspectEngine, renderApiReferenceMarkdown, and renderEngineContractDts cover ALL 20 engine families cleanly', () => {
-  assert.equal(ENGINE_FAMILIES.length, 20)
+test('introspectEngine, renderApiReferenceMarkdown, and renderEngineContractDts cover ALL 26 engine families cleanly', () => {
+  assert.equal(ENGINE_FAMILIES.length, 26)
   for (const engine of ENGINE_FAMILIES) {
     const world = engine.WORLDS[0]
     const info = introspectEngine(engine, world)
@@ -352,16 +352,16 @@ test('forensics aggregators cleanly extract rejectionSummary, rivalAutopsy, regi
 
 test('materialized workspaces and Cross-World Generalization task suites are complete and holdout split is preserved', () => {
   const { tasks, bySplit, generalization } = buildAllArenaTasks({ write: false })
-  assert.equal(tasks.length, 240)
-  assert.equal(bySplit.train.length, 200)
-  assert.equal(bySplit.sanity.length, 20)
-  assert.equal(bySplit.holdout.length, 20)
-  assert.equal(generalization.train.length, 20)
-  assert.equal(generalization.holdout.length, 20)
+  assert.equal(tasks.length, 312)
+  assert.equal(bySplit.train.length, 260)
+  assert.equal(bySplit.sanity.length, 26)
+  assert.equal(bySplit.holdout.length, 26)
+  assert.equal(generalization.train.length, 26)
+  assert.equal(generalization.holdout.length, 26)
 
-  // Verify on-disk holdout.json preserves all original 15 holdout world IDs plus the 5 new cognitive holdouts (20 total)
+  // Verify on-disk holdout.json preserves all original 15 holdout world IDs plus the 11 cognitive/capability holdouts (26 total)
   const holdoutDisk = JSON.parse(readFileSync(join(TASKS_ROOT, 'holdout.json'), 'utf8'))
-  assert.equal(holdoutDisk.length, 20)
+  assert.equal(holdoutDisk.length, 26)
   const holdoutIds = new Set(holdoutDisk.map((t) => t.metadata.worldId))
   for (const wid of EXPECTED_HOLDOUT_IDS) {
     assert.ok(holdoutIds.has(wid), `original holdout world missing: ${wid}`)
@@ -370,8 +370,8 @@ test('materialized workspaces and Cross-World Generalization task suites are com
   // Verify on-disk generalization suites
   const genTrainDisk = JSON.parse(readFileSync(join(TASKS_ROOT, 'generalization_train.json'), 'utf8'))
   const genHoldoutDisk = JSON.parse(readFileSync(join(TASKS_ROOT, 'generalization_holdout.json'), 'utf8'))
-  assert.equal(genTrainDisk.length, 20)
-  assert.equal(genHoldoutDisk.length, 20)
+  assert.equal(genTrainDisk.length, 26)
+  assert.equal(genHoldoutDisk.length, 26)
 
   for (const t of genTrainDisk) {
     assert.equal(t.split, 'train')

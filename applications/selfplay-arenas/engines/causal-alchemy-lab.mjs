@@ -22,6 +22,7 @@ export const FAMILY_META = {
     'patent-audits',
   ],
   roles: ['experimentalist', 'theorist', 'synthesizer'],
+  supportsGenericRegimes: false,
 }
 
 const FACTION_CATALOG = {
@@ -421,13 +422,21 @@ function generateSCM(worldSpec, rng) {
     }
   }
 
-  // Generate 1-2 nonlinear catalytic interactions: (A > 0.6 && B > 0.6) => +boost on target C
+  // Generate 1-2 nonlinear catalytic interactions with deterministically randomized upstream parent pairs (aIdx, bIdx)
   const catalysts = []
+  const usedCatPairs = new Set()
   for (let k = 0; k < worldSpec.catalystCount; k++) {
     const targetIdx = n - 1 - (k % 2)
-    const aIdx = k % 2
-    const bIdx = Math.min(targetIdx - 1, aIdx + 2)
-    if (aIdx !== bIdx && bIdx < targetIdx) {
+    const candidatePairs = []
+    for (let a = 0; a < targetIdx - 1; a++) {
+      for (let b = a + 1; b < targetIdx; b++) {
+        const pk = `${a}|${b}`
+        if (!usedCatPairs.has(pk)) candidatePairs.push([a, b])
+      }
+    }
+    if (candidatePairs.length > 0) {
+      const [aIdx, bIdx] = candidatePairs[Math.floor(rng() * candidatePairs.length)]
+      usedCatPairs.add(`${aIdx}|${bIdx}`)
       catalysts.push({
         id: `CAT${k}`,
         reagentA: `R${aIdx}`,
@@ -442,20 +451,23 @@ function generateSCM(worldSpec, rng) {
     }
   }
 
-  // Build 2 achievable synthesis targets by forward-simulating clean upstream do() vectors
+  // Build 2 achievable synthesis targets by forward-simulating clean upstream do() vectors (strictly <= maxInterventions=3)
   const targets = []
   for (let t = 0; t < 2; t++) {
     const targetIdx = n - 1 - t
     const targetId = `R${targetIdx}`
-    const incoming = edges.filter((e) => e.toIdx === targetIdx)
+    const incoming = edges.filter((e) => e.toIdx === targetIdx).sort((x, y) => Math.abs(y.weight) - Math.abs(x.weight))
     const cat = catalysts.find((c) => c.targetIdx === targetIdx)
     const idealDo = {}
-    for (const e of incoming.slice(0, 2)) {
-      idealDo[e.from] = e.weight >= 0 ? 1.8 : -1.8
-    }
     if (cat) {
       idealDo[cat.reagentA] = 1.6
       idealDo[cat.reagentB] = 1.6
+    }
+    for (const e of incoming) {
+      if (Object.keys(idealDo).length >= 3) break
+      if (!Object.prototype.hasOwnProperty.call(idealDo, e.from)) {
+        idealDo[e.from] = e.weight >= 0 ? 1.8 : -1.8
+      }
     }
     // Compute noiseless expected output under idealDo
     const cleanVals = simulateSCMValues(
@@ -1104,6 +1116,8 @@ if (!ctx.state.init) {
   ctx.state.isolated = {};
   ctx.state.lastLogLen = 0;
   ctx.state.synthAttempts = {};
+  ctx.state.probedPairs = {};
+  ctx.state.discoveredCatalysts = {};
 }
 
 // Ingest new labLog entries into interventional & observational summaries
@@ -1265,34 +1279,99 @@ if (obs.length >= 6 && probedCount >= Math.min(3, n - 1) && (theoryMode === 'hun
   }
 }
 
-// 4. Test & patent catalytic synergy (R0 + R2 -> R(n-1), R1 + R3 -> R(n-2))
-if (probedCount >= 3 && used < 3) {
-  const catPairs = [
-    [reagentIds[0], reagentIds[Math.min(2, n - 2)], reagentIds[n - 1]],
-    [reagentIds[1], reagentIds[Math.min(3, n - 2)], reagentIds[n - 2]],
-  ];
-  for (let c = 0; c < catPairs.length && used < 3; c++) {
-    const [a, b, t] = catPairs[c];
-    if (!a || !b || !t || a === b || b === t) continue;
-    const pk = a + '+' + b;
-    const cKey = 'cat:' + pk + '->' + t;
-    if (!ctx.state.doPair[pk] && budget >= 7 && (synthChoice === 'probe_catalyst' || theoryMode === 'test_catalyst')) {
-      actions.push(ctx.act('run_probe', { target: a, amount: 1.6, meta: { secondTarget: b, secondAmount: 1.6 } }));
-      budget -= 7;
+// 4. First finish single-variable paired do(+2/-2) probes across ALL upstream reagents before pairwise catalyst screening!
+if (probedCount < n - 1) {
+  for (let i = 0; i < n - 1 && used < 3 && budget >= 5; i++) {
+    const u = reagentIds[i];
+    const hiLen = (ctx.state.doHigh[u] || []).length;
+    const loLen = (ctx.state.doLow[u] || []).length;
+    if (hiLen === 0 && !ctx.state.probedHigh[u]) {
+      ctx.state.probedHigh[u] = true;
+      actions.push(ctx.act('run_probe', { target: u, amount: 2.0 }));
+      budget -= 5;
       used++;
-    } else if (ctx.state.doPair[pk] && !ctx.state.claimed[cKey] && ate[a] && ate[b]) {
-      const jointVal = meanOf(ctx.state.doPair[pk], t);
-      const linearPred = (ate[a][t] || 0) * 1.6 + (ate[b][t] || 0) * 1.6;
-      if (jointVal - linearPred >= 0.85) {
-        ctx.state.claimed[cKey] = true;
-        actions.push(ctx.act('submit_law_claim', { from: a, to: t, item: 'catalyst', meta: { catalystPartner: b } }));
-        used++;
-      }
+    } else if (loLen === 0 && !ctx.state.probedLow[u] && budget >= 5 && used < 3) {
+      ctx.state.probedLow[u] = true;
+      actions.push(ctx.act('run_probe', { target: u, amount: -2.0 }));
+      budget -= 5;
+      used++;
     }
   }
 }
 
-// 5. Synthesize open target compounds using learned causal ATEs (+ catalytic pair if discovered!)
+// 5. Empirically discover catalytic interactions via pairwise intervention residual screening (no hardcoded pairs!)
+const targetReagents: string[] = [];
+for (let ti = 0; ti < targets.length; ti++) {
+  const tr = String(targets[ti].targetReagent);
+  if (targetReagents.indexOf(tr) < 0) targetReagents.push(tr);
+}
+const baseMean: Record<string, number> = {};
+for (let ti = 0; ti < targetReagents.length; ti++) {
+  const tVar = targetReagents[ti];
+  let sumM = 0, cntM = 0;
+  for (let i = 0; i < n - 1; i++) {
+    const u = reagentIds[i];
+    const hi = ctx.state.doHigh[u] || [];
+    const lo = ctx.state.doLow[u] || [];
+    if (hi.length > 0 && lo.length > 0) {
+      sumM += 0.5 * (meanOf(hi, tVar) + meanOf(lo, tVar));
+      cntM++;
+    }
+  }
+  baseMean[tVar] = cntM > 0 ? sumM / cntM : (obs.length > 0 ? meanOf(obs, tVar) : 0);
+}
+
+// Check all completed pairwise probes against ALL synthesis targets for large positive nonlinear residuals!
+const catThreshold = Math.max(1.25, Number(extra.noiseStdHint || 0.12) * 8.5);
+const pairKeys = Object.keys(ctx.state.doPair || {});
+for (let p = 0; p < pairKeys.length && used < 3; p++) {
+  const pk = pairKeys[p];
+  const parts = pk.split('+');
+  const a = parts[0], b = parts[1];
+  const idxA = reagentIds.indexOf(a);
+  const idxB = reagentIds.indexOf(b);
+  if (!ate[a] || !ate[b]) continue;
+  for (let ti = 0; ti < targetReagents.length && used < 3; ti++) {
+    const tVar = targetReagents[ti];
+    const idxT = reagentIds.indexOf(tVar);
+    if (idxA < 0 || idxB < 0 || idxA >= idxT || idxB >= idxT) continue;
+    const cKey = 'cat:' + pk + '->' + tVar;
+    if (ctx.state.claimed[cKey] || ctx.state.discoveredCatalysts[tVar]) continue;
+    const jointVal = meanOf(ctx.state.doPair[pk], tVar);
+    // Direct effect of a on t after do(b) severs a -> b -> t mediation
+    const abMed = idxA < idxB && ate[a][b] ? ate[a][b] * (ate[b][tVar] || 0) : 0;
+    const directA = (ate[a][tVar] || 0) - abMed;
+    const expectedLinear = (baseMean[tVar] || 0) + directA * 1.6 + (ate[b][tVar] || 0) * 1.6;
+    if (jointVal - expectedLinear >= catThreshold) {
+      ctx.state.claimed[cKey] = true;
+      ctx.state.discoveredCatalysts[tVar] = [a, b];
+      actions.push(ctx.act('submit_law_claim', { from: a, to: tVar, item: 'catalyst', meta: { catalystPartner: b } }));
+      used++;
+    }
+  }
+}
+
+// Launch systematic pairwise residual probes once all single-variable probes are done and budget allows
+if (probedCount >= n - 1 && used < 3 && budget >= 12 && (synthChoice === 'probe_catalyst' || theoryMode === 'test_catalyst' || ctx.tick >= 9)) {
+  const maxUpstream = Math.max(2, n - 2);
+  let pairsProbedThisTick = 0;
+  for (let i = 0; i < maxUpstream && used < 3 && budget >= 12 && pairsProbedThisTick < 2; i++) {
+    for (let j = i + 1; j < n - 1 && used < 3 && budget >= 12 && pairsProbedThisTick < 2; j++) {
+      const a = reagentIds[i], b = reagentIds[j];
+      const pk = a + '+' + b;
+      if (ctx.state.probedPairs[pk] || ctx.state.doPair[pk]) continue;
+      const unfoundTargets = targetReagents.filter((tVar) => !ctx.state.discoveredCatalysts[tVar]);
+      if (unfoundTargets.length === 0) break;
+      ctx.state.probedPairs[pk] = true;
+      actions.push(ctx.act('run_probe', { target: a, amount: 1.6, meta: { secondTarget: b, secondAmount: 1.6 } }));
+      budget -= 7;
+      used++;
+      pairsProbedThisTick++;
+    }
+  }
+}
+
+// 6. Synthesize open target compounds using learned causal ATEs (+ empirically discovered catalytic pair!)
 if (probedCount >= Math.min(3, n - 1) && budget >= 8 && used < 3 && (synthChoice === 'attempt_synthesis' || phase === 'synthesize_compounds' || ctx.tick >= ctx.maxTicks - 6)) {
   for (let ti = 0; ti < openTargets.length && used < 3; ti++) {
     const tSpec = openTargets[ti];
@@ -1309,22 +1388,19 @@ if (probedCount >= Math.min(3, n - 1) && budget >= 8 && used < 3 && (synthChoice
     }
     parents.sort((x, y) => Math.abs(y.w) - Math.abs(x.w));
     const doVec: Record<string, number> = {};
-    // Check if we discovered a catalyst for this target
-    const catA = tIdx === n - 1 ? reagentIds[0] : reagentIds[1];
-    const catB = tIdx === n - 1 ? reagentIds[Math.min(2, n - 2)] : reagentIds[Math.min(3, n - 2)];
-    if (ctx.state.claimed['cat:' + catA + '+' + catB + '->' + tVar]) {
-      doVec[catA] = 1.6;
-      doVec[catB] = 1.6;
-      // Add strongest remaining parent scaled to match goal
+    const discCat = ctx.state.discoveredCatalysts[tVar];
+    if (discCat && discCat.length === 2) {
+      doVec[discCat[0]] = 1.6;
+      doVec[discCat[1]] = 1.6;
       for (let p = 0; p < parents.length; p++) {
         if (!doVec[parents[p].id] && Object.keys(doVec).length < 3) {
           doVec[parents[p].id] = parents[p].w >= 0 ? 1.8 : -1.8;
         }
       }
-    } else if (parents.length > 0) {
-      let rem = goal;
-      for (let p = 0; p < Math.min(2, parents.length); p++) {
-        const share = rem / (Math.min(2, parents.length) - p);
+    } else if (parents.length > 0 && (ctx.tick >= ctx.maxTicks - 6 || Object.keys(ctx.state.doPair || {}).length >= 3)) {
+      let rem = goal - (baseMean[tVar] || 0);
+      for (let p = 0; p < Math.min(3, parents.length); p++) {
+        const share = rem / (Math.min(3, parents.length) - p);
         const rawX = share / parents[p].w;
         const clampedX = Math.max(-2.2, Math.min(2.2, rawX));
         doVec[parents[p].id] = Math.round(clampedX * 100) / 100;
@@ -1340,7 +1416,7 @@ if (probedCount >= Math.min(3, n - 1) && budget >= 8 && used < 3 && (synthChoice
   }
 }
 
-// 6. Audit suspicious rival patents that contradict our verified interventional ATE!
+// 7. Audit suspicious rival patents that contradict our verified interventional ATE!
 if (budget >= 4 && used < 3 && (phase === 'audit_rivals' || ctx.tick >= 10)) {
   for (let p = 0; p < pubPatents.length && used < 3; p++) {
     const pat = pubPatents[p];
@@ -1354,24 +1430,6 @@ if (budget >= 4 && used < 3 && (phase === 'audit_rivals' || ctx.tick >= 10)) {
         used++;
       }
     }
-  }
-}
-
-// 7. Run paired do(X = +2.0) and do(X = -2.0) probes across reagents to map the causal DAG!
-for (let i = 0; i < n - 1 && used < 3 && budget >= 5; i++) {
-  const u = reagentIds[i];
-  const hiLen = (ctx.state.doHigh[u] || []).length;
-  const loLen = (ctx.state.doLow[u] || []).length;
-  if (hiLen === 0 && !ctx.state.probedHigh[u]) {
-    ctx.state.probedHigh[u] = true;
-    actions.push(ctx.act('run_probe', { target: u, amount: 2.0 }));
-    budget -= 5;
-    used++;
-  } else if (loLen === 0 && !ctx.state.probedLow[u] && budget >= 5 && used < 3) {
-    ctx.state.probedLow[u] = true;
-    actions.push(ctx.act('run_probe', { target: u, amount: -2.0 }));
-    budget -= 5;
-    used++;
   }
 }
 

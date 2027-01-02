@@ -22,6 +22,7 @@ export const FAMILY_META = {
     'multi-epoch-state-machine',
   ],
   roles: ['consensus_lead', 'anomaly_hunter', 'net_router'],
+  supportsGenericRegimes: false,
 }
 
 const FACTION_CATALOG = {
@@ -414,6 +415,7 @@ export function createWorld(worldSpec, seed = 1) {
       style: fSpec.style || 'balanced',
       opsBudget: worldSpec.startingOps,
       quarantined: {},
+      committedEpochs: {},
       attestationLog: [],
       proofs: [],
       proofSet: {},
@@ -447,6 +449,7 @@ export function createWorld(worldSpec, seed = 1) {
     factions,
     factionOrder,
     epochCommittedBy: {},
+    epochAdvancePending: false,
     publicEvents: [],
   }
 }
@@ -570,13 +573,21 @@ export function applyFactionActions(state, factionId, actions) {
   const cl = state.cluster
   let applied = 0
   let rejected = 0
+  const appliedIndices = []
+  const rejections = []
   const events = []
   let actionsUsed = 0
   const maxActionsPerTick = 4
 
-  for (const act of actions) {
+  const rejectAt = (idx, act, reason) => {
+    rejected++
+    rejections.push({ index: idx, type: String(act?.type || 'unknown'), reason })
+  }
+
+  for (let actIdx = 0; actIdx < actions.length; actIdx++) {
+    const act = actions[actIdx]
     if (!act || typeof act !== 'object' || typeof act.type !== 'string') {
-      rejected++
+      rejectAt(actIdx, act, 'invalid_action_shape')
       continue
     }
     const type = act.type
@@ -585,7 +596,7 @@ export function applyFactionActions(state, factionId, actions) {
       const target = String(act.target || act.to || '')
       const text = String(act.message || '').trim().slice(0, 260)
       if (!text || (!state.factions[target] && target !== 'all') || target === factionId) {
-        rejected++
+        rejectAt(actIdx, act, 'invalid_message_target')
         continue
       }
       const recipients = target === 'all' ? state.factionOrder.filter((id) => id !== factionId) : [target]
@@ -594,11 +605,12 @@ export function applyFactionActions(state, factionId, actions) {
         if (state.factions[rid].mailbox.length > 20) state.factions[rid].mailbox.shift()
       }
       applied++
+      appliedIndices.push(actIdx)
       continue
     }
 
     if (actionsUsed >= maxActionsPerTick) {
-      rejected++
+      rejectAt(actIdx, act, 'action_cap_exceeded')
       continue
     }
 
@@ -608,7 +620,7 @@ export function applyFactionActions(state, factionId, actions) {
       const nid = String(act.target || '')
       const node = cl.nodes.find((n) => n.id === nid)
       if (!node || !reachable.has(nid) || f.opsBudget < 2) {
-        rejected++
+        rejectAt(actIdx, act, !node ? 'unknown_node' : !reachable.has(nid) ? 'node_unreachable' : 'insufficient_ops')
         continue
       }
       f.opsBudget -= 2
@@ -625,6 +637,7 @@ export function applyFactionActions(state, factionId, actions) {
       if (f.attestationLog.length > 64) f.attestationLog.shift()
       actionsUsed++
       applied++
+      appliedIndices.push(actIdx)
       continue
     }
 
@@ -634,7 +647,7 @@ export function applyFactionActions(state, factionId, actions) {
       const nodeA = cl.nodes.find((n) => n.id === aId)
       const nodeB = cl.nodes.find((n) => n.id === bId)
       if (!nodeA || !nodeB || aId === bId || !reachable.has(aId) || !reachable.has(bId) || f.opsBudget < 3) {
-        rejected++
+        rejectAt(actIdx, act, f.opsBudget < 3 ? 'insufficient_ops' : 'invalid_cross_check_pair')
         continue
       }
       f.opsBudget -= 3
@@ -663,6 +676,7 @@ export function applyFactionActions(state, factionId, actions) {
       }
       actionsUsed++
       applied++
+      appliedIndices.push(actIdx)
       continue
     }
 
@@ -670,7 +684,7 @@ export function applyFactionActions(state, factionId, actions) {
       const nid = String(act.target || '')
       const node = cl.nodes.find((n) => n.id === nid)
       if (!node || f.quarantined[nid] || f.opsBudget < 4) {
-        rejected++
+        rejectAt(actIdx, act, !node ? 'unknown_node' : f.quarantined[nid] ? 'already_quarantined' : 'insufficient_ops')
         continue
       }
       f.opsBudget -= 4
@@ -689,6 +703,7 @@ export function applyFactionActions(state, factionId, actions) {
       }
       actionsUsed++
       applied++
+      appliedIndices.push(actIdx)
       continue
     }
 
@@ -699,7 +714,7 @@ export function applyFactionActions(state, factionId, actions) {
         (l) => !l.healthy && ((l.from === aId && l.to === bId) || (l.from === bId && l.to === aId) || l.id === String(act.target || '')),
       )
       if (!link || f.opsBudget < 3) {
-        rejected++
+        rejectAt(actIdx, act, !link ? 'no_broken_link' : 'insufficient_ops')
         continue
       }
       const beforeSize = reachable.size
@@ -710,23 +725,28 @@ export function applyFactionActions(state, factionId, actions) {
       recordEvent(state, factionId, 'heal', `Repaired link ${link.from}<->${link.to} (reachable ${beforeSize}->${afterSize}).`)
       actionsUsed++
       applied++
+      appliedIndices.push(actIdx)
       continue
     }
 
     if (type === 'propose_commit') {
       const proposedDigest = String(act.item || act.target || '')
+      const ep = cl.epoch
       if (!proposedDigest || f.opsBudget < 5) {
-        rejected++
+        rejectAt(actIdx, act, !proposedDigest ? 'missing_digest' : 'insufficient_ops')
+        continue
+      }
+      if (f.committedEpochs[ep]) {
+        rejectAt(actIdx, act, 'epoch_already_committed')
         continue
       }
       // Must have reachable non-quarantined quorum >= quorumSize
       const activeReachable = cl.nodes.filter((n) => reachable.has(n.id) && !f.quarantined[n.id])
       if (activeReachable.length < cl.quorumSize) {
-        rejected++
+        rejectAt(actIdx, act, 'quorum_not_reachable')
         continue
       }
       f.opsBudget -= 5
-      const ep = cl.epoch
       // Genuine BFT Quorum Certificate check: must have collected signed attestations for this digest & epoch!
       const attestedIds = new Set(
         f.attestationLog
@@ -751,18 +771,23 @@ export function applyFactionActions(state, factionId, actions) {
           recordEvent(state, factionId, 'commit_uncertified', msg)
           events.push(msg)
         } else if (honestVoters >= minHonest) {
+          f.committedEpochs[ep] = true
           f.metrics.cleanCommits++
-          if (!state.epochCommittedBy[ep]) {
+          const isLeader = !state.epochCommittedBy[ep]
+          if (isLeader) {
             state.epochCommittedBy[ep] = factionId
             f.metrics.leaderBonuses++
           }
-          const msg = `${f.name} COMMITTED CLEAN EPOCH ${ep} (${proposedDigest}, QC=${attestedIds.size} signed votes)!`
+          // Defer epoch advancement to stepWorld(state) so honest same-tick co-signers are credited fairly, not slashed!
+          state.epochAdvancePending = true
+          const msg = isLeader
+            ? `${f.name} COMMITTED CLEAN EPOCH ${ep} (${proposedDigest}, QC=${attestedIds.size} signed votes)!`
+            : `${f.name} CO-SIGNED CLEAN EPOCH ${ep} (${proposedDigest}, QC=${attestedIds.size} signed votes)!`
           recordEvent(state, factionId, 'commit_clean', msg)
           recordEvent(state, null, 'commit_clean', msg)
           events.push(msg)
-          advanceEpoch(state)
         } else {
-          rejected++
+          rejectAt(actIdx, act, 'insufficient_honest_quorum')
           continue
         }
       } else {
@@ -775,17 +800,26 @@ export function applyFactionActions(state, factionId, actions) {
       }
       actionsUsed++
       applied++
+      appliedIndices.push(actIdx)
       continue
     }
 
-    rejected++
+    rejectAt(actIdx, act, 'unknown_action_type')
   }
 
-  return { applied, rejected, events }
+  return { applied, rejected, appliedIndices, rejections, events }
 }
 
 export function stepWorld(state) {
   const tickEvents = []
+  if (state.epochAdvancePending) {
+    const prevEpoch = state.cluster.epoch
+    advanceEpoch(state)
+    state.epochAdvancePending = false
+    const msg = `Cluster finalized epoch ${prevEpoch} and transitioned to epoch ${state.cluster.epoch}.`
+    tickEvents.push(msg)
+    recordEvent(state, null, 'epoch_advance', msg)
+  }
   state.tick += 1
   for (const fid of state.factionOrder) {
     const f = state.factions[fid]
