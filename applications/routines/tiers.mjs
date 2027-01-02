@@ -5,7 +5,7 @@
 // Opt-out: set NATLANG_GAME_BACKEND=local (or pass an explicit non-tinker profile) to use a local GGUF profile.
 import { existsSync } from 'node:fs'
 import { createNatlangRuntime, chatCompletionModelTurn, codexCliTransport, natlangRuntime } from '@natlang/node'
-import { tinkerFastTier, tinkerArchitectTier, probeTinkerHealth } from './tinker.mjs'
+import { tinkerFastTier, tinkerArchitectTier, probeTinkerHealth, withRequestTimeout } from './tinker.mjs'
 
 export { tinkerFastTier, tinkerArchitectTier, probeTinkerHealth }
 
@@ -56,12 +56,21 @@ export async function frontierTier({ model, effort = 'low', transport, ...tinker
  * A finite choice: a scored tier returns the whole distribution, an unscored one generates the value.
  * `fn` is a decision function, usually narrowed with fn.among(options).
  */
-export async function decided(tier, fn, args) {
+export async function decided(tier, fn, args, { timeoutMs } = {}) {
   const token = tier?.telemetry?.begin('decide')
+  const effectiveTimeout = timeoutMs ?? tier?.requestTimeoutMs
+  const runGuarded = (work) =>
+    Number.isFinite(Number(effectiveTimeout)) && Number(effectiveTimeout) > 0
+      ? withRequestTimeout(() => work(), {
+          timeoutMs: effectiveTimeout,
+          label: `Tier decision (${tier?.name || 'model'})`,
+          endpoint: tier?.endpoint || '',
+        })
+      : work()
   try {
     if (tier.scored) {
       try {
-        const d = await tier.runtime.run(() => tier.runtime.decide(fn, ...args))
+        const d = await runGuarded(() => tier.runtime.run(() => tier.runtime.decide(fn, ...args)))
         tier?.telemetry?.end(token, {
           ok: true,
           kind: 'decision',
@@ -74,11 +83,16 @@ export async function decided(tier, fn, args) {
         tier.scored = false
       }
     }
-    const value = await tier.runtime.run(() => fn(...args))
+    const value = await runGuarded(() => tier.runtime.run(() => fn(...args)))
     tier?.telemetry?.end(token, { ok: true, kind: 'decision', detail: { value, scored: false } })
     return { value, probabilities: null }
   } catch (error) {
-    tier?.telemetry?.end(token, { ok: false, kind: 'decision', error: error?.message || String(error) })
+    tier?.telemetry?.end(token, {
+      ok: false,
+      kind: 'decision',
+      timedOut: error?.code === 'TINKER_TIMEOUT',
+      error: error?.message || String(error),
+    })
     throw error
   }
 }

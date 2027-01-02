@@ -24,16 +24,17 @@
           <span id="turnText">Round 1 · Seraphina's Turn</span>
         </div>
 
-        <button class="btn btn-gold" id="btnStep" title="Execute the next unit's Gambit turn">▶ Step Turn</button>
-        <button class="btn" id="btnRound" title="Execute one full combat round">⏭ Full Round</button>
-        <button class="btn btn-emerald" id="btnAuto" title="Toggle autonomous Gambit battle">⚡ Auto-Run</button>
+        <button class="btn btn-gold" id="btnShowcase" title="1-click showcase: spark live Gambit rewrite &amp; launch Auto-Dungeon combat">▶ Watch Auto-Dungeon Showcase</button>
+        <button class="btn btn-gold" id="btnStep" title="Execute the next unit's Gambit turn (Space)">▶ Step Turn</button>
+        <button class="btn" id="btnRound" title="Execute one full combat round (R)">⏭ Full Round</button>
+        <button class="btn btn-emerald" id="btnAuto" title="Toggle autonomous Gambit battle (A)">⚡ Auto-Run</button>
         <select class="select-compact" id="speedSelect" title="Auto-Run speed">
           <option value="1100">0.7×</option>
           <option value="750" selected>1×</option>
           <option value="400">2×</option>
           <option value="220">3×</option>
         </select>
-        <button class="btn" id="btnOverride" title="Manually command the active hero on the grid">✋ Manual</button>
+        <button class="btn" id="btnOverride" title="Manually command the active hero on the grid (M)">✋ Manual</button>
         <button class="btn btn-gold hidden" id="btnCrossroads" title="Open Branching Chamber & Generative Relic Forge">🗺 Crossroads &amp; Forge</button>
         <button class="btn btn-descend hidden" id="btnNextFloor">⬇ Descend Floor</button>
         <button class="btn btn-ghost" id="btnNew" title="Start a fresh dungeon run">↻ New Run</button>
@@ -119,11 +120,11 @@
             <button class="btn btn-gold" id="btnForgeOrder">⚒ Forge Gambit</button>
           </div>
           <div class="preset-chips" id="presetChips">
-            <button class="chip" data-hero="seraphina" data-order="Seraphina: always shield bash enemies into lava or pillars when adjacent, and taunt whenever Orin is below 55% HP">🔥 Lava Bash &amp; Protect Orin</button>
-            <button class="chip" data-hero="bram" data-order="Bram: prioritize healing any ally below 50% HP with healing_elixir before throwing acid_flask">🧪 Strict Triage Healer</button>
-            <button class="chip" data-hero="orin" data-order="Orin: freeze clustered enemies with frost_nova to cancel telegraphs, then shatter frozen foes with arcane_bolt">❄ Freeze &amp; Shatter</button>
-            <button class="chip" data-hero="kira" data-order="Kira: prioritize volley on acid-shredded enemies and grab nearby treasure chests for relics">🏹 Acid Volley &amp; Relics</button>
-            <button class="chip" data-hero="party" data-order="Exploit Alchemical Keg domino blasts, Arcane Prism 90-degree beam deflections around pillars, and coordinate 2-Ply Setup to Finisher combos via ctx.party.declareSetup and ctx.party.setups()">💥 Keg Dominoes &amp; 2-Ply Combos</button>
+            <button class="chip" data-hero="seraphina" data-order="Seraphina: always shield bash adjacent enemies into lava or stone pillars, and taunt whenever Orin drops below half health">🔥 Lava Bash &amp; Protect Orin</button>
+            <button class="chip" data-hero="bram" data-order="Bram: heal any wounded ally below half health first before throwing corrosive acid flasks at enemies">🧪 Strict Triage Healer</button>
+            <button class="chip" data-hero="orin" data-order="Orin: freeze clustered enemies to cancel their telegraphed attacks, then shatter frozen targets with arcane bolts">❄ Freeze &amp; Shatter</button>
+            <button class="chip" data-hero="kira" data-order="Kira: focus arrow volleys on acid-weakened enemies and loot nearby treasure chests for relics">🏹 Acid Volley &amp; Relics</button>
+            <button class="chip" data-hero="party" data-order="Whole party: detonate explosive kegs in domino chains, bounce beams off arcane prisms around pillars, and follow up teammates' combo setups">💥 Keg Dominoes &amp; 2-Ply Combos</button>
           </div>
           <div class="order-feedback hidden" id="orderFeedback"></div>
         </div>
@@ -182,6 +183,28 @@
             </div>
           </div>
 
+          <!-- Floor Tactics Playbook (Party Lessons vs DM Counter-Adaptations) -->
+          <div class="card playbook-card" id="playbookCard">
+            <div class="card-title">
+              <span>📖 Floor Tactics Playbook (Party vs DM)</span>
+              <span class="version-tag" id="playbookMeta">0 lessons</span>
+            </div>
+            <div class="playbook-split" id="playbookSplit">
+              <div class="playbook-col party-col">
+                <div class="playbook-col-head">⚔ Party Lessons</div>
+                <div id="playbookPartyList" class="playbook-list">
+                  <div class="muted">Verified hero tactics &amp; combo lessons appear here across floors.</div>
+                </div>
+              </div>
+              <div class="playbook-col dm-col">
+                <div class="playbook-col-head">👁 DM Counter-Adaptations</div>
+                <div id="playbookDmList" class="playbook-list">
+                  <div class="muted">Dungeon Master counter-doctrines appear here as it adapts.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- Live Tinker Decision Probability Card -->
           <div class="card decision-card" id="decisionCard">
             <div class="card-title">🧠 Live Tinker Tactical Cortex (`ctx.decide`)</div>
@@ -194,13 +217,16 @@
             <div class="rehearsal-badges" id="rehearsalBadges"></div>
           </div>
 
-          <!-- Live TypeScript Gambit Editor -->
+          <!-- Live TypeScript Gambit Editor (Syntax-Highlighted) -->
           <div class="card code-card">
             <div class="card-title">
               <span>📜 TypeScript Gambit (`decideTurn(ctx)`)</span>
               <span class="version-tag" id="codeVersionTag">v1</span>
             </div>
-            <textarea id="codeEditor" spellcheck="false"></textarea>
+            <div class="code-editor-shell">
+              <pre id="codeHighlight" class="code-highlight" aria-hidden="true"></pre>
+              <textarea id="codeEditor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+            </div>
             <div class="code-errors hidden" id="codeErrors"></div>
           </div>
 

@@ -6,14 +6,38 @@ export class AmbientSoundscape {
   constructor() {
     this.ctx = null
     this.master = null
-    this.enabled = false
+    let saved = null
+    try {
+      saved = localStorage.getItem('eden_audio_enabled')
+    } catch {
+      // ignore storage errors
+    }
+    this.enabled = saved === null ? true : saved !== '0'
+    this.unlocked = false
     this.chimeTimer = null
+  }
+
+  unlockOnGesture() {
+    if (!this.enabled || this.unlocked) return
+    this.unlocked = true
+    this.enable()
   }
 
   toggle() {
     if (this.enabled) {
       this.disable()
+      try {
+        localStorage.setItem('eden_audio_enabled', '0')
+      } catch {
+        // ignore
+      }
       return false
+    }
+    this.unlocked = true
+    try {
+      localStorage.setItem('eden_audio_enabled', '1')
+    } catch {
+      // ignore
     }
     this.enable()
     return true
@@ -149,6 +173,9 @@ export class PlanetRenderer {
     this.floatingGlyphs = []
     this.seenEffectIds = new Set()
     this.smoothPos = new Map()
+    this.shakeTime = 0
+    this.shakeIntensity = 0
+    this.lightningFlash = 0
     this.layout = { ox: 0, oy: 0, cell: 32, w: 0, h: 0 }
     this.dpr = Math.min(2, window.devicePixelRatio || 1)
     this.raf = null
@@ -268,6 +295,11 @@ export class PlanetRenderer {
       born: performance.now(),
       duration: type === 'lightning' ? 1100 : 2100,
     })
+    if (type === 'lightning' || type === 'eruption' || type === 'volcano') {
+      this.shakeTime = 0.45
+      this.shakeIntensity = type === 'eruption' ? 8.5 : 7.0
+      this.lightningFlash = type === 'lightning' ? 0.95 : 0.65
+    }
   }
 
   refreshLayout() {
@@ -298,6 +330,12 @@ export class PlanetRenderer {
     const { ox, oy, cell, w, h } = this.layout
     ctx.save()
     ctx.scale(this.dpr, this.dpr)
+    if (this.shakeTime > 0) {
+      this.shakeTime = Math.max(0, this.shakeTime - 0.016)
+      const damp = this.shakeTime / 0.45
+      const mag = this.shakeIntensity * damp * damp
+      ctx.translate((Math.random() - 0.5) * mag * 2, (Math.random() - 0.5) * mag * 2)
+    }
 
     // 1. Full-bleed painterly deep ocean backdrop
     const bgGrad = ctx.createRadialGradient(w * 0.42, h * 0.45, 40, w * 0.5, h * 0.5, Math.max(w, h) * 0.85)
@@ -1325,6 +1363,17 @@ export class PlanetRenderer {
       ctx.strokeStyle = toolColors[this.activeTool] || '#f5c249'
       ctx.lineWidth = 2
       ctx.strokeRect(px + 1, py + 1, cell - 2, cell - 2)
+    }
+
+    // 13. Skyfire / Volcano Screen-Wide Lightning Flash Overlay
+    if (this.lightningFlash > 0.01) {
+      this.lightningFlash = Math.max(0, this.lightningFlash - 0.045)
+      const fg = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.72)
+      fg.addColorStop(0, `rgba(254, 249, 195, ${this.lightningFlash * 0.52})`)
+      fg.addColorStop(0.5, `rgba(251, 146, 60, ${this.lightningFlash * 0.24})`)
+      fg.addColorStop(1, `rgba(251, 113, 133, ${this.lightningFlash * 0.14})`)
+      ctx.fillStyle = fg
+      ctx.fillRect(0, 0, w, h)
     }
 
     ctx.restore()

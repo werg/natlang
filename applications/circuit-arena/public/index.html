@@ -82,7 +82,7 @@
           <button id="btn-restart" class="ctrl-btn" title="Restart Match">Reset</button>
           <button id="btn-overlay" class="ctrl-btn active" title="Toggle Tactical Geometry Overlay (T): Lead Reticles, Raycasts &amp; Dodge Vectors">HUD (T)</button>
           <button id="btn-heatmap" class="ctrl-btn" title="Toggle Live Tactical Kill Heatmap (H)">Heatmap (H)</button>
-          <button id="btn-audio" class="ctrl-btn" title="Toggle Procedural Web Audio">SFX: Off</button>
+          <button id="btn-audio" class="ctrl-btn active" title="Toggle Procedural Web Audio">SFX: On</button>
         </div>
       </div>
     </header>
@@ -143,10 +143,10 @@
           <button id="coach-submit" type="submit" class="coach-btn">Forge &amp; Hot-Swap</button>
         </form>
         <div class="quick-chips">
-          <button class="chip" data-order="Oracle snipe enemies hiding behind cover with ctx.geom.bankShot() ricochets (+25% dmg) and deploy Auto-Turret">✨ Oracle Bank-Shot Sniper</button>
-          <button class="chip" data-order="Viper blink to ctx.squad.crossfireAngle(target.id).flankPoint to open >75° Crossfire Breaks that pierce Bastion's shield">⚡ Viper Crossfire Pinch</button>
-          <button class="chip" data-order="Aegis read ctx.intel.enemyPattern() to counter rushers with Shield Wall and bounce sniper shots with Phase Reflector">🧠 Aegis Counter-Intel</button>
-          <button class="chip" data-order="Focus fire ctx.squad.focusTarget() together, stay inside the Overtime Storm, and dominate the center">🎯 Squad Focus Fire</button>
+          <button class="chip" data-order="Oracle, bounce ricochet shots off pillars to snipe rivals hiding behind cover and drop an Auto-Turret">✨ Oracle Bank-Shot Sniper</button>
+          <button class="chip" data-order="Viper, blink wide to pinch Bastion from a flanking crossfire angle and crack their shield">⚡ Viper Crossfire Pinch</button>
+          <button class="chip" data-order="Aegis, read rival rushers early, lock down the center with Shield Wall, and reflect sniper fire">🧠 Aegis Counter-Intel</button>
+          <button class="chip" data-order="Everyone focus fire the weakest rival together, stay inside the safe storm ring, and dominate the center relay">🎯 Squad Focus Fire</button>
         </div>
         <div class="hotkey-bar" aria-label="Keyboard Shortcuts">
           <span><kbd>Space</kbd> Pause</span>
@@ -204,6 +204,11 @@
     </div>
 
     <div id="coding-loops-grid" class="coding-loops-grid"></div>
+
+    <div class="coding-stream-label">CROSS-ROUND TACTICAL PLAYBOOK</div>
+    <div id="coding-playbook" class="playbook-box">
+      <div class="evo-placeholder">Verified lessons from combat swaps, bank-shots, and round finishes accumulate here across rounds.</div>
+    </div>
 
     <div class="coding-stream-label">SYNTHESIS &amp; SPARRING VERDICT STREAM</div>
     <div id="coding-stream-list" class="coding-stream-list">
@@ -339,6 +344,8 @@
       </div>
 
       <div id="modal-telemetry" class="telemetry-grid"></div>
+
+      <div id="modal-playbook" class="modal-playbook"></div>
 
       <div class="evo-split">
         <div class="evo-pane blue">

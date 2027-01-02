@@ -64,16 +64,40 @@ const store = {
   set: (k, v) => localStorage.setItem('emberdeep:' + k, JSON.stringify(v)),
 }
 
-async function api(path, body) {
-  const r = await fetch(path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {})
-  return r.json()
+let lastApiToastAt = 0
+async function api(path, body, { silent = false } = {}) {
+  let r
+  try {
+    r = await fetch(path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {})
+  } catch (err) {
+    if (!silent && Date.now() - lastApiToastAt > 4000) {
+      lastApiToastAt = Date.now()
+      toast('Connection to Emberdeep hiccuped. Retrying…', 'danger', 'feedback')
+    }
+    throw err
+  }
+  let data = null
+  try {
+    data = await r.json()
+  } catch {
+    data = null
+  }
+  if (!r.ok) {
+    const msg = data?.error || data?.problems?.[0] || `Request failed (${r.status})`
+    if (!silent && Date.now() - lastApiToastAt > 1500) {
+      lastApiToastAt = Date.now()
+      toast(esc(msg), 'danger', 'feedback')
+    }
+    throw new Error(msg)
+  }
+  return data
 }
-const clock = (body) => api('/api/clock', body).then((c) => state && Object.assign(state, c, { _clock: true }) && renderTime(state))
+const clock = (body) => api('/api/clock', body).then((c) => state && Object.assign(state, c, { _clock: true }) && renderTime(state)).catch(() => {})
 
 // --- polling and the frame loop -------------------------------------------------------------------------
 async function poll() {
   try {
-    const s = await api('/api/state?v=' + version)
+    const s = await api('/api/state?v=' + version, undefined, { silent: true })
     if (s.map) ((version = s.version), (map = s.map))
     const mapArrived = !!s.map
     const fresh = !state || state.seed !== s.seed
@@ -1004,6 +1028,12 @@ $('speak-to').addEventListener('click', (e) => {
   rotateHint()
   $('words').focus()
 })
+$('speak-quick')?.addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-quick]')
+  if (!chip) return
+  $('words').value = chip.dataset.quick
+  $('speak').requestSubmit()
+})
 $('speak-btn').onclick = () => ($('speak').classList.contains('hidden') ? openSpeak(selected) : closeSpeak())
 function reply(html, busy = false) {
   const r = $('speak-reply')
@@ -1490,6 +1520,7 @@ function renderObservatoryStrip(s) {
   const locks = s.locks ?? []
   const board = s.board ?? []
   const lineages = s.lineages ?? []
+  const knowledge = s.knowledge ?? { count: 0, entries: [] }
   const now = performance.now()
 
   const bnHtml = bn
@@ -1564,11 +1595,29 @@ function renderObservatoryStrip(s) {
         .join('')}</div>`
     : `<div class="obs-empty">Autonomous live-coding triggers stand watch (collisions, starvation, hazards, idle, wounds).</div>`
 
+  const playbookHtml = knowledge.entries?.length
+    ? `<div class="playbook-list">${knowledge.entries
+        .slice(0, 6)
+        .map(
+          (k) => `<div class="pb-row ${k.outcome === 'rejected' ? 'pitfall' : 'verified'}">
+            <div class="pb-head">
+              <span class="pb-cat">${esc(k.category)}</span>
+              <span class="pb-who">${esc((k.authors || []).slice(0, 2).join(', ') || 'Hold')}</span>
+              ${k.observations > 1 ? `<span class="pb-cnt">×${k.observations}</span>` : ''}
+            </div>
+            <div class="pb-rule">${esc(k.rule)}</div>
+            ${k.evidence ? `<div class="pb-ev">${esc(k.evidence)}</div>` : ''}
+          </div>`,
+        )
+        .join('')}</div>`
+    : `<div class="obs-empty">Dawn debriefs, raids, and verified rehearsals build the Hold Playbook.</div>`
+
   const html = `<div class="obs-head">
       <div class="obs-title">${ICON.gear} <span>Logistics &amp; Live Coding</span></div>
       <button type="button" class="x" id="close-observatory" title="Hide (C)">${ICON.close}</button>
     </div>
     <div class="obs-sec"><div class="obs-lbl">Hold Wealth &amp; Bottleneck Telemetry</div>${renderSparkline(s)}</div>
+    <div class="obs-sec"><div class="obs-lbl">Hold Playbook <span>${knowledge.count || 0}</span></div>${playbookHtml}</div>
     <div class="obs-sec"><div class="obs-lbl">Supply-Chain Bottleneck</div>${bnHtml}</div>
     <div class="obs-sec"><div class="obs-lbl">Guild Code Lineages <span>${lineages.length}</span></div>${lineageHtml}</div>
     <div class="obs-sec"><div class="obs-lbl">Active Mutex Locks <span>${locks.length}</span></div>${locksHtml}</div>

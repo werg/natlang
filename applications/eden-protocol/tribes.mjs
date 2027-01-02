@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs'
 import { loadVirtualNatlang } from '@natlang/node'
 import { semanticRepair } from '@natlang/node/std'
 import { run } from '../routines/sandbox.mjs'
-import { createCodebaseStore, verifyBehavior, diffLines, createTelemetryBus, createLiveCodingLoop } from '../routines/harness.mjs'
+import { createCodebaseStore, verifyBehavior, diffLines, createTelemetryBus, createLiveCodingLoop, createKnowledgeLedger } from '../routines/harness.mjs'
 import { createScheduler, URGENT, NEAR, STORY, IDLE } from '../routines/scheduler.mjs'
 import { tinkerFastTier, tinkerArchitectTier, decided, probeTinkerHealth } from '../routines/tiers.mjs'
 import {
@@ -16,6 +16,8 @@ import {
   TECH_TREE,
   GENOME_BUDGET,
   LAW_SPECS,
+  ASCENSION_SCENARIOS,
+  evaluateAscensionScenario,
   createPlanet,
   stepBiosphere,
   applyMiracle,
@@ -63,7 +65,7 @@ export function composeTribeRoutine(body) {
   return `const __explicit: any = await (async () => {\n${body}\n})();\nconst __queued = ctx.orders();\nreturn __queued.length ? __queued : (Array.isArray(__explicit) ? __explicit : __explicit ? [__explicit] : []);`
 }
 
-// Installed inside QuickJS guest — MUST remain 100% self-contained with zero outer closures!
+// Installed inside Native V8 guest — MUST remain 100% self-contained with zero outer closures!
 export function installTribeHelpers(ctx) {
   const width = ctx.width || 28
   const height = ctx.height || 18
@@ -1151,12 +1153,14 @@ function fallbackMyth(tribe, eventKind, detail, epoch) {
   }
 }
 
-export function createEdenSession({ seed = 2026 } = {}) {
-  let planet = createPlanet({ seed })
+export function createEdenSession({ seed = 2026, scenarioId = 'age_of_wonders' } = {}) {
+  let planet = createPlanet({ seed, scenarioId })
   const telemetry = createTelemetryBus(80)
+  const knowledgeLedger = createKnowledgeLedger({ maxEntries: 32 })
   const stores = {}
   const codingLoops = {}
   const codingStream = []
+  const codingSubscribers = new Set()
   let codingSeq = 0
   const pendingCodingByTribe = new Map()
 
@@ -1172,7 +1176,19 @@ export function createEdenSession({ seed = 2026 } = {}) {
     }
     codingStream.unshift(entry)
     if (codingStream.length > 48) codingStream.length = 48
+    for (const sub of [...codingSubscribers]) {
+      try {
+        sub({ ...entry, knowledge: knowledgeLedger.snapshot(16) })
+      } catch {
+        // ignore broken SSE subscriber
+      }
+    }
     return entry
+  }
+
+  function subscribeCodingStream(listener) {
+    codingSubscribers.add(listener)
+    return () => codingSubscribers.delete(listener)
   }
 
   const initStores = () => {
@@ -1593,6 +1609,16 @@ export function createEdenSession({ seed = 2026 } = {}) {
       title: `${tribe.name}: ${mythObj.title}`,
       text: mythObj.myth,
     })
+    knowledgeLedger.record({
+      key: `myth:${tribeId}:${mythObj.title}`,
+      category: 'myth',
+      rule: `${mythObj.title}: ${mythObj.myth}`,
+      evidence: `${tribe.name} · Epoch ${planet.epoch} (${eventKind})`,
+      scoreDelta: 2,
+      author: tribeId,
+      outcome: 'verified',
+      tags: ['myth', eventKind],
+    })
     return mythObj
   }
 
@@ -1603,6 +1629,8 @@ export function createEdenSession({ seed = 2026 } = {}) {
         store: stores[id],
         cooldownMs: isModelDisabled() ? 150 : 4500,
         telemetryBus: telemetry,
+        knowledgeLedger,
+        contract: TRIBE_CONTRACT,
         async synthesize({ agentId, reason, currentCode, context }) {
           pushCodingEvent({
             tribeId: agentId,
@@ -1832,7 +1860,7 @@ export function createEdenSession({ seed = 2026 } = {}) {
     stepInFlight = true
     try {
       stepBiosphere(planet)
-      // Run all 4 tribe routines concurrently inside isolated QuickJS sandboxes
+      // Run all 4 tribe routines concurrently inside isolated Native V8 sandboxes
       await Promise.all(TRIBE_IDS.map((id) => runTribeRoutine(id)))
       const triggers = drainTriggers(planet)
       if (triggers.length) {
@@ -1975,6 +2003,7 @@ export function createEdenSession({ seed = 2026 } = {}) {
       epoch: planet.epoch,
       loops,
       stream: codingStream.slice(0, 32),
+      knowledge: knowledgeLedger.snapshot(16),
     }
   }
 
@@ -2040,19 +2069,75 @@ export function createEdenSession({ seed = 2026 } = {}) {
       telemetry: telemetry.recent(24),
       codingLoops: loopStatuses,
       codingStream: codingStream.slice(0, 24),
+      knowledge: knowledgeLedger.snapshot(16),
+      scenarios: ASCENSION_SCENARIOS,
+      ascension: evaluateAscensionScenario(planet),
       tinker: { ...tinkerStatus },
     }
   }
 
-  function resetPlanet({ seed: nextSeed } = {}) {
+  function setScenario(nextScenarioId, { reset = false } = {}) {
+    const valid = ASCENSION_SCENARIOS.find((s) => s.id === nextScenarioId)
+    if (!valid) return { ok: false, error: `Unknown scenario "${nextScenarioId}".` }
+    if (reset) {
+      return resetPlanet({ seed: planet.seed, scenarioId: valid.id })
+    }
+    planet.scenarioId = valid.id
+    planet.ascension = { scenarioId: valid.id, achieved: false, achievedEpoch: null, dismissed: false, summary: null }
+    const ascension = evaluateAscensionScenario(planet)
+    return { ok: true, scenarioId: valid.id, ascension, state: getPublicState() }
+  }
+
+  function dismissAscension() {
+    if (planet.ascension) planet.ascension.dismissed = true
+    return { ok: true, state: getPublicState() }
+  }
+
+  async function runGenesisShowcase() {
+    paused = false
+    scheduleLoop()
+    const tideCap = planet.settlements.find((s) => s.tribeId === 'tideborn') || { x: 20, y: 5 }
+    const monoX = clamp(tideCap.x - 1, 1, COLS - 2)
+    const monoY = clamp(tideCap.y + 1, 1, ROWS - 2)
+    const monolithRes = await castMiracle({ type: 'monolith', x: monoX, y: monoY })
+    const rainRes = await castMiracle({ type: 'rain', x: tideCap.x, y: tideCap.y })
+    const whisperRes = await whisperInspiration({
+      tribeId: 'tideborn',
+      inspiration:
+        'Master Canoes, awaken the newly dropped Monolith beside our shores, and weave radiant coastal myths for the Archipelago.',
+    })
+    knowledgeLedger.record({
+      key: `genesis:showcase:tideborn:ep${planet.epoch}`,
+      category: 'survival',
+      rule: 'Monolith discoveries combined with Monsoon blooms accelerate Tideborn seafaring, lore, and myth-making.',
+      evidence: `Epoch ${planet.epoch} Live Genesis Showcase`,
+      scoreDelta: 3,
+      author: 'tideborn',
+      outcome: 'verified',
+      tags: ['showcase', 'monolith', 'monsoon'],
+    })
+    if (planet.epoch === 1 && !stepInFlight) {
+      await stepEpoch()
+    }
+    return {
+      ok: true,
+      monolith: monolithRes?.ok ?? true,
+      monsoon: rainRes?.ok ?? true,
+      whisper: whisperRes?.ok ?? true,
+      state: getPublicState(),
+    }
+  }
+
+  function resetPlanet({ seed: nextSeed, scenarioId: nextScenarioId } = {}) {
     const s = nextSeed !== undefined ? Number(nextSeed) : Math.floor(1000 + Math.random() * 89000)
-    planet = createPlanet({ seed: s })
+    const sc = nextScenarioId || planet.scenarioId || 'age_of_wonders'
+    planet = createPlanet({ seed: s, scenarioId: sc })
     initStores()
     initCodingLoops()
     codingStream.length = 0
     telemetry.clear()
-    telemetry.emit('planet-reset', { seed: planet.seed })
-    return { ok: true, seed: planet.seed, state: getPublicState() }
+    telemetry.emit('planet-reset', { seed: planet.seed, scenarioId: sc })
+    return { ok: true, seed: planet.seed, scenarioId: sc, state: getPublicState() }
   }
 
   function setPaused(val) {
@@ -2115,9 +2200,11 @@ export function createEdenSession({ seed = 2026 } = {}) {
 
   return {
     getPlanet: () => planet,
+    knowledgeLedger,
     getPublicState,
     getTribeDetail,
     getCodingStream,
+    subscribeCodingStream,
     triggerLiveCoding,
     waitForCoding,
     stepEpoch,
@@ -2125,6 +2212,9 @@ export function createEdenSession({ seed = 2026 } = {}) {
     whisperInspiration,
     updateTribeCode,
     rollbackTribeCode,
+    setScenario,
+    dismissAscension,
+    runGenesisShowcase,
     resetPlanet,
     setPaused,
     setSpeed,
@@ -2133,7 +2223,10 @@ export function createEdenSession({ seed = 2026 } = {}) {
       scheduleLoop()
     },
     health,
-    close,
+    close: async () => {
+      codingSubscribers.clear()
+      await close()
+    },
     diffLines,
   }
 }

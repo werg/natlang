@@ -119,7 +119,7 @@ test('2. Win conditions: 1,000 Civic Standing and Day 16 Lord Mayor Seal', () =>
   assert.equal(v2.winner, 'velvet')
 })
 
-test('3. All 4 Guild seed doctrines pass TypeScript check + all 5 core urban rehearsals in QuickJS', async () => {
+test('3. All 4 Guild seed doctrines pass TypeScript check + all 5 core urban rehearsals in Native V8', async () => {
   const session = createMetropolisSession({ seed: 4181 })
   try {
     for (const guildId of GUILD_IDS) {
@@ -336,7 +336,7 @@ test('6. Market Microstructure & Limit Order Book: orderBook(), VWAP-6, slope & 
   assert.equal(city.guilds.meridian.inventory.aether, beforeInv + 2)
   assert.equal(city.limitOrders.length, 0)
 
-  // Verify ctx.market.orderBook() & ctx.market.placeLimitOrder() inside the QuickJS sandbox
+  // Verify ctx.market.orderBook() & ctx.market.placeLimitOrder() inside the Native V8 sandbox
   const obs = buildGuildObservation(city, 'meridian', [])
   const script = composeDoctrine(`
     const bk = ctx.market.orderBook('underworks', 'aether');
@@ -353,7 +353,7 @@ test('6. Market Microstructure & Limit Order Book: orderBook(), VWAP-6, slope & 
   assert.equal(out.value[0].side, 'buy')
 })
 
-test('7. Arbitrage Routes, Factory DAG Margins & Council Bill Forecast inside QuickJS + regulatory lobbying swing', async () => {
+test('7. Arbitrage Routes, Factory DAG Margins & Council Bill Forecast inside Native V8 + regulatory lobbying swing', async () => {
   const city = createCity({ seed: 4181 })
   const routes = computeArbitrageRoutes(city, 'meridian')
   assert.ok(routes.length > 20)
@@ -382,7 +382,7 @@ test('7. Arbitrage Routes, Factory DAG Margins & Council Bill Forecast inside Qu
   const forecastAfter = computeCouncilBillForecast(city, 'meridian')
   assert.ok(forecastAfter.yesVotes < forecastBefore.yesVotes, 'Lobbying should reduce YES votes on tariff hike bill')
 
-  // Verify ctx.market.arbitrageRoutes(), ctx.factory.dagMargins(), and ctx.council.billForecast() in QuickJS
+  // Verify ctx.market.arbitrageRoutes(), ctx.factory.dagMargins(), and ctx.council.billForecast() in Native V8
   const obs = buildGuildObservation(city, 'meridian', [])
   const script = composeDoctrine(`
     const arbs = ctx.market.arbitrageRoutes();
@@ -525,7 +525,7 @@ test('9. Exchange Futures Contracts, Credit Margin, Hedged Delivery & Short-Sque
   assert.ok(city.shortSqueezes.length >= 1)
   assert.ok(city.tickerEvents.some((e) => e.kind === 'short_squeeze'))
 
-  // 3. Verify ctx.market.writeFuture() and ctx.market.futures() inside QuickJS sandbox
+  // 3. Verify ctx.market.writeFuture() and ctx.market.futures() inside Native V8 sandbox
   city.guilds.meridian.crowns = 250
   city.guilds.meridian.inventory.clockwork = 3
   const obs = buildGuildObservation(city, 'meridian', [])
@@ -596,7 +596,7 @@ test('10. Sky-Rail Line Disruptions (3x delay), Guild Freight Insurance & Counci
   assert.equal(repairRes.ok, true)
   assert.ok(computeRailStatus(city, 'meridian').every((c) => c.status === 'clear'))
 
-  // Verify ctx.market.railStatus() & ctx.market.insureCorridor() inside QuickJS sandbox
+  // Verify ctx.market.railStatus() & ctx.market.insureCorridor() inside Native V8 sandbox
   disruptRailCorridor(city, 'exchange', 'spire', { cause: 'sabotage', shifts: 4 })
   const obs = buildGuildObservation(city, 'meridian', [])
   const script = composeDoctrine(`
@@ -633,7 +633,7 @@ test('11. Whistleblower & Audit Leaks, Watchman Crackdown, Standing Order Forge 
   assert.equal(weak.ok, true)
   assert.equal(weak.exposed, false)
 
-  // Verify ctx.council.whistleblow() inside QuickJS sandbox
+  // Verify ctx.council.whistleblow() inside Native V8 sandbox
   city.guilds.soot.heat = 48
   const obs = buildGuildObservation(city, 'meridian', [])
   const script = composeDoctrine(`
@@ -726,7 +726,7 @@ test('12. Quant Backtest Simulator (backtestSpread 6-shift replay) & Programmati
   assert.ok(cartelRes.floorPrice >= 4)
   assert.ok(city.tickerEvents.some((e) => e.kind === 'cartel'))
 
-  // 4. Verify ctx.market.backtestSpread() & ctx.council.proposeCartel() inside QuickJS sandbox
+  // 4. Verify ctx.market.backtestSpread() & ctx.council.proposeCartel() inside Native V8 sandbox
   const obs = buildGuildObservation(city, 'meridian', [])
   const script = composeDoctrine(`
     const bt = ctx.market.backtestSpread('clockwork');
@@ -803,7 +803,7 @@ test('13. Hostile Workshop Tender (hostileBid), Emergency Cash Defense & Council
   assert.equal(raidFrozen.blockedByFreeze, true)
   assert.ok(city.workshops.some((w) => w.guildId === 'soot' && w.districtId === 'underworks'))
 
-  // D. Verify ctx.factory.takeoverTargets() & ctx.factory.hostileBid() inside QuickJS sandbox
+  // D. Verify ctx.factory.takeoverTargets() & ctx.factory.hostileBid() inside Native V8 sandbox
   city.council.monopolyFreezeDays = 0
   city.guilds.meridian.crowns = 360
   const obs = buildGuildObservation(city, 'meridian', [])
@@ -904,6 +904,54 @@ test('14. Central Bank Aether-Reserve Rate Shifts (4-day cycle), Margin Leverage
     assert.ok(html.includes('hudBankRate'))
     assert.ok(html.includes('takeoverBanner'))
     assert.ok(html.includes('quantBacktestHeatmap'))
+  } finally {
+    await shutdown()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('15. Start-paused presence + 15s idle auto-pause, Market & Cartel Knowledge Ledger, Showcase CTA, Bottom Preset Chips & TS Highlighting', async () => {
+  const { server, session, shutdown, checkIdlePause, setSeenAtForTest } = createAetherServer({
+    seed: 515,
+    autoTick: false,
+    idlePauseMs: 400,
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const base = `http://127.0.0.1:${port}`
+
+  try {
+    // 1. Starts paused until first player client connects (/api/health must not unpause)
+    assert.equal(session.getPublicState().paused, true)
+    const h = await (await fetch(`${base}/api/health`)).json()
+    assert.equal(h.paused, true)
+
+    // 2. First /api/state connects -> auto-resumes & exposes shared knowledge ledger
+    const st1 = await (await fetch(`${base}/api/state`)).json()
+    assert.equal(st1.paused, false)
+    assert.ok(st1.seenAt > 0)
+    assert.ok(st1.knowledge && Array.isArray(st1.knowledge.entries))
+
+    // 3. Idle beyond idlePauseMs -> auto-pauses cleanly
+    setSeenAtForTest(Date.now() - 1500)
+    assert.equal(checkIdlePause(), true)
+    assert.equal(session.getPublicState().paused, true)
+
+    // 4. 1-click Live Metropolis Showcase unpauses, sparks live coding & populates Market & Cartel Playbook
+    const sc = await fetch(`${base}/api/showcase`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then((r) => r.json())
+    assert.equal(sc.ok, true)
+    assert.equal(sc.state.paused, false)
+    assert.ok(sc.state.knowledge.count >= 2, 'Expected Market & Cartel Playbook to populate on showcase')
+
+    // 5. Frontend assets include bottom quick-order chips, guide modal, TS highlighter, toast & burst fx
+    const [html, appJs, cityJs] = await Promise.all([
+      fetch(`${base}/`).then((r) => r.text()),
+      fetch(`${base}/app.js`).then((r) => r.text()),
+      fetch(`${base}/city.js`).then((r) => r.text()),
+    ])
+    assert.ok(html.includes('bottomPresetChips') && html.includes('btnShowcase') && html.includes('guideModal') && html.includes('knowledgePlaybookList'))
+    assert.ok(appJs.includes('highlightTs') && appJs.includes('showToast') && appJs.includes('renderKnowledgePlaybook'))
+    assert.ok(cityJs.includes('triggerMarketBurst') && cityJs.includes('unlockOnGesture'))
   } finally {
     await shutdown()
     await new Promise((resolve) => server.close(resolve))

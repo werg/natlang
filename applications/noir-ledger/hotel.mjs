@@ -1328,7 +1328,7 @@ export function createHotel({ caseId = 0, seed = null, customSpec = null, premis
     openingDispatch: template.openingDispatch,
     beat: 0,
     maxBeats: MAX_BEATS,
-    paused: false,
+    paused: true,
     speed: 1,
     caseStatus: 'active', // 'active' | 'won' | 'lost'
     secretPassages,

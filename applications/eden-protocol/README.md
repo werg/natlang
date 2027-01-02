@@ -5,7 +5,7 @@ A generative god-game archipelago and autonomous civilization evolution sandbox 
 ## Features
 
 - **Living 28×18 Procedural Archipelago (`planet.mjs`)**: Seven biomes (`deep_ocean`, `shallows`, `sand`, `meadow`, `forest`, `mountain`, `volcano`), animated ocean currents, dynamic flora regrowth, migrating herbivore & predator herds, shifting seasons and moving storm clouds, volcanic eruption cycles, and discoverable **Ancient Monoliths**.
-- **4 Autonomous Tribes with Live TypeScript Codebases (`tribe.d.ts`, `tribes.mjs`)**: **Solari**, **Tideborn**, **Mosskin**, and **Ashwalkers** each execute their own versioned TypeScript civilization routine inside an isolated QuickJS sandbox (`ctx.forage`, `ctx.farm`, `ctx.buildSettlement`, `ctx.craftBoat`, `ctx.explore`, `ctx.tradeWith`, `ctx.raid`, `ctx.buildMonument`, `ctx.invent`, `await ctx.decide(...)`).
+- **4 Autonomous Tribes with Live TypeScript Codebases (`tribe.d.ts`, `tribes.mjs`)**: **Solari**, **Tideborn**, **Mosskin**, and **Ashwalkers** each execute their own versioned TypeScript civilization routine inside an isolated Native V8 sandbox (`ctx.forage`, `ctx.farm`, `ctx.buildSettlement`, `ctx.craftBoat`, `ctx.explore`, `ctx.tradeWith`, `ctx.raid`, `ctx.buildMonument`, `ctx.invent`, `await ctx.decide(...)`).
 - **Tinker API NatLang Mind (`mind/`)**:
   - `mind/instinct.nl` (`readout: instant`) — logprob-scored tribal instinct decisions surfaced in the Culture Lens.
   - `mind/evolve_tribe.nl` (`readout: json` + `semanticRepair` + `verifyBehavior`) — rewrites a tribe's TypeScript codebase when you **Whisper Inspiration**, or when a tribe discovers a Monolith or survives a drought/eruption.

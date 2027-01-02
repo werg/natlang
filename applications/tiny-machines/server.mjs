@@ -118,6 +118,17 @@ export function createAppServer({ harness = defaultHarness } = {}) {
         return sendJson(res, await harness.health())
       }
 
+      if (pathname === '/api/state' && req.method === 'GET') {
+        return sendJson(res, {
+          ok: true,
+          squad: harness.getSquadSnapshot(),
+          liveCoding: harness.getLiveCodingStatus(),
+          knowledge: harness.getKnowledgeSnapshot(16),
+          codingStream: harness.getCodingStream(24),
+          telemetry: harness.telemetry.recent(24),
+        })
+      }
+
       if (pathname === '/api/squad' && req.method === 'GET') {
         return sendJson(res, harness.getSquadSnapshot())
       }
@@ -247,9 +258,27 @@ export function createAppServer({ harness = defaultHarness } = {}) {
           pilots: all,
           squad: harness.getSquadSnapshot(),
           liveCoding: harness.getLiveCodingStatus(),
+          knowledge: harness.getKnowledgeSnapshot(16),
           codingStream: harness.getCodingStream(24),
           telemetry: harness.telemetry.recent(24),
         })
+      }
+
+      const codeMatch = pathname.match(/^\/api\/doctrine\/([^/]+)\/code$/)
+      if (codeMatch && req.method === 'POST') {
+        const pilotId = decodeURIComponent(codeMatch[1])
+        if (pilotIndexOf(pilotId) === -1) throw new BadRequest(`Unknown pilot "${pilotId}"`)
+        const payload = await readJson(req)
+        if (typeof payload?.code !== 'string' || !payload.code.trim()) {
+          throw new BadRequest('Provide non-empty TypeScript doctrine code.')
+        }
+        const result = await harness.applyCode({
+          pilot: pilotId,
+          code: payload.code,
+          note: payload.note,
+          dryRun: Boolean(payload.dryRun),
+        })
+        return sendJson(res, result, result.ok || payload.dryRun ? 200 : 400)
       }
 
       if (pathname.startsWith('/api/doctrine/') && req.method === 'GET') {
@@ -291,7 +320,7 @@ export function createAppServer({ harness = defaultHarness } = {}) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const server = createAppServer()
-  const port = Number(process.env.TINY_PORT || 4175)
+  const port = Number(process.env.PORT || process.env.TINY_PORT || 4175)
   server.listen(port, '127.0.0.1', () => console.log(`Cloudlift: Skyward Rescue ready on http://127.0.0.1:${port}`))
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, async () => {

@@ -1,5 +1,5 @@
 // Comprehensive automated test suite for Noir Ledger: The Clockwork Syndicate.
-// Covers hotel graph, clues, contradiction detection, QuickJS suspect & Ada execution,
+// Covers hotel graph, clues, contradiction detection, Native V8 suspect & Ada execution,
 // verifyBehavior rehearsals, codebase diff/rollback, dynamic scheme adaptation, accusation grading,
 // and full HTTP API endpoints.
 import test from 'node:test'
@@ -152,7 +152,7 @@ test('4. Dynamic artifact relocation & clue burning leave verifiable physical tr
   assert.equal(targetClue.kind, 'burnt_remnant')
 })
 
-test('5. QuickJS execution of all 5 suspects & Inspector Ada across multiple beats including ctx.decide()', async () => {
+test('5. Native V8 execution of all 5 suspects & Inspector Ada across multiple beats including ctx.decide()', async () => {
   const hotel = createHotel({ caseId: 0 })
   const mind = createMind({ forceOffline: true })
   try {
@@ -163,7 +163,7 @@ test('5. QuickJS execution of all 5 suspects & Inspector Ada across multiple bea
     assert.ok(hotel.ada.lastAction)
     assert.equal(hotel.ada.lastError, null)
     for (const s of hotel.suspects) {
-      assert.ok(s.lastAction, `${s.id} should have executed an action in QuickJS`)
+      assert.ok(s.lastAction, `${s.id} should have executed an action in Native V8`)
       assert.ok(s.memories.length >= 2, `${s.id} should have logged private memories`)
     }
     const r2 = await stepHotelBeat(hotel, mind, { allowAdapt: false })
@@ -555,7 +555,7 @@ test('14. Generative Custom Mystery Architect: validation, solvability repair, a
   assert.ok(ROOM_IDS.includes(validated.normalized.hidingRoom))
   assert.ok(validated.normalized.initialClues.some((c) => c.kind === 'cipher_scrap'))
 
-  // Commission end-to-end and verify all 5 generated suspect codebases pass QuickJS rehearsals!
+  // Commission end-to-end and verify all 5 generated suspect codebases pass Native V8 rehearsals!
   const mind = createMind({ forceOffline: true })
   try {
     const commissioned = await commissionCustomCase(
@@ -581,7 +581,7 @@ test('14. Generative Custom Mystery Architect: validation, solvability repair, a
   }
 })
 
-test('15. CSP Temporal Alibi Solver (ctx.csp.checkAlibi): FEASIBLE, IMPOSSIBLE, PASSAGE-REQUIRED, and zero-peeking in QuickJS', async () => {
+test('15. CSP Temporal Alibi Solver (ctx.csp.checkAlibi): FEASIBLE, IMPOSSIBLE, PASSAGE-REQUIRED, and zero-peeking in Native V8', async () => {
   const hotel = createHotel({ caseId: 0 }) // Krell has uninspected clue in Clockwork Vault at beat 0
 
   // Zero-peeking check: before inspecting Clockwork Vault clue, Krell has 0 observed anchors -> any room feasible
@@ -601,7 +601,7 @@ test('15. CSP Temporal Alibi Solver (ctx.csp.checkAlibi): FEASIBLE, IMPOSSIBLE, 
   krell.room = 'Library'
   recordAdaSighting(hotel, krell, 'Spotted Krell by Library shelves at 00:20 AM.')
 
-  // Run ctx.csp.checkAlibi directly INSIDE Ada's QuickJS sandbox!
+  // Run ctx.csp.checkAlibi directly INSIDE Ada's Native V8 sandbox!
   const adaObs = buildAdaObservation(hotel)
   const sandboxCheck = await run(
     `const imp = ctx.csp.checkAlibi('krell', 'Conservatory', 0);
@@ -690,7 +690,7 @@ test('16. Bayesian Suspect Ranking (ctx.csp.rankSuspects) & Cryptanalysis (ctx.c
   assert.equal(out.state.cracked.suspectedPassage, true)
 })
 
-test('17. Suspect Adversarial Deception API (ctx.deception.exposureRisk & fabricateAlibiWindow) in QuickJS', async () => {
+test('17. Suspect Adversarial Deception API (ctx.deception.exposureRisk & fabricateAlibiWindow) in Native V8', async () => {
   const hotel = createHotel({ caseId: 0 })
   const krell = getSuspect(hotel, 'krell')
   krell.room = 'Library'
@@ -698,7 +698,7 @@ test('17. Suspect Adversarial Deception API (ctx.deception.exposureRisk & fabric
   hotel.ada.room = 'Clockwork Vault'
   hotel.beat = 6
 
-  // Run inside Krell's QuickJS sandbox!
+  // Run inside Krell's Native V8 sandbox!
   const obsNormal = buildSuspectObservation(hotel, krell)
   const resNormal = await run(
     `const lobbyRisk = ctx.deception.exposureRisk('Grand Lobby');
@@ -818,7 +818,7 @@ test('19. Covert Listening Bugs: max 2 cap, whisper & secret-passage latch inter
   assert.equal(b1.ok, true)
   assert.equal(b1.activeCount, 1)
 
-  // Ada plants a bug in Library via QuickJS ctx.plantBug()!
+  // Ada plants a bug in Library via Native V8 ctx.plantBug()!
   hotel.ada.room = 'Library'
   const adaObs = buildAdaObservation(hotel)
   const adaOut = await run(
@@ -855,7 +855,7 @@ test('19. Covert Listening Bugs: max 2 cap, whisper & secret-passage latch inter
   assert.ok(hotel.bugIntercepts.some((t) => t.kind === 'passage_latch' && t.suspectId === 'krell'))
   assert.equal(hotel.secretPassages.find((p) => p.id === 'passage-bookcase').discovered, true)
 
-  // 4. Suspect runs ctx.sweepForBugs() in QuickJS -> rips out the Wine Cellar bug, exposing themselves!
+  // 4. Suspect runs ctx.sweepForBugs() in Native V8 -> rips out the Wine Cellar bug, exposing themselves!
   const krellObs = buildSuspectObservation(hotel, krell)
   const sweepOut = await run(
     `return ctx.sweepForBugs('Paranoid microphone sweep');`,
@@ -1088,10 +1088,10 @@ test('23. Iteration 5 Showcase: Ada Quick Directives (6/6 rehearsals), API healt
 
     // 3. Static frontend assets serve cleanly with Iteration 5 syntax highlighting, quick directives & shortcuts
     const assets = [
-      ['/', 'text/html', ['onboardingBanner', 'data-quick-order', 'adaCodeHighlight']],
-      ['/app.js', 'text/javascript', ['highlightTs', 'tok-ctx-csp', 'tok-ctx-deception', 'dispatchAdaDirective', 'switchDrawerTab']],
-      ['/blueprint.js', 'text/javascript', ['glassDrops', 'ADA WATCH', 'BUG LIVE']],
-      ['/style.css', 'text/css', ['.tok-ctx-csp', '.tok-ctx-deception', '.onboarding-banner', '.quick-directive-btn']],
+      ['/', 'text/html', ['onboardingBanner', 'data-quick-order', 'adaCodeHighlight', 'btnMidnightShowcase', 'knowledgePlaybookList']],
+      ['/app.js', 'text/javascript', ['highlightTs', 'tok-ctx-csp', 'tok-ctx-deception', 'dispatchAdaDirective', 'switchDrawerTab', 'renderKnowledgePlaybook', 'EventSource']],
+      ['/blueprint.js', 'text/javascript', ['glassDrops', 'ADA WATCH', 'BUG LIVE', 'triggerClueFlash', 'triggerContradictionSlam']],
+      ['/style.css', 'text/css', ['.tok-ctx-csp', '.tok-ctx-deception', '.onboarding-banner', '.quick-directive-btn', '.knowledge-list']],
     ]
     for (const [assetPath, mimePrefix, needles] of assets) {
       const res = await fetch(base + assetPath)
@@ -1102,6 +1102,61 @@ test('23. Iteration 5 Showcase: Ada Quick Directives (6/6 rehearsals), API healt
         assert.ok(text.includes(needle), `Asset ${assetPath} missing expected Iteration 5 marker "${needle}"`)
       }
     }
+  } finally {
+    await app.close()
+  }
+})
+
+test('23. Start-paused presence + 15s idle auto-pause, shared Knowledge Ledger (zero-spoiler), SSE coding stream & Live Midnight Showcase', async () => {
+  const app = createNoirServer({ caseId: 0, forceOffline: true, autoTick: false, idlePauseMs: 500 })
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
+  const { port } = app.server.address()
+  const base = `http://127.0.0.1:${port}`
+
+  try {
+    // 1. Starts paused before any player client connects (even after /api/health probe)
+    assert.equal(app.getHotel().paused, true, 'Server must start paused until first client connects')
+    const health = await (await fetch(`${base}/api/health`)).json()
+    assert.equal(health.paused, true, '/api/health must not unpause the Storm Clock')
+
+    // 2. First client GET /api/state connects -> auto-resumes & exposes knowledge snapshot
+    const state1 = await (await fetch(`${base}/api/state`)).json()
+    assert.equal(state1.paused, false, 'First /api/state client connection should resume the clock')
+    assert.ok(state1.seenAt > 0)
+    assert.ok(state1.knowledge && Array.isArray(state1.knowledge.entries))
+
+    // 3. Idle beyond idlePauseMs -> auto-pauses cleanly
+    app.setSeenAtForTest(Date.now() - 2000)
+    assert.equal(app.checkIdlePause(), true)
+    assert.equal(app.getHotel().paused, true, 'Idle clock should auto-pause after idlePauseMs')
+
+    // 4. 1-click Live Midnight Showcase unpauses, sparks Ada CSP audit + suspect adaptation & populates Knowledge Ledger
+    const scRes = await fetch(`${base}/api/showcase`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    assert.equal(scRes.status, 200)
+    const sc = await scRes.json()
+    assert.equal(sc.ok, true)
+    assert.equal(sc.adaSwapped, true)
+    assert.equal(sc.suspectSwapped, true)
+    assert.equal(sc.state.paused, false)
+    assert.ok(sc.state.knowledge.count >= 2, 'Shared Knowledge Ledger should record showcase & swap lessons')
+    // Zero-spoiler check on suspect entries while active
+    const redactedEntries = sc.state.knowledge.entries.filter((e) => e.redacted)
+    assert.ok(redactedEntries.length >= 1, 'Suspect ledger entries must be redacted while case is active')
+    for (const e of redactedEntries) {
+      assert.equal(e.author, 'syndicate-signal')
+    }
+
+    // 5. SSE /api/coding-stream?sse=1 streams initial coding + knowledge event
+    const ac = new AbortController()
+    const sseRes = await fetch(`${base}/api/coding-stream?sse=1`, { signal: ac.signal })
+    assert.equal(sseRes.status, 200)
+    assert.ok((sseRes.headers.get('content-type') || '').includes('text/event-stream'))
+    const reader = sseRes.body.getReader()
+    const chunk = await reader.read()
+    const text = new TextDecoder().decode(chunk.value)
+    ac.abort()
+    assert.ok(text.includes('event: coding'), 'SSE stream must emit coding event')
+    assert.ok(text.includes('"knowledge"'), 'SSE coding payload must include knowledge snapshot')
   } finally {
     await app.close()
   }

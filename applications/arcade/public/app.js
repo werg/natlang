@@ -1,8 +1,56 @@
 const $ = (id) => document.getElementById(id)
 
 let state = null
+let contractsById = null
 let activeFilter = 'all'
 const launching = new Set()
+
+const CATEGORY_MAP = {
+  emberdeep: ['3d', 'strategy'],
+  'tiny-machines': ['3d', 'tactical'],
+  greyvale: ['3d', 'mystery'],
+  'circuit-arena': ['tactical'],
+  starwright: ['tactical', 'strategy'],
+  'noir-ledger': ['mystery'],
+  'verdant-crown': ['strategy'],
+  'chronicle-forge': ['tactical'],
+  'aether-syndicate': ['strategy'],
+  'eden-protocol': ['mystery', 'strategy'],
+}
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function gameUrl(game) {
+  const host = window.location.hostname || '127.0.0.1'
+  const proto = window.location.protocol === 'https:' ? 'https:' : 'http:'
+  return `${proto}//${host}:${game.port}`
+}
+
+function showToast({ title, body, actionLabel = null, actionHref = null, tone = 'info', durationMs = 9000 }) {
+  const tray = $('toast-tray')
+  if (!tray) return
+  const el = document.createElement('div')
+  el.className = `toast toast-${tone}`
+  el.innerHTML = `
+    <div class="toast-copy">
+      <strong>${esc(title)}</strong>
+      ${body ? `<div class="toast-body">${esc(body)}</div>` : ''}
+    </div>
+    <div class="toast-actions">
+      ${actionHref ? `<a class="toast-link" href="${esc(actionHref)}" target="_blank" rel="noopener">${esc(actionLabel || 'Open Game ↗')}</a>` : ''}
+      <button class="toast-close" aria-label="Dismiss">✕</button>
+    </div>`
+  const dismiss = () => el.remove()
+  el.querySelector('.toast-close').onclick = dismiss
+  tray.prepend(el)
+  if (durationMs > 0) setTimeout(dismiss, durationMs)
+}
 
 // Bespoke atmospheric SVG cover art per game (zero external dependencies)
 function artwork(id, c1, c2) {
@@ -169,14 +217,34 @@ function renderTinker(tinker) {
 
 function matchesFilter(g) {
   if (activeFilter === 'all') return true
-  if (activeFilter === '3d') return g.badge.includes('3D')
-  if (activeFilter === 'new') return g.tag === 'Brand New'
   if (activeFilter === 'running') return g.running
-  return true
+  const cats = CATEGORY_MAP[g.id] || []
+  return cats.includes(activeFilter)
+}
+
+function formatHealthTelemetry(g) {
+  if (!g.running) return ''
+  const h = g.health || {}
+  const bits = []
+  if (h.tick != null) bits.push(`tick ${h.tick}`)
+  if (h.turn != null) bits.push(`turn ${h.turn}`)
+  if (h.day != null) bits.push(`day ${h.day}`)
+  if (h.round != null) bits.push(`R${h.round}`)
+  if (h.sector != null) bits.push(`sector ${h.sector}`)
+  if (h.paused === true) bits.push('paused')
+  else if (h.paused === false) bits.push('active')
+  return bits.length ? bits.join(' · ') : 'online'
 }
 
 function renderGames() {
   if (!state) return
+  const runningCount = state.games.filter((g) => g.running).length
+  const strictCount = state.games.filter((g) => g.contract?.strictTyped && g.contract?.anyCount === 0).length
+  const runningChip = $('filter-running')
+  if (runningChip) runningChip.textContent = `Running (${runningCount})`
+  const summary = $('live-summary')
+  if (summary) summary.textContent = `${runningCount} running · ${strictCount}/${state.games.length} strict typed (0 any)`
+
   const grid = $('game-grid')
   const list = state.games.filter(matchesFilter)
   if (!list.length) {
@@ -186,7 +254,7 @@ function renderGames() {
   grid.innerHTML = list
     .map((g) => {
       const isLaunching = launching.has(g.id)
-      const statusLabel = isLaunching ? 'starting…' : g.status
+      const statusLabel = isLaunching ? 'starting…' : g.running ? `live · ${formatHealthTelemetry(g)}` : g.status
       const pillClass = g.tag === 'Brand New' ? 'new' : 'reworked'
       const playLabel = !g.installed
         ? 'Building…'
@@ -195,22 +263,30 @@ function renderGames() {
           : g.running
             ? 'Open Game ↗'
             : 'Launch & Play ▶'
+      const c = g.contract
+      const contractBadge = c
+        ? `<button class="contract-pill ${c.strictTyped && c.anyCount === 0 ? 'ok' : ''}" data-contract="${g.id}" title="Inspect strictly typed TypeScript agent contract">
+            <span>TS Strict · ${c.anyCount} any · ${c.methodCount} APIs</span>
+            <b>Inspect</b>
+          </button>`
+        : ''
       return `<article class="card" style="--accent:${g.accent};--accent2:${g.accent2}">
         <div class="card-art">
           ${artwork(g.id, g.accent, g.accent2)}
           <div class="card-badges">
             <span class="pill ${pillClass}">${g.tag} · ${g.badge}</span>
-            <span class="status-pill ${g.running ? 'running' : isLaunching ? 'starting' : ''}"><i></i>${statusLabel}</span>
+            <span class="status-pill ${g.running ? 'running' : isLaunching ? 'starting' : ''}"><i></i>${esc(statusLabel)}</span>
           </div>
         </div>
         <div class="card-body">
           <div class="card-title-row">
-            <h3>${g.title}</h3>
+            <h3>${esc(g.title)}</h3>
             <span class="card-port">:${g.port}</span>
           </div>
-          <div class="card-sub">${g.subtitle} · ${g.genre}</div>
-          <p class="card-pitch">${g.pitch}</p>
-          <ul class="highlights">${g.highlights.map((h) => `<li>${h}</li>`).join('')}</ul>
+          <div class="card-sub">${esc(g.subtitle)} · ${esc(g.genre)}</div>
+          ${contractBadge}
+          <p class="card-pitch">${esc(g.pitch)}</p>
+          <ul class="highlights">${g.highlights.map((h) => `<li>${esc(h)}</li>`).join('')}</ul>
           <div class="card-actions">
             <button class="play-btn" data-play="${g.id}" ${!g.installed || isLaunching ? 'disabled' : ''}>${playLabel}</button>
             ${g.running && g.managed ? `<button class="small-btn" data-stop="${g.id}" title="Stop server">Stop</button>` : ''}
@@ -230,26 +306,74 @@ function renderGames() {
   grid.querySelectorAll('[data-logs]').forEach((btn) => {
     btn.onclick = () => showLogs(btn.dataset.logs)
   })
+  grid.querySelectorAll('[data-contract]').forEach((btn) => {
+    btn.onclick = () => showContract(btn.dataset.contract)
+  })
 }
 
 async function onPlay(id) {
   const game = state?.games.find((g) => g.id === id)
   if (!game) return
+  const targetUrl = gameUrl(game)
   if (game.running) {
-    window.open(game.url, '_blank', 'noopener')
+    const win = window.open(targetUrl, '_blank', 'noopener')
+    if (!win) {
+      showToast({
+        title: `${game.title} is ready`,
+        body: 'Your browser blocked the automatic tab. Click below to open it directly.',
+        actionLabel: `Open ${game.title} ↗`,
+        actionHref: targetUrl,
+      })
+    }
     return
   }
+
+  // Open a placeholder window synchronously inside the user click gesture so popup blockers allow navigation.
+  const placeholder = window.open('', '_blank')
+  if (placeholder) {
+    try {
+      placeholder.document.title = `Launching ${game.title}…`
+      placeholder.document.body.innerHTML = `<div style="margin:0;min-height:100vh;display:grid;place-items:center;background:#080b12;color:#eef4ff;font:600 16px/1.5 system-ui,sans-serif;text-align:center">
+        <div>
+          <div style="font-size:22px;margin-bottom:8px">Launching ${esc(game.title)}…</div>
+          <div style="color:#93a4c3;font-size:13px">Starting local NatLang server on ${esc(targetUrl)}</div>
+        </div>
+      </div>`
+    } catch {
+      // Cross-origin or restricted window; navigate after launch
+    }
+  }
+
   launching.add(id)
   renderGames()
   try {
     const res = await fetch('/api/launch/' + encodeURIComponent(id), { method: 'POST' })
     const data = await res.json()
     await refresh()
-    if (data.ok && data.url) {
-      window.open(data.url, '_blank', 'noopener')
-    } else if (!data.ok) {
+    if (data.ok) {
+      if (placeholder && !placeholder.closed) {
+        placeholder.location.href = targetUrl
+      } else {
+        showToast({
+          title: `${game.title} is live on :${game.port}`,
+          body: 'Popup was blocked — open the live game directly below.',
+          actionLabel: `Open ${game.title} ↗`,
+          actionHref: targetUrl,
+          tone: 'ok',
+        })
+      }
+    } else {
+      if (placeholder && !placeholder.closed) placeholder.close()
+      showToast({
+        title: `${game.title} failed to start`,
+        body: data.error || 'Check server logs for details.',
+        tone: 'bad',
+      })
       showLogs(id)
     }
+  } catch (err) {
+    if (placeholder && !placeholder.closed) placeholder.close()
+    showToast({ title: `Launch error (${game.title})`, body: String(err?.message || err), tone: 'bad' })
   } finally {
     launching.delete(id)
     renderGames()
@@ -268,6 +392,50 @@ function showLogs(id) {
   $('log-body').textContent =
     (game.logs || []).map((l) => `[${new Date(l.at).toLocaleTimeString()}] ${l.text}`).join('\n') || '(No logs yet)'
   $('log-modal').classList.remove('hidden')
+}
+
+async function showContract(id) {
+  const game = state?.games.find((g) => g.id === id)
+  if (!game) return
+  $('contract-title').textContent = `${game.title} · Typed Agent Contract`
+  $('contract-meta').textContent = 'Loading contract inventory…'
+  $('contract-body').innerHTML = '<div class="contract-loading">Inspecting TypeScript declarations…</div>'
+  $('contract-modal').classList.remove('hidden')
+  try {
+    if (!contractsById) {
+      const res = await fetch('/api/contracts')
+      const data = await res.json()
+      contractsById = new Map((data.games || []).map((c) => [c.id, c]))
+    }
+    const info = contractsById.get(id)
+    if (!info) {
+      $('contract-meta').textContent = 'No contract declarations found.'
+      $('contract-body').innerHTML = ''
+      return
+    }
+    $('contract-meta').innerHTML = `
+      <span class="c-badge ${info.strictTyped ? 'ok' : 'bad'}">${info.strictTyped ? 'strictTyped: true' : 'non-strict'}</span>
+      <span class="c-badge ${info.anyCount === 0 ? 'ok' : 'bad'}">${info.anyCount} any</span>
+      <span class="c-badge">${info.methodCount} typed methods</span>
+      <span class="c-badge">${info.files.length} file${info.files.length === 1 ? '' : 's'}</span>`
+    $('contract-body').innerHTML = info.files
+      .map(
+        (f) => `<section class="contract-file">
+          <div class="contract-file-head">
+            <strong>${esc(f.file)}</strong>
+            <span>${f.methodCount || 0} methods · ${f.anyCount || 0} any</span>
+          </div>
+          ${f.ctxInterfaces?.length ? `<div class="contract-tags"><b>Context:</b> ${f.ctxInterfaces.map((n) => `<code>${esc(n)}</code>`).join(' ')}</div>` : ''}
+          ${f.actionTypes?.length ? `<div class="contract-tags"><b>Actions:</b> ${f.actionTypes.map((n) => `<code>${esc(n)}</code>`).join(' ')}</div>` : ''}
+          ${f.apiInterfaces?.length ? `<div class="contract-tags"><b>APIs:</b> ${f.apiInterfaces.map((n) => `<code>${esc(n)}</code>`).join(' ')}</div>` : ''}
+          <pre class="contract-code">${esc(f.text || '(empty)')}</pre>
+        </section>`,
+      )
+      .join('')
+  } catch (err) {
+    $('contract-meta').textContent = 'Failed to load contract.'
+    $('contract-body').textContent = String(err?.message || err)
+  }
 }
 
 async function refresh() {
@@ -297,6 +465,16 @@ $('log-close').onclick = () => $('log-modal').classList.add('hidden')
 $('log-modal').onclick = (e) => {
   if (e.target === $('log-modal')) $('log-modal').classList.add('hidden')
 }
+$('contract-close').onclick = () => $('contract-modal').classList.add('hidden')
+$('contract-modal').onclick = (e) => {
+  if (e.target === $('contract-modal')) $('contract-modal').classList.add('hidden')
+}
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    $('log-modal').classList.add('hidden')
+    $('contract-modal').classList.add('hidden')
+  }
+})
 
 refresh()
 setInterval(refresh, 4000)

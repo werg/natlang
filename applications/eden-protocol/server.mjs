@@ -44,10 +44,53 @@ function sendJson(res, status, payload) {
   res.end(body)
 }
 
-export function createEdenServer({ seed = 2026, autoStart = false } = {}) {
-  const session = createEdenSession({ seed })
-  if (autoStart) session.startLoop()
-  else session.setPaused(true)
+export function createEdenServer({ seed = 2026, scenarioId = 'age_of_wonders', autoStart = false, idlePauseMs = 15_000 } = {}) {
+  const session = createEdenSession({ seed, scenarioId })
+  // Always start paused until first player client connects so epochs don't advance unattended
+  session.setPaused(true)
+  let seenAt = 0
+  let clientConnected = false
+  let manuallyPaused = false
+  let idleAutoPaused = false
+  const sseClients = new Set()
+
+  function touchClient({ autoResume = true } = {}) {
+    seenAt = Date.now()
+    if (!clientConnected) {
+      clientConnected = true
+      if (autoResume && !manuallyPaused) {
+        session.setPaused(false)
+        idleAutoPaused = false
+      }
+    } else if (idleAutoPaused && autoResume && !manuallyPaused) {
+      session.setPaused(false)
+      idleAutoPaused = false
+    }
+  }
+
+  function checkIdlePause() {
+    if (!seenAt) {
+      if (!session.getPublicState().paused) session.setPaused(true)
+      return true
+    }
+    if (sseClients.size === 0 && Date.now() - seenAt > idlePauseMs) {
+      if (!session.getPublicState().paused) {
+        session.setPaused(true)
+        idleAutoPaused = true
+      }
+      return true
+    }
+    return false
+  }
+
+  function withPresence(st) {
+    return { ...st, seenAt, idleAutoPaused }
+  }
+
+  const idleTimer = setInterval(() => {
+    if (autoStart || clientConnected) checkIdlePause()
+  }, 2000)
+  idleTimer.unref?.()
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -56,22 +99,78 @@ export function createEdenServer({ seed = 2026, autoStart = false } = {}) {
 
       if (req.method === 'GET' && pathname === '/api/health') {
         const info = await session.health()
-        return sendJson(res, 200, info)
+        return sendJson(res, 200, { ...info, seenAt, idleAutoPaused })
       }
 
       if (req.method === 'GET' && pathname === '/api/state') {
-        return sendJson(res, 200, session.getPublicState())
+        touchClient({ autoResume: autoStart || true })
+        return sendJson(res, 200, withPresence(session.getPublicState()))
       }
 
       if (req.method === 'GET' && pathname === '/api/coding-stream') {
+        touchClient({ autoResume: false })
+        const wantsSse =
+          url.searchParams.get('sse') === '1' ||
+          String(req.headers.accept || '').toLowerCase().includes('text/event-stream')
+        if (wantsSse) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+          })
+          const send = (evName, payload) => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.write(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`)
+            }
+          }
+          send('snapshot', session.getCodingStream())
+          const unsub = session.subscribeCodingStream((ev) => send('coding', ev))
+          const hb = setInterval(() => {
+            seenAt = Date.now()
+            if (!res.writableEnded && !res.destroyed) res.write(': keepalive\n\n')
+          }, 5000)
+          hb.unref?.()
+          const cleanup = () => {
+            clearInterval(hb)
+            unsub()
+            sseClients.delete(cleanup)
+            if (!res.writableEnded) res.end()
+          }
+          sseClients.add(cleanup)
+          req.on('close', cleanup)
+          return
+        }
         return sendJson(res, 200, session.getCodingStream())
       }
 
+      if (req.method === 'POST' && pathname === '/api/scenario') {
+        touchClient({ autoResume: false })
+        const body = await readJsonBody(req)
+        const r = session.setScenario(body.scenarioId, { reset: Boolean(body.reset) })
+        return sendJson(res, r.ok ? 200 : 400, r.ok ? { ...r, state: withPresence(r.state) } : r)
+      }
+
+      if (req.method === 'POST' && pathname === '/api/ascension/dismiss') {
+        touchClient({ autoResume: false })
+        const r = session.dismissAscension()
+        return sendJson(res, 200, { ...r, state: withPresence(r.state) })
+      }
+
+      if (req.method === 'POST' && pathname === '/api/showcase') {
+        touchClient({ autoResume: true })
+        manuallyPaused = false
+        const r = await session.runGenesisShowcase()
+        return sendJson(res, 200, { ...r, state: withPresence(r.state) })
+      }
+
       if (req.method === 'POST' && pathname === '/api/pause') {
+        touchClient({ autoResume: false })
         const body = await readJsonBody(req)
         const nextPaused = body.paused !== undefined ? Boolean(body.paused) : !session.getPublicState().paused
         const r = session.setPaused(nextPaused)
-        return sendJson(res, 200, { ...r, state: session.getPublicState() })
+        manuallyPaused = r.paused
+        if (!r.paused) idleAutoPaused = false
+        return sendJson(res, 200, { ...r, state: withPresence(session.getPublicState()) })
       }
 
       if (req.method === 'POST' && pathname === '/api/speed') {
@@ -140,9 +239,10 @@ export function createEdenServer({ seed = 2026, autoStart = false } = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/new') {
+        touchClient({ autoResume: false })
         const body = await readJsonBody(req)
-        const result = session.resetPlanet({ seed: body.seed })
-        return sendJson(res, 200, result)
+        const result = session.resetPlanet({ seed: body.seed, scenarioId: body.scenarioId })
+        return sendJson(res, 200, { ...result, state: withPresence(result.state) })
       }
 
       // Static assets
@@ -171,7 +271,19 @@ export function createEdenServer({ seed = 2026, autoStart = false } = {}) {
     }
   })
 
-  return { server, session }
+  server.on('close', () => {
+    clearInterval(idleTimer)
+    for (const cleanup of [...sseClients]) cleanup()
+  })
+
+  return {
+    server,
+    session,
+    checkIdlePause,
+    setSeenAtForTest: (ts) => {
+      seenAt = ts
+    },
+  }
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))

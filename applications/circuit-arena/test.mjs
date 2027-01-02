@@ -950,6 +950,10 @@ return e.dist <= ctx.self.range && e.hasLOS ? ctx.fireAt(e.id) : ctx.moveTo(e.x,
       const snapWithCoding = JSON.parse((await get('/api/state?sinceFx=0')).text)
       assert.equal(snapWithCoding.liveCoding.enabled, false)
       assert.ok(snapWithCoding.liveCoding.recent.length >= 2)
+      assert.ok(snapWithCoding.knowledge && snapWithCoding.knowledge.count >= 2, '/api/state exposes Cross-Round Tactical Playbook')
+      assert.ok(streamAfter.knowledge && streamAfter.knowledge.count >= 2, '/api/coding-stream exposes Cross-Round Tactical Playbook')
+      assert.ok(!html.text.includes('ctx.geom.bankShot()'), 'Quick coaching chips use plain English instead of raw API calls')
+      assert.ok(!html.text.includes('ctx.squad.crossfireAngle('), 'Quick coaching chips use plain English instead of raw API calls')
     } finally {
       server.close()
       await controller.close()

@@ -831,7 +831,24 @@ export function createSky(canvas, onPick) {
   const hemi = new T.HemisphereLight(0xdff5ff, 0xffd2b8, 1.48)
   const rim = new T.DirectionalLight(0xbdefff, 1.25)
   rim.position.set(10, 8, -15)
-  scene.add(sunlight, hemi, rim)
+  const stormFlashLight = new T.PointLight(0xd8f4ff, 0, 68, 1.4)
+  stormFlashLight.position.set(0, 12, 0)
+  scene.add(sunlight, hemi, rim, stormFlashLight)
+
+  const stormStrike = { flash: 0, kick: 0, nextAutoAt: 0 }
+  function triggerStormStrike(islandIdx = null, intensity = 1) {
+    const idx =
+      Number.isInteger(islandIdx) && islandIdx >= 0 && islandIdx < islandCoords.length
+        ? islandIdx
+        : null
+    if (idx !== null) {
+      stormFlashLight.position.set(islandCoords[idx].x, islandCoords[idx].y + 6.5, islandCoords[idx].z)
+    } else {
+      stormFlashLight.position.set(0, 12, 0)
+    }
+    stormStrike.flash = Math.min(1.35, Math.max(stormStrike.flash, 1.0 * intensity))
+    stormStrike.kick = Math.min(1.2, Math.max(stormStrike.kick, 0.72 * intensity))
+  }
 
   let cameraPreset = 'overview' // 'overview' | 'follow'
   const camState = {
@@ -1543,11 +1560,22 @@ export function createSky(canvas, onPick) {
     camState.pitch = T.MathUtils.lerp(camState.pitch, goalPitch, camDamp)
     camState.dist = T.MathUtils.lerp(camState.dist, goalDist, camDamp)
     camState.lookCur.lerp(camState.lookGoal, camDamp)
+    // Subtle storm-strike camera kick & sky lightning flash decay
+    if (stormStrike.flash > 0.002) stormStrike.flash = Math.max(0, stormStrike.flash - dt * 3.8)
+    else stormStrike.flash = 0
+    if (stormStrike.kick > 0.002) stormStrike.kick = Math.max(0, stormStrike.kick - dt * 4.4)
+    else stormStrike.kick = 0
+    stormFlashLight.intensity = stormStrike.flash * 7.5
+    renderer.toneMappingExposure = 1.12 + stormStrike.flash * 0.24
+    const kickAmp = stormStrike.kick * 0.34
+    const kickX = kickAmp ? Math.sin(t * 62) * kickAmp : 0
+    const kickY = kickAmp ? Math.cos(t * 49) * kickAmp * 0.75 : 0
+
     const breathYaw = camState.yaw + Math.sin(t * 0.25) * 0.022
     const horiz = Math.cos(camState.pitch) * camState.dist
     camera.position.set(
-      camState.lookCur.x + Math.sin(breathYaw) * horiz,
-      camState.lookCur.y + Math.sin(camState.pitch) * camState.dist,
+      camState.lookCur.x + Math.sin(breathYaw) * horiz + kickX,
+      camState.lookCur.y + Math.sin(camState.pitch) * camState.dist + kickY,
       camState.lookCur.z + Math.cos(breathYaw) * horiz,
     )
     camera.lookAt(camState.lookCur)
@@ -1667,6 +1695,10 @@ export function createSky(canvas, onPick) {
         fx.cloudRing.rotation.y = t * (isCyclone ? 2.4 : isLightning ? 1.4 : 0.7)
         fx.storm.position.y = 2.7 + Math.sin(t * 2.2 + i) * 0.14
         fx.bolt.visible = (isLightning || isCyclone) && Math.sin(t * 11 + i * 3) > -0.1
+        if (active && (isLightning || isCyclone) && !isShielded && fx.bolt.visible && t > stormStrike.nextAutoAt) {
+          triggerStormStrike(i, isCyclone ? 0.95 : 0.72)
+          stormStrike.nextAutoAt = t + 3.4 + ((i * 1.17) % 2.1)
+        }
         fx.rain.visible = isLightning || isCyclone || isClosing
         fx.rain.children.forEach((drop, k) => {
           drop.position.y = 0.7 - ((t * 4.5 + k * 0.29) % 2.2)
@@ -2017,6 +2049,7 @@ export function createSky(canvas, onPick) {
   return {
     update,
     celebrate,
+    triggerStormStrike,
     setAeroOverlay,
     setCameraPreset,
     getCameraPreset: () => cameraPreset,

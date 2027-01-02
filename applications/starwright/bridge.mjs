@@ -1,12 +1,12 @@
 // Bridge Orchestrator for Starwright: ISV Meridian.
-// Wires ship.mjs physics, branching star chart, officers.mjs QuickJS doctrines & Holodeck verification,
+// Wires ship.mjs physics, branching star chart, officers.mjs Native V8 doctrines & Holodeck verification,
 // mind/*.nl NatLang functions (including sector_forge.nl), ../routines/scheduler.mjs, and Tinker API tiers.
 import { readFileSync } from 'node:fs'
 import { loadVirtualNatlang } from '@natlang/node'
 import { semanticRepair } from '@natlang/node/std'
 import { createScheduler, URGENT, NEAR, STORY } from '../routines/scheduler.mjs'
 import { tinkerFastTier, tinkerArchitectTier, decided, probeTinkerHealth } from '../routines/tiers.mjs'
-import { createTelemetryBus, createLiveCodingLoop } from '../routines/harness.mjs'
+import { createTelemetryBus, createKnowledgeLedger, createLiveCodingLoop } from '../routines/harness.mjs'
 import {
   ROOM_IDS,
   SECTORS,
@@ -675,11 +675,39 @@ export function createBridge({
     log,
   })
 
+  const knowledgeLedger = createKnowledgeLedger({ maxEntries: 32 })
+  const seedKnowledge = () => {
+    knowledgeLedger.record({
+      key: 'bridge:seed:sop',
+      category: 'blackbox',
+      rule: 'Reinforce shields ahead of enemy salvos, vent uncrewed fires early, scrub jammed comms, and decoy inbound missiles.',
+      evidence: 'ISV Meridian Standing Bridge SOP',
+      scoreDelta: 2,
+      author: 'Black-Box',
+      outcome: 'verified',
+      tags: ['sop', 'bridge'],
+    })
+  }
+  seedKnowledge()
+
+  const streamSubscribers = new Set()
   function pushCodingStream(entry) {
     const item = { id: nextCodingEventId++, at: Date.now(), tick: state.tick, ...entry }
     codingStream.unshift(item)
     if (codingStream.length > 50) codingStream.length = 50
+    for (const fn of streamSubscribers) {
+      try {
+        fn(item)
+      } catch {
+        // ignore closed subscriber
+      }
+    }
     return item
+  }
+
+  function subscribeCodingStream(fn) {
+    streamSubscribers.add(fn)
+    return () => streamSubscribers.delete(fn)
   }
 
   function buildLiveCoders() {
@@ -692,7 +720,8 @@ export function createBridge({
         store: off.store,
         cooldownMs: liveCodingCooldownMs,
         telemetryBus: telemetry,
-        synthesize: async ({ agentId, reason, currentCode, context }) => {
+        knowledgeLedger,
+        synthesize: async ({ agentId, reason, currentCode, context, knowledgeDigest }) => {
           activeCtx = context || {}
           off.rewriting = true
           pushCodingStream({
@@ -708,7 +737,11 @@ export function createBridge({
           try {
             const directive = activeCtx.directive || reason
             const orders = [...off.orders, directive].slice(-6)
-            const report = [...officerReport(state, off), `LIVE I/O SPIKE (${activeCtx.triggerType || 'telemetry'}): ${reason}`]
+            const report = [
+              ...officerReport(state, off),
+              `LIVE I/O SPIKE (${activeCtx.triggerType || 'telemetry'}): ${reason}`,
+              ...(knowledgeDigest ? [knowledgeDigest] : []),
+            ]
             const res = await scheduler.run(
               'doctrine',
               {
@@ -726,7 +759,12 @@ export function createBridge({
               },
               { tier: 'architect', priority: NEAR },
             )
-            return { code: res?.code || '', note: res?.note || reason }
+            return {
+              code: res?.code || '',
+              note: res?.note || reason,
+              lesson: res?.note || `Verified ${off.name} adaptation for ${activeCtx.triggerType || 'bridge event'}`,
+              category: activeCtx.triggerType || 'blackbox',
+            }
           } finally {
             off.rewriting = false
           }
@@ -1317,6 +1355,16 @@ export function createBridge({
       return { ok: false, problems: receipt.problems, receipt, revision: rej }
     }
     const rev = off.store.commit(clean, { author: 'captain', note: note || 'Captain manual doctrine edit', rehearsal: receipt })
+    knowledgeLedger.record({
+      key: `bridge:manual:${officerId}:v${rev.version}`,
+      category: 'doctrine',
+      rule: rev.note,
+      evidence: `${off.name} v${rev.version} · ${receipt.results.filter((r) => r.ok).length}/${receipt.results.length} Holodeck checks`,
+      scoreDelta: 3,
+      author: off.name,
+      outcome: 'verified',
+      tags: ['holodeck', officerId],
+    })
     addEvent(state, 'doctrine', `Captain installed ${off.name} doctrine v${rev.version} (Holodeck PASS).`)
     telemetry.emit('doctrine_commit', { officerId, officer: off.name, version: rev.version, note: rev.note, checks: receipt.results.length })
     return { ok: true, revision: rev, receipt }
@@ -1349,9 +1397,80 @@ export function createBridge({
     lastPenetrationTriggerTick = -10
     lastBreakerTriggerTick = -10
     lastEwarTriggerTick = -10
+    knowledgeLedger.clear()
+    seedKnowledge()
     liveCoders = buildLiveCoders()
     telemetry.clear()
     telemetry.emit('voyage_new', { seed: newSeed })
+    return state
+  }
+
+  /**
+   * 1-click Crisis Bridge Showcase: stages an immediate high-drama red-alert encounter
+   * (hostile contact firing, minor fire in Weapons, elevated reactor core temp, live Holodeck auto-patching)
+   * so captains immediately experience Starwright's live bridge visuals and officer code evolution.
+   */
+  async function startCrisisShowcase() {
+    reset(4049)
+    await ensureSeedRehearsals()
+    state.paused = false
+    state.speed = 1
+    state.ship.redAlert = true
+    state.ship.reactorTemp = 79
+    state.ship.shields = Math.max(24, Math.round(state.ship.maxShields * 0.52))
+    state.ship.hull = Math.max(76, state.ship.maxHull - 14)
+    if (state.rooms.Weapons) {
+      state.rooms.Weapons.fire = 36
+      state.rooms.Weapons.integrity = Math.max(68, state.rooms.Weapons.integrity - 18)
+    }
+    if (state.enemy) {
+      state.enemy.alive = true
+      state.enemy.vessel = 'Corsair Dreadnought VEX-7'
+      state.enemy.disposition = 'hostile'
+      state.enemy.ceaseFire = false
+      state.enemy.shields = 28
+      state.enemy.maxShields = 30
+      state.enemy.hull = 58
+      state.enemy.maxHull = 65
+      state.enemy.weaponCharge = 75
+    }
+    emitFx(state, 'laser_enemy', { room: 'Weapons', shieldAbsorb: 12, hullDmg: 8, ttl: 10 })
+    emitFx(state, 'shield_hit', { room: 'Shields', amount: 12, ttl: 10 })
+    emitFx(state, 'hull_hit', { room: 'Weapons', amount: 8, ttl: 10 })
+    addEvent(
+      state,
+      'alert',
+      '⚡ CRISIS BRIDGE SHOWCASE ENGAGED — Corsair Dreadnought VEX-7 ambushed ISV Meridian! Officers are live-adapting doctrines in the Holodeck.',
+    )
+    knowledgeLedger.record({
+      key: 'bridge:showcase:crisis',
+      category: 'blackbox',
+      rule: 'Under sudden corsair ambush with Weapons fire and 79°C core, reinforce shields, cool reactor, and vent or douse Weapons immediately.',
+      evidence: 'Crisis Bridge Showcase · T0',
+      scoreDelta: 4,
+      author: 'Captain',
+      outcome: 'verified',
+      tags: ['crisis', 'showcase'],
+    })
+    void triggerLiveCoding(
+      'kael',
+      'Crisis ambush: reinforce shields & guard thermal redline',
+      {
+        triggerType: 'hull_spike',
+        directive:
+          'Reinforce shields to max and cool reactor whenever core temperature approaches 85°C under corsair ambush.',
+      },
+      { force: true },
+    ).catch(() => {})
+    void triggerLiveCoding(
+      'nora',
+      'Crisis fire outbreak in Weapons bay',
+      {
+        triggerType: 'fire_spread',
+        directive: 'Prioritize extinguishing and repairing Weapons bay fire before it spreads to adjacent decks.',
+      },
+      { force: true },
+    ).catch(() => {})
     return state
   }
 
@@ -1366,6 +1485,7 @@ export function createBridge({
       circuits: snapshotCircuits(state),
       ewar: snapshotEwar(state),
       blackBox: snapshotBlackBox(state),
+      knowledge: knowledgeLedger.snapshot(16),
       derivatives: computeShipDerivatives(state),
     }
   }
@@ -1437,6 +1557,7 @@ export function createBridge({
       circuits: snapshotCircuits(state),
       ewar: snapshotEwar(state),
       blackBox: snapshotBlackBox(state),
+      knowledge: knowledgeLedger.snapshot(16),
       liveCoding: {
         enabled: liveCodingEnabled,
         officers: Object.fromEntries(OFFICER_IDS.map((id) => [id, liveCoders[id]?.status?.() || null])),
@@ -1483,6 +1604,7 @@ export function createBridge({
     },
     scheduler,
     telemetry,
+    knowledgeLedger,
     ensureSeedRehearsals,
     tickOnce,
     issueOrder,
@@ -1495,7 +1617,9 @@ export function createBridge({
     submitOfficerCode,
     rollbackOfficer,
     triggerLiveCoding,
+    subscribeCodingStream,
     getCodingStream,
+    startCrisisShowcase,
     async waitForLiveCoding() {
       if (pendingLivePromises.size) await Promise.allSettled([...pendingLivePromises])
     },

@@ -520,7 +520,25 @@ export function createLiveCodingLoop({
         scoreDelta: Number.isFinite(Number(draft.scoreDelta)) ? Number(draft.scoreDelta) : 1,
         author: agentId || 'agent',
         outcome: 'verified',
+        tags: Array.isArray(draft.tags) ? draft.tags : [],
       })
+      if (Array.isArray(draft.lessons)) {
+        for (const extra of draft.lessons) {
+          if (!extra) continue
+          if (typeof extra === 'string') {
+            ledger.record({
+              category: draft.category || 'tactic',
+              rule: extra,
+              evidence: `v${rev.version} (${reason})`,
+              scoreDelta: 1,
+              author: agentId || 'agent',
+              outcome: 'verified',
+            })
+          } else if (typeof extra === 'object' && extra.rule) {
+            ledger.record({ author: agentId || 'agent', outcome: 'verified', ...extra })
+          }
+        }
+      }
       onSwap(rev, draft)
       telemetryBus?.emit('live_code_swap', {
         agentId,

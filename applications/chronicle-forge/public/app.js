@@ -37,6 +37,50 @@ function escapeHtml(s) {
     .replace(/>/g, '&gt;')
 }
 
+// Zero-dependency TypeScript Syntax Highlighter for Hero Gambits & DM Doctrines
+const TS_TOKEN_RE =
+  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(`(?:\\.|[^`\\])*`|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\bctx\.(?:sim|reactions|telegraphs|party|kegPreview|prismPreview|decide|skill|move|attack|guard|telegraph|placeTrap|pushHero|canUse|dist)[A-Za-z0-9_.]*\b|\bctx\.[A-Za-z0-9_]+\b)|\b(const|let|var|if|else|for|of|in|while|do|return|async|await|function|try|catch|finally|throw|new|typeof|instanceof|true|false|null|undefined|switch|case|break|continue|default|export|import|from|interface|type|as)\b|\b(Promise|Record|Array|Map|Set|string|number|boolean|void|HeroAction|EnemyAction)\b|\b(\d+(?:\.\d+)?)\b/g
+
+function highlightTs(code) {
+  const src = String(code ?? '')
+  let out = ''
+  let lastIndex = 0
+  TS_TOKEN_RE.lastIndex = 0
+  let m
+  while ((m = TS_TOKEN_RE.exec(src)) !== null) {
+    if (m.index > lastIndex) out += escapeHtml(src.slice(lastIndex, m.index))
+    const raw = escapeHtml(m[0])
+    if (m[1]) out += `<span class="tok-com">${raw}</span>`
+    else if (m[2]) out += `<span class="tok-str">${raw}</span>`
+    else if (m[3]) {
+      const cls = m[3].startsWith('ctx.sim.')
+        ? 'tok-ctx-sim'
+        : m[3].startsWith('ctx.reactions.') || m[3].startsWith('ctx.telegraphs.')
+          ? 'tok-ctx-rx'
+          : m[3].startsWith('ctx.party.')
+            ? 'tok-ctx-party'
+            : 'tok-ctx-api'
+      out += `<span class="${cls}">${raw}</span>`
+    } else if (m[4]) out += `<span class="tok-kw">${raw}</span>`
+    else if (m[5]) out += `<span class="tok-type">${raw}</span>`
+    else if (m[6]) out += `<span class="tok-num">${raw}</span>`
+    else out += raw
+    lastIndex = TS_TOKEN_RE.lastIndex
+  }
+  if (lastIndex < src.length) out += escapeHtml(src.slice(lastIndex))
+  return out
+}
+
+function syncCodeHighlight() {
+  const ed = $('codeEditor')
+  const hl = $('codeHighlight')
+  if (!ed || !hl) return
+  const val = ed.value || ''
+  hl.innerHTML = highlightTs(val) + (val.endsWith('\n') ? ' ' : '')
+  hl.scrollTop = ed.scrollTop
+  hl.scrollLeft = ed.scrollLeft
+}
+
 // ============================================================================
 // State Rendering
 // ============================================================================
@@ -154,6 +198,7 @@ function renderAll() {
   renderPartyGrid()
   renderBranchModal()
   renderLiveCodingObservatory()
+  renderFloorPlaybook()
   renderDmTab()
   renderChronicleTab()
   renderTelemetryPill()
@@ -471,6 +516,46 @@ function renderPartyGrid() {
   }
 }
 
+function renderFloorPlaybook() {
+  const kb = gameState?.knowledge || gameState?.liveCoding?.knowledge
+  const metaEl = $('playbookMeta')
+  const partyEl = $('playbookPartyList')
+  const dmEl = $('playbookDmList')
+  if (!metaEl || !partyEl || !dmEl) return
+  const entries = kb?.entries || []
+  if (!entries.length) {
+    metaEl.textContent = '0 lessons'
+    partyEl.innerHTML = '<div class="muted">Verified hero tactics &amp; combo lessons appear here across floors.</div>'
+    dmEl.innerHTML = '<div class="muted">Dungeon Master counter-doctrines appear here as it adapts.</div>'
+    return
+  }
+  metaEl.textContent = `${kb.verifiedCount || 0} verified · ${kb.count || entries.length} total`
+  const dmEntries = entries.filter((e) => e.author === 'dm' || e.category === 'dm_counter')
+  const partyEntries = entries.filter((e) => e.author !== 'dm' && e.category !== 'dm_counter')
+
+  const renderList = (list, emptyMsg) =>
+    list.length
+      ? list
+          .slice(0, 6)
+          .map((e) => {
+            const heroCol = gameState?.heroMeta?.[e.author]?.color || (e.author === 'dm' ? '#f43f5e' : '#38bdf8')
+            const authorLabel = e.author === 'dm' ? 'Dungeon Master' : gameState?.heroMeta?.[e.author]?.name || e.author
+            return `<div class="playbook-entry ${e.outcome === 'rejected' ? 'pitfall' : ''}" style="border-left-color:${heroCol}">
+              <div class="playbook-entry-top">
+                <strong style="color:${heroCol}">${escapeHtml(authorLabel)}</strong>
+                <span class="meta-line">×${e.observations || 1}</span>
+              </div>
+              <div class="playbook-rule">${escapeHtml(e.rule)}</div>
+              ${e.evidence ? `<div class="meta-line">${escapeHtml(e.evidence)}</div>` : ''}
+            </div>`
+          })
+          .join('')
+      : `<div class="muted">${emptyMsg}</div>`
+
+  partyEl.innerHTML = renderList(partyEntries, 'No party lessons recorded yet — step combat or click Watch Auto-Dungeon Showcase.')
+  dmEl.innerHTML = renderList(dmEntries, 'No DM counter-adaptations yet — descend a floor or trigger combos.')
+}
+
 function renderDiff(container, diffLines) {
   if (!diffLines || !diffLines.length) {
     container.innerHTML = '<div class="diff-line same">No revisions yet — starter Gambit active.</div>'
@@ -485,7 +570,7 @@ function renderDiff(container, diffLines) {
     .slice(0, 90)
     .map((d) => {
       const prefix = d.kind === 'add' ? '+ ' : d.kind === 'del' ? '- ' : '  '
-      return `<div class="diff-line ${d.kind}">${escapeHtml(prefix + d.line)}</div>`
+      return `<div class="diff-line ${d.kind}"><span class="diff-prefix">${prefix}</span>${highlightTs(d.line)}</div>`
     })
     .join('')
 }
@@ -501,6 +586,7 @@ function renderHeroInspector() {
 
   if (!editorDirty) {
     $('codeEditor').value = gambit.code
+    syncCodeHighlight()
   }
 
   // Rehearsal badges
@@ -559,7 +645,7 @@ function renderDmTab() {
   $('dmTaunt').textContent = `"${dm.taunt || 'Show me your gambits.'}"`
   $('dmDiagnosis').textContent = `Diagnosis: ${dm.diagnosis || 'Analyzing party.'}`
   $('dmVersionTag').textContent = `v${dm.version || 1}`
-  $('dmCodeView').textContent = dm.code || ''
+  $('dmCodeView').innerHTML = highlightTs(dm.code || '')
   renderDiff($('dmDiffView'), dm.diff)
 
   const list = $('enemyList')
@@ -876,10 +962,99 @@ $('btnNew').onclick = async () => {
   await refreshHeroDetail(selectedHeroId)
 }
 
+// Audio default ON + auto-unlock on first user gesture
+$('btnMute').textContent = sound.muted ? '🔇' : '🔊'
+const unlockAudioOnce = () => {
+  sound.unlockOnGesture()
+  window.removeEventListener('pointerdown', unlockAudioOnce)
+  window.removeEventListener('keydown', unlockAudioOnce)
+}
+window.addEventListener('pointerdown', unlockAudioOnce, { passive: true })
+window.addEventListener('keydown', unlockAudioOnce, { passive: true })
+
 $('btnMute').onclick = () => {
   const muted = sound.toggleMute()
   $('btnMute').textContent = muted ? '🔇' : '🔊'
 }
+
+// 1-Click Auto-Dungeon Showcase CTA
+$('btnShowcase')?.addEventListener('click', async () => {
+  const btn = $('btnShowcase')
+  btn.disabled = true
+  const prev = btn.textContent
+  btn.textContent = '⚡ Launching Showcase...'
+  try {
+    sound.unlockOnGesture()
+    const res = await api('/api/showcase', { method: 'POST', body: '{}' })
+    if (res.state) {
+      gameState = res.state
+      editorDirty = false
+      renderAll()
+      await refreshHeroDetail(selectedHeroId)
+      switchTab('gambit')
+      showOrderFeedback('⚡ Auto-Dungeon Showcase live! Seraphina rewrote her Gambit & party auto-battle engaged.', false)
+    }
+  } catch (err) {
+    showOrderFeedback(`Showcase error: ${err.message}`, true)
+  } finally {
+    btn.disabled = false
+    btn.textContent = prev
+  }
+})
+
+// Global Keyboard Shortcuts (Space Step/Pause Auto, R Full Round, A Auto-Run, M Manual Override, 1-4 Select Hero, Esc Cancel/Close)
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    if (!$('branchModal').classList.contains('hidden')) {
+      closeBranchModal()
+      ev.preventDefault()
+      return
+    }
+    if (!$('encounterBanner').classList.contains('hidden')) {
+      if (gameState) bannerDismissedFloor = gameState.floor
+      $('encounterBanner').classList.add('hidden')
+      ev.preventDefault()
+      return
+    }
+    if (manualMode) {
+      manualMode = false
+      manualAction = null
+      renderAll()
+      ev.preventDefault()
+    }
+    return
+  }
+
+  const tag = (document.activeElement?.tagName || '').toUpperCase()
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return
+  if (!$('branchModal').classList.contains('hidden')) return
+
+  if (ev.code === 'Space' || ev.key === ' ') {
+    ev.preventDefault()
+    if (gameState?.autoRunning) {
+      $('btnAuto')?.click()
+    } else {
+      $('btnStep')?.click()
+    }
+  } else if (ev.key === 'r' || ev.key === 'R') {
+    ev.preventDefault()
+    $('btnRound')?.click()
+  } else if (ev.key === 'a' || ev.key === 'A') {
+    ev.preventDefault()
+    $('btnAuto')?.click()
+  } else if (ev.key === 'm' || ev.key === 'M') {
+    ev.preventDefault()
+    $('btnOverride')?.click()
+  } else if (['1', '2', '3', '4'].includes(ev.key)) {
+    const heroIds = ['seraphina', 'orin', 'kira', 'bram']
+    const id = heroIds[Number(ev.key) - 1]
+    if (id) {
+      ev.preventDefault()
+      selectHero(id)
+    }
+  }
+})
 
 // Campfire Tactical Order
 async function submitOrder() {
@@ -926,9 +1101,18 @@ for (const chip of document.querySelectorAll('.chip')) {
   }
 }
 
-// Code editor Save & Rollback
+// Code editor Save & Rollback (with live synced TS syntax highlight overlay)
 $('codeEditor').addEventListener('input', () => {
   editorDirty = true
+  syncCodeHighlight()
+})
+$('codeEditor').addEventListener('scroll', () => {
+  const ed = $('codeEditor')
+  const hl = $('codeHighlight')
+  if (hl) {
+    hl.scrollTop = ed.scrollTop
+    hl.scrollLeft = ed.scrollLeft
+  }
 })
 
 $('btnSaveCode').onclick = async () => {
@@ -1020,6 +1204,32 @@ $('btnTriggerLiveCode').onclick = async () => {
   }
 }
 
+// SSE Live Coding & Floor Playbook Stream
+let codingSse = null
+function connectCodingSse() {
+  if (typeof EventSource === 'undefined') return
+  try {
+    codingSse?.close()
+    codingSse = new EventSource('/api/coding-stream?sse=1')
+    const handle = (ev) => {
+      try {
+        const data = JSON.parse(ev.data)
+        if (!gameState) return
+        if (data.agents) gameState.liveCoding = { enabled: data.enabled, totalSyntheses: data.totalSyntheses, totalSwaps: data.totalSwaps, agents: data.agents, stream: data.stream }
+        if (data.knowledge) gameState.knowledge = data.knowledge
+        renderLiveCodingObservatory()
+        renderFloorPlaybook()
+      } catch {
+        // ignore malformed chunk
+      }
+    }
+    codingSse.addEventListener('snapshot', handle)
+    codingSse.addEventListener('coding', handle)
+  } catch {
+    // degrade cleanly to polling
+  }
+}
+
 // Polling loop when Auto-Run is active, banter arrives, or autonomous coding is active
 setInterval(async () => {
   if (!gameState) return
@@ -1036,4 +1246,6 @@ setInterval(async () => {
 }, 550)
 
 // Boot
-refreshState().catch((err) => console.error('Boot error:', err))
+refreshState()
+  .then(() => connectCodingSse())
+  .catch((err) => console.error('Boot error:', err))

@@ -12,7 +12,13 @@ import {
   localTier as sharedLocalTier,
   probeTinkerHealth,
 } from '../routines/tiers.mjs'
-import { diffLines, createTelemetryBus, createCodebaseStore, createLiveCodingLoop } from '../routines/harness.mjs'
+import {
+  diffLines,
+  createTelemetryBus,
+  createCodebaseStore,
+  createKnowledgeLedger,
+  createLiveCodingLoop,
+} from '../routines/harness.mjs'
 import { founders, manual, verifyHabits, compose } from './routine.mjs'
 import { livesOf } from './dwarves.mjs'
 import {
@@ -532,8 +538,20 @@ function summarizeDiff(diff = []) {
 function getCoderRegistry(s) {
   let reg = liveCodersMap.get(s)
   if (!reg) {
+    const ledger = createKnowledgeLedger({ maxEntries: 32 })
+    ledger.record({
+      key: 'hold:seed:safety',
+      category: 'hold',
+      rule: 'Coordinate work across dwarves and keep food, timber, and cavern supports steady before pushing deep.',
+      evidence: 'Hold Charter · Day 1',
+      scoreDelta: 2,
+      author: 'Steward',
+      outcome: 'verified',
+      tags: ['charter'],
+    })
     reg = {
       perDwarf: new Map(), // dwarfId -> { store, loop, startedAt, lastTrigger }
+      ledger,
       stream: [],
       seq: 0,
       listeners: new Set(),
@@ -542,6 +560,11 @@ function getCoderRegistry(s) {
     liveCodersMap.set(s, reg)
   }
   return reg
+}
+
+/** Shared cross-dwarf Hold Playbook ledger for this hold instance. */
+export function knowledgeLedgerOf(s) {
+  return getCoderRegistry(s).ledger
 }
 
 export function pushCodingEvent(s, entry) {
@@ -600,6 +623,16 @@ export function detectLiveCodingTrigger(s, d) {
 
   // 3. Crawler wounds — coordinate defense via ctx.board & ctx.rally
   if ((r.wounds ?? 0) > marks.wounds) {
+    knowledgeLedgerOf(s).record({
+      key: `raid:wounds:${d.id}:day${dayOf(s.t)}`,
+      category: 'raid',
+      rule: `${d.name.split(' ')[0]} took crawler wounds; rally allies and retreat to heal when injured.`,
+      evidence: `Day ${dayOf(s.t)} · ${r.wounds} wounds`,
+      scoreDelta: 2,
+      author: d.name.split(' ')[0],
+      outcome: 'verified',
+      tags: ['raid', 'combat'],
+    })
     return {
       trigger: 'crawler_wounds',
       detail: `Wounded ${r.wounds}× by crawlers`,
@@ -693,14 +726,18 @@ function ensureDwarfLiveCoder(s, d, mind, { cooldownMs = 12000, synthesize = nul
     store,
     cooldownMs,
     telemetryBus: mind.bus ?? null,
-    synthesize: async ({ agentId, reason, currentCode, context }) => {
+    knowledgeLedger: reg.ledger,
+    synthesize: async ({ agentId, reason, currentCode, context, knowledgeDigest }) => {
       const customSynth = synthesize ?? mind.liveSynthesize ?? null
       if (typeof customSynth === 'function') {
-        return customSynth({ s, dwarf: d, agentId, reason, currentCode, context })
+        return customSynth({ s, dwarf: d, agentId, reason, currentCode, context, knowledgeDigest })
       }
       if (mind.offline) return null
       const orders = [...s.orders, ...d.orders].sort((a, b) => a.t - b.t).map((o) => o.text)
-      const request = context?.request || `Autonomous mid-day upgrade (${reason}): improve ${d.name.split(' ')[0]}'s concurrency & supply-chain habits using ctx.locks, ctx.logistics.bottleneck(), ctx.flow, and ctx.board.`
+      const baseRequest =
+        context?.request ||
+        `Autonomous mid-day upgrade (${reason}): improve ${d.name.split(' ')[0]}'s concurrency & supply-chain habits using ctx.locks, ctx.logistics.bottleneck(), ctx.flow, and ctx.board.`
+      const request = knowledgeDigest ? `${baseRequest}\n\n${knowledgeDigest}` : baseRequest
       const res = await mind.scheduler.run(
         'charter',
         { dwarf: card(d), request, habits: currentCode, orders, report: sentences(d.report, d), order: context?.order ?? null },
@@ -710,6 +747,8 @@ function ensureDwarfLiveCoder(s, d, mind, { cooldownMs = 12000, synthesize = nul
       return {
         code: res.value.habits,
         note: res.value.note || `Live fix: ${reason}`,
+        lesson: res.value.note || `Verified live adaptation for ${reason.replace(/_/g, ' ')}`,
+        category: reason === 'crawler_wounds' ? 'raid' : 'evolution',
         rehearsal: res.rehearsal ?? null,
         trigger: reason,
       }
@@ -879,6 +918,7 @@ export function codingStreamOf(s, limit = 24) {
     board: boardSnapshot(s, 14),
     lineages: (s.lineages ?? []).slice(-12),
     telemetry: (s.telemetry ?? []).slice(-36),
+    knowledge: reg.ledger.snapshot(16),
     hazards: {
       maxStress: maxRoofStress(s),
       unstableCount: unstableTilesSnapshot(s).length,
@@ -1291,6 +1331,16 @@ function settle(s, key, outcome, mind) {
         order,
         rehearsal: result?.rehearsal ?? null,
       })
+      knowledgeLedgerOf(s).record({
+        key: `rehearsal:reject:${d.id}:${String(why).slice(0, 40)}`,
+        category: 'rehearsal',
+        rule: `Avoid rehearsal failure: ${String(why).slice(0, 150)}`,
+        evidence: `Day ${dayOf(s.t)} · ${d.name.split(' ')[0]}`,
+        scoreDelta: -1,
+        author: d.name.split(' ')[0],
+        outcome: 'rejected',
+        tags: ['rehearsal'],
+      })
       return
     }
     const newHabits = result.value.habits
@@ -1310,6 +1360,17 @@ function settle(s, key, outcome, mind) {
       order,
       attempts: result.attempts,
       rehearsal: result.rehearsal ?? null,
+    })
+    const passedChecks = result.rehearsal?.results?.filter((x) => x.ok).length ?? 0
+    knowledgeLedgerOf(s).record({
+      key: `rehearsal:charter:${d.id}:v${version}`,
+      category: d.writingReason === 'review' ? 'dawn' : 'rehearsal',
+      rule: result.value.note || `Verified charter update for ${d.name.split(' ')[0]}`,
+      evidence: `v${version} · ${passedChecks} rehearsal checks passed`,
+      scoreDelta: result.rehearsal?.orderVerified ? 4 : 2,
+      author: d.name.split(' ')[0],
+      outcome: 'verified',
+      tags: [d.writingReason || 'charter'],
     })
     d.routine = { habits: newHabits, code: compose(newHabits), since: s.t, version }
     d.state = {}
@@ -1347,7 +1408,7 @@ export function rewrite(s, d, mind, priority, reason, customPrompt = null) {
   const orders = [...s.orders, ...d.orders].sort((a, b) => a.t - b.t).map((o) => o.text)
   const orderText = customPrompt ? String(customPrompt).trim() : reason === 'order' ? (orders.at(-1) ?? null) : null
   d.writingOrder = orderText
-  const request = customPrompt
+  const baseRequest = customPrompt
     ? `Carry out this directive: "${orderText}".`
     : reason === 'order'
       ? `Carry out the newest order: "${orderText}".`
@@ -1356,6 +1417,8 @@ export function rewrite(s, d, mind, priority, reason, customPrompt = null) {
         : reason === 'evolve'
           ? `Improve ${d.name.split(' ')[0]}'s habits for their trait (${d.trait}) and current hold conditions.`
           : `Write ${d.name.split(' ')[0]}'s first habits: two to four rules that show their trait, ${d.trait}.`
+  const playbook = knowledgeLedgerOf(s).digest(420)
+  const request = playbook ? `${baseRequest}\n\n${playbook}` : baseRequest
   mind.scheduler.request(
     key,
     'charter',
@@ -1378,6 +1441,18 @@ export async function applyHabits(s, d, habits, { note = 'Habits forged by the o
   const diff = diffLines(before, trimmed)
   const rehearsal = { results: ver.results, orderVerified: ver.orderVerified, order: activeOrder }
   if (dryRun || !ver.ok) {
+    if (!ver.ok && !dryRun) {
+      knowledgeLedgerOf(s).record({
+        key: `rehearsal:forge-reject:${d.id}:${String(ver.problems[0] || '').slice(0, 40)}`,
+        category: 'rehearsal',
+        rule: `Rehearsal rejected draft: ${String(ver.problems[0] || 'check failed').slice(0, 150)}`,
+        evidence: `Code Forge · ${d.name.split(' ')[0]}`,
+        scoreDelta: -1,
+        author: d.name.split(' ')[0],
+        outcome: 'rejected',
+        tags: ['rehearsal', 'forge'],
+      })
+    }
     return { ok: ver.ok, problems: ver.problems, rehearsal, diff }
   }
   const version = (d.history?.length ?? 0) + 1
@@ -1403,6 +1478,17 @@ export async function applyHabits(s, d, habits, { note = 'Habits forged by the o
   d.state = {}
   d.writing = null
   if (ver.orderVerified || !activeOrder) d.unheeded = []
+  const passedCount = rehearsal.results?.filter((x) => x.ok).length ?? 0
+  knowledgeLedgerOf(s).record({
+    key: `rehearsal:forge:${d.id}:v${version}`,
+    category: 'rehearsal',
+    rule: cleanNote,
+    evidence: `v${version} · ${passedCount}/${rehearsal.results?.length ?? 0} rehearsals passed`,
+    scoreDelta: ver.orderVerified ? 4 : 2,
+    author: d.name.split(' ')[0],
+    outcome: 'verified',
+    tags: ['rehearsal', author],
+  })
   const { added, removed, compact } = summarizeDiff(diff)
   pushCodingEvent(s, {
     kind: 'swap',
@@ -1474,13 +1560,69 @@ export function rollbackHabits(s, d, targetVersion = null) {
 function morning(s, mind) {
   const { day, reports } = s.dawn
   s.dawn = null
+  const ledger = knowledgeLedgerOf(s)
+  let totalWounds = 0
+  let totalCollisions = 0
   for (const d of s.dwarves) {
+    const r = reports[d.id]
+    if (r) {
+      totalWounds += r.wounds ?? 0
+      totalCollisions += r.collisions ?? 0
+    }
     if (d._lcMarks) {
       d._lcMarks.collisions = 0
       d._lcMarks.idle = 0
       d._lcMarks.wounds = 0
       d._lcMarks.errors = 0
     }
+  }
+  const bn = analyzeBottleneck(s)
+  if (totalWounds > 0) {
+    ledger.record({
+      key: `dawn:raid:day${day}`,
+      category: 'raid',
+      rule: 'Post crawler alerts early and group defenders near lit braziers and ballistas before nightfall.',
+      evidence: `Dawn ${day} debrief · ${totalWounds} wounds overnight`,
+      scoreDelta: 3,
+      author: 'Steward',
+      outcome: 'verified',
+      tags: ['dawn', 'raid'],
+    })
+  }
+  if (totalCollisions > 0) {
+    ledger.record({
+      key: `dawn:locks:day${day}`,
+      category: 'dawn',
+      rule: 'Partition veins and workshops across dwarves to avoid crowded dig tiles and stalled hauls.',
+      evidence: `Dawn ${day} debrief · ${totalCollisions} collisions`,
+      scoreDelta: 2,
+      author: 'Steward',
+      outcome: 'verified',
+      tags: ['dawn', 'logistics'],
+    })
+  }
+  if (bn?.stationBuilt && bn.missingInput) {
+    ledger.record({
+      key: `dawn:supply:${bn.recipe}:${bn.missingInput}`,
+      category: 'dawn',
+      rule: `Keep ${bn.station} stocked with ${bn.missingInput} so ${bn.recipe} production keeps flowing.`,
+      evidence: `Dawn ${day} · wealth ${wealth(s)}`,
+      scoreDelta: 3,
+      author: 'Steward',
+      outcome: 'verified',
+      tags: ['dawn', 'supply'],
+    })
+  } else {
+    ledger.record({
+      key: `dawn:progress:day${day}`,
+      category: 'dawn',
+      rule: `Hold reached ${wealth(s)} wealth entering Day ${day}; keep relics, ale, and runic gear moving.`,
+      evidence: `Dawn ${day} census`,
+      scoreDelta: 2,
+      author: 'Steward',
+      outcome: 'verified',
+      tags: ['dawn'],
+    })
   }
   const c = census(s)
   if (mind.offline) s.plan = { priorities: stewardRule(c), note: '' }

@@ -416,6 +416,11 @@ function renderRoundModal(snap) {
     nextTierBtn.classList.add('hidden')
   }
 
+  const modalPb = $('modal-playbook')
+  if (modalPb && snap.knowledge) {
+    modalPb.innerHTML = `<div class="modal-pb-head"><span>CROSS-ROUND TACTICAL PLAYBOOK</span><span>${snap.knowledge.count || 0} lessons</span></div><div class="modal-pb-list">${renderPlaybookHtml(snap.knowledge, 4)}</div>`
+  }
+
   const evo = snap.evolution || {}
   const blueList = evo.blue || []
   if (blueList.length) {
@@ -512,19 +517,49 @@ function closeCodingDrawer() {
   $('coding-drawer').classList.add('hidden')
 }
 
-async function refreshCodingStream() {
-  try {
-    const data = await api('/api/coding-stream?limit=24')
-    lastCodingSeq = data.seq ?? 0
-    const toggleBtn = $('btn-toggle-autocode')
+function renderPlaybookHtml(knowledge, limit = 5) {
+  const entries = knowledge?.entries || []
+  if (!entries.length) {
+    return '<div class="evo-placeholder">Cross-round lessons from combat swaps and round outcomes will accumulate here.</div>'
+  }
+  return entries
+    .slice(0, limit)
+    .map(
+      (k) => `<div class="pb-item ${k.outcome === 'rejected' ? 'pitfall' : 'verified'}">
+        <div class="pb-top">
+          <span class="pb-cat">${escapeHtml(k.category)}</span>
+          <span class="pb-author">${escapeHtml((k.authors || []).slice(0, 2).join(', ') || 'Squad')}</span>
+          ${k.observations > 1 ? `<span class="pb-cnt">×${k.observations}</span>` : ''}
+        </div>
+        <div class="pb-rule">${escapeHtml(k.rule)}</div>
+        ${k.evidence ? `<div class="pb-ev">${escapeHtml(k.evidence)}</div>` : ''}
+      </div>`,
+    )
+    .join('')
+}
+
+function renderCodingStreamData(data) {
+  if (!data) return
+  lastCodingSeq = data.seq ?? lastCodingSeq
+  const toggleBtn = $('btn-toggle-autocode')
+  if (toggleBtn && typeof data.autoLiveCoding === 'boolean') {
     toggleBtn.textContent = data.autoLiveCoding ? 'Auto-Code: ON' : 'Auto-Code: OFF'
     toggleBtn.className = `mini-btn ${data.autoLiveCoding ? 'green' : 'red'}`
+  }
 
-    const loops = Object.values(data.loops || {})
-    const swaps = loops.reduce((s, l) => s + (l.acceptedSyntheses || 0), 0)
+  const loops = Object.values(data.loops || {})
+  const swaps = loops.reduce((s, l) => s + (l.acceptedSyntheses || 0), 0)
+  if ($('coding-stream-total')) {
     $('coding-stream-total').textContent = `${data.stream?.length || 0} events · ${swaps} auto-swaps`
+  }
 
-    const botNameMap = new Map((latestState?.bots || []).map((b) => [b.id, b.name]))
+  const pbEl = $('coding-playbook')
+  if (pbEl && data.knowledge) {
+    pbEl.innerHTML = renderPlaybookHtml(data.knowledge, 6)
+  }
+
+  const botNameMap = new Map((latestState?.bots || []).map((b) => [b.id, b.name]))
+  if ($('coding-loops-grid')) {
     $('coding-loops-grid').innerHTML = loops
       .map((l) => {
         const team = l.agentId.startsWith('red-') ? 'red' : 'blue'
@@ -542,8 +577,10 @@ async function refreshCodingStream() {
         </div>`
       })
       .join('')
+  }
 
-    const items = data.stream || []
+  const items = data.stream || []
+  if ($('coding-stream-list')) {
     $('coding-stream-list').innerHTML = items.length
       ? items
           .map((item) => {
@@ -591,6 +628,39 @@ async function refreshCodingStream() {
           })
           .join('')
       : '<div class="evo-placeholder">No syntheses yet — bots will automatically author &amp; spar-test geometric scripts as combat telemetry flags missed shots, incoming fire, or portal ambushes!</div>'
+  }
+}
+
+let codingSse = null
+function connectCodingStreamSse() {
+  if (typeof EventSource === 'undefined' || codingSse) return
+  try {
+    const es = new EventSource('/api/coding-stream?stream=1')
+    codingSse = es
+    es.addEventListener('snapshot', (e) => {
+      try {
+        const data = JSON.parse(e.data)
+        if (codingDrawerOpen) renderCodingStreamData(data)
+      } catch {}
+    })
+    es.addEventListener('code', (e) => {
+      try {
+        const msg = JSON.parse(e.data)
+        if (msg?.snapshot && codingDrawerOpen) renderCodingStreamData(msg.snapshot)
+      } catch {}
+    })
+    es.onerror = () => {
+      es.close()
+      codingSse = null
+    }
+  } catch {}
+}
+
+async function refreshCodingStream() {
+  connectCodingStreamSse()
+  try {
+    const data = await api('/api/coding-stream?limit=24')
+    renderCodingStreamData(data)
   } catch {
     // Ignore transient poll failure
   }
@@ -993,6 +1063,8 @@ $('btn-spark-red').addEventListener('click', async () => {
   }
 })
 
+$('btn-audio').textContent = sound.enabled ? 'SFX: On' : 'SFX: Off'
+$('btn-audio').classList.toggle('active', sound.enabled)
 $('btn-audio').addEventListener('click', () => {
   const on = sound.toggle()
   $('btn-audio').textContent = on ? 'SFX: On' : 'SFX: Off'

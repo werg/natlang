@@ -2890,7 +2890,7 @@ export function applyGazetteEvent(city, edition) {
   pushLog(city, { kind: 'gazette', text: `GAZETTE: ${edition.headline} — ${edition.subline}` })
 }
 
-/** Build the plain JSON observation handed into a Guild's QuickJS sandbox doctrine. */
+/** Build the plain JSON observation handed into a Guild's Native V8 sandbox doctrine. */
 export function buildGuildObservation(city, guildId, standingOrders = []) {
   const g = city.guilds[guildId]
   const pacts = {}

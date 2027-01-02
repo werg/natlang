@@ -14,6 +14,8 @@ import {
   GENOME_BUDGET,
   TRAIT_MIN,
   TRAIT_MAX,
+  ASCENSION_SCENARIOS,
+  evaluateAscensionScenario,
   createPlanet,
   stepBiosphere,
   applyMiracle,
@@ -434,7 +436,7 @@ test('symbolic dialect coining and cross-tribe loanword exchange on trade and co
   assert.ok(loan && loan.loanword === true && loan.borrowedFrom === 'mosskin')
 })
 
-test('QuickJS sandbox exposes ctx.field, ctx.genetics, and ctx.language end-to-end', async () => {
+test('Native V8 sandbox exposes ctx.field, ctx.genetics, and ctx.language end-to-end', async () => {
   const script = `
     const cap = ctx.settlements[0];
     if (!cap) return [];
@@ -498,7 +500,7 @@ test('createLiveCodingLoop continuously rewrites, verifies, and hot-swaps tribe 
   }
 })
 
-test('ctx.terraform (terrace, grove, canal, shrine) raises fertility/moisture and runs end-to-end in QuickJS', async () => {
+test('ctx.terraform (terrace, grove, canal, shrine) raises fertility/moisture and runs end-to-end in Native V8', async () => {
   const planet = createPlanet({ seed: 2026 })
   const solari = planet.tribes.solari
   solari.food = 60
@@ -526,7 +528,7 @@ test('ctx.terraform (terrace, grove, canal, shrine) raises fertility/moisture an
   }
   assert.equal(solari.terraformsBuilt, 4)
 
-  // QuickJS sandbox script calling ctx.terraform passes verification and emits terraform action
+  // Native V8 sandbox script calling ctx.terraform passes verification and emits terraform action
   const tfScript = `
     const cap = ctx.settlements[0];
     if (!cap) return [];
@@ -826,7 +828,7 @@ test('Myth-to-Law Governance: ctx.law.enact compiles myths into enforceable laws
   stepBiosphere(pHerd)
   assert.equal(herd.domesticatedBy, 'ashwalkers', 'herd_sanctuary must accelerate wildlife domestication')
 
-  // 5. QuickJS sandbox exposes ctx.law.enact() and cross-tribe ctx.law.active(otherTribeId)
+  // 5. Native V8 sandbox exposes ctx.law.enact() and cross-tribe ctx.law.active(otherTribeId)
   const lawScript = `
     const cap = ctx.settlements[0];
     if (!cap) return [];
@@ -858,7 +860,7 @@ test('Myth-to-Law Governance: ctx.law.enact compiles myths into enforceable laws
     steps: 650,
     memoryMB: 14,
   })
-  assert.equal(out.kind, 'done', `QuickJS ctx.law execution failed: ${JSON.stringify(out)}`)
+  assert.equal(out.kind, 'done', `Native V8 ctx.law execution failed: ${JSON.stringify(out)}`)
   assert.ok(out.value.some((a) => a.type === 'enactLaw' && a.lawKind === 'monolith_tithe'))
 })
 
@@ -893,7 +895,7 @@ test('Tectonic & Monsoon World Cycles raise volcanic islets, freeze Ice Drift la
     assert.ok(sampleBridge, 'Expected at least one tile with iceBridge=true')
     assert.equal(sampleBridge.passable, true, 'Ice Drift bridge tiles must be passable overland')
 
-    // Verify ctx.field.climateForecast() inside QuickJS sees the active Ice Drift bridges
+    // Verify ctx.field.climateForecast() inside Native V8 sees the active Ice Drift bridges
     const cfScript = `
       const cap = ctx.settlements[0];
       if (!cap) return [];
@@ -910,7 +912,7 @@ test('Tectonic & Monsoon World Cycles raise volcanic islets, freeze Ice Drift la
       steps: 650,
       memoryMB: 14,
     })
-    assert.equal(out.kind, 'done', `climateForecast QuickJS run failed: ${JSON.stringify(out)}`)
+    assert.equal(out.kind, 'done', `climateForecast Native V8 run failed: ${JSON.stringify(out)}`)
 
     // Step epoch so queued world_cycle trigger fires autonomous createLiveCodingLoop adaptation!
     const beforeVer = session.getTribeDetail('solari').version
@@ -961,7 +963,7 @@ test('Symbiosis & Food-Web Telemetry (ctx.field.ecosystemHealth) quantifies biod
   assert.equal(withStock.domesticatedHerds, 1)
   assert.equal(withStock.domesticatedStock, 9)
 
-  // QuickJS sandbox exposes ctx.field.ecosystemHealth() cleanly
+  // Native V8 sandbox exposes ctx.field.ecosystemHealth() cleanly
   const ecoScript = `
     const cap = ctx.settlements[0];
     if (!cap) return [];
@@ -993,9 +995,136 @@ test('Symbiosis & Food-Web Telemetry (ctx.field.ecosystemHealth) quantifies biod
     steps: 650,
     memoryMB: 14,
   })
-  assert.equal(out.kind, 'done', `ecosystemHealth QuickJS run failed: ${JSON.stringify(out)}`)
+  assert.equal(out.kind, 'done', `ecosystemHealth Native V8 run failed: ${JSON.stringify(out)}`)
   assert.ok(out.value.some((a) => a.type === 'enactLaw' && a.lawKind === 'forest_taboo'))
 
   if (prevEdenModel === undefined) delete process.env.EDEN_MODEL
   else process.env.EDEN_MODEL = prevEdenModel
+})
+
+test('Ascension Scenarios (Age of Wonders, First Contact Harmony, Volcanic Winter), Start-Paused Presence, Shared Knowledge Ledger, SSE & Genesis Showcase', async () => {
+  const prevEdenModel = process.env.EDEN_MODEL
+  process.env.EDEN_MODEL = 'off'
+
+  try {
+    // 1. All 3 Ascension Scenarios evaluate and achieve cleanly
+    assert.equal(ASCENSION_SCENARIOS.length, 3)
+
+    // Scenario A: Age of Wonders (3 monuments)
+    const pWonders = createPlanet({ seed: 2026, scenarioId: 'age_of_wonders' })
+    assert.equal(evaluateAscensionScenario(pWonders).achieved, false)
+    pWonders.tribes.solari.monumentsBuilt = 1
+    pWonders.tribes.tideborn.monumentsBuilt = 1
+    pWonders.tribes.mosskin.monumentsBuilt = 1
+    const resWonders = evaluateAscensionScenario(pWonders)
+    assert.equal(resWonders.achieved, true, 'Age of Wonders should achieve at 3 monuments')
+    assert.equal(resWonders.summary.totalMonuments, 3)
+
+    // Scenario B: First Contact Harmony (4 tribes in active treaties + 6 shared loanwords)
+    const pHarmony = createPlanet({ seed: 2026, scenarioId: 'first_contact_harmony' })
+    assert.equal(evaluateAscensionScenario(pHarmony).achieved, false)
+    for (const a of TRIBE_IDS) {
+      for (const b of TRIBE_IDS) {
+        if (a !== b) pHarmony.tribes[a].relations[b] = { status: 'allied', trust: 80, metEpoch: 2, treaties: ['Sea Pact'] }
+      }
+      pHarmony.tribes[a].lexicon.push({ word: `loan-${a}-1`, concept: 'star', glyph: '✦', borrowedFrom: 'solari' })
+      pHarmony.tribes[a].lexicon.push({ word: `loan-${a}-2`, concept: 'tide', glyph: '≈', borrowedFrom: 'tideborn' })
+    }
+    const resHarmony = evaluateAscensionScenario(pHarmony)
+    assert.equal(resHarmony.achieved, true, 'First Contact Harmony should achieve when all 4 tribes allied with high shared language')
+
+    // Scenario C: Volcanic Winter Survival (epoch >= 40 & >= 3 thriving tribes pop >= 15)
+    const pVolc = createPlanet({ seed: 2026, scenarioId: 'volcanic_winter' })
+    pVolc.epoch = 40
+    pVolc.tribes.solari.population = 20
+    pVolc.tribes.tideborn.population = 18
+    pVolc.tribes.mosskin.population = 16
+    const resVolc = evaluateAscensionScenario(pVolc)
+    assert.equal(resVolc.achieved, true, 'Volcanic Winter Survival should achieve at epoch 40 with 3 thriving tribes')
+
+    // 2. HTTP Server: start-paused until first client connects, 15s idle auto-pause, SSE, Knowledge Ledger, Showcase & Scenario APIs
+    const { server, session, checkIdlePause, setSeenAtForTest } = createEdenServer({
+      seed: 2026,
+      autoStart: true,
+      idlePauseMs: 400,
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const base = `http://127.0.0.1:${port}`
+
+    try {
+      // Starts paused even with autoStart: true until a player client connects (/api/health does NOT unpause)
+      assert.equal(session.getPublicState().paused, true)
+      const h = await (await fetch(`${base}/api/health`)).json()
+      assert.equal(h.paused, true)
+
+      // First /api/state connects -> auto-resumes & exposes ascension, scenarios & shared knowledge ledger
+      const st1 = await (await fetch(`${base}/api/state`)).json()
+      assert.equal(st1.paused, false)
+      assert.ok(st1.seenAt > 0)
+      assert.ok(st1.knowledge && Array.isArray(st1.knowledge.entries))
+      assert.ok(st1.ascension && Array.isArray(st1.scenarios) && st1.scenarios.length === 3)
+
+      // Idle beyond idlePauseMs -> auto-pauses cleanly
+      setSeenAtForTest(Date.now() - 1500)
+      assert.equal(checkIdlePause(), true)
+      assert.equal(session.getPublicState().paused, true)
+
+      // Switch scenario via POST /api/scenario
+      const scSwitch = await fetch(`${base}/api/scenario`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scenarioId: 'first_contact_harmony' }),
+      }).then((r) => r.json())
+      assert.equal(scSwitch.ok, true)
+      assert.equal(scSwitch.scenarioId, 'first_contact_harmony')
+
+      // 1-click Live Genesis Showcase drops Monolith, summons Monsoon, whispers Tideborn & populates Playbook
+      const monoBefore = session.getPlanet().monoliths.length
+      const showcase = await fetch(`${base}/api/showcase`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }).then((r) => r.json())
+      assert.equal(showcase.ok, true)
+      assert.ok(showcase.state.monoliths.length >= monoBefore + 1, 'Genesis Showcase should drop a new Monolith')
+      assert.ok(showcase.state.knowledge.count >= 2, 'Genesis Showcase should populate shared Knowledge Ledger')
+
+      // Dismiss Ascension ("Keep Sandboxing")
+      const dis = await fetch(`${base}/api/ascension/dismiss`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      }).then((r) => r.json())
+      assert.equal(dis.ok, true)
+      assert.equal(dis.state.ascension.dismissed, true)
+
+      // SSE /api/coding-stream?sse=1 streams snapshot with knowledge
+      const ac = new AbortController()
+      const sseRes = await fetch(`${base}/api/coding-stream?sse=1`, { signal: ac.signal })
+      assert.equal(sseRes.status, 200)
+      assert.ok((sseRes.headers.get('content-type') || '').includes('text/event-stream'))
+      const reader = sseRes.body.getReader()
+      const chunk = await reader.read()
+      const text = new TextDecoder().decode(chunk.value)
+      ac.abort()
+      assert.ok(text.includes('event: snapshot') && text.includes('"knowledge"'))
+
+      // Static frontend assets contain TS syntax highlighting, Ascension modal, Genesis Showcase, & Skyfire shake/flash
+      const [html, appJs, planetJs] = await Promise.all([
+        fetch(`${base}/`).then((r) => r.text()),
+        fetch(`${base}/app.js`).then((r) => r.text()),
+        fetch(`${base}/planet.js`).then((r) => r.text()),
+      ])
+      assert.ok(html.includes('scenario-select') && html.includes('ascension-modal') && html.includes('btn-showcase') && html.includes('code-highlight'))
+      assert.ok(appJs.includes('highlightTs') && appJs.includes('renderKnowledgePlaybook') && appJs.includes('EventSource'))
+      assert.ok(planetJs.includes('lightningFlash') && planetJs.includes('shakeTime') && planetJs.includes('unlockOnGesture'))
+    } finally {
+      await session.close()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  } finally {
+    if (prevEdenModel === undefined) delete process.env.EDEN_MODEL
+    else process.env.EDEN_MODEL = prevEdenModel
+  }
 })

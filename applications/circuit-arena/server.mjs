@@ -1,6 +1,6 @@
 // Circuit Arena: Code-Bot Colosseum — HTTP Server & Live Match Coordinator.
 // Serves the zero-dependency Cyber-Colosseum UI on PORT (default 4176) and runs the
-// 20 Hz tactical physics + staggered QuickJS bot execution + async Tinker orchestration,
+// 20 Hz tactical physics + staggered Native V8 bot execution + async Tinker orchestration,
 // including Modular Mech Loadouts, 5 Dynamic Arenas, and Generative Custom Arena Forge.
 import { createServer } from 'node:http'
 import { readFileSync, existsSync } from 'node:fs'
@@ -30,7 +30,7 @@ const MIME = {
   '.png': 'image/png',
 }
 
-export function createArenaController({ offline, seed = 1337, tier = 1, mode = 'player', arena = 'classic-colosseum', autoStart = true, autoLiveCoding = true, liveCodeCooldownMs } = {}) {
+export function createArenaController({ offline, seed = 1337, tier = 1, mode = 'player', arena = 'classic-colosseum', autoStart = false, autoLiveCoding = true, liveCodeCooldownMs, idleAutoPauseMs = 15000 } = {}) {
   const mind = createArenaMind({ offline })
   const codebases = createSquadCodebases(tier)
   const loadouts = { ...DEFAULT_LOADOUTS }
@@ -39,6 +39,8 @@ export function createArenaController({ offline, seed = 1337, tier = 1, mode = '
   const recentBlueOrders = []
 
   let state = createMatchState({ round: 1, tier, seed, mode, arena: currentArena, loadouts, blueStrategyNotes: recentBlueOrders })
+  let waitingForClient = !autoStart
+  let seenAt = autoStart ? Date.now() : 0
   if (!autoStart) state.phase = 'paused'
 
   let speed = 1
@@ -293,6 +295,24 @@ export function createArenaController({ offline, seed = 1337, tier = 1, mode = '
       unlockedTier = Math.max(unlockedTier, state.tier + 1)
     }
 
+    const topBlue = [...telemetry.blue].sort((a, b) => b.damageDealt - a.damageDealt)[0]
+    const topRed = [...telemetry.red].sort((a, b) => b.damageDealt - a.damageDealt)[0]
+    const totalBankShots = state.bots.reduce((s, b) => s + (b.stats.bankShots || 0), 0)
+    const totalCrossfires = state.bots.reduce((s, b) => s + (b.stats.crossfireHits || 0), 0)
+    liveCoding.recordLesson({
+      key: `round:${state.round}:outcome`,
+      category: state.winner === 'blue' ? 'victory' : 'counter',
+      rule:
+        state.winner === 'blue'
+          ? `Blue won Round ${state.round} (${state.endReason}); keep feeding ${topBlue?.name || 'Blue Squad'} with crossfire angles and relay control.`
+          : `Crimson took Round ${state.round} (${state.endReason}); neutralize ${topRed?.name || 'Crimson'} early and contest the center relay.`,
+      evidence: `R${state.round} · ${Math.round(telemetry.score.blue)}–${Math.round(telemetry.score.red)}${totalBankShots ? ` · ${totalBankShots} bank-shots` : ''}${totalCrossfires ? ` · ${totalCrossfires} crossfires` : ''}`,
+      scoreDelta: state.winner === 'blue' ? 5 : 2,
+      author: state.winner === 'blue' ? topBlue?.name || 'Blue' : topRed?.name || 'Crimson',
+      outcome: 'verified',
+      tags: ['round', state.arenaId],
+    })
+
     lastRoundEvolution = {
       round: state.round,
       rival: { status: 'evolving' },
@@ -367,6 +387,10 @@ export function createArenaController({ offline, seed = 1337, tier = 1, mode = '
       if (!stepping) {
         stepping = true
         try {
+          if (state.phase === 'running' && idleAutoPauseMs > 0 && seenAt > 0 && Date.now() - seenAt > idleAutoPauseMs) {
+            state.phase = 'paused'
+            addAnnouncer('Match auto-paused after 15s of inactivity. Resume anytime!', 'tactical')
+          }
           if (state.phase === 'running') {
             await stepOnce()
           } else {
@@ -380,6 +404,14 @@ export function createArenaController({ offline, seed = 1337, tier = 1, mode = '
       }
       scheduleLoop()
     }, interval)
+  }
+
+  function noteClientSeen() {
+    seenAt = Date.now()
+    if (waitingForClient) {
+      waitingForClient = false
+      if (state.phase === 'paused') state.phase = 'running'
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -792,6 +824,8 @@ export function createArenaController({ offline, seed = 1337, tier = 1, mode = '
   }
 
   function setPaused(paused) {
+    seenAt = Date.now()
+    waitingForClient = false
     if (state.phase === 'ended') return state.phase
     if (paused === undefined) {
       state.phase = state.phase === 'paused' ? 'running' : 'paused'
@@ -1050,6 +1084,7 @@ export function createArenaController({ offline, seed = 1337, tier = 1, mode = '
       announcer: announcer.slice(0, 10),
       evolution: lastRoundEvolution,
       roundHistory: roundHistory.slice(0, 6),
+      knowledge: liveCoding.knowledge(16),
       tinker: mind.stats(),
       liveCoding: {
         enabled: autoCodeEnabled,
@@ -1082,6 +1117,7 @@ export function createArenaController({ offline, seed = 1337, tier = 1, mode = '
       autoLiveCoding: autoCodeEnabled,
       seq: liveCoding.latestSeq(),
       loops: liveCoding.statuses(),
+      knowledge: liveCoding.knowledge(16),
       stream: liveCoding.stream(since, limit),
     }
   }
@@ -1105,6 +1141,7 @@ export function createArenaController({ offline, seed = 1337, tier = 1, mode = '
     loadouts,
     mind,
     liveCoding,
+    noteClientSeen,
     startLoop: scheduleLoop,
     stepOnce,
     getSnapshot,
@@ -1180,13 +1217,40 @@ export function createArenaServer(controller) {
       }
 
       if (path === '/api/state' && req.method === 'GET') {
+        controller.noteClientSeen()
         const sinceFx = Number(url.searchParams.get('sinceFx') || 0)
         return sendJson(res, 200, controller.getSnapshot(sinceFx))
       }
 
       if (path === '/api/coding-stream' && req.method === 'GET') {
+        controller.noteClientSeen()
         const since = Number(url.searchParams.get('since') || 0)
         const limit = Math.min(48, Math.max(1, Number(url.searchParams.get('limit') || 24)))
+        const wantsSse =
+          url.searchParams.get('stream') === '1' ||
+          String(req.headers.accept || '').includes('text/event-stream')
+        if (wantsSse) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+          })
+          const push = (evName, payload) => {
+            if (!res.writableEnded) res.write(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`)
+          }
+          push('snapshot', controller.getCodingStream(0, limit))
+          const unsub = controller.liveCoding.subscribe((item) => {
+            push('code', { event: item, snapshot: controller.getCodingStream(0, limit) })
+          })
+          const hb = setInterval(() => {
+            if (!res.writableEnded) res.write(': ping\n\n')
+          }, 15000)
+          req.on('close', () => {
+            clearInterval(hb)
+            unsub()
+          })
+          return
+        }
         return sendJson(res, 200, controller.getCodingStream(since, limit))
       }
 
@@ -1329,7 +1393,7 @@ export function createArenaServer(controller) {
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === normalize(process.argv[1])
 if (isMain) {
   const port = Number(process.env.PORT || 4176)
-  const controller = createArenaController({ autoStart: true })
+  const controller = createArenaController({ autoStart: false })
   controller.startLoop()
   const server = createArenaServer(controller)
   server.listen(port, '0.0.0.0', () => {

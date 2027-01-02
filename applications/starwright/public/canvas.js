@@ -55,6 +55,15 @@
         speed: 0.02 + (i % 3) * 0.015,
       }))
       this.t = 0
+      this.lastNow = performance.now()
+      this.seenFx = new Set()
+      this.prevShields = null
+      this.prevRoomIntegrity = {}
+      this.shake = { mag: 0, x: 0, y: 0 }
+      this.sparks = []
+      this.ripples = []
+      this.embers = []
+      this.popups = []
       this.resize()
       window.addEventListener('resize', () => this.resize())
       this.loop = this.loop.bind(this)
@@ -71,23 +80,303 @@
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     }
 
+    addShake(amount = 8) {
+      this.shake.mag = Math.min(18, Math.max(this.shake.mag, amount))
+    }
+
+    spawnSparks(x, y, count = 14, color = '#fbbf24', speed = 135) {
+      for (let i = 0; i < count; i++) {
+        const ang = Math.random() * Math.PI * 2
+        const spd = (0.35 + Math.random() * 0.9) * speed
+        this.sparks.push({
+          x,
+          y,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          life: 0.32 + Math.random() * 0.34,
+          maxLife: 0.66,
+          size: 1.5 + Math.random() * 2.2,
+          color,
+        })
+      }
+      if (this.sparks.length > 220) this.sparks.splice(0, this.sparks.length - 220)
+    }
+
+    spawnRipple(x, y, maxR = 72, color = '#38bdf8', width = 3) {
+      this.ripples.push({ x, y, r: 8, maxR, life: 0.55, maxLife: 0.55, color, width })
+      if (this.ripples.length > 32) this.ripples.shift()
+    }
+
+    spawnPopup(text, x, y, color = '#f87171', scale = 1) {
+      this.popups.push({
+        text,
+        x: x + (Math.random() - 0.5) * 18,
+        y,
+        vy: -34,
+        life: 1.35,
+        maxLife: 1.35,
+        color,
+        scale,
+      })
+      if (this.popups.length > 28) this.popups.shift()
+    }
+
     setState(state) {
       this.state = state
+      if (!state) return
+      const w = this.w || 800
+      const h = this.h || 420
+      const shipScale = Math.min((w * 0.56) / 480, (h * 0.68) / 270)
+      const shipOx = w * 0.08
+      const shipOy = (h - 240 * shipScale) * 0.52
+      const enemyCx = w * 0.80
+      const enemyCy = h * 0.49
+      const roomPt = (roomName) => {
+        const rm = state.rooms?.[roomName] || state.rooms?.Reactor || { x: 240, y: 120 }
+        return { x: shipOx + rm.x * shipScale, y: shipOy + rm.y * shipScale }
+      }
+
+      // Detect shield breach transition
+      const curShields = Number(state.ship?.shields ?? 0)
+      if (this.prevShields !== null && this.prevShields > 0 && curShields <= 0) {
+        const cx = shipOx + 240 * shipScale
+        const cy = shipOy + 120 * shipScale
+        this.addShake(11)
+        this.spawnRipple(cx, cy, 130 * shipScale, '#f43f5e', 4)
+        this.spawnPopup('SHIELD BREACH!', cx, cy - 30 * shipScale, '#fb7185', 1.15)
+      }
+      this.prevShields = curShields
+
+      // Detect room repairs (+REPAIR floating popup)
+      for (const [rmId, rm] of Object.entries(state.rooms || {})) {
+        const prev = this.prevRoomIntegrity[rmId]
+        if (typeof prev === 'number' && rm.integrity > prev + 3) {
+          const pt = roomPt(rmId)
+          this.spawnPopup(`+REPAIR ${rmId.toUpperCase()}`, pt.x, pt.y - 14, '#34d399', 0.95)
+          this.spawnSparks(pt.x, pt.y, 7, '#34d399', 70)
+        }
+        this.prevRoomIntegrity[rmId] = rm.integrity
+      }
+
+      // Process newly arrived FX into screen shake, sparks, ripples & floating popups
+      for (const f of state.fx || []) {
+        if (this.seenFx.has(f.id)) continue
+        this.seenFx.add(f.id)
+        if (f.type === 'hull_hit') {
+          const pt = roomPt(f.room)
+          const amt = Math.max(1, Math.round(Number(f.amount) || 6))
+          this.addShake(Math.min(15, 5 + amt * 0.65))
+          this.spawnSparks(pt.x, pt.y, 18, '#fb923c', 155)
+          this.spawnSparks(pt.x, pt.y, 10, '#f87171', 110)
+          this.spawnPopup(`-${amt} HULL`, pt.x, pt.y - 14, '#f87171', 1.12)
+        } else if (f.type === 'shield_hit') {
+          const pt = roomPt(f.room)
+          const amt = Math.max(1, Math.round(Number(f.amount) || 5))
+          this.addShake(3.2)
+          this.spawnRipple(pt.x, pt.y, 68 * shipScale, '#38bdf8', 3.2)
+          this.spawnRipple(shipOx + 240 * shipScale, shipOy + 120 * shipScale, 125 * shipScale, 'rgba(56,189,248,0.65)', 2)
+          this.spawnSparks(pt.x, pt.y, 10, '#67e8f9', 110)
+          this.spawnPopup(`-${amt} SHD`, pt.x, pt.y - 12, '#38bdf8', 0.95)
+        } else if (f.type === 'laser_enemy' || f.type === 'missile_enemy' || f.type === 'ion_enemy') {
+          const pt = roomPt(f.room)
+          const col = f.type === 'ion_enemy' ? '#a78bfa' : f.type === 'missile_enemy' ? '#fb923c' : '#f87171'
+          this.spawnSparks(pt.x, pt.y, f.type === 'missile_enemy' ? 20 : 12, col, 145)
+          if (f.type === 'missile_enemy') this.addShake(9)
+        } else if (f.type === 'laser_player' || f.type === 'missile_player') {
+          const col = f.type === 'missile_player' ? '#fbbf24' : '#22d3ee'
+          this.spawnSparks(enemyCx - 10, enemyCy, f.type === 'missile_player' ? 22 : 14, col, 165)
+          this.spawnRipple(enemyCx, enemyCy, 48, col, 2.5)
+          const dmg = Math.round((Number(f.hullDmg) || 0) + (Number(f.shieldAbsorb) || 0))
+          if (dmg > 0) this.spawnPopup(`-${dmg}`, enemyCx, enemyCy - 24, col, 1.05)
+        } else if (f.type === 'ewar_hack') {
+          this.spawnRipple(enemyCx, enemyCy, 76, '#c084fc', 3.2)
+          this.spawnSparks(enemyCx, enemyCy, 14, '#c084fc', 115)
+          this.spawnPopup('HACKED!', enemyCx, enemyCy - 30, '#e879f9', 1.12)
+        } else if (f.type === 'enemy_ewar_jam') {
+          const pt = roomPt('Bridge')
+          this.addShake(5.5)
+          this.spawnRipple(pt.x, pt.y, 82 * shipScale, '#f43f5e', 3)
+          this.spawnPopup('E-WAR JAM!', pt.x, pt.y - 20, '#fb7185', 1.05)
+        } else if (f.type === 'ewar_counterjam') {
+          const pt = roomPt('Bridge')
+          this.spawnRipple(pt.x, pt.y, 88 * shipScale, '#22d3ee', 3)
+          this.spawnPopup('BUS SCRUBBED!', pt.x, pt.y - 20, '#67e8f9', 1.0)
+        } else if (f.type === 'breaker_trip') {
+          const pt = roomPt(f.room)
+          this.addShake(7.5)
+          this.spawnSparks(pt.x, pt.y, 18, '#fde047', 130)
+          this.spawnPopup('BREAKER TRIP!', pt.x, pt.y - 18, '#facc15', 1.05)
+        } else if (f.type === 'breaker_reset' || f.type === 'cool_burst') {
+          const pt = roomPt(f.room || 'Reactor')
+          this.spawnRipple(pt.x, pt.y, 58 * shipScale, '#34d399', 2.4)
+          this.spawnPopup(f.type === 'cool_burst' ? 'COOLED!' : '+ONLINE', pt.x, pt.y - 16, '#34d399', 0.95)
+        } else if (f.type === 'enemy_explode') {
+          this.addShake(14)
+          this.spawnSparks(enemyCx, enemyCy, 42, '#fb923c', 220)
+          this.spawnSparks(enemyCx, enemyCy, 24, '#fef08a', 170)
+          this.spawnRipple(enemyCx, enemyCy, 118, '#fbbf24', 4)
+          this.spawnPopup('TARGET DESTROYED!', enemyCx, enemyCy - 36, '#fde047', 1.2)
+        } else if (f.type === 'solar_flare') {
+          this.addShake(6.5)
+          this.spawnPopup('SOLAR FLARE!', w * 0.5, h * 0.22, '#fbbf24', 1.1)
+        }
+      }
+      if (this.seenFx.size > 240) {
+        this.seenFx = new Set((state.fx || []).map((f) => f.id))
+      }
+    }
+
+    stepParticles(dt, s, geom) {
+      // Decay hull-hit screen shake
+      if (this.shake.mag > 0.15) {
+        this.shake.mag = Math.max(0, this.shake.mag - dt * 26)
+        this.shake.x = (Math.random() - 0.5) * 2 * this.shake.mag
+        this.shake.y = (Math.random() - 0.5) * 2 * this.shake.mag
+      } else {
+        this.shake.mag = 0
+        this.shake.x = 0
+        this.shake.y = 0
+      }
+
+      // Emit continuous glowing embers in burning rooms
+      if (s && geom) {
+        for (const rm of Object.values(s.rooms || {})) {
+          if ((rm.fire || 0) > 4 && Math.random() < Math.min(0.65, (rm.fire / 100) * 0.65 + 0.12)) {
+            const rx = geom.shipOx + (rm.x + (Math.random() - 0.5) * (rm.w || 46) * 0.7) * geom.shipScale
+            const ry = geom.shipOy + (rm.y + (Math.random() - 0.5) * (rm.h || 34) * 0.5) * geom.shipScale
+            this.embers.push({
+              x: rx,
+              y: ry,
+              vx: (Math.random() - 0.5) * 18,
+              vy: -(22 + Math.random() * 34),
+              life: 0.45 + Math.random() * 0.55,
+              maxLife: 1.0,
+              size: 1.4 + Math.random() * 2.1,
+              color: Math.random() > 0.4 ? '#fb923c' : '#fde047',
+            })
+          }
+        }
+        if (this.embers.length > 160) this.embers.splice(0, this.embers.length - 160)
+      }
+
+      for (let i = this.sparks.length - 1; i >= 0; i--) {
+        const p = this.sparks[i]
+        p.x += p.vx * dt
+        p.y += p.vy * dt
+        p.vx *= 0.94
+        p.vy *= 0.94
+        p.life -= dt
+        if (p.life <= 0) this.sparks.splice(i, 1)
+      }
+      for (let i = this.embers.length - 1; i >= 0; i--) {
+        const e = this.embers[i]
+        e.x += (e.vx + Math.sin(this.t * 9 + i) * 10) * dt
+        e.y += e.vy * dt
+        e.life -= dt
+        if (e.life <= 0) this.embers.splice(i, 1)
+      }
+      for (let i = this.ripples.length - 1; i >= 0; i--) {
+        const r = this.ripples[i]
+        r.life -= dt
+        const prog = 1 - Math.max(0, r.life / r.maxLife)
+        r.r = 8 + (r.maxR - 8) * (1 - (1 - prog) * (1 - prog))
+        if (r.life <= 0) this.ripples.splice(i, 1)
+      }
+      for (let i = this.popups.length - 1; i >= 0; i--) {
+        const pop = this.popups[i]
+        pop.y += pop.vy * dt
+        pop.vy *= 0.96
+        pop.life -= dt
+        if (pop.life <= 0) this.popups.splice(i, 1)
+      }
+    }
+
+    drawParticlesAndPopups(ctx) {
+      // Shield & E-War impact ripples
+      for (const r of this.ripples) {
+        const a = Math.max(0, r.life / r.maxLife)
+        ctx.save()
+        ctx.globalAlpha = a * 0.85
+        ctx.strokeStyle = r.color
+        ctx.lineWidth = r.width * (0.4 + a * 0.6)
+        ctx.shadowColor = r.color
+        ctx.shadowBlur = 12
+        ctx.beginPath()
+        ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2)
+        ctx.stroke()
+        ctx.restore()
+      }
+
+      // Room fire embers
+      for (const e of this.embers) {
+        const a = Math.max(0, e.life / e.maxLife)
+        ctx.save()
+        ctx.globalAlpha = a * 0.9
+        ctx.fillStyle = e.color
+        ctx.shadowColor = '#f97316'
+        ctx.shadowBlur = 7
+        ctx.beginPath()
+        ctx.arc(e.x, e.y, e.size, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.restore()
+      }
+
+      // Laser / missile spark bursts
+      for (const p of this.sparks) {
+        const a = Math.max(0, p.life / p.maxLife)
+        ctx.save()
+        ctx.globalAlpha = a
+        ctx.strokeStyle = p.color
+        ctx.lineWidth = p.size
+        ctx.lineCap = 'round'
+        ctx.shadowColor = p.color
+        ctx.shadowBlur = 8
+        ctx.beginPath()
+        ctx.moveTo(p.x, p.y)
+        ctx.lineTo(p.x - p.vx * 0.045, p.y - p.vy * 0.045)
+        ctx.stroke()
+        ctx.restore()
+      }
+
+      // Floating combat & system popups
+      for (const pop of this.popups) {
+        const a = Math.min(1, (pop.life / pop.maxLife) * 1.6)
+        ctx.save()
+        ctx.globalAlpha = a
+        ctx.font = `800 ${Math.round(11.5 * pop.scale)}px ui-monospace, Menlo, monospace`
+        ctx.textAlign = 'center'
+        ctx.fillStyle = 'rgba(4, 10, 20, 0.85)'
+        ctx.fillText(pop.text, pop.x + 1, pop.y + 1)
+        ctx.fillStyle = pop.color
+        ctx.shadowColor = pop.color
+        ctx.shadowBlur = 8
+        ctx.fillText(pop.text, pop.x, pop.y)
+        ctx.restore()
+      }
     }
 
     loop(now) {
+      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastNow) / 1000))
+      this.lastNow = now
       this.t = now * 0.001
-      this.render()
+      this.render(dt)
       requestAnimationFrame(this.loop)
     }
 
-    render() {
+    render(dt = 0.016) {
       const ctx = this.ctx
       const w = this.w
       const h = this.h
       const s = this.state
       const theme = s?.sector?.theme || 'nebula-blue'
       const pal = THEME_PALETTES[theme] || THEME_PALETTES['nebula-blue']
+
+      const shipScale = Math.min((w * 0.56) / 480, (h * 0.68) / 270)
+      const shipOx = w * 0.08
+      const shipOy = (h - 240 * shipScale) * 0.52
+      const enemyCx = w * 0.80
+      const enemyCy = h * 0.49
+      this.stepParticles(dt, s, { shipOx, shipOy, shipScale })
 
       // 1. Deep space gradient + nebula clouds
       const bg = ctx.createLinearGradient(0, 0, w, h)
@@ -96,19 +385,18 @@
       ctx.fillStyle = bg
       ctx.fillRect(0, 0, w, h)
 
+      ctx.save()
+      if (this.shake.mag > 0.1) ctx.translate(this.shake.x, this.shake.y)
+
       this.drawNebula(ctx, w, h, pal[2], pal[3])
       const engFactor = 1 + (s?.power?.allocation?.engines || 1) * 0.22
       this.drawStars(ctx, w, h, (s?.ship?.evading ? 2.5 : 1) * engFactor)
       this.drawBackdropAnomaly(ctx, w, h, s)
 
-      if (!s) return
-
-      const shipScale = Math.min((w * 0.56) / 480, (h * 0.68) / 270)
-      const shipOx = w * 0.08
-      const shipOy = (h - 240 * shipScale) * 0.52
-
-      const enemyCx = w * 0.80
-      const enemyCy = h * 0.49
+      if (!s) {
+        ctx.restore()
+        return
+      }
 
       // 2. Draw ISV Meridian cutaway
       ctx.save()
@@ -165,15 +453,25 @@
 
       // 7. Draw transient FX (beams, missiles, decoyed missiles, explosions, flares, jump flash)
       this.drawFx(ctx, s, { shipOx, shipOy, shipScale, enemyCx, enemyCy, w, h })
+      // 7b. Draw ripples, fire embers, spark bursts, and floating combat/system popups
+      this.drawParticlesAndPopups(ctx)
 
-      // 8. Red alert perimeter pulse
-      if (s.ship.redAlert) {
-        const pulse = 0.11 + 0.11 * Math.sin(this.t * 6.5)
-        const rad = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.3, w / 2, h / 2, Math.max(w, h) * 0.72)
+      ctx.restore()
+
+      // 8. Enhanced Red Alert pulsing vignette (triggers on redAlert or critical hull < 40)
+      const criticalHull = (s.ship?.hull ?? 100) < 40
+      if (s.ship.redAlert || criticalHull) {
+        const amp = criticalHull ? 0.18 : 0.13
+        const pulse = amp + amp * 0.85 * Math.sin(this.t * (criticalHull ? 8.5 : 6.2))
+        const rad = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.26, w / 2, h / 2, Math.max(w, h) * 0.7)
         rad.addColorStop(0, 'rgba(239,68,68,0)')
+        rad.addColorStop(0.7, `rgba(185,28,28,${(pulse * 0.42).toFixed(3)})`)
         rad.addColorStop(1, `rgba(239,68,68,${pulse.toFixed(3)})`)
         ctx.fillStyle = rad
         ctx.fillRect(0, 0, w, h)
+        ctx.strokeStyle = `rgba(248,113,113,${(pulse * 1.4).toFixed(3)})`
+        ctx.lineWidth = 3
+        ctx.strokeRect(1.5, 1.5, w - 3, h - 3)
       }
     }
 

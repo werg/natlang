@@ -52,6 +52,7 @@
         </div>
 
         <div class="sim-btns">
+          <button id="btnShowcase" class="btn accent-btn" title="1-click showcase: launch live Metropolis clock, synthesize Guild doctrines &amp; open the Live Coding Stream">⚡ Live Metropolis Showcase</button>
           <button id="btnPause" class="btn brass-btn" title="Pause / Resume simulation (Space)">⏸ Pause</button>
           <button id="btnStep" class="btn brass-btn" title="Advance one shift immediately (S)">⏭ +Shift</button>
           <div class="speed-group" role="group" aria-label="Simulation speed">
@@ -61,6 +62,7 @@
           </div>
           <button id="btnForge" class="btn accent-btn" title="Open Syndicate Code Forge (F)">⚒ Code Forge</button>
           <button id="btnGazette" class="btn ghost-btn" title="Read City Gazette Archive">📰 Gazette</button>
+          <button id="btnGuide" class="btn ghost-btn" title="Quick Guide &amp; Keyboard Shortcuts (?)">?</button>
           <button id="btnAudio" class="btn ghost-btn" title="Toggle procedural steampunk audio">🔊</button>
           <button id="btnNew" class="btn ghost-btn" title="Start a fresh metropolis">↻ New</button>
         </div>
@@ -106,6 +108,14 @@
         <div id="codingStreamFeed" class="coding-feed">
           <p class="muted-xs">Watching market regimes for live doctrine hot-swaps…</p>
         </div>
+
+        <div class="panel-subhead">
+          <h3>📖 Market &amp; Cartel Playbook</h3>
+          <span id="playbookMeta" class="muted-xs">0 lessons</span>
+        </div>
+        <div id="knowledgePlaybookList" class="playbook-feed">
+          <p class="muted-xs">Verified arbitrage edges, hostile-raid lessons &amp; cartel shifts accumulate across shifts.</p>
+        </div>
       </aside>
 
       <!-- Center Column: Animated Clockwork Metropolis Canvas + Quick Standing Order Bar -->
@@ -137,6 +147,15 @@
           <div class="ticker-tape-viewport">
             <div class="ticker-tape-track" id="tickerTapeTrack"></div>
           </div>
+        </div>
+
+        <!-- Quick Plain-English Standing Order Preset Chips directly on Main Bar -->
+        <div id="bottomPresetChips" class="bottom-preset-chips">
+          <span class="muted-xs" style="white-space:nowrap">Quick Orders:</span>
+          <button type="button" class="chip" data-quick-order="Buy raw aether in Underworks whenever below 14 crowns, refine clockwork in Foundry, and lobby the Council if tariffs exceed 20%">⚡ Aether → Foundry → Lobby</button>
+          <button type="button" class="chip" data-quick-order="Trade clockwork mean-reversion bands, bid on strike-distressed rival workshops for hostile takeovers, and propose a price cartel with friendly rivals">👑 Stat-Arb &amp; Hostile Takeovers</button>
+          <button type="button" class="chip" data-quick-order="Write clockwork futures contracts when holding stock, expose high-heat rivals to Watchmen, and insure congested sky-rail corridors">📜 Futures &amp; Rail Insurance</button>
+          <button type="button" class="chip" data-quick-order="Hire guards whenever any district is on strike, ship clockwork airships to the Gilded Spire, and build a Gilded Salon">🛡 Anti-Strike &amp; Spire Salon</button>
         </div>
 
         <form id="quickOrderForm" class="quick-order-bar">
@@ -290,7 +309,10 @@
               <button id="btnRollback" class="btn ghost-btn">↶ Rollback</button>
             </div>
           </div>
-          <textarea id="forgeCodeEditor" class="code-editor" spellcheck="false"></textarea>
+          <div class="code-editor-shell">
+            <pre id="forgeCodeHighlight" class="code-highlight" aria-hidden="true"></pre>
+            <textarea id="forgeCodeEditor" class="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+          </div>
 
           <div class="section-head">
             <h3>Rehearsal Receipts (5 Urban Crises + Order)</h3>
@@ -377,6 +399,35 @@
       <button id="btnVictoryNew" class="btn accent-btn">Launch New Metropolis</button>
     </div>
   </div>
+
+  <!-- Compact Quick Guide & Shortcuts Modal (?) -->
+  <div id="guideModal" class="modal hidden" role="dialog" aria-label="Aether Syndicate Quick Guide">
+    <div class="modal-backdrop" id="guideBackdrop"></div>
+    <div class="modal-card guide-card">
+      <div class="modal-head">
+        <div>
+          <h2>⚙ Aether Syndicate Quick Guide</h2>
+          <p class="muted-sm">Lead House Meridian to 1,000 Civic Standing or hold the Lord Mayor’s Seal at Day 16.</p>
+        </div>
+        <button id="btnCloseGuide" class="btn ghost-btn">✕</button>
+      </div>
+      <div class="guide-body">
+        <p class="muted-sm" style="margin-bottom:10px">
+          Click any <strong>Quick Order chip</strong> along the bottom bar to immediately rewrite and verify House Meridian’s live TypeScript doctrine across 6 urban crises—or click any district on the clockwork map to inspect order-book depth, futures, and workshops.
+        </p>
+        <div class="shortcut-list">
+          <div class="shortcut-item"><kbd>Space</kbd><span>Pause / Resume the Metropolis Clock</span></div>
+          <div class="shortcut-item"><kbd>S</kbd><span>Advance one Shift immediately</span></div>
+          <div class="shortcut-item"><kbd>F</kbd><span>Open Syndicate Code Forge &amp; Diff Viewer</span></div>
+          <div class="shortcut-item"><kbd>?</kbd><span>Toggle this Quick Guide</span></div>
+          <div class="shortcut-item"><kbd>Esc</kbd><span>Close drawers &amp; modals</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Non-blocking Toast Banner -->
+  <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite"></div>
 
   <script type="module" src="/city.js"></script>
   <script type="module" src="/app.js"></script>

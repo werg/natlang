@@ -225,7 +225,7 @@ test('4. Training Arena verifyGambit & verifyDmDoctrine pass all starters and re
   assert.ok(disobedient.problems.some((p) => p.includes('healing_elixir')))
 })
 
-test('5. QuickJS Hero & DM execution, codebase diff & rollback, and full Floor 1 autonomous clear + Floor 2 DM adaptation', async () => {
+test('5. Native V8 Hero & DM execution, codebase diff & rollback, and full Floor 1 autonomous clear + Floor 2 DM adaptation', async () => {
   const app = createChronicleApp({ seed: 4180, floor: 1 })
 
   // Edit Seraphina's code manually -> verify diff & version bump -> rollback
@@ -584,7 +584,7 @@ test('9. Generative Encounter Forge validation, Between-Floor Branching Chambers
     const orinAfter = lib.state.heroes.find((h) => h.id === 'orin')
     assert.ok(orinAfter.unlockedSkills.includes('chain_lightning'))
 
-    // Verify a Gambit using the newly unlocked skill passes Training Arena TypeScript + QuickJS!
+    // Verify a Gambit using the newly unlocked skill passes Training Arena TypeScript + Native V8!
     const unlockedGambit = `
 const e = ctx.nearestEnemy();
 if (e && ctx.dist(ctx.self, e) <= 5 && ctx.canUse('chain_lightning')) return ctx.skill('chain_lightning', e.id);
@@ -645,8 +645,8 @@ test('10. Floor 5 Chronomancer Mid-Battle Phase-2 Chrono-Shift spawns time_rift 
   await app.close()
 })
 
-test('11. ctx.sim.previewAction() / simulate() exact 1-ply forward model inside QuickJS & host parity (Ice Skid, Chain Shock, Inferno, Friendly Fire)', async () => {
-  // 11A. Ice Skid + Pillar Slam + Friendly-Fire Telegraph Shift preview inside QuickJS!
+test('11. ctx.sim.previewAction() / simulate() exact 1-ply forward model inside Native V8 & host parity (Ice Skid, Chain Shock, Inferno, Friendly Fire)', async () => {
+  // 11A. Ice Skid + Pillar Slam + Friendly-Fire Telegraph Shift preview inside Native V8!
   const st = createDungeon({ seed: 1101, floor: 1 })
   const sera = st.heroes.find((h) => h.id === 'seraphina')
   const e1 = st.enemies[0]
@@ -685,7 +685,7 @@ test('11. ctx.sim.previewAction() / simulate() exact 1-ply forward model inside 
   assert.equal(hostPrev.friendlyFireHits, 1, 'Host preview detects shifted telegraph hitting allied monster e2!')
   assert.ok(hostPrev.skidPath.length >= 4, 'skidPath traces full ice-skid trajectory')
 
-  // Run identical preview inside QuickJS sandbox via ctx.sim.previewAction & ctx.sim.simulate!
+  // Run identical preview inside Native V8 sandbox via ctx.sim.previewAction & ctx.sim.simulate!
   const obs = buildHeroObservation(st, 'seraphina')
   const qjsRes = await run(
     `const act = ctx.skill('shield_bash', '${e1.id}');
@@ -698,7 +698,7 @@ test('11. ctx.sim.previewAction() / simulate() exact 1-ply forward model inside 
   )
   assert.equal(qjsRes.kind, 'done')
   assert.equal(qjsRes.value.p1.legal, true)
-  assert.equal(qjsRes.value.p1.totalDamage, hostPrev.totalDamage, 'QuickJS previewAction matches host damage exactly!')
+  assert.equal(qjsRes.value.p1.totalDamage, hostPrev.totalDamage, 'Native V8 previewAction matches host damage exactly!')
   assert.equal(qjsRes.value.p1.friendlyFireHits, 1)
   assert.equal(qjsRes.value.p1.telegraphsShifted, 1)
   assert.ok(qjsRes.value.p1.reactionsTriggered.includes('ICE_SKID'))
@@ -706,7 +706,7 @@ test('11. ctx.sim.previewAction() / simulate() exact 1-ply forward model inside 
   assert.deepEqual(qjsRes.value.p2.totalDamage, qjsRes.value.p1.totalDamage, 'ctx.sim.simulate is an exact alias of previewAction')
   assert.ok(qjsRes.value.candCount >= 3, 'ctx.sim.legalActions enumerates candidate actions')
 
-  // 11B. Water Chain Electroshock preview inside QuickJS!
+  // 11B. Water Chain Electroshock preview inside Native V8!
   const st2 = createDungeon({ seed: 1102, floor: 1 })
   const orin = st2.heroes.find((h) => h.id === 'orin')
   orin.x = 3
@@ -763,19 +763,19 @@ test('12. ctx.reactions.clusters() enumerates connected water/oil/ice/acid clust
     'Detected enemy 1 push away from water cluster with exact pushFrom coordinate',
   )
 
-  // Verify inside Hero QuickJS sandbox
+  // Verify inside Hero Native V8 sandbox
   const heroOut = await run(
     `return ctx.reactions.clusters();`,
     structuredClone(buildHeroObservation(st, 'orin')),
     { install: installHeroHelpers, name: 'decideTurn', steps: 2500 },
   )
   assert.equal(heroOut.kind, 'done')
-  assert.equal(heroOut.value.length, 4, 'All 4 elemental cluster types (water, oil, ice, acid) enumerated in QuickJS')
+  assert.equal(heroOut.value.length, 4, 'All 4 elemental cluster types (water, oil, ice, acid) enumerated in Native V8')
   const qWater = heroOut.value.find((c) => c.kind === 'water')
   assert.equal(qWater.enemiesInside.length, 1)
   assert.ok(qWater.enemiesOnePushAway.some((p) => p.enemyId === st.enemies[1].id))
 
-  // Verify inside DM QuickJS sandbox (ctx.reactions.clusters + ctx.sim.previewAction)
+  // Verify inside DM Native V8 sandbox (ctx.reactions.clusters + ctx.sim.previewAction)
   const dmOut = await run(
     `const clusters = ctx.reactions.clusters();
      const h = ctx.nearestHero();
@@ -829,7 +829,7 @@ test('13. ctx.telegraphs.shiftOpportunities() solves friendly-fire & ally-cleari
   assert.ok(bestOp.friendlyFireTargets.some((t) => t.id === e2.id), 'Vector redirects telegraph onto enemy e2 (Friendly Fire!)')
   assert.ok(bestOp.alliesCleared.some((a) => a.id === 'orin'), 'Vector clears endangered ally Orin!')
 
-  // Verify inside QuickJS + typecheck + Training Arena verification of a beam-search Gambit using all 3 Iteration 3 APIs!
+  // Verify inside Native V8 + typecheck + Training Arena verification of a beam-search Gambit using all 3 Iteration 3 APIs!
   const beamSearchGambit = `
 if (!ctx.enemies.length) return ctx.guard();
 const shift = ctx.telegraphs.shiftOpportunities().find((o) => o.canExecuteNow && (o.friendlyFireTargets.length > 0 || o.alliesCleared.length > 0));
@@ -945,7 +945,7 @@ test('14. Continuous Autonomous Gambit Code-Writing Loop (createLiveCodingLoop) 
   }
 })
 
-test('15. Alchemical Keg Domino Explosions: push-to-keg 3x3 oil+fire blast, outward domino push into lava, chain-keg cascade & QuickJS sim parity', async () => {
+test('15. Alchemical Keg Domino Explosions: push-to-keg 3x3 oil+fire blast, outward domino push into lava, chain-keg cascade & Native V8 sim parity', async () => {
   const st = createDungeon({ seed: 1501, floor: 1 })
   // Clean interior floor for exact domino geometry
   for (let y = 1; y < GRID_H - 1; y++) {
@@ -969,7 +969,7 @@ test('15. Alchemical Keg Domino Explosions: push-to-keg 3x3 oil+fire blast, outw
   tileAt(st, 5, 5).kind = 'keg'
   tileAt(st, 7, 4).kind = 'lava'
 
-  // 15A. Verify QuickJS ctx.kegPreview & ctx.sim.previewAction BEFORE executing!
+  // 15A. Verify Native V8 ctx.kegPreview & ctx.sim.previewAction BEFORE executing!
   const qjsPrev = await run(
     `const kp = ctx.kegPreview({ x: 5, y: 4 });
      const sp = ctx.sim.previewAction(ctx.skill('shield_bash', '${e1.id}'));
@@ -981,7 +981,7 @@ test('15. Alchemical Keg Domino Explosions: push-to-keg 3x3 oil+fire blast, outw
   assert.equal(qjsPrev.value.kp.chainKegs.length, 1, 'kegPreview detects secondary chain keg at (5,5)')
   assert.ok(qjsPrev.value.kp.enemiesInBlast.some((u) => u.id === e2.id && u.pushHit === 'lava'), 'kegPreview predicts outward push of e2 into lava!')
   assert.equal(qjsPrev.value.sp.legal, true)
-  assert.equal(qjsPrev.value.sp.kegsDetonated, 2, 'QuickJS previewAction predicts 2-Keg chain domino detonation!')
+  assert.equal(qjsPrev.value.sp.kegsDetonated, 2, 'Native V8 previewAction predicts 2-Keg chain domino detonation!')
   assert.ok(qjsPrev.value.sp.reactionsTriggered.includes('KEG_DOMINO'))
   assert.ok(qjsPrev.value.sp.totalDamage >= 70, `Expected massive domino damage >= 70, got ${qjsPrev.value.sp.totalDamage}`)
 
@@ -1003,7 +1003,7 @@ test('15. Alchemical Keg Domino Explosions: push-to-keg 3x3 oil+fire blast, outw
   assert.ok(st.lastComboCallout && st.lastComboCallout.title.includes('CHAIN-DOMINO'), 'Chain-Domino Combo Callout banner emitted!')
 })
 
-test('16. Arcane Reflector Prism 90-degree Beam Deflection: shoots around pillar to hit hidden enemies + chain-detonate Keg + QuickJS parity', async () => {
+test('16. Arcane Reflector Prism 90-degree Beam Deflection: shoots around pillar to hit hidden enemies + chain-detonate Keg + Native V8 parity', async () => {
   const st = createDungeon({ seed: 1601, floor: 1 })
   for (let y = 1; y < GRID_H - 1; y++) {
     for (let x = 1; x < GRID_W - 1; x++) tileAt(st, x, y).kind = 'floor'
@@ -1027,7 +1027,7 @@ test('16. Arcane Reflector Prism 90-degree Beam Deflection: shoots around pillar
   eNorth.x = 5; eNorth.y = 2; eNorth.hp = 100; eNorth.maxHp = 100
   eSouth.x = 5; eSouth.y = 6; eSouth.hp = 100; eSouth.maxHp = 100
 
-  // 16A. Verify tracePrismDeflection + QuickJS ctx.prismPreview & ctx.sim.previewAction!
+  // 16A. Verify tracePrismDeflection + Native V8 ctx.prismPreview & ctx.sim.previewAction!
   const hostTrace = tracePrismDeflection(st, orin, { x: 5, y: 4 })
   assert.equal(hostTrace.enemiesHit.length, 2, 'Prism splits 90 degrees to hit both north and south enemies around pillars!')
   assert.equal(hostTrace.kegsHit.length, 1, 'South deflected ray continues to hit Keg at (5,7)!')
@@ -1043,7 +1043,7 @@ test('16. Arcane Reflector Prism 90-degree Beam Deflection: shoots around pillar
   assert.equal(qjsOut.value.pr.enemiesHit.length, 2)
   assert.equal(qjsOut.value.pr.kegsHit.length, 1)
   assert.equal(qjsOut.value.sim.prismDeflections, 1)
-  assert.equal(qjsOut.value.sim.kegsDetonated, 1, 'QuickJS sim detects Prism -> Keg domino detonation!')
+  assert.equal(qjsOut.value.sim.kegsDetonated, 1, 'Native V8 sim detects Prism -> Keg domino detonation!')
   assert.ok(qjsOut.value.sim.reactionsTriggered.includes('PRISM_DEFLECT'))
   assert.ok(qjsOut.value.sim.prismRays.length >= 4)
 
@@ -1156,7 +1156,7 @@ test('18. Adaptive Dungeon Master Dynamic Traps (placeTrap -> temporal_snare) & 
   tileAt(st, 4, 4).kind = 'floor'
   tileAt(st, 3, 2).kind = 'lava'
 
-  // 18A. DM places a Temporal Snare Rune at (4,4) using ctx.placeTrap inside QuickJS + verifyDmDoctrine!
+  // 18A. DM places a Temporal Snare Rune at (4,4) using ctx.placeTrap inside Native V8 + verifyDmDoctrine!
   const dmTrapDoctrine = `
 const heroes = ctx.heroes;
 if (!heroes.length) return ctx.guard();
@@ -1213,4 +1213,51 @@ return ctx.telegraph('strike', target.id);`
   assert.equal(sera.y, 4)
   assert.ok(sera.hp < seraHpBefore - 15, 'Seraphina took grav_push + Lava damage')
   assert.equal(st.floorStats.dmHeroPushes, 1)
+})
+
+test('19. Floor Tactics Playbook (shared Knowledge Ledger), SSE /api/coding-stream, Auto-Dungeon Showcase, Plain-English Presets & Elemental Particles', async () => {
+  const server = createAppServer({ seed: 4180, floor: 1, liveCodingCooldownMs: 0 })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  const base = `http://127.0.0.1:${port}`
+
+  try {
+    // 1. /api/state exposes shared knowledge ledger
+    const st0 = await fetch(`${base}/api/state`).then((r) => r.json())
+    assert.ok(st0.knowledge && Array.isArray(st0.knowledge.entries), 'Expected knowledge snapshot on /api/state')
+
+    // 2. 1-click Auto-Dungeon Showcase triggers live Gambit rewrite, populates playbook & enables auto-run
+    const sc = await fetch(`${base}/api/showcase`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).then((r) => r.json())
+    assert.equal(sc.ok, true)
+    assert.equal(sc.triggered, true)
+    assert.ok(sc.state.knowledge.count >= 2, 'Expected showcase + swap lessons in Floor Tactics Playbook')
+    // Pause auto-run cleanly for remainder of test
+    await fetch(`${base}/api/auto`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ running: false }) })
+
+    // 3. SSE /api/coding-stream?sse=1 streams snapshot + knowledge payload
+    const ac = new AbortController()
+    const sseRes = await fetch(`${base}/api/coding-stream?sse=1`, { signal: ac.signal })
+    assert.equal(sseRes.status, 200)
+    assert.ok((sseRes.headers.get('content-type') || '').includes('text/event-stream'))
+    const reader = sseRes.body.getReader()
+    const chunk = await reader.read()
+    const text = new TextDecoder().decode(chunk.value)
+    ac.abort()
+    assert.ok(text.includes('event: snapshot') && text.includes('"knowledge"'))
+
+    // 4. Frontend assets: plain-English presets (no raw identifiers), TS highlighting, Elemental Particle Pool
+    const [html, appJs, boardJs] = await Promise.all([
+      fetch(`${base}/`).then((r) => r.text()),
+      fetch(`${base}/app.js`).then((r) => r.text()),
+      fetch(`${base}/board.js`).then((r) => r.text()),
+    ])
+    for (const rawId of ['healing_elixir', 'acid_flask', 'frost_nova', 'arcane_bolt', 'ctx.party.declareSetup']) {
+      assert.ok(!html.includes(rawId), `Preset chips in index.html must not contain raw identifier "${rawId}"`)
+    }
+    assert.ok(html.includes('btnShowcase') && html.includes('playbookCard') && html.includes('codeHighlight'))
+    assert.ok(appJs.includes('highlightTs') && appJs.includes('renderFloorPlaybook') && appJs.includes('EventSource'))
+    assert.ok(boardJs.includes('particlePool') && boardJs.includes('_emitElementalBurst'))
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
 })

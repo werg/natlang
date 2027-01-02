@@ -1361,6 +1361,35 @@ test('Iteration 5 Observatory UX, Syntax Highlighting, Showcase, Camera Presets,
     assert.ok(squad.pilots?.pip && squad.pilots?.roo && squad.pilots?.vex)
     const stream = await (await fetch(base + '/api/coding-stream')).json()
     assert.ok(Array.isArray(stream.events))
+    assert.ok(stream.knowledge && stream.knowledge.count >= 1, 'coding-stream exposes Wing Playbook knowledge')
+    const stateRes = await (await fetch(base + '/api/state')).json()
+    assert.equal(stateRes.ok, true)
+    assert.ok(stateRes.knowledge && stateRes.knowledge.count >= 1, '/api/state exposes Wing Playbook knowledge')
+
+    // 5. Direct TypeScript Code Editor + Dry-Run Rehearsal endpoint
+    const pipSnap = await (await fetch(base + '/api/doctrine/pip')).json()
+    const dryRes = await (
+      await fetch(base + '/api/doctrine/pip/code', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: pipSnap.current.code + '\n// dry-run check', note: 'Dry-run test', dryRun: true }),
+      })
+    ).json()
+    assert.equal(dryRes.ok, true)
+    assert.equal(dryRes.dryRun, true)
+    assert.equal((await (await fetch(base + '/api/doctrine/pip')).json()).current.version, pipSnap.current.version)
+
+    const commitRes = await (
+      await fetch(base + '/api/doctrine/pip/code', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: pipSnap.current.code + '\n// committed via editor', note: 'Editor commit', dryRun: false }),
+      })
+    ).json()
+    assert.equal(commitRes.ok, true)
+    assert.equal(commitRes.revision.version, pipSnap.current.version + 1)
+    assert.ok(commitRes.knowledge.count >= 2, 'committed editor code records lesson in Wing Playbook')
+
     const plan = await (
       await fetch(base + '/api/plan', {
         method: 'POST',

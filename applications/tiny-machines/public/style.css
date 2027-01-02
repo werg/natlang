@@ -1287,6 +1287,85 @@ dialog {
   color: #291300;
   font-size: 12px;
 }
+.fc-editor-wrap {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fc-code-editor {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid #3c6999;
+  background: #081222;
+  color: #e6f2ff;
+  padding: 10px 12px;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  resize: vertical;
+  tab-size: 2;
+}
+.fc-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.fc-editor-actions input {
+  flex: 1 1 160px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid #31547a;
+  background: #0d1d34;
+  color: #eef6ff;
+  font: 700 12px Nunito, sans-serif;
+}
+.fc-editor-result {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.wing-playbook {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wp-row {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #0b182c;
+  border-left: 3px solid #38d9a9;
+  font-size: 12px;
+}
+.wp-row.pitfall {
+  border-left-color: #ff6b6b;
+}
+.wp-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #8ea9c7;
+  margin-bottom: 2px;
+}
+.wp-cat {
+  color: #ffd43b;
+  font-weight: 800;
+}
+.wp-cnt {
+  margin-left: auto;
+  color: #66d9e8;
+  font-weight: 800;
+}
+.wp-rule {
+  color: #e8f3ff;
+  line-height: 1.38;
+}
+.wp-ev {
+  color: #84a4c4;
+  font-size: 11px;
+  margin-top: 2px;
+}
 .propose-btn {
   padding: 5px 10px;
   border-radius: 9px;

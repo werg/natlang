@@ -17,12 +17,18 @@ export class BlueprintRenderer {
     this.mouse = { x: 450, y: 318, active: false }
     this.positions = new Map()
     this.trails = new Map()
-    this.rain = Array.from({ length: 105 }, (_, i) => ({
+    this.rain = Array.from({ length: 125 }, (_, i) => ({
       x: (i * 97) % 900,
       y: (i * 61) % 636,
-      len: 10 + (i % 14),
+      len: 10 + (i % 15),
       speed: 3.6 + (i % 5) * 0.68,
+      depth: 0.55 + (i % 4) * 0.15,
     }))
+    this.rainSplashes = []
+    this.fxBursts = []
+    this.shake = { time: 0, duration: 0.42, intensity: 0 }
+    this.crimsonPulse = 0
+    this.brassFlash = { alpha: 0, x: 450, y: 318 }
     this.glassDrops = Array.from({ length: 26 }, (_, i) => ({
       roomIdx: i % 2, // 0: Conservatory, 1: Penthouse Suite
       rx: ((i * 37 + 13) % 86) / 100 + 0.07,
@@ -179,6 +185,51 @@ export class BlueprintRenderer {
     this.raf = requestAnimationFrame(this.loop)
   }
 
+  /** Trigger a warm brass flash & gilded spark particles on clue discovery! */
+  triggerClueFlash(roomId = null) {
+    const r = (this.state?.rooms || []).find((rm) => rm.id === roomId)
+    const cx = r ? r.x + r.w / 2 : this.positions.get('detective')?.x || 450
+    const cy = r ? r.y + r.h / 2 : this.positions.get('detective')?.y || 318
+    this.brassFlash = { alpha: 0.95, x: cx, y: cy }
+    for (let i = 0; i < 20; i++) {
+      const ang = (Math.PI * 2 * i) / 20 + (Math.random() - 0.5) * 0.25
+      const spd = 45 + Math.random() * 95
+      this.fxBursts.push({
+        x: cx,
+        y: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 16,
+        life: 0.55 + Math.random() * 0.35,
+        maxLife: 0.9,
+        size: 2.2 + Math.random() * 2.2,
+        color: i % 3 === 0 ? '#fff2c2' : '#f5c259',
+      })
+    }
+  }
+
+  /** Trigger a crimson pulse wave + subtle damped screen shake on CSP Contradiction Slam! */
+  triggerContradictionSlam(roomId = null) {
+    const r = (this.state?.rooms || []).find((rm) => rm.id === roomId)
+    const cx = r ? r.x + r.w / 2 : this.positions.get('detective')?.x || 450
+    const cy = r ? r.y + r.h / 2 : this.positions.get('detective')?.y || 318
+    this.crimsonPulse = 1.0
+    this.shake = { time: 0.42, duration: 0.42, intensity: 7.5 }
+    for (let i = 0; i < 26; i++) {
+      const ang = (Math.PI * 2 * i) / 26 + (Math.random() - 0.5) * 0.2
+      const spd = 65 + Math.random() * 130
+      this.fxBursts.push({
+        x: cx,
+        y: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        life: 0.45 + Math.random() * 0.35,
+        maxLife: 0.8,
+        size: 2.4 + Math.random() * 2.6,
+        color: i % 4 === 0 ? '#ffe0a3' : '#ff4d4d',
+      })
+    }
+  }
+
   updateAnimations(dt = 0.016) {
     const easeFactor = 1 - Math.exp(-6.5 * dt)
     for (const [key, pos] of this.positions) {
@@ -219,11 +270,33 @@ export class BlueprintRenderer {
       drop.x -= drop.speed * 0.38 * rainScale
       drop.y += drop.speed * rainScale
       if (drop.y > 640) {
+        if (this.rainSplashes.length < 28 && Math.random() < 0.22) {
+          this.rainSplashes.push({ x: drop.x, y: 618 - Math.random() * 24, life: 0.35, maxLife: 0.35 })
+        }
         drop.y = -15
         drop.x = (drop.x + 920) % 920
       }
       if (drop.x < -10) drop.x = 910
     }
+    for (let i = this.rainSplashes.length - 1; i >= 0; i--) {
+      this.rainSplashes[i].life -= dt
+      if (this.rainSplashes[i].life <= 0) this.rainSplashes.splice(i, 1)
+    }
+    for (let i = this.fxBursts.length - 1; i >= 0; i--) {
+      const p = this.fxBursts[i]
+      p.life -= dt
+      if (p.life <= 0) {
+        this.fxBursts.splice(i, 1)
+        continue
+      }
+      p.x += p.vx * dt
+      p.y += p.vy * dt
+      p.vx *= 0.94
+      p.vy = p.vy * 0.94 + 34 * dt
+    }
+    if (this.shake.time > 0) this.shake.time = Math.max(0, this.shake.time - dt)
+    if (this.crimsonPulse > 0) this.crimsonPulse = Math.max(0, this.crimsonPulse - dt * 1.45)
+    if (this.brassFlash.alpha > 0) this.brassFlash.alpha = Math.max(0, this.brassFlash.alpha - dt * 1.7)
   }
 
   /** Periodic atmospheric storm lightning pulse (0..1) */
@@ -241,6 +314,13 @@ export class BlueprintRenderer {
     const rf = this.replayFrame
     const isBlackout = rf ? Boolean(rf.blackoutActive) : Boolean(this.state?.blackout?.active)
     const lightning = this.getLightningIntensity(isBlackout)
+
+    ctx.save()
+    if (this.shake.time > 0) {
+      const damp = this.shake.time / Math.max(0.01, this.shake.duration)
+      const mag = this.shake.intensity * damp * damp
+      ctx.translate((Math.random() - 0.5) * mag * 2, (Math.random() - 0.5) * mag * 2)
+    }
 
     // 1. Deep Drafting Obsidian & Warm Mahogany Backdrop
     const bgGrad = ctx.createRadialGradient(W * 0.48, H * 0.45, 40, W * 0.5, H * 0.5, W * 0.68)
@@ -271,13 +351,22 @@ export class BlueprintRenderer {
       ctx.stroke()
     }
 
-    // 2. Diagonal Storm Rain Streaks around perimeter (brighter during lightning)
-    ctx.strokeStyle = `rgba(170, 210, 240, ${0.15 + lightning * 0.42})`
-    ctx.lineWidth = 1 + lightning * 0.5
+    // 2. Diagonal Storm Rain Streaks & Rim Splashes (brighter during lightning)
     for (const drop of this.rain) {
+      const d = drop.depth || 0.8
+      ctx.strokeStyle = `rgba(176, 216, 246, ${(0.14 + lightning * 0.42) * d})`
+      ctx.lineWidth = (0.85 + lightning * 0.5) * d
       ctx.beginPath()
       ctx.moveTo(drop.x, drop.y)
       ctx.lineTo(drop.x - drop.len * 0.35, drop.y + drop.len)
+      ctx.stroke()
+    }
+    for (const sp of this.rainSplashes) {
+      const t = 1 - sp.life / sp.maxLife
+      ctx.strokeStyle = `rgba(182, 222, 250, ${(1 - t) * 0.28})`
+      ctx.lineWidth = 0.9
+      ctx.beginPath()
+      ctx.ellipse(sp.x, sp.y, 2 + t * 8, 1 + t * 2.4, 0, 0, Math.PI * 2)
       ctx.stroke()
     }
 
@@ -870,6 +959,47 @@ export class BlueprintRenderer {
     vig.addColorStop(1, isBlackout ? 'rgba(2, 2, 5, 0.58)' : 'rgba(9, 5, 3, 0.52)')
     ctx.fillStyle = vig
     ctx.fillRect(0, 0, W, H)
+
+    // 11. Brass Clue Discovery Flash, Crimson Contradiction Pulse & Spark Particles
+    if (this.brassFlash.alpha > 0.01) {
+      const a = this.brassFlash.alpha
+      const r = 40 + (1 - a) * 190
+      const bg = ctx.createRadialGradient(this.brassFlash.x, this.brassFlash.y, 4, this.brassFlash.x, this.brassFlash.y, r)
+      bg.addColorStop(0, `rgba(255, 232, 150, ${a * 0.55})`)
+      bg.addColorStop(0.55, `rgba(245, 194, 89, ${a * 0.22})`)
+      bg.addColorStop(1, 'rgba(245, 194, 89, 0)')
+      ctx.fillStyle = bg
+      ctx.fillRect(0, 0, W, H)
+      ctx.strokeStyle = `rgba(253, 230, 166, ${a * 0.78})`
+      ctx.lineWidth = 2.2
+      ctx.beginPath()
+      ctx.arc(this.brassFlash.x, this.brassFlash.y, r * 0.72, 0, Math.PI * 2)
+      ctx.stroke()
+    }
+
+    if (this.crimsonPulse > 0.01) {
+      const c = this.crimsonPulse
+      const cg = ctx.createRadialGradient(W * 0.5, H * 0.5, Math.min(W, H) * 0.2, W * 0.5, H * 0.5, Math.max(W, H) * 0.65)
+      cg.addColorStop(0, `rgba(224, 67, 67, ${c * 0.08})`)
+      cg.addColorStop(0.65, `rgba(201, 40, 40, ${c * 0.28})`)
+      cg.addColorStop(1, `rgba(140, 12, 12, ${c * 0.55})`)
+      ctx.fillStyle = cg
+      ctx.fillRect(0, 0, W, H)
+      ctx.strokeStyle = `rgba(255, 92, 92, ${c * 0.82})`
+      ctx.lineWidth = 3.5
+      ctx.strokeRect(14, 14, W - 28, H - 28)
+    }
+
+    for (const p of this.fxBursts) {
+      const alpha = Math.max(0, p.life / p.maxLife)
+      ctx.globalAlpha = alpha
+      ctx.fillStyle = p.color
+      ctx.beginPath()
+      ctx.arc(p.x, p.y, p.size * (0.45 + 0.55 * alpha), 0, Math.PI * 2)
+      ctx.fill()
+    }
+    ctx.globalAlpha = 1
+    ctx.restore()
   }
 
   drawDiscoveredPassages(ctx, roomById, rf = null) {

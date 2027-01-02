@@ -49,13 +49,14 @@
       </div>
 
       <div class="controls">
+        <button id="showcaseBtn" class="btn btn-showcase" title="Launch 1-click Crisis Bridge Showcase with live corsair ambush, fires &amp; Holodeck auto-coding">⚡ CRISIS SHOWCASE</button>
         <div class="speed-group">
-          <button id="pauseBtn" class="btn btn-icon" title="Pause / Resume">⏸</button>
+          <button id="pauseBtn" class="btn btn-icon" title="Pause / Resume (Space)">⏸</button>
           <button class="btn btn-speed active" data-speed="1">1×</button>
           <button class="btn btn-speed" data-speed="2">2×</button>
           <button class="btn btn-speed" data-speed="4">4×</button>
         </div>
-        <button id="audioBtn" class="btn btn-icon" title="Toggle Procedural Bridge Audio">🔇</button>
+        <button id="audioBtn" class="btn btn-icon" title="Toggle Procedural Bridge Audio (M)">🔊</button>
         <button id="newBtn" class="btn btn-ghost" title="Start Fresh Voyage">NEW</button>
         <div id="tinkerBadge" class="tinker-badge" title="Tinker API Inference Status">
           <span class="dot"></span><span id="tinkerText">TINKER</span>
@@ -67,6 +68,20 @@
     <main class="main-grid">
       <!-- LEFT/CENTER: STARSHIP CUTAWAY & BRIDGE FEED -->
       <section class="viewport-pane">
+        <!-- Compact Guided Captain Loop Banner -->
+        <div id="captainGuide" class="captain-guide">
+          <div class="guide-steps">
+            <span class="guide-tag">CAPTAIN LOOP</span>
+            <span><b>1.</b> Watch live officers &amp; CAN-bus</span>
+            <span class="guide-sep">→</span>
+            <span><b>2.</b> Issue a plain-English Standing Order</span>
+            <span class="guide-sep">→</span>
+            <span><b>3.</b> Holodeck verifies &amp; hot-swaps TypeScript live</span>
+            <span class="guide-keys"><kbd>Space</kbd> Pause · <kbd>1-4</kbd> Crew · <kbd>J</kbd> Jump · <kbd>H</kbd> Hail · <kbd>C</kbd> Chart · <kbd>M</kbd> Audio</span>
+          </div>
+          <button type="button" id="guideDismiss" class="guide-dismiss" title="Hide guide">✕</button>
+        </div>
+
         <div class="canvas-wrap">
           <canvas id="bridgeCanvas"></canvas>
 
@@ -128,10 +143,11 @@
           </div>
           <div class="obs-pane code-pane">
             <div class="obs-head">
-              <span class="obs-title">✦ AUTO-CODING &amp; BLACK-BOX</span>
+              <span class="obs-title">✦ AUTO-CODING &amp; BLACK-BOX PLAYBOOK</span>
               <div class="auto-badges" id="autoCodeBadges"></div>
             </div>
             <div id="blackBoxBanner" class="blackbox-banner hidden"></div>
+            <div id="blackBoxPlaybook" class="blackbox-playbook"></div>
             <div class="code-stream-feed" id="codingStreamFeed"></div>
           </div>
         </section>
@@ -144,12 +160,12 @@
           <div class="preset-row">
             <span class="preset-label">ORDERS:</span>
             <button type="button" class="chip" data-order="Kael: whenever a Solar Flare or Ion Storm hits, push shields to max and pull power from weapons">⚡ Max Shields in Storms</button>
-            <button type="button" class="chip" data-order="Kael: if shields breaker trips, immediately route an emergency bypass conduit from engines">🔌 Auto-Bypass Breakers</button>
-            <button type="button" class="chip" data-order="Voss: immediately run counterJam whenever enemy E-War jams CAN-bus or locks doors">🛡 Auto Counter-Jam</button>
-            <button type="button" class="chip" data-order="Nora: vent any room with fire severity > 50 unless crew is inside">🔥 Safe Auto-Vent &gt;50</button>
-            <button type="button" class="chip" data-order="Lyra: deployDecoy whenever enemy missiles or weapons are imminent">✨ Auto-Decoy Missiles</button>
-            <button type="button" class="chip" data-order="Voss: hack enemy weapons with hackEnemy before trading missile salvos">⚡ E-War Hack First</button>
-            <button type="button" class="chip" data-order="Nora: launchAwayTeam whenever a derelict or weakened enemy is boardable">🛸 Auto Away-Team</button>
+            <button type="button" class="chip" data-order="Kael: if the shields circuit breaker trips, immediately route an emergency bypass conduit from engines">🔌 Auto-Bypass Breakers</button>
+            <button type="button" class="chip" data-order="Voss: immediately scrub jammed ship comms and unlock blast doors whenever hostile electronic warfare hits us">🛡 Auto Scrub E-War Jam</button>
+            <button type="button" class="chip" data-order="Nora: vent any burning compartment once fire passes half severity, as long as no crew are inside">🔥 Safe Auto-Vent Fires</button>
+            <button type="button" class="chip" data-order="Lyra: pop chaff countermeasure flares whenever hostile missiles or heavy salvos are about to fire">✨ Auto-Decoy Missiles</button>
+            <button type="button" class="chip" data-order="Voss: disrupt hostile weapons with an electronic intrusion before trading missile salvos">⚡ Disrupt Enemy Weapons</button>
+            <button type="button" class="chip" data-order="Nora: send out the autonomous boarding pod whenever a derelict or crippled ship can be raided">🛸 Auto Boarding Pod</button>
           </div>
           <div class="input-row">
             <select id="orderTarget" class="target-select" title="Optional specific officer target">
@@ -162,7 +178,7 @@
             <input
               id="orderInput"
               type="text"
-              placeholder="Issue Captain's Standing Order (e.g., 'Lyra: deployDecoy when missiles lock')..."
+              placeholder="Issue Captain's Standing Order in plain English (e.g., 'Lyra: pop chaff flares before enemy missiles launch')..."
               autocomplete="off"
             />
             <button type="submit" id="orderSendBtn" class="btn btn-primary">TRANSMIT ORDER</button>
@@ -215,7 +231,10 @@
                 <button type="button" id="viewDiffBtn" class="mini-tab">DIFF</button>
               </div>
             </div>
-            <textarea id="doctrineEditor" class="code-editor" spellcheck="false"></textarea>
+            <div id="doctrineEditorWrap" class="code-editor-wrap">
+              <pre id="doctrineHighlight" class="code-highlight" aria-hidden="true"><code id="doctrineHighlightCode"></code></pre>
+              <textarea id="doctrineEditor" class="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+            </div>
             <pre id="doctrineDiff" class="diff-view hidden"></pre>
             <div id="doctrineProblems" class="problem-box hidden"></div>
             <div class="code-actions">
@@ -328,6 +347,8 @@
       <button id="endNewBtn" class="btn btn-primary">LAUNCH NEW VOYAGE</button>
     </div>
   </div>
+
+  <div id="toastTray" class="toast-tray" aria-live="polite"></div>
 
   <script src="/canvas.js"></script>
   <script src="/app.js"></script>

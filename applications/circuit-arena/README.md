@@ -1,6 +1,6 @@
 # Circuit Arena: Code-Bot Colosseum
 
-A real-time 3v3 **Co-Evolutionary Tactical Mech & Drone Arena** built on **NatLang + Tinker API**. Both **Blue Squad** and **Crimson Rival** execute real TypeScript combat codebases inside QuickJS against an exact 20 Hz physics engine — complete with **ballistic & ricochet geometry (`ctx.geom.*`)**, **squad crossfire coordination (`ctx.squad.*`)**, **live opponent-behavior intel (`ctx.intel.*`)**, **autonomous mid-match live coding (`createLiveCodingLoop`)**, **4 programmatic mech modules**, **5 dynamic arena maps + Generative Custom Arena Forge**, and a 60fps neon esports broadcast renderer.
+A real-time 3v3 **Co-Evolutionary Tactical Mech & Drone Arena** built on **NatLang + Tinker API**. Both **Blue Squad** and **Crimson Rival** execute real TypeScript combat codebases inside Native V8 against an exact 20 Hz physics engine — complete with **ballistic & ricochet geometry (`ctx.geom.*`)**, **squad crossfire coordination (`ctx.squad.*`)**, **live opponent-behavior intel (`ctx.intel.*`)**, **autonomous mid-match live coding (`createLiveCodingLoop`)**, **cross-round Tactical Playbook (`createKnowledgeLedger`)**, **4 programmatic mech modules**, **5 dynamic arena maps + Generative Custom Arena Forge**, and a 60fps neon esports broadcast renderer.
 
 ## Quick Start
 

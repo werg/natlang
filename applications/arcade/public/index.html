@@ -48,7 +48,7 @@
             Every character, pilot, mech, starship officer, monarch, hero, guildmaster, tribe, and suspect runs a strictly typed <strong>NatLang + TypeScript</strong>
             codebase directly on native V8 with cross-round knowledge aggregation. Issue directives in plain language — Tinker rewrites their
             code, type-checks and behaviorally rehearses it on simulated crisis scenarios, aggregates discovered lessons, and hot-swaps it live.
-            Plus a <strong>180-world generative multi-agent self-play league</strong> wired straight into <code>natlang evolve</code>.
+            Backed by the expanded <strong>26-family / 312-world self-play arena suite</strong> wired straight into <code>natlang evolve</code>.
           </p>
         </div>
         <div class="pipeline" aria-label="NatLang Game Engine Loop">
@@ -66,12 +66,15 @@
 
       <section class="toolbar">
         <div class="filters" id="filters">
-          <button class="chip active" data-filter="all">All Worlds (10)</button>
+          <button class="chip active" data-filter="all">All (10)</button>
           <button class="chip" data-filter="3d">3D Worlds</button>
-          <button class="chip" data-filter="new">Brand New</button>
-          <button class="chip" data-filter="running">Running</button>
+          <button class="chip" data-filter="strategy">Strategy</button>
+          <button class="chip" data-filter="tactical">Tactical &amp; Action</button>
+          <button class="chip" data-filter="mystery">Mystery &amp; Sandbox</button>
+          <button class="chip" data-filter="running" id="filter-running">Running (0)</button>
         </div>
         <div class="toolbar-actions">
+          <span class="live-summary" id="live-summary">0 running · 10 strict contracts</span>
           <button id="refresh-btn" class="ghost-btn">↻ Refresh</button>
           <button id="stop-all-btn" class="ghost-btn danger">■ Stop All Managed</button>
         </div>
@@ -80,6 +83,8 @@
       <section class="grid" id="game-grid"></section>
     </main>
 
+    <div id="toast-tray" class="toast-tray" aria-live="polite"></div>
+
     <aside id="log-modal" class="modal hidden" role="dialog" aria-label="Server Logs">
       <div class="modal-card">
         <div class="modal-head">
@@ -87,6 +92,19 @@
           <button id="log-close" class="icon-close">✕</button>
         </div>
         <pre id="log-body"></pre>
+      </div>
+    </aside>
+
+    <aside id="contract-modal" class="modal hidden" role="dialog" aria-label="Typed Contract Inspector">
+      <div class="modal-card contract-modal-card">
+        <div class="modal-head">
+          <div>
+            <h3 id="contract-title">Typed Contract</h3>
+            <div id="contract-meta" class="contract-meta"></div>
+          </div>
+          <button id="contract-close" class="icon-close">✕</button>
+        </div>
+        <div id="contract-body" class="contract-body"></div>
       </div>
     </aside>
 

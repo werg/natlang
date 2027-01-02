@@ -1208,6 +1208,7 @@ test('autonomous showcase preset builds workshops, verifies concurrency habits, 
   const obsBefore = codingStreamOf(s, 12)
   assert.ok(obsBefore.events.length >= 3, 'showcase populates Live Coding Observatory with initial verified diffs')
   assert.ok(obsBefore.events.every((ev) => ev.kind === 'swap' && Array.isArray(ev.diff) && ev.diff.length > 0))
+  assert.ok(obsBefore.knowledge && obsBefore.knowledge.count >= 4, 'showcase populates shared Hold Playbook ledger')
 
   // Run autonomous ticks and confirm dwarves acquire locks, post blackboard messages, and execute jobs cleanly.
   for (let k = 0; k < 40; k++) {

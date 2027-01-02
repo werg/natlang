@@ -11,7 +11,7 @@ A tactical turn-based **4-Hero Autonomous Roguelike Dungeon Crawler** inspired b
   - **Kira (Ranger)**: `piercing_arrow`, `snare_trap`, `volley` (CORROSIVE BARRAGE combo on acid-shredded foes).
   - **Bram (Alchemist)**: `healing_elixir`, `acid_flask` (armor shred + acid puddle + Vapor Blast on lava), `smoke_bomb`.
 - **Campfire Gambit Forge & Training Arena**: Issue plain-English orders to any hero or the entire party. Tinker Architect (`mind/gambit_forge.nl`) rewrites their TypeScript Gambit, runs `semanticRepair` + `verifyBehavior` across 5+ combat dummy scenarios, shows `+`/`-` diffs and rehearsal badges, and hot-swaps live with instant rollback.
-- **Tinker Fast Logprob Cortex (`ctx.decide`)**: Mid-combat tactical branches suspend QuickJS and query `mind/tactic.nl` with calibrated Tinker logprob probability bars displayed in the HUD.
+- **Tinker Fast Logprob Cortex (`ctx.decide`)**: Mid-combat tactical branches suspend Native V8 and query `mind/tactic.nl` with calibrated Tinker logprob probability bars displayed in the HUD.
 - **Evolving Dungeon Master**: Between floors, Tinker Architect (`mind/dm_adapt.nl`) inspects how your party cleared the previous chamber and rewrites the next floor's Monster AI Doctrine (`decideMonster`) to exploit your weaknesses, complete with dramatic DM taunts and inspectable code diffs.
 - **Step-by-Step, Auto-Run, or Manual Override**: Watch Gambits duel autonomously or take manual control of any hero's turn directly on the Canvas 2D dungeon grid.
 

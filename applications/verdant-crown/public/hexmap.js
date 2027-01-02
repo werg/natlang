@@ -128,6 +128,9 @@ export class HexMapRenderer {
     this.prevArmyCoords = new Map()
     this.armyTracks = new Map()
     this.particles = []
+    this.floatingTexts = []
+    this.shockwaves = []
+    this.shake = { time: 0, duration: 0.36, intensity: 0 }
     this.weather = this._initWeather(58)
     this.clouds = this._initClouds(6)
 
@@ -216,7 +219,49 @@ export class HexMapRenderer {
       this.animEpoch = now
       this._spawnParticles(state.animations)
     }
+    if (prevState && state) {
+      const prevA = prevState.kingdoms?.aurelia
+      const curA = state.kingdoms?.aurelia
+      const cap = (state.cities || []).find((c) => c.isCapital && c.ownerId === 'aurelia')
+      if (prevA && curA && cap) {
+        const pt = this.hexToPixel(cap.q, cap.r)
+        const dCp = (curA.crownPoints || 0) - (prevA.crownPoints || 0)
+        const dGold = (curA.gold || 0) - (prevA.gold || 0)
+        if (dCp > 0) this.spawnFloatingText(pt.x, pt.y - 22, `+${dCp} CP`, '#fde047')
+        if (dGold >= 12) this.spawnFloatingText(pt.x + 18, pt.y - 8, `+${dGold} Gold`, '#fbbf24')
+      }
+      const prevDecreeCount = (prevState.congress?.history || []).length
+      const curDecrees = state.congress?.history || []
+      if (curDecrees.length > prevDecreeCount) {
+        const latest = curDecrees[0]
+        this.triggerGoldenShockwave(7, 5, latest?.title ? `⚖ ${latest.title}` : '⚖ Congress Decree!')
+      }
+    }
     this._recomputeReachable()
+  }
+
+  spawnFloatingText(x, y, text, color = '#fde68a') {
+    this.floatingTexts.push({ x, y, text, color, life: 1.45, maxLife: 1.45, vy: -26 })
+  }
+
+  triggerGoldenShockwave(q = 7, r = 5, label = '') {
+    const pt = this.hexToPixel(q, r)
+    this.shockwaves.push({ x: pt.x, y: pt.y, radius: 14, maxRadius: this.hexSize * 5.2, life: 1.15, maxLife: 1.15, color: '#fde047' })
+    this.shake = { time: 0.34, duration: 0.34, intensity: 4.5 }
+    if (label) this.spawnFloatingText(pt.x, pt.y - 24, label, '#fef08a')
+    for (let i = 0; i < 24; i++) {
+      const ang = (Math.PI * 2 * i) / 24
+      const spd = 48 + Math.random() * 72
+      this.particles.push({
+        x: pt.x,
+        y: pt.y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        life: 1.1,
+        color: i % 2 === 0 ? '#fef08a' : '#f59e0b',
+        size: 2.5 + Math.random() * 2.4,
+      })
+    }
   }
 
   setCrownLens(flag) {
@@ -249,7 +294,38 @@ export class HexMapRenderer {
     for (const anim of animations) {
       if (['battle', 'capture', 'relic', 'wonder', 'research', 'sway', 'attrition'].includes(anim.kind)) {
         const pt = this.hexToPixel(anim.q, anim.r)
-        const count = anim.kind === 'wonder' ? 30 : anim.kind === 'relic' ? 22 : 16
+        if (anim.kind === 'battle' || anim.kind === 'capture') {
+          this.shake = { time: 0.36, duration: 0.36, intensity: anim.kind === 'capture' ? 6.5 : 5.0 }
+          const dmg = anim.damage || anim.hpLoss || (anim.kind === 'battle' ? 18 : 25)
+          this.spawnFloatingText(pt.x, pt.y - 16, `-${dmg} HP`, '#ff7b54')
+          if (anim.kind === 'capture') {
+            this.spawnFloatingText(pt.x, pt.y - 34, '+CP CAPTURE!', '#fde047')
+          }
+          // Steel clash sparks
+          for (let s = 0; s < 10; s++) {
+            const ang = Math.random() * Math.PI * 2
+            const spd = 60 + Math.random() * 90
+            this.particles.push({
+              x: pt.x,
+              y: pt.y,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd,
+              life: 0.72,
+              color: s % 2 === 0 ? '#fffbeb' : '#fb923c',
+              size: 1.8 + Math.random() * 2.2,
+              spark: true,
+            })
+          }
+        } else if (anim.kind === 'wonder') {
+          this.triggerGoldenShockwave(anim.q, anim.r, `★ ${anim.label || 'WONDER!'} +CP`)
+        } else if (anim.kind === 'relic') {
+          this.spawnFloatingText(pt.x, pt.y - 18, '+CP RELIC', '#5eead4')
+        } else if (anim.kind === 'research') {
+          this.spawnFloatingText(pt.x, pt.y - 18, '+CP TECH', '#34d399')
+        } else if (anim.kind === 'attrition') {
+          this.spawnFloatingText(pt.x, pt.y - 14, '-HP FROST', '#93c5fd')
+        }
+        const count = anim.kind === 'wonder' ? 30 : anim.kind === 'relic' ? 22 : 18
         const color =
           anim.kind === 'wonder'
             ? '#fde68a'
@@ -266,7 +342,7 @@ export class HexMapRenderer {
                       : '#ff7b54'
         for (let i = 0; i < count; i++) {
           const ang = (Math.PI * 2 * i) / count + Math.random() * 0.4
-          const spd = (anim.kind === 'wonder' ? 36 : 24) + Math.random() * 64
+          const spd = (anim.kind === 'wonder' ? 36 : 26) + Math.random() * 68
           this.particles.push({
             x: pt.x,
             y: pt.y,
@@ -375,6 +451,12 @@ export class HexMapRenderer {
     ctx.save()
     ctx.scale(this.dpr, this.dpr)
     ctx.clearRect(0, 0, w, h)
+    if (this.shake.time > 0) {
+      this.shake.time = Math.max(0, this.shake.time - 0.016)
+      const damp = this.shake.time / Math.max(0.01, this.shake.duration)
+      const mag = this.shake.intensity * damp * damp
+      ctx.translate((Math.random() - 0.5) * mag * 2, (Math.random() - 0.5) * mag * 2)
+    }
 
     // Subtle seasonal ocean backdrop tint
     if (seasonName === 'Winter') {
@@ -508,9 +590,36 @@ export class HexMapRenderer {
       this._drawActionEffects(ctx, animAge, size, t)
     }
 
-    // Burst particles
+    // Golden Wonder & Congress Shockwave Rings
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i]
+      sw.life -= 0.016
+      if (sw.life <= 0) {
+        this.shockwaves.splice(i, 1)
+        continue
+      }
+      const p = 1 - sw.life / sw.maxLife
+      const rad = sw.radius + (sw.maxRadius - sw.radius) * (1 - Math.pow(1 - p, 2))
+      ctx.save()
+      ctx.strokeStyle = sw.color || '#fde047'
+      ctx.globalAlpha = (1 - p) * 0.85
+      ctx.lineWidth = 4.5 * (1 - p) + 1
+      ctx.beginPath()
+      ctx.arc(sw.x, sw.y, rad, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.globalAlpha = (1 - p) * 0.25
+      ctx.lineWidth = 10 * (1 - p)
+      ctx.beginPath()
+      ctx.arc(sw.x, sw.y, rad * 0.88, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.restore()
+    }
+
+    // Burst & clash spark particles
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const pt = this.particles[i]
+      const prevX = pt.x
+      const prevY = pt.y
       pt.x += pt.vx * 0.016
       pt.y += pt.vy * 0.016
       pt.vx *= 0.95
@@ -520,13 +629,45 @@ export class HexMapRenderer {
         this.particles.splice(i, 1)
         continue
       }
-      ctx.globalAlpha = pt.life
-      ctx.fillStyle = pt.color
-      ctx.beginPath()
-      ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2)
-      ctx.fill()
+      ctx.globalAlpha = Math.min(1, pt.life)
+      if (pt.spark) {
+        ctx.strokeStyle = pt.color
+        ctx.lineWidth = 1.8
+        ctx.beginPath()
+        ctx.moveTo(prevX, prevY)
+        ctx.lineTo(pt.x, pt.y)
+        ctx.stroke()
+      } else {
+        ctx.fillStyle = pt.color
+        ctx.beginPath()
+        ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2)
+        ctx.fill()
+      }
     }
     ctx.globalAlpha = 1
+
+    // Floating +CP / -HP / +Gold combat & wonder popups
+    for (let i = this.floatingTexts.length - 1; i >= 0; i--) {
+      const ft = this.floatingTexts[i]
+      ft.life -= 0.016
+      ft.y += ft.vy * 0.016
+      ft.vy *= 0.96
+      if (ft.life <= 0) {
+        this.floatingTexts.splice(i, 1)
+        continue
+      }
+      const alpha = Math.min(1, ft.life / (ft.maxLife * 0.45))
+      ctx.save()
+      ctx.globalAlpha = alpha
+      ctx.font = '800 12px "Trebuchet MS", sans-serif'
+      ctx.textAlign = 'center'
+      ctx.lineWidth = 3
+      ctx.strokeStyle = 'rgba(7, 16, 13, 0.9)'
+      ctx.strokeText(ft.text, ft.x, ft.y)
+      ctx.fillStyle = ft.color
+      ctx.fillText(ft.text, ft.x, ft.y)
+      ctx.restore()
+    }
 
     // 9. Living Seasonal Weather Layer (petals, sunbeams, autumn leaves, snowstorm)
     this._drawSeasonalWeather(ctx, w, h, t, seasonName)

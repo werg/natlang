@@ -4,7 +4,20 @@
 export class SteampunkAudio {
   constructor() {
     this.ctx = null
-    this.muted = false
+    let savedMuted = false
+    try {
+      savedMuted = localStorage.getItem('aether_audio_muted') === '1'
+    } catch {
+      // ignore storage errors
+    }
+    this.muted = savedMuted
+    this.unlocked = false
+  }
+
+  unlockOnGesture() {
+    if (this.muted || this.unlocked) return
+    this.unlocked = true
+    this.ensure()
   }
 
   ensure() {
@@ -20,6 +33,12 @@ export class SteampunkAudio {
 
   toggleMute() {
     this.muted = !this.muted
+    try {
+      localStorage.setItem('aether_audio_muted', this.muted ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+    if (!this.muted) this.ensure()
     return this.muted
   }
 
@@ -136,6 +155,11 @@ export class MetropolisRenderer {
     }))
     this.floats = []
     this.seenFloatIds = new Set()
+    this.seenTakeoverIds = new Set()
+    this.seenSqueezeIds = new Set()
+    this.bursts = []
+    this.shakeTime = 0
+    this.shakeIntensity = 0
 
     this.resize = this.resize.bind(this)
     window.addEventListener('resize', this.resize)
@@ -179,6 +203,56 @@ export class MetropolisRenderer {
     if (this.seenFloatIds.size > 160) {
       const keep = new Set((state.floatingEvents || []).map((f) => f.id))
       this.seenFloatIds = keep
+    }
+    // Trigger canvas shake + gold coin/spark bursts on newly arrived Hostile Takeovers & Short Squeezes!
+    for (const to of state.hostileTakeovers || []) {
+      const key = to.id || `${to.day}:${to.districtId}:${to.workshopName}`
+      if (!this.seenTakeoverIds.has(key)) {
+        const hadPrior = this.seenTakeoverIds.size > 0
+        this.seenTakeoverIds.add(key)
+        if (hadPrior || (state.tick || 0) > 0) {
+          this.triggerMarketBurst(to.districtId || 'exchange', 'takeover')
+        }
+      }
+    }
+    for (const sq of state.shortSqueezes || []) {
+      const key = sq.id || `${sq.day}:${sq.districtId}:${sq.resource}`
+      if (!this.seenSqueezeIds.has(key)) {
+        const hadPrior = this.seenSqueezeIds.size > 0
+        this.seenSqueezeIds.add(key)
+        if (hadPrior || (state.tick || 0) > 0) {
+          this.triggerMarketBurst(sq.districtId || 'exchange', 'squeeze')
+        }
+      }
+    }
+  }
+
+  triggerMarketBurst(districtId = 'exchange', kind = 'takeover') {
+    const d = (this.state?.districts || []).find((x) => x.id === districtId)
+    const pos = d ? this.districtScreenPos(d) : { x: this.w * 0.5, y: this.h * 0.45 }
+    this.shakeTime = 0.42
+    this.shakeIntensity = kind === 'takeover' ? 6.5 : 5.5
+    for (let i = 0; i < 28; i++) {
+      const ang = (Math.PI * 2 * i) / 28 + (Math.random() - 0.5) * 0.25
+      const spd = 65 + Math.random() * 145
+      this.bursts.push({
+        x: pos.x,
+        y: pos.y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 35,
+        life: 0.65 + Math.random() * 0.45,
+        maxLife: 1.1,
+        size: 3 + Math.random() * 3.5,
+        coin: i % 3 === 0,
+        color:
+          kind === 'squeeze'
+            ? i % 3 === 0
+              ? '#ffd166'
+              : '#ff4d6d'
+            : i % 3 === 0
+              ? '#fff3b0'
+              : '#f2b84b',
+      })
     }
   }
 
@@ -797,10 +871,50 @@ export class MetropolisRenderer {
       nextFloats.push(f)
     }
     this.floats = nextFloats
+
+    // Gold coin & spark burst particles on Hostile Takeovers & Short Squeezes
+    for (let i = this.bursts.length - 1; i >= 0; i--) {
+      const b = this.bursts[i]
+      b.life -= 0.016
+      if (b.life <= 0) {
+        this.bursts.splice(i, 1)
+        continue
+      }
+      b.x += b.vx * 0.016
+      b.y += b.vy * 0.016
+      b.vy += 180 * 0.016
+      b.vx *= 0.96
+      const alpha = Math.max(0, b.life / b.maxLife)
+      ctx.save()
+      ctx.globalAlpha = alpha
+      if (b.coin) {
+        ctx.fillStyle = b.color
+        ctx.strokeStyle = '#7c4a03'
+        ctx.lineWidth = 1.2
+        ctx.beginPath()
+        ctx.ellipse(b.x, b.y, b.size * 1.15, b.size * 0.72, b.life * 7, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.stroke()
+      } else {
+        ctx.fillStyle = b.color
+        ctx.beginPath()
+        ctx.arc(b.x, b.y, b.size * 0.7, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.restore()
+    }
   }
 
   frame(now) {
     this.t = now
+    const ctx = this.ctx
+    ctx.save()
+    if (this.shakeTime > 0) {
+      this.shakeTime = Math.max(0, this.shakeTime - 0.016)
+      const damp = this.shakeTime / 0.42
+      const mag = this.shakeIntensity * damp * damp
+      ctx.translate((Math.random() - 0.5) * mag * 2, (Math.random() - 0.5) * mag * 2)
+    }
     this.drawSkyBackdrop(now)
     if (this.state && this.state.districts) {
       const byId = new Map(this.state.districts.map((d) => [d.id, d]))
@@ -812,6 +926,7 @@ export class MetropolisRenderer {
       this.drawCourierAirships(now, byId)
       this.drawSmokeAndFloats(now, byId)
     }
+    ctx.restore()
     requestAnimationFrame(this.frame)
   }
 }

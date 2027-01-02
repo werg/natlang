@@ -2,7 +2,7 @@
 
 **Sci-Fi Starship Bridge & Autonomous AI-Officer Crisis Simulator** powered by NatLang and the **Tinker API**.
 
-Chart a course across a **6-column branching generative Star Chart** to the **Homeward Hypergate** by commanding **4 autonomous NatLang-programmed Ship Officers** whose live TypeScript doctrines run directly inside isolated QuickJS sandboxes and control the ship's systems:
+Chart a course across a **6-column branching generative Star Chart** to the **Homeward Hypergate** by commanding **4 autonomous NatLang-programmed Ship Officers** whose live TypeScript doctrines run directly inside isolated Native V8 sandboxes and control the ship's systems:
 
 - **Kael (Chief Engineer)** — Reactor power routing (`shields`, `weapons`, `engines`, `lifeSupport`, `drones`), Overcharge, Emergency Coolant.
 - **Voss (Tactical Officer)** — Laser & Breacher Missile targeting (`shields`, `weapons`, `engines`, `hull`), Electronic Warfare (`hackEnemy`), hold-fire discipline.

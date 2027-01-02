@@ -179,7 +179,7 @@ test('Grand Vizier Code Forge preview -> diff -> enact -> rollback & Season exec
     assert.equal(enacted.ok, true)
     assert.equal(enacted.revision.version, 2)
 
-    // 3. Advance 4 seasons (verifies QuickJS execution, decisions, chronicle, and Season 4 rival adaptation)
+    // 3. Advance 4 seasons (verifies Native V8 execution, decisions, chronicle, and Season 4 rival adaptation)
     for (let i = 0; i < 4; i++) {
       const turn = await session.advanceSeason()
       assert.equal(turn.ok, true)
@@ -572,7 +572,7 @@ test('Game-Theoretic Payoff Matrix & Coalition-Equilibrium Solver (ctx.gameTheor
   assert.ok(threat.cpPerSeason >= 20)
   assert.ok(!threat.recommendedAllies.includes('azure'), 'leader must never be in anti-leader recommendedAllies')
 
-  // 3. QuickJS sandbox exposes ctx.gameTheory and teaches via error if self ID is passed
+  // 3. Native V8 sandbox exposes ctx.gameTheory and teaches via error if self ID is passed
   const gtDoctrine = `
     const threat = ctx.gameTheory.coalitionThreat()
     const all = ctx.gameTheory.allPayoffs()
@@ -1111,11 +1111,18 @@ test('Iteration 5: quick-start preset directives forge & pass all 6 rehearsals, 
 
     assert.equal(health.ok, true)
     assert.equal(st.hexes.length, 140)
+    assert.ok(st.knowledge && Array.isArray(st.knowledge.entries), 'Expected knowledge snapshot in /api/state')
     assert.ok(stream.codingLoops && Array.isArray(stream.codingFeed))
-    assert.ok(html.includes('btn-autonomous') && html.includes('doctrine-highlight'))
-    assert.ok(css.includes('.ts-api-ns') && css.includes('.code-editor-shell'))
-    assert.ok(hexmap.includes('_drawCoastalFoam') && hexmap.includes('_drawCoatOfArmsShield'))
-    assert.ok(appJs.includes('highlightTypeScript') && appJs.includes('toggleAutonomousMode'))
+    assert.ok(stream.knowledge && Array.isArray(stream.knowledge.entries), 'Expected knowledge snapshot in /api/coding-stream')
+    assert.ok(html.includes('btn-autonomous') && html.includes('doctrine-highlight') && html.includes('obs-knowledge-playbook') && html.includes('guide-modal'))
+    assert.ok(css.includes('.ts-api-ns') && css.includes('.code-editor-shell') && css.includes('.knowledge-playbook-list'))
+    assert.ok(hexmap.includes('_drawCoastalFoam') && hexmap.includes('_drawCoatOfArmsShield') && hexmap.includes('triggerGoldenShockwave') && hexmap.includes('spawnFloatingText'))
+    assert.ok(appJs.includes('highlightTypeScript') && appJs.includes('toggleAutonomousMode') && appJs.includes('toggleGuideModal'))
+
+    // Verify advancing a season + live coding populates the shared Royal Strategy Playbook
+    await fetch(`${base}/api/turn`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    const stAfter = await fetch(`${base}/api/state`).then((r) => r.json())
+    assert.ok(stAfter.knowledge.count >= 1, 'Expected shared Knowledge Ledger to record seasonal strategic lessons')
   } finally {
     await session.close()
     await new Promise((resolve) => server.close(resolve))

@@ -1,5 +1,5 @@
 // Cloudlift: Skyward Rescue — Executable Pilot Flight Doctrine Harness.
-// Runs Pip, Roo, and Vex TypeScript doctrines inside QuickJS (../routines/sandbox.mjs),
+// Runs Pip, Roo, and Vex TypeScript doctrines inside Native V8 (../routines/sandbox.mjs),
 // resolves ctx.decide() via Tinker fast logprob scoring, authors/repairs doctrines via
 // Tinker Architect + semanticRepair + verifyBehavior, manages Squad Memory & Autonomous Proposals,
 // and powers the solvability-checked Custom Mission Forge.
@@ -12,6 +12,7 @@ import {
   verifyBehavior,
   createTelemetryBus,
   diffLines,
+  createKnowledgeLedger,
   createLiveCodingLoop,
 } from '../routines/harness.mjs'
 import { localTier, frontierTier, decided, probeTinkerHealth } from '../routines/tiers.mjs'
@@ -1691,6 +1692,17 @@ export function createWingHarness({
   liveSynthesizer = null,
 } = {}) {
   const telemetry = createTelemetryBus(80)
+  const knowledgeLedger = createKnowledgeLedger({ maxEntries: 32 })
+  knowledgeLedger.record({
+    key: 'wing:seed:synergy',
+    category: 'chapter',
+    rule: 'Pair Vex Aegis Domes with Roo heavy lifts on storm or relic islands, and use Pip flares or jet-streams for outer reach.',
+    evidence: 'Wing Standing Doctrine',
+    scoreDelta: 2,
+    author: 'Wing Ops',
+    outcome: 'verified',
+    tags: ['synergy', 'storm'],
+  })
   const stores = {
     pip: createCodebaseStore(SEED_DOCTRINES.pip, { author: 'seed', note: 'Seed Agile Scout Gyro doctrine' }),
     roo: createCodebaseStore(SEED_DOCTRINES.roo, { author: 'seed', note: 'Seed Heavy Twin-Rotor doctrine' }),
@@ -2009,6 +2021,45 @@ export function createWingHarness({
     }
 
     if (updated) {
+      const missionLabel = state.mission?.name || `Chapter ${(state.level ?? 0) + 1}`
+      const savedNow = Number(state.lastTurn?.savedThisTurn || 0)
+      const synCount = Array.isArray(state.lastTurn?.synergies) ? state.lastTurn.synergies.length : 0
+      if (synCount > 0) {
+        knowledgeLedger.record({
+          key: `chapter:synergy:${missionLabel}:${state.turn}`,
+          category: 'synergy',
+          rule: `Wingman coordination succeeded on ${missionLabel} (${synCount} synergy combo${synCount > 1 ? 's' : ''}, ${savedNow} saved).`,
+          evidence: `Turn ${state.turn} · ${missionLabel}`,
+          scoreDelta: synCount * 3,
+          author: 'Wing',
+          outcome: 'verified',
+          tags: ['synergy', 'chapter'],
+        })
+      }
+      if (state.lastTurn?.cyclone || state.lastTurn?.lightning) {
+        knowledgeLedger.record({
+          key: `chapter:storm:${missionLabel}`,
+          category: 'storm',
+          rule: `Shield active storm cells on ${missionLabel} with Vex before sending Roo into heavy lifts.`,
+          evidence: `Turn ${state.turn} · storm active`,
+          scoreDelta: 2,
+          author: 'Vex',
+          outcome: 'verified',
+          tags: ['storm', 'chapter'],
+        })
+      }
+      if (state.lastTurn?.jetSlingshots > 0) {
+        knowledgeLedger.record({
+          key: `chapter:jetstream:${missionLabel}`,
+          category: 'aero',
+          rule: `Ride aligned Jet-Stream Corridors on ${missionLabel} for 0-fuel outer rescues.`,
+          evidence: `Turn ${state.turn} · +75 jet slingshot`,
+          scoreDelta: 3,
+          author: 'Pip',
+          outcome: 'verified',
+          tags: ['aero', 'jetstream'],
+        })
+      }
       telemetry.emit('squad-memory', {
         sorties: squadMemory.sortiesFlown,
         synergies: squadMemory.synergyCombos,
@@ -2022,11 +2073,16 @@ export function createWingHarness({
     return getSquadSnapshot()
   }
 
+  function getKnowledgeSnapshot(limit = 16) {
+    return knowledgeLedger.snapshot(limit)
+  }
+
   function getLiveCodingStatus() {
     const pilots = Object.fromEntries(PILOT_IDS.map((id) => [id, liveLoops[id].status()]))
     return {
       active: PILOT_IDS.some((id) => liveLoops[id].isBusy()),
       pilots,
+      knowledge: knowledgeLedger.snapshot(16),
       recentEvents: codingStream.slice(0, 16),
     }
   }
@@ -2036,6 +2092,7 @@ export function createWingHarness({
       ok: true,
       active: PILOT_IDS.some((id) => liveLoops[id].isBusy()),
       pilots: Object.fromEntries(PILOT_IDS.map((id) => [id, liveLoops[id].status()])),
+      knowledge: knowledgeLedger.snapshot(16),
       events: codingStream.slice(0, limit),
     }
   }
@@ -2067,7 +2124,7 @@ export function createWingHarness({
     }
   }
 
-  /** Verify a candidate doctrine for pilotId via TypeScript + QuickJS behavioral rehearsals. */
+  /** Verify a candidate doctrine for pilotId via TypeScript + Native V8 behavioral rehearsals. */
   async function verifyDoctrine(pilotId, code, { directive = '', before = null, requireChange = false } = {}) {
     const clean = cleanDoctrineCode(code)
     const scenarios = buildRehearsalScenarios(pilotId, directive)
@@ -2095,7 +2152,9 @@ export function createWingHarness({
           store: stores[id],
           cooldownMs: liveCodingCooldownMs,
           telemetryBus: telemetry,
-          synthesize: async ({ agentId, reason, currentCode, context }) => {
+          knowledgeLedger,
+          contract: PILOT_CONTRACT,
+          synthesize: async ({ agentId, reason, currentCode, context, knowledgeDigest }) => {
             const seq = ++liveSynthSeq
             emitCodingEvent({
               agentId,
@@ -2106,11 +2165,12 @@ export function createWingHarness({
               summary: context?.summary || `Adapting ${meta.name}'s flight-control code for ${reason}`,
             })
             if (typeof liveSynthesizer === 'function') {
-              return liveSynthesizer({ agentId, reason, currentCode, context })
+              return liveSynthesizer({ agentId, reason, currentCode, context, knowledgeDigest })
             }
-            const dirText =
+            const baseDir =
               context?.directive ||
               `${meta.name}, adapt your flight-control logic for ${reason} using ctx.aero.vector(), ctx.aero.fuelIntegral(), ctx.aero.stormForecast(), and ctx.radio.`
+            const dirText = knowledgeDigest ? `${baseDir}\n\n${knowledgeDigest}` : baseDir
             const tier = await getArchTier().catch(() => null)
             if (tier) {
               try {
@@ -2674,6 +2734,16 @@ export function createWingHarness({
       note: compiled.note || cleanDirective,
       rehearsal: compiled.rehearsal,
     })
+    knowledgeLedger.record({
+      key: `directive:${meta.id}:v${committed.version}`,
+      category: 'directive',
+      rule: committed.note || cleanDirective,
+      evidence: `${meta.name} v${committed.version} · rehearsals passed`,
+      scoreDelta: 3,
+      author: meta.name,
+      outcome: 'verified',
+      tags: ['directive', meta.id],
+    })
     telemetry.emit('doctrine-committed', {
       pilot: meta.name,
       version: committed.version,
@@ -2692,6 +2762,93 @@ export function createWingHarness({
       rehearsal: compiled.rehearsal,
       attempts: compiled.attempts,
       latencyMs: compiled.latencyMs,
+      knowledge: knowledgeLedger.snapshot(16),
+    }
+  }
+
+  /**
+   * Direct Flight Computer TypeScript Editor + Dry-Run Rehearsal:
+   * Runs full strict TypeScript typecheck + Native V8 behavioral rehearsals.
+   * When `dryRun` is true, returns diagnostics & diff without modifying the active doctrine.
+   */
+  async function applyCode({ pilot, code, note = 'Edited in Flight Computer', dryRun = false } = {}) {
+    const p = pilotIndexOf(pilot)
+    if (p === -1) throw Error(`Unknown pilot "${pilot}". Choose Pip, Roo, or Vex.`)
+    const meta = PILOTS[p]
+    const store = stores[meta.id]
+    const before = store.code()
+    const clean = cleanDoctrineCode(code)
+    const ver = await verifyDoctrine(meta.id, clean, { before, requireChange: false })
+    const diff = diffLines(before, clean)
+    if (dryRun || !ver.ok) {
+      if (!ver.ok && !dryRun) {
+        knowledgeLedger.record({
+          key: `editor:reject:${meta.id}:${String(ver.problems[0] || '').slice(0, 40)}`,
+          category: 'pitfall',
+          rule: `Rehearsal rejected direct edit: ${String(ver.problems[0] || 'check failed').slice(0, 150)}`,
+          evidence: `Flight Computer · ${meta.name}`,
+          scoreDelta: -1,
+          author: meta.name,
+          outcome: 'rejected',
+          tags: ['editor', meta.id],
+        })
+      }
+      return {
+        ok: ver.ok,
+        dryRun: Boolean(dryRun),
+        pilot: meta.id,
+        code: clean,
+        diff,
+        problems: ver.problems,
+        rehearsal: ver,
+        knowledge: knowledgeLedger.snapshot(16),
+      }
+    }
+    const cleanNote = String(note || 'Edited in Flight Computer').trim().slice(0, 100)
+    const committed = store.commit(clean, {
+      author: 'flight-computer',
+      note: cleanNote,
+      rehearsal: ver,
+    })
+    knowledgeLedger.record({
+      key: `editor:commit:${meta.id}:v${committed.version}`,
+      category: 'doctrine',
+      rule: cleanNote,
+      evidence: `${meta.name} v${committed.version} · ${ver.results.filter((r) => r.ok).length}/${ver.results.length} rehearsals`,
+      scoreDelta: 3,
+      author: meta.name,
+      outcome: 'verified',
+      tags: ['editor', meta.id],
+    })
+    emitCodingEvent({
+      agentId: meta.id,
+      pilotName: meta.name,
+      stage: 'swapped',
+      reason: 'flight-computer-edit',
+      version: committed.version,
+      note: cleanNote,
+      source: 'flight-computer',
+      diffLines: diff.filter((d) => d.kind !== 'same').length,
+      diff: diff.filter((d) => d.kind !== 'same').slice(0, 14),
+      rehearsalOk: true,
+      rehearsalPassed: ver.results.filter((r) => r.ok).length,
+      rehearsalTotal: ver.results.length,
+    })
+    telemetry.emit('doctrine-committed', {
+      pilot: meta.name,
+      version: committed.version,
+      note: cleanNote,
+      model: 'flight-computer',
+    })
+    return {
+      ok: true,
+      dryRun: false,
+      pilot: meta.id,
+      revision: committed,
+      diff,
+      problems: [],
+      rehearsal: ver,
+      knowledge: knowledgeLedger.snapshot(16),
     }
   }
 
@@ -2901,7 +3058,7 @@ return ctx.pickIsland(pool[0].id, pool[0].relic ? 'Vex Relic escort pickup' : 'T
 
     if (decision === 'approve') {
       if (!staged.rehearsal?.ok) {
-        return { ok: false, error: 'Cannot approve a proposal that failed QuickJS rehearsals.' }
+        return { ok: false, error: 'Cannot approve a proposal that failed Native V8 rehearsals.' }
       }
       directives[staged.pilot] = [...directives[staged.pilot], staged.directive].slice(-5)
       const committed = stores[staged.pilot].commit(staged.code, {
@@ -3130,6 +3287,7 @@ return ctx.pickIsland(pool[0].id, pool[0].relic ? 'Vex Relic escort pickup' : 'T
       fastStats: fast?.telemetry?.snapshot?.() ?? null,
       archStats: arch?.telemetry?.snapshot?.() ?? null,
       squad: getSquadSnapshot(),
+      knowledge: knowledgeLedger.snapshot(16),
       telemetry: telemetry.recent(24),
     }
   }
@@ -3144,15 +3302,18 @@ return ctx.pickIsland(pool[0].id, pool[0].relic ? 'Vex Relic escort pickup' : 'T
     stores,
     directives,
     telemetry,
+    knowledgeLedger,
     squadMemory,
     liveLoops,
     verifyDoctrine,
     runPilotDoctrine,
     planWing,
     applyDirective,
+    applyCode,
     runDebrief,
     recordSortieOutcome,
     getSquadSnapshot,
+    getKnowledgeSnapshot,
     getLiveCodingStatus,
     getCodingStream,
     subscribeCodingStream,

@@ -64,9 +64,42 @@ function pilotAvatar(p) {
   </svg>`
 }
 
-// --- Procedural Aviation Web Audio Synthesizer --------------------------------------------------------
+// --- Procedural Aviation Web Audio Synthesizer (Default ON, auto-unlocked on first gesture) -----------
+const AUDIO_PREF_KEY = 'cloudlift:audio'
+let audioPrefOn = true
+try {
+  const saved = localStorage.getItem(AUDIO_PREF_KEY)
+  if (saved !== null) audioPrefOn = saved !== '0' && saved !== 'false'
+} catch {}
 let audioCtx = null
-const soundOn = () => audioCtx && audioCtx.state === 'running'
+const soundOn = () => audioPrefOn && audioCtx && audioCtx.state === 'running'
+
+function syncSoundButton() {
+  const btn = $('sound')
+  if (!btn) return
+  btn.ariaPressed = String(audioPrefOn)
+  btn.title = audioPrefOn ? 'Aviation audio ON (click to mute)' : 'Aviation audio muted (click to enable)'
+}
+syncSoundButton()
+
+async function ensureAudioUnlocked() {
+  if (!audioPrefOn) return
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)()
+    if (audioCtx.state === 'suspended') await audioCtx.resume()
+  } catch {
+    // autoplay blocked until next gesture
+  }
+}
+for (const evName of ['pointerdown', 'keydown']) {
+  window.addEventListener(
+    evName,
+    () => {
+      if (audioPrefOn && (!audioCtx || audioCtx.state !== 'running')) void ensureAudioUnlocked()
+    },
+    { passive: true },
+  )
+}
 
 function playTone(hz, dur = 0.22, { type = 'sine', vol = 0.055, delay = 0 } = {}) {
   if (!soundOn()) return
@@ -149,11 +182,17 @@ const sfx = {
 }
 
 $('sound').onclick = async () => {
-  if (!audioCtx) audioCtx = new AudioContext()
-  if ($('sound').ariaPressed === 'true') await audioCtx.suspend()
-  else await audioCtx.resume()
-  $('sound').ariaPressed = String(audioCtx.state === 'running')
-  sfx.radioChirp()
+  audioPrefOn = !audioPrefOn
+  try {
+    localStorage.setItem(AUDIO_PREF_KEY, audioPrefOn ? '1' : '0')
+  } catch {}
+  if (audioPrefOn) {
+    await ensureAudioUnlocked()
+    sfx.radioChirp()
+  } else if (audioCtx && audioCtx.state === 'running') {
+    await audioCtx.suspend().catch(() => {})
+  }
+  syncSoundButton()
 }
 
 // --- Application State --------------------------------------------------------------------------------
@@ -932,7 +971,7 @@ function renderProposalCardHtml(prop, { light = false } = {}) {
       <div style="margin-top:4px;font-size:12px;opacity:0.9"><b>Directive:</b> ${esc(prop.directive)}</div>
       <div style="margin-top:3px;font-size:11.5px;opacity:0.85"><b>Rationale:</b> ${esc(prop.rationale)}</div>
       <div class="rehearsal-grid" style="margin-top:8px">
-        <span class="reh-badge ${prop.rehearsal?.ok ? 'pass' : 'fail'}">QuickJS Contract ${prop.rehearsal?.ok ? '✓' : '✕'}</span>
+        <span class="reh-badge ${prop.rehearsal?.ok ? 'pass' : 'fail'}">Native V8 Contract ${prop.rehearsal?.ok ? '✓' : '✕'}</span>
         ${results.map((r) => `<span class="reh-badge ${r.ok ? 'pass' : 'fail'}">${esc(r.label)} ${r.ok ? '✓' : '✕'}</span>`).join('')}
       </div>
       ${diffLinesHtml ? `<div class="diff-box" style="margin-top:8px">${diffLinesHtml}</div>` : ''}
@@ -1005,7 +1044,11 @@ async function executeLaunch() {
   if (orders[0].action === 'flare') sfx.flareWhoosh()
   if (orders.some((o) => o.action === 'transfer')) sfx.fuelTransfer()
   if (lastHist?.jetStreamRiders?.length) sfx.jetSlingshot()
-  if (weatherAt(s).lightning !== null || weatherAt(s).cyclone !== null) sfx.thunder()
+  const stormW = weatherAt(s)
+  if (stormW.lightning !== null || stormW.cyclone !== null) {
+    sfx.thunder()
+    sky.triggerStormStrike(stormW.cyclone ?? stormW.lightning, stormW.cyclone !== null ? 1.15 : 0.9)
+  }
 
   flying = true
   ++revision
@@ -1294,8 +1337,11 @@ async function loadAllDoctrines() {
           active: Boolean(data.codingStream.active),
           pilots: data.codingStream.pilots || liveCodingState.pilots,
           events: data.codingStream.events || liveCodingState.events,
+          knowledge: data.codingStream.knowledge || data.knowledge || liveCodingState.knowledge || null,
         }
         updateCodingIndicator()
+      } else if (data.knowledge) {
+        liveCodingState.knowledge = data.knowledge
       }
       if (Array.isArray(data.telemetry)) telemetryEvents = data.telemetry
     }
@@ -1321,6 +1367,7 @@ function connectCodingStream() {
           active: Boolean(snap.active),
           pilots: snap.pilots || {},
           events: Array.isArray(snap.events) ? snap.events : [],
+          knowledge: snap.knowledge || liveCodingState.knowledge || null,
         }
         updateCodingIndicator()
         if (drawerOpen) renderDrawer()
@@ -1418,7 +1465,33 @@ function renderDrawer() {
     const tInfo = healthSnapshot?.tinker
     const lcPilots = liveCodingState.pilots || {}
     const lcEvents = liveCodingState.events || []
+    const wingKnowledge = liveCodingState.knowledge || healthSnapshot?.knowledge || { count: 0, entries: [] }
     body.innerHTML = `
+      <div class="fc-card">
+        <h3>
+          <span>Wing Playbook (Cross-Chapter Ledger)</span>
+          <span class="reh-badge pass">${wingKnowledge.count || 0} lessons</span>
+        </h3>
+        ${
+          wingKnowledge.entries?.length
+            ? `<div class="wing-playbook">${wingKnowledge.entries
+                .slice(0, 8)
+                .map(
+                  (k) => `<div class="wp-row ${k.outcome === 'rejected' ? 'pitfall' : 'verified'}">
+                    <div class="wp-head">
+                      <span class="wp-cat">${esc(k.category)}</span>
+                      <span>${esc((k.authors || []).slice(0, 2).join(', ') || 'Wing')}</span>
+                      ${k.observations > 1 ? `<span class="wp-cnt">×${k.observations}</span>` : ''}
+                    </div>
+                    <div class="wp-rule">${esc(k.rule)}</div>
+                    ${k.evidence ? `<div class="wp-ev">${esc(k.evidence)}</div>` : ''}
+                  </div>`,
+                )
+                .join('')}</div>`
+            : '<div style="color:#8ea9c7;font-size:12.5px">Completed sorties, radio directives, and rehearsals populate the Wing Playbook across chapters.</div>'
+        }
+      </div>
+
       <div class="fc-card">
         <h3>
           <span>Live Autopilot Coding Stream</span>
@@ -1579,7 +1652,7 @@ function renderDrawer() {
     </div>
 
     <div class="fc-card">
-      <h3>QuickJS Behavioral Rehearsals (${results.filter((r) => r.ok).length}/${results.length} Passed)</h3>
+      <h3>Native V8 Behavioral Rehearsals (${results.filter((r) => r.ok).length}/${results.length} Passed)</h3>
       <div class="rehearsal-grid">
         <span class="reh-badge ${rehearsal?.ok ? 'pass' : 'fail'}">TypeScript Contract ${rehearsal?.ok ? '✓' : '✕'}</span>
         ${results
@@ -1595,6 +1668,7 @@ function renderDrawer() {
       <h3>
         <span>Active TypeScript Flight Doctrine</span>
         <span style="display:flex;gap:6px;align-items:center">
+          <button type="button" id="fc-edit-toggle" class="copy-code-btn" title="Edit pilot TypeScript directly &amp; run dry-run rehearsals">✎ Edit &amp; Rehearse</button>
           <button type="button" id="fc-copy-code" class="copy-code-btn" title="Copy pilot TypeScript code">📋 Copy</button>
           ${
             snap.current.version > 1
@@ -1603,7 +1677,16 @@ function renderDrawer() {
           }
         </span>
       </h3>
-      <pre class="fc-code">${renderCodeBlock(snap.current.code)}</pre>
+      <pre class="fc-code" id="fc-code-view">${renderCodeBlock(snap.current.code)}</pre>
+      <div id="fc-editor-wrap" class="fc-editor-wrap" hidden>
+        <textarea id="fc-code-editor" class="fc-code-editor" spellcheck="false" rows="13">${esc(snap.current.code)}</textarea>
+        <div class="fc-editor-actions">
+          <input id="fc-edit-note" type="text" placeholder="Revision note (e.g. Prioritize Jet-Stream hops)" />
+          <button type="button" id="fc-dryrun-btn" class="live-tune-btn">🧪 Dry-Run Rehearse</button>
+          <button type="button" id="fc-apply-code-btn" class="propose-btn">✓ Apply Doctrine</button>
+        </div>
+        <div id="fc-editor-result" class="fc-editor-result"></div>
+      </div>
     </div>
 
     <div class="fc-card">
@@ -1693,6 +1776,73 @@ function renderDrawer() {
       if (res.ok && inp) inp.value = ''
     }
   }
+  const editToggle = $('fc-edit-toggle')
+  const editorWrap = $('fc-editor-wrap')
+  const codeView = $('fc-code-view')
+  if (editToggle && editorWrap && codeView) {
+    editToggle.onclick = () => {
+      const opening = editorWrap.hidden
+      editorWrap.hidden = !opening
+      codeView.hidden = opening
+      editToggle.textContent = opening ? '👁 View Highlighted' : '✎ Edit & Rehearse'
+      if (opening) $('fc-code-editor')?.focus()
+    }
+    const runDirectCode = async (dryRun) => {
+      const code = $('fc-code-editor')?.value || ''
+      const note = $('fc-edit-note')?.value?.trim() || 'Edited in Flight Computer'
+      const outEl = $('fc-editor-result')
+      const dryBtn = $('fc-dryrun-btn')
+      const appBtn = $('fc-apply-code-btn')
+      if (dryBtn) dryBtn.disabled = true
+      if (appBtn) appBtn.disabled = true
+      if (outEl) outEl.innerHTML = `<span style="color:#ffd43b">${dryRun ? 'Running Native V8 dry-run rehearsals…' : 'Type-checking, rehearsing & committing…'}</span>`
+      try {
+        const res = await fetch('/api/doctrine/' + encodeURIComponent(drawerTab) + '/code', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code, note, dryRun }),
+        })
+        const data = await res.json()
+        if (data.knowledge) liveCodingState.knowledge = data.knowledge
+        const rList = data.rehearsal?.results || []
+        const badges = rList
+          .map(
+            (r) =>
+              `<span class="reh-badge ${r.ok ? 'pass' : 'fail'}" title="${esc(r.problem || 'Passed')}">${esc(r.label)} ${r.ok ? '✓' : '✕'}</span>`,
+          )
+          .join('')
+        if (data.ok) {
+          sfx.shieldChime()
+          if (outEl) {
+            outEl.innerHTML = `<div style="color:#69db7c;font-weight:700;margin-bottom:4px">${
+              dryRun
+                ? `✓ Dry-Run Passed (${rList.filter((r) => r.ok).length}/${rList.length} Native V8 rehearsals)`
+                : `✓ Committed v${data.revision?.version || ''} to ${esc(snap.name)}!`
+            }</div><div class="rehearsal-grid">${badges}</div>`
+          }
+          if (!dryRun) {
+            await loadAllDoctrines()
+            renderDrawer()
+            await replanWing(false)
+            return
+          }
+        } else {
+          const probs = (data.problems || [data.error || 'Verification failed']).map((p) => `<div>• ${esc(p)}</div>`).join('')
+          if (outEl) {
+            outEl.innerHTML = `<div style="color:#ffa8a8;font-weight:700;margin-bottom:4px">✕ Rehearsal Rejected</div><div style="color:#ffc9c9;font-size:11.5px;margin-bottom:6px">${probs}</div><div class="rehearsal-grid">${badges}</div>`
+          }
+        }
+      } catch (err) {
+        if (outEl) outEl.innerHTML = `<div style="color:#ffa8a8">Error: ${esc(err.message)}</div>`
+      } finally {
+        if (dryBtn) dryBtn.disabled = false
+        if (appBtn) appBtn.disabled = false
+      }
+    }
+    $('fc-dryrun-btn').onclick = () => runDirectCode(true)
+    $('fc-apply-code-btn').onclick = () => runDirectCode(false)
+  }
+
   const copyBtn = $('fc-copy-code')
   if (copyBtn) {
     copyBtn.onclick = async () => {
@@ -1945,7 +2095,7 @@ document.addEventListener('keydown', (e) => {
 $('help').onclick = () =>
   showModal(
     'Cloudlift: Skyward Rescue',
-    `<p>Command a living 3-aircraft autonomous rescue wing powered by live <b>TypeScript Flight Doctrines</b>, <b>QuickJS</b>, and the <b>Tinker API</b>:</p>
+    `<p>Command a living 3-aircraft autonomous rescue wing powered by live <b>TypeScript Flight Doctrines</b>, <b>Native V8</b>, and the <b>Tinker API</b>:</p>
      <p style="margin-top:8px">• <b>Jet-Streams, Tanker Relays &amp; Living Sky</b>: ride <b>Jet-Stream Corridors</b> (0🔋 free slingshot +75★), siphon fuel mid-air via <code>ctx.transferFuel</code> (+150 Synergy), ride <b>Golden Thermals</b> (+1 fuel &amp; +1 speed), clear <b>Ash Clouds</b> (+60 recon), and dissipate <b>Cyclone Cells</b> with Vex’s Aegis Dome.<br>
      • <b>Auto-Fly Showcase &amp; Flight Computer</b>: click <b>▶ Auto-Fly Showcase</b> to watch Pip, Roo &amp; Vex negotiate over radio, ride Jet-Streams, and hot-swap live syntax-highlighted TypeScript code!<br>
      • <b>Mission Forge &amp; Self-Upgrades</b>: type any custom storm scenario in <b>✦ Mission Forge</b> (solvability-verified!) and inspect autonomous pilot doctrine proposals between missions.<br>

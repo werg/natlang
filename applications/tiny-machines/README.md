@@ -1,6 +1,6 @@
 # Cloudlift: Skyward Rescue
 
-A flagship 3D tactical air-rescue game showcasing **live NatLang-authored TypeScript Flight Doctrines** executing inside QuickJS for an autonomous 3-aircraft rescue wing, powered end-to-end by the **Tinker API**.
+A flagship 3D tactical air-rescue game showcasing **live NatLang-authored TypeScript Flight Doctrines** executing inside Native V8 for an autonomous 3-aircraft rescue wing, powered end-to-end by the **Tinker API**.
 
 ## The Rescue Wing
 - **Pip (Agile Scout Gyro)** — 1 seat, 4 fuel, gust-immune, carries **Rescue Flares** (`+1` turn deadline), clears **Volcanic Ash Clouds** (`+60` recon), rides **Jet-Stream Corridors**, and performs **Mid-Air Tanker Relays** (`ctx.transferFuel`).
@@ -17,7 +17,7 @@ A flagship 3D tactical air-rescue game showcasing **live NatLang-authored TypeSc
   - **Varied Cargo**: Regular Puffs, **VIP Medics** (`+250` score & `+1` Vex shield), **Fragile Relic Crates** (`+300` intact), and outer **Emergency Fuel Drops** (`+2` fuel).
 - **Live Flight Computer & Auto-Fly Showcase**:
   - **TypeScript Avionics API (`pilot.d.ts`)**: `ctx.aero.vector()`, `ctx.aero.fuelIntegral()`, `ctx.aero.stormForecast()`, `ctx.aero.jetStream()`, `ctx.radio.broadcast()` / `inbox()`, `ctx.assistPartner()`, and `ctx.transferFuel()`.
-  - **Syntax-Highlighted Code Observatory**: inspect every pilot's live TypeScript doctrine with line numbers, syntax-highlighted `+`/`-` diffs, QuickJS behavioral rehearsal badges, 1-click rollback, autonomous self-upgrade proposals, and live SSE coding stream (`/api/coding-stream`).
+  - **Syntax-Highlighted Code Observatory**: inspect and edit every pilot's live TypeScript doctrine with line numbers, dry-run Native V8 behavioral rehearsals, syntax-highlighted `+`/`-` diffs, cross-chapter Wing Playbook, 1-click rollback, autonomous self-upgrade proposals, and live SSE coding stream (`/api/coding-stream`).
   - **1-Click Auto-Fly Showcase & Quick Radio Presets**: click **▶ Auto-Fly Showcase** to watch Pip, Roo, and Vex negotiate over radio, ride Jet-Streams, and hot-swap live code, or fire 1-click cockpit radio directives.
   - **3D Visuals & Controls**: sunlit 6-biome archipelago, gliding Cloud-Whales, windmills, waterfalls, 3D Wind Field Aero Vectors (`A`), eased `Overview` / `Follow Launch` camera presets (`C`), `S/A/B/C` Efficiency Ratings, and keyboard shortcuts (`Space` launch, `1/2/3` Pip/Roo/Vex, `A` aero, `F` Flight Computer).
 

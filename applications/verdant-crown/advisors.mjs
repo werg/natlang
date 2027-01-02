@@ -1,5 +1,5 @@
 // Programmatic Kingdom Codebases, Strategic Rehearsal Harness, and Tinker API Orchestrator.
-// Every kingdom (House Aurelia + 3 rivals) runs live versioned TypeScript doctrines in QuickJS,
+// Every kingdom (House Aurelia + 3 rivals) runs live versioned TypeScript doctrines in Native V8,
 // suspending into Tinker Fast (scored logprobs) for `ctx.decide(...)` and evolving code through
 // Tinker Architect + `semanticRepair` + `verifyBehavior`.
 
@@ -10,6 +10,7 @@ import { run } from '../routines/sandbox.mjs'
 import {
   createCodebaseStore,
   createLiveCodingLoop,
+  createKnowledgeLedger,
   verifyBehavior,
   diffLines as computeLineDiff,
   createTelemetryBus,
@@ -98,7 +99,7 @@ export function composeDoctrine(body) {
   return `const __explicit: any = await (async () => {\n${body}\n})();\nconst __queued = ctx.orders();\nreturn __queued.length ? __queued : (Array.isArray(__explicit) ? __explicit : __explicit ? [__explicit] : []);`
 }
 
-// Installed inside QuickJS guest — MUST stay 100% self-contained with zero outer closures!
+// Installed inside Native V8 guest — MUST stay 100% self-contained with zero outer closures!
 export function installSovereignHelpers(ctx) {
   const COLS_G = 14
   const ROWS_G = 10
@@ -1236,6 +1237,7 @@ export function createGameSession({ seed = 2026 } = {}) {
   let pendingProposal = null // { directive, code, note, diff, rehearsal, latencyMs, model }
 
   const telemetry = createTelemetryBus(80)
+  const knowledgeLedger = createKnowledgeLedger({ maxEntries: 32 })
   const decisionLog = [] // Live decisions for Crown Lens
   const directives = [] // Active player standing orders for House Aurelia
   const codingFeed = [] // Ring buffer of autonomous code-writing events across all 4 kingdoms
@@ -1283,6 +1285,7 @@ export function createGameSession({ seed = 2026 } = {}) {
       seasonName: getSeasonName(world.season),
       codingLoops: getCodingLoopStatuses(),
       codingFeed: codingFeed.slice(0, 24),
+      knowledge: knowledgeLedger.snapshot(16),
       analytics: buildPublicAnalytics(),
     }
   }
@@ -1296,6 +1299,7 @@ export function createGameSession({ seed = 2026 } = {}) {
       detail,
       codingLoops: getCodingLoopStatuses(),
       codingFeed: codingFeed.slice(0, 24),
+      knowledge: knowledgeLedger.snapshot(16),
       analytics: buildPublicAnalytics(),
     }
     for (const listener of codingStreamListeners) {
@@ -1333,6 +1337,8 @@ export function createGameSession({ seed = 2026 } = {}) {
         store: stores[id],
         cooldownMs: isModelDisabled() ? 0 : 2500,
         telemetryBus: codingTelemetryBridge,
+        knowledgeLedger,
+        contract: SOVEREIGN_CONTRACT,
         synthesize: async ({ agentId, reason, currentCode, context }) =>
           synthesizeLiveDoctrine(agentId, reason, currentCode, context),
         verify: async (code, { before }) =>
@@ -1501,7 +1507,7 @@ export function createGameSession({ seed = 2026 } = {}) {
     }
   }
 
-  // Execute one kingdom's TypeScript doctrine inside QuickJS, answering any `ctx.decide(...)` via Tinker Fast!
+  // Execute one kingdom's TypeScript doctrine inside Native V8, answering any `ctx.decide(...)` via Tinker Fast!
   async function runKingdomDoctrine(kingdomId) {
     const body = composeDoctrine(stores[kingdomId].code())
     const obs = buildSovereignObservation(world, kingdomId, kingdomId === 'aurelia' ? directives : [])
@@ -1647,6 +1653,47 @@ export function createGameSession({ seed = 2026 } = {}) {
     let emissary = null
     if (!world.gameOver && !world.pendingEmissary) {
       emissary = await maybeDispatchEmissary()
+    }
+
+    // Record key continental strategic lessons into the shared Knowledge Aggregation Ledger
+    const leaderId = [...KINGDOM_IDS].sort((a, b) => world.kingdoms[b].crownPoints - world.kingdoms[a].crownPoints)[0]
+    if (leaderId) {
+      const ldr = world.kingdoms[leaderId]
+      knowledgeLedger.record({
+        key: `season:${seasonAtStart}:leader:${leaderId}`,
+        category: 'strategy',
+        rule: `${KINGDOM_META[leaderId].name} leads at Season ${seasonAtStart} (${ldr.crownPoints} CP); contest Wonders, Ruins, and Congress decrees.`,
+        evidence: `${getSeasonName(seasonAtStart)} standings · ${highlights[0] || 'Continental maneuvering'}`,
+        scoreDelta: Math.max(1, Math.round(ldr.crownPoints / 12)),
+        author: leaderId,
+        outcome: 'verified',
+        tags: ['crown-points', getSeasonName(seasonAtStart).toLowerCase()],
+      })
+    }
+    for (const anim of world.animations || []) {
+      if (anim.kind === 'wonder') {
+        knowledgeLedger.record({
+          key: `wonder:${anim.wonder || anim.label || seasonAtStart}`,
+          category: 'wonder',
+          rule: `World Wonder completed (${anim.label || anim.wonder || 'Monument'}) — massive Crown Point swing.`,
+          evidence: `Season ${seasonAtStart} at (${anim.q},${anim.r})`,
+          scoreDelta: 6,
+          author: anim.ownerId || 'aurelia',
+          outcome: 'verified',
+          tags: ['wonder', 'milestone'],
+        })
+      } else if (anim.kind === 'capture') {
+        knowledgeLedger.record({
+          key: `capture:${seasonAtStart}:${anim.q}:${anim.r}`,
+          category: 'combat',
+          rule: `Border siege captured key stronghold at (${anim.q},${anim.r}); fortify frontier passes before Winter.`,
+          evidence: `Season ${seasonAtStart} campaign`,
+          scoreDelta: 3,
+          author: anim.ownerId || 'aurelia',
+          outcome: 'verified',
+          tags: ['siege', 'combat'],
+        })
+      }
     }
 
     telemetry.emit('season-resolved', {
@@ -2519,6 +2566,7 @@ export function createGameSession({ seed = 2026 } = {}) {
       rivalIntel,
       codingLoops: getCodingLoopStatuses(),
       codingFeed: codingFeed.slice(0, 24),
+      knowledge: knowledgeLedger.snapshot(16),
       analytics: buildPublicAnalytics(),
       decisions: decisionLog.slice(0, 18),
       telemetry: telemetry.recent(24),

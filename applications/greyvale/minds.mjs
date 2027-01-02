@@ -276,20 +276,27 @@ export function createMinds({ tiers, slots = { local: 3, frontier: 3 }, log = co
   const tier = async (name) => {
     const t = tiers[name]
     if (!resolved[name]) {
-      resolved[name] = Promise.resolve(typeof t === 'function' ? t() : t).then((inst) => {
-        if (inst) {
-          tierInfo[name] = {
-            name: inst.name ?? name,
-            provider: inst.provider ?? 'custom',
-            mode: inst.mode ?? inst.provider ?? 'custom',
-            model: inst.model ?? null,
-            endpoint: inst.endpoint ?? null,
-            scored: Boolean(inst.scored),
-            telemetry: inst.telemetry ?? null,
+      resolved[name] = Promise.resolve()
+        .then(() => (typeof t === 'function' ? t() : t))
+        .then((inst) => {
+          if (inst) {
+            tierInfo[name] = {
+              name: inst.name ?? name,
+              provider: inst.provider ?? 'custom',
+              mode: inst.mode ?? inst.provider ?? 'custom',
+              model: inst.model ?? null,
+              endpoint: inst.endpoint ?? null,
+              scored: Boolean(inst.scored),
+              telemetry: inst.telemetry ?? null,
+            }
           }
-        }
-        return inst
-      })
+          return inst
+        })
+        .catch((err) => {
+          // Clear failed initialization so a transient Tinker hiccup does not freeze future resident calls.
+          delete resolved[name]
+          throw err
+        })
     }
     return resolved[name]
   }
@@ -309,13 +316,22 @@ export function createMinds({ tiers, slots = { local: 3, frontier: 3 }, log = co
     job.state = 'running'
     job.startedAt = Date.now()
     running[job.tier]++
-    ;(async () => kinds[job.kind](await tier(job.tier), job.input))().then(
-      (answer) => finish(job, { answer }),
-      (error) => finish(job, { error }),
-    )
+    ;(async () => {
+      try {
+        const handler = kinds[job.kind]
+        if (typeof handler !== 'function') throw new Error(`Unknown mind kind: ${job.kind}`)
+        const resolvedTier = await tier(job.tier)
+        if (!resolvedTier) throw new Error(`Model tier "${job.tier}" is unavailable.`)
+        const answer = await handler(resolvedTier, job.input)
+        finish(job, { answer })
+      } catch (rawError) {
+        const error = rawError instanceof Error ? rawError : new Error(String(rawError))
+        finish(job, { error })
+      }
+    })()
   }
   function finish(job, outcome) {
-    running[job.tier]--
+    running[job.tier] = Math.max(0, (running[job.tier] ?? 1) - 1)
     const ms = Math.max(0, Date.now() - (job.startedAt ?? Date.now()))
     totals.calls++
     if (job.kind === 'judgment') totals.decisions++
@@ -345,7 +361,11 @@ export function createMinds({ tiers, slots = { local: 3, frontier: 3 }, log = co
     if (outcome.error) log('Greyvale · ' + job.kind + ' · ' + outcome.error.message)
     if (job.settle) {
       jobs.delete(job.key)
-      job.settle(outcome)
+      try {
+        job.settle(outcome)
+      } catch (err) {
+        log('Greyvale · settle · ' + (err?.message || String(err)))
+      }
     }
     pump()
   }

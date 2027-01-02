@@ -1095,6 +1095,37 @@ function renderObservatoryDrawer() {
       })
       .join('')
   }
+
+  // 6. Royal Strategy Playbook (Shared Knowledge Aggregation Ledger)
+  const kbEl = $('obs-knowledge-playbook')
+  const kbMeta = $('obs-knowledge-meta')
+  const kb = state?.knowledge
+  if (kbEl && kbMeta) {
+    if (!kb || !kb.entries?.length) {
+      kbMeta.textContent = '0 lessons · cross-season'
+      kbEl.innerHTML =
+        '<div class="muted">Verified tactical lessons, Wonder races, and live doctrine adaptations across all four houses accumulate here.</div>'
+    } else {
+      kbMeta.textContent = `${kb.verifiedCount || 0} verified · ${kb.rejectedCount || 0} pitfalls · ${kb.count} total`
+      kbEl.innerHTML = kb.entries
+        .slice(0, 10)
+        .map((e) => {
+          const kMeta = state.meta?.[e.author]
+          const authorColor = kMeta?.color || '#f7d98b'
+          const authorName = kMeta?.name || e.author || 'Council'
+          const isPitfall = e.outcome === 'rejected'
+          return `<div class="kb-card ${isPitfall ? 'kb-pitfall' : ''}" style="border-left-color:${isPitfall ? '#f97316' : authorColor}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+              <span><strong style="color:${authorColor}">${escapeHtml(authorName)}</strong> · <span class="trigger-badge">${escapeHtml(e.category || 'strategy')}</span></span>
+              <span class="payoff-sub">×${e.observations || 1}</span>
+            </div>
+            <div style="margin-top:3px;font-size:12px">${escapeHtml(e.rule)}</div>
+            ${e.evidence ? `<div class="payoff-sub">${escapeHtml(e.evidence)}</div>` : ''}
+          </div>`
+        })
+        .join('')
+    }
+  }
 }
 
 function renderTechAndWondersDrawer() {
@@ -1913,6 +1944,83 @@ async function startNewCampaign() {
 $('btn-new').addEventListener('click', startNewCampaign)
 $('btn-victory-new').addEventListener('click', startNewCampaign)
 
+// Quick Guide modal & Global Keyboard Shortcuts
+function toggleGuideModal(force) {
+  const modal = $('guide-modal')
+  if (!modal) return
+  const nextHidden = force !== undefined ? !force : !modal.classList.contains('hidden')
+  modal.classList.toggle('hidden', nextHidden)
+}
+$('btn-quick-guide')?.addEventListener('click', () => toggleGuideModal())
+$('btn-close-guide')?.addEventListener('click', () => toggleGuideModal(false))
+$('guide-modal')?.addEventListener('click', (ev) => {
+  if (ev.target === $('guide-modal')) toggleGuideModal(false)
+})
+
+function toggleDrawerTab(tab) {
+  const isOpen = !$('council-drawer')?.classList.contains('hidden')
+  if (isOpen && activeTab === tab) {
+    closeDrawer()
+  } else {
+    openDrawer(tab)
+  }
+}
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    if (!$('guide-modal')?.classList.contains('hidden')) {
+      toggleGuideModal(false)
+      ev.preventDefault()
+      return
+    }
+    if (!$('emissary-modal')?.classList.contains('hidden')) {
+      $('emissary-modal').classList.add('hidden')
+      ev.preventDefault()
+      return
+    }
+    if (!$('council-drawer')?.classList.contains('hidden')) {
+      closeDrawer()
+      ev.preventDefault()
+      return
+    }
+    if (selectedHex) {
+      selectedHex = null
+      renderer.setSelectedHex(null)
+      renderSelectionPanel()
+      ev.preventDefault()
+    }
+    return
+  }
+
+  const tag = (document.activeElement?.tagName || '').toUpperCase()
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) {
+    return
+  }
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return
+
+  if (ev.key === '?' || (ev.key === '/' && ev.shiftKey)) {
+    ev.preventDefault()
+    toggleGuideModal()
+  } else if (ev.code === 'Space' || ev.key === 'Enter') {
+    if (!$('guide-modal')?.classList.contains('hidden') || !$('emissary-modal')?.classList.contains('hidden')) return
+    if (!$('council-drawer')?.classList.contains('hidden')) return
+    ev.preventDefault()
+    runTurn()
+  } else if (ev.key === 'l' || ev.key === 'L') {
+    ev.preventDefault()
+    $('btn-lens')?.click()
+  } else if (ev.key === 'o' || ev.key === 'O') {
+    ev.preventDefault()
+    toggleDrawerTab('observatory')
+  } else if (ev.key === 'c' || ev.key === 'C') {
+    ev.preventDefault()
+    toggleDrawerTab('forge')
+  } else if (ev.key === 't' || ev.key === 'T') {
+    ev.preventDefault()
+    toggleDrawerTab('tech')
+  }
+})
+
 // Real-time SSE stream for Live Autonomous Sovereign Code-Writing Observatory
 let codingEventSource = null
 function connectCodingStream() {
@@ -1926,6 +2034,7 @@ function connectCodingStream() {
         if (!state) return
         if (msg.codingLoops) state.codingLoops = msg.codingLoops
         if (msg.codingFeed) state.codingFeed = msg.codingFeed
+        if (msg.knowledge) state.knowledge = msg.knowledge
         if (msg.analytics) state.analytics = msg.analytics
         const pill = $('obs-stream-pill')
         if (pill) pill.textContent = '● Live SSE Connected'

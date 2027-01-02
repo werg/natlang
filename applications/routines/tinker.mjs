@@ -13,6 +13,46 @@ export const TINKER_FAST_PROXY = 'http://127.0.0.1:18710'
 export const TINKER_ARCH_PROXY = 'http://127.0.0.1:18711'
 export const TINKER_FAST_MODEL = 'inkling2-mini-evolve-rl-v13-step63'
 export const TINKER_ARCH_MODEL = 'inkling2-mini-evolve-rl-v13-step63-arch'
+export const DEFAULT_FAST_TIMEOUT_MS = Number(process.env.TINKER_FAST_TIMEOUT_MS || 20_000)
+export const DEFAULT_ARCHITECT_TIMEOUT_MS = Number(process.env.TINKER_ARCHITECT_TIMEOUT_MS || 45_000)
+
+export function createTimeoutError(label, timeoutMs, endpoint = '') {
+  const where = endpoint ? ` (${endpoint})` : ''
+  const err = new Error(
+    `${label} timed out after ${timeoutMs}ms${where}. Retry or verify the Tinker proxy / API key is reachable.`,
+  )
+  err.name = 'TinkerTimeoutError'
+  err.code = 'TINKER_TIMEOUT'
+  err.timeoutMs = timeoutMs
+  return err
+}
+
+/** Run an async operation with a hard timeout and linked AbortSignal so stalled requests never hang UI buttons. */
+export async function withRequestTimeout(workFn, { timeoutMs, label = 'Tinker request', endpoint = '', signal } = {}) {
+  const ms = Number(timeoutMs)
+  if (!Number.isFinite(ms) || ms <= 0) return workFn(signal)
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort(signal?.reason)
+  if (signal) {
+    if (signal.aborted) controller.abort(signal.reason)
+    else signal.addEventListener('abort', onParentAbort, { once: true })
+  }
+  let timer = null
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = createTimeoutError(label, ms, endpoint)
+      controller.abort(err)
+      reject(err)
+    }, ms)
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([Promise.resolve().then(() => workFn(controller.signal)), timeoutPromise])
+  } finally {
+    if (timer) clearTimeout(timer)
+    if (signal) signal.removeEventListener('abort', onParentAbort)
+  }
+}
 
 /** Resolve TINKER_API_KEY from env or standard key files without ever logging the secret. */
 export function loadTinkerApiKey(keyFile) {
@@ -100,12 +140,18 @@ export function createTelemetry(name, meta = {}) {
     scored: Boolean(meta.scored),
     calls: 0,
     decisions: 0,
+    exchanges: 0,
+    exchangeTotalMs: 0,
+    exchangeAvgMs: 0,
     errors: 0,
+    timeouts: 0,
     inFlight: 0,
     totalMs: 0,
     avgMs: 0,
     lastCallAt: null,
     lastLatencyMs: null,
+    lastExchangeAt: null,
+    lastExchangeMs: null,
     recent: [],
   }
   return {
@@ -114,12 +160,13 @@ export function createTelemetry(name, meta = {}) {
       stats.inFlight++
       return { label, startedAt: Date.now() }
     },
-    end(token, { ok = true, kind = 'call', detail = null, error = null } = {}) {
+    end(token, { ok = true, kind = 'call', detail = null, error = null, timedOut = false } = {}) {
       const ms = Math.max(0, Date.now() - (token?.startedAt ?? Date.now()))
       stats.inFlight = Math.max(0, stats.inFlight - 1)
       stats.calls++
       if (kind === 'decision') stats.decisions++
       if (!ok) stats.errors++
+      if (timedOut) stats.timeouts++
       stats.totalMs += ms
       stats.avgMs = Math.round(stats.totalMs / stats.calls)
       stats.lastCallAt = Date.now()
@@ -130,10 +177,25 @@ export function createTelemetry(name, meta = {}) {
         label: token?.label || kind,
         ms,
         ok,
+        timedOut: Boolean(timedOut),
         detail,
         error: error ? String(error) : null,
       })
       if (stats.recent.length > 24) stats.recent.length = 24
+    },
+    /** Record a low-level HTTP model exchange separately so callers using begin/end never double-count calls/totalMs. */
+    recordExchange(durationMs = 0) {
+      const ms = Math.max(0, Number(durationMs || 0))
+      const now = Date.now()
+      stats.exchanges++
+      stats.exchangeTotalMs += ms
+      stats.exchangeAvgMs = Math.round(stats.exchangeTotalMs / stats.exchanges)
+      stats.lastExchangeAt = now
+      stats.lastExchangeMs = ms
+      if (stats.inFlight === 0) {
+        stats.lastCallAt = now
+        stats.lastLatencyMs = ms
+      }
     },
     snapshot() {
       return { ...stats, recent: stats.recent.slice(0, 12) }
@@ -152,11 +214,18 @@ export async function createTinkerTier({
   temperature,
   topP = 0.95,
   concurrency = 6,
+  requestTimeoutMs,
   decisionSamples = Number(process.env.NATLANG_DECISION_SAMPLES || 1),
   directOnly = process.env.TINKER_DIRECT === '1',
   runtimeOptions = {},
 } = {}) {
   const isArch = role === 'architect'
+  const effectiveTimeoutMs =
+    requestTimeoutMs !== undefined
+      ? Number(requestTimeoutMs)
+      : isArch
+        ? DEFAULT_ARCHITECT_TIMEOUT_MS
+        : DEFAULT_FAST_TIMEOUT_MS
   const proxyUrl = endpoint || (isArch ? process.env.TINKER_ARCHITECT_URL || TINKER_ARCH_PROXY : process.env.TINKER_PROXY_URL || TINKER_FAST_PROXY)
   const fallbackProxyUrl = isArch ? process.env.TINKER_PROXY_URL || TINKER_FAST_PROXY : null
 
@@ -200,7 +269,7 @@ export async function createTinkerTier({
     scored,
   })
 
-  const driver = openAICompatibleModelTurn({
+  const rawDriver = openAICompatibleModelTurn({
     endpoint: resolvedEndpoint,
     model: resolvedModel,
     ...(apiKey ? { apiKey } : {}),
@@ -208,14 +277,26 @@ export async function createTinkerTier({
     request: { temperature: effTemp, top_p: topP },
     ...(scored ? { scoreEndpoint: true, scoreAll: true } : {}),
     onExchange(ex) {
-      const ms = Math.max(0, Number(ex?.durationMs || 0))
-      telemetry.stats.calls++
-      telemetry.stats.totalMs += ms
-      telemetry.stats.avgMs = Math.round(telemetry.stats.totalMs / telemetry.stats.calls)
-      telemetry.stats.lastCallAt = Date.now()
-      telemetry.stats.lastLatencyMs = ms
+      telemetry.recordExchange(ex?.durationMs)
     },
   })
+
+  const label = isArch ? 'Tinker architect request' : 'Tinker fast request'
+  const driver = (request, options = {}) =>
+    withRequestTimeout(
+      (signal) => rawDriver(request, { ...options, signal }),
+      { timeoutMs: effectiveTimeoutMs, label, endpoint: resolvedEndpoint, signal: options?.signal },
+    )
+  if (typeof rawDriver.decide === 'function') {
+    driver.decide = (request, options = {}) =>
+      withRequestTimeout(
+        (signal) => rawDriver.decide(request, { ...options, signal }),
+        { timeoutMs: effectiveTimeoutMs, label: `${label} (score)`, endpoint: resolvedEndpoint, signal: options?.signal },
+      )
+  }
+  if (typeof rawDriver.contextWindow === 'function') {
+    driver.contextWindow = (...args) => rawDriver.contextWindow(...args)
+  }
 
   const runtime = createNatlangRuntime({
     model: scored ? { driver, decide: driver.decide } : { driver },
@@ -232,6 +313,7 @@ export async function createTinkerTier({
     mode,
     endpoint: resolvedEndpoint,
     model: resolvedModel,
+    requestTimeoutMs: effectiveTimeoutMs,
     runtime,
     scored,
     telemetry,

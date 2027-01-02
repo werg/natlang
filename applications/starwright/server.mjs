@@ -39,13 +39,27 @@ async function readJsonBody(req) {
   return JSON.parse(raw)
 }
 
-export function createStarwrightServer({ seed = 2077, offline, autoTick = true } = {}) {
+export function createStarwrightServer({ seed = 2077, offline, autoTick = true, startPaused = autoTick, idleAutoPauseMs = 15000 } = {}) {
   const bridge = createBridge({ seed, ...(offline !== undefined ? { offline } : {}) })
+  let waitingForClient = Boolean(startPaused)
+  let seenAt = waitingForClient ? 0 : Date.now()
+  if (waitingForClient) bridge.setPaused(true)
+
+  function noteClientSeen() {
+    seenAt = Date.now()
+    if (waitingForClient) {
+      waitingForClient = false
+      bridge.setPaused(false)
+    }
+  }
 
   let timer = null
   let tickBusy = false
   if (autoTick) {
     timer = setInterval(async () => {
+      if (!bridge.state.paused && idleAutoPauseMs > 0 && seenAt > 0 && Date.now() - seenAt > idleAutoPauseMs) {
+        bridge.setPaused(true)
+      }
       if (tickBusy || bridge.state.paused || bridge.state.status !== 'active') return
       tickBusy = true
       try {
@@ -74,12 +88,45 @@ export function createStarwrightServer({ seed = 2077, offline, autoTick = true }
         return sendJson(res, 200, await bridge.health())
       }
       if (method === 'GET' && path === '/api/state') {
+        noteClientSeen()
         await bridge.ensureSeedRehearsals()
         return sendJson(res, 200, bridge.snapshot())
       }
       if (method === 'GET' && path === '/api/coding-stream') {
+        noteClientSeen()
         await bridge.ensureSeedRehearsals()
+        const wantsSse =
+          url.searchParams.get('stream') === '1' ||
+          String(req.headers.accept || '').includes('text/event-stream')
+        if (wantsSse) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+          })
+          const push = (evName, payload) => {
+            if (!res.writableEnded) res.write(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`)
+          }
+          push('snapshot', bridge.getCodingStream())
+          const unsub = bridge.subscribeCodingStream((item) => {
+            push('code', { event: item, codingStream: bridge.getCodingStream() })
+          })
+          const hb = setInterval(() => {
+            if (!res.writableEnded) res.write(': ping\n\n')
+          }, 15000)
+          req.on('close', () => {
+            clearInterval(hb)
+            unsub()
+          })
+          return
+        }
         return sendJson(res, 200, bridge.getCodingStream())
+      }
+      if (method === 'POST' && path === '/api/showcase') {
+        waitingForClient = false
+        seenAt = Date.now()
+        await bridge.startCrisisShowcase()
+        return sendJson(res, 200, { ok: true, state: bridge.snapshot() })
       }
       if (method === 'POST' && path === '/api/coding-stream/trigger') {
         const body = await readJsonBody(req).catch(() => ({}))
@@ -124,6 +171,8 @@ export function createStarwrightServer({ seed = 2077, offline, autoTick = true }
         return sendJson(res, result.ok ? 200 : 400, { ...result, state: bridge.snapshot() })
       }
       if (method === 'POST' && path === '/api/pause') {
+        waitingForClient = false
+        seenAt = Date.now()
         const body = await readJsonBody(req).catch(() => ({}))
         const paused = bridge.setPaused(body.paused)
         return sendJson(res, 200, { ok: true, paused, state: bridge.snapshot() })

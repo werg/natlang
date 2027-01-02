@@ -44,15 +44,56 @@ function sendJson(res, status, payload) {
   res.end(body)
 }
 
-export function createAetherServer({ seed = 2026, autoTick = false } = {}) {
+export function createAetherServer({ seed = 2026, autoTick = false, idlePauseMs = 15_000 } = {}) {
   const session = createMetropolisSession({ seed })
+  session.setPaused(true)
   let stepBusy = false
   let lastTickAt = Date.now()
   let timer = null
+  let seenAt = 0
+  let clientConnected = false
+  let manuallyPaused = false
+  let idleAutoPaused = false
+  const sseClients = new Set()
+
+  function touchClient({ autoResume = true } = {}) {
+    seenAt = Date.now()
+    const snap = session.getPublicState()
+    if (!clientConnected) {
+      clientConnected = true
+      if (autoResume && !manuallyPaused && !snap.winner) {
+        session.setPaused(false)
+        idleAutoPaused = false
+      }
+    } else if (idleAutoPaused && autoResume && !manuallyPaused && !snap.winner) {
+      session.setPaused(false)
+      idleAutoPaused = false
+    }
+  }
+
+  function checkIdlePause() {
+    if (!seenAt) {
+      if (!session.getPublicState().paused) session.setPaused(true)
+      return true
+    }
+    if (sseClients.size === 0 && Date.now() - seenAt > idlePauseMs) {
+      if (!session.getPublicState().paused) {
+        session.setPaused(true)
+        idleAutoPaused = true
+      }
+      return true
+    }
+    return false
+  }
+
+  function withPresence(statePayload) {
+    return { ...statePayload, seenAt, idleAutoPaused }
+  }
 
   if (autoTick) {
     timer = setInterval(async () => {
       if (stepBusy) return
+      checkIdlePause()
       const snap = session.getPublicState()
       if (snap.paused || snap.winner) return
       const intervalMs = Math.max(700, Math.round(3800 / (snap.speed || 1)))
@@ -77,14 +118,16 @@ export function createAetherServer({ seed = 2026, autoTick = false } = {}) {
 
       if (req.method === 'GET' && pathname === '/api/health') {
         const info = await session.health()
-        return sendJson(res, 200, info)
+        return sendJson(res, 200, { ...info, seenAt, idleAutoPaused })
       }
 
       if (req.method === 'GET' && pathname === '/api/state') {
-        return sendJson(res, 200, session.getPublicState())
+        touchClient({ autoResume: true })
+        return sendJson(res, 200, withPresence(session.getPublicState()))
       }
 
       if (req.method === 'GET' && pathname === '/api/coding-stream') {
+        touchClient({ autoResume: false })
         const wantsSse =
           url.searchParams.get('sse') === '1' ||
           String(req.headers.accept || '').toLowerCase().includes('text/event-stream')
@@ -96,19 +139,33 @@ export function createAetherServer({ seed = 2026, autoTick = false } = {}) {
           })
           res.write(`event: snapshot\ndata: ${JSON.stringify(session.getCodingStream())}\n\n`)
           const unsubscribe = session.subscribeCodingStream((ev) => {
-            res.write(`event: coding\ndata: ${JSON.stringify(ev)}\n\n`)
+            if (!res.writableEnded && !res.destroyed) {
+              res.write(`event: coding\ndata: ${JSON.stringify({ ...ev, knowledge: session.knowledgeLedger.snapshot(16) })}\n\n`)
+            }
           })
           const heartbeat = setInterval(() => {
-            res.write(`: heartbeat\n\n`)
-          }, 15000)
+            seenAt = Date.now()
+            if (!res.writableEnded && !res.destroyed) res.write(`: heartbeat\n\n`)
+          }, 5000)
           heartbeat.unref?.()
-          req.on('close', () => {
+          const cleanup = () => {
             clearInterval(heartbeat)
             unsubscribe()
-          })
+            sseClients.delete(cleanup)
+            if (!res.writableEnded) res.end()
+          }
+          sseClients.add(cleanup)
+          req.on('close', cleanup)
           return
         }
         return sendJson(res, 200, session.getCodingStream())
+      }
+
+      if (req.method === 'POST' && pathname === '/api/showcase') {
+        touchClient({ autoResume: true })
+        manuallyPaused = false
+        const out = await session.runShowcase()
+        return sendJson(res, 200, { ...out, state: withPresence(out.state) })
       }
 
       if (req.method === 'POST' && pathname === '/api/coding-trigger') {
@@ -124,9 +181,12 @@ export function createAetherServer({ seed = 2026, autoTick = false } = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/api/pause') {
+        touchClient({ autoResume: false })
         const body = await readJsonBody(req)
         const out = session.setPaused(body.paused)
-        return sendJson(res, 200, { ...out, state: session.getPublicState() })
+        manuallyPaused = out.paused
+        if (!out.paused) idleAutoPaused = false
+        return sendJson(res, 200, { ...out, state: withPresence(session.getPublicState()) })
       }
 
       if (req.method === 'POST' && pathname === '/api/speed') {
@@ -215,11 +275,20 @@ export function createAetherServer({ seed = 2026, autoTick = false } = {}) {
   })
 
   async function shutdown() {
+    for (const cleanup of [...sseClients]) cleanup()
     if (timer) clearInterval(timer)
     await session.close()
   }
 
-  return { server, session, shutdown }
+  return {
+    server,
+    session,
+    shutdown,
+    checkIdlePause,
+    setSeenAtForTest: (ts) => {
+      seenAt = ts
+    },
+  }
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))

@@ -1,6 +1,6 @@
 # Verdant Crown: Living Diplomacy & Hex Kingdoms
 
-A 4X hex-grid grand strategy and living diplomacy showcase where **every rival sovereign** and **your own Grand Vizier & Field Marshal** execute live, versioned TypeScript + NatLang doctrines inside isolated QuickJS sandboxes—powered end-to-end by the **Tinker API**.
+A 4X hex-grid grand strategy and living diplomacy showcase where **every rival sovereign** and **your own Grand Vizier & Field Marshal** execute live, versioned TypeScript + NatLang doctrines inside isolated Native V8 sandboxes—powered end-to-end by the **Tinker API**.
 
 ## Features
 

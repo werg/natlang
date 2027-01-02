@@ -39,17 +39,35 @@ const THEME_PALETTES = {
   solar: { core: '#27190a', mid: '#130c06', edge: '#080502', grid: 'rgba(245, 158, 11, 0.072)', rail: 'rgba(251, 191, 36, 0.3)' },
 }
 
+const SFX_PREF_KEY = 'circuit-arena:sfx'
+
 export class SoundEngine {
   constructor() {
-    this.enabled = false
+    this.enabled = true
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(SFX_PREF_KEY) : null
+      if (saved !== null) this.enabled = saved !== '0' && saved !== 'false'
+    } catch {}
     this.ctx = null
+    if (typeof window !== 'undefined') {
+      const unlock = () => {
+        if (this.enabled) this._ensure()
+      }
+      window.addEventListener('pointerdown', unlock, { passive: true })
+      window.addEventListener('keydown', unlock, { passive: true })
+    }
   }
 
   toggle() {
     this.enabled = !this.enabled
+    try {
+      localStorage.setItem(SFX_PREF_KEY, this.enabled ? '1' : '0')
+    } catch {}
     if (this.enabled) {
       this._ensure()
       this.play('hotswap')
+    } else if (this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {})
     }
     return this.enabled
   }

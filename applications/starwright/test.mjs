@@ -941,3 +941,44 @@ return ctx.routePower({ shields: 3, weapons: 2, engines: 2, lifeSupport: 1, dron
     await bridge.close()
   }
 })
+
+test('Bridge UX upgrade: startPaused + auto-resume on connect, Crisis Showcase, Black-Box Playbook, plain-English presets & visual juice', async () => {
+  const app = createStarwrightServer({ seed: 777, offline: true, autoTick: true, startPaused: true, idleAutoPauseMs: 15000 })
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r))
+  const { port } = app.server.address()
+  const base = `http://127.0.0.1:${port}`
+  try {
+    // Starts paused before first client connects
+    assert.equal(app.bridge.state.paused, true)
+
+    // First client poll wakes bridge and exposes Black-Box Playbook knowledge
+    const st = await (await fetch(base + '/api/state')).json()
+    assert.equal(st.paused, false)
+    assert.ok(st.knowledge && st.knowledge.count >= 1, '/api/state exposes Black-Box Playbook')
+
+    const stream = await (await fetch(base + '/api/coding-stream')).json()
+    assert.ok(stream.knowledge && stream.knowledge.count >= 1, '/api/coding-stream exposes Black-Box Playbook')
+
+    // 1-click Crisis Bridge Showcase stages immediate red alert crisis + Holodeck auto-coding
+    const showcase = await (await fetch(base + '/api/showcase', { method: 'POST' })).json()
+    assert.equal(showcase.ok, true)
+    assert.equal(showcase.state.ship.redAlert, true)
+    assert.ok(showcase.state.rooms.Weapons.fire > 0)
+    assert.ok(showcase.state.knowledge.count >= 2)
+
+    // Frontend verification: plain-English presets (0 raw method names), syntax highlighting, shortcuts & canvas juice
+    const html = await (await fetch(base + '/')).text()
+    const appJs = await (await fetch(base + '/app.js')).text()
+    const canvasJs = await (await fetch(base + '/canvas.js')).text()
+
+    assert.ok(html.includes('id="showcaseBtn"') && html.includes('id="captainGuide"'))
+    for (const rawName of ['counterJam', 'deployDecoy', 'hackEnemy', 'launchAwayTeam']) {
+      assert.ok(!html.includes(rawName), `index.html presets must not expose raw API name ${rawName}`)
+    }
+    assert.ok(appJs.includes('function highlightTs(') && appJs.includes('function showToast('))
+    assert.ok(appJs.includes('OFFICER_HOTKEYS') && appJs.includes("e.code === 'Space'"))
+    assert.ok(canvasJs.includes('spawnSparks(') && canvasJs.includes('spawnRipple(') && canvasJs.includes('spawnPopup(') && canvasJs.includes('addShake('))
+  } finally {
+    await app.close()
+  }
+})

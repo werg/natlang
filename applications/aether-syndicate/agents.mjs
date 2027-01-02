@@ -11,6 +11,7 @@ import {
   diffLines as computeLineDiff,
   createTelemetryBus,
   createLiveCodingLoop,
+  createKnowledgeLedger,
 } from '../routines/harness.mjs'
 import { createScheduler, URGENT, NEAR, STORY } from '../routines/scheduler.mjs'
 import { tinkerFastTier, tinkerArchitectTier, decided, probeTinkerHealth } from '../routines/tiers.mjs'
@@ -90,7 +91,7 @@ export function composeDoctrine(body) {
   return `const __explicit: any = await (async () => {\n${body}\n})();\nconst __queued = ctx.orders();\nreturn __queued.length ? __queued : (Array.isArray(__explicit) ? __explicit : __explicit ? [__explicit] : []);`
 }
 
-// Guest helpers installed inside QuickJS — 100% self-contained, zero outer closures.
+// Guest helpers installed inside Native V8 — 100% self-contained, zero outer closures.
 export function installGuildHelpers(ctx) {
   const byId = new Map()
   for (const d of ctx.districts || []) byId.set(d.id, d)
@@ -1220,6 +1221,7 @@ export function createMetropolisSession({ seed = 2026 } = {}) {
   const recentDecisions = []
   const parleyHistory = { ironwrights: [], velvet: [], soot: [] }
   const telemetry = createTelemetryBus(80)
+  const knowledgeLedger = createKnowledgeLedger({ maxEntries: 32 })
   const codingStream = []
   const codingSubscribers = new Set()
   let codingEventSeq = 0
@@ -1367,7 +1369,7 @@ export function createMetropolisSession({ seed = 2026 } = {}) {
     ].join('\n')
   }
 
-  /** Execute a single Guild's live TypeScript doctrine in QuickJS, answering ctx.decide/delegate via Tinker Fast. */
+  /** Execute a single Guild's live TypeScript doctrine in Native V8, answering ctx.decide/delegate via Tinker Fast. */
   async function runGuildDoctrine(guildId) {
     const store = stores[guildId]
     const code = store.code()
@@ -1630,6 +1632,8 @@ export function createMetropolisSession({ seed = 2026 } = {}) {
       store: stores[guildId],
       cooldownMs: isModelDisabled() ? 0 : 4500,
       telemetryBus: telemetry,
+      knowledgeLedger,
+      contract: GUILD_CONTRACT,
       async synthesize({ reason, currentCode, context }) {
         const guild = city.guilds[guildId]
         const topArb = computeArbitrageRoutes(city, guildId)[0]
@@ -1871,7 +1875,7 @@ export function createMetropolisSession({ seed = 2026 } = {}) {
       ),
     }
 
-    // Run all 4 Guild doctrines in QuickJS
+    // Run all 4 Guild doctrines in Native V8
     for (const gId of GUILD_IDS) {
       await runGuildDoctrine(gId)
     }
@@ -2245,6 +2249,7 @@ export function createMetropolisSession({ seed = 2026 } = {}) {
       shift: city.shiftName,
       loops,
       stream: codingStream.slice(0, 32),
+      knowledge: knowledgeLedger.snapshot(16),
       activeLimitOrders: (city.limitOrders || []).slice(0, 24),
       recentFills: (city.recentFills || []).slice(0, 12),
       futures: computeFuturesViews(city, 'meridian'),
@@ -2357,6 +2362,7 @@ export function createMetropolisSession({ seed = 2026 } = {}) {
       billForecast,
       codingLoops,
       codingStream: codingStream.slice(0, 24),
+      knowledge: knowledgeLedger.snapshot(16),
       trams: city.trams,
       council: city.council,
       gazettes: city.gazettes,
@@ -2402,11 +2408,37 @@ export function createMetropolisSession({ seed = 2026 } = {}) {
     await scheduler.close()
   }
 
+  async function runShowcase() {
+    paused = false
+    const mRes = await triggerLiveCoding('meridian', 'showcase_stat_arb_cartel', {}, { force: true })
+    const rRes = await triggerLiveCoding('velvet', 'showcase_rival_counter', {}, { force: true })
+    knowledgeLedger.record({
+      key: `showcase:metropolis:day${city.day}`,
+      category: 'market',
+      rule: 'Exploit Underworks-to-Exchange aether spreads, hedge with clockwork futures, and bid on strike-distressed rival workshops.',
+      evidence: `Day ${city.day} ${city.shiftName} Live Metropolis Showcase`,
+      scoreDelta: 3,
+      author: 'meridian',
+      outcome: 'verified',
+      tags: ['showcase', 'arbitrage'],
+    })
+    if (city.tick === 0) {
+      await stepShift()
+    }
+    return {
+      ok: true,
+      meridianSwapped: Boolean(mRes?.ok),
+      rivalSwapped: Boolean(rRes?.ok),
+      state: getPublicState(),
+    }
+  }
+
   return {
     get city() {
       return city
     },
     stores,
+    knowledgeLedger,
     get codingLoops() {
       return liveCodingLoops
     },
@@ -2418,6 +2450,7 @@ export function createMetropolisSession({ seed = 2026 } = {}) {
     parleyWithGuild,
     adaptRivalDoctrine,
     triggerLiveCoding,
+    runShowcase,
     getCodingStream,
     subscribeCodingStream,
     publishDailyGazette,

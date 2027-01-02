@@ -2022,3 +2022,59 @@ input[type='text']:focus {
     padding: 16px 18px;
   }
 }
+
+/* Royal Strategy Playbook & Quick Guide Modal */
+.knowledge-playbook-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.kb-card {
+  background: rgba(11, 28, 22, 0.85);
+  border: 1px solid rgba(247, 217, 139, 0.18);
+  border-left: 3px solid #34d399;
+  border-radius: 6px;
+  padding: 7px 9px;
+}
+
+.kb-card.kb-pitfall {
+  background: rgba(45, 22, 12, 0.8);
+}
+
+.guide-card {
+  max-width: 520px;
+  text-align: left;
+}
+
+.shortcut-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  padding: 5px 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 6px;
+}
+
+.shortcut-row kbd {
+  display: inline-block;
+  min-width: 26px;
+  text-align: center;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(247, 217, 139, 0.45);
+  background: rgba(14, 34, 27, 0.95);
+  color: #fef08a;
+  font-family: monospace;
+  font-size: 11px;
+  font-weight: 700;
+}

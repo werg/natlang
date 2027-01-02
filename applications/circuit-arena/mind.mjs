@@ -8,7 +8,7 @@ import { loadVirtualNatlang } from '@natlang/node'
 import { semanticRepair } from '@natlang/node/std'
 import { createScheduler, URGENT, NEAR, STORY, IDLE } from '../routines/scheduler.mjs'
 import { tinkerFastTier, tinkerArchitectTier, decided, probeTinkerHealth } from '../routines/tiers.mjs'
-import { createTelemetryBus, createLiveCodingLoop } from '../routines/harness.mjs'
+import { createTelemetryBus, createKnowledgeLedger, createLiveCodingLoop } from '../routines/harness.mjs'
 import { validateArenaSpec, botProfile } from './engine.mjs'
 import { BOT_CONTRACT, verifyBotCode } from './bots.mjs'
 
@@ -834,8 +834,23 @@ export function createSquadLiveCodingLoops({
   onSwap = () => {},
   onReject = () => {},
   cooldownMs = 11000,
+  knowledgeLedger = null,
 } = {}) {
+  const ledger = knowledgeLedger || createKnowledgeLedger({ maxEntries: 32 })
+  if (ledger.size() === 0) {
+    ledger.record({
+      key: 'arena:seed:geometry',
+      category: 'tactics',
+      rule: 'Pinch shielded Vanguards from wide crossfire angles, bounce bank-shots around pillars, and dodge incoming salvos early.',
+      evidence: 'Colosseum Standing Doctrine',
+      scoreDelta: 2,
+      author: 'Arena Coach',
+      outcome: 'verified',
+      tags: ['geometry', 'crossfire'],
+    })
+  }
   const stream = []
+  const listeners = new Set()
   let seq = 0
   const loops = new Map()
 
@@ -843,6 +858,13 @@ export function createSquadLiveCodingLoops({
     const item = { id: ++seq, at: Date.now(), ...entry }
     stream.unshift(item)
     if (stream.length > 48) stream.length = 48
+    for (const fn of listeners) {
+      try {
+        fn(item)
+      } catch {
+        // ignore closed listener
+      }
+    }
     return item
   }
 
@@ -862,12 +884,14 @@ export function createSquadLiveCodingLoops({
       store: storeProxy,
       cooldownMs,
       telemetryBus: mind.bus,
-      synthesize: async ({ reason, currentCode, context }) => {
+      knowledgeLedger: ledger,
+      synthesize: async ({ reason, currentCode, context, knowledgeDigest }) => {
         const bot = getBot(botId)
         if (!bot) throw new Error(`Bot ${botId} unavailable`)
         const st = getState()
         const telemetry = context.telemetry || getTelemetry()
-        const directive = context.directive || reason
+        const baseDirective = context.directive || reason
+        const directive = knowledgeDigest ? `${baseDirective}\n\n${knowledgeDigest}` : baseDirective
         const t0 = Date.now()
         pushStream({
           tick: st.tick,
@@ -977,6 +1001,17 @@ export function createSquadLiveCodingLoops({
 
   return {
     loops,
+    knowledgeLedger: ledger,
+    knowledge(limit = 16) {
+      return ledger.snapshot(limit)
+    },
+    recordLesson(entry) {
+      return ledger.record(entry)
+    },
+    subscribe(fn) {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    },
     trigger(botId, reason, context = {}, opts = {}) {
       const loop = loops.get(botId)
       if (!loop) return Promise.resolve({ skipped: true, reason: 'unknown_bot' })

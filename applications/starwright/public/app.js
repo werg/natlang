@@ -1,17 +1,33 @@
 // Bridge Console Controller, Expressive Reactive SVG Officer Portraits,
 // Interactive Star Chart Navigation Modal & Procedural Web Audio for Starwright: ISV Meridian.
 (function () {
+  const AUDIO_PREF_KEY = 'starwright:audio'
+
   class BridgeAudio {
     constructor() {
-      this.enabled = false
+      this.enabled = true
+      try {
+        const saved = localStorage.getItem(AUDIO_PREF_KEY)
+        if (saved !== null) this.enabled = saved !== '0' && saved !== 'false'
+      } catch {}
       this.ctx = null
       this.hum = null
+      const unlock = () => {
+        if (this.enabled) this.ensure()
+      }
+      window.addEventListener('pointerdown', unlock, { passive: true })
+      window.addEventListener('keydown', unlock, { passive: true })
     }
     toggle() {
       this.enabled = !this.enabled
+      try {
+        localStorage.setItem(AUDIO_PREF_KEY, this.enabled ? '1' : '0')
+      } catch {}
       if (this.enabled) this.ensure()
       else if (this.hum) {
-        try { this.hum.gain.setTargetAtTime(0.0001, this.ctx.currentTime, 0.1) } catch {}
+        try {
+          this.hum.gain.setTargetAtTime(0.0001, this.ctx.currentTime, 0.1)
+        } catch {}
       }
       return this.enabled
     }
@@ -76,13 +92,51 @@
 
   const $ = (id) => document.getElementById(id)
 
-  async function api(path, method = 'GET', body = null) {
-    const res = await fetch(path, {
-      method,
-      headers: body ? { 'Content-Type': 'application/json' } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    })
-    return res.json()
+  let lastToastAt = 0
+  function showToast(message, tone = 'error', durationMs = 4500) {
+    const tray = $('toastTray')
+    if (!tray || !message) return
+    const now = Date.now()
+    if (tone === 'error' && now - lastToastAt < 650) return
+    lastToastAt = now
+    const el = document.createElement('div')
+    el.className = `bridge-toast ${tone}`
+    el.innerHTML = `<span>${esc(message)}</span><button type="button" class="toast-x" aria-label="Dismiss">✕</button>`
+    const dismiss = () => el.remove()
+    el.querySelector('.toast-x').onclick = dismiss
+    tray.prepend(el)
+    if (tray.children.length > 4) tray.lastElementChild?.remove()
+    if (durationMs > 0) setTimeout(dismiss, durationMs)
+  }
+
+  async function api(path, method = 'GET', body = null, { silent = false } = {}) {
+    let res
+    try {
+      res = await fetch(path, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      })
+    } catch (err) {
+      const msg = 'Bridge link interrupted — retrying…'
+      if (!silent) showToast(msg, 'error')
+      throw new Error(msg)
+    }
+    let data = null
+    try {
+      data = await res.json()
+    } catch {
+      data = null
+    }
+    if (!res.ok) {
+      const msg = data?.error || data?.problems?.[0] || `Bridge command failed (HTTP ${res.status})`
+      if (!silent) showToast(msg, 'error')
+      const err = new Error(msg)
+      err.data = data
+      err.status = res.status
+      throw err
+    }
+    return data
   }
 
   function esc(str) {
@@ -90,6 +144,35 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
+  }
+
+  const TS_TOKEN_RE =
+    /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|\b(ctx\.(?:telemetry|bus|circuits|ew|blackBox|sim)(?:\.[a-zA-Z0-9_]+)*)\b|\b(ctx\.[a-zA-Z0-9_]+)\b|\b(const|let|var|if|else|return|for|of|in|while|async|await|try|catch|throw|new|typeof|true|false|null|undefined)\b|\b(\d+(?:\.\d+)?)\b/g
+
+  function highlightTs(code) {
+    const src = String(code ?? '')
+    let out = ''
+    let idx = 0
+    for (const m of src.matchAll(TS_TOKEN_RE)) {
+      if (m.index > idx) out += esc(src.slice(idx, m.index))
+      const [full, comment, str, sysApi, ctxApi, kw, num] = m
+      if (comment) out += `<span class="ts-com">${esc(full)}</span>`
+      else if (str) out += `<span class="ts-str">${esc(full)}</span>`
+      else if (sysApi) out += `<span class="ts-sys">${esc(full)}</span>`
+      else if (ctxApi) out += `<span class="ts-ctx">${esc(full)}</span>`
+      else if (kw) out += `<span class="ts-kw">${esc(full)}</span>`
+      else if (num) out += `<span class="ts-num">${esc(full)}</span>`
+      else out += esc(full)
+      idx = m.index + full.length
+    }
+    if (idx < src.length) out += esc(src.slice(idx))
+    return out + (src.endsWith('\n') ? ' ' : '')
+  }
+
+  function syncDoctrineHighlight() {
+    const ed = $('doctrineEditor')
+    const codeEl = $('doctrineHighlightCode')
+    if (ed && codeEl) codeEl.innerHTML = highlightTs(ed.value)
   }
 
   /** Expressive reactive inline SVG officer portraits that respond to Red Alert & stress/mood! */
@@ -363,9 +446,16 @@
         btn.addEventListener('click', async () => {
           const sys = btn.dataset.brk
           if (!state?.circuits?.breakers?.[sys]?.tripped) return
+          btn.disabled = true
           audio.play('comms')
-          const res = await api('/api/tactical', 'POST', { action: 'resetBreaker', system: sys })
-          if (res.state) renderState(res.state)
+          try {
+            const res = await api('/api/tactical', 'POST', { action: 'resetBreaker', system: sys })
+            if (res.state) renderState(res.state)
+          } catch {
+            // error surfaced via toast
+          } finally {
+            btn.disabled = false
+          }
         })
       })
     }
@@ -468,6 +558,23 @@
       }
     }
 
+    const pbEl = $('blackBoxPlaybook')
+    if (pbEl) {
+      const entries = s.knowledge?.entries || []
+      pbEl.innerHTML = entries.length
+        ? entries
+            .slice(0, 3)
+            .map(
+              (k) => `<div class="bb-pb-row ${k.outcome === 'rejected' ? 'pitfall' : ''}" title="${esc(k.evidence || '')}">
+                <span class="bb-pb-cat">${esc(k.category)}</span>
+                <span class="bb-pb-rule">${esc(k.rule)}</span>
+                ${k.observations > 1 ? `<span class="bb-pb-cnt">×${k.observations}</span>` : ''}
+              </div>`,
+            )
+            .join('')
+        : ''
+    }
+
     const liveOffs = s.liveCoding?.officers || {}
     $('autoCodeBadges').innerHTML = ['kael', 'voss', 'nora', 'lyra']
       .map((id) => {
@@ -552,9 +659,16 @@
 
     el.querySelectorAll('button[data-debate]').forEach((btn) => {
       btn.addEventListener('click', async () => {
+        btn.disabled = true
         audio.play('comms')
-        const res = await api('/api/debate/resolve', 'POST', { choice: btn.dataset.debate })
-        if (res.state) renderState(res.state)
+        try {
+          const res = await api('/api/debate/resolve', 'POST', { choice: btn.dataset.debate })
+          if (res.state) renderState(res.state)
+        } catch {
+          // error surfaced via toast
+        } finally {
+          btn.disabled = false
+        }
       })
     })
     el.querySelectorAll('button[data-rewrite]').forEach((btn) => {
@@ -688,6 +802,7 @@
     if (!editorDirty && lastEditorVersion !== verKey) {
       editor.value = off.code
       lastEditorVersion = verKey
+      syncDoctrineHighlight()
     }
 
     const diff = off.diff || []
@@ -695,7 +810,7 @@
       ? diff
           .map((d) => {
             const pfx = d.kind === 'add' ? '+ ' : d.kind === 'del' ? '- ' : '  '
-            return `<span class="diff-${d.kind}">${esc(pfx + d.line)}</span>`
+            return `<span class="diff-${d.kind}">${esc(pfx)}${highlightTs(d.line)}</span>`
           })
           .join('')
       : `<span class="diff-same">// Initial seed doctrine (v1) — issue an order or click Holodeck Evolve to see live diffs.</span>`
@@ -728,8 +843,15 @@
 
     $('upgradeList').querySelectorAll('button[data-upg]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const res = await api('/api/upgrade', 'POST', { kind: btn.dataset.upg })
-        if (res.state) renderState(res.state)
+        btn.disabled = true
+        try {
+          const res = await api('/api/upgrade', 'POST', { kind: btn.dataset.upg })
+          if (res.state) renderState(res.state)
+        } catch {
+          // error surfaced via toast
+        } finally {
+          btn.disabled = false
+        }
       })
     })
 
@@ -907,7 +1029,7 @@
   $('viewCodeBtn').addEventListener('click', () => {
     $('viewCodeBtn').classList.add('active')
     $('viewDiffBtn').classList.remove('active')
-    $('doctrineEditor').classList.remove('hidden')
+    $('doctrineEditorWrap').classList.remove('hidden')
     $('doctrineDiff').classList.add('hidden')
   })
 
@@ -915,52 +1037,92 @@
     $('viewDiffBtn').classList.add('active')
     $('viewCodeBtn').classList.remove('active')
     $('doctrineDiff').classList.remove('hidden')
-    $('doctrineEditor').classList.add('hidden')
+    $('doctrineEditorWrap').classList.add('hidden')
   })
 
   $('doctrineEditor').addEventListener('input', () => {
     editorDirty = true
+    syncDoctrineHighlight()
+  })
+  $('doctrineEditor').addEventListener('scroll', () => {
+    const pre = $('doctrineHighlight')
+    const ed = $('doctrineEditor')
+    if (pre && ed) {
+      pre.scrollTop = ed.scrollTop
+      pre.scrollLeft = ed.scrollLeft
+    }
   })
 
   $('evolveBtn').addEventListener('click', async () => {
+    const btn = $('evolveBtn')
     $('doctrineProblems').classList.add('hidden')
-    $('evolveBtn').disabled = true
-    $('evolveBtn').textContent = '⟳ Holodeck...'
-    const res = await api(`/api/officer/${selectedOfficer}/code`, 'POST', { evolve: true })
-    editorDirty = false
-    lastEditorVersion = null
-    if (!res.ok && res.problems?.length) {
-      $('doctrineProblems').textContent = 'Holodeck rejected draft: ' + res.problems.join(' | ')
-      $('doctrineProblems').classList.remove('hidden')
+    btn.disabled = true
+    btn.textContent = '⟳ Holodeck...'
+    try {
+      const res = await api(`/api/officer/${selectedOfficer}/code`, 'POST', { evolve: true })
+      editorDirty = false
+      lastEditorVersion = null
+      if (!res.ok && res.problems?.length) {
+        $('doctrineProblems').textContent = 'Holodeck rejected draft: ' + res.problems.join(' | ')
+        $('doctrineProblems').classList.remove('hidden')
+      } else {
+        showToast(`${selectedOfficer.toUpperCase()} doctrine evolved & verified in Holodeck`, 'ok')
+      }
+      if (res.state) renderState(res.state)
+    } catch (err) {
+      const probs = err.data?.problems
+      if (probs?.length) {
+        $('doctrineProblems').textContent = 'Holodeck rejected draft: ' + probs.join(' | ')
+        $('doctrineProblems').classList.remove('hidden')
+      }
+      if (err.data?.state) renderState(err.data.state)
+    } finally {
+      btn.disabled = false
+      btn.textContent = '✦ Holodeck Evolve'
     }
-    if (res.state) renderState(res.state)
   })
 
   $('applyCodeBtn').addEventListener('click', async () => {
+    const btn = $('applyCodeBtn')
     $('doctrineProblems').classList.add('hidden')
-    const code = $('doctrineEditor').value
-    const res = await api(`/api/officer/${selectedOfficer}/code`, 'POST', { code, note: 'Captain manual edit' })
-    if (!res.ok) {
-      $('doctrineProblems').textContent = (res.problems || [res.error]).join(' | ')
-      $('doctrineProblems').classList.remove('hidden')
-    } else {
+    btn.disabled = true
+    const prevTxt = btn.textContent
+    btn.textContent = '⟳ Verifying...'
+    try {
+      const code = $('doctrineEditor').value
+      const res = await api(`/api/officer/${selectedOfficer}/code`, 'POST', { code, note: 'Captain manual edit' })
       editorDirty = false
       lastEditorVersion = null
+      showToast(`${selectedOfficer.toUpperCase()} doctrine verified & hot-swapped`, 'ok')
+      if (res.state) renderState(res.state)
+    } catch (err) {
+      const probs = err.data?.problems || [err.message]
+      $('doctrineProblems').textContent = probs.join(' | ')
+      $('doctrineProblems').classList.remove('hidden')
+      if (err.data?.state) renderState(err.data.state)
+    } finally {
+      btn.disabled = false
+      btn.textContent = prevTxt
     }
-    if (res.state) renderState(res.state)
   })
 
   $('rollbackBtn').addEventListener('click', async () => {
+    const btn = $('rollbackBtn')
     $('doctrineProblems').classList.add('hidden')
-    const res = await api(`/api/officer/${selectedOfficer}/rollback`, 'POST', {})
-    if (!res.ok) {
-      $('doctrineProblems').textContent = res.error || 'Cannot roll back further.'
-      $('doctrineProblems').classList.remove('hidden')
-    } else {
+    btn.disabled = true
+    try {
+      const res = await api(`/api/officer/${selectedOfficer}/rollback`, 'POST', {})
       editorDirty = false
       lastEditorVersion = null
+      showToast(`Rolled ${selectedOfficer.toUpperCase()} doctrine back`, 'ok')
+      if (res.state) renderState(res.state)
+    } catch (err) {
+      $('doctrineProblems').textContent = err.message || 'Cannot roll back further.'
+      $('doctrineProblems').classList.remove('hidden')
+      if (err.data?.state) renderState(err.data.state)
+    } finally {
+      btn.disabled = false
     }
-    if (res.state) renderState(res.state)
   })
 
   // Captain Standing Order Form
@@ -976,8 +1138,9 @@
     const command = $('orderInput').value.trim()
     if (!command) return
     const officerId = $('orderTarget').value || null
-    $('orderSendBtn').disabled = true
-    $('orderSendBtn').textContent = 'TRANSMITTING...'
+    const btn = $('orderSendBtn')
+    btn.disabled = true
+    btn.textContent = 'TRANSMITTING...'
     audio.play('comms')
     try {
       const res = await api('/api/order', 'POST', { command, officerId })
@@ -987,34 +1150,34 @@
         editorDirty = false
         lastEditorVersion = null
       }
+      showToast('Standing order transmitted to bridge officers', 'ok', 2800)
       if (res.state) renderState(res.state)
+    } catch (err) {
+      if (err.data?.state) renderState(err.data.state)
     } finally {
-      $('orderSendBtn').disabled = false
-      $('orderSendBtn').textContent = 'TRANSMIT ORDER'
+      btn.disabled = false
+      btn.textContent = 'TRANSMIT ORDER'
     }
   })
 
   // Quick Tactical Override Buttons
-  $('scrubBtn')?.addEventListener('click', async () => {
-    audio.play('ewar')
-    const res = await api('/api/tactical', 'POST', { action: 'counterJam' })
-    if (res.state) renderState(res.state)
-  })
-  $('decoyBtn').addEventListener('click', async () => {
-    audio.play('decoy')
-    const res = await api('/api/tactical', 'POST', { action: 'deployDecoy' })
-    if (res.state) renderState(res.state)
-  })
-  $('hackBtn').addEventListener('click', async () => {
-    audio.play('ewar')
-    const res = await api('/api/tactical', 'POST', { action: 'hackEnemy', system: 'weapons' })
-    if (res.state) renderState(res.state)
-  })
-  $('awayBtn').addEventListener('click', async () => {
-    audio.play('comms')
-    const res = await api('/api/tactical', 'POST', { action: 'launchAwayTeam' })
-    if (res.state) renderState(res.state)
-  })
+  async function runTacticalBtn(btn, payload, sfxKind) {
+    if (!btn) return
+    btn.disabled = true
+    audio.play(sfxKind)
+    try {
+      const res = await api('/api/tactical', 'POST', payload)
+      if (res.state) renderState(res.state)
+    } catch (err) {
+      if (err.data?.state) renderState(err.data.state)
+    } finally {
+      btn.disabled = false
+    }
+  }
+  $('scrubBtn')?.addEventListener('click', () => runTacticalBtn($('scrubBtn'), { action: 'counterJam' }, 'ewar'))
+  $('decoyBtn').addEventListener('click', () => runTacticalBtn($('decoyBtn'), { action: 'deployDecoy' }, 'decoy'))
+  $('hackBtn').addEventListener('click', () => runTacticalBtn($('hackBtn'), { action: 'hackEnemy', system: 'weapons' }, 'ewar'))
+  $('awayBtn').addEventListener('click', () => runTacticalBtn($('awayBtn'), { action: 'launchAwayTeam' }, 'comms'))
 
   // Star Chart Modal Controls
   $('chartBtn').addEventListener('click', () => {
@@ -1035,12 +1198,14 @@
         selectedChartNodeId = null
       }
       if (res.state) renderState(res.state)
+    } catch (err) {
+      if (err.data?.state) renderState(err.data.state)
     } finally {
       btn.disabled = false
     }
   })
 
-  // Top Bar Jump Button (opens Star Chart to pick branch on columns 0..4, jumps Hypergate directly on column 5)
+  // Top Bar Jump Button
   $('jumpBtn').addEventListener('click', async () => {
     if (!state) return
     if (state.sectorIndex < state.sectorCount - 1) {
@@ -1048,14 +1213,25 @@
       openStarChart()
       return
     }
+    const btn = $('jumpBtn')
+    btn.disabled = true
     audio.play('jump')
-    const res = await api('/api/jump', 'POST', {})
-    if (res.state) renderState(res.state)
+    try {
+      const res = await api('/api/jump', 'POST', {})
+      if (res.state) renderState(res.state)
+    } catch (err) {
+      if (err.data?.state) renderState(err.data.state)
+    } finally {
+      btn.disabled = false
+    }
   })
 
   // Comms Modal
   $('hailOpenBtn').addEventListener('click', () => {
-    if (!state?.enemy?.alive) return
+    if (!state?.enemy?.alive) {
+      showToast('No active vessel in comms range.', 'info', 2500)
+      return
+    }
     audio.play('comms')
     $('commsModal').classList.remove('hidden')
     renderCommsModal(state)
@@ -1072,8 +1248,9 @@
     ev.preventDefault()
     const message = $('hailInput').value.trim()
     if (!message) return
-    $('hailSendBtn').disabled = true
-    $('hailSendBtn').textContent = 'SENDING...'
+    const btn = $('hailSendBtn')
+    btn.disabled = true
+    btn.textContent = 'SENDING...'
     audio.play('comms')
     try {
       const res = await api('/api/hail', 'POST', { message })
@@ -1082,43 +1259,151 @@
         renderState(res.state)
         renderCommsModal(res.state)
       }
+    } catch (err) {
+      if (err.data?.state) renderState(err.data.state)
     } finally {
-      $('hailSendBtn').disabled = false
-      $('hailSendBtn').textContent = 'TRANSMIT'
+      btn.disabled = false
+      btn.textContent = 'TRANSMIT'
     }
   })
 
-  // Top Bar Controls
-  $('pauseBtn').addEventListener('click', async () => {
-    const res = await api('/api/pause', 'POST', {})
-    if (res.state) renderState(res.state)
+  // Top Bar Controls + Crisis Bridge Showcase CTA + Captain Guide Banner
+  const GUIDE_KEY = 'starwright:guideDismissed'
+  try {
+    if (localStorage.getItem(GUIDE_KEY) === '1') $('captainGuide')?.classList.add('hidden')
+  } catch {}
+  $('guideDismiss')?.addEventListener('click', () => {
+    $('captainGuide')?.classList.add('hidden')
+    try {
+      localStorage.setItem(GUIDE_KEY, '1')
+    } catch {}
   })
+
+  $('showcaseBtn')?.addEventListener('click', async () => {
+    const btn = $('showcaseBtn')
+    btn.disabled = true
+    const prevTxt = btn.textContent
+    btn.textContent = '⚡ STAGING CRISIS...'
+    audio.play('alert')
+    try {
+      editorDirty = false
+      lastEditorVersion = null
+      selectedChartNodeId = null
+      autoOpenedChartForNode = null
+      $('starChartModal').classList.add('hidden')
+      $('commsModal').classList.add('hidden')
+      const res = await api('/api/showcase', 'POST', {})
+      showToast('Crisis Bridge Showcase live — Corsair ambush & Holodeck auto-coding engaged!', 'ok', 4200)
+      if (res.state) renderState(res.state)
+    } catch (err) {
+      if (err.data?.state) renderState(err.data.state)
+    } finally {
+      btn.disabled = false
+      btn.textContent = prevTxt
+    }
+  })
+
+  async function togglePause() {
+    const btn = $('pauseBtn')
+    btn.disabled = true
+    try {
+      const res = await api('/api/pause', 'POST', {})
+      if (res.state) renderState(res.state)
+    } catch {
+      // surfaced via toast
+    } finally {
+      btn.disabled = false
+    }
+  }
+  $('pauseBtn').addEventListener('click', togglePause)
+
   document.querySelectorAll('.btn-speed').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const res = await api('/api/speed', 'POST', { speed: Number(btn.dataset.speed) })
-      if (res.state) renderState(res.state)
+      btn.disabled = true
+      try {
+        const res = await api('/api/speed', 'POST', { speed: Number(btn.dataset.speed) })
+        if (res.state) renderState(res.state)
+      } catch {
+        // surfaced via toast
+      } finally {
+        btn.disabled = false
+      }
     })
   })
+
+  function syncAudioBtn() {
+    $('audioBtn').textContent = audio.enabled ? '🔊' : '🔇'
+    $('audioBtn').title = audio.enabled ? 'Bridge audio ON (M to mute)' : 'Bridge audio muted (M to unmute)'
+  }
+  syncAudioBtn()
   $('audioBtn').addEventListener('click', () => {
     const on = audio.toggle()
-    $('audioBtn').textContent = on ? '🔊' : '🔇'
+    syncAudioBtn()
     if (on) audio.play('comms')
   })
-  const startNew = async () => {
-    editorDirty = false
-    lastEditorVersion = null
-    selectedChartNodeId = null
-    autoOpenedChartForNode = null
-    $('starChartModal').classList.add('hidden')
-    const res = await api('/api/new', 'POST', {})
-    if (res.state) renderState(res.state)
+
+  const startNew = async (ev) => {
+    const btn = ev?.currentTarget
+    if (btn) btn.disabled = true
+    try {
+      editorDirty = false
+      lastEditorVersion = null
+      selectedChartNodeId = null
+      autoOpenedChartForNode = null
+      $('starChartModal').classList.add('hidden')
+      const res = await api('/api/new', 'POST', {})
+      if (res.state) renderState(res.state)
+    } catch {
+      // surfaced via toast
+    } finally {
+      if (btn) btn.disabled = false
+    }
   }
   $('newBtn').addEventListener('click', startNew)
   $('endNewBtn').addEventListener('click', startNew)
 
+  // Keyboard shortcuts: Space pause, 1-4 officers, J jump, H hail, C star chart, M mute, Esc close
+  const OFFICER_HOTKEYS = ['kael', 'voss', 'nora', 'lyra']
+  window.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    const tag = (e.target?.tagName || '').toLowerCase()
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select'
+    if (e.key === 'Escape') {
+      if (typing) {
+        e.target.blur()
+        return
+      }
+      $('starChartModal').classList.add('hidden')
+      $('commsModal').classList.add('hidden')
+      return
+    }
+    if (typing) return
+    if (e.code === 'Space') {
+      e.preventDefault()
+      void togglePause()
+    } else if (e.key >= '1' && e.key <= '4') {
+      const id = OFFICER_HOTKEYS[Number(e.key) - 1]
+      if (id && state) {
+        selectedOfficer = id
+        editorDirty = false
+        lastEditorVersion = null
+        renderOfficerDrawer(state)
+      }
+    } else if (e.key === 'j' || e.key === 'J') {
+      if (!$('jumpBtn').disabled) $('jumpBtn').click()
+    } else if (e.key === 'h' || e.key === 'H') {
+      $('hailOpenBtn').click()
+    } else if (e.key === 'c' || e.key === 'C') {
+      if ($('starChartModal').classList.contains('hidden')) $('chartBtn').click()
+      else $('starChartModal').classList.add('hidden')
+    } else if (e.key === 'm' || e.key === 'M') {
+      $('audioBtn').click()
+    }
+  })
+
   async function refreshHealth() {
     try {
-      const h = await api('/api/health')
+      const h = await api('/api/health', 'GET', null, { silent: true })
       const badge = $('tinkerBadge')
       if (h.offline) {
         badge.classList.add('offline')
@@ -1136,7 +1421,7 @@
 
   async function pollState() {
     try {
-      const s = await api('/api/state')
+      const s = await api('/api/state', 'GET', null, { silent: true })
       renderState(s)
     } catch {}
   }

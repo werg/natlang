@@ -1,10 +1,10 @@
-// NatLang + Tinker + QuickJS execution, rehearsal verification, custom case forging,
+// NatLang + Tinker + Native V8 execution, rehearsal verification, custom case forging,
 // and live code adaptation for Inspector Ada and all 5 autonomous suspects in Noir Ledger.
 import { readFileSync } from 'node:fs'
 import { loadVirtualNatlang } from '@natlang/node'
 import { semanticRepair } from '@natlang/node/std'
 import { run } from '../routines/sandbox.mjs'
-import { verifyBehavior, createTelemetryBus, createLiveCodingLoop } from '../routines/harness.mjs'
+import { verifyBehavior, createTelemetryBus, createLiveCodingLoop, createKnowledgeLedger } from '../routines/harness.mjs'
 import { createScheduler, URGENT, NEAR, STORY } from '../routines/scheduler.mjs'
 import { tinkerFastTier, tinkerArchitectTier, decided, probeTinkerHealth } from '../routines/tiers.mjs'
 import {
@@ -65,7 +65,7 @@ export function isOfflineMode() {
   return process.env.NOIR_MODEL === 'off' || process.env.NATLANG_GAME_MODEL === 'off'
 }
 
-/** Guest helpers installed inside QuickJS for Inspector Ada routines (including CSP & Cryptanalysis Coding API). */
+/** Guest helpers installed inside Native V8 sandbox for Inspector Ada routines (including CSP & Cryptanalysis Coding API). */
 export function installAdaHelpers(ctx) {
   ctx.moveTo = (room, reason) => ({ kind: 'moveTo', room, reason: reason || '' })
   ctx.inspectRoom = (reason) => ({ kind: 'inspectRoom', reason: reason || '' })
@@ -398,7 +398,7 @@ export function installAdaHelpers(ctx) {
   }
 }
 
-/** Guest helpers installed inside QuickJS for Suspect Scheme routines (including Adversarial Deception Coding API). */
+/** Guest helpers installed inside Native V8 sandbox for Suspect Scheme routines (including Adversarial Deception Coding API). */
 export function installSuspectHelpers(ctx) {
   ctx.moveTo = (room, reason) => ({ kind: 'moveTo', room, reason: reason || '' })
   ctx.useSecretPassage = (room, reason) => ({ kind: 'useSecretPassage', room, reason: reason || '' })
@@ -919,7 +919,7 @@ export function buildAdaRehearsalScenarios(directive = '') {
   return scenarios
 }
 
-/** Verify Inspector Ada's TypeScript routine via typecheck + 5 (+1) QuickJS rehearsal scenarios. */
+/** Verify Inspector Ada's TypeScript routine via typecheck + 5 (+1) Native V8 rehearsal scenarios. */
 export async function verifyAdaCode(code, { before = null, requireChange = false, directive = '' } = {}) {
   const cleaned = sanitizeRoutineBody(code)
   const scenarios = buildAdaRehearsalScenarios(directive)
@@ -1023,7 +1023,7 @@ export function buildSuspectRehearsalScenarios(suspect, artifactName, hidingRoom
   ]
 }
 
-/** Verify a suspect's TypeScript scheme via typecheck + 3 QuickJS rehearsal scenarios. */
+/** Verify a suspect's TypeScript scheme via typecheck + 3 Native V8 rehearsal scenarios. */
 export async function verifySuspectScheme(code, suspect, artifactName, hidingRoom, { before = null, requireChange = false } = {}) {
   const cleaned = sanitizeRoutineBody(code)
   const scenarios = buildSuspectRehearsalScenarios(suspect, artifactName, hidingRoom)
@@ -1648,10 +1648,13 @@ export function createMind({ log = console.error, forceOffline = false } = {}) {
     log,
   })
 
+  const knowledgeLedger = createKnowledgeLedger({ maxEntries: 32 })
+
   return {
     offline,
     scheduler,
     telemetry,
+    knowledgeLedger,
     async health() {
       if (offline) {
         return { ok: true, mode: 'offline', provider: 'offline', fast: { ok: false }, architect: { ok: false } }
@@ -1695,7 +1698,7 @@ export async function commissionCustomCase(mind, premise) {
   }
 }
 
-/** Run an agent's QuickJS routine with `ctx.decide(...)` resolved via Tinker Fast! */
+/** Run an agent's Native V8 sandbox routine with `ctx.decide(...)` resolved via Tinker Fast! */
 async function executeRoutineWithDecisions({ code, observation, install, actorProfile, mind, seed = 7 }) {
   const replies = []
   let lastDecision = null
@@ -1761,11 +1764,15 @@ export function ensureLiveCodingLoops(hotel, mind, { adaCooldownMs = null, suspe
   const resolvedAdaCooldown = adaCooldownMs ?? (mind.offline ? 0 : 3500)
   const resolvedSuspectCooldown = suspectCooldownMs ?? (mind.offline ? 0 : 4500)
 
+  const knowledgeLedger = mind.knowledgeLedger || createKnowledgeLedger({ maxEntries: 32 })
+
   const adaLoop = createLiveCodingLoop({
     agentId: 'ada',
     store: hotel.ada.codeStore,
     cooldownMs: resolvedAdaCooldown,
     telemetryBus: mind.telemetry,
+    knowledgeLedger,
+    contract: ADA_CONTRACT,
     synthesize: async ({ reason, currentCode, context }) => {
       const directive = context?.directive || reason
       const orders = [...hotel.ada.orders, directive].slice(-6)
@@ -1839,6 +1846,8 @@ export function ensureLiveCodingLoops(hotel, mind, { adaCooldownMs = null, suspe
       store: suspect.schemeStore,
       cooldownMs: resolvedSuspectCooldown,
       telemetryBus: mind.telemetry,
+      knowledgeLedger,
+      contract: SUSPECT_CONTRACT,
       synthesize: async ({ reason, currentCode }) => {
         try {
           const res = await mind.scheduler.run(
@@ -1922,8 +1931,100 @@ export function ensureLiveCodingLoops(hotel, mind, { adaCooldownMs = null, suspe
     suspectLoops.set(suspect.id, loop)
   }
 
-  hotel._codingLoops = { mind, ada: adaLoop, suspects: suspectLoops }
+  hotel._codingLoops = { mind, ada: adaLoop, suspects: suspectLoops, knowledgeLedger }
   return hotel._codingLoops
+}
+
+/**
+ * Build a zero-spoiler public snapshot of the shared Knowledge Aggregation Ledger.
+ * While `hotel.caseStatus === 'active'`, suspect-authored entries are redacted so culprit identities
+ * and hidden rooms never leak before Accusation.
+ */
+export function getPublicKnowledgeSnapshot(hotel, mind, limit = 16) {
+  const ledger = mind?.knowledgeLedger || hotel?._codingLoops?.knowledgeLedger
+  if (!ledger) {
+    return { count: 0, verifiedCount: 0, rejectedCount: 0, categories: {}, entries: [], digest: '' }
+  }
+  const snap = ledger.snapshot(limit)
+  const revealed = hotel?.caseStatus !== 'active'
+  if (revealed) {
+    return {
+      ...snap,
+      entries: snap.entries.map((e) => ({ ...e, redacted: false })),
+    }
+  }
+  const suspectIdSet = new Set(SUSPECT_IDS)
+  const entries = snap.entries.map((e) => {
+    const isSuspectAuthor =
+      suspectIdSet.has(e.author) || (Array.isArray(e.authors) && e.authors.some((a) => suspectIdSet.has(a)))
+    if (!isSuspectAuthor) {
+      return { ...e, redacted: false }
+    }
+    return {
+      ...e,
+      author: 'syndicate-signal',
+      authors: ['syndicate-signal'],
+      rule: 'Encrypted syndicate counter-adaptation verified in the shadows (unseals Behind the Curtain).',
+      evidence: e.evidence ? e.evidence.replace(/\b(krell|beatrice|marcus|nadia|tomas)\b/gi, 'suspect') : 'Sealed counter-protocol',
+      redacted: true,
+    }
+  })
+  return {
+    ...snap,
+    entries,
+  }
+}
+
+/**
+ * 1-Click Live Midnight Investigation Showcase:
+ * Unpauses the Storm Clock, sparks an immediate Ada CSP audit rewrite + a live suspect scheme adaptation,
+ * and records deduction lessons so players immediately witness the NatLang cat-and-mouse live coding loop.
+ */
+export async function runShowcaseInvestigation(hotel, mind) {
+  if (hotel.caseStatus !== 'active') {
+    return { ok: false, reason: 'closed' }
+  }
+  hotel.paused = false
+  ensureLiveCodingLoops(hotel, mind)
+  const adaOutcome = await triggerAdaLiveCoding(
+    hotel,
+    mind,
+    'Midnight Showcase: Full CSP alibi audit, bug surveillance & secret-passage sweep',
+    {
+      kind: 'showcase',
+      directive: 'Run Full CSP Alibi Audit & Bug the Vault',
+    },
+    { force: true },
+  )
+  const mastermind = getSuspect(hotel, hotel.truth.mastermind)
+  let suspectOutcome = null
+  if (mastermind) {
+    suspectOutcome = await triggerSuspectLiveCoding(
+      hotel,
+      mastermind,
+      mind,
+      'Midnight Showcase: Inspector Ada deployed upgraded CSP sweeps — adapting evasion protocol',
+      { kind: 'showcase' },
+      { force: true },
+    )
+  }
+  mind.knowledgeLedger?.record({
+    key: `showcase:case:${hotel.caseId}:audit`,
+    category: 'deduction',
+    rule: `Cross-check alibis against physical forensic anchors and vault sightlines before 04:00 AM.`,
+    evidence: `${hotel.title} · Beat ${hotel.beat} live CSP audit launched`,
+    scoreDelta: 2,
+    author: 'ada',
+    outcome: 'verified',
+    tags: ['csp', 'showcase'],
+  })
+  const beatResult = hotel.beat === 0 ? await stepHotelBeat(hotel, mind, { allowAdapt: false, awaitLiveCoding: false }) : null
+  return {
+    ok: true,
+    adaSwapped: Boolean(adaOutcome?.ok),
+    suspectSwapped: Boolean(suspectOutcome?.ok),
+    beatStepped: Boolean(beatResult),
+  }
 }
 
 /** Trigger Inspector Ada's autonomous live coding loop explicitly. */
@@ -1971,15 +2072,45 @@ export async function checkAndTriggerAutoCoding(
       auto.lastContraCount = hotel.contradictions.length
       adaReason = `Contradiction proved against ${latest.suspectName} — upgrading CSP pursuit & alibi verification`
       adaContext = { kind: 'contradiction', directive: adaReason, contradictionId: latest.id }
+      mind.knowledgeLedger?.record({
+        key: `contradiction:${hotel.caseId}:${latest.suspectId}`,
+        category: 'contradiction',
+        rule: `Proven alibi contradiction against ${latest.suspectName}: prioritize CSP verification & interrogation.`,
+        evidence: latest.summary || adaReason,
+        scoreDelta: 4,
+        author: 'ada',
+        outcome: 'verified',
+        tags: ['contradiction', 'csp'],
+      })
     } else if (discoveredPassages.length > auto.lastPassageCount) {
       const latest = discoveredPassages[discoveredPassages.length - 1]
       auto.lastPassageCount = discoveredPassages.length
       adaReason = `Secret passage uncovered (${latest.name}: ${latest.from} ↔ ${latest.to}) — updating reachability & passage search`
       adaContext = { kind: 'passage', directive: adaReason, passageId: latest.id }
+      mind.knowledgeLedger?.record({
+        key: `passage:${latest.id}`,
+        category: 'passage',
+        rule: `Secret passage ${latest.name} links ${latest.from} ↔ ${latest.to}; re-evaluate PASSAGE-REQUIRED alibis.`,
+        evidence: `Discovered at ${formatBeatTime(hotel.beat)}`,
+        scoreDelta: 3,
+        author: 'ada',
+        outcome: 'verified',
+        tags: ['passage', 'csp'],
+      })
     } else if (hotel.blackout.active && !auto.blackoutCoded) {
       auto.blackoutCoded = true
       adaReason = 'Storm Power Blackout active — hot-swapping flashlight CSP & cryptanalysis protocol'
       adaContext = { kind: 'blackout', directive: adaReason }
+      mind.knowledgeLedger?.record({
+        key: `blackout:protocol:${hotel.caseId}`,
+        category: 'tactic',
+        rule: 'During Storm Power Blackout, stake out vault corridors and run cryptanalysis on intercepted wires.',
+        evidence: `Blackout at ${formatBeatTime(hotel.beat)}`,
+        scoreDelta: 2,
+        author: 'ada',
+        outcome: 'verified',
+        tags: ['blackout', 'crypto'],
+      })
     }
 
     if (adaReason) {
@@ -2097,6 +2228,7 @@ export function getPublicLiveCodingState(hotel, mind) {
     suspects: suspectsSummary,
     stream,
     csp: buildCspObservatory(hotel),
+    knowledge: getPublicKnowledgeSnapshot(hotel, mind, 16),
   }
 }
 
@@ -2135,7 +2267,7 @@ export async function stepHotelBeat(hotel, mind, { allowAdapt = true, awaitLiveC
   // 0. Fire dramatic scheduled gala events (00:50 Toast, 01:40–02:00 Storm Blackout, 02:30 Express Telegraph Drop)
   const triggeredEvents = applyScheduledEvents(hotel)
 
-  // 1. Execute every suspect's live TypeScript scheme in QuickJS!
+  // 1. Execute every suspect's live TypeScript scheme in Native V8 sandbox!
   for (const suspect of hotel.suspects) {
     const obs = buildSuspectObservation(hotel, suspect)
     const profile = {
@@ -2168,7 +2300,7 @@ export async function stepHotelBeat(hotel, mind, { allowAdapt = true, awaitLiveC
   const inspectedBefore = new Set(hotel.clues.filter((c) => c.inspected).map((c) => c.id))
   const sightingsBefore = hotel.ada.sightings.length
 
-  // 2. Execute Inspector Ada's live TypeScript investigation codebase in QuickJS!
+  // 2. Execute Inspector Ada's live TypeScript investigation codebase in Native V8 sandbox!
   const adaObs = buildAdaObservation(hotel)
   const adaProfile = {
     id: 'ada',

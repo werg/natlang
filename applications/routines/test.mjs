@@ -13,7 +13,8 @@ import {
   createKnowledgeLedger,
   createLiveCodingLoop,
 } from './harness.mjs'
-import { probeTinkerHealth } from './tinker.mjs'
+import { probeTinkerHealth, createTelemetry, withRequestTimeout } from './tinker.mjs'
+import { decided } from './tiers.mjs'
 
 const install = (ctx) => {
   ctx.go = (to) => ({ do: 'go', to })
@@ -231,6 +232,92 @@ test('probeTinkerHealth returns structured status', async () => {
   assert.equal(health.provider, 'tinker')
   assert.equal(typeof health.ok, 'boolean')
   assert.ok(['proxy', 'direct', 'unavailable'].includes(health.mode))
+})
+
+test('telemetry tracks exchanges separately without double-counting calls/totalMs with decided()', async () => {
+  const telemetry = createTelemetry('tinker-fast', { model: 'test-model', scored: true })
+  const fakeTier = {
+    name: 'local',
+    scored: true,
+    telemetry,
+    requestTimeoutMs: 500,
+    runtime: {
+      async run(fn) {
+        telemetry.recordExchange(12)
+        return fn()
+      },
+      async decide() {
+        return { value: 'north', confidence: 0.9, probabilities: { north: 0.9, south: 0.1 } }
+      },
+    },
+  }
+  const res = await decided(fakeTier, () => 'north', [])
+  assert.equal(res.value, 'north')
+  const snap = telemetry.snapshot()
+  assert.equal(snap.calls, 1, 'calls must increment once per decided() invocation')
+  assert.equal(snap.decisions, 1)
+  assert.equal(snap.exchanges, 1, 'exchanges tracked separately from logical calls')
+  assert.equal(snap.exchangeTotalMs, 12)
+  assert.equal(snap.inFlight, 0)
+})
+
+test('request timeout guard rejects stalled Tinker/decided calls cleanly', async () => {
+  await assert.rejects(
+    withRequestTimeout(
+      (signal) =>
+        new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason))
+        }),
+      { timeoutMs: 25, label: 'Tinker fast request', endpoint: 'http://127.0.0.1:18710' },
+    ),
+    (err) => err?.code === 'TINKER_TIMEOUT' && /timed out after 25ms/.test(err.message),
+  )
+
+  const telemetry = createTelemetry('tinker-fast', { model: 'test-model', scored: false })
+  const stalledTier = {
+    name: 'local',
+    scored: false,
+    telemetry,
+    requestTimeoutMs: 25,
+    runtime: {
+      run: () => new Promise(() => {}),
+    },
+  }
+  await assert.rejects(
+    decided(stalledTier, () => 'x', []),
+    (err) => err?.code === 'TINKER_TIMEOUT',
+  )
+  assert.equal(telemetry.snapshot().timeouts, 1)
+  assert.equal(telemetry.snapshot().errors, 1)
+  assert.equal(telemetry.snapshot().inFlight, 0)
+})
+
+test('shared knowledgeLedger aggregates lessons across multiple live coding loops', async () => {
+  const shared = createKnowledgeLedger({ maxEntries: 16 })
+  const loopA = createLiveCodingLoop({
+    agentId: 'alpha',
+    store: createCodebaseStore('return 1'),
+    knowledgeLedger: shared,
+    cooldownMs: 0,
+    synthesize: async () => ({ code: 'return 2', note: 'Alpha rule', lesson: 'Flank left when turrets lock center', scoreDelta: 4 }),
+  })
+  const seenByB = []
+  const loopB = createLiveCodingLoop({
+    agentId: 'beta',
+    store: createCodebaseStore('return 1'),
+    knowledgeLedger: shared,
+    cooldownMs: 0,
+    synthesize: async ({ knowledgeDigest }) => {
+      seenByB.push(knowledgeDigest)
+      return { code: 'return 3', note: 'Beta rule', lesson: 'Hold shield during reload', scoreDelta: 3 }
+    },
+  })
+  assert.equal((await loopA.trigger('raid')).ok, true)
+  assert.equal((await loopB.trigger('raid')).ok, true)
+  assert.match(seenByB[0], /Flank left when turrets lock center/)
+  assert.equal(shared.size(), 2)
+  assert.equal(loopA.knowledge().count, 2)
+  assert.equal(loopB.knowledge().count, 2)
 })
 
 test('createLiveCodingLoop synthesizes, verifies, hot-swaps, aggregates knowledge, and rejects bad drafts asynchronously', async () => {

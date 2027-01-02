@@ -619,14 +619,73 @@ export function createInspector(
     `
   }
 
+  let streamEs = null
+  function ensureStreamSse() {
+    if (typeof EventSource === 'undefined' || streamEs) return
+    try {
+      const es = new EventSource('/api/coding-stream?stream=1')
+      streamEs = es
+      es.addEventListener('snapshot', (e) => {
+        try {
+          streamData = JSON.parse(e.data)
+          if (isOpen() && activeTab === 'stream') render()
+        } catch {}
+      })
+      es.addEventListener('code', (e) => {
+        try {
+          const msg = JSON.parse(e.data)
+          if (msg?.snapshot) streamData = msg.snapshot
+          if (isOpen() && activeTab === 'stream') render()
+        } catch {}
+      })
+      es.onerror = () => {
+        es.close()
+        streamEs = null
+      }
+    } catch {
+      // fallback polling
+    }
+  }
+
+  async function rollbackMind(id, version = undefined) {
+    if (!id || id === 'commander') return
+    busy = true
+    render()
+    try {
+      const res = await fetch('/api/mind/' + encodeURIComponent(id) + '/rollback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(version !== undefined ? { version } : {}),
+      })
+      const out = await res.json()
+      if (!res.ok || !out.ok) {
+        evolveOutput = { kind: 'error', error: out.error || 'Rollback failed.' }
+      } else {
+        if (out.mind) data = out.mind
+        if (out.stream) streamData = out.stream
+        evolveOutput = { kind: 'apply', version: out.version, diff: [] }
+        onUpdate?.()
+      }
+    } catch (err) {
+      evolveOutput = { kind: 'error', error: err.message }
+    } finally {
+      busy = false
+      render()
+    }
+  }
+
   function renderCodeTab(m) {
     const methods = Object.entries(m.methods ?? {})
     const learned = m.learned ?? []
+    const canRollback = m.id !== 'commander' && ((m.stats?.version ?? 1) > 1 || (m.revisions?.length ?? 0) > 0)
     return `
       <section class="mi-block">
         <div class="mi-code-head">
           <h3>routine.ts</h3>
-          <span class="mi-pill">v${esc(m.stats?.version ?? 1)} · ${m.status?.running ? 'Actor live' : 'Standby'}</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            <span class="mi-pill">v${esc(m.stats?.version ?? 1)} · ${m.status?.running ? 'Actor live' : 'Standby'}</span>
+            ${canRollback ? `<button class="mi-mini-btn" data-mi="rollback:" ${busy ? 'disabled' : ''} title="Roll back to previous accepted routine">⟲ Rollback</button>` : ''}
+          </div>
         </div>
         <pre class="mi-code">${highlightTS(m.routine)}</pre>
       </section>
@@ -720,7 +779,7 @@ export function createInspector(
           ? `<section class="mi-block"><h3>Revision History</h3>${m.revisions
               .map(
                 (r) =>
-                  `<details class="mi-listener"><summary><span>v${esc(r.version)} · ${esc(r.note)}</span><small>${new Date(r.at).toLocaleTimeString()}</small></summary>${renderDiff(r.diff)}</details>`,
+                  `<details class="mi-listener"><summary><span>v${esc(r.version)} · ${esc(r.note)}</span><span style="display:inline-flex;gap:6px;align-items:center"><small>${new Date(r.at).toLocaleTimeString()}</small>${m.id !== 'commander' ? `<button type="button" class="mi-mini-btn" data-mi="rollback:${esc(r.version)}" ${busy ? 'disabled' : ''}>⟲ Restore</button>` : ''}</span></summary>${renderDiff(r.diff)}</details>`,
               )
               .join('')}</section>`
           : ''
@@ -915,25 +974,48 @@ export function createInspector(
   }
 
   function renderStreamTab() {
+    ensureStreamSse()
     const st = streamData
     if (!st) return '<p class="mi-muted">Listening to Greyvale’s autonomous epistemic coders…</p>'
     const agents = st.agents ?? []
     const events = st.events ?? []
     const lineage = st.codeLineage ?? { totalEditions: 0, totalAdoptions: 0, totalRejections: 0, editions: [] }
     const editions = lineage.editions ?? []
+    const knowledge = st.knowledge ?? { count: 0, entries: [] }
     return `
       <section class="mi-block">
         <div class="mi-ep-stats">
           <span><b>${esc(st.activeCount ?? 0)}</b> coding now</span>
           <span><b>${esc(st.totalSwaps ?? 0)}</b> hot-swaps</span>
           <span><b>${esc(lineage.totalEditions ?? 0)}</b> editions</span>
-          <span><b>${esc(lineage.totalAdoptions ?? 0)}</b> spread</span>
+          <span><b>${esc(knowledge.count ?? 0)}</b> lessons</span>
         </div>
         <div class="mi-btn-row">
           <button class="mi-accent-btn" data-mi="trigger-code:" ${busy ? 'disabled' : ''}>${busy ? 'Synthesizing &amp; rehearsing…' : '⌘ Trigger Epistemic Rewrite'}</button>
           <button class="mi-cyan-btn" data-mi="publish-book:${esc(currentId || 'mira')}" ${busy ? 'disabled' : ''}>📖 Publish Living Script</button>
           <button data-mi="refresh" ${busy ? 'disabled' : ''}>↻ Refresh</button>
         </div>
+      </section>
+
+      <section class="mi-block">
+        <h3>Valley Epistemic Playbook <span class="mi-count">${knowledge.count ?? 0}</span></h3>
+        ${
+          knowledge.entries?.length
+            ? `<div class="mi-list">${knowledge.entries
+                .slice(0, 6)
+                .map(
+                  (k) => `<article class="mi-stream-card ${k.outcome === 'rejected' ? 'mi-stream-rejected' : 'mi-stream-swapped'}">
+                    <div class="mi-card-head">
+                      <span class="mi-pill ${k.outcome === 'rejected' ? 'mi-pill-red' : 'mi-pill-tinker'}">${esc(k.category)}</span>
+                      <small class="mi-muted">${esc((k.authors || []).slice(0, 2).join(', ') || 'Valley')}${k.observations > 1 ? ` · ×${k.observations}` : ''}</small>
+                    </div>
+                    <p class="mi-tiny">${esc(k.rule)}</p>
+                    ${k.evidence ? `<small class="mi-muted mi-tiny">${esc(k.evidence)}</small>` : ''}
+                  </article>`,
+                )
+                .join('')}</div>`
+            : '<p class="mi-muted">Verified epistemic audits, Living Scripts, and tribunal lessons accumulate here across the valley.</p>'
+        }
       </section>
 
       <section class="mi-block">
@@ -1145,6 +1227,11 @@ export function createInspector(
       if (activeTab === 'chronicle') return loadRumors({ silent: false })
       if (activeTab === 'stream') return loadStream({ silent: false })
       return load(currentId, { silent: false })
+    }
+    if (cmd.startsWith('rollback:')) {
+      const verStr = cmd.slice('rollback:'.length)
+      rollbackMind(currentId, verStr ? Number(verStr) : undefined)
+      return
     }
     if (cmd.startsWith('trigger-code:')) {
       const target = cmd.slice('trigger-code:'.length)

@@ -70,7 +70,8 @@
             ▶ Watch Live Coding
           </button>
           <button id="btn-audio" class="btn btn-ghost" title="Toggle procedural Web Audio">♪ On</button>
-          <button id="btn-turn" class="btn btn-gold">End Season ▸</button>
+          <button id="btn-quick-guide" class="btn btn-ghost" title="Keyboard Shortcuts &amp; Royal Quick Guide (Shortcut: ?)">?</button>
+          <button id="btn-turn" class="btn btn-gold" title="End Season (Space / Enter)">End Season ▸</button>
           <button id="btn-new" class="btn btn-ghost" title="Start a fresh campaign">New</button>
         </div>
       </header>
@@ -337,6 +338,16 @@
             <div id="obs-coding-loops" class="coding-agents-grid"></div>
             <div id="obs-coding-feed" class="coding-feed-list"></div>
           </div>
+
+          <div class="forge-section">
+            <div class="section-row">
+              <h3>📖 Royal Strategy Playbook</h3>
+              <span class="pill" id="obs-knowledge-meta">0 lessons · cross-season</span>
+            </div>
+            <div id="obs-knowledge-playbook" class="knowledge-playbook-list">
+              <div class="muted">Verified tactical lessons, Wonder races, and live doctrine adaptations across all four houses accumulate here.</div>
+            </div>
+          </div>
         </div>
 
         <!-- TAB 2: ROYAL TECHNOLOGIES & WORLD WONDERS -->
@@ -454,6 +465,29 @@
           <p id="victory-reason"></p>
           <div id="victory-standings" class="victory-standings"></div>
           <button id="btn-victory-new" class="btn btn-gold">Begin a New Campaign</button>
+        </div>
+      </div>
+
+      <!-- Compact Quick Guide & Keyboard Shortcuts Modal (?) -->
+      <div id="guide-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Verdant Crown Quick Guide">
+        <div class="modal-card guide-card">
+          <div class="section-row" style="margin-bottom:8px">
+            <h2>♛ Royal Quick Guide &amp; Shortcuts</h2>
+            <button id="btn-close-guide" class="btn btn-ghost btn-sm">✕</button>
+          </div>
+          <p class="muted" style="margin-bottom:10px">
+            Lead <strong>House Aurelia</strong> to <strong>120 Crown Points</strong> (or seize rival capitals) in 20 seasons.
+            Issue plain-English standing orders to your Grand Vizier, negotiate Treaties &amp; Secret Pacts, win Sealed Auctions, and steer the Continental Congress.
+          </p>
+          <div class="shortcut-grid">
+            <div class="shortcut-row"><kbd>Space</kbd> / <kbd>Enter</kbd><span>End Season &amp; resolve all 4 sovereign doctrines</span></div>
+            <div class="shortcut-row"><kbd>L</kbd><span>Toggle Crown Lens (borders, trade routes, Tinker confidences)</span></div>
+            <div class="shortcut-row"><kbd>O</kbd><span>Open / Toggle Live Code Observatory &amp; Playbook</span></div>
+            <div class="shortcut-row"><kbd>C</kbd><span>Open / Toggle Royal Council &amp; Grand Vizier Code Forge</span></div>
+            <div class="shortcut-row"><kbd>T</kbd><span>Open / Toggle Royal Technologies &amp; World Wonders</span></div>
+            <div class="shortcut-row"><kbd>?</kbd><span>Toggle this Quick Guide modal</span></div>
+            <div class="shortcut-row"><kbd>Esc</kbd><span>Close open modals, drawers, or hex selection</span></div>
+          </div>
         </div>
       </div>
 

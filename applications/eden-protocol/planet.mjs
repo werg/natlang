@@ -1737,7 +1737,123 @@ export function recordHistoryPoint(planet, totalCodeRevisions = null) {
   return point
 }
 
-export function createPlanet({ seed = 2026 } = {}) {
+export const ASCENSION_SCENARIOS = [
+  {
+    id: 'age_of_wonders',
+    title: 'Age of Wonders',
+    sigil: '☀',
+    subtitle: 'Raise 3 Syncretic or Solar Monuments across the archipelago.',
+    targetLabel: '3 Monuments Built',
+  },
+  {
+    id: 'first_contact_harmony',
+    title: 'First Contact Harmony',
+    sigil: '🕊',
+    subtitle: 'Unite all 4 tribes in active treaties/pacts with high shared language (6+ borrowed loanwords).',
+    targetLabel: '4/4 Allied Tribes + 6 Loanwords',
+  },
+  {
+    id: 'volcanic_winter',
+    title: 'Volcanic Winter Survival',
+    sigil: '🌋',
+    subtitle: 'Survive 40+ epochs through heightened volcanic storms with at least 3 thriving tribes (Pop ≥ 15).',
+    targetLabel: 'Epoch 40 + 3 Thriving Tribes',
+  },
+]
+
+export function evaluateAscensionScenario(planet) {
+  const scenarioId = planet.scenarioId || 'age_of_wonders'
+  const def = ASCENSION_SCENARIOS.find((s) => s.id === scenarioId) || ASCENSION_SCENARIOS[0]
+  const tribes = Object.values(planet.tribes || {})
+  const totalMonuments =
+    tribes.reduce((acc, t) => acc + (t.monumentsBuilt || 0), 0) +
+    (planet.syncreticPacts || []).filter((p) => p.wonderComplete).length
+  const totalPop = tribes.reduce((acc, t) => acc + (t.population || 0), 0)
+  const thrivingTribes = tribes.filter((t) => (t.population || 0) >= 15).length
+  const totalMyths = tribes.reduce((acc, t) => acc + (t.myths?.length || 0), 0)
+  const totalLoanwords = tribes.reduce(
+    (acc, t) => acc + (t.lexicon || []).filter((w) => w.borrowedFrom || w.origin === 'loanword').length,
+    0,
+  )
+  const totalWords = tribes.reduce((acc, t) => acc + (t.lexicon || []).length, 0)
+  const tribesWithTreaty = tribes.filter((t) =>
+    Object.values(t.relations || {}).some(
+      (r) => r.status === 'peace' || r.status === 'allied' || (Array.isArray(r.treaties) && r.treaties.length > 0),
+    ),
+  ).length
+
+  let objectives = []
+  if (def.id === 'age_of_wonders') {
+    objectives = [
+      { label: 'Monuments Raised', current: totalMonuments, target: 3, done: totalMonuments >= 3 },
+    ]
+  } else if (def.id === 'first_contact_harmony') {
+    const sharedMetric = Math.max(totalLoanwords, Math.floor(Math.max(0, totalWords - 12) / 3))
+    objectives = [
+      { label: 'Tribes in Active Treaties', current: tribesWithTreaty, target: 4, done: tribesWithTreaty >= 4 },
+      { label: 'Shared Language & Loanwords', current: sharedMetric, target: 6, done: sharedMetric >= 6 },
+    ]
+  } else {
+    objectives = [
+      { label: 'Epochs Survived', current: planet.epoch, target: 40, done: planet.epoch >= 40 },
+      { label: 'Thriving Tribes (Pop ≥ 15)', current: thrivingTribes, target: 3, done: thrivingTribes >= 3 },
+    ]
+  }
+
+  const allDone = objectives.every((o) => o.done)
+  const progressPct = Math.round(
+    (objectives.reduce((acc, o) => acc + Math.min(1, o.current / Math.max(1, o.target)), 0) /
+      Math.max(1, objectives.length)) *
+      100,
+  )
+
+  if (!planet.ascension) {
+    planet.ascension = { scenarioId: def.id, achieved: false, achievedEpoch: null, dismissed: false, summary: null }
+  }
+  planet.ascension.scenarioId = def.id
+
+  if (allDone && !planet.ascension.achieved) {
+    planet.ascension.achieved = true
+    planet.ascension.achievedEpoch = planet.epoch
+    const topTribe = [...tribes].sort((a, b) => (b.population + b.lore) - (a.population + a.lore))[0]
+    const featuredMyths = tribes
+      .flatMap((t) => (t.myths || []).slice(0, 2).map((m) => ({ tribe: t.name, color: t.color, title: m.title, myth: m.myth, epoch: m.epoch })))
+      .slice(0, 6)
+    planet.ascension.summary = {
+      scenarioTitle: def.title,
+      achievedEpoch: planet.epoch,
+      totalPopulation: totalPop,
+      totalMonuments,
+      totalMyths,
+      totalWords,
+      totalLoanwords,
+      tribesWithTreaty,
+      thrivingTribes,
+      topTribeName: topTribe?.name || 'Solari',
+      featuredMyths,
+    }
+    pushChronicle(planet, {
+      kind: 'ascension',
+      title: `✦ World Ascension: ${def.title}!`,
+      text: `At Epoch ${planet.epoch}, the archipelago achieved ${def.title} (${totalPop} souls, ${totalMonuments} monuments, ${totalMyths} myths).`,
+    })
+  }
+
+  return {
+    scenarioId: def.id,
+    title: def.title,
+    sigil: def.sigil,
+    subtitle: def.subtitle,
+    progressPct,
+    objectives,
+    achieved: Boolean(planet.ascension.achieved),
+    achievedEpoch: planet.ascension.achievedEpoch,
+    dismissed: Boolean(planet.ascension.dismissed),
+    summary: planet.ascension.summary,
+  }
+}
+
+export function createPlanet({ seed = 2026, scenarioId = 'age_of_wonders' } = {}) {
   const numericSeed = Number(seed) || 2026
   const rng = createRng(numericSeed)
 
@@ -1838,8 +1954,18 @@ export function createPlanet({ seed = 2026 } = {}) {
   const mTile = tiles[tileIndex(clamp(Math.round(islandCenters[0].x), 2, COLS - 3), clamp(Math.round(islandCenters[0].y - 1), 2, ROWS - 3))]
   if (mTile.elevation < 0.69) mTile.elevation = 0.72
 
+  const validScenarioId = ASCENSION_SCENARIOS.some((s) => s.id === scenarioId) ? scenarioId : 'age_of_wonders'
+
   const planet = {
     seed: numericSeed,
+    scenarioId: validScenarioId,
+    ascension: {
+      scenarioId: validScenarioId,
+      achieved: false,
+      achievedEpoch: null,
+      dismissed: false,
+      summary: null,
+    },
     epoch: 1,
     seasonIndex: 0,
     season: SEASONS[0],
@@ -2259,9 +2385,10 @@ export function stepBiosphere(planet) {
       if ((tile.loggingPressure || 0) > 0) tile.loggingPressure = Math.max(0, tile.loggingPressure - 0.35)
     }
 
-    // Volcanic eruption cycle
+    // Volcanic eruption cycle (heightened under Volcanic Winter Survival scenario)
     if (tile.biome === 'volcano') {
-      tile.volcanoHeat = clamp(tile.volcanoHeat + 5 + Math.floor(rng() * 5), 0, 100)
+      const scenarioHeatBoost = planet.scenarioId === 'volcanic_winter' ? 4 : 0
+      tile.volcanoHeat = clamp(tile.volcanoHeat + 5 + scenarioHeatBoost + Math.floor(rng() * 5), 0, 100)
       if (tile.volcanoHeat >= 100) {
         triggerVolcanoEruption(planet, tile)
       }
@@ -2588,6 +2715,7 @@ export function stepBiosphere(planet) {
   }
   planet.ecosystemHealth = computeEcosystemHealth(planet)
   recordHistoryPoint(planet)
+  evaluateAscensionScenario(planet)
 }
 
 export function triggerVolcanoEruption(planet, volcanoTile) {

@@ -2220,3 +2220,87 @@ kbd {
     max-height: 760px;
   }
 }
+
+/* Case Deduction Playbook & Contradiction Slam FX */
+.knowledge-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 185px;
+  overflow-y: auto;
+}
+
+.kb-entry {
+  border: 1px solid rgba(217, 180, 108, 0.22);
+  border-left: 3px solid #5ec8d8;
+  background: rgba(14, 18, 22, 0.72);
+  padding: 6px 8px;
+  font-size: 11px;
+}
+
+.kb-entry.redacted {
+  border-left-color: #c93b3b;
+  background: rgba(34, 12, 14, 0.62);
+}
+
+.kb-entry.pitfall {
+  border-left-color: #f59e0b;
+  background: rgba(34, 24, 10, 0.62);
+}
+
+.kb-entry-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+
+.kb-pill {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: rgba(94, 200, 216, 0.16);
+  color: #9bf0fc;
+}
+
+.kb-pill.redacted {
+  background: rgba(201, 59, 59, 0.22);
+  color: #ffb0b0;
+}
+
+.kb-pill.pitfall {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde6a6;
+}
+
+.kb-author {
+  font-weight: 700;
+  color: #efe2c8;
+  font-size: 10.5px;
+}
+
+.kb-rule {
+  color: #f5e9d2;
+  line-height: 1.35;
+}
+
+.kb-evidence {
+  color: #a99b86;
+  font-size: 10px;
+  margin-top: 2px;
+}
+
+@keyframes contraSlamShake {
+  0%, 100% { transform: translate(0, 0); }
+  20% { transform: translate(-4px, 2px); }
+  40% { transform: translate(4px, -2px); }
+  60% { transform: translate(-3px, -1px); }
+  80% { transform: translate(3px, 1px); }
+}
+
+body.contra-slam .canvas-shell {
+  animation: contraSlamShake 0.42s ease-out;
+  box-shadow: 0 0 28px rgba(224, 67, 67, 0.55), inset 0 0 20px rgba(224, 67, 67, 0.35);
+}

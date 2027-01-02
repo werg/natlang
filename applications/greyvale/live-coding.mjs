@@ -2,7 +2,12 @@
 // Wires `createCodebaseStore` and `createLiveCodingLoop` (../routines/harness.mjs) so key
 // valley residents continuously synthesize, compile, yard-rehearse, and hot-swap their own
 // epistemic & social-contract TypeScript routines in response to live environment I/O.
-import { createCodebaseStore, createLiveCodingLoop, createTelemetryBus } from '../routines/harness.mjs'
+import {
+  createCodebaseStore,
+  createKnowledgeLedger,
+  createLiveCodingLoop,
+  createTelemetryBus,
+} from '../routines/harness.mjs'
 import { residents } from './actors.mjs'
 import { compile, manual, loopManual } from './charter.mjs'
 import { rehearse, atlas, log } from './world.mjs'
@@ -90,10 +95,25 @@ export function createGreyvaleCodingFleet({
   quiet = false,
 } = {}) {
   const bus = createTelemetryBus(60)
+  const knowledgeLedger = createKnowledgeLedger({ maxEntries: 32 })
+  const seedPlaybook = () => {
+    knowledgeLedger.record({
+      key: 'valley:seed:corroboration',
+      category: 'epistemic',
+      rule: 'Cross-corroborate single-source valley rumors against witness credibility and firsthand records before revising allegiance.',
+      evidence: 'Greykeep Standing Epistemic Canon',
+      scoreDelta: 2,
+      author: 'Mira',
+      outcome: 'verified',
+      tags: ['epistemic', 'corroboration'],
+    })
+  }
+  seedPlaybook()
   const stores = new Map()
   const loops = new Map()
   const watermarks = new Map()
   const streamEvents = []
+  const streamSubscribers = new Set()
   let eventSeq = 0
   let inFlightCount = 0
 
@@ -106,7 +126,19 @@ export function createGreyvaleCodingFleet({
     const item = { id: 'code-' + ++eventSeq, at: Date.now(), ...entry }
     streamEvents.unshift(item)
     if (streamEvents.length > 40) streamEvents.length = 40
+    for (const fn of streamSubscribers) {
+      try {
+        fn(item)
+      } catch {
+        // ignore closed subscriber
+      }
+    }
     return item
+  }
+
+  function subscribeStream(fn) {
+    streamSubscribers.add(fn)
+    return () => streamSubscribers.delete(fn)
   }
 
   function ensureAgent(id) {
@@ -124,12 +156,13 @@ export function createGreyvaleCodingFleet({
 
     const guideText = loopManual + '\n' + manual
 
-    const synthesize = async ({ reason, currentCode, context }) => {
+    const synthesize = async ({ reason, currentCode, context, knowledgeDigest }) => {
       const s = getState()
       const personObj = findResident(id)
       if (!personObj) throw Error('Resident no longer present: ' + id)
       const snap = epistemicSnapshot(s, personObj)
-      const instruction = context?.instruction || buildTriggerInstruction(personObj, reason, context, snap)
+      const baseInstruction = context?.instruction || buildTriggerInstruction(personObj, reason, context, snap)
+      const instruction = knowledgeDigest ? `${baseInstruction}\n\n${knowledgeDigest}` : baseInstruction
       const person = {
         id: personObj.id,
         name: personObj.name,
@@ -302,6 +335,7 @@ export function createGreyvaleCodingFleet({
       onReject,
       cooldownMs,
       telemetryBus: bus,
+      knowledgeLedger,
     })
     loops.set(id, loop)
     return { resident: a, store, loop }
@@ -313,6 +347,8 @@ export function createGreyvaleCodingFleet({
     watermarks.clear()
     streamEvents.length = 0
     bus.clear()
+    knowledgeLedger.clear()
+    seedPlaybook()
     inFlightCount = 0
   }
 
@@ -321,7 +357,71 @@ export function createGreyvaleCodingFleet({
     const entry = ensureAgent(id)
     if (!entry) return
     if (entry.store.code().trim() !== String(code ?? '').trim()) {
-      entry.store.commit(code, { author: 'commander', note })
+      const rev = entry.store.commit(code, { author: 'commander', note })
+      knowledgeLedger.record({
+        key: `valley:commit:${id}:v${rev.version}`,
+        category: 'epistemic',
+        rule: note,
+        evidence: `${entry.resident.name} v${rev.version}`,
+        scoreDelta: 2,
+        author: entry.resident.name,
+        outcome: 'verified',
+        tags: ['charter', id],
+      })
+    }
+  }
+
+  /** 1-click Code Rollback for a resident's TypeScript routine via createCodebaseStore. */
+  async function rollbackResident(id, targetVersion = undefined) {
+    const entry = ensureAgent(id)
+    if (!entry) throw Error('Unknown resident: ' + id)
+    const rolled = entry.store.rollback(targetVersion)
+    if (!rolled) return null
+    const s = getState()
+    const life = getLife()
+    const personObj = entry.resident
+    const before = personObj.routine ?? ''
+    const diff = rolled.diff?.length ? rolled.diff : []
+    life?.release?.(personObj)
+    personObj.routine = rolled.code
+    personObj.version = rolled.version
+    delete personObj.fault
+    const history = mindRevisions?.get(id) ?? []
+    history.unshift({
+      version: rolled.version,
+      at: Date.now(),
+      author: 'rollback',
+      note: `Rolled back to v${rolled.version} (${rolled.note || 'previous routine'})`,
+      diff,
+    })
+    if (history.length > 12) history.length = 12
+    mindRevisions?.set(id, history)
+    log(s, `${personObj.name} rolled back routine to v${rolled.version}.`)
+    pushStreamEvent({
+      type: 'rollback',
+      stage: 'swapped',
+      agentId: id,
+      name: personObj.name,
+      rank: personObj.rank,
+      side: personObj.side,
+      atSite: personObj.at,
+      siteName: atlas[personObj.at]?.[0] ?? personObj.at,
+      hour: s.t,
+      version: rolled.version,
+      reason: 'code-rollback',
+      note: `Rolled back to v${rolled.version}`,
+      diff,
+    })
+    await life?.sync?.()
+    onCommitted?.()
+    return {
+      ok: true,
+      id: personObj.id,
+      name: personObj.name,
+      version: rolled.version,
+      previousRoutine: before,
+      routine: rolled.code,
+      note: rolled.note,
     }
   }
 
@@ -528,6 +628,7 @@ export function createGreyvaleCodingFleet({
       totalRejects,
       agents,
       codeLineage,
+      knowledge: knowledgeLedger.snapshot(16),
       pendingTribunalCases: pendingTribunalCases(s),
       events: streamEvents.slice(0, limit),
       telemetry: bus.recent(16),
@@ -536,10 +637,14 @@ export function createGreyvaleCodingFleet({
 
   return {
     LIVE_CODER_IDS,
+    knowledgeLedger,
+    knowledgeSnapshot: (limit = 16) => knowledgeLedger.snapshot(limit),
     ensureAgent,
     observeAndTrigger,
     triggerResident,
     recordExternalCommit,
+    rollbackResident,
+    subscribeStream,
     statusFor,
     streamSnapshot,
     reset,

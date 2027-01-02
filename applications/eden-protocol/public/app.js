@@ -61,6 +61,20 @@ const tribeSummaryEl = document.getElementById('tribe-summary')
 const codeMetaEl = document.getElementById('code-meta')
 const rehearsalBadgesEl = document.getElementById('rehearsal-badges')
 const codeEditor = document.getElementById('code-editor')
+const codeHighlightEl = document.getElementById('code-highlight')
+const scenarioSelect = document.getElementById('scenario-select')
+const ascensionPill = document.getElementById('ascension-pill')
+const btnShowcase = document.getElementById('btn-showcase')
+const knowledgePlaybookListEl = document.getElementById('knowledge-playbook-list')
+const knowledgePlaybookMetaEl = document.getElementById('knowledge-playbook-meta')
+const ascensionModalEl = document.getElementById('ascension-modal')
+const ascensionSigilEl = document.getElementById('ascension-sigil')
+const ascensionTitleEl = document.getElementById('ascension-title')
+const ascensionSubtitleEl = document.getElementById('ascension-subtitle')
+const ascensionStatsEl = document.getElementById('ascension-stats')
+const ascensionMythsEl = document.getElementById('ascension-myths')
+const btnKeepSandboxing = document.getElementById('btn-keep-sandboxing')
+const btnAscensionNew = document.getElementById('btn-ascension-new')
 const btnApplyCode = document.getElementById('btn-apply-code')
 const btnRollback = document.getElementById('btn-rollback')
 const codeStatusEl = document.getElementById('code-status')
@@ -81,20 +95,25 @@ const latestInstinctEl = document.getElementById('latest-instinct')
 const telemetryListEl = document.getElementById('telemetry-list')
 
 let toastTimer = null
-function showToast(msg, ms = 3200) {
+function showToast(msg, ms = 3200, isError = false) {
   toastEl.textContent = msg
-  toastEl.classList.remove('hidden')
+  toastEl.classList.remove('hidden', 'toast-error')
+  if (isError) toastEl.classList.add('toast-error')
   clearTimeout(toastTimer)
   toastTimer = setTimeout(() => toastEl.classList.add('hidden'), ms)
 }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...opts,
-  })
-  const data = await res.json().catch(() => ({}))
-  return { ok: res.ok, status: res.status, data }
+  try {
+    const res = await fetch(path, {
+      headers: { 'Content-Type': 'application/json' },
+      ...opts,
+    })
+    const data = await res.json().catch(() => ({}))
+    return { ok: res.ok, status: res.status, data }
+  } catch (err) {
+    return { ok: false, status: 0, data: { error: err?.message || 'Network error' } }
+  }
 }
 
 function escapeHtml(str) {
@@ -103,6 +122,48 @@ function escapeHtml(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+}
+
+// Zero-dependency TypeScript Syntax Highlighter for Tribe Code Inspector & Diff Viewer
+const TS_TOKEN_RE =
+  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(`(?:\\.|[^`\\])*`|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\bctx\.(?:field|genetics|language|law|terraform|forage|farm|buildSettlement|craftBoat|explore|tradeWith|raid|buildMonument|invent|decide)[A-Za-z0-9_.]*\b|\bctx\.[A-Za-z0-9_]+\b)|\b(const|let|var|if|else|for|of|in|while|do|return|async|await|function|try|catch|finally|throw|new|typeof|instanceof|true|false|null|undefined|switch|case|break|continue|default|export|import|from|interface|type|as)\b|\b(Promise|Record|Array|Map|Set|string|number|boolean|void|TribeAction|BiomeId)\b|\b(\d+(?:\.\d+)?)\b/g
+
+function highlightTs(code) {
+  const src = String(code ?? '')
+  let out = ''
+  let lastIndex = 0
+  TS_TOKEN_RE.lastIndex = 0
+  let m
+  while ((m = TS_TOKEN_RE.exec(src)) !== null) {
+    if (m.index > lastIndex) out += escapeHtml(src.slice(lastIndex, m.index))
+    const raw = escapeHtml(m[0])
+    if (m[1]) out += `<span class="tok-com">${raw}</span>`
+    else if (m[2]) out += `<span class="tok-str">${raw}</span>`
+    else if (m[3]) {
+      const cls = m[3].startsWith('ctx.field.')
+        ? 'tok-ctx-field'
+        : m[3].startsWith('ctx.genetics.') || m[3].startsWith('ctx.language.')
+          ? 'tok-ctx-bio'
+          : m[3].startsWith('ctx.law.') || m[3].startsWith('ctx.terraform')
+            ? 'tok-ctx-law'
+            : 'tok-ctx-api'
+      out += `<span class="${cls}">${raw}</span>`
+    } else if (m[4]) out += `<span class="tok-kw">${raw}</span>`
+    else if (m[5]) out += `<span class="tok-type">${raw}</span>`
+    else if (m[6]) out += `<span class="tok-num">${raw}</span>`
+    else out += raw
+    lastIndex = TS_TOKEN_RE.lastIndex
+  }
+  if (lastIndex < src.length) out += escapeHtml(src.slice(lastIndex))
+  return out
+}
+
+function syncCodeHighlight() {
+  if (!codeEditor || !codeHighlightEl) return
+  const val = codeEditor.value || ''
+  codeHighlightEl.innerHTML = highlightTs(val) + (val.endsWith('\n') ? ' ' : '')
+  codeHighlightEl.scrollTop = codeEditor.scrollTop
+  codeHighlightEl.scrollLeft = codeEditor.scrollLeft
 }
 
 const renderer = new PlanetRenderer(canvas, {
@@ -173,15 +234,19 @@ const renderer = new PlanetRenderer(canvas, {
     renderer.addRipple(state.activeTool, cell.x, cell.y, colorMap[state.activeTool] || '#f5c249')
     audio.playMiracle(state.activeTool)
 
-    const { ok, data } = await api('/api/miracle', {
-      method: 'POST',
-      body: JSON.stringify({ type: state.activeTool, x: cell.x, y: cell.y }),
-    })
-    if (ok && data.state) {
-      applyWorldState(data.state)
-      showToast(data.summary || `Cast ${state.activeTool} miracle!`)
-    } else {
-      showToast(data.error || 'Could not cast miracle there.')
+    try {
+      const { ok, data } = await api('/api/miracle', {
+        method: 'POST',
+        body: JSON.stringify({ type: state.activeTool, x: cell.x, y: cell.y }),
+      })
+      if (ok && data.state) {
+        applyWorldState(data.state)
+        showToast(data.summary || `Cast ${state.activeTool} miracle!`)
+      } else {
+        showToast(data.error || 'Could not cast miracle there.', 3800, true)
+      }
+    } catch (err) {
+      showToast(`Miracle failed: ${err.message}`, 4000, true)
     }
   },
 })
@@ -214,9 +279,52 @@ function applyWorldState(world) {
   })
 
   renderWorldCycleBanner(world)
+  renderAscensionHud(world)
   renderCodingTicker(world)
   renderBiosphereSparkline(world)
   renderInspector()
+}
+
+function renderAscensionHud(world) {
+  const asc = world?.ascension
+  if (!asc) return
+  if (scenarioSelect && scenarioSelect.value !== asc.scenarioId) {
+    scenarioSelect.value = asc.scenarioId
+  }
+  if (ascensionPill) {
+    const objSummary = (asc.objectives || []).map((o) => `${o.label}: ${o.current}/${o.target}`).join(' · ')
+    ascensionPill.textContent = asc.achieved ? `${asc.sigil} ASCENDED (Ep ${asc.achievedEpoch})` : `${asc.sigil} ${asc.progressPct}%`
+    ascensionPill.title = `${asc.title}: ${asc.subtitle} (${objSummary})`
+    ascensionPill.classList.toggle('achieved', Boolean(asc.achieved))
+  }
+  if (ascensionModalEl) {
+    if (asc.achieved && !asc.dismissed) {
+      const sum = asc.summary || {}
+      ascensionSigilEl.textContent = asc.sigil || '☀'
+      ascensionTitleEl.textContent = `${asc.title} — World Ascension!`
+      ascensionSubtitleEl.textContent = `Achieved at Epoch ${sum.achievedEpoch || world.epoch}: ${asc.subtitle}`
+      ascensionStatsEl.innerHTML = `
+        <div class="asc-stat"><span>Total Souls</span><strong>${sum.totalPopulation ?? 0}</strong></div>
+        <div class="asc-stat"><span>Monuments</span><strong>${sum.totalMonuments ?? 0}</strong></div>
+        <div class="asc-stat"><span>Myths Formed</span><strong>${sum.totalMyths ?? 0}</strong></div>
+        <div class="asc-stat"><span>Shared Words</span><strong>${sum.totalWords ?? 0} (${sum.totalLoanwords ?? 0} borrowed)</strong></div>
+      `
+      const myths = sum.featuredMyths || []
+      ascensionMythsEl.innerHTML = myths.length
+        ? myths
+            .map(
+              (m) => `<div class="info-card">
+                <h4 style="color:${m.color || '#fef08a'}">${escapeHtml(m.tribe)} · ${escapeHtml(m.title)}</h4>
+                <p>${escapeHtml(m.myth)}</p>
+              </div>`,
+            )
+            .join('')
+        : '<div class="info-card">The tribes recorded their triumph in the stars above the archipelago.</div>'
+      ascensionModalEl.classList.remove('hidden')
+    } else {
+      ascensionModalEl.classList.add('hidden')
+    }
+  }
 }
 
 function renderWorldCycleBanner(world) {
@@ -531,9 +639,10 @@ function renderInspector() {
   if (!state.editorDirty && state.lastRenderedVersion !== versionKey) {
     codeEditor.value = tribe.code || ''
     state.lastRenderedVersion = versionKey
+    syncCodeHighlight()
   }
 
-  // Diff viewer
+  // Syntax-highlighted Diff viewer
   const diff = tribe.diff || []
   if (diff.length) {
     const changed = diff.filter((d) => d.kind !== 'same')
@@ -542,7 +651,7 @@ function renderInspector() {
       ? display
           .map((d) => {
             const prefix = d.kind === 'add' ? '+ ' : d.kind === 'del' ? '- ' : '  '
-            return `<span class="diff-${d.kind}">${escapeHtml(prefix + d.line)}</span>`
+            return `<span class="diff-${d.kind}"><span class="diff-prefix">${prefix}</span>${highlightTs(d.line)}</span>`
           })
           .join('')
       : '<span class="diff-same">Initial seed doctrine (whisper an inspiration or evolve to see live +/- diffs).</span>'
@@ -713,7 +822,8 @@ function renderInspector() {
     )
     .join('')
 
-  // 5. Autonomous Code-Writing Loops, Stream & Tinker Mind
+  // 5. Archipelago Myth & Survival Playbook (Shared Knowledge Ledger) + Autonomous Loops
+  renderKnowledgePlaybook(world)
   const loops = world.codingLoops || {}
   codingLoopsGridEl.innerHTML = TRIBE_ORDER.map((id) => {
     const t = world.tribes[id]
@@ -777,18 +887,53 @@ function renderInspector() {
     .join('')
 }
 
+function renderKnowledgePlaybook(world) {
+  if (!knowledgePlaybookListEl || !knowledgePlaybookMetaEl) return
+  const kb = world?.knowledge
+  if (!kb || !kb.entries?.length) {
+    knowledgePlaybookMetaEl.textContent = '(0 lessons)'
+    knowledgePlaybookListEl.innerHTML =
+      '<div class="info-card">Verified tribal myths, survival breakthroughs &amp; live code lessons accumulate here across epochs.</div>'
+    return
+  }
+  knowledgePlaybookMetaEl.textContent = `(${kb.verifiedCount || 0} verified · ${kb.count} total)`
+  knowledgePlaybookListEl.innerHTML = kb.entries
+    .slice(0, 10)
+    .map((e) => {
+      const t = world?.tribes?.[e.author]
+      const col = e.outcome === 'rejected' ? '#fb923c' : t?.color || '#2dd4bf'
+      const who = t?.name || e.author || 'Archipelago'
+      return `<div class="info-card" style="border-left:3px solid ${col}">
+        <h4><span style="color:${col}">●</span> ${escapeHtml(who)} · [${escapeHtml(e.category || 'myth')}] ×${e.observations || 1}</h4>
+        <p>${escapeHtml(e.rule)}</p>
+        ${e.evidence ? `<div class="meta">${escapeHtml(e.evidence)}</div>` : ''}
+      </div>`
+    })
+    .join('')
+}
+
+function setSubtab(name) {
+  state.subtab = name
+  document.querySelectorAll('.sub-tab').forEach((t) => t.classList.toggle('active', t.dataset.subtab === name))
+  document.querySelectorAll('.subtab-pane').forEach((p) => p.classList.toggle('active', p.id === `subtab-${name}`))
+}
+
 async function rollbackTribe(version) {
-  const { ok, data } = await api(`/api/tribe/${state.selectedTribe}/rollback`, {
-    method: 'POST',
-    body: JSON.stringify(version !== undefined ? { version } : {}),
-  })
-  if (ok && data.state) {
-    state.editorDirty = false
-    state.lastRenderedVersion = null
-    applyWorldState(data.state)
-    showToast(`Rolled back ${state.selectedTribe} to v${data.revision?.version}.`)
-  } else {
-    showToast(data.error || 'Rollback unavailable.')
+  try {
+    const { ok, data } = await api(`/api/tribe/${state.selectedTribe}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify(version !== undefined ? { version } : {}),
+    })
+    if (ok && data.state) {
+      state.editorDirty = false
+      state.lastRenderedVersion = null
+      applyWorldState(data.state)
+      showToast(`Rolled back ${state.selectedTribe} to v${data.revision?.version}.`)
+    } else {
+      showToast(data.error || 'Rollback unavailable.', 3600, true)
+    }
+  } catch (err) {
+    showToast(`Rollback failed: ${err.message}`, 4000, true)
   }
 }
 
@@ -819,8 +964,10 @@ async function submitWhisper() {
       whisperInput.value = ''
       showToast(`✦ ${tribeId} evolved to v${data.evolution?.revision?.version} — ${data.evolution?.revision?.note || 'Verified!'}`)
     } else {
-      showToast(`Whisper draft needed repair: ${(data.evolution?.problems || [data.error])[0] || 'Check Code tab'}`)
+      showToast(`Whisper draft needed repair: ${(data.evolution?.problems || [data.error])[0] || 'Check Code tab'}`, 4200, true)
     }
+  } catch (err) {
+    showToast(`Whisper error: ${err.message}`, 4200, true)
   } finally {
     state.busyWhisper = false
     btnWhisper.textContent = 'Whisper'
@@ -828,10 +975,91 @@ async function submitWhisper() {
   }
 }
 
-// Wire controls
+// Default Audio ON + auto-unlock on first user gesture
+btnAudio.textContent = audio.enabled ? 'Audio: On' : 'Audio: Off'
+btnAudio.classList.toggle('btn-accent', audio.enabled)
+const unlockAudioOnce = () => {
+  audio.unlockOnGesture()
+  window.removeEventListener('pointerdown', unlockAudioOnce)
+  window.removeEventListener('keydown', unlockAudioOnce)
+}
+window.addEventListener('pointerdown', unlockAudioOnce, { passive: true })
+window.addEventListener('keydown', unlockAudioOnce, { passive: true })
+
+// 1-Click Live Genesis Showcase CTA
+btnShowcase?.addEventListener('click', async () => {
+  btnShowcase.disabled = true
+  const prev = btnShowcase.textContent
+  btnShowcase.textContent = '✦ Awakening Archipelago…'
+  try {
+    audio.unlockOnGesture()
+    audio.playMiracle('monolith')
+    const { ok, data } = await api('/api/showcase', { method: 'POST', body: '{}' })
+    if (ok && data.state) {
+      state.selectedTribe = 'tideborn'
+      state.editorDirty = false
+      state.lastRenderedVersion = null
+      whisperTribe.value = 'tideborn'
+      renderer.setSelectedTribe('tideborn')
+      applyWorldState(data.state)
+      document.body.classList.remove('inspector-closed')
+      renderer.refreshLayout()
+      setSubtab('code')
+      showToast('✦ Live Genesis Showcase! Monolith dropped, Monsoon summoned & Tideborn inspired — inspect their live diff & myth log!')
+    } else {
+      showToast(data.error || 'Showcase failed.', 4000, true)
+    }
+  } catch (err) {
+    showToast(`Genesis Showcase error: ${err.message}`, 4000, true)
+  } finally {
+    btnShowcase.disabled = false
+    btnShowcase.textContent = prev
+  }
+})
+
+// Ascension Scenario Selector & Celebratory Summary Modal controls
+scenarioSelect?.addEventListener('change', async () => {
+  try {
+    const { ok, data } = await api('/api/scenario', {
+      method: 'POST',
+      body: JSON.stringify({ scenarioId: scenarioSelect.value, reset: false }),
+    })
+    if (ok && data.state) {
+      applyWorldState(data.state)
+      showToast(`Ascension Goal set: ${data.ascension?.title} — ${data.ascension?.subtitle}`)
+    } else {
+      showToast(data.error || 'Could not switch scenario.', 3600, true)
+    }
+  } catch (err) {
+    showToast(`Scenario change error: ${err.message}`, 4000, true)
+  }
+})
+
+btnKeepSandboxing?.addEventListener('click', async () => {
+  try {
+    const { ok, data } = await api('/api/ascension/dismiss', { method: 'POST', body: '{}' })
+    if (ok && data.state) applyWorldState(data.state)
+    ascensionModalEl?.classList.add('hidden')
+    showToast('Continuing in open Archipelago Sandbox mode!')
+  } catch (err) {
+    showToast(`Error: ${err.message}`, 3600, true)
+  }
+})
+
+btnAscensionNew?.addEventListener('click', () => {
+  ascensionModalEl?.classList.add('hidden')
+  btnNew.click()
+})
+
+// Wire controls (all api() calls wrapped in try/catch with error toasts)
 btnPause.addEventListener('click', async () => {
-  const { ok, data } = await api('/api/pause', { method: 'POST', body: JSON.stringify({}) })
-  if (ok && data.state) applyWorldState(data.state)
+  try {
+    const { ok, data } = await api('/api/pause', { method: 'POST', body: JSON.stringify({}) })
+    if (ok && data.state) applyWorldState(data.state)
+    else if (!ok) showToast(data.error || 'Pause failed.', 3600, true)
+  } catch (err) {
+    showToast(`Pause error: ${err.message}`, 3600, true)
+  }
 })
 
 btnStep.addEventListener('click', async () => {
@@ -839,6 +1067,9 @@ btnStep.addEventListener('click', async () => {
   try {
     const { ok, data } = await api('/api/step', { method: 'POST', body: '{}' })
     if (ok && data.state) applyWorldState(data.state)
+    else if (!ok) showToast(data.error || 'Epoch step busy.', 3200, true)
+  } catch (err) {
+    showToast(`Step error: ${err.message}`, 3600, true)
   } finally {
     btnStep.disabled = false
   }
@@ -846,11 +1077,16 @@ btnStep.addEventListener('click', async () => {
 
 document.querySelectorAll('.speed-btn').forEach((btn) => {
   btn.addEventListener('click', async () => {
-    const { ok, data } = await api('/api/speed', {
-      method: 'POST',
-      body: JSON.stringify({ speed: Number(btn.dataset.speed) }),
-    })
-    if (ok && data.state) applyWorldState(data.state)
+    try {
+      const { ok, data } = await api('/api/speed', {
+        method: 'POST',
+        body: JSON.stringify({ speed: Number(btn.dataset.speed) }),
+      })
+      if (ok && data.state) applyWorldState(data.state)
+      else if (!ok) showToast(data.error || 'Speed change failed.', 3200, true)
+    } catch (err) {
+      showToast(`Speed error: ${err.message}`, 3200, true)
+    }
   })
 })
 
@@ -885,21 +1121,32 @@ btnCloseInspector.addEventListener('click', () => {
 })
 
 btnNew.addEventListener('click', async () => {
-  const { ok, data } = await api('/api/new', { method: 'POST', body: '{}' })
-  if (ok && data.state) {
-    state.editorDirty = false
-    state.lastRenderedVersion = null
-    applyWorldState(data.state)
-    showToast(`Generated new archipelago planet (seed ${data.seed}).`)
+  try {
+    const { ok, data } = await api('/api/new', {
+      method: 'POST',
+      body: JSON.stringify({ scenarioId: scenarioSelect?.value || 'age_of_wonders' }),
+    })
+    if (ok && data.state) {
+      state.editorDirty = false
+      state.lastRenderedVersion = null
+      applyWorldState(data.state)
+      showToast(`Generated new archipelago planet (seed ${data.seed}).`)
+    } else {
+      showToast(data.error || 'Could not generate planet.', 3600, true)
+    }
+  } catch (err) {
+    showToast(`Planet generation error: ${err.message}`, 4000, true)
   }
 })
 
+function selectGodTool(toolName) {
+  state.activeTool = toolName
+  renderer.setActiveTool(toolName)
+  document.querySelectorAll('.tool-btn').forEach((b) => b.classList.toggle('active', b.dataset.tool === toolName))
+}
+
 document.querySelectorAll('.tool-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    state.activeTool = btn.dataset.tool
-    renderer.setActiveTool(state.activeTool)
-    document.querySelectorAll('.tool-btn').forEach((b) => b.classList.toggle('active', b === btn))
-  })
+  btn.addEventListener('click', () => selectGodTool(btn.dataset.tool))
 })
 
 document.querySelectorAll('.preset-chip').forEach((chip) => {
@@ -916,73 +1163,158 @@ whisperInput.addEventListener('keydown', (e) => {
 whisperTribe.addEventListener('change', () => selectTribe(whisperTribe.value))
 
 document.querySelectorAll('.sub-tab').forEach((tab) => {
-  tab.addEventListener('click', () => {
-    state.subtab = tab.dataset.subtab
-    document.querySelectorAll('.sub-tab').forEach((t) => t.classList.toggle('active', t === tab))
-    document.querySelectorAll('.subtab-pane').forEach((p) => p.classList.toggle('active', p.id === `subtab-${state.subtab}`))
-  })
+  tab.addEventListener('click', () => setSubtab(tab.dataset.subtab))
 })
 
 codeEditor.addEventListener('input', () => {
   state.editorDirty = true
   codeStatusEl.textContent = 'Unsaved edits'
+  syncCodeHighlight()
+})
+codeEditor.addEventListener('scroll', () => {
+  if (codeHighlightEl) {
+    codeHighlightEl.scrollTop = codeEditor.scrollTop
+    codeHighlightEl.scrollLeft = codeEditor.scrollLeft
+  }
 })
 
 btnApplyCode.addEventListener('click', async () => {
   codeStatusEl.textContent = 'Rehearsing...'
-  const { ok, data } = await api(`/api/tribe/${state.selectedTribe}/code`, {
-    method: 'POST',
-    body: JSON.stringify({ code: codeEditor.value, note: 'Gardener custom code edit' }),
-  })
-  if (data.state) {
-    state.editorDirty = !ok
-    state.lastRenderedVersion = null
-    applyWorldState(data.state)
-  }
-  if (ok) {
-    codeStatusEl.textContent = `Committed v${data.revision?.version}`
-    showToast(`Verified & committed ${state.selectedTribe} codebase v${data.revision?.version}!`)
-  } else {
-    codeStatusEl.textContent = (data.problems || [data.error])[0] || 'Failed verification'
-    showToast(`Rejected: ${codeStatusEl.textContent}`)
+  try {
+    const { ok, data } = await api(`/api/tribe/${state.selectedTribe}/code`, {
+      method: 'POST',
+      body: JSON.stringify({ code: codeEditor.value, note: 'Gardener custom code edit' }),
+    })
+    if (data.state) {
+      state.editorDirty = !ok
+      state.lastRenderedVersion = null
+      applyWorldState(data.state)
+    }
+    if (ok) {
+      codeStatusEl.textContent = `Committed v${data.revision?.version}`
+      showToast(`Verified & committed ${state.selectedTribe} codebase v${data.revision?.version}!`)
+    } else {
+      codeStatusEl.textContent = (data.problems || [data.error])[0] || 'Failed verification'
+      showToast(`Rejected: ${codeStatusEl.textContent}`, 4200, true)
+    }
+  } catch (err) {
+    codeStatusEl.textContent = err.message
+    showToast(`Deploy failed: ${err.message}`, 4200, true)
   }
 })
 
 btnRollback.addEventListener('click', () => rollbackTribe())
 
+// Global Keyboard Shortcuts (Space pause, 1-5 god tools, L lens, T tribes drawer, Esc close)
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    if (ascensionModalEl && !ascensionModalEl.classList.contains('hidden')) {
+      btnKeepSandboxing?.click()
+      ev.preventDefault()
+      return
+    }
+    if (!document.body.classList.contains('inspector-closed')) {
+      document.body.classList.add('inspector-closed')
+      renderer.refreshLayout()
+      ev.preventDefault()
+      return
+    }
+    if (state.activeTool !== 'inspect') {
+      selectGodTool('inspect')
+      ev.preventDefault()
+    }
+    return
+  }
+
+  const tag = (document.activeElement?.tagName || '').toUpperCase()
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return
+
+  if (ev.code === 'Space' || ev.key === ' ') {
+    ev.preventDefault()
+    btnPause.click()
+  } else if (['1', '2', '3', '4', '5'].includes(ev.key)) {
+    const tools = ['inspect', 'sculpt', 'rain', 'lightning', 'monolith']
+    selectGodTool(tools[Number(ev.key) - 1])
+    ev.preventDefault()
+  } else if (ev.key === 'l' || ev.key === 'L') {
+    ev.preventDefault()
+    btnLens.click()
+  } else if (ev.key === 't' || ev.key === 'T') {
+    ev.preventDefault()
+    btnDrawer.click()
+  }
+})
+
 async function pollHealth() {
-  const { ok, data } = await api('/api/health')
-  if (!ok) return
-  if (data.modelDisabled) {
-    tinkerPill.className = 'pill tinker-pill offline'
-    tinkerLabel.textContent = 'Model: Offline Fallback'
-  } else if (data.tinker?.ok) {
-    tinkerPill.className = 'pill tinker-pill live'
-    const lat = data.tinker.fast?.latencyMs ? ` · ${data.tinker.fast.latencyMs}ms` : ''
-    tinkerLabel.textContent = `Tinker API (${data.tinker.mode})${lat}`
-  } else {
-    tinkerPill.className = 'pill tinker-pill offline'
-    tinkerLabel.textContent = 'Tinker API: Fallback'
+  try {
+    const { ok, data } = await api('/api/health')
+    if (!ok) return
+    if (data.modelDisabled) {
+      tinkerPill.className = 'pill tinker-pill offline'
+      tinkerLabel.textContent = 'Model: Offline Fallback'
+    } else if (data.tinker?.ok) {
+      tinkerPill.className = 'pill tinker-pill live'
+      const lat = data.tinker.fast?.latencyMs ? ` · ${data.tinker.fast.latencyMs}ms` : ''
+      tinkerLabel.textContent = `Tinker API (${data.tinker.mode})${lat}`
+    } else {
+      tinkerPill.className = 'pill tinker-pill offline'
+      tinkerLabel.textContent = 'Tinker API: Fallback'
+    }
+  } catch {
+    // ignore transient health check failure
   }
 }
 
 async function pollState() {
-  const { ok, data } = await api('/api/state')
-  if (ok && data?.tiles) applyWorldState(data)
+  try {
+    const { ok, data } = await api('/api/state')
+    if (ok && data?.tiles) applyWorldState(data)
+  } catch {
+    // ignore transient poll failure
+  }
 }
 
-async function pollCodingStream() {
-  const { ok, data } = await api('/api/coding-stream')
-  if (ok && data?.loops && state.world) {
-    state.world.codingLoops = data.loops
-    state.world.codingStream = data.stream || []
-    renderCodingTicker(state.world)
+// SSE Live Autonomous Coding & Playbook Stream
+let codingEventSource = null
+function connectCodingStreamSse() {
+  if (typeof EventSource === 'undefined') return
+  try {
+    codingEventSource?.close()
+    codingEventSource = new EventSource('/api/coding-stream?sse=1')
+    codingEventSource.addEventListener('snapshot', (ev) => {
+      try {
+        const data = JSON.parse(ev.data)
+        if (!state.world) return
+        if (data.loops) state.world.codingLoops = data.loops
+        if (data.stream) state.world.codingStream = data.stream
+        if (data.knowledge) state.world.knowledge = data.knowledge
+        renderCodingTicker(state.world)
+        renderKnowledgePlaybook(state.world)
+      } catch {
+        // ignore parse error
+      }
+    })
+    codingEventSource.addEventListener('coding', (ev) => {
+      try {
+        const item = JSON.parse(ev.data)
+        if (!state.world) return
+        state.world.codingStream = [item, ...(state.world.codingStream || []).filter((x) => x.id !== item.id)].slice(0, 24)
+        if (item.knowledge) state.world.knowledge = item.knowledge
+        renderCodingTicker(state.world)
+        renderKnowledgePlaybook(state.world)
+      } catch {
+        // ignore parse error
+      }
+    })
+  } catch {
+    // polling fallback covers environments without EventSource
   }
 }
 
 // Initial boot
 pollHealth()
 pollState()
+connectCodingStreamSse()
 setInterval(pollState, 1800)
-setInterval(pollCodingStream, 1200)
 setInterval(pollHealth, 15000)

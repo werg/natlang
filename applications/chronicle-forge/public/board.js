@@ -7,7 +7,19 @@ const TILE = 80
 export class SoundEngine {
   constructor() {
     this.ctx = null
-    this.muted = false
+    let savedMuted = false
+    try {
+      savedMuted = localStorage.getItem('chronicle_audio_muted') === '1'
+    } catch {
+      // ignore storage errors
+    }
+    this.muted = savedMuted
+    this.unlocked = false
+  }
+  unlockOnGesture() {
+    if (this.muted || this.unlocked) return
+    this.unlocked = true
+    this.ensure()
   }
   ensure() {
     if (this.muted) return null
@@ -20,6 +32,12 @@ export class SoundEngine {
   }
   toggleMute() {
     this.muted = !this.muted
+    try {
+      localStorage.setItem('chronicle_audio_muted', this.muted ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
+    if (!this.muted) this.ensure()
     return this.muted
   }
   play(kind) {
@@ -128,6 +146,26 @@ export class DungeonBoard {
     this.shake = 0
     this.chronoFlash = 0
     this.time = 0
+    this.lastFrameTs = 0
+    // Pre-allocated Elemental Particle Pool (260 pooled slots, zero GC churn)
+    this.particlePool = Array.from({ length: 260 }, () => ({
+      active: false,
+      kind: 'spark', // 'lava' | 'frost' | 'acid' | 'keg' | 'prism' | 'heal' | 'spark'
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      gravity: 0,
+      drag: 0.96,
+      size: 3,
+      rot: 0,
+      vrot: 0,
+      life: 0,
+      maxLife: 1,
+      color: '#ffffff',
+    }))
+    this.poolCursor = 0
+    this.ambientTimer = 0
 
     this._bindInput()
     this._loop = this._loop.bind(this)
@@ -172,6 +210,165 @@ export class DungeonBoard {
     }
   }
 
+  _allocParticle(opts) {
+    const pool = this.particlePool
+    for (let i = 0; i < pool.length; i++) {
+      const idx = (this.poolCursor + i) % pool.length
+      if (!pool[idx].active) {
+        this.poolCursor = (idx + 1) % pool.length
+        Object.assign(pool[idx], opts, { active: true })
+        return
+      }
+    }
+    const slot = pool[this.poolCursor]
+    this.poolCursor = (this.poolCursor + 1) % pool.length
+    Object.assign(slot, opts, { active: true })
+  }
+
+  _emitElementalBurst(kind, tileX, tileY, extra = {}) {
+    const cx = tileX * TILE + TILE / 2
+    const cy = tileY * TILE + TILE / 2
+    if (kind === 'lava') {
+      for (let i = 0; i < 18; i++) {
+        const ang = -Math.PI * (0.15 + Math.random() * 0.7)
+        const spd = 70 + Math.random() * 140
+        this._allocParticle({
+          kind: 'lava',
+          x: cx + (Math.random() - 0.5) * 26,
+          y: cy + (Math.random() - 0.5) * 18,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          gravity: 340,
+          drag: 0.98,
+          size: 3 + Math.random() * 3.5,
+          rot: 0,
+          vrot: 0,
+          life: 0.48 + Math.random() * 0.34,
+          maxLife: 0.82,
+          color: i % 3 === 0 ? '#fef08a' : i % 2 === 0 ? '#fb923c' : '#ef4444',
+        })
+      }
+    } else if (kind === 'frost') {
+      for (let i = 0; i < 24; i++) {
+        const ang = (Math.PI * 2 * i) / 24 + (Math.random() - 0.5) * 0.22
+        const spd = 75 + Math.random() * 155
+        this._allocParticle({
+          kind: 'frost',
+          x: cx,
+          y: cy,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          gravity: 30,
+          drag: 0.93,
+          size: 4 + Math.random() * 4.5,
+          rot: ang,
+          vrot: (Math.random() - 0.5) * 8,
+          life: 0.52 + Math.random() * 0.35,
+          maxLife: 0.87,
+          color: i % 3 === 0 ? '#ffffff' : i % 2 === 0 ? '#bae6fd' : '#38bdf8',
+        })
+      }
+    } else if (kind === 'acid') {
+      for (let i = 0; i < 20; i++) {
+        this._allocParticle({
+          kind: 'acid',
+          x: cx + (Math.random() - 0.5) * 44,
+          y: cy + (Math.random() - 0.5) * 32,
+          vx: (Math.random() - 0.5) * 38,
+          vy: -(28 + Math.random() * 68),
+          gravity: -18,
+          drag: 0.97,
+          size: 3.2 + Math.random() * 4.8,
+          rot: 0,
+          vrot: 0,
+          life: 0.55 + Math.random() * 0.45,
+          maxLife: 1.0,
+          color: i % 2 === 0 ? '#bef264' : '#84cc16',
+        })
+      }
+    } else if (kind === 'keg') {
+      for (let i = 0; i < 42; i++) {
+        const ang = Math.random() * Math.PI * 2
+        const spd = 90 + Math.random() * 210
+        const isSmoke = i >= 30
+        this._allocParticle({
+          kind: isSmoke ? 'spark' : 'keg',
+          x: cx + (Math.random() - 0.5) * 18,
+          y: cy + (Math.random() - 0.5) * 18,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd - (isSmoke ? 40 : 15),
+          gravity: isSmoke ? -35 : 160,
+          drag: isSmoke ? 0.91 : 0.93,
+          size: isSmoke ? 8 + Math.random() * 7 : 3.5 + Math.random() * 5,
+          rot: Math.random() * Math.PI,
+          vrot: (Math.random() - 0.5) * 6,
+          life: 0.48 + Math.random() * 0.45,
+          maxLife: 0.93,
+          color: isSmoke ? '#475569' : i % 3 === 0 ? '#fef08a' : i % 2 === 0 ? '#fb923c' : '#dc2626',
+        })
+      }
+    } else if (kind === 'prism') {
+      const rays = extra.rays || []
+      const count = 26
+      for (let i = 0; i < count; i++) {
+        const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.15
+        const spd = 130 + Math.random() * 190
+        this._allocParticle({
+          kind: 'prism',
+          x: cx,
+          y: cy,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd,
+          gravity: 0,
+          drag: 0.92,
+          size: 3 + Math.random() * 3,
+          rot: ang,
+          vrot: 0,
+          life: 0.34 + Math.random() * 0.24,
+          maxLife: 0.58,
+          color: i % 3 === 0 ? '#ffffff' : i % 2 === 0 ? '#67e8f9' : '#38bdf8',
+        })
+      }
+      for (const r of rays) {
+        for (const t of (r.tiles || []).slice(0, 6)) {
+          this._allocParticle({
+            kind: 'prism',
+            x: t.x * TILE + TILE / 2,
+            y: t.y * TILE + TILE / 2,
+            vx: (Math.random() - 0.5) * 90,
+            vy: (Math.random() - 0.5) * 90,
+            gravity: 0,
+            drag: 0.9,
+            size: 2.5 + Math.random() * 2,
+            rot: Math.random() * Math.PI * 2,
+            vrot: 0,
+            life: 0.36,
+            maxLife: 0.36,
+            color: '#a5f3fc',
+          })
+        }
+      }
+    } else if (kind === 'heal') {
+      for (let i = 0; i < 18; i++) {
+        this._allocParticle({
+          kind: 'heal',
+          x: cx + (Math.random() - 0.5) * 42,
+          y: cy + 16 + (Math.random() - 0.5) * 18,
+          vx: (Math.random() - 0.5) * 24,
+          vy: -(38 + Math.random() * 54),
+          gravity: -12,
+          drag: 0.97,
+          size: 3.2 + Math.random() * 3.2,
+          rot: 0,
+          vrot: 0,
+          life: 0.65 + Math.random() * 0.45,
+          maxLife: 1.1,
+          color: i % 3 === 0 ? '#fef08a' : '#6ee7b7',
+        })
+      }
+    }
+  }
+
   _spawnFx(fx) {
     const now = performance.now()
     if (fx.kind === 'damage') {
@@ -187,9 +384,14 @@ export class DungeonBoard {
                 ? '#fde047'
                 : '#fda4af'
       this.popups.push({ x: fx.x, y: fx.y, text: label, color, start: now, dur: fx.comboLabel ? 1400 : 1050, big: Boolean(fx.comboLabel || fx.killed) })
+      if (fx.element === 'lava') this._emitElementalBurst('lava', fx.x, fx.y)
+      else if (fx.element === 'acid') this._emitElementalBurst('acid', fx.x, fx.y)
+      else if (fx.element === 'frost') this._emitElementalBurst('frost', fx.x, fx.y)
+      else if (fx.element === 'arcane') this._emitElementalBurst('prism', fx.x, fx.y)
       if (fx.comboLabel || fx.amount >= 20) this.shake = Math.max(this.shake, 7)
     } else if (fx.kind === 'heal') {
       this.popups.push({ x: fx.x, y: fx.y, text: `+${fx.amount} HP`, color: '#6ee7b7', start: now, dur: 1100, big: false })
+      this._emitElementalBurst('heal', fx.x, fx.y)
       this.sound?.play('heal')
     } else if (fx.kind === 'status') {
       this.popups.push({ x: fx.x, y: fx.y, text: fx.text, color: fx.color || '#7dd3fc', start: now, dur: 1100, big: true })
@@ -198,6 +400,7 @@ export class DungeonBoard {
       this.sound?.play('chest')
     } else if (fx.kind === 'shrine') {
       this.popups.push({ x: fx.x, y: fx.y, text: '✦ SHRINE RESTORED', color: '#7dd3fc', start: now, dur: 1200, big: true })
+      this._emitElementalBurst('heal', fx.x, fx.y)
       this.sound?.play('shrine')
     } else if (fx.kind === 'chrono_shift') {
       this.activeFx.push({ ...fx, start: now, dur: 1400 })
@@ -221,6 +424,19 @@ export class DungeonBoard {
     } else {
       const longFx = ['frost_nova', 'volley', 'chain_lightning', 'inferno', 'ice_skid', 'brittle_crystal', 'keg_blast', 'prism_beam', 'temporal_snare'].includes(fx.kind)
       this.activeFx.push({ ...fx, start: now, dur: longFx ? 820 : 480 })
+      if (fx.kind === 'frost_nova' || fx.kind === 'shatter' || fx.kind === 'brittle_crystal') {
+        this._emitElementalBurst('frost', fx.x ?? fx.toX ?? 5, fx.y ?? fx.toY ?? 4)
+      } else if (fx.kind === 'acid_flask') {
+        this._emitElementalBurst('acid', fx.x ?? fx.toX ?? 5, fx.y ?? fx.toY ?? 4)
+      } else if (fx.kind === 'keg_blast') {
+        this._emitElementalBurst('keg', fx.x ?? 5, fx.y ?? 4)
+      } else if (fx.kind === 'inferno') {
+        this._emitElementalBurst('lava', fx.x ?? 5, fx.y ?? 4)
+      } else if (fx.kind === 'prism_beam') {
+        this._emitElementalBurst('prism', fx.prismX ?? fx.x ?? 5, fx.prismY ?? fx.y ?? 4, { rays: fx.rays })
+      } else if (fx.kind === 'chain_lightning' || fx.kind === 'arcane_bolt') {
+        this._emitElementalBurst('prism', fx.toX ?? fx.x ?? 5, fx.toY ?? fx.y ?? 4)
+      }
       if (fx.kind === 'knockback' || fx.kind === 'pillar_break' || fx.kind === 'ice_skid' || fx.kind === 'inferno' || fx.kind === 'keg_blast') {
         this.shake = Math.max(this.shake, fx.kind === 'keg_blast' ? 14 : 10)
       }
@@ -254,12 +470,14 @@ export class DungeonBoard {
   }
 
   _loop(ts) {
+    const dt = this.lastFrameTs ? Math.min(0.05, Math.max(0.008, (ts - this.lastFrameTs) / 1000)) : 0.016
+    this.lastFrameTs = ts
     this.time = ts * 0.001
-    this._render(ts)
+    this._render(ts, dt)
     requestAnimationFrame(this._loop)
   }
 
-  _render(now) {
+  _render(now, dt = 0.016) {
     const ctx = this.ctx
     const W = this.canvas.width
     const H = this.canvas.height
@@ -290,6 +508,7 @@ export class DungeonBoard {
     this._drawPartySetupLinks(ctx)
     this._drawUnits(ctx)
     this._drawFx(ctx, now)
+    this._updateAndDrawParticles(ctx, dt)
     this._drawPopups(ctx, now)
     this._drawHover(ctx)
 
@@ -1675,6 +1894,113 @@ export class DungeonBoard {
       }
       ctx.restore()
     }
+  }
+
+  _updateAndDrawParticles(ctx, dt) {
+    // Gentle ambient hazard motes over lava/acid tiles
+    this.ambientTimer += dt
+    if (this.ambientTimer >= 0.18 && this.state?.tiles) {
+      this.ambientTimer = 0
+      for (const tile of this.state.tiles) {
+        if (tile.kind === 'lava' && Math.random() < 0.14) {
+          this._allocParticle({
+            kind: 'lava',
+            x: tile.x * TILE + 12 + Math.random() * (TILE - 24),
+            y: tile.y * TILE + 14 + Math.random() * (TILE - 28),
+            vx: (Math.random() - 0.5) * 14,
+            vy: -(24 + Math.random() * 26),
+            gravity: -6,
+            drag: 0.98,
+            size: 1.8 + Math.random() * 1.8,
+            rot: 0,
+            vrot: 0,
+            life: 0.55 + Math.random() * 0.35,
+            maxLife: 0.9,
+            color: Math.random() < 0.5 ? '#fde047' : '#fb923c',
+          })
+        } else if (tile.kind === 'acid' && Math.random() < 0.12) {
+          this._allocParticle({
+            kind: 'acid',
+            x: tile.x * TILE + 12 + Math.random() * (TILE - 24),
+            y: tile.y * TILE + 14 + Math.random() * (TILE - 28),
+            vx: (Math.random() - 0.5) * 8,
+            vy: -(16 + Math.random() * 20),
+            gravity: -4,
+            drag: 0.98,
+            size: 2.2 + Math.random() * 2.2,
+            rot: 0,
+            vrot: 0,
+            life: 0.6 + Math.random() * 0.35,
+            maxLife: 0.95,
+            color: '#a3e635',
+          })
+        }
+      }
+    }
+
+    ctx.save()
+    for (const p of this.particlePool) {
+      if (!p.active) continue
+      p.life -= dt
+      if (p.life <= 0) {
+        p.active = false
+        continue
+      }
+      p.x += p.vx * dt
+      p.y += p.vy * dt
+      p.vy += p.gravity * dt
+      p.vx *= p.drag
+      p.vy *= p.drag
+      p.rot += p.vrot * dt
+      const alpha = Math.max(0, Math.min(1, p.life / p.maxLife))
+      ctx.globalAlpha = alpha
+
+      if (p.kind === 'frost') {
+        // Rotating diamond ice shard
+        ctx.save()
+        ctx.translate(p.x, p.y)
+        ctx.rotate(p.rot)
+        ctx.fillStyle = p.color
+        ctx.beginPath()
+        ctx.moveTo(p.size * 1.4, 0)
+        ctx.lineTo(0, p.size * 0.55)
+        ctx.lineTo(-p.size * 1.4, 0)
+        ctx.lineTo(0, -p.size * 0.55)
+        ctx.closePath()
+        ctx.fill()
+        ctx.restore()
+      } else if (p.kind === 'acid') {
+        // Glowing hollow acid bubble
+        ctx.strokeStyle = p.color
+        ctx.fillStyle = 'rgba(163, 230, 53, 0.25)'
+        ctx.lineWidth = 1.4
+        ctx.beginPath()
+        ctx.arc(p.x, p.y, p.size * (0.6 + 0.4 * (1 - alpha)), 0, Math.PI * 2)
+        ctx.fill()
+        ctx.stroke()
+      } else if (p.kind === 'prism') {
+        // High-speed laser spark streak
+        ctx.strokeStyle = p.color
+        ctx.lineWidth = 2.2
+        ctx.beginPath()
+        ctx.moveTo(p.x, p.y)
+        ctx.lineTo(p.x - p.vx * 0.04, p.y - p.vy * 0.04)
+        ctx.stroke()
+      } else if (p.kind === 'heal') {
+        // Sparkling emerald-gold plus mote
+        ctx.fillStyle = p.color
+        const s = p.size * (0.55 + 0.45 * alpha)
+        ctx.fillRect(p.x - s, p.y - s * 0.3, s * 2, s * 0.6)
+        ctx.fillRect(p.x - s * 0.3, p.y - s, s * 0.6, s * 2)
+      } else {
+        // Lava droplet / keg ember / smoke puff
+        ctx.fillStyle = p.color
+        ctx.beginPath()
+        ctx.arc(p.x, p.y, p.size * (0.45 + 0.55 * alpha), 0, Math.PI * 2)
+        ctx.fill()
+      }
+    }
+    ctx.restore()
   }
 
   _drawPopups(ctx, now) {

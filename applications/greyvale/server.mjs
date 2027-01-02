@@ -172,7 +172,22 @@ export async function startGreyvaleServer({
   const minds = createMinds({
     tiers: tiers ?? { frontier: frontierTier, local: localTier },
   })
-  let state = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fresh()
+  let state
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'))
+      if (parsed && parsed.player && Array.isArray(parsed.units)) state = parsed
+      else {
+        if (!quiet) console.warn('Greyvale · save file missing expected fields, starting fresh valley.')
+        state = fresh()
+      }
+    } catch (err) {
+      if (!quiet) console.warn('Greyvale · corrupted save file, falling back to fresh valley:', err?.message || err)
+      state = fresh()
+    }
+  } else {
+    state = fresh()
+  }
   const memories = openMemory(file + '.memory.sqlite')
   memories.restore(state)
   embody(state)
@@ -372,6 +387,7 @@ export async function startGreyvaleServer({
       },
       rumorCount: (s.rumors ?? []).length,
       liveCoding: codingFleet.streamSnapshot(8),
+      knowledge: codingFleet.knowledgeSnapshot(16),
       thinking: own?.[1].label,
       asking: [...thoughts].filter(([, t]) => t.job).map(([who]) => who),
       suggesting: !!suggesting,
@@ -643,6 +659,7 @@ export async function startGreyvaleServer({
       const rehearsal = await rehearse(state, null, scenario, nextRoutine)
       const before = a.routine ?? ''
       const diff = diffLines(before, nextRoutine)
+      codingFleet.ensureAgent(a.id)
       life.release(a)
       a.routine = nextRoutine
       if (typeof body.oath === 'string' && body.oath.trim()) a.oath = body.oath.trim()
@@ -722,9 +739,34 @@ export async function startGreyvaleServer({
         }
         if (pathname === '/api/coding-stream') {
           const limit = Math.max(1, Math.min(40, Number(parsedUrl.searchParams.get('limit')) || 24))
+          const wantsSse =
+            parsedUrl.searchParams.get('stream') === '1' ||
+            String(req.headers.accept || '').includes('text/event-stream')
+          if (wantsSse) {
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+              Connection: 'keep-alive',
+            })
+            const push = (evName, payload) => {
+              if (!res.writableEnded) res.write(`event: ${evName}\ndata: ${JSON.stringify(payload)}\n\n`)
+            }
+            push('snapshot', codingFleet.streamSnapshot(limit))
+            const unsub = codingFleet.subscribeStream((ev) => {
+              push('code', { event: ev, snapshot: codingFleet.streamSnapshot(limit) })
+            })
+            const hb = setInterval(() => {
+              if (!res.writableEnded) res.write(': ping\n\n')
+            }, 15000)
+            req.on('close', () => {
+              clearInterval(hb)
+              unsub()
+            })
+            return
+          }
           return send(codingFleet.streamSnapshot(limit))
         }
-        if (pathname === '/api/field') {
+        if (pathname === '/api/state' || pathname === '/api/field') {
           return send(outside())
         }
         if (pathname.startsWith('/api/mind/')) {
@@ -950,6 +992,34 @@ await this.wait(6)`
         })
       } catch (e) {
         if (!quiet) console.error('Greyvale · publish-book · ' + e.message)
+        return send({ ok: false, error: e.message.slice(0, 280) }, 422)
+      }
+    }
+
+    if (req.method === 'POST' && /^\/api\/mind\/[^/]+\/rollback$/.test(pathname)) {
+      if (req.headers.origin && !allowedOrigins().has(req.headers.origin)) return send({}, 403)
+      if (req.headers['content-type'] && !String(req.headers['content-type']).startsWith('application/json'))
+        return send({}, 403)
+      let targetId
+      try {
+        targetId = decodeURIComponent(pathname.slice('/api/mind/'.length, -'/rollback'.length))
+      } catch {
+        return send({ error: 'Malformed resident id.' }, 400)
+      }
+      try {
+        let raw = ''
+        for await (const part of req) raw += part
+        const body = raw ? JSON.parse(raw) : {}
+        const targetVersion = body.version !== undefined && body.version !== null ? Number(body.version) : undefined
+        const rolled = await codingFleet.rollbackResident(targetId, targetVersion)
+        if (!rolled) return send({ ok: false, error: 'Already at the initial routine revision.' }, 409)
+        return send({
+          ...rolled,
+          mind: mindSnapshot(targetId),
+          stream: codingFleet.streamSnapshot(20),
+        })
+      } catch (e) {
+        if (!quiet) console.error('Greyvale · rollback · ' + e.message)
         return send({ ok: false, error: e.message.slice(0, 280) }, 422)
       }
     }

@@ -8,7 +8,7 @@ import { loadVirtualNatlang } from '@natlang/node'
 import { semanticRepair } from '@natlang/node/std'
 import { tinkerFastTier, tinkerArchitectTier, decided, probeTinkerHealth } from '../routines/tiers.mjs'
 import { createScheduler, URGENT, NEAR, STORY } from '../routines/scheduler.mjs'
-import { createTelemetryBus, createLiveCodingLoop } from '../routines/harness.mjs'
+import { createTelemetryBus, createLiveCodingLoop, createKnowledgeLedger } from '../routines/harness.mjs'
 import {
   HERO_IDS,
   HERO_TEMPLATES,
@@ -988,9 +988,23 @@ export function createLiveCodingManager({ mind, getState, getHarness, cooldownMs
   const MAX_STREAM = 60
   const seenTriggers = new Set()
   const inflight = new Set()
+  const streamListeners = new Set()
+  const knowledgeLedger = createKnowledgeLedger({ maxEntries: 32 })
   let loops = {}
 
   const agentDisplayName = (agentId) => (agentId === 'dm' ? 'Dungeon Master' : HERO_TEMPLATES[agentId]?.name || agentId)
+
+  function notifyStreamListeners(eventType, detail = {}) {
+    if (!streamListeners.size) return
+    const payload = { eventType, detail, ...getStream({ limit: 24 }) }
+    for (const listener of [...streamListeners]) {
+      try {
+        listener(payload)
+      } catch {
+        // ignore broken subscriber
+      }
+    }
+  }
 
   function pushStream(entry) {
     const state = getState()
@@ -1004,6 +1018,7 @@ export function createLiveCodingManager({ mind, getState, getHarness, cooldownMs
     }
     stream.unshift(item)
     if (stream.length > MAX_STREAM) stream.length = MAX_STREAM
+    notifyStreamListeners(entry.stage || 'update', item)
     return item
   }
 
@@ -1017,6 +1032,8 @@ export function createLiveCodingManager({ mind, getState, getHarness, cooldownMs
         store: harness.heroStores[heroId],
         cooldownMs,
         telemetryBus: mind.telemetryBus,
+        knowledgeLedger,
+        contract: GAMBIT_CONTRACT,
         async synthesize({ reason, currentCode, context }) {
           pushStream({
             agentId: heroId,
@@ -1093,6 +1110,8 @@ export function createLiveCodingManager({ mind, getState, getHarness, cooldownMs
       store: harness.dmStore,
       cooldownMs,
       telemetryBus: mind.telemetryBus,
+      knowledgeLedger,
+      contract: GAMBIT_CONTRACT,
       async synthesize({ reason, currentCode, context }) {
         pushStream({
           agentId: 'dm',
@@ -1142,6 +1161,17 @@ export function createLiveCodingManager({ mind, getState, getHarness, cooldownMs
             `👁 [Live Code] Dungeon Master hot-swapped Monster AI to v${rev.version} (+${diffAdded}/-${diffRemoved}): ${rev.note}`,
             'boss',
           )
+          knowledgeLedger.record({
+            key: `dm:counter:f${state.floor}:v${rev.version}`,
+            category: 'dm_counter',
+            rule: draft?.diagnosis || rev.note || 'DM adapted monster tactics against party combos',
+            evidence: `Floor ${state.floor} · DM v${rev.version}`,
+            scoreDelta: 3,
+            author: 'dm',
+            outcome: 'verified',
+            tags: ['dm', `floor-${state.floor}`],
+          })
+          notifyStreamListeners('knowledge', { agentId: 'dm', floor: state.floor })
         }
       },
       onReject(rev, problems) {
@@ -1257,7 +1287,53 @@ export function createLiveCodingManager({ mind, getState, getHarness, cooldownMs
       }
     }
 
+    // Record floor combo & hazard discoveries into shared Floor Tactics Playbook
+    if (heroId && state.floorStats) {
+      if ((state.floorStats.kegDetonations || 0) > 0) {
+        knowledgeLedger.record({
+          key: `party:keg:f${state.floor}`,
+          category: 'party_tactic',
+          rule: 'Chain Alchemical Keg detonations push clustered enemies into hazards for massive AoE swings.',
+          evidence: `Floor ${state.floor} · ${state.floorStats.kegDetonations} keg blast(s)`,
+          scoreDelta: 4,
+          author: heroId,
+          outcome: 'verified',
+          tags: ['keg', 'party'],
+        })
+      }
+      if ((state.floorStats.prismDeflections || 0) > 0) {
+        knowledgeLedger.record({
+          key: `party:prism:f${state.floor}`,
+          category: 'party_tactic',
+          rule: 'Bank arcane beams off Reflector Prisms to strike enemies hidden behind stone pillars.',
+          evidence: `Floor ${state.floor} · ${state.floorStats.prismDeflections} deflection(s)`,
+          scoreDelta: 3,
+          author: heroId,
+          outcome: 'verified',
+          tags: ['prism', 'party'],
+        })
+      }
+      if ((state.floorStats.hazardKnockbacks || 0) > 0) {
+        knowledgeLedger.record({
+          key: `party:knockback:f${state.floor}`,
+          category: 'party_tactic',
+          rule: 'Shield-bashing enemies into lava, acid, or pillars cancels telegraphs and multiplies damage.',
+          evidence: `Floor ${state.floor} · ${state.floorStats.hazardKnockbacks} hazard push(es)`,
+          scoreDelta: 3,
+          author: heroId,
+          outcome: 'verified',
+          tags: ['knockback', 'party'],
+        })
+      }
+    }
+
     return fired
+  }
+
+  function recordFloorLesson(entry) {
+    const rec = knowledgeLedger.record(entry)
+    if (rec) notifyStreamListeners('knowledge', rec)
+    return rec
   }
 
   function statusSnapshot() {
@@ -1276,6 +1352,7 @@ export function createLiveCodingManager({ mind, getState, getHarness, cooldownMs
       totalSwaps,
       agents,
       stream: stream.slice(0, 24),
+      knowledge: knowledgeLedger.snapshot(16),
     }
   }
 
@@ -1288,11 +1365,19 @@ export function createLiveCodingManager({ mind, getState, getHarness, cooldownMs
     }
   }
 
+  function subscribeStream(listener) {
+    streamListeners.add(listener)
+    return () => streamListeners.delete(listener)
+  }
+
   return {
     triggerAgent,
     inspectTurnTelemetry,
+    recordFloorLesson,
     statusSnapshot,
     getStream,
+    subscribeStream,
+    knowledgeSnapshot: (limit = 16) => knowledgeLedger.snapshot(limit),
     setEnabled(val) {
       enabled = Boolean(val)
       return enabled

@@ -45,12 +45,70 @@ function esc(str) {
     .replace(/"/g, '&quot;')
 }
 
+// Zero-dependency TypeScript Syntax Highlighter for Guild Doctrines & Diffs
+const TS_TOKEN_RE =
+  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(`(?:\\.|[^`\\])*`|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(\bctx\.(?:market|factory|council|centralBank|me|decide|delegate|buy|sell|buildWorkshop|dispatchAirship|lobbyCouncil|smuggle|hireGuard|sabotage|bestSellDistrict)[A-Za-z0-9_.]*\b|\bctx\.[A-Za-z0-9_]+\b)|\b(const|let|var|if|else|for|of|in|while|do|return|async|await|function|try|catch|finally|throw|new|typeof|instanceof|true|false|null|undefined|switch|case|break|continue|default|export|import|from|interface|type|as)\b|\b(Promise|Record|Array|Map|Set|string|number|boolean|void|GuildAction|DistrictId|ResourceId)\b|\b(\d+(?:\.\d+)?)\b/g
+
+function highlightTs(code) {
+  const src = String(code ?? '')
+  let out = ''
+  let lastIndex = 0
+  TS_TOKEN_RE.lastIndex = 0
+  let m
+  while ((m = TS_TOKEN_RE.exec(src)) !== null) {
+    if (m.index > lastIndex) out += esc(src.slice(lastIndex, m.index))
+    const raw = esc(m[0])
+    if (m[1]) out += `<span class="tok-com">${raw}</span>`
+    else if (m[2]) out += `<span class="tok-str">${raw}</span>`
+    else if (m[3]) {
+      const cls = m[3].startsWith('ctx.market.')
+        ? 'tok-ctx-mkt'
+        : m[3].startsWith('ctx.factory.')
+          ? 'tok-ctx-fac'
+          : m[3].startsWith('ctx.council.')
+            ? 'tok-ctx-cnl'
+            : 'tok-ctx-api'
+      out += `<span class="${cls}">${raw}</span>`
+    } else if (m[4]) out += `<span class="tok-kw">${raw}</span>`
+    else if (m[5]) out += `<span class="tok-type">${raw}</span>`
+    else if (m[6]) out += `<span class="tok-num">${raw}</span>`
+    else out += raw
+    lastIndex = TS_TOKEN_RE.lastIndex
+  }
+  if (lastIndex < src.length) out += esc(src.slice(lastIndex))
+  return out
+}
+
+function syncForgeHighlight() {
+  const ed = $('forgeCodeEditor')
+  const hl = $('forgeCodeHighlight')
+  if (!ed || !hl) return
+  const val = ed.value || ''
+  hl.innerHTML = highlightTs(val) + (val.endsWith('\n') ? ' ' : '')
+  hl.scrollTop = ed.scrollTop
+  hl.scrollLeft = ed.scrollLeft
+}
+
+let toastTimer = null
+function showToast(msg, isError = false) {
+  const el = $('toastBanner')
+  if (!el) return
+  el.textContent = String(msg || '')
+  el.classList.remove('hidden', 'error')
+  if (isError) el.classList.add('error')
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => el.classList.add('hidden'), isError ? 4600 : 3400)
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
     ...opts,
   })
   const data = await res.json().catch(() => ({ ok: false, error: 'Bad JSON response' }))
+  if (!res.ok && !data.problems && !data.rehearsal) {
+    throw new Error(data.error || `Request failed (${res.status})`)
+  }
   return { status: res.status, data }
 }
 
@@ -686,9 +744,10 @@ function renderForgeDrawer() {
   editor.readOnly = !isPlayer
   if (!editorDirty) {
     editor.value = prop ? prop.code : cb.current.code
+    syncForgeHighlight()
   }
 
-  // Diff view
+  // Syntax-highlighted Diff view
   const diffLines = prop ? prop.diff : cb.current.diff || []
   $('forgeDiffNote').textContent = prop ? `Preview: ${prop.note}` : cb.current.note || 'Seed doctrine'
   $('forgeDiffView').innerHTML =
@@ -698,7 +757,7 @@ function renderForgeDrawer() {
           .map((d) => {
             const cls = d.kind === 'add' ? 'diff-add' : d.kind === 'del' ? 'diff-del' : 'diff-same'
             const pfx = d.kind === 'add' ? '+ ' : d.kind === 'del' ? '- ' : '  '
-            return `<span class="${cls}">${esc(pfx + d.line)}</span>`
+            return `<span class="${cls}"><span class="diff-prefix">${pfx}</span>${highlightTs(d.line)}</span>`
           })
           .join('')
 
@@ -791,6 +850,36 @@ function renderVictory() {
     .join('')
 }
 
+function renderKnowledgePlaybook() {
+  const listEl = $('knowledgePlaybookList')
+  const metaEl = $('playbookMeta')
+  if (!listEl || !metaEl) return
+  const kb = state?.knowledge
+  if (!kb || !kb.entries?.length) {
+    metaEl.textContent = '0 lessons'
+    listEl.innerHTML = '<p class="muted-xs">Verified arbitrage edges, hostile-raid lessons &amp; cartel shifts accumulate across shifts.</p>'
+    return
+  }
+  const guildMap = Object.fromEntries((state.guilds || []).map((g) => [g.id, g]))
+  metaEl.textContent = `${kb.verifiedCount || 0} verified · ${kb.count} total`
+  listEl.innerHTML = kb.entries
+    .slice(0, 8)
+    .map((e) => {
+      const g = guildMap[e.author]
+      const col = e.outcome === 'rejected' ? '#ff7b47' : g?.color || '#38e8c6'
+      const who = g?.short || e.author || 'Guild'
+      return `<div class="kb-row" style="border-left-color:${col}">
+        <div class="kb-row-top">
+          <strong style="color:${col}">${esc(who)}</strong>
+          <span class="muted-xs">[${esc(e.category || 'market')}] ×${e.observations || 1}</span>
+        </div>
+        <div class="kb-row-rule">${esc(e.rule)}</div>
+        ${e.evidence ? `<div class="muted-xs">${esc(e.evidence)}</div>` : ''}
+      </div>`
+    })
+    .join('')
+}
+
 function renderAll() {
   if (!state) return
   renderer.setState(state, selectedDistrict)
@@ -798,6 +887,7 @@ function renderAll() {
   renderTickerTape()
   renderGuilds()
   renderCodingStream()
+  renderKnowledgePlaybook()
   renderDistrictInspector()
   renderForgeDrawer()
   renderParleyModal()
@@ -853,6 +943,9 @@ async function submitOrder(orderText, apply = true) {
       showForgeStatus(`✗ Rejected: ${probs}`, true)
     }
     renderAll()
+  } catch (err) {
+    showForgeStatus(`✗ ${err.message}`, true)
+    showToast(`Standing Order error: ${err.message}`, true)
   } finally {
     $('btnForgeApply').disabled = false
     $('btnForgePreview').disabled = false
@@ -861,38 +954,108 @@ async function submitOrder(orderText, apply = true) {
 }
 
 async function doRollback(version) {
-  const { data } = await api('/api/rollback', { method: 'POST', body: JSON.stringify(version ? { version } : {}) })
-  if (data.state) state = data.state
-  editorDirty = false
-  if (data.ok) {
-    audio.playTick()
-    showForgeStatus(`↶ Rolled back to House Meridian v${data.revision.version}.`)
-  } else {
-    showForgeStatus(data.error || 'Rollback unavailable.', true)
+  try {
+    const { data } = await api('/api/rollback', { method: 'POST', body: JSON.stringify(version ? { version } : {}) })
+    if (data.state) state = data.state
+    editorDirty = false
+    if (data.ok) {
+      audio.playTick()
+      showForgeStatus(`↶ Rolled back to House Meridian v${data.revision.version}.`)
+      showToast(`Rolled back to v${data.revision.version}`)
+    } else {
+      showForgeStatus(data.error || 'Rollback unavailable.', true)
+      showToast(data.error || 'Rollback unavailable.', true)
+    }
+    renderAll()
+  } catch (err) {
+    showToast(`Rollback failed: ${err.message}`, true)
   }
-  renderAll()
 }
 
 async function pollState() {
-  const { data } = await api('/api/state')
-  if (data && data.districts) {
-    if (lastTickSeen !== -1 && data.tick > lastTickSeen) {
-      if (data.day > lastDaySeen) audio.playGazetteHorn()
-      else audio.playSteamShift()
+  try {
+    const { data } = await api('/api/state')
+    if (data && data.districts) {
+      if (lastTickSeen !== -1 && data.tick > lastTickSeen) {
+        if (data.day > lastDaySeen) audio.playGazetteHorn()
+        else audio.playSteamShift()
+      }
+      lastTickSeen = data.tick
+      lastDaySeen = data.day
+      state = data
+      renderAll()
     }
-    lastTickSeen = data.tick
-    lastDaySeen = data.day
-    state = data
-    renderAll()
+  } catch {
+    // quiet background poll retry
   }
 }
 
-// Wire controls
+// Default Steampunk Audio ON + auto-unlock on first gesture
+$('btnAudio').textContent = audio.muted ? '🔇' : '🔊'
+const unlockAudioOnce = () => {
+  audio.unlockOnGesture()
+  window.removeEventListener('pointerdown', unlockAudioOnce)
+  window.removeEventListener('keydown', unlockAudioOnce)
+}
+window.addEventListener('pointerdown', unlockAudioOnce, { passive: true })
+window.addEventListener('keydown', unlockAudioOnce, { passive: true })
+
+// 1-Click Live Metropolis Showcase CTA
+$('btnShowcase')?.addEventListener('click', async () => {
+  const btn = $('btnShowcase')
+  btn.disabled = true
+  const prev = btn.textContent
+  btn.textContent = '⚡ Launching…'
+  try {
+    audio.unlockOnGesture()
+    audio.playGazetteHorn()
+    const { data } = await api('/api/showcase', { method: 'POST', body: '{}' })
+    if (data.state) {
+      state = data.state
+      lastTickSeen = state.tick
+      lastDaySeen = state.day
+      renderAll()
+      renderer.triggerMarketBurst('exchange', 'takeover')
+      showToast('⚡ Live Metropolis Showcase launched! Guild doctrines synthesized & sky-rails active.')
+    }
+  } catch (err) {
+    showToast(`Showcase failed: ${err.message}`, true)
+  } finally {
+    btn.disabled = false
+    btn.textContent = prev
+  }
+})
+
+// Quick Guide modal
+const toggleGuide = (show) => {
+  const m = $('guideModal')
+  if (!m) return
+  m.classList.toggle('hidden', show !== undefined ? !show : !m.classList.contains('hidden'))
+}
+$('btnGuide')?.addEventListener('click', () => toggleGuide())
+$('btnCloseGuide')?.addEventListener('click', () => toggleGuide(false))
+$('guideBackdrop')?.addEventListener('click', () => toggleGuide(false))
+
+// Quick Standing Order Preset Chips directly on bottom bar
+document.querySelectorAll('#bottomPresetChips [data-quick-order]').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    const text = chip.dataset.quickOrder
+    if (!text) return
+    $('quickOrderInput').value = text
+    submitOrder(text, true)
+  })
+})
+
+// Wire controls (all api() calls wrapped in try/catch with non-blocking error toasts)
 $('btnPause').addEventListener('click', async () => {
-  const { data } = await api('/api/pause', { method: 'POST', body: JSON.stringify({}) })
-  if (data.state) state = data.state
-  audio.playTick()
-  renderAll()
+  try {
+    const { data } = await api('/api/pause', { method: 'POST', body: JSON.stringify({}) })
+    if (data.state) state = data.state
+    audio.playTick()
+    renderAll()
+  } catch (err) {
+    showToast(`Pause toggle failed: ${err.message}`, true)
+  }
 })
 
 $('btnStep').addEventListener('click', async () => {
@@ -907,6 +1070,8 @@ $('btnStep').addEventListener('click', async () => {
       state = data.state
       renderAll()
     }
+  } catch (err) {
+    showToast(`Shift step failed: ${err.message}`, true)
   } finally {
     $('btnStep').disabled = false
   }
@@ -914,22 +1079,31 @@ $('btnStep').addEventListener('click', async () => {
 
 document.querySelectorAll('.speed-btn').forEach((b) => {
   b.addEventListener('click', async () => {
-    const { data } = await api('/api/speed', { method: 'POST', body: JSON.stringify({ speed: Number(b.dataset.speed) }) })
-    if (data.state) state = data.state
-    audio.playTick()
-    renderAll()
+    try {
+      const { data } = await api('/api/speed', { method: 'POST', body: JSON.stringify({ speed: Number(b.dataset.speed) }) })
+      if (data.state) state = data.state
+      audio.playTick()
+      renderAll()
+    } catch (err) {
+      showToast(`Speed change failed: ${err.message}`, true)
+    }
   })
 })
 
 $('btnNew').addEventListener('click', async () => {
-  const { data } = await api('/api/new', { method: 'POST', body: JSON.stringify({}) })
-  if (data.state) {
-    state = data.state
-    lastTickSeen = state.tick
-    lastDaySeen = state.day
-    editorDirty = false
-    audio.playGazetteHorn()
-    renderAll()
+  try {
+    const { data } = await api('/api/new', { method: 'POST', body: JSON.stringify({}) })
+    if (data.state) {
+      state = data.state
+      lastTickSeen = state.tick
+      lastDaySeen = state.day
+      editorDirty = false
+      audio.playGazetteHorn()
+      renderAll()
+      showToast('Fresh Clockwork Metropolis initialized!')
+    }
+  } catch (err) {
+    showToast(`Reset failed: ${err.message}`, true)
   }
 })
 
@@ -972,6 +1146,15 @@ document.querySelectorAll('#forgeGuildTabs .tab-btn').forEach((b) => {
 
 $('forgeCodeEditor').addEventListener('input', () => {
   editorDirty = true
+  syncForgeHighlight()
+})
+$('forgeCodeEditor').addEventListener('scroll', () => {
+  const ed = $('forgeCodeEditor')
+  const hl = $('forgeCodeHighlight')
+  if (hl) {
+    hl.scrollTop = ed.scrollTop
+    hl.scrollLeft = ed.scrollLeft
+  }
 })
 
 $('quickOrderForm').addEventListener('submit', (e) => {
@@ -990,31 +1173,41 @@ document.querySelectorAll('.preset-orders .chip').forEach((c) => {
 })
 
 $('btnEnactProposal').addEventListener('click', async () => {
-  const { data } = await api('/api/code', { method: 'POST', body: JSON.stringify({ enactProposal: true }) })
-  if (data.state) state = data.state
-  editorDirty = false
-  if (data.ok) {
-    audio.playForgeClang()
-    showForgeStatus(`✓ Enacted House Meridian v${data.revision.version}.`)
-  } else {
-    showForgeStatus(`✗ ${(data.problems || [data.error]).join(' | ')}`, true)
+  try {
+    const { data } = await api('/api/code', { method: 'POST', body: JSON.stringify({ enactProposal: true }) })
+    if (data.state) state = data.state
+    editorDirty = false
+    if (data.ok) {
+      audio.playForgeClang()
+      showForgeStatus(`✓ Enacted House Meridian v${data.revision.version}.`)
+      showToast(`Enacted House Meridian v${data.revision.version}!`)
+    } else {
+      showForgeStatus(`✗ ${(data.problems || [data.error]).join(' | ')}`, true)
+    }
+    renderAll()
+  } catch (err) {
+    showToast(`Enact failed: ${err.message}`, true)
   }
-  renderAll()
 })
 
 $('btnSaveCode').addEventListener('click', async () => {
   const code = $('forgeCodeEditor').value
   showForgeStatus('Verifying TypeScript doctrine across 5 urban rehearsals…')
-  const { data } = await api('/api/code', { method: 'POST', body: JSON.stringify({ code, note: 'Manual Syndicate Forge edit' }) })
-  if (data.state) state = data.state
-  editorDirty = false
-  if (data.ok) {
-    audio.playForgeClang()
-    showForgeStatus(`✓ Verified & deployed House Meridian v${data.revision.version}!`)
-  } else {
-    showForgeStatus(`✗ ${(data.problems || [data.error]).join(' | ')}`, true)
+  try {
+    const { data } = await api('/api/code', { method: 'POST', body: JSON.stringify({ code, note: 'Manual Syndicate Forge edit' }) })
+    if (data.state) state = data.state
+    editorDirty = false
+    if (data.ok) {
+      audio.playForgeClang()
+      showForgeStatus(`✓ Verified & deployed House Meridian v${data.revision.version}!`)
+      showToast(`Deployed House Meridian v${data.revision.version}!`)
+    } else {
+      showForgeStatus(`✗ ${(data.problems || [data.error]).join(' | ')}`, true)
+    }
+    renderAll()
+  } catch (err) {
+    showToast(`Deploy failed: ${err.message}`, true)
   }
-  renderAll()
 })
 
 $('btnRollback').addEventListener('click', () => doRollback())
@@ -1037,6 +1230,8 @@ $('parleyForm').addEventListener('submit', async (e) => {
     $('parleyInput').value = ''
     audio.playTick()
     renderAll()
+  } catch (err) {
+    showToast(`Parley failed: ${err.message}`, true)
   } finally {
     $('parleySendBtn').disabled = false
   }
@@ -1044,7 +1239,7 @@ $('parleyForm').addEventListener('submit', async (e) => {
 
 // Keyboard shortcuts when not typing in an input
 window.addEventListener('keydown', (e) => {
-  if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return
   if (e.code === 'Space') {
     e.preventDefault()
     $('btnPause').click()
@@ -1052,10 +1247,14 @@ window.addEventListener('keydown', (e) => {
     $('btnStep').click()
   } else if (e.key === 'f' || e.key === 'F') {
     openForge('meridian')
+  } else if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+    e.preventDefault()
+    toggleGuide()
   } else if (e.key === 'Escape') {
     $('forgeDrawer').classList.add('hidden')
     $('parleyModal').classList.add('hidden')
     $('gazetteModal').classList.add('hidden')
+    $('guideModal')?.classList.add('hidden')
   }
 })
 
@@ -1072,7 +1271,10 @@ if ($('btnTriggerQuant')) {
         state = data.state
         audio.playForgeClang()
         renderAll()
+        showToast('⚡ Synthesized fresh quant doctrine for House Meridian!')
       }
+    } catch (err) {
+      showToast(`Live quant synthesis failed: ${err.message}`, true)
     } finally {
       $('btnTriggerQuant').disabled = false
     }
@@ -1081,12 +1283,25 @@ if ($('btnTriggerQuant')) {
 
 try {
   const es = new EventSource('/api/coding-stream?sse=1')
+  es.addEventListener('snapshot', (e) => {
+    try {
+      const snap = JSON.parse(e.data)
+      if (state && snap.knowledge) {
+        state.knowledge = snap.knowledge
+        renderKnowledgePlaybook()
+      }
+    } catch {
+      // ignore parse error
+    }
+  })
   es.addEventListener('coding', (e) => {
     try {
       const ev = JSON.parse(e.data)
       if (state) {
         state.codingStream = [ev, ...(state.codingStream || []).filter((x) => x.id !== ev.id)].slice(0, 24)
+        if (ev.knowledge) state.knowledge = ev.knowledge
         renderCodingStream()
+        renderKnowledgePlaybook()
       }
     } catch {
       // ignore parse error

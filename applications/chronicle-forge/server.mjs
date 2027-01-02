@@ -114,6 +114,7 @@ export function createChronicleApp({ seed = 4180, floor = 1, liveCodingCooldownM
         ...harness.getDmSnapshot(),
       },
       liveCoding: liveCoding.statusSnapshot(),
+      knowledge: liveCoding.knowledgeSnapshot(16),
       tacticalPreview: computeTacticalPreview(state),
       telemetry: mind.telemetrySnapshot(),
       summary: buildTelemetry(state),
@@ -437,9 +438,43 @@ export function createChronicleApp({ seed = 4180, floor = 1, liveCodingCooldownM
         taunt: adaptation.taunt || `Welcome to ${nextDef.name}!`,
       }
       logEvent(state, `Dungeon Master adapted: "${state.dmAdaptation.doctrineTitle}" — ${state.dmAdaptation.taunt}`, 'boss')
+      liveCoding.recordFloorLesson({
+        key: `dm:floor:${nextFloorNum}:${state.dmAdaptation.doctrineTitle}`,
+        category: 'dm_counter',
+        rule: `${state.dmAdaptation.doctrineTitle}: ${state.dmAdaptation.diagnosis}`,
+        evidence: `Floor ${nextFloorNum} DM adaptation`,
+        scoreDelta: 4,
+        author: 'dm',
+        outcome: 'verified',
+        tags: ['dm', `floor-${nextFloorNum}`],
+      })
     }
     liveCoding.inspectTurnTelemetry({ newFloor: true })
     return { ok: true, adaptation, state: snapshot() }
+  }
+
+  async function startShowcase() {
+    liveCoding.setEnabled(true)
+    const trig = await liveCoding.triggerAgent(
+      'seraphina',
+      'Auto-Dungeon Showcase: optimize hazard knockbacks, keg dominoes, and 2-ply party combo setups',
+      { triggerKind: 'showcase', force: true },
+    )
+    liveCoding.recordFloorLesson({
+      key: `showcase:floor:${state.floor}`,
+      category: 'party_tactic',
+      rule: 'Coordinate Paladin knockbacks with Arcanist freeze/shatter and keg domino blasts to clear floors rapidly.',
+      evidence: `Floor ${state.floor} Auto-Dungeon Showcase started`,
+      scoreDelta: 2,
+      author: 'seraphina',
+      outcome: 'verified',
+      tags: ['showcase', 'party'],
+    })
+    if (state.status === 'playing' && !stepping) {
+      await stepOnce()
+    }
+    setAuto(true, 650)
+    return { ok: true, triggered: Boolean(trig?.ok), autoRunning, state: snapshot() }
   }
 
   function newRun({ seed: newSeed, floor: newFloor = 1, keepGambits = false } = {}) {
@@ -486,6 +521,8 @@ export function createChronicleApp({ seed = 4180, floor = 1, liveCodingCooldownM
     getHeroDetail,
     getDmDetail: () => ({ ...state.dmAdaptation, ...harness.getDmSnapshot() }),
     getCodingStream: (opts) => liveCoding.getStream(opts),
+    subscribeCodingStream: (fn) => liveCoding.subscribeStream(fn),
+    startShowcase,
     triggerLiveCoding,
     toggleLiveCoding,
     forgeRelicAndEncounter,
@@ -519,6 +556,7 @@ function sendJson(res, status, data) {
 
 export function createAppServer(opts = {}) {
   const app = createChronicleApp(opts)
+  const sseClients = new Set()
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', 'http://localhost')
@@ -538,7 +576,39 @@ export function createAppServer(opts = {}) {
       if (path === '/api/coding-stream' && method === 'GET') {
         const limit = url.searchParams.get('limit') || 30
         const agent = url.searchParams.get('agent') || null
+        const wantsSse =
+          url.searchParams.get('sse') === '1' ||
+          String(req.headers.accept || '').includes('text/event-stream')
+        if (wantsSse) {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+          })
+          const send = (evName, data) => {
+            if (res.writableEnded || res.destroyed) return
+            res.write(`event: ${evName}\ndata: ${JSON.stringify(data)}\n\n`)
+          }
+          send('snapshot', app.getCodingStream({ limit, agent }))
+          const unsub = app.subscribeCodingStream((payload) => send('coding', payload))
+          const hb = setInterval(() => {
+            if (!res.writableEnded && !res.destroyed) res.write(': keepalive\n\n')
+          }, 12000)
+          hb.unref?.()
+          const cleanup = () => {
+            clearInterval(hb)
+            unsub()
+            sseClients.delete(cleanup)
+            if (!res.writableEnded) res.end()
+          }
+          sseClients.add(cleanup)
+          req.on('close', cleanup)
+          return
+        }
         return sendJson(res, 200, app.getCodingStream({ limit, agent }))
+      }
+      if (path === '/api/showcase' && method === 'POST') {
+        return sendJson(res, 200, await app.startShowcase())
       }
       if (path === '/api/coding-stream/toggle' && method === 'POST') {
         const body = await readJsonBody(req)
@@ -617,6 +687,7 @@ export function createAppServer(opts = {}) {
 
   server.app = app
   server.on('close', () => {
+    for (const cleanup of [...sseClients]) cleanup()
     app.close().catch(() => {})
   })
   return server

@@ -29,6 +29,8 @@ import {
   ensureLiveCodingLoops,
   checkAndTriggerAutoCoding,
   getPublicLiveCodingState,
+  getPublicKnowledgeSnapshot,
+  runShowcaseInvestigation,
 } from './agents.mjs'
 
 const ROOT_DIR = fileURLToPath(new URL('.', import.meta.url))
@@ -67,14 +69,76 @@ function sendJson(res, status, data) {
   res.end(body)
 }
 
-export function createNoirServer({ caseId = 0, seed = null, forceOffline = false, autoTick = true } = {}) {
+export function createNoirServer({
+  caseId = 0,
+  seed = null,
+  forceOffline = false,
+  autoTick = true,
+  idlePauseMs = 15_000,
+} = {}) {
   let hotel = createHotel({ caseId, seed })
+  hotel.paused = true
   const mind = createMind({ forceOffline })
   ensureLiveCodingLoops(hotel, mind)
   let stepping = false
   let tickTimer = null
   let cachedHealth = null
   let lastHealthAt = 0
+  let seenAt = 0
+  let clientConnected = false
+  let manuallyPaused = false
+  let idleAutoPaused = false
+  const sseClients = new Set()
+
+  function touchClient({ autoResume = true } = {}) {
+    seenAt = Date.now()
+    if (!clientConnected) {
+      clientConnected = true
+      if (autoResume && !manuallyPaused && hotel.caseStatus === 'active') {
+        hotel.paused = false
+        idleAutoPaused = false
+      }
+    } else if (idleAutoPaused && autoResume && !manuallyPaused && hotel.caseStatus === 'active') {
+      hotel.paused = false
+      idleAutoPaused = false
+    }
+  }
+
+  function buildCodingStreamPayload() {
+    const live = getPublicLiveCodingState(hotel, mind)
+    return {
+      ok: true,
+      beat: hotel.beat,
+      time: getPublicState(hotel).time,
+      caseStatus: hotel.caseStatus,
+      ...live,
+    }
+  }
+
+  function broadcastCodingStream() {
+    if (!sseClients.size) return
+    const payload = `event: coding\ndata: ${JSON.stringify(buildCodingStreamPayload())}\n\n`
+    for (const client of [...sseClients]) {
+      try {
+        client.write(payload)
+      } catch {
+        sseClients.delete(client)
+      }
+    }
+  }
+
+  const sseHeartbeat = setInterval(() => {
+    if (!sseClients.size) return
+    seenAt = Date.now()
+    for (const client of [...sseClients]) {
+      try {
+        client.write(': keepalive\n\n')
+      } catch {
+        sseClients.delete(client)
+      }
+    }
+  }, 5000)
+  sseHeartbeat.unref?.()
 
   async function getCachedHealth() {
     const now = Date.now()
@@ -89,6 +153,9 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
     const liveCoding = getPublicLiveCodingState(hotel, mind)
     return {
       ...getPublicState(hotel),
+      idleAutoPaused,
+      seenAt,
+      knowledge: getPublicKnowledgeSnapshot(hotel, mind, 16),
       liveCoding: {
         ada: liveCoding.ada,
         suspects: liveCoding.suspects,
@@ -107,10 +174,26 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
       if (hotel.caseStatus !== 'active' && !hotel.verdict) {
         await generateVerdict(hotel, mind)
       }
+      broadcastCodingStream()
       return result
     } finally {
       stepping = false
     }
+  }
+
+  function checkIdlePause() {
+    if (!seenAt) {
+      hotel.paused = true
+      return true
+    }
+    if (sseClients.size === 0 && Date.now() - seenAt > idlePauseMs) {
+      if (!hotel.paused) {
+        hotel.paused = true
+        idleAutoPaused = true
+      }
+      return true
+    }
+    return false
   }
 
   function scheduleNextTick() {
@@ -119,6 +202,7 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
     const intervalMs = hotel.speed >= 2 ? 2600 : 5600
     tickTimer = setTimeout(async () => {
       try {
+        checkIdlePause()
         if (!hotel.paused && hotel.caseStatus === 'active' && !stepping) {
           await runBeatSafe()
         }
@@ -144,28 +228,51 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
           game: 'noir-ledger',
           beat: hotel.beat,
           time: getPublicState(hotel).time,
+          paused: hotel.paused,
+          idleAutoPaused,
+          seenAt,
           caseStatus: hotel.caseStatus,
           blackoutActive: hotel.blackout.active,
           offline: mind.offline,
           tinker,
           telemetryCount: mind.telemetry.recent(50).length,
+          knowledgeCount: mind.knowledgeLedger?.size?.() ?? 0,
         })
       }
 
       if (path === '/api/state' && req.method === 'GET') {
+        touchClient({ autoResume: true })
         await getCachedHealth()
         return sendJson(res, 200, buildStatePayload())
       }
 
       if (path === '/api/coding-stream' && req.method === 'GET') {
-        const live = getPublicLiveCodingState(hotel, mind)
-        return sendJson(res, 200, {
-          ok: true,
-          beat: hotel.beat,
-          time: getPublicState(hotel).time,
-          caseStatus: hotel.caseStatus,
-          ...live,
-        })
+        touchClient({ autoResume: false })
+        const wantsSse =
+          url.searchParams.get('sse') === '1' ||
+          String(req.headers.accept || '').includes('text/event-stream')
+        if (wantsSse) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+          })
+          res.write(`event: coding\ndata: ${JSON.stringify(buildCodingStreamPayload())}\n\n`)
+          sseClients.add(res)
+          req.on('close', () => {
+            sseClients.delete(res)
+          })
+          return
+        }
+        return sendJson(res, 200, buildCodingStreamPayload())
+      }
+
+      if (path === '/api/showcase' && req.method === 'POST') {
+        touchClient({ autoResume: true })
+        manuallyPaused = false
+        const showcase = await runShowcaseInvestigation(hotel, mind)
+        broadcastCodingStream()
+        return sendJson(res, 200, { ...showcase, state: buildStatePayload() })
       }
 
       if (path === '/api/move' && req.method === 'POST') {
@@ -185,6 +292,7 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
             allowSuspects: false,
             awaitLiveCoding: mind.offline,
           })
+          broadcastCodingStream()
         }
         return sendJson(res, 200, { ok: true, ...result, state: buildStatePayload() })
       }
@@ -293,14 +401,18 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
       }
 
       if (path === '/api/ada/order' && req.method === 'POST') {
+        touchClient({ autoResume: false })
         const body = await readJsonBody(req)
         const outcome = await orderAda(hotel, mind, body.directive)
+        broadcastCodingStream()
         return sendJson(res, outcome.ok ? 200 : 422, { ...outcome, state: buildStatePayload() })
       }
 
       if (path === '/api/ada/code' && req.method === 'POST') {
+        touchClient({ autoResume: false })
         const body = await readJsonBody(req)
         const outcome = await updateAdaCodeDirect(hotel, body.code, body.note || 'Manual Detective edit')
+        broadcastCodingStream()
         return sendJson(res, outcome.ok ? 200 : 422, { ...outcome, state: buildStatePayload() })
       }
 
@@ -333,8 +445,11 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
       }
 
       if (path === '/api/pause' && req.method === 'POST') {
+        touchClient({ autoResume: false })
         const body = await readJsonBody(req)
         hotel.paused = body.paused === undefined ? !hotel.paused : Boolean(body.paused)
+        manuallyPaused = hotel.paused
+        if (!hotel.paused) idleAutoPaused = false
         return sendJson(res, 200, { ok: true, paused: hotel.paused, state: buildStatePayload() })
       }
 
@@ -352,12 +467,15 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
       }
 
       if (path === '/api/new' && req.method === 'POST') {
+        touchClient({ autoResume: false })
         const body = await readJsonBody(req)
         const nextCaseId = body.caseId !== undefined ? Number(body.caseId) : (hotel.caseId + 1) % 3
         const nextSeed = body.seed !== undefined && body.seed !== '' && body.seed !== null ? Number(body.seed) : null
         hotel = createHotel({ caseId: nextCaseId, seed: nextSeed })
+        hotel.paused = manuallyPaused
         ensureLiveCodingLoops(hotel, mind)
         mind.telemetry.clear()
+        broadcastCodingStream()
         return sendJson(res, 200, { ok: true, state: buildStatePayload() })
       }
 
@@ -404,7 +522,20 @@ export function createNoirServer({ caseId = 0, seed = null, forceOffline = false
     getHotel: () => hotel,
     mind,
     runBeatSafe,
+    checkIdlePause,
+    setSeenAtForTest: (ts) => {
+      seenAt = ts
+    },
     async close() {
+      clearInterval(sseHeartbeat)
+      for (const client of [...sseClients]) {
+        try {
+          client.end()
+        } catch {
+          // ignore
+        }
+      }
+      sseClients.clear()
       if (tickTimer) {
         clearTimeout(tickTimer)
         tickTimer = null

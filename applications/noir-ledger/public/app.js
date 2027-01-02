@@ -5,19 +5,41 @@
 // and Procedural Noir Web Audio (rain, vibraphone, typewriter, brass sting, blackout thunder).
 import { BlueprintRenderer } from './blueprint.js'
 
-// --- Procedural Noir Web Audio (Zero External Assets) ---
+// --- Procedural Noir Web Audio (Zero External Assets, Default ON & Auto-Unlocked on First Gesture) ---
 class NoirAudio {
   constructor() {
-    this.enabled = false
+    let saved = null
+    try {
+      saved = localStorage.getItem('noir_audio_enabled')
+    } catch {
+      // ignore storage errors
+    }
+    this.enabled = saved === null ? true : saved !== '0'
     this.ctx = null
     this.rainGain = null
+    this.unlocked = false
+  }
+
+  unlockOnGesture() {
+    if (!this.enabled || this.unlocked) return
+    this.unlocked = true
+    this.ensureCtx()
+    if (this.rainGain && this.ctx) {
+      this.rainGain.gain.setTargetAtTime(0.035, this.ctx.currentTime, 0.25)
+    }
   }
 
   toggle() {
     this.enabled = !this.enabled
+    try {
+      localStorage.setItem('noir_audio_enabled', this.enabled ? '1' : '0')
+    } catch {
+      // ignore storage errors
+    }
     if (this.enabled) {
+      this.unlocked = true
       this.ensureCtx()
-      if (this.rainGain) this.rainGain.gain.setTargetAtTime(0.035, this.ctx.currentTime, 0.25)
+      if (this.rainGain && this.ctx) this.rainGain.gain.setTargetAtTime(0.035, this.ctx.currentTime, 0.25)
       this.playVibraphone()
     } else if (this.rainGain && this.ctx) {
       this.rainGain.gain.setTargetAtTime(0.0001, this.ctx.currentTime, 0.2)
@@ -431,6 +453,11 @@ function applyState(next) {
 
   if (state.contradictions.length > lastContraCount) {
     audio.playBrassSting()
+    blueprint.triggerContradictionSlam(state.detective?.room)
+    document.body.classList.remove('contra-slam')
+    void document.body.offsetWidth
+    document.body.classList.add('contra-slam')
+    setTimeout(() => document.body.classList.remove('contra-slam'), 520)
   }
   lastContraCount = state.contradictions.length
 
@@ -950,6 +977,7 @@ function renderAdaWorkshop() {
 
   renderCspObservatory()
   renderLiveCodingStream()
+  renderKnowledgePlaybook()
 
   const dec =
     ada.lastDecision ||
@@ -1133,6 +1161,38 @@ function renderLiveCodingStream() {
         })
         .join('')
     : '<p class="muted">Autonomous code-writing stream armed: Ada rewrites her CSP protocol on contradictions, secret passages, or blackout; cornered suspects adapt in the shadows.</p>'
+}
+
+function renderKnowledgePlaybook() {
+  const kb = state?.knowledge
+  const metaEl = $('knowledgeMeta')
+  const listEl = $('knowledgePlaybookList')
+  if (!metaEl || !listEl) return
+  if (!kb || !Array.isArray(kb.entries) || !kb.entries.length) {
+    metaEl.textContent = '0 lessons · cross-case memory'
+    listEl.innerHTML =
+      '<p class="muted">Verified CSP deductions, secret-passage findings, and Ada protocol upgrades accumulate here across beats &amp; cases.</p>'
+    return
+  }
+  metaEl.textContent = `${kb.verifiedCount || 0} verified · ${kb.rejectedCount || 0} pitfalls · ${kb.count} total`
+  listEl.innerHTML = kb.entries
+    .slice(0, 8)
+    .map((e) => {
+      const cls = e.redacted ? 'redacted' : e.outcome === 'rejected' ? 'pitfall' : 'verified'
+      const badge = e.redacted ? 'SEALED' : String(e.category || 'tactic').toUpperCase()
+      const authorLabel = e.redacted ? 'Syndicate Signal' : e.author === 'ada' ? 'Inspector Ada' : e.author
+      return `
+        <div class="kb-entry ${cls}">
+          <div class="kb-entry-top">
+            <span class="kb-pill ${cls}">${escapeHtml(badge)}</span>
+            <span class="kb-author">${escapeHtml(authorLabel)}</span>
+            <span class="muted">×${e.observations || 1}</span>
+          </div>
+          <div class="kb-rule">${escapeHtml(e.rule)}</div>
+          ${e.evidence ? `<div class="kb-evidence">${escapeHtml(e.evidence)}</div>` : ''}
+        </div>`
+    })
+    .join('')
 }
 
 function renderAccuseTab() {
@@ -1411,6 +1471,7 @@ async function handleInspect(searchPassage = false) {
     const res = await api('/api/inspect', 'POST', { searchPassage })
     if ((res.found?.length || 0) + (res.wiresChecked?.length || 0) + (res.discoveredPassages?.length || 0) > 0) {
       audio.playVibraphone()
+      blueprint.triggerClueFlash(state?.detective?.room)
     } else {
       audio.playTypewriter()
     }
@@ -1564,9 +1625,43 @@ $('btnStep').addEventListener('click', async () => {
   }
 })
 
+$('btnAudio').textContent = audio.enabled ? '♪ Noir Audio: On' : '♪ Noir Audio: Off'
+const unlockAudioOnce = () => {
+  audio.unlockOnGesture()
+  window.removeEventListener('pointerdown', unlockAudioOnce)
+  window.removeEventListener('keydown', unlockAudioOnce)
+}
+window.addEventListener('pointerdown', unlockAudioOnce, { passive: true })
+window.addEventListener('keydown', unlockAudioOnce, { passive: true })
+
 $('btnAudio').addEventListener('click', () => {
   const on = audio.toggle()
   $('btnAudio').textContent = on ? '♪ Noir Audio: On' : '♪ Noir Audio: Off'
+})
+
+$('btnMidnightShowcase')?.addEventListener('click', async () => {
+  const btn = $('btnMidnightShowcase')
+  btn.disabled = true
+  const prevLabel = btn.textContent
+  btn.textContent = '⚡ Launching Midnight Cat-and-Mouse…'
+  try {
+    audio.unlockOnGesture()
+    audio.playVibraphone()
+    const res = await api('/api/showcase', 'POST', {})
+    if (res.state) applyState(res.state)
+    switchDrawerTab('ada')
+    blueprint.triggerClueFlash(state?.detective?.room)
+    $('codingStreamFeed')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    $('adaForgeStatus').className = 'status-msg ok'
+    $('adaForgeStatus').textContent =
+      '⚡ Live Midnight Showcase active! Storm Clock running, Ada CSP audit hot-swapped & encrypted syndicate counter-adaptation triggered.'
+  } catch (err) {
+    $('adaForgeStatus').className = 'status-msg err'
+    $('adaForgeStatus').textContent = err.message
+  } finally {
+    btn.disabled = false
+    btn.textContent = prevLabel
+  }
 })
 
 $('btnNewCase').addEventListener('click', async () => {
@@ -1684,6 +1779,11 @@ async function runConfrontation(proofType) {
     const conf = res.confrontation
     if (conf) {
       audio.playBrassSting()
+      blueprint.triggerContradictionSlam(state?.detective?.room)
+      document.body.classList.remove('contra-slam')
+      void document.body.offsetWidth
+      document.body.classList.add('contra-slam')
+      setTimeout(() => document.body.classList.remove('contra-slam'), 520)
       const badge = String(conf.outcome || 'breakdown').toUpperCase().replace(/_/g, ' ')
       $('intContraFlash').textContent = `⚖️ ${badge}: ${conf.revealedIntel || conf.reply}`
       $('intContraFlash').classList.remove('hidden')
@@ -1926,7 +2026,33 @@ $('btnSubmitAccuse').addEventListener('click', async () => {
   }
 })
 
-// Boot & live state polling
+// Boot, SSE Live Coding Stream & State Polling
+let codingEventSource = null
+function connectCodingStreamSse() {
+  if (typeof EventSource === 'undefined') return
+  try {
+    codingEventSource?.close()
+    codingEventSource = new EventSource('/api/coding-stream?sse=1')
+    codingEventSource.addEventListener('coding', (ev) => {
+      try {
+        const data = JSON.parse(ev.data)
+        if (data?.ok && state) {
+          state.liveCoding = { ada: data.ada, suspects: data.suspects, stream: data.stream }
+          if (data.csp) state.csp = data.csp
+          if (data.knowledge) state.knowledge = data.knowledge
+          renderCspObservatory()
+          renderLiveCodingStream()
+          renderKnowledgePlaybook()
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    })
+  } catch {
+    // fallback to polling
+  }
+}
+
 async function poll() {
   try {
     const next = await api('/api/state')
@@ -1937,4 +2063,5 @@ async function poll() {
 }
 
 poll()
+connectCodingStreamSse()
 setInterval(poll, 2200)

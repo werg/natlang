@@ -15,7 +15,21 @@ const file = process.env.EMBERDEEP_SAVE || join(saveDir, 'hold.json')
 mkdirSync(saveDir, { recursive: true })
 const port = Number(process.env.PORT || 4174)
 
-let s = existsSync(file) && !process.env.EMBERDEEP_NEW ? JSON.parse(readFileSync(file, 'utf8')) : fresh(Number(process.env.EMBERDEEP_SEED || 7))
+function loadHold() {
+  const seed = Number(process.env.EMBERDEEP_SEED || 7)
+  if (!existsSync(file) || process.env.EMBERDEEP_NEW) return fresh(seed)
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    if (parsed && Array.isArray(parsed.dwarves) && Array.isArray(parsed.tiles)) return parsed
+    console.warn('Emberdeep · save file missing expected fields, starting a fresh hold.')
+    return fresh(seed)
+  } catch (err) {
+    console.warn('Emberdeep · corrupted save file, falling back to fresh hold:', err?.message || err)
+    return fresh(seed)
+  }
+}
+
+let s = loadHold()
 let mind = createMind()
 // The hold waits for the overseer: it opens paused, and it pauses itself when nobody has looked for a while,
 // so a game is never lost to an unattended clock.
@@ -134,6 +148,7 @@ function view(since) {
     activeCoders: obs.activeCoders,
     lineages: obs.lineages,
     telemetry: obs.telemetry,
+    knowledge: obs.knowledge,
     unstableTiles: unstableTilesSnapshot(s),
     floodTiles: floodTilesSnapshot(s),
     steamVents: (s.steamVents ?? []).filter((v) => v.until > s.t),

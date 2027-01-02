@@ -27,6 +27,12 @@
       <div class="world-pills">
         <div class="pill" id="epoch-pill">Epoch <strong>1</strong></div>
         <div class="pill season-pill" id="season-pill">Spring Tide</div>
+        <select id="scenario-select" class="btn scenario-select" title="Select World-Age Ascension Scenario" aria-label="Ascension Scenario">
+          <option value="age_of_wonders">☀ Age of Wonders</option>
+          <option value="first_contact_harmony">🕊 First Contact Harmony</option>
+          <option value="volcanic_winter">🌋 Volcanic Winter Survival</option>
+        </select>
+        <div class="pill ascension-pill" id="ascension-pill" title="Current Ascension Scenario progress">☀ 0%</div>
         <div class="pill crisis-pill hidden" id="crisis-pill"></div>
         <div class="pill tinker-pill" id="tinker-pill" title="Tinker API inference status">
           <span class="dot"></span>
@@ -35,7 +41,8 @@
       </div>
 
       <div class="top-controls">
-        <button id="btn-pause" class="btn btn-accent" title="Pause or Resume living simulation">Pause</button>
+        <button id="btn-showcase" class="btn btn-whisper" title="1-click showcase: drop a Monolith, summon a Monsoon, whisper inspiration to Tideborn &amp; open live diff + myth log">✦ Live Genesis Showcase</button>
+        <button id="btn-pause" class="btn btn-accent" title="Pause or Resume living simulation (Space)">Pause</button>
         <button id="btn-step" class="btn" title="Advance one epoch">+1 Epoch</button>
         <div class="speed-group" role="group" aria-label="Simulation speed">
           <button class="speed-btn" data-speed="0.5">0.5×</button>
@@ -43,7 +50,7 @@
           <button class="speed-btn" data-speed="2">2×</button>
           <button class="speed-btn" data-speed="4">4×</button>
         </div>
-        <button id="btn-lens" class="btn btn-lens" title="Toggle Biosphere vs Culture Lens">Lens: Culture</button>
+        <button id="btn-lens" class="btn btn-lens" title="Toggle Biosphere vs Culture Lens (L)">Lens: Culture</button>
         <select id="heatmap-select" class="btn heatmap-select" title="Cellular-Automata Spatial Field Heatmap Overlay" aria-label="Cellular field heatmap layer">
           <option value="off">Field: Off</option>
           <option value="fertility">Field: Fertility</option>
@@ -52,8 +59,8 @@
           <option value="fauna">Field: Fauna</option>
           <option value="threat">Field: Threat</option>
         </select>
-        <button id="btn-audio" class="btn" title="Toggle serene procedural ambient audio">Audio: Off</button>
-        <button id="btn-drawer" class="btn" title="Toggle Tribe Chronicle & Codebase Inspector">Tribes</button>
+        <button id="btn-audio" class="btn btn-accent" title="Toggle serene procedural ambient audio">Audio: On</button>
+        <button id="btn-drawer" class="btn" title="Toggle Tribe Chronicle &amp; Codebase Inspector (T)">Tribes</button>
         <button id="btn-new" class="btn btn-subtle" title="Generate a brand-new procedural archipelago">New Planet</button>
       </div>
     </header>
@@ -164,7 +171,10 @@
       <div id="subtab-code" class="subtab-pane active">
         <div class="code-meta" id="code-meta"></div>
         <div class="rehearsal-badges" id="rehearsal-badges"></div>
-        <textarea id="code-editor" spellcheck="false" aria-label="Tribe TypeScript Civilization Routine"></textarea>
+        <div class="code-editor-shell">
+          <pre id="code-highlight" class="code-highlight" aria-hidden="true"></pre>
+          <textarea id="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Tribe TypeScript Civilization Routine"></textarea>
+        </div>
         <div class="code-actions">
           <button id="btn-apply-code" class="btn btn-accent">Verify &amp; Commit Edit</button>
           <button id="btn-rollback" class="btn">Rollback</button>
@@ -206,6 +216,10 @@
       </div>
 
       <div id="subtab-telemetry" class="subtab-pane">
+        <div class="section-label">📖 Archipelago Myth &amp; Survival Playbook <span id="knowledge-playbook-meta" style="opacity:0.75;font-weight:400">(0 lessons)</span></div>
+        <div id="knowledge-playbook-list" class="card-list">
+          <div class="info-card">Verified tribal myths, survival breakthroughs &amp; live code lessons accumulate here across epochs.</div>
+        </div>
         <div class="section-label">Autonomous Code-Writing Loops</div>
         <div id="coding-loops-grid" class="loops-grid"></div>
         <div class="section-label">Autonomous Code-Writing Stream</div>
@@ -216,6 +230,22 @@
         <div id="telemetry-list" class="card-list"></div>
       </div>
     </aside>
+    <!-- Celebratory World Chronicle / Ascension Summary Modal -->
+    <div id="ascension-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="World Ascension Chronicle">
+      <div class="modal-box glass-panel">
+        <div class="ascension-sigil" id="ascension-sigil">☀</div>
+        <div class="ascension-eyebrow">WORLD-AGE ASCENSION ACHIEVED</div>
+        <h2 id="ascension-title">Age of Wonders</h2>
+        <p id="ascension-subtitle" class="ascension-subtitle"></p>
+        <div id="ascension-stats" class="ascension-stats"></div>
+        <div class="section-label" style="text-align:left;margin-top:12px">Myths Woven Across the Archipelago</div>
+        <div id="ascension-myths" class="ascension-myths"></div>
+        <div class="ascension-actions">
+          <button id="btn-keep-sandboxing" class="btn btn-accent">✦ Keep Sandboxing</button>
+          <button id="btn-ascension-new" class="btn">Generate New Planet</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/app.js"></script>

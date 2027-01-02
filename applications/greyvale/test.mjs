@@ -2819,18 +2819,55 @@ test('Iteration 5: TypeScript syntax highlighting, diff rendering, mind coordina
   process.env.GREYVALE_MODEL = 'off'
   const app = await startGreyvaleServer({ port: 0, saveFile: join(dir, 'river.json'), quiet: true })
   try {
-    for (const apiPath of ['/api/health', '/api/field', '/api/rumors', '/api/coding-stream', '/api/mind/mira']) {
+    for (const apiPath of ['/api/health', '/api/state', '/api/field', '/api/rumors', '/api/coding-stream', '/api/mind/mira']) {
       const res = await fetch(app.origin + apiPath)
       assert.equal(res.status, 200, apiPath + ' must return 200 OK')
       const body = await res.json()
       assert.ok(body && typeof body === 'object', apiPath + ' must return valid JSON')
       if (apiPath === '/api/health') assert.equal(body.ok, true)
+      if (apiPath === '/api/state' || apiPath === '/api/coding-stream') {
+        assert.ok(body.knowledge && body.knowledge.count >= 1, apiPath + ' must expose Valley Epistemic Playbook')
+      }
       if (apiPath === '/api/mind/mira') {
         assert.equal(body.id, 'mira')
         assert.equal(typeof body.x, 'number', '/api/mind/:id must expose numeric x for 3D camera focus')
         assert.equal(typeof body.z, 'number', '/api/mind/:id must expose numeric z for 3D camera focus')
       }
     }
+
+    // 1-click Code Rollback endpoint: apply v2, then roll back cleanly to v1
+    const ashBefore = await fetch(app.origin + '/api/mind/ash').then((r) => r.json())
+    const applyRes = await fetch(app.origin + '/api/mind/ash/evolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({ mode: 'apply', routine: 'await this.wait(7)', note: 'Temp routine' }),
+    }).then((r) => r.json())
+    assert.equal(applyRes.ok, true)
+    const rbRes = await fetch(app.origin + '/api/mind/ash/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: app.origin },
+      body: JSON.stringify({}),
+    }).then((r) => r.json())
+    assert.equal(rbRes.ok, true)
+    assert.equal(rbRes.routine, ashBefore.routine)
+
+    // Corrupted save fallback + transient createMinds tier failure recovery
+    let flakyAttempts = 0
+    const flakyMinds = createMinds({
+      tiers: {
+        local: async () => {
+          flakyAttempts++
+          if (flakyAttempts === 1) throw new Error('transient proxy drop')
+          return { name: 'local', runtime: { run: async () => ({ value: 'stay', probabilities: null }) }, scored: false }
+        },
+        frontier: async () => ({ name: 'frontier', runtime: { run: async () => ({}) }, scored: false }),
+      },
+      log: () => {},
+    })
+    await assert.rejects(flakyMinds.run('plan', { words: 'x', world: {} }, { tier: 'local' }), /transient proxy drop/)
+    const recovered = await flakyMinds.run('plan', { words: 'x', world: {} }, { tier: 'local' })
+    assert.ok(recovered && flakyAttempts === 2, 'createMinds clears failed tier init so subsequent calls recover')
+    await flakyMinds.close()
 
     for (const staticPath of [
       '/',

@@ -1,6 +1,6 @@
 // Chronicle Forge — Programmatic Gambit Codebase Harness & Training Arena.
 // Runs every Hero's TypeScript Gambit and the Dungeon Master's Monster AI Doctrine inside
-// QuickJS (`../routines/sandbox.mjs`), verifies every rewrite via TypeScript typechecking +
+// Native V8 (`../routines/sandbox.mjs`), verifies every rewrite via TypeScript typechecking +
 // 5+ headless combat dummy rehearsals (`../routines/harness.mjs`), and tracks versions/diffs/rollback.
 
 import { readFileSync } from 'node:fs'
@@ -28,7 +28,7 @@ export function cleanGambitCode(raw = '') {
 }
 
 /**
- * Guest helper installer for Hero Gambits (stringified into QuickJS — must have zero outer closures!).
+ * Guest helper installer for Hero Gambits (stringified into Native V8 — must have zero outer closures!).
  */
 export function installHeroHelpers(ctx) {
   const MANA = {
@@ -1362,7 +1362,7 @@ export function installHeroHelpers(ctx) {
 }
 
 /**
- * Guest helper installer for Dungeon Master AI Doctrines (stringified into QuickJS — zero outer closures!).
+ * Guest helper installer for Dungeon Master AI Doctrines (stringified into Native V8 — zero outer closures!).
  */
 export function installDmHelpers(ctx) {
   const tileMap = new Map()
@@ -2652,7 +2652,7 @@ export function createPartyHarness() {
     },
 
     /**
-     * Execute one Hero's TypeScript Gambit inside QuickJS.
+     * Execute one Hero's TypeScript Gambit inside Native V8.
      * Supports `await ctx.decide(...)` suspension + replay via `resolveDecision`.
      */
     async runHeroGambit(dungeonState, heroId, resolveDecision) {
@@ -2705,7 +2705,7 @@ export function createPartyHarness() {
       }
     },
 
-    /** Execute the Dungeon Master's Monster AI Doctrine for one monster inside QuickJS. */
+    /** Execute the Dungeon Master's Monster AI Doctrine for one monster inside Native V8. */
     async runDmDecision(dungeonState, enemyId) {
       const code = dmStore.code()
       const obs = buildDmObservation(dungeonState, enemyId, dmState)
