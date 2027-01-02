@@ -1817,10 +1817,18 @@ class LatticeKbSidecarEngine:
         candidate_paths: list[Path] = []
         if dataset_path_raw:
             candidate_paths.append(Path(str(dataset_path_raw)).resolve())
-        elif self.causal_outcomes_path is not None:
-            candidate_paths.append(self.causal_outcomes_path)
         elif domain_root is not None:
             candidate_paths.append(domain_root / ".natlang" / "kb" / "causal_note_outcomes.jsonl")
+        elif self.causal_outcomes_path is not None:
+            candidate_paths.append(self.causal_outcomes_path)
+        elif not rows:
+            seen_paths: set[Path] = set()
+            for bank in self._all_banks_snapshot():
+                if bank.domain_root is not None:
+                    p = (bank.domain_root / ".natlang" / "kb" / "causal_note_outcomes.jsonl").resolve()
+                    if p not in seen_paths:
+                        seen_paths.add(p)
+                        candidate_paths.append(p)
         for path in candidate_paths:
             if path.is_file():
                 for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -1937,37 +1945,76 @@ class LatticeKbSidecarEngine:
 
         pre_val_auc, pre_gap = _eval_lattice_val()
 
+        # Snapshot pre-training weights so we can roll back strictly if held-out validation regresses.
+        pre_router_sd = {k: v.detach().clone() for k, v in self.shared_router.state_dict().items()}
+        pre_walker_sd = {k: v.detach().clone() for k, v in self.shared_walker.state_dict().items()}
+        prox_lambda = max(0.0, float(body.get("prox_lambda", 0.05)))
+        force_accept = bool(body.get("force_accept", body.get("forceAccept", False)))
+        ref_params = [p.detach().clone() for p in list(self.shared_router.parameters()) + list(self.shared_walker.parameters())]
+
         params = list(self.shared_router.parameters()) + list(self.shared_walker.parameters())
-        opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
-        self.shared_router.train()
-        self.shared_walker.train()
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-3)
         final_loss = 0.0
-        for _ in range(steps):
+        best_val_auc = pre_val_auc
+        best_gap = pre_gap
+        best_router_sd = pre_router_sd
+        best_walker_sd = pre_walker_sd
+        eval_every = max(1, min(5, steps // 4 if steps >= 4 else 1))
+
+        for step_idx in range(1, steps + 1):
+            # Keep write coordinates in sync with updated router weights to prevent write/read drift.
+            self.shared_router.eval()
+            with torch.no_grad():
+                train_mem = self._new_memory()
+                train_mem.write(tr_n[pos_mask], tr_n[pos_mask])
+            self.shared_router.train()
+            self.shared_walker.train()
             opt.zero_grad(set_to_none=True)
             ro = train_mem.read(tr_q, return_details=False)
             pred = F.normalize(ro.values.float(), dim=-1, eps=1e-8)
             cos = (pred * tr_n).sum(dim=-1)
-            # Push helped pairs toward +1.0 and hurt pairs below 0.0 with margin.
+            # Push helped pairs toward +1.0 and hurt pairs below 0.0 with margin + proximal L2 anchor.
             pos_loss = F.relu(0.85 - cos[pos_mask]).mean()
             neg_mask = ~pos_mask
             neg_loss = F.relu(cos[neg_mask] - 0.10).mean() if bool(neg_mask.any()) else torch.tensor(0.0)
-            loss = pos_loss + neg_loss
+            prox_loss = torch.tensor(0.0)
+            if prox_lambda > 0.0:
+                prox_loss = sum(((p - ref) ** 2).mean() for p, ref in zip(params, ref_params)) / max(1, len(params))
+            loss = pos_loss + neg_loss + prox_lambda * prox_loss
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
             final_loss = float(loss.detach().item())
 
+            if step_idx % eval_every == 0 or step_idx == steps:
+                self.shared_router.eval()
+                self.shared_walker.eval()
+                with torch.no_grad():
+                    train_mem = self._new_memory()
+                    train_mem.write(tr_n[pos_mask], tr_n[pos_mask])
+                cand_auc, cand_gap = _eval_lattice_val()
+                if (cand_auc > best_val_auc + 1e-6) or (abs(cand_auc - best_val_auc) <= 1e-6 and cand_gap > best_gap + 1e-4):
+                    best_val_auc = cand_auc
+                    best_gap = cand_gap
+                    best_router_sd = {k: v.detach().clone() for k, v in self.shared_router.state_dict().items()}
+                    best_walker_sd = {k: v.detach().clone() for k, v in self.shared_walker.state_dict().items()}
+
+        improved = (best_val_auc > pre_val_auc + 1e-6) or (
+            abs(best_val_auc - pre_val_auc) <= 1e-6 and best_gap > pre_gap + 1e-4
+        )
+        accepted = bool(improved or force_accept)
+        if accepted:
+            self.shared_router.load_state_dict(best_router_sd)
+            self.shared_walker.load_state_dict(best_walker_sd)
+            post_val_auc, post_gap = best_val_auc, best_gap
+        else:
+            self.shared_router.load_state_dict(pre_router_sd)
+            self.shared_walker.load_state_dict(pre_walker_sd)
+            post_val_auc, post_gap = pre_val_auc, pre_gap
+
         self.shared_router.eval()
         self.shared_walker.eval()
-        # Re-populate train_mem under updated router coordinates before measuring held-out val AUC.
-        with torch.no_grad():
-            train_mem = self._new_memory()
-            train_mem.write(tr_n[pos_mask], tr_n[pos_mask])
-        post_val_auc, post_gap = _eval_lattice_val()
 
-        self.router_fingerprint = self._compute_router_fingerprint(self.shared_router)
-        self._router_trained = True
-        self._router_train_steps += steps
         eval_report = {
             "train_pairs": len(train_rows),
             "val_pairs": len(val_rows),
@@ -1977,22 +2024,30 @@ class LatticeKbSidecarEngine:
             "pre_train_helped_minus_hurt": round(pre_gap, 4),
             "post_train_helped_minus_hurt": round(post_gap, 4),
             "lattice_beats_bm25": bool(post_val_auc >= bm25_val_auc),
+            "accepted": accepted,
+            "rolled_back": not accepted,
             "final_loss": round(final_loss, 6),
         }
         self._router_eval_vs_bm25 = eval_report
 
-        # Re-index loaded banks under the updated router coordinates so subsequent reads match.
         rebuilt_banks = 0
-        for b in self._all_banks_snapshot():
-            with b.lock:
-                if b.entries:
-                    self._rebuild_bank_from_entries_locked(b, [b.entries[rid] for rid in b.record_order])
-                    rebuilt_banks += 1
+        if accepted:
+            self.router_fingerprint = self._compute_router_fingerprint(self.shared_router)
+            self._router_trained = True
+            self._router_train_steps += steps
+            # Re-index loaded banks under the updated router coordinates so subsequent reads match.
+            for b in self._all_banks_snapshot():
+                with b.lock:
+                    if b.entries:
+                        self._rebuild_bank_from_entries_locked(b, [b.entries[rid] for rid in b.record_order])
+                        rebuilt_banks += 1
 
         return {
             "ok": True,
             "namespace": namespace,
-            "router_trained": True,
+            "accepted": accepted,
+            "rolled_back": not accepted,
+            "router_trained": self._router_trained,
             "router_train_steps": self._router_train_steps,
             "router_fingerprint": self.router_fingerprint,
             "rebuilt_banks": rebuilt_banks,
