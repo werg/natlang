@@ -300,8 +300,10 @@ def test_live_model_driver_lattice_kb_t3_outcomes_seesaw_export_and_daemon_resta
             fr = stream.step()
             daemon_restarted.process_tick(frame=fr, instruments=instruments, open_new_group=False)
 
-        # Verify model calls, Lattice KB queries, T3 delayed outcomes, and Disaggregated RL packets all fired!
-        assert calls_seen["chat"] == 2
+        # Verify model calls (classifyMarketRegime + triageNewsFirehose + 2 constructTradePlan candidates),
+        # Lattice KB queries, T3 delayed outcomes, and Disaggregated RL packets all fired!
+        assert calls_seen["chat"] >= 2
+        assert driver.nl_function_calls.get("kernel/constructTradePlan.nl", 0) == 2
         assert calls_seen["kb_query"] >= 4
         assert calls_seen["t3_outcome"] >= 3
         rl_packets = list((daemon_dir / "rl_packets").glob("step_*.json"))

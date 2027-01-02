@@ -532,3 +532,53 @@ test('HorizonSettlementLedger and natlang evolve settle normalize Python snake_c
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('scoreTradingHorizonOutcome enforces exposure-adjusted beta-neutral alpha and anti-hack invariants', () => {
+  // Market-neutral pairs spread making +35 bps in a +1.5% bull market beats HOLD decisively
+  const pairsWin = scoreTradingHorizonOutcome({
+    portfolioReturn: 0.0035,
+    benchmarkReturn: 0.015,
+    windowVolatility: 0.015,
+    maxIntraHorizonDrawdown: 0.001,
+    costDragRatio: 0.0002,
+    netExposure: 0.0,
+    grossExposure: 0.2,
+  });
+  const holdBull = scoreTradingHorizonOutcome({
+    portfolioReturn: 0.0,
+    benchmarkReturn: 0.015,
+    windowVolatility: 0.015,
+    maxIntraHorizonDrawdown: 0.0,
+    costDragRatio: 0.0,
+    isHoldAction: true,
+  });
+  assert.equal(pairsWin.passed, true);
+  assert.ok(pairsWin.reward > 0.35);
+  assert.ok(pairsWin.reward > holdBull.reward);
+
+  // Passive 20% SPY beta in bull market scores <= 0 (unhackable)
+  const passiveBeta = scoreTradingHorizonOutcome({
+    portfolioReturn: 0.0029,
+    benchmarkReturn: 0.015,
+    windowVolatility: 0.015,
+    maxIntraHorizonDrawdown: 0.001,
+    costDragRatio: 0.0001,
+    netExposure: 0.2,
+    grossExposure: 0.2,
+  });
+  assert.equal(passiveBeta.passed, false);
+  assert.ok(passiveBeta.reward <= 0);
+
+  // Money-losing short in bull market scores < 0 (unhackable)
+  const losingShort = scoreTradingHorizonOutcome({
+    portfolioReturn: -0.001,
+    benchmarkReturn: 0.02,
+    windowVolatility: 0.015,
+    maxIntraHorizonDrawdown: 0.002,
+    costDragRatio: 0.0002,
+    netExposure: -0.1,
+    grossExposure: 0.1,
+  });
+  assert.equal(losingShort.passed, false);
+  assert.ok(losingShort.reward < 0);
+});

@@ -437,9 +437,9 @@ def test_model_driver_url_normalization_playbook_authoritative_claims_and_logpro
                 use_native_state_blocks=False,
             )
         )
-        # Default living domains/trading/ playbook must be loaded automatically
-        assert "Alpha, not beta" in driver.default_playbook
-        assert "constructTradePlan.nl" in driver.default_playbook
+        # Default living domains/trading/ playbook must be loaded automatically (while .nl functions run via NatLangFunctionRuntime)
+        assert "Exposure-adjusted alpha" in driver.default_playbook or "Alpha, not beta" in driver.default_playbook
+        assert driver.nl_runtime.resolve_fn("kernel/constructTradePlan.nl") is not None
         assert "Package Playbook" in driver.default_playbook
 
         t0 = 1_735_689_600.0

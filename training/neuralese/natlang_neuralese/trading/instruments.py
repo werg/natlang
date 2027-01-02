@@ -265,10 +265,49 @@ _ETF_SYMBOLS: frozenset[str] = frozenset({
     "KRE", "ARKK",
 })
 
+_DEFAULT_SYMBOL_SECTORS: Mapping[str, str] = {
+    # Tech & Semis
+    "AAPL": "tech", "MSFT": "tech", "NVDA": "tech", "AMD": "tech", "AVGO": "tech",
+    "TSM": "tech", "INTC": "tech", "QCOM": "tech", "MU": "tech", "GOOGL": "tech",
+    "GOOG": "tech", "AMZN": "tech", "META": "tech", "NFLX": "tech", "ORCL": "tech",
+    "CRM": "tech", "PLTR": "tech", "SMCI": "tech", "ASML": "tech", "TXN": "tech",
+    "ADBE": "tech", "NOW": "tech", "PANW": "tech", "CRWD": "tech", "SNOW": "tech",
+    "ATVI": "tech", "XLK": "tech", "SMH": "tech", "ARKK": "tech", "QQQ": "tech",
+    # Financials
+    "JPM": "financials", "GS": "financials", "BAC": "financials", "MS": "financials",
+    "WFC": "financials", "C": "financials", "BLK": "financials", "SCHW": "financials",
+    "AXP": "financials", "V": "financials", "MA": "financials", "DFS": "financials",
+    "COIN": "financials", "FRC": "financials", "SIVB": "financials", "SBNY": "financials",
+    "XLF": "financials", "KRE": "financials",
+    # Energy
+    "XOM": "energy", "CVX": "energy", "COP": "energy", "SLB": "energy", "OXY": "energy",
+    "EOG": "energy", "MPC": "energy", "PSX": "energy", "XLE": "energy", "USO": "energy",
+    "UNG": "energy",
+    # Healthcare
+    "LLY": "healthcare", "UNH": "healthcare", "JNJ": "healthcare", "PFE": "healthcare",
+    "MRK": "healthcare", "ABBV": "healthcare", "TMO": "healthcare", "AMGN": "healthcare",
+    "NVO": "healthcare", "CVS": "healthcare", "CI": "healthcare", "HUM": "healthcare",
+    "XLV": "healthcare",
+    # Consumer
+    "TSLA": "consumer", "WMT": "consumer", "COST": "consumer", "HD": "consumer",
+    "LOW": "consumer", "NKE": "consumer", "MCD": "consumer", "SBUX": "consumer",
+    "PG": "consumer", "KO": "consumer", "PEP": "consumer", "TGT": "consumer",
+    "XLY": "consumer", "XLP": "consumer",
+    # Industrials & Utilities
+    "CAT": "industrials", "BA": "industrials", "GE": "industrials", "HON": "industrials",
+    "UPS": "industrials", "DE": "industrials", "LMT": "industrials", "RTX": "industrials",
+    "UNP": "industrials", "XLI": "industrials", "XLU": "utilities", "NEE": "utilities",
+    # Macro ETFs & Rates / Commodities
+    "SPY": "macro_etf", "IWM": "macro_etf", "DIA": "macro_etf",
+    "TLT": "rates", "IEF": "rates", "SHY": "rates", "HYG": "credit", "LQD": "credit",
+    "GLD": "metals", "SLV": "metals",
+}
+
 
 def infer_instrument_spec(symbol: str, *, sector: str | None = None) -> InstrumentSpec:
     """Infer an accurate multi-asset ``InstrumentSpec`` (futures, crypto perps, ETFs, equities) from symbol."""
     sym = str(symbol or "").strip().upper()
+    resolved_sector = sector or _DEFAULT_SYMBOL_SECTORS.get(sym)
     if sym.endswith("-PERP") or sym.endswith("USDT") or sym.endswith("USDC"):
         base = sym.replace("-PERP", "").replace("USDT", "").replace("USDC", "") or sym
         return InstrumentSpec.crypto_perp(sym, underlying=base)
@@ -282,15 +321,15 @@ def infer_instrument_spec(symbol: str, *, sector: str | None = None) -> Instrume
                 underlying=und,
                 multiplier=mult,
                 tick_size=tick,
-                sector=sector or fut_sector,
+                sector=resolved_sector or fut_sector,
             )
-        return InstrumentSpec.future(sym, underlying=root, multiplier=1.0, tick_size=0.01, sector=sector or "futures")
+        return InstrumentSpec.future(sym, underlying=root, multiplier=1.0, tick_size=0.01, sector=resolved_sector or "futures")
     if sym in _ETF_SYMBOLS:
         return InstrumentSpec(
             symbol=sym,
             asset_class=AssetClass.ETF,
             underlying=sym,
-            sector=sector or "etf",
+            sector=resolved_sector or "etf",
             exchange="US",
             multiplier=1.0,
             tick_size=0.01,
@@ -300,7 +339,7 @@ def infer_instrument_spec(symbol: str, *, sector: str | None = None) -> Instrume
             maintenance_margin_rate=0.25,
             short_borrow_bps_annual=25.0,
         )
-    return InstrumentSpec.equity(sym, sector=sector or "unknown")
+    return InstrumentSpec.equity(sym, sector=resolved_sector or "unknown")
 
 
 @dataclass(frozen=True)

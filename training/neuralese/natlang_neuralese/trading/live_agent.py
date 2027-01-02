@@ -109,12 +109,13 @@ def load_trading_domain_playbook(
     domain_root: str | Path | None = None,
     *,
     max_chars: int = 8000,
+    selected_packages: Sequence[str] | None = None,
 ) -> str:
     """Load the living natural-language SKILL.md playbooks from ``domains/trading/``.
 
-    Note: Executable ``.nl`` functions (``classifyMarketRegime.nl``, ``triageNewsFirehose.nl``,
-    ``constructTradePlan.nl``, etc.) are invoked directly via :class:`NatLangFunctionRuntime`
-    rather than pasted as raw text into a Python prompt.
+    When ``selected_packages`` is provided, mounts only the root playbook plus those specialist
+    packages to keep prompt tokens tight and focused. Executable ``.nl`` functions are invoked
+    directly via :class:`NatLangFunctionRuntime` rather than pasted as raw text.
     """
     root = Path(domain_root) if domain_root is not None else _default_trading_domain_root()
     if not root.is_dir():
@@ -125,12 +126,16 @@ def load_trading_domain_playbook(
     if root_skill.is_file():
         sections.append(root_skill.read_text(encoding="utf-8", errors="ignore").strip())
 
+    allowed = {str(p).strip() for p in selected_packages if str(p).strip()} if selected_packages is not None else None
     pkgs_dir = root / "packages"
     if pkgs_dir.is_dir():
         for pkg_skill in sorted(pkgs_dir.glob("*/SKILL.md")):
+            pkg_name = pkg_skill.parent.name
+            if allowed is not None and pkg_name not in allowed:
+                continue
             txt = pkg_skill.read_text(encoding="utf-8", errors="ignore").strip()
             if txt:
-                sections.append(f"## Package Playbook ({pkg_skill.parent.name})\n{txt}")
+                sections.append(f"## Package Playbook ({pkg_name})\n{txt}")
 
     combined = "\n\n".join(s for s in sections if s)
     if len(combined) > max_chars:
@@ -541,6 +546,7 @@ class ModelTradingPolicyDriver:
         instruments: Mapping[str, InstrumentSpec],
         default_horizon_seconds: float,
         strict_horizon: bool = False,
+        reject_stale_quotes: bool = False,
     ) -> CandidateTradePlan:
         action = str(parsed.get("action") or "hold").strip().lower()
         def_h = max(300.0, float(default_horizon_seconds))
@@ -569,6 +575,12 @@ class ModelTradingPolicyDriver:
             )
 
         eq = max(1.0, engine.equity())
+        max_single_w = float(engine.rms.limits.max_single_position_weight)
+        max_quote_ts = max((float(q.timestamp) for q in quotes.values()), default=0.0)
+
+        def _is_quote_stale(q: MarketQuote) -> bool:
+            return bool(reject_stale_quotes and max_quote_ts > 0.0 and (max_quote_ts - float(q.timestamp)) > 7200.0)
+
         orders: list[Order] = []
         bracket_specs: list[BracketOrderSpec] = []
         for raw_o in (parsed.get("orders") or []):
@@ -576,22 +588,58 @@ class ModelTradingPolicyDriver:
                 continue
             sym = str(raw_o.get("symbol") or "").strip().upper()
             q = quotes.get(sym)
-            if not sym or q is None or q.mid <= 0.0:
+            if not sym or q is None or q.mid <= 0.0 or _is_quote_stale(q):
                 continue
-            side_str = str(raw_o.get("side") or "buy").strip().lower()
-            side = OrderSide.BUY if side_str == "buy" else OrderSide.SELL
-            w_delta = abs(float(raw_o.get("targetWeightDelta") or 0.0))
+            raw_w = raw_o.get("targetWeightDelta")
+            if raw_w is None:
+                raw_w = raw_o.get("target_weight", raw_o.get("weightDelta", raw_o.get("weight", 0.0)))
+            try:
+                signed_w = float(raw_w or 0.0)
+            except (TypeError, ValueError):
+                continue
+            raw_side = str(raw_o.get("side") or "").strip().lower()
+            if raw_side in ("buy", "long"):
+                side = OrderSide.BUY
+            elif raw_side in ("sell", "short"):
+                side = OrderSide.SELL
+            else:
+                side = OrderSide.SELL if signed_w < 0.0 else OrderSide.BUY
+            w_delta = abs(signed_w)
             if w_delta <= 1e-5:
                 continue
             spec = instruments.get(sym) or infer_instrument_spec(sym)
-            qty = spec.round_qty((eq * w_delta) / max(1e-6, q.mid * spec.multiplier))
+            cur_pos = engine.positions.get(sym)
+            cur_qty = cur_pos.qty if cur_pos else 0.0
+            is_reducing = (cur_qty > 0.0 and side == OrderSide.SELL) or (cur_qty < 0.0 and side == OrderSide.BUY)
+            if not is_reducing:
+                # Clamp requested weight inside RMS single-name headroom to avoid accidental RMS rejection
+                cur_w = abs(cur_qty) * q.mid * spec.multiplier / eq
+                headroom_w = max(0.0, max_single_w * 0.96 - cur_w)
+                if headroom_w <= 1e-4:
+                    continue
+                w_delta = min(w_delta, headroom_w)
+            unit_notional = max(1e-6, q.mid * spec.multiplier)
+            raw_qty = (eq * w_delta) / unit_notional
+            qty = spec.round_qty(raw_qty)
+            if qty <= 0.0:
+                # Handle high-multiplier futures cleanly: allow 1 lot only if it fits within single-name cap & >=50% of target
+                if raw_qty >= 0.5 and (spec.lot_size * unit_notional) <= (eq * max_single_w * 0.96):
+                    qty = spec.lot_size
+                else:
+                    continue
+            # Liquidity-aware volume cap: prevent massive partial-fill / Almgren-Chriss blowups on thin bars
+            ot_raw = str(raw_o.get("orderType") or "market").strip().lower()
+            if q.volume > 0.0:
+                max_liq_qty = spec.round_qty(max(spec.lot_size, q.volume * (0.24 if ot_raw in ("twap", "vwap") else 0.09)))
+                if max_liq_qty > 0.0 and qty > max_liq_qty:
+                    qty = max_liq_qty
             if qty <= 0.0:
                 continue
-            ot_raw = str(raw_o.get("orderType") or "market").strip().lower()
+
             raw_sl = raw_o.get("stopLossPct")
             raw_tp = raw_o.get("takeProfitPct")
-            sl_pct = float(raw_sl) if isinstance(raw_sl, (int, float)) and float(raw_sl) > 0.0 else None
-            tp_pct = float(raw_tp) if isinstance(raw_tp, (int, float)) and float(raw_tp) > 0.0 else None
+            sl_pct = abs(float(raw_sl)) if isinstance(raw_sl, (int, float)) and abs(float(raw_sl)) > 1e-6 else None
+            tp_pct = abs(float(raw_tp)) if isinstance(raw_tp, (int, float)) and abs(float(raw_tp)) > 1e-6 else None
 
             if ot_raw == "bracket" or sl_pct is not None or tp_pct is not None:
                 eff_sl = sl_pct if sl_pct is not None else (max(0.005, tp_pct * 0.5) if tp_pct is not None else 0.03)
@@ -652,14 +700,25 @@ class ModelTradingPolicyDriver:
             stype = str(raw_s.get("strategyType") or "").strip().lower()
             syms = [str(x).strip().upper() for x in (raw_s.get("symbols") or ()) if x]
             if stype == "pairs_spread" and len(syms) >= 2 and syms[0] in quotes and syms[1] in quotes:
-                s0, s1 = syms[0], syms[1]
-                leg_n = eq * 0.06
-                q0 = max(1.0, round(leg_n / max(1e-6, quotes[s0].mid)))
-                q1 = max(1.0, round(leg_n / max(1e-6, quotes[s1].mid)))
+                ratios = [float(x) for x in (raw_s.get("ratios") or (1.0, -1.0))]
+                s0, s1 = (syms[1], syms[0]) if (len(ratios) >= 2 and ratios[0] < 0.0 and ratios[1] > 0.0) else (syms[0], syms[1])
+                if s0 == s1 or _is_quote_stale(quotes[s0]) or _is_quote_stale(quotes[s1]):
+                    continue
+                spec0 = instruments.get(s0) or infer_instrument_spec(s0)
+                spec1 = instruments.get(s1) or infer_instrument_spec(s1)
+                leg_n = eq * min(0.08, max_single_w * 0.45)
+                q0 = spec0.round_qty(leg_n / max(1e-6, quotes[s0].mid * spec0.multiplier))
+                q1 = spec1.round_qty(leg_n / max(1e-6, quotes[s1].mid * spec1.multiplier))
+                if quotes[s0].volume > 0.0:
+                    q0 = min(q0, spec0.round_qty(max(spec0.lot_size, quotes[s0].volume * 0.08)))
+                if quotes[s1].volume > 0.0:
+                    q1 = min(q1, spec1.round_qty(max(spec1.lot_size, quotes[s1].volume * 0.08)))
+                if q0 <= 0.0 or q1 <= 0.0:
+                    continue
                 strategies.append(
                     build_pairs_spread(
-                        long_spec=instruments.get(s0) or InstrumentSpec.equity(s0),
-                        short_spec=instruments.get(s1) or InstrumentSpec.equity(s1),
+                        long_spec=spec0,
+                        short_spec=spec1,
                         long_qty=q0,
                         short_qty=q1,
                         horizon_seconds=horizon_s,
@@ -708,6 +767,14 @@ class ModelTradingPolicyDriver:
                     )
                 )
 
+        # Deduplicate standalone orders that duplicate a symbol already opened in multiLegStrategies
+        strategy_syms: set[str] = {
+            leg.instrument.symbol for st in strategies for leg in st.legs
+        }
+        if strategy_syms:
+            orders = [o for o in orders if o.symbol not in strategy_syms]
+            bracket_specs = [b for b in bracket_specs if b.symbol not in strategy_syms]
+
         return CandidateTradePlan(
             orders=orders,
             bracket_specs=bracket_specs,
@@ -717,6 +784,34 @@ class ModelTradingPolicyDriver:
             is_hold=(not orders and not bracket_specs and not strategies),
             thesis=thesis,
         )
+
+    def _select_routed_playbook(
+        self,
+        *,
+        regime_json: Mapping[str, Any],
+        triage_json: Mapping[str, Any],
+        mkt_summary: str,
+        extra_playbook: str,
+    ) -> str:
+        """Mount only the specialist package playbooks relevant to the active regime, catalysts, and quant signals."""
+        if extra_playbook:
+            return extra_playbook[:4500]
+        selected: list[str] = ["portfolio-risk-and-execution"]
+        catalysts = triage_json.get("catalysts") if isinstance(triage_json, Mapping) else None
+        if isinstance(catalysts, list) and len(catalysts) > 0:
+            selected.append("event-catalyst-alpha")
+        regime = str((regime_json or {}).get("regime") or "").lower()
+        favored = [str(x).lower() for x in ((regime_json or {}).get("favoredStrategies") or ())]
+        if "TOP_PAIRS_SIGNALS:" in mkt_summary or regime in ("sideways_mean_revert", "macro_rate_shock", "bear_drawdown") or any("pair" in f for f in favored):
+            selected.append("cross-asset-stat-arb")
+        if any("option" in f or "vol" in f for f in favored) or regime in ("earnings_shock", "vol_crush"):
+            selected.append("options-volatility-surface")
+        routed = load_trading_domain_playbook(
+            domain_root=self.domain_root,
+            max_chars=4500,
+            selected_packages=selected,
+        )
+        return routed if routed else self.default_playbook[:4500]
 
     def sample_candidates(
         self,
@@ -730,6 +825,7 @@ class ModelTradingPolicyDriver:
         risk_limits_summary: str = "maxSingle=20%, maxSector=40%, maxGross=2.0x, maxNet=1.25x",
         extra_playbook: str = "",
         strict_horizon: bool = False,
+        reject_stale_quotes: bool = False,
     ) -> list[CandidateTradePlan]:
         """Execute the NatLang ``.nl`` trading kernel and sample ``G`` candidate trade plans with RL capture."""
         retrieved_kb_ids = [str(h.get("recordId") or "") for h in compressed_state.lattice_hits if h.get("recordId")]
@@ -738,7 +834,6 @@ class ModelTradingPolicyDriver:
             for h in compressed_state.lattice_hits[:6]
         ]
         kb_block = "\n".join(kb_lines) if kb_lines else "(none)"
-        playbook = extra_playbook if extra_playbook else self.default_playbook
         horizon_val = round(default_horizon_seconds) if default_horizon_seconds > 0 else 14400
         base_seed = int(compressed_state.timestamp) & 0x7FFFFFFF
 
@@ -774,13 +869,22 @@ class ModelTradingPolicyDriver:
                 except (OSError, ValueError):
                     pass
 
-            # Stage 2: kernel/triageNewsFirehose.nl
-            if self.nl_runtime.resolve_fn("kernel/triageNewsFirehose.nl") is not None:
+            # Stage 2: kernel/triageNewsFirehose.nl (receives compressedMarketSummary so priceMovedBeforeNews works;
+            # skip redundant LLM call when firehose explicitly reports count=0 and Lattice recall is empty)
+            has_news_or_kb = (
+                bool(compressed_state.lattice_hits)
+                or (
+                    bool(news_summary.strip())
+                    and "count=0: (no new catalysts" not in news_summary
+                )
+            )
+            if has_news_or_kb and self.nl_runtime.resolve_fn("kernel/triageNewsFirehose.nl") is not None:
                 try:
                     t_parsed, _, _, _, _ = self._invoke_nl_stage(
                         "kernel/triageNewsFirehose.nl",
                         {
                             "compressedNewsSummary": news_summary,
+                            "compressedMarketSummary": mkt_summary[:6000],
                             "latticeRecallHits": kb_block,
                             "activeRegime": json.dumps(regime_json, ensure_ascii=False) if regime_json else "unknown",
                         },
@@ -793,14 +897,25 @@ class ModelTradingPolicyDriver:
                     stage_graph_nodes.append({"kind": "nl_call", "function": "kernel/triageNewsFirehose.nl", "ok": t_parsed is not None})
                 except (OSError, ValueError):
                     pass
+            elif not has_news_or_kb:
+                triage_json = {"catalysts": [], "filteredNoiseCount": 0, "supersededClaimsIgnored": 0}
 
-            # Stage 3 inputs for kernel/constructTradePlan.nl (typed contract from .nl frontmatter)
+            routed_playbook = self._select_routed_playbook(
+                regime_json=regime_json,
+                triage_json=triage_json,
+                mkt_summary=mkt_summary,
+                extra_playbook=extra_playbook,
+            )
+
+            # Stage 3 inputs for kernel/constructTradePlan.nl — ALWAYS include full compressedMarketSummary + Lattice KB!
             plan_inputs = {
                 "portfolioAnchor": f"{compressed_state.crisp_portfolio_anchor}\nTARGET_HORIZON_SECONDS: {horizon_val}",
-                "regimeAssessment": json.dumps(regime_json, ensure_ascii=False) if regime_json else mkt_summary[:4000],
-                "triagedCatalysts": json.dumps(triage_json, ensure_ascii=False) if triage_json else f"{news_summary[:4000]}\nLATTICE_KB:\n{kb_block}",
+                "compressedMarketSummary": mkt_summary,
+                "regimeAssessment": json.dumps(regime_json, ensure_ascii=False) if regime_json else f"regime_hint={compressed_state.regime_hint}",
+                "triagedCatalysts": json.dumps(triage_json, ensure_ascii=False) if triage_json else news_summary[:4000],
+                "latticeRecallHits": kb_block,
                 "riskLimitsSummary": risk_limits_summary,
-                "mountedPlaybooks": playbook[:6000],
+                "mountedPlaybooks": routed_playbook,
             }
             messages = self.nl_runtime.build_nl_messages(
                 plan_fn,
@@ -881,6 +996,7 @@ class ModelTradingPolicyDriver:
                         instruments=instruments,
                         default_horizon_seconds=default_horizon_seconds,
                         strict_horizon=strict_horizon,
+                        reject_stale_quotes=reject_stale_quotes,
                     )
                 plan.sampling_logprobs = logprobs
                 plan.retrieved_kb_ids = list(retrieved_kb_ids)
@@ -1190,21 +1306,29 @@ class TradingLiveDaemon:
         self.guard = ProductionOrderGuard(self.engine)
         self.ledger = PendingHorizonLedger(self.work_dir / "pending_horizons.jsonl")
         self.shadows = ShadowPortfolioGroupManager(ledger=self.ledger, benchmark_symbol=benchmark_symbol)
-        # Rehydrate any active shadow engines + exact equity/benchmark/timestamp paths surviving a process restart
+        # Rehydrate any active shadow engines + exact equity/benchmark/timestamp/exposure paths surviving a process restart
         saved_eq_paths = self.store.get_kv("shadow_equity_paths", {}) or {}
         saved_bm_paths = self.store.get_kv("shadow_benchmark_paths", {}) or {}
         saved_ts_paths = self.store.get_kv("shadow_timestamps", {}) or {}
+        saved_gross_paths = self.store.get_kv("shadow_gross_paths", {}) or {}
+        saved_net_paths = self.store.get_kv("shadow_net_paths", {}) or {}
         for pid, sh_eng in self.store.load_all_shadows().items():
             self.shadows._shadows[pid] = sh_eng
             eq_hist = saved_eq_paths.get(pid)
             bm_hist = saved_bm_paths.get(pid)
             ts_hist = saved_ts_paths.get(pid)
+            gross_hist = saved_gross_paths.get(pid)
+            net_hist = saved_net_paths.get(pid)
             self.shadows._equity_paths[pid] = [float(x) for x in eq_hist] if eq_hist else [sh_eng.equity()]
             bm_mark = self.engine.mark_price(benchmark_symbol)
             self.shadows._benchmark_paths[pid] = (
                 [float(x) for x in bm_hist] if bm_hist else ([float(bm_mark)] if bm_mark and bm_mark > 0.0 else [])
             )
             self.shadows._timestamps[pid] = [float(x) for x in ts_hist] if ts_hist else [sh_eng.now_ts]
+            sh_eq = max(1e-6, sh_eng.equity())
+            sh_g = sh_eng.portfolio_greeks()
+            self.shadows._gross_paths[pid] = [float(x) for x in gross_hist] if gross_hist else [float(sh_g["gross_notional"]) / sh_eq]
+            self.shadows._net_paths[pid] = [float(x) for x in net_hist] if net_hist else [float(sh_g["dollar_delta"]) / sh_eq]
 
         self.compressor = MarketFirehoseCompressor(
             native_server_url=native_server_url,
@@ -1508,7 +1632,11 @@ class TradingLiveDaemon:
             upcoming_catalysts_line=upcoming_catalysts_line,
             degraded_feeds=degraded_feeds,
         )
-        ticker_text, feats = self.compressor.format_full_market_ticker(frame.quotes, instruments)
+        ticker_text, feats = self.compressor.format_full_market_ticker(
+            frame.quotes,
+            instruments,
+            benchmark_symbol=self.benchmark_symbol,
+        )
         news_text, news_items = self.compressor.format_news_firehose(now_ts=frame.timestamp)
         sft_rows = self.sft_builder.generate_rows_for_snapshot(
             timestamp=frame.timestamp,
@@ -1540,6 +1668,7 @@ class TradingLiveDaemon:
                     quotes=frame.quotes,
                     instruments=instruments,
                     default_horizon_seconds=self.default_horizon_seconds,
+                    reject_stale_quotes=True,
                 )
             elif self.fallback_proposer is not None:
                 candidates = self.fallback_proposer(
@@ -1634,6 +1763,16 @@ class TradingLiveDaemon:
         self.store.put_kv(
             "shadow_timestamps",
             {pid: self.shadows._timestamps[pid] for pid in active_shadow_ids if pid in self.shadows._timestamps},
+            ts=frame.timestamp,
+        )
+        self.store.put_kv(
+            "shadow_gross_paths",
+            {pid: self.shadows._gross_paths[pid] for pid in active_shadow_ids if pid in self.shadows._gross_paths},
+            ts=frame.timestamp,
+        )
+        self.store.put_kv(
+            "shadow_net_paths",
+            {pid: self.shadows._net_paths[pid] for pid in active_shadow_ids if pid in self.shadows._net_paths},
             ts=frame.timestamp,
         )
         self.store.put_kv("policy_version", self.policy_version, ts=frame.timestamp)

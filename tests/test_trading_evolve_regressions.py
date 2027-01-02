@@ -395,3 +395,258 @@ def test_lattice_sidecar_pit_scopes_as_of_ts_and_outcome_feedback(tmp_path: Path
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_natlang_pipeline_passes_market_quant_signals_to_triage_and_construct_plan() -> None:
+    captured_inputs: dict[str, dict[str, Any]] = {}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            msgs = body.get("messages") or []
+            sys_msg = str(msgs[0].get("content") or "") if msgs else ""
+            user_obj = json.loads(str(msgs[1].get("content") or "{}")) if len(msgs) > 1 else {}
+            if "classifyMarketRegime.nl" in sys_msg:
+                captured_inputs["regime"] = user_obj
+                content = json.dumps({"regime": "bull_trend", "confidence": 0.85, "recommendedGrossCap": 1.5, "recommendedNetRange": [-0.3, 1.0], "favoredStrategies": ["pairs_spread"], "riskNotes": "normal"})
+            elif "triageNewsFirehose.nl" in sys_msg:
+                captured_inputs["triage"] = user_obj
+                content = json.dumps({"catalysts": [], "filteredNoiseCount": 1, "supersededClaimsIgnored": 0})
+            else:
+                captured_inputs["plan"] = user_obj
+                content = json.dumps({
+                    "action": "trade",
+                    "strategyTag": "pairs_spread",
+                    "horizonSeconds": 3600,
+                    "orders": [],
+                    "multiLegStrategies": [{"strategyType": "pairs_spread", "symbols": ["NVDA", "AMD"], "ratios": [1, -1], "rationale": "RS divergence"}],
+                    "expectedNetAlphaBps": 65.0,
+                    "thesis": "Long NVDA / short AMD based on QUANT_SIGNALS",
+                    "invalidationCondition": "Spread widens past 3.5z",
+                })
+            raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": content}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        driver = ModelTradingPolicyDriver(
+            ModelEndpointConfig(base_url=f"http://127.0.0.1:{port}/v1", model="test-model", temperature=0.2)
+        )
+        eng = PaperExecutionEngine(initial_cash=100_000.0)
+        insts = {
+            "SPY": infer_instrument_spec("SPY", sector="macro_etf"),
+            "NVDA": infer_instrument_spec("NVDA", sector="tech"),
+            "AMD": infer_instrument_spec("AMD", sector="tech"),
+        }
+        for sp in insts.values():
+            eng.register_instrument(sp)
+        comp = MarketFirehoseCompressor()
+        t0 = 1_735_689_600.0
+        last_frame = None
+        for step in range(18):
+            ts = t0 + step * 3600.0
+            spy_px = 500.0 * (1.0 + 0.001 * step)
+            nvda_px = 120.0 * (1.0 + 0.004 * step)
+            amd_px = 150.0 * (1.0 - 0.002 * step)
+            qs = {
+                "SPY": MarketQuote("SPY", ts, spy_px, spy_px * 1.005, spy_px * 0.995, spy_px, 1_000_000.0),
+                "NVDA": MarketQuote("NVDA", ts, nvda_px, nvda_px * 1.01, nvda_px * 0.99, nvda_px, 800_000.0),
+                "AMD": MarketQuote("AMD", ts, amd_px, amd_px * 1.01, amd_px * 0.99, amd_px, 600_000.0),
+            }
+            evs = (NewsEvent(f"ev_{step}", ts, "wire", "Tech sector flow update", "Routine commentary", ("NVDA",)),) if step == 17 else ()
+            eng.on_market_update(qs)
+            last_frame = ReplayFrame(step, ts, qs, evs, "SPY", "bull_trend")
+            cstate = comp.compress_decision_state(frame=last_frame, engine=eng, instruments=insts)
+
+        assert last_frame is not None
+        plans = driver.sample_candidates(
+            num_candidates=1,
+            compressed_state=cstate,
+            engine=eng,
+            quotes=last_frame.quotes,
+            instruments=insts,
+            default_horizon_seconds=3600.0,
+        )
+        # Even when classifyMarketRegime and triageNewsFirehose both succeed with empty catalysts,
+        # constructTradePlan.nl MUST still receive the full compressedMarketSummary + QUANT_SIGNALS!
+        assert "compressedMarketSummary" in captured_inputs["triage"]
+        assert "compressedMarketSummary" in captured_inputs["plan"]
+        assert "QUANT_SIGNALS" in captured_inputs["plan"]["compressedMarketSummary"]
+        assert "NVDA|" in captured_inputs["plan"]["compressedMarketSummary"]
+        assert "latticeRecallHits" in captured_inputs["plan"]
+        assert plans[0].is_hold is False
+        assert len(plans[0].strategies) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_exposure_adjusted_alpha_reward_anti_hack_and_stale_quote_sizing_guards() -> None:
+    from natlang_neuralese.trading.horizon_ledger import score_trading_horizon_outcome
+
+    # 1. Profitable market-neutral pairs spread in a +1.5% bull market beats HOLD decisively!
+    pairs_win = score_trading_horizon_outcome(
+        portfolio_return=0.0035,
+        benchmark_return=0.015,
+        window_volatility=0.015,
+        max_intra_horizon_drawdown=0.001,
+        cost_drag_ratio=0.0002,
+        net_exposure=0.0,
+        gross_exposure=0.20,
+    )
+    hold_bull = score_trading_horizon_outcome(
+        portfolio_return=0.0,
+        benchmark_return=0.015,
+        window_volatility=0.015,
+        max_intra_horizon_drawdown=0.0,
+        cost_drag_ratio=0.0,
+        is_hold_action=True,
+    )
+    assert pairs_win["passed"] is True
+    assert pairs_win["reward"] > 0.35
+    assert pairs_win["reward"] > hold_bull["reward"]
+
+    # 2. Risk-sized 20% single-name winner (+0.90% portfolio = +4.5% stock return vs +1.46% SPY) wins!
+    single_win = score_trading_horizon_outcome(
+        portfolio_return=0.0090,
+        benchmark_return=0.0146,
+        window_volatility=0.015,
+        max_intra_horizon_drawdown=0.002,
+        cost_drag_ratio=0.0002,
+        net_exposure=0.20,
+        gross_exposure=0.20,
+    )
+    assert single_win["passed"] is True
+    assert single_win["reward"] > 0.60
+
+    # 3. Passive beta (long 20% SPY or 100% SPY in bull market) STILL scores <= 0 (unhackable!)
+    passive_20 = score_trading_horizon_outcome(
+        portfolio_return=0.0029,
+        benchmark_return=0.015,
+        window_volatility=0.015,
+        max_intra_horizon_drawdown=0.001,
+        cost_drag_ratio=0.0001,
+        net_exposure=0.20,
+        gross_exposure=0.20,
+    )
+    assert passive_20["passed"] is False
+    assert passive_20["reward"] <= 0.0
+
+    # 4. Money-losing short in bull market STILL scores < 0 (unhackable!)
+    losing_short = score_trading_horizon_outcome(
+        portfolio_return=-0.0010,
+        benchmark_return=0.020,
+        window_volatility=0.015,
+        max_intra_horizon_drawdown=0.002,
+        cost_drag_ratio=0.0002,
+        net_exposure=-0.10,
+        gross_exposure=0.10,
+    )
+    assert losing_short["passed"] is False
+    assert losing_short["reward"] < 0.0
+
+    # 5. Stale/closed-market quote guard + thin-bar liquidity cap + NatLang OPSD contract parity
+    eng = PaperExecutionEngine(initial_cash=100_000.0)
+    insts = {
+        "SPY": infer_instrument_spec("SPY"),
+        "BTC-PERP": infer_instrument_spec("BTC-PERP"),
+        "THIN": infer_instrument_spec("THIN"),
+    }
+    for sp in insts.values():
+        eng.register_instrument(sp)
+    now_ts = 1_798_888_000.0
+    quotes = {
+        "SPY": MarketQuote("SPY", now_ts - 86400.0, 500.0, 501.0, 499.0, 500.0, 1_000_000.0),  # weekend stale!
+        "BTC-PERP": MarketQuote("BTC-PERP", now_ts, 50_000.0, 50_100.0, 49_900.0, 50_000.0, 500.0),
+        "THIN": MarketQuote("THIN", now_ts, 10.0, 10.1, 9.9, 10.0, 500.0),  # 9% cap = 45 shares
+    }
+    eng.on_market_update(quotes)
+    driver = ModelTradingPolicyDriver(ModelEndpointConfig(base_url="http://127.0.0.1:9/v1"))
+    parsed = {
+        "action": "trade",
+        "strategyTag": "weekend_test",
+        "horizonSeconds": 3600,
+        "orders": [
+            {"symbol": "SPY", "side": "buy", "targetWeightDelta": 0.10, "orderType": "market"},
+            {"symbol": "BTC-PERP", "side": "buy", "targetWeightDelta": 0.35, "orderType": "market"},  # clamped to <=20%
+            {"symbol": "THIN", "side": "buy", "targetWeightDelta": 0.15, "orderType": "market"},  # capped by bar volume
+        ],
+    }
+    plan = driver._parse_plan_json(
+        parsed=parsed,
+        engine=eng,
+        quotes=quotes,
+        instruments=insts,
+        default_horizon_seconds=3600.0,
+        reject_stale_quotes=True,
+    )
+    syms = {o.symbol: o.qty for o in plan.orders}
+    assert "SPY" not in syms  # stale weekend equity rejected!
+    assert "BTC-PERP" in syms and syms["BTC-PERP"] * 50_000.0 <= 20_000.0
+    assert "THIN" in syms and syms["THIN"] <= 45.0
+
+    # 6. OPSD execution SFT supports exact NatLang constructTradePlan.nl contract
+    nl_row = convert_opsd_episode_to_execution_sft_row(
+        {
+            "episode_id": "opsd_nl_1",
+            "opsd_mode": "positive_best_trades",
+            "student_view": {"prompt": "PORTFOLIO_ANCHOR ts=1\nMARKET_BREADTH adv=5\nNVDA|100.00\nNEWS_FIREHOSE count=1"},
+            "teacher_view": {
+                "reasoning": "Verified filing + RS leader.",
+                "cited_source_ids": ["sec_1"],
+                "proposed_actions": [{"symbol": "NVDA", "side": "buy", "target_weight": 0.08}],
+            },
+        },
+        horizon_seconds=86400.0,
+        use_natlang_contract=True,
+    )
+    assert nl_row["natlang_contract"] is True
+    assert "kernel/constructTradePlan.nl" in nl_row["messages"][0]["content"]
+    user_payload = json.loads(nl_row["messages"][1]["content"])
+    assert "compressedMarketSummary" in user_payload
+    assert "NVDA|100.00" in user_payload["compressedMarketSummary"]
+
+    # 7. Futures dollar-liquidity spread must NOT apply 15 bps thin-share spread to $100M+ futures bars,
+    #    and negative stopLossPct (-0.04) must still produce a valid bracket stop-loss!
+    es_spec = infer_instrument_spec("ES.C.0")
+    es_quote = MarketQuote("ES.C.0", now_ts, 6000.0, 6005.0, 5995.0, 6000.0, volume=2_000.0)  # $600M bar notional!
+    exec_px, _comm, slip = eng.cost_model.estimate_fill(
+        order=Order("ES.C.0", OrderSide.BUY, 1.0),
+        quote=es_quote,
+        spec=es_spec,
+        qty=1.0,
+    )
+    one_way_bps = ((exec_px - 6000.0) / 6000.0) * 1e4
+    assert one_way_bps < 6.0  # institutional spread (~1.5 bps + small impact), not fake 15+ bps!
+
+    parsed_neg_sl = {
+        "action": "trade",
+        "strategyTag": "neg_sl_test",
+        "horizonSeconds": 3600,
+        "orders": [
+            {"symbol": "BTC-PERP", "side": "buy", "targetWeightDelta": 0.08, "orderType": "bracket", "stopLossPct": -0.04, "takeProfitPct": 0.08},
+        ],
+    }
+    plan_sl = driver._parse_plan_json(
+        parsed=parsed_neg_sl,
+        engine=eng,
+        quotes=quotes,
+        instruments=insts,
+        default_horizon_seconds=3600.0,
+    )
+    assert len(plan_sl.bracket_specs) == 1
+    assert abs(plan_sl.bracket_specs[0].stop_loss_price - 48_000.0) < 5.0
+    assert infer_instrument_spec("NVDA").sector == "tech"
+    assert infer_instrument_spec("JPM").sector == "financials"
+    assert infer_instrument_spec("XOM").sector == "energy"

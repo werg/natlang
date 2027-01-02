@@ -3385,14 +3385,20 @@ def convert_opsd_episode_to_execution_sft_row(
     episode: Mapping[str, Any],
     *,
     horizon_seconds: float = 14400.0,
+    use_natlang_contract: bool = False,
 ) -> dict[str, Any]:
     """Convert an admitted OPSD episode into exact live-execution schema SFT (``natlang.trading.opsd-execution-sft/1``).
 
     Eliminates schema drift between OPSD hindsight distillation and ``ModelTradingPolicyDriver``'s
-    strict live/walk-forward JSON contract (``action``, ``strategyTag``, ``horizonSeconds``, ``orders``,
-    ``multiLegStrategies``, ``thesis``, ``invalidationCondition``).
+    strict live/walk-forward JSON contract. Set ``use_natlang_contract=True`` to emit the exact
+    ``kernel/constructTradePlan.nl`` NatLang function message format used by the live NatLang pipeline.
     """
-    from .live_agent import TRADING_SYSTEM_PROMPT
+    from .live_agent import (
+        TRADING_SYSTEM_PROMPT,
+        NatLangFunctionRuntime,
+        _default_trading_domain_root,
+        load_trading_domain_playbook,
+    )
 
     tv = episode.get("teacher_view") or {}
     sv = episode.get("student_view") or {}
@@ -3454,12 +3460,13 @@ def convert_opsd_episode_to_execution_sft_row(
         if is_trade
         else "No verifiable pre-entry causal edge exceeds transaction costs; remain flat."
     )
-    exec_payload = {
+    exec_payload: dict[str, Any] = {
         "action": "trade" if is_trade else "hold",
         "strategyTag": strat_tag,
         "horizonSeconds": eff_h,
         "orders": orders if is_trade else [],
         "multiLegStrategies": multi_leg if is_trade else [],
+        "expectedNetAlphaBps": 60.0 if is_trade else 0.0,
         "thesis": thesis,
         "invalidationCondition": (
             "Stop-loss breach or authoritative superseding catalyst invalidating pre-entry thesis"
@@ -3467,8 +3474,59 @@ def convert_opsd_episode_to_execution_sft_row(
             else "Confirmed authoritative catalyst or structural dislocation with positive risk-adjusted edge"
         ),
     }
-    sys_prompt = TRADING_SYSTEM_PROMPT.replace('"horizonSeconds":14400', f'"horizonSeconds":{eff_h}')
-    user_prompt = f"TARGET_HORIZON_SECONDS: {eff_h}\n{sv.get('prompt', '')}\n\nEmit your typed multi-horizon JSON trade plan now."
+
+    raw_student_prompt = str(sv.get("prompt") or "")
+    if use_natlang_contract:
+        dom_root = _default_trading_domain_root()
+        rt = NatLangFunctionRuntime(domain_root=dom_root, base_url="", model="")
+        plan_fn = rt.resolve_fn("kernel/constructTradePlan.nl")
+        if plan_fn is not None:
+            # Partition student prompt into anchor, market ticker, and news summary cleanly
+            mkt_idx = raw_student_prompt.find("MARKET_BREADTH")
+            news_idx = raw_student_prompt.find("NEWS_FIREHOSE")
+            if mkt_idx >= 0:
+                anchor_part = raw_student_prompt[:mkt_idx].strip()
+                mkt_part = raw_student_prompt[mkt_idx:news_idx].strip() if news_idx > mkt_idx else raw_student_prompt[mkt_idx:].strip()
+                news_part = raw_student_prompt[news_idx:].strip() if news_idx > mkt_idx else ""
+            else:
+                anchor_part = raw_student_prompt[:600].strip()
+                mkt_part = raw_student_prompt
+                news_part = ""
+            nl_msgs = rt.build_nl_messages(
+                plan_fn,
+                {
+                    "portfolioAnchor": f"{anchor_part}\nTARGET_HORIZON_SECONDS: {eff_h}",
+                    "compressedMarketSummary": mkt_part[:10000],
+                    "regimeAssessment": json.dumps({"regime": str(episode.get("regime_tag") or "mixed")}, ensure_ascii=False),
+                    "triagedCatalysts": news_part[:6000] if news_part else '{"catalysts":[]}',
+                    "latticeRecallHits": "(none)",
+                    "riskLimitsSummary": "maxSingle=20%, maxSector=40%, maxGross=2.0x, maxNet=1.25x",
+                    "mountedPlaybooks": load_trading_domain_playbook(
+                        domain_root=dom_root,
+                        max_chars=3500,
+                        selected_packages=["portfolio-risk-and-execution", "event-catalyst-alpha", "cross-asset-stat-arb"],
+                    ),
+                },
+                extra_system_note=f"Target horizonSeconds is around {eff_h}.",
+            )
+            messages = [*nl_msgs, {"role": "assistant", "content": json.dumps(exec_payload, ensure_ascii=False)}]
+        else:
+            sys_prompt = TRADING_SYSTEM_PROMPT.replace('"horizonSeconds":14400', f'"horizonSeconds":{eff_h}')
+            user_prompt = f"TARGET_HORIZON_SECONDS: {eff_h}\n{raw_student_prompt}\n\nEmit your typed multi-horizon JSON trade plan now."
+            messages = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+                {"role": "assistant", "content": json.dumps(exec_payload, ensure_ascii=False)},
+            ]
+    else:
+        sys_prompt = TRADING_SYSTEM_PROMPT.replace('"horizonSeconds":14400', f'"horizonSeconds":{eff_h}')
+        user_prompt = f"TARGET_HORIZON_SECONDS: {eff_h}\n{raw_student_prompt}\n\nEmit your typed multi-horizon JSON trade plan now."
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": json.dumps(exec_payload, ensure_ascii=False)},
+        ]
+
     verif = tv.get("verification") if isinstance(tv.get("verification"), Mapping) else {}
     return {
         "schema": "natlang.trading.opsd-execution-sft/1",
@@ -3476,12 +3534,9 @@ def convert_opsd_episode_to_execution_sft_row(
         "workflow_id": f"opsd_exec_{mode}",
         "custody_split": "train",
         "opsd_mode": mode,
+        "natlang_contract": bool(use_natlang_contract),
         "active": is_trade,
         "passed": True,
         "verification_reward": float(verif.get("reward", 1.0)),
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-            {"role": "assistant", "content": json.dumps(exec_payload, ensure_ascii=False)},
-        ],
+        "messages": messages,
     }

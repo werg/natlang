@@ -106,8 +106,14 @@ class MarketQuote:
     def half_spread(self) -> float:
         if self.bid is not None and self.ask is not None and self.ask >= self.bid > 0.0:
             return 0.5 * (self.ask - self.bid)
-        # Realistic liquidity-sensitive fallback half-spread (1.5 bps liquid, wider on thin volume)
-        liq_bps = 1.5 if self.volume >= 100_000 else (5.0 if self.volume >= 10_000 else 15.0)
+        # Realistic dollar-liquidity-sensitive fallback half-spread (1.5 bps deep, 3.5 bps moderate, 10 bps thin)
+        dollar_vol = float(self.volume) * float(self.close)
+        if self.volume >= 100_000 or dollar_vol >= 5_000_000.0:
+            liq_bps = 1.5
+        elif self.volume >= 10_000 or dollar_vol >= 500_000.0:
+            liq_bps = 3.5
+        else:
+            liq_bps = 10.0
         return self.close * (liq_bps * 1e-4)
 
     @property
@@ -260,7 +266,17 @@ class SlippageAndCostModel:
         participation = min(1.0, abs(qty) / vol_bar)
         # Almgren-Chriss temporary + permanent impact: k * sigma * sqrt(Q / V)
         impact_frac = 0.0 if maker else self.impact_coeff * max(0.002, quote.daily_vol) * math.sqrt(participation)
-        half_sp = 0.0 if maker else quote.half_spread
+        if maker:
+            half_sp = 0.0
+        elif quote.bid is not None and quote.ask is not None and quote.ask >= quote.bid > 0.0:
+            half_sp = 0.5 * (quote.ask - quote.bid)
+        else:
+            # Account for contract multiplier when estimating fallback spread for futures/derivatives
+            dollar_vol = vol_bar * mid * max(1.0, float(spec.multiplier))
+            liq_bps = 1.5 if (vol_bar >= 100_000 or dollar_vol >= 5_000_000.0) else (
+                3.5 if (vol_bar >= 10_000 or dollar_vol >= 500_000.0) else 10.0
+            )
+            half_sp = mid * (liq_bps * 1e-4)
 
         if order.side == OrderSide.BUY:
             raw_px = mid + half_sp + mid * impact_frac

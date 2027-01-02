@@ -156,35 +156,64 @@ export function scoreTradingHorizonOutcome(input: {
   isHoldAction?: boolean;
   drawdownPenaltyCoef?: number;
   rmsViolationPenalty?: number;
+  netExposure?: number;
+  grossExposure?: number;
 }): Omit<HorizonSettlementResult, 'metrics' | 'privilegedHindsightBlock'> {
   const rmsRej = Math.max(0, Math.floor(input.rmsRejections ?? 0));
-  const excessReturn = Number(input.portfolioReturn) - Number(input.benchmarkReturn);
+  const portfolioReturn = Number(input.portfolioReturn);
+  const benchmarkReturn = Number(input.benchmarkReturn);
+  const rawExcess = portfolioReturn - benchmarkReturn;
+  const hasNet = input.netExposure !== undefined && Number.isFinite(input.netExposure);
+  const betaEff = hasNet
+    ? Math.max(-1.25, Math.min(1.25, Number(input.netExposure)))
+    : input.isHoldAction
+      ? 0
+      : 1;
+  const idioAlpha = portfolioReturn - betaEff * benchmarkReturn;
+  const reportedExcess = hasNet ? idioAlpha : rawExcess;
+
   if (input.killSwitchTriggered) {
     return {
       reward: -1,
       passed: false,
-      excessReturn,
+      excessReturn: reportedExcess,
       volNormalizedAlpha: -4,
       drawdownPenalty: 1,
       costPenalty: 0,
       rmsPenalty: 1,
     };
   }
-  const effVol = Math.max(0.005, Number(input.windowVolatility));
-  const volNormalizedAlpha = excessReturn / effVol;
   const drawdownPenalty = (input.drawdownPenaltyCoef ?? 2.0) * Math.max(0, Number(input.maxIntraHorizonDrawdown));
   const costPenalty = 1.5 * Math.max(0, Number(input.costDragRatio));
   const rmsPenalty = Math.min(0.75, (input.rmsViolationPenalty ?? 0.25) * rmsRej);
 
-  let raw = Math.tanh(0.65 * volNormalizedAlpha) - drawdownPenalty - costPenalty - rmsPenalty;
+  let raw: number;
+  let volNormalizedAlpha: number;
   if (input.isHoldAction && rmsRej === 0) {
-    raw = Math.max(-0.35, Math.min(0.35, Math.tanh(0.45 * volNormalizedAlpha)));
+    const bmVol = Math.max(0.005, Number(input.windowVolatility));
+    volNormalizedAlpha = -benchmarkReturn / bmVol;
+    raw = Math.max(-0.2, Math.min(0.2, 0.2 * Math.tanh(0.5 * volNormalizedAlpha)));
+  } else {
+    const effAlpha = hasNet
+      ? portfolioReturn <= 0 || idioAlpha <= 0
+        ? Math.min(portfolioReturn, idioAlpha)
+        : 0.5 * portfolioReturn + 0.5 * idioAlpha
+      : rawExcess;
+    const hasGross =
+      input.grossExposure !== undefined && Number.isFinite(input.grossExposure) && Number(input.grossExposure) > 1e-6;
+    const deployScale = hasGross ? Math.max(0.25, Math.min(1.5, Number(input.grossExposure))) : 1.0;
+    const effVol = hasGross
+      ? Math.max(0.0025, Number(input.windowVolatility) * deployScale)
+      : Math.max(0.005, Number(input.windowVolatility));
+    volNormalizedAlpha = effAlpha / effVol;
+    raw = Math.tanh(0.8 * volNormalizedAlpha) - drawdownPenalty - costPenalty - rmsPenalty;
   }
+
   const reward = Math.max(-1, Math.min(1, raw));
   return {
     reward,
     passed: reward > 0 && rmsRej === 0 && !input.killSwitchTriggered,
-    excessReturn,
+    excessReturn: reportedExcess,
     volNormalizedAlpha,
     drawdownPenalty,
     costPenalty,

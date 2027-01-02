@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 import urllib.request
 from collections import defaultdict
@@ -40,7 +41,7 @@ from typing import Any
 import numpy as np
 
 from .. import view as neuralese_view
-from .analytics import compute_symbol_features
+from .analytics import compute_symbol_features, pairs_spread_zscore
 from .execution import MarketQuote, PaperExecutionEngine
 from .feeds import NewsEvent, ReplayFrame
 
@@ -315,6 +316,7 @@ class MarketFirehoseCompressor:
         self._written_pit_scopes: list[tuple[float, str]] = []
         self.fact_ledger = TemporalFactLedger()
         self._price_history: dict[str, list[float]] = defaultdict(list)
+        self._ts_history: dict[str, list[float]] = defaultdict(list)
         self._high_history: dict[str, list[float]] = defaultdict(list)
         self._low_history: dict[str, list[float]] = defaultdict(list)
         self._vol_history: dict[str, list[float]] = defaultdict(list)
@@ -332,6 +334,7 @@ class MarketFirehoseCompressor:
             prev_close = self._price_history[sym][-1] if self._price_history[sym] else q.open
             ret_1 = (q.close / max(1e-12, prev_close)) - 1.0
             self._price_history[sym].append(q.close)
+            self._ts_history[sym].append(float(q.timestamp))
             self._high_history[sym].append(q.high)
             self._low_history[sym].append(q.low)
             self._vol_history[sym].append(q.volume)
@@ -395,53 +398,229 @@ class MarketFirehoseCompressor:
             lines.append("POSITIONS: " + " | ".join(pos_parts))
         return "\n".join(lines)
 
+    def infer_regime_from_features(
+        self,
+        features: Mapping[str, Mapping[str, float]],
+        *,
+        benchmark_symbol: str | None = None,
+    ) -> str:
+        """Infer a crisp point-in-time market regime label from realized features when frame label is unknown."""
+        live = [f for f in features.values() if f.get("is_stale", 0.0) < 0.5]
+        if not live:
+            return "sideways_mean_revert"
+        bm = features.get(benchmark_symbol or "") if benchmark_symbol else None
+        if bm is None or bm.get("is_stale", 0.0) >= 0.5:
+            r5 = float(np.median([f.get("ret_5", 0.0) for f in live]))
+            r20 = float(np.median([f.get("ret_20", 0.0) for f in live]))
+            rvol = float(np.median([f.get("realized_vol", 0.18) for f in live]))
+        else:
+            r5 = float(bm.get("ret_5", 0.0))
+            r20 = float(bm.get("ret_20", 0.0))
+            rvol = float(bm.get("realized_vol", 0.18))
+        if rvol >= 0.30 and r5 <= -0.015:
+            return "macro_rate_shock"
+        if r20 <= -0.03 or (r5 <= -0.02 and r20 <= -0.01):
+            return "bear_drawdown"
+        if r20 >= 0.025 and r5 >= 0.0:
+            return "bull_trend"
+        if rvol <= 0.12 and abs(r20) < 0.02:
+            return "vol_crush"
+        return "sideways_mean_revert"
+
+    def find_cointegrated_pairs(
+        self,
+        quotes: Mapping[str, MarketQuote],
+        features: Mapping[str, Mapping[str, float]],
+        instruments: Mapping[str, Any] | None = None,
+        *,
+        benchmark_symbol: str | None = None,
+        min_abs_z: float = 1.5,
+        max_half_life: float = 25.0,
+    ) -> list[dict[str, Any]]:
+        """Scan strictly point-in-time intra-sector LIVE liquid pairs for mean-reverting spread dislocations."""
+        sector_live_syms: dict[str, list[str]] = defaultdict(list)
+        for sym, f in features.items():
+            if sym == benchmark_symbol or f.get("is_stale", 0.0) >= 0.5:
+                continue
+            if len(self._price_history.get(sym, ())) < 12 or f.get("dollar_vol", 0.0) < 50_000.0:
+                continue
+            sec = str(getattr((instruments or {}).get(sym), "sector", "unknown") or "unknown")
+            sector_live_syms[sec].append(sym)
+
+        hits: list[dict[str, Any]] = []
+        for sec, syms in sorted(sector_live_syms.items()):
+            if len(syms) < 2:
+                continue
+            syms.sort(key=lambda s: features[s].get("dollar_vol", 0.0), reverse=True)
+            syms = syms[:6]
+            for i in range(len(syms)):
+                for j in range(i + 1, len(syms)):
+                    sa, sb = syms[i], syms[j]
+                    pz = pairs_spread_zscore(self._price_history[sa], self._price_history[sb], lookback=30)
+                    z = float(pz["zscore"])
+                    hl = float(pz["half_life"])
+                    hr = float(pz["hedge_ratio"])
+                    if abs(z) >= float(min_abs_z) and math.isfinite(hl) and 0.5 <= hl <= float(max_half_life) and 0.2 <= hr <= 4.0:
+                        long_s, short_s = (sb, sa) if z > 0 else (sa, sb)
+                        vtw = min(features[long_s].get("vt_weight", 0.06), features[short_s].get("vt_weight", 0.06))
+                        hits.append(
+                            {
+                                "long_symbol": long_s,
+                                "short_symbol": short_s,
+                                "sector": sec,
+                                "abs_z": abs(z),
+                                "zscore": z,
+                                "half_life": hl,
+                                "hedge_ratio": hr,
+                                "vt_weight": vtw,
+                            }
+                        )
+        hits.sort(key=lambda h: h["abs_z"], reverse=True)
+        return hits
+
     def format_full_market_ticker(
         self,
         quotes: Mapping[str, MarketQuote],
         instruments: Mapping[str, Any] | None = None,
+        *,
+        benchmark_symbol: str | None = None,
     ) -> tuple[str, dict[str, dict[str, float]]]:
-        """Serialize the cross-asset universe into a dense time-anchored tabular ticker + feature dictionary."""
+        """Serialize the cross-asset universe into a dense time-anchored tabular ticker + institutional quant signals."""
         feats: dict[str, dict[str, float]] = {}
         sector_rets: dict[str, list[float]] = defaultdict(list)
+        sector_live_syms: dict[str, list[str]] = defaultdict(list)
         advancers = 0
         decliners = 0
         now_ts = max((q.timestamp for q in quotes.values()), default=0.0)
+        live_syms: list[str] = []
+        stale_syms: list[str] = []
 
         for sym, q in sorted(quotes.items()):
+            hist_c = self._price_history.get(sym, [q.open, q.close])
             f = compute_symbol_features(
-                self._price_history.get(sym, [q.open, q.close]),
+                hist_c,
                 self._high_history.get(sym, [q.high]),
                 self._low_history.get(sym, [q.low]),
                 self._vol_history.get(sym, [q.volume]),
             )
+            # Rescale annualized volatility to actual bar cadence (hourly/intraday vs daily)
+            ts_hist = self._ts_history.get(sym, ())
+            if len(ts_hist) >= 3:
+                dts = [ts_hist[k] - ts_hist[k - 1] for k in range(max(1, len(ts_hist) - 20), len(ts_hist)) if ts_hist[k] > ts_hist[k - 1]]
+                if dts:
+                    med_dt = float(np.median(dts))
+                    if med_dt < 86400.0 * 0.7:
+                        # Intraday bars: scale from daily sqrt(252) to actual intraday cadence
+                        bars_per_day = max(1.0, min(96.0, 23400.0 / max(60.0, med_dt)))
+                        f["realized_vol"] = float(f["realized_vol"] * math.sqrt(bars_per_day))
+                        f["parkinson_vol"] = float(f["parkinson_vol"] * math.sqrt(bars_per_day))
+            spec = (instruments or {}).get(sym)
+            mult = float(getattr(spec, "multiplier", 1.0) or 1.0)
+            sec = str(getattr(spec, "sector", "unknown") or "unknown")
+            q_age = max(0.0, now_ts - float(q.timestamp))
+            is_stale = q_age > 7200.0
             f["iv"] = float(q.implied_vol) if q.implied_vol is not None else f["realized_vol"]
             f["spread_bps"] = (2.0 * q.half_spread / max(1e-6, q.mid)) * 1e4
+            f["dollar_vol"] = float(q.volume) * float(q.mid) * mult
+            f["unit_notional"] = float(q.mid) * mult
+            f["multiplier"] = mult
+            f["funding_bps"] = float(q.funding_rate) * 1e4
+            f["is_stale"] = 1.0 if is_stale else 0.0
+            # Volatility-targeted unit weight (~12% annualized portfolio vol across ~4 positions)
+            f["vt_weight"] = float(min(0.15, max(0.02, 0.03 / max(0.08, f["realized_vol"]))))
             spikes = self.recent_spikes(sym, as_of_ts=now_ts)
             if spikes:
                 last_sp_ts, last_sp_ret, _ = spikes[-1]
                 f["last_spike_age_s"] = max(0.0, now_ts - last_sp_ts)
                 f["last_spike_ret"] = float(last_sp_ret)
             feats[sym] = f
-            if f["ret_1"] > 0:
-                advancers += 1
-            elif f["ret_1"] < 0:
-                decliners += 1
-            sec = getattr((instruments or {}).get(sym), "sector", "unknown")
-            sector_rets[sec].append(f["ret_1"])
+            if is_stale:
+                stale_syms.append(sym)
+            else:
+                live_syms.append(sym)
+                sector_live_syms[sec].append(sym)
+                if f["ret_1"] > 0:
+                    advancers += 1
+                elif f["ret_1"] < 0:
+                    decliners += 1
+                sector_rets[sec].append(f["ret_1"])
 
+        # Benchmark-relative strength & risk-adjusted momentum (RS5, RS20, MOM_Z)
+        eff_bm = benchmark_symbol if (benchmark_symbol and benchmark_symbol in feats) else ("SPY" if "SPY" in feats else None)
+        if eff_bm and feats[eff_bm].get("is_stale", 0.0) < 0.5:
+            bm_r5 = feats[eff_bm]["ret_5"]
+            bm_r20 = feats[eff_bm]["ret_20"]
+            bm_r1 = feats[eff_bm]["ret_1"]
+        elif live_syms:
+            bm_r1 = float(np.median([feats[s]["ret_1"] for s in live_syms]))
+            bm_r5 = float(np.median([feats[s]["ret_5"] for s in live_syms]))
+            bm_r20 = float(np.median([feats[s]["ret_20"] for s in live_syms]))
+        else:
+            bm_r1 = bm_r5 = bm_r20 = 0.0
+
+        for sym, f in feats.items():
+            f["rs_1"] = f["ret_1"] - bm_r1
+            f["rs_5"] = f["ret_5"] - bm_r5
+            f["rs_20"] = f["ret_20"] - bm_r20
+            hor_vol_20 = max(0.015, f["realized_vol"] * math.sqrt(20.0 / 252.0))
+            hor_vol_5 = max(0.008, f["realized_vol"] * math.sqrt(5.0 / 252.0))
+            f["mom_z"] = 0.6 * (f["rs_20"] / hor_vol_20) + 0.4 * (f["rs_5"] / hor_vol_5)
+
+        dispersion = float(np.std([feats[s]["ret_1"] for s in live_syms])) if len(live_syms) >= 2 else 0.0
         breadth_parts = [
             f"{sec}:{np.mean(vals):+.2%}" for sec, vals in sorted(sector_rets.items()) if vals
         ]
-        stale_syms = [
-            sym for sym, q in sorted(quotes.items())
-            if now_ts - float(q.timestamp) > 7200.0
-        ]
-        stale_note = f" stale_closed=[{','.join(stale_syms)}]" if stale_syms else ""
+        session_note = ""
+        if stale_syms:
+            live_preview = ",".join(live_syms[:12]) + (f"+{len(live_syms) - 12}" if len(live_syms) > 12 else "")
+            session_note = f" LIVE_TRADEABLE=[{live_preview}] stale_closed=[{','.join(stale_syms)}]"
         lines = [
-            f"MARKET_BREADTH ts={int(now_ts)} adv={advancers} dec={decliners} sectors=[{', '.join(breadth_parts)}]{stale_note}",
-            "SYM|LAST|R1|R5|R20|RVOL|IV|RSI|Z20|VOLZ|SP_BPS|LAST_SPIKE|SESSION",
+            f"MARKET_BREADTH ts={int(now_ts)} adv={advancers} dec={decliners} disp={dispersion:.2%} sectors=[{', '.join(breadth_parts)}]{session_note}",
         ]
-        for sym, f in sorted(feats.items(), key=lambda kv: abs(kv[1]["ret_1"]), reverse=True):
+
+        # Crisp quantitative alpha & relative-value signal summary (computed deterministically)
+        tradeable_non_bm = [
+            s for s in live_syms
+            if s != eff_bm and feats[s]["dollar_vol"] >= 50_000.0
+        ]
+        if not tradeable_non_bm:
+            tradeable_non_bm = [s for s in live_syms if s != eff_bm]
+
+        if tradeable_non_bm:
+            ranked_mom = sorted(tradeable_non_bm, key=lambda s: feats[s]["mom_z"], reverse=True)
+            leaders = [
+                f"{s}(MOMZ={feats[s]['mom_z']:+.2f},RS5={feats[s]['rs_5']:+.1%},RS20={feats[s]['rs_20']:+.1%},VTW={feats[s]['vt_weight']:.0%})"
+                for s in ranked_mom[:4]
+            ]
+            laggards = [
+                f"{s}(MOMZ={feats[s]['mom_z']:+.2f},RS5={feats[s]['rs_5']:+.1%},RS20={feats[s]['rs_20']:+.1%},VTW={feats[s]['vt_weight']:.0%})"
+                for s in reversed(ranked_mom[-4:])
+            ]
+            lines.append(f"QUANT_SIGNALS leaders=[{', '.join(leaders)}] laggards=[{', '.join(laggards)}]")
+
+            # Pre-computed intra-sector / peer cointegrated pairs dislocations (strictly point-in-time)
+            pair_hits = self.find_cointegrated_pairs(
+                quotes,
+                feats,
+                instruments,
+                benchmark_symbol=eff_bm,
+            )
+            if pair_hits:
+                lines.append(
+                    "TOP_PAIRS_SIGNALS: "
+                    + " | ".join(
+                        f"LONG {h['long_symbol']}/SHORT {h['short_symbol']}(sec={h['sector']},z={h['abs_z']:.2f},hl={h['half_life']:.1f}b,hr={h['hedge_ratio']:.2f},VTW={h['vt_weight']:.0%})"
+                        for h in pair_hits[:4]
+                    )
+                )
+
+        lines.append("SYM|LAST|R1|R5|R20|RS5|RS20|MOMZ|RVOL|IV|RSI|Z20|VOLZ|SP_BPS|DVOL_M|VTW|FUND_BPS|LAST_SPIKE|SESSION")
+        # Sort LIVE symbols first by combined signal magnitude, then stale symbols
+        def _row_sort_key(kv: tuple[str, dict[str, float]]) -> tuple[int, float]:
+            _s, fv = kv
+            return (0 if fv["is_stale"] < 0.5 else 1, -(abs(fv["ret_1"]) + 0.01 * abs(fv["mom_z"]) + 0.005 * abs(fv["zscore_20"])))
+
+        for sym, f in sorted(feats.items(), key=_row_sort_key):
             sp_str = (
                 f"{format_age_human(f['last_spike_age_s'])}({f['last_spike_ret']:+.1%})"
                 if "last_spike_age_s" in f
@@ -449,10 +628,14 @@ class MarketFirehoseCompressor:
             )
             q_age = max(0.0, now_ts - float(quotes[sym].timestamp))
             sess_str = f"STALE({format_age_human(q_age)})" if q_age > 7200.0 else "LIVE"
+            dvol_m = f["dollar_vol"] / 1e6
+            mult_note = f"(x{int(f['multiplier'])})" if f["multiplier"] > 1.01 else ""
             lines.append(
-                f"{sym}|{f['last']:.2f}|{f['ret_1']:+.2%}|{f['ret_5']:+.2%}|{f['ret_20']:+.2%}|"
+                f"{sym}|{f['last']:.2f}{mult_note}|{f['ret_1']:+.2%}|{f['ret_5']:+.2%}|{f['ret_20']:+.2%}|"
+                f"{f['rs_5']:+.2%}|{f['rs_20']:+.2%}|{f['mom_z']:+.2f}|"
                 f"{f['realized_vol']:.2f}|{f['iv']:.2f}|{f['rsi_14']:.0f}|{f['zscore_20']:+.1f}|"
-                f"{f['vol_zscore']:+.1f}|{f['spread_bps']:.1f}|{sp_str}|{sess_str}"
+                f"{f['vol_zscore']:+.1f}|{f['spread_bps']:.1f}|{dvol_m:.2f}|{f['vt_weight']:.0%}|"
+                f"{f['funding_bps']:+.1f}|{sp_str}|{sess_str}"
             )
         return "\n".join(lines), feats
 
@@ -725,7 +908,11 @@ class MarketFirehoseCompressor:
             upcoming_catalysts_line=upcoming_catalysts_line,
             degraded_feeds=degraded_feeds,
         )
-        ticker_text, _ = self.format_full_market_ticker(frame.quotes, instruments)
+        ticker_text, _ = self.format_full_market_ticker(
+            frame.quotes,
+            instruments,
+            benchmark_symbol=frame.benchmark_symbol,
+        )
         news_text, _ = self.format_news_firehose(now_ts=frame.timestamp)
 
         mkt_plan = self.build_view_plan(

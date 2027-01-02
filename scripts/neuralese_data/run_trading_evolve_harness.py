@@ -144,13 +144,88 @@ def _propose_candidate_group(
     engine: PaperExecutionEngine,
     benchmark_symbol: str,
     horizon_seconds: float,
+    cointegrated_pairs: list[dict[str, Any]] | None = None,
 ) -> list[CandidateTradePlan]:
-    """Generate a diverse set of institutional candidate plans (catalyst-driven, momentum, pairs-neutral, contrarian)."""
+    """Generate a diverse set of institutional candidate plans (cointegrated pairs, catalyst+hedge, and vol-targeted mean-reversion/momentum)."""
     eq = max(1.0, engine.equity())
+    max_single_w = float(engine.rms.limits.max_single_position_weight)
+    max_sector_w = float(engine.rms.limits.max_sector_weight)
     plans: list[CandidateTradePlan] = []
 
-    # Candidate 0: Catalyst-driven non-rumor directional + benchmark beta hedge
-    actionable = [e for e in news_events if e.category != "rumor" and e.symbols]
+    sector_used: dict[str, float] = {}
+    for sym, pos in engine.positions.items():
+        if abs(pos.qty) <= 1e-12:
+            continue
+        sp = engine.instruments.get(sym) or instruments.get(sym)
+        if sp is None:
+            continue
+        w = abs(pos.qty) * engine.mark_price(sym) * sp.multiplier / eq
+        sector_used[sp.sector] = sector_used.get(sp.sector, 0.0) + w
+
+    def _safe_qty(sym: str, weight: float, side: OrderSide) -> float:
+        q = frame_quotes.get(sym)
+        spec = instruments.get(sym) or infer_instrument_spec(sym)
+        if q is None or q.mid <= 0.0:
+            return 0.0
+        cur_pos = engine.positions.get(sym)
+        cur_qty = cur_pos.qty if cur_pos else 0.0
+        is_reducing = (cur_qty > 0.0 and side == OrderSide.SELL) or (cur_qty < 0.0 and side == OrderSide.BUY)
+        eff_w = weight
+        if not is_reducing:
+            cur_w = abs(cur_qty) * q.mid * spec.multiplier / eq
+            sec_room = max(0.0, max_sector_w * 0.90 - sector_used.get(spec.sector, 0.0))
+            sym_room = max(0.0, max_single_w * 0.90 - cur_w)
+            eff_w = min(eff_w, sym_room, sec_room)
+            if eff_w < 0.015:
+                return 0.0
+        unit_notional = max(1e-6, q.mid * spec.multiplier)
+        qty = spec.round_qty((eq * eff_w) / unit_notional)
+        if q.volume > 0.0:
+            qty = min(qty, spec.round_qty(max(spec.lot_size, q.volume * 0.08)))
+        return max(0.0, qty)
+
+    live_liquid = [
+        (s, f)
+        for s, f in features.items()
+        if s != benchmark_symbol
+        and s in frame_quotes
+        and s in instruments
+        and f.get("is_stale", 0.0) < 0.5
+        and f.get("dollar_vol", 1e6) >= 50_000.0
+    ]
+
+    # Candidate 0: Cointegrated intra-sector mean-reversion pair (best short-horizon market-neutral alpha!)
+    if cointegrated_pairs:
+        top_p = cointegrated_pairs[0]
+        ls, ss = top_p["long_symbol"], top_p["short_symbol"]
+        if ls in instruments and ss in instruments and ls in frame_quotes and ss in frame_quotes:
+            leg_w = min(0.08, max(0.04, float(top_p.get("vt_weight", 0.06))))
+            l_qty = _safe_qty(ls, leg_w, OrderSide.BUY)
+            s_qty = _safe_qty(ss, leg_w, OrderSide.SELL)
+            if l_qty > 0.0 and s_qty > 0.0:
+                strat = build_pairs_spread(
+                    long_spec=instruments[ls],
+                    short_spec=instruments[ss],
+                    long_qty=l_qty,
+                    short_qty=s_qty,
+                    horizon_seconds=horizon_seconds,
+                    thesis=f"Cointegrated {top_p['sector']} pair LONG {ls}/SHORT {ss} (z={top_p['abs_z']:.2f}, hl={top_p['half_life']:.1f}b)",
+                )
+                plans.append(
+                    CandidateTradePlan(
+                        strategies=[strat],
+                        horizon_seconds=horizon_seconds,
+                        strategy_tag="cointegrated_pairs",
+                        catalyst_category="stat_arb",
+                        thesis=strat.thesis,
+                    )
+                )
+
+    # Candidate 1: Catalyst-driven non-rumor directional + beta hedge
+    actionable = [
+        e for e in news_events
+        if e.category != "rumor" and e.symbols and e.symbols[0] in frame_quotes and features.get(e.symbols[0], {}).get("is_stale", 0.0) < 0.5
+    ]
     if actionable:
         top_ev = max(actionable, key=lambda e: (e.importance, e.timestamp))
         sym = top_ev.symbols[0]
@@ -158,99 +233,108 @@ def _propose_candidate_group(
         bm_q = frame_quotes.get(benchmark_symbol)
         if q is not None and sym != benchmark_symbol:
             bullish = (top_ev.sentiment_hint or 0.0) >= 0.0
-            target_notional = eq * 0.10
-            qty = max(1.0, round(target_notional / max(1e-6, q.mid)))
-            orders = [
-                Order(
-                    symbol=sym,
-                    side=OrderSide.BUY if bullish else OrderSide.SELL,
-                    qty=qty,
-                    order_type=OrderType.MARKET,
-                    strategy_tag="event_catalyst",
-                    thesis=top_ev.headline,
-                )
-            ]
-            if bm_q is not None:
-                hedge_qty = max(1.0, round((target_notional * 0.75) / max(1e-6, bm_q.mid)))
-                orders.append(
-                    Order(
-                        symbol=benchmark_symbol,
-                        side=OrderSide.SELL if bullish else OrderSide.BUY,
-                        qty=hedge_qty,
-                        order_type=OrderType.MARKET,
-                        strategy_tag="event_catalyst",
-                        thesis="Beta hedge against macro benchmark",
-                    )
-                )
-            plans.append(
-                CandidateTradePlan(
-                    orders=orders,
-                    horizon_seconds=horizon_seconds,
-                    strategy_tag="event_catalyst",
-                    catalyst_category=top_ev.category,
-                    thesis=top_ev.headline,
-                )
-            )
-
-    # Candidate 1: Cross-sectional market-neutral pairs spread (long strongest, short weakest)
-    ranked = [
-        (s, f) for s, f in sorted(features.items(), key=lambda kv: kv[1]["ret_5"], reverse=True)
-        if s != benchmark_symbol and s in frame_quotes and s in instruments
-    ]
-    if len(ranked) >= 2:
-        long_sym, _ = ranked[0]
-        short_sym, _ = ranked[-1]
-        leg_notional = eq * 0.08
-        l_qty = max(1.0, round(leg_notional / max(1e-6, frame_quotes[long_sym].mid)))
-        s_qty = max(1.0, round(leg_notional / max(1e-6, frame_quotes[short_sym].mid)))
-        strat = build_pairs_spread(
-            long_spec=instruments[long_sym],
-            short_spec=instruments[short_sym],
-            long_qty=l_qty,
-            short_qty=s_qty,
-            horizon_seconds=horizon_seconds,
-            thesis=f"Cross-sectional momentum pair long {long_sym} / short {short_sym}",
-        )
-        plans.append(
-            CandidateTradePlan(
-                strategies=[strat],
-                horizon_seconds=horizon_seconds,
-                strategy_tag="pairs_spread",
-                catalyst_category="cross_sectional",
-                thesis=strat.thesis,
-            )
-        )
-
-    # Candidate 2: Mean-reversion fade on most oversold liquid name
-    by_z = [
-        (s, f) for s, f in sorted(features.items(), key=lambda kv: kv[1]["zscore_20"])
-        if s != benchmark_symbol and s in frame_quotes
-    ]
-    if by_z:
-        sym, f = by_z[0]
-        q = frame_quotes[sym]
-        qty = max(1.0, round((eq * 0.08) / max(1e-6, q.mid)))
-        plans.append(
-            CandidateTradePlan(
-                orders=[
+            vt_w = min(0.10, max(0.04, float(features.get(sym, {}).get("vt_weight", 0.07))))
+            side = OrderSide.BUY if bullish else OrderSide.SELL
+            qty = _safe_qty(sym, vt_w, side)
+            if qty > 0.0:
+                orders = [
                     Order(
                         symbol=sym,
-                        side=OrderSide.BUY if f["zscore_20"] <= 0.0 else OrderSide.SELL,
+                        side=side,
                         qty=qty,
-                        order_type=OrderType.TWAP,
-                        slices_total=2,
-                        strategy_tag="mean_reversion_twap",
-                        thesis=f"Bollinger z={f['zscore_20']:.2f} reversion via 2-slice TWAP",
+                        order_type=OrderType.MARKET,
+                        strategy_tag="event_catalyst",
+                        thesis=top_ev.headline,
                     )
-                ],
-                horizon_seconds=horizon_seconds,
-                strategy_tag="mean_reversion_twap",
-                catalyst_category="technical",
-                thesis=f"Mean-reversion TWAP on {sym}",
-            )
-        )
+                ]
+                if bm_q is not None and features.get(benchmark_symbol, {}).get("is_stale", 0.0) < 0.5:
+                    h_side = OrderSide.SELL if bullish else OrderSide.BUY
+                    hedge_qty = _safe_qty(benchmark_symbol, vt_w * 0.75, h_side)
+                    if hedge_qty > 0.0:
+                        orders.append(
+                            Order(
+                                symbol=benchmark_symbol,
+                                side=h_side,
+                                qty=hedge_qty,
+                                order_type=OrderType.MARKET,
+                                strategy_tag="event_catalyst",
+                                thesis="Beta hedge against macro benchmark",
+                            )
+                        )
+                plans.append(
+                    CandidateTradePlan(
+                        orders=orders,
+                        horizon_seconds=horizon_seconds,
+                        strategy_tag="event_catalyst",
+                        catalyst_category=top_ev.category,
+                        thesis=top_ev.headline,
+                    )
+                )
 
-    return plans
+    # Candidate 2: Horizon-aware cross-sectional pair (short-horizon reversal <= 3d vs multi-day momentum >= 5d)
+    ranked_mom = sorted(live_liquid, key=lambda kv: kv[1].get("mom_z", kv[1].get("ret_5", 0.0)), reverse=True)
+    if len(ranked_mom) >= 2:
+        if horizon_seconds <= 86400.0 * 3.0:
+            # Short-horizon cross-sectional reversal (long oversold / short overbought)
+            by_z_pair = sorted(live_liquid, key=lambda kv: kv[1].get("zscore_20", 0.0))
+            long_sym, f_long = by_z_pair[0]
+            short_sym, f_short = by_z_pair[-1]
+            tag = "short_horizon_reversal_pair"
+        else:
+            long_sym, f_long = ranked_mom[0]
+            short_sym, f_short = ranked_mom[-1]
+            tag = "pairs_spread"
+        leg_w = min(0.08, max(0.04, min(f_long.get("vt_weight", 0.06), f_short.get("vt_weight", 0.06))))
+        l_qty = _safe_qty(long_sym, leg_w, OrderSide.BUY)
+        s_qty = _safe_qty(short_sym, leg_w, OrderSide.SELL)
+        if l_qty > 0.0 and s_qty > 0.0 and long_sym != short_sym:
+            strat = build_pairs_spread(
+                long_spec=instruments[long_sym],
+                short_spec=instruments[short_sym],
+                long_qty=l_qty,
+                short_qty=s_qty,
+                horizon_seconds=horizon_seconds,
+                thesis=f"{tag} long {long_sym} / short {short_sym}",
+            )
+            plans.append(
+                CandidateTradePlan(
+                    strategies=[strat],
+                    horizon_seconds=horizon_seconds,
+                    strategy_tag=tag,
+                    catalyst_category="cross_sectional",
+                    thesis=strat.thesis,
+                )
+            )
+
+    # Candidate 3: Mean-reversion fade on most oversold liquid live name with liquidity-safe TWAP
+    by_z = sorted(live_liquid, key=lambda kv: kv[1].get("zscore_20", 0.0))
+    if by_z:
+        sym, f = by_z[0]
+        vt_w = min(0.09, max(0.03, float(f.get("vt_weight", 0.06))))
+        side = OrderSide.BUY if f["zscore_20"] <= 0.0 else OrderSide.SELL
+        qty = _safe_qty(sym, vt_w, side)
+        if qty > 0.0:
+            plans.append(
+                CandidateTradePlan(
+                    orders=[
+                        Order(
+                            symbol=sym,
+                            side=side,
+                            qty=qty,
+                            order_type=OrderType.TWAP,
+                            slices_total=2,
+                            strategy_tag="mean_reversion_twap",
+                            thesis=f"Bollinger z={f['zscore_20']:.2f} reversion via 2-slice TWAP",
+                        )
+                    ],
+                    horizon_seconds=horizon_seconds,
+                    strategy_tag="mean_reversion_twap",
+                    catalyst_category="technical",
+                    thesis=f"Mean-reversion TWAP on {sym}",
+                )
+            )
+
+    return plans[:3]
 
 
 def cmd_bridges(_args: argparse.Namespace) -> int:
@@ -508,11 +592,18 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
                 model=args.model_name,
                 api_key=args.api_key or "",
                 temperature=args.temperature,
+                use_natlang_pipeline=not bool(getattr(args, "flat_prompt", False)),
             )
         )
         if getattr(args, "model_url", None)
         else None
     )
+    advance_primary = bool(getattr(args, "advance_primary", False))
+    replay_split = str(getattr(args, "split", "train") or "train")
+    primary_eq_series: list[float] = []
+    primary_bm_series: list[float] = []
+    primary_ts_series: list[float] = []
+    primary_expiries: list[tuple[float, str, float]] = []  # (settle_ts, symbol, signed_qty)
 
     for frame, cas in frame_iter:
         for ca in cas:
@@ -520,9 +611,45 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
             for sh in shadows._shadows.values():
                 apply_corporate_action(sh, ca)
         engine.on_market_update(frame.quotes)
+        # Unwind matured primary-horizon legs cleanly when --advance-primary is active
+        if advance_primary and primary_expiries:
+            still_open: list[tuple[float, str, float]] = []
+            for exp_ts, sym, signed_q in primary_expiries:
+                if frame.timestamp >= exp_ts and sym in engine.quotes:
+                    pos = engine.positions.get(sym)
+                    if pos is not None and abs(pos.qty) > 1e-12:
+                        close_q = min(abs(pos.qty), abs(signed_q))
+                        close_side = OrderSide.SELL if pos.qty > 0.0 else OrderSide.BUY
+                        if close_q > 1e-9:
+                            engine.submit_order(
+                                Order(
+                                    symbol=sym,
+                                    side=close_side,
+                                    qty=close_q,
+                                    order_type=OrderType.MARKET,
+                                    strategy_tag="horizon_unwind",
+                                    thesis="Unwind matured primary horizon leg",
+                                )
+                            )
+                else:
+                    still_open.append((exp_ts, sym, signed_q))
+            primary_expiries = still_open
+        if benchmark_symbol in engine.quotes:
+            primary_eq_series.append(engine.equity())
+            primary_bm_series.append(engine.quotes[benchmark_symbol].mid)
+            primary_ts_series.append(float(frame.timestamp))
         settled_now = shadows.on_market_step(frame.quotes, frame.new_events)
         if settled_now:
             policy_version += 1
+
+        is_decision_step = (
+            frame.step_index >= 6
+            and frame.step_index % max(1, args.decision_every) == 0
+            and benchmark_symbol in frame.quotes
+        )
+        if not is_decision_step:
+            compressor.observe_frame(frame)
+            continue
 
         comp_state = compressor.compress_decision_state(
             frame=frame,
@@ -530,54 +657,94 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
             instruments=instruments,
             pit_scope=f"pit:{int(frame.timestamp)}",
         )
-        ticker_text, feats = compressor.format_full_market_ticker(frame.quotes, instruments)
+        ticker_text, feats = compressor.format_full_market_ticker(
+            frame.quotes,
+            instruments,
+            benchmark_symbol=benchmark_symbol,
+        )
         news_text, news_items = compressor.format_news_firehose(now_ts=frame.timestamp)
+        eff_regime = (
+            frame.regime_label
+            if frame.regime_label and frame.regime_label != "unknown"
+            else compressor.infer_regime_from_features(feats, benchmark_symbol=benchmark_symbol)
+        )
 
-        if frame.step_index >= 6 and frame.step_index % max(1, args.decision_every) == 0 and benchmark_symbol in engine.quotes:
-            sft_rows.extend(
-                r.to_jsonl_record()
-                for r in sft_builder.generate_rows_for_snapshot(
-                    timestamp=frame.timestamp,
-                    ticker_text=ticker_text,
-                    features=feats,
-                    news_text=news_text,
-                    news_events=news_items,
-                    instruments=instruments,
-                    fact_ledger=compressor.fact_ledger,
-                    compressor=compressor,
-                )
+        sft_rows.extend(
+            r.to_jsonl_record()
+            for r in sft_builder.generate_rows_for_snapshot(
+                timestamp=frame.timestamp,
+                ticker_text=ticker_text,
+                features=feats,
+                news_text=news_text,
+                news_events=news_items,
+                instruments=instruments,
+                fact_ledger=compressor.fact_ledger,
+                compressor=compressor,
             )
-            if model_driver is not None:
-                candidates = model_driver.sample_candidates(
-                    num_candidates=args.num_candidates,
-                    compressed_state=comp_state,
-                    engine=engine,
-                    quotes=frame.quotes,
-                    instruments=instruments,
-                    default_horizon_seconds=horizon_seconds,
-                    strict_horizon=True,
-                )
-            else:
-                candidates = _propose_candidate_group(
-                    frame_quotes=frame.quotes,
-                    features=feats,
-                    news_events=news_items,
-                    instruments=instruments,
-                    engine=engine,
-                    benchmark_symbol=benchmark_symbol,
-                    horizon_seconds=horizon_seconds,
-                )
-            if candidates:
-                shadows.open_shadow_group(
-                    base_engine=engine,
-                    candidates=candidates,
-                    policy_version=policy_version,
-                    regime_tag=frame.regime_label,
-                    compressed_state_ref=comp_state.to_dict(),
-                    split="train",
-                    include_hold_anchor=True,
-                )
-                groups_opened += 1
+        )
+        if model_driver is not None:
+            candidates = model_driver.sample_candidates(
+                num_candidates=args.num_candidates,
+                compressed_state=comp_state,
+                engine=engine,
+                quotes=frame.quotes,
+                instruments=instruments,
+                default_horizon_seconds=horizon_seconds,
+                strict_horizon=True,
+            )
+        else:
+            coint_pairs = compressor.find_cointegrated_pairs(
+                frame.quotes,
+                feats,
+                instruments,
+                benchmark_symbol=benchmark_symbol,
+            )
+            candidates = _propose_candidate_group(
+                frame_quotes=frame.quotes,
+                features=feats,
+                news_events=news_items,
+                instruments=instruments,
+                engine=engine,
+                benchmark_symbol=benchmark_symbol,
+                horizon_seconds=horizon_seconds,
+                cointegrated_pairs=coint_pairs,
+            )
+        if candidates:
+            shadows.open_shadow_group(
+                base_engine=engine,
+                candidates=candidates,
+                policy_version=policy_version,
+                regime_tag=eff_regime,
+                compressed_state_ref=comp_state.to_dict(),
+                split=replay_split,
+                include_hold_anchor=True,
+            )
+            groups_opened += 1
+            if advance_primary and not candidates[0].is_hold and not engine.kill_switch_active:
+                primary_plan = candidates[0]
+                exp_at = frame.timestamp + float(primary_plan.horizon_seconds)
+                for o in primary_plan.orders:
+                    res_o = engine.submit_order(o)
+                    if res_o.filled_qty > 0.0:
+                        primary_expiries.append((exp_at, res_o.symbol, res_o.filled_qty if res_o.side == OrderSide.BUY else -res_o.filled_qty))
+                for brk in primary_plan.bracket_specs:
+                    res_e, _, _ = engine.submit_bracket_order(
+                        symbol=brk.symbol,
+                        side=brk.side,
+                        qty=brk.qty,
+                        stop_loss_price=brk.stop_loss_price,
+                        take_profit_price=brk.take_profit_price,
+                        entry_limit_price=brk.entry_limit_price,
+                        horizon_seconds=brk.horizon_seconds,
+                        strategy_tag=brk.strategy_tag,
+                        thesis=brk.thesis,
+                    )
+                    if res_e.filled_qty > 0.0:
+                        primary_expiries.append((exp_at, res_e.symbol, res_e.filled_qty if res_e.side == OrderSide.BUY else -res_e.filled_qty))
+                for strat in primary_plan.strategies:
+                    for lo in engine.submit_multi_leg_strategy(strat):
+                        if lo.filled_qty > 0.0:
+                            primary_expiries.append((exp_at, lo.symbol, lo.filled_qty if lo.side == OrderSide.BUY else -lo.filled_qty))
 
     all_settled = ledger.settled()
     grpo_batch = build_lag_aware_grpo_batch(
@@ -608,14 +775,40 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
         encoding="utf-8",
     )
 
+    from natlang_neuralese.trading.analytics import compute_portfolio_metrics
+    from natlang_neuralese.trading.horizon_ledger import _infer_periods_per_year
+
+    active_settled = [r for r in all_settled if not r.is_anchor_hold and r.actions]
+    hold_settled = [r for r in all_settled if r.is_anchor_hold or not r.actions]
+    active_rews = [float((r.settlement_result or {}).get("reward", 0.0)) for r in active_settled]
+    hold_rews = [float((r.settlement_result or {}).get("reward", 0.0)) for r in hold_settled]
+    all_rews = [float((r.settlement_result or {}).get("reward", 0.0)) for r in all_settled]
+    primary_ppy = _infer_periods_per_year(primary_ts_series) if len(primary_ts_series) >= 2 else 252.0
+    primary_metrics = (
+        compute_portfolio_metrics(primary_eq_series, primary_bm_series, periods_per_year=primary_ppy).to_dict()
+        if advance_primary and len(primary_eq_series) >= 2
+        else None
+    )
+
     summary = {
         "ok": True,
         "out_dir": str(out_dir),
+        "split": replay_split,
         "anonymized": anon is not None,
         "model_backed": model_driver is not None,
+        "natlang_pipeline": (not bool(getattr(args, "flat_prompt", False))) if model_driver is not None else False,
+        "advance_primary": advance_primary,
         "groups_opened": groups_opened,
         "pending_remaining": len(ledger.pending()),
         "settled_decisions": len(all_settled),
+        "settled_mean_reward": round(sum(all_rews) / len(all_rews), 4) if all_rews else 0.0,
+        "settled_pass_rate": round(sum(1 for r in all_settled if (r.settlement_result or {}).get("passed")) / max(1, len(all_settled)), 4),
+        "active_trades": len(active_settled),
+        "active_pass_rate": round(sum(1 for r in active_settled if (r.settlement_result or {}).get("passed")) / max(1, len(active_settled)), 4) if active_settled else 0.0,
+        "active_mean_reward": round(sum(active_rews) / len(active_rews), 4) if active_rews else None,
+        "hold_decisions": len(hold_settled),
+        "hold_mean_reward": round(sum(hold_rews) / len(hold_rews), 4) if hold_rews else None,
+        **({"primary_portfolio_metrics": primary_metrics} if primary_metrics is not None else {}),
         "grpo_datums": grpo_batch["datum_count"],
         "grpo_groups": grpo_batch["group_count"],
         "continual_mixed_items": len(mixed_stream),
@@ -970,6 +1163,9 @@ def main(argv: list[str] | None = None) -> int:
     p_rl.add_argument("--api-key", default="")
     p_rl.add_argument("--temperature", type=float, default=0.7)
     p_rl.add_argument("--num-candidates", type=int, default=3)
+    p_rl.add_argument("--split", default="train", choices=["train", "holdout", "sanity"], help="Ledger split tag")
+    p_rl.add_argument("--advance-primary", action="store_true", help="Execute candidate 0 on the primary portfolio to measure compounded walk-forward equity")
+    p_rl.add_argument("--flat-prompt", action="store_true", help="Use single-turn flat prompt instead of multi-stage NatLang .nl kernel")
 
     p_live = sub.add_parser("live-paper", help="Run continuous live paper trading & archival daemon across multi-source feeds")
     p_live.add_argument("--symbols", default="SPY,QQQ,NVDA,MSFT,AAPL,TLT,GLD")

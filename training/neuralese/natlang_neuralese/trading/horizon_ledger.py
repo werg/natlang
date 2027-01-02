@@ -133,45 +133,83 @@ def score_trading_horizon_outcome(
     is_hold_action: bool = False,
     drawdown_penalty_coef: float = 2.0,
     rms_violation_penalty: float = 0.25,
+    net_exposure: float | None = None,
+    gross_exposure: float | None = None,
 ) -> dict[str, Any]:
-    """Compute bounded ``[-1.0, +1.0]`` risk-, cost-, and drawdown-adjusted alpha reward.
+    """Compute bounded ``[-1.0, +1.0]`` risk-, cost-, and drawdown-adjusted exposure-neutral alpha reward.
 
-    - Cancels market beta by subtracting ``benchmark_return`` over the identical horizon window.
-    - Normalizes excess return by ``max(0.005, window_volatility)`` (differential window Sharpe).
-    - Penalizes worst intra-horizon drawdown so lucky recoveries after blowups are discouraged.
-    - Hard-penalizes RMS rejections and drawdown kill-switch trips.
-    - Calibrates explicit ``HOLD`` cleanly with zero transaction drag.
+    - When ``net_exposure`` / ``gross_exposure`` are supplied, measures **beta-neutral idiosyncratic
+      alpha** (``portfolio_return - net_exposure * benchmark_return``) combined with realized net
+      return so:
+        * Market-neutral pairs spreads and risk-sized active positions from cash are rewarded for
+          genuine positive alpha instead of being crushed by subtracting 100% benchmark rally.
+        * Pure passive beta (long 20% or 100% SPY) still earns ``<= 0`` after costs (unhackable).
+        * Losing money on a short in a bull market still earns ``< 0`` (unhackable).
+    - Normalizes alpha by deployed risk volatility ``max(0.0025, window_volatility * deploy_scale)``.
+    - Penalizes worst intra-horizon drawdown, transaction drag, RMS rejections, and kill-switch trips.
+    - Calibrates ``HOLD`` symmetrically in ``[-0.20, +0.20]`` so winning active alpha decisively
+      beats ``HOLD`` while losing active trades lose to ``HOLD``.
     """
+    raw_excess = float(portfolio_return) - float(benchmark_return)
+    beta_eff = (
+        max(-1.25, min(1.25, float(net_exposure)))
+        if net_exposure is not None
+        else (0.0 if is_hold_action else 1.0)
+    )
+    idio_alpha = float(portfolio_return) - beta_eff * float(benchmark_return)
+
     if kill_switch_triggered:
         return {
             "reward": -1.0,
             "passed": False,
-            "excess_return": float(portfolio_return - benchmark_return),
+            "excess_return": idio_alpha if net_exposure is not None else raw_excess,
+            "raw_excess_return": raw_excess,
+            "idiosyncratic_alpha": idio_alpha,
             "vol_normalized_alpha": -4.0,
             "drawdown_penalty": 1.0,
+            "cost_penalty": 0.0,
             "rms_penalty": 1.0,
         }
-
-    net_alpha = float(portfolio_return) - float(benchmark_return)
-    eff_vol = max(0.005, float(window_volatility))
-    z_alpha = net_alpha / eff_vol
 
     dd_pen = float(drawdown_penalty_coef) * max(0.0, float(max_intra_horizon_drawdown))
     cost_pen = 1.5 * max(0.0, float(cost_drag_ratio))
     rms_pen = min(0.75, float(rms_violation_penalty) * max(0, int(rms_rejections)))
 
-    # Smooth tanh squashing keeps extreme outliers from destabilizing RL policy gradients
-    raw_score = math.tanh(0.65 * z_alpha) - dd_pen - cost_pen - rms_pen
     if is_hold_action and rms_rejections == 0:
-        # Hold avoids transaction drag and stays neutral unless benchmark rallies strongly away
-        raw_score = max(-0.35, min(0.35, math.tanh(0.45 * z_alpha)))
+        bm_vol = max(0.005, float(window_volatility))
+        z_hold = -float(benchmark_return) / bm_vol
+        raw_score = max(-0.20, min(0.20, 0.20 * math.tanh(0.50 * z_hold)))
+        eff_alpha = raw_excess
+        z_alpha = z_hold
+    else:
+        if net_exposure is not None:
+            # Require BOTH positive realized net return AND positive beta-neutral alpha to earn > 0
+            if float(portfolio_return) <= 0.0 or idio_alpha <= 0.0:
+                eff_alpha = min(float(portfolio_return), idio_alpha)
+            else:
+                eff_alpha = 0.5 * float(portfolio_return) + 0.5 * idio_alpha
+        else:
+            eff_alpha = raw_excess
+
+        if gross_exposure is not None and float(gross_exposure) > 1e-6:
+            deploy_scale = max(0.25, min(1.5, float(gross_exposure)))
+            eff_vol = max(0.0025, float(window_volatility) * deploy_scale)
+        else:
+            eff_vol = max(0.005, float(window_volatility))
+
+        z_alpha = eff_alpha / eff_vol
+        # Smooth tanh squashing keeps extreme outliers from destabilizing RL policy gradients
+        raw_score = math.tanh(0.80 * z_alpha) - dd_pen - cost_pen - rms_pen
 
     reward = max(-1.0, min(1.0, float(raw_score)))
     passed = bool(reward > 0.0 and rms_rejections == 0 and not kill_switch_triggered)
     return {
         "reward": reward,
         "passed": passed,
-        "excess_return": net_alpha,
+        "excess_return": idio_alpha if net_exposure is not None else raw_excess,
+        "raw_excess_return": raw_excess,
+        "idiosyncratic_alpha": idio_alpha,
+        "effective_alpha": eff_alpha,
         "vol_normalized_alpha": z_alpha,
         "drawdown_penalty": dd_pen,
         "cost_penalty": cost_pen,
@@ -411,6 +449,8 @@ class ShadowPortfolioGroupManager:
         self._equity_paths: dict[str, list[float]] = {}
         self._benchmark_paths: dict[str, list[float]] = {}
         self._timestamps: dict[str, list[float]] = {}
+        self._gross_paths: dict[str, list[float]] = {}
+        self._net_paths: dict[str, list[float]] = {}
         self._news_since_entry: dict[str, list[NewsEvent]] = defaultdict(list)
 
     def open_shadow_group(
@@ -626,6 +666,10 @@ class ShadowPortfolioGroupManager:
             self._equity_paths[dec_id] = [base_eq]
             self._benchmark_paths[dec_id] = [bm_start] if bm_anchored else []
             self._timestamps[dec_id] = [base_engine.now_ts]
+            sh_eq = max(1e-6, shadow.equity())
+            sh_greeks = shadow.portfolio_greeks()
+            self._gross_paths[dec_id] = [float(sh_greeks["gross_notional"]) / sh_eq]
+            self._net_paths[dec_id] = [float(sh_greeks["dollar_delta"]) / sh_eq]
             decisions.append(dec)
 
         return group_id, decisions
@@ -652,6 +696,10 @@ class ShadowPortfolioGroupManager:
             shadow.on_market_update(quotes, is_session_close=is_session_close)
             cur_eq = shadow.equity()
             self._equity_paths[dec.decision_id].append(cur_eq)
+            sh_greeks = shadow.portfolio_greeks()
+            denom_eq = max(1e-6, cur_eq)
+            self._gross_paths.setdefault(dec.decision_id, []).append(float(sh_greeks["gross_notional"]) / denom_eq)
+            self._net_paths.setdefault(dec.decision_id, []).append(float(sh_greeks["dollar_delta"]) / denom_eq)
             bm_path = self._benchmark_paths[dec.decision_id]
             if bm_px is not None and bm_px > 0.0:
                 if not dec.benchmark_anchored or dec.benchmark_start_price <= 0.0:
@@ -703,6 +751,10 @@ class ShadowPortfolioGroupManager:
                 horizon_costs = max(0.0, cum_costs - float(dec.start_total_costs))
                 horizon_rms = max(0, int(shadow.rms_rejections) - int(dec.start_rms_rejections))
                 cost_ratio = horizon_costs / max(1e-6, dec.start_equity)
+                gross_hist = self._gross_paths.get(dec.decision_id) or []
+                net_hist = self._net_paths.get(dec.decision_id) or []
+                avg_gross = float(np.mean(gross_hist)) if gross_hist else 0.0
+                avg_net = float(np.mean(net_hist)) if net_hist else 0.0
                 scored = score_trading_horizon_outcome(
                     portfolio_return=metrics.total_return,
                     benchmark_return=metrics.benchmark_return,
@@ -712,10 +764,17 @@ class ShadowPortfolioGroupManager:
                     rms_rejections=horizon_rms,
                     kill_switch_triggered=shadow.kill_switch_active,
                     is_hold_action=dec.is_anchor_hold,
+                    net_exposure=avg_net,
+                    gross_exposure=avg_gross,
                 )
                 hindsight_block = build_privileged_market_hindsight(
                     decision=dec,
-                    realized_metrics=metrics.to_dict(),
+                    realized_metrics={
+                        **metrics.to_dict(),
+                        "idiosyncratic_alpha": scored["idiosyncratic_alpha"],
+                        "avg_gross_exposure": avg_gross,
+                        "avg_net_exposure": avg_net,
+                    },
                     post_entry_events=self._news_since_entry.get(dec.decision_id, ()),
                     end_quotes=quotes,
                 )
@@ -724,6 +783,8 @@ class ShadowPortfolioGroupManager:
                     "metrics": metrics.to_dict(),
                     "periods_per_year": periods_per_year,
                     "end_equity": cur_eq,
+                    "avg_gross_exposure": avg_gross,
+                    "avg_net_exposure": avg_net,
                     "cost_drag_ratio": cost_ratio,
                     "horizon_costs_usd": horizon_costs,
                     "rms_rejections": horizon_rms,
@@ -737,6 +798,8 @@ class ShadowPortfolioGroupManager:
                 self._equity_paths.pop(dec.decision_id, None)
                 self._benchmark_paths.pop(dec.decision_id, None)
                 self._timestamps.pop(dec.decision_id, None)
+                self._gross_paths.pop(dec.decision_id, None)
+                self._net_paths.pop(dec.decision_id, None)
                 self._news_since_entry.pop(dec.decision_id, None)
 
         return newly_settled
@@ -760,16 +823,18 @@ def build_privileged_market_hindsight(
     """
     ret = float(realized_metrics.get("total_return", 0.0))
     bm = float(realized_metrics.get("benchmark_return", 0.0))
-    alpha = float(realized_metrics.get("excess_return", ret - bm))
+    idio = float(realized_metrics.get("idiosyncratic_alpha", realized_metrics.get("excess_return", ret - bm)))
     mdd = float(realized_metrics.get("max_drawdown", 0.0))
+    gross = float(realized_metrics.get("avg_gross_exposure", 0.0))
+    net = float(realized_metrics.get("avg_net_exposure", 0.0))
     top_post_news = sorted(post_entry_events, key=lambda e: e.importance, reverse=True)[:5]
     news_lines = [f"- [{e.category}|{','.join(e.symbols)}] {e.headline}" for e in top_post_news]
     summary = (
         f"HORIZON_AUTOPSY horizon={decision.horizon_bucket} regime={decision.regime_tag} "
-        f"strategy={decision.strategy_tag}\n"
-        f"Realized portfolio return={ret:+.2%}, benchmark={bm:+.2%}, excess alpha={alpha:+.2%}, "
+        f"strategy={decision.strategy_tag} gross={gross:.2f}x net={net:+.2f}x\n"
+        f"Realized portfolio return={ret:+.2%}, benchmark={bm:+.2%}, beta-neutral alpha={idio:+.2%}, "
         f"max intra-horizon drawdown={mdd:.2%}.\n"
-        f"Action assessment: {'profitable risk-adjusted alpha' if alpha > 0 and mdd < 0.05 else 'underperformed benchmark or excessive drawdown; prefer tighter sizing, hedge, or HOLD'}.\n"
+        f"Action assessment: {'profitable risk-adjusted alpha' if (ret > 0 and idio > 0 and mdd < 0.05) else 'negative or uncompensated beta-adjusted alpha; prefer tighter sizing, market-neutral hedge, or HOLD'}.\n"
         + ("Key events during horizon:\n" + "\n".join(news_lines) if news_lines else "No major post-entry news shocks.")
     )
     return f"<|natlang_privileged_hindsight|>\n{summary}\n</|natlang_privileged_hindsight|>"
