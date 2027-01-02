@@ -789,6 +789,7 @@ def cmd_evaluate(args: argparse.Namespace) -> dict[str, Any]:
 
     prepare_gpu(args.device)
     eval_scratch = getattr(args, 'store_scratch', None) or str(build.parent / 'eval_store_scratch')
+    Path(eval_scratch).mkdir(parents=True, exist_ok=True)
     with fit_store_context({'device': args.device, 'store_scratch': eval_scratch}) as store:
         engine = load_native_engine(
             args.checkpoint,
