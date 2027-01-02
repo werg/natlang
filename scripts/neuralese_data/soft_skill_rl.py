@@ -1126,6 +1126,12 @@ def cmd_run_domain(args: argparse.Namespace) -> dict[str, Any]:
         if args.dry_run:
             results.append({'package': pkg_id, 'dryRun': True, 'prepare': prep, 'plan': plan_rep})
             continue
+        # If a prior run already finished `tune.build` and pruned intermediate `.nnt`/`.nzs`
+        # lineage files before failing in evaluate/publish, wipe the stale `build/` directory
+        # so `tune.build` doesn't try to resume from a pruned `state.json`.
+        build_dir = pkg_work / 'build'
+        if (build_dir / 'result.json').is_file():
+            shutil.rmtree(build_dir, ignore_errors=True)
         subprocess.run(plan_rep['buildCommand'], check=True)
         # Reclaim build store_scratch and unreferenced intermediate step .nzs/.nnt files BEFORE
         # launching cmd_evaluate so eval_store_scratch never stacks on top of intermediate states.
