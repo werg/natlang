@@ -32,6 +32,7 @@ import gzip
 import hashlib
 import json
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -919,6 +920,58 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
+def _prune_build_scratch_and_intermediates(work: Path) -> dict[str, int]:
+    """Reclaim multi-GB store_scratch & unreferenced intermediate `.nnt`/`.nzs` files after evaluation.
+
+    Preserves `build/result.json`, `eval_report.json`, and every final `.nzs` / `.nnt`
+    referenced by `build/result.json` so accepted states remain inspectable and publishable.
+    """
+    removed_files = 0
+    reclaimed_bytes = 0
+    for scratch_name in ('store_scratch', 'eval_store_scratch'):
+        scratch_dir = work / scratch_name
+        if scratch_dir.is_dir():
+            for fp in scratch_dir.rglob('*'):
+                if fp.is_file():
+                    reclaimed_bytes += fp.stat().st_size
+                    removed_files += 1
+            shutil.rmtree(scratch_dir, ignore_errors=True)
+
+    build = work / 'build'
+    result_path = build / 'result.json'
+    keep_names: set[str] = set()
+    if result_path.is_file():
+        try:
+            res = json.loads(result_path.read_text(encoding='utf-8'))
+            for s in res.get('softStates') or []:
+                sid = str(s.get('state') or '').strip()
+                if sid:
+                    keep_names.add(f'{sid}.nzs')
+            for a in res.get('artifacts') or []:
+                aid = str(a.get('artifact') or '').strip()
+                if aid:
+                    keep_names.add(f'{aid}.nnt')
+        except Exception:
+            pass
+
+    for sub_name, suffix in (('states', '.nzs'), ('artifacts', '.nnt')):
+        sub_dir = build / sub_name
+        if not sub_dir.is_dir():
+            continue
+        for fp in sub_dir.iterdir():
+            if not fp.is_file() or fp.suffix != suffix:
+                continue
+            if fp.name in keep_names:
+                continue
+            try:
+                reclaimed_bytes += fp.stat().st_size
+                fp.unlink()
+                removed_files += 1
+            except OSError:
+                pass
+    return {'removedFiles': removed_files, 'reclaimedBytes': reclaimed_bytes}
+
+
 def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     """One-shot pipeline: prepare -> plan -> tune.build -> evaluate -> conditional publish."""
     work = Path(args.work).resolve()
@@ -974,7 +1027,124 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         eval_report=str(eval_path),
         force=args.force_publish,
     ))
-    return {'prepare': prep, 'plan': plan_rep, 'evaluate': eval_rep, 'publish': pub_rep}
+    pruned = (
+        _prune_build_scratch_and_intermediates(work)
+        if not getattr(args, 'keep_intermediates', False)
+        else {'removedFiles': 0, 'reclaimedBytes': 0}
+    )
+    return {'prepare': prep, 'plan': plan_rep, 'evaluate': eval_rep, 'publish': pub_rep, 'pruned': pruned}
+
+
+def cmd_run_domain(args: argparse.Namespace) -> dict[str, Any]:
+    """Scale continuous Neuralese soft-skill RL across ALL eligible packages in a domain."""
+    domain_root = Path(args.domain).resolve()
+    work_root = Path(args.work).resolve()
+    work_root.mkdir(parents=True, exist_ok=True)
+    packages = _discover_domain_packages(domain_root)
+    min_train_turns = int(getattr(args, 'min_train_turns', 4))
+    min_eval_turns = int(getattr(args, 'min_eval_turns', 1))
+    skip_existing = bool(getattr(args, 'skip_existing', False))
+
+    results: list[dict[str, Any]] = []
+    published_pkgs: list[str] = []
+    skipped_pkgs: list[dict[str, Any]] = []
+
+    for pkg_info in packages:
+        pkg_id = str(pkg_info['package'])
+        if skip_existing and int(pkg_info.get('existingSoftStates') or 0) > 0:
+            skipped_pkgs.append({'package': pkg_id, 'reason': 'already_has_soft_states'})
+            continue
+        pkg_work = work_root / pkg_id
+        prep = cmd_prepare(argparse.Namespace(
+            domain=str(domain_root),
+            package=pkg_id,
+            run_dir=args.run_dir,
+            out=str(pkg_work),
+            eval_fraction=args.eval_fraction,
+            min_turn_reward=args.min_turn_reward,
+            max_chars=args.max_chars,
+            strict_package_match=args.strict_package_match,
+        ))
+        if int(prep['trainTurns']) < min_train_turns or int(prep['evalTurns']) < min_eval_turns:
+            skipped_pkgs.append({
+                'package': pkg_id,
+                'reason': 'insufficient_turns',
+                'trainTurns': prep['trainTurns'],
+                'evalTurns': prep['evalTurns'],
+            })
+            continue
+        plan_rep = cmd_plan(argparse.Namespace(
+            work=str(pkg_work),
+            domain=str(domain_root),
+            package=pkg_id,
+            checkpoint=args.checkpoint,
+            base=getattr(args, 'base', None),
+            out=str(pkg_work / 'soft_skill_plan.json'),
+            lora_rank=args.lora_rank,
+            steps=args.steps,
+            batch_rows=args.batch_rows,
+            lr=args.lr,
+            prox_lambda=args.prox_lambda,
+            soft_prefix_share=args.soft_prefix_share,
+            soft_explore_std=getattr(args, 'soft_explore_std', 0.02),
+            rl_mode=args.rl_mode,
+            device=args.device,
+            dtype=args.dtype,
+            store_scratch=args.store_scratch or str(pkg_work / 'store_scratch'),
+        ))
+        if args.dry_run:
+            results.append({'package': pkg_id, 'dryRun': True, 'prepare': prep, 'plan': plan_rep})
+            continue
+        subprocess.run(plan_rep['buildCommand'], check=True)
+        eval_path = pkg_work / 'eval_report.json'
+        eval_rep = cmd_evaluate(argparse.Namespace(
+            build=str(pkg_work / 'build'),
+            eval_turns=prep['evalTurnsPath'],
+            checkpoint=args.checkpoint,
+            base=getattr(args, 'base', None),
+            device=args.device,
+            dtype=args.dtype,
+            max_rows=args.max_eval_rows,
+            min_gain=args.min_gain,
+            out=str(eval_path),
+        ))
+        pub_rep = cmd_publish(argparse.Namespace(
+            domain=str(domain_root),
+            package=pkg_id,
+            build=str(pkg_work / 'build'),
+            eval_report=str(eval_path),
+            force=args.force_publish,
+        ))
+        pruned = (
+            _prune_build_scratch_and_intermediates(pkg_work)
+            if not getattr(args, 'keep_intermediates', False)
+            else {'removedFiles': 0, 'reclaimedBytes': 0}
+        )
+        if pub_rep.get('published'):
+            published_pkgs.append(pkg_id)
+        results.append({
+            'package': pkg_id,
+            'prepare': prep,
+            'evaluate': eval_rep,
+            'publish': pub_rep,
+            'pruned': pruned,
+        })
+
+    summary = {
+        'domain': domain_root.name,
+        'domainRoot': str(domain_root),
+        'totalPackages': len(packages),
+        'processedPackages': len(results),
+        'publishedPackages': published_pkgs,
+        'skippedPackages': skipped_pkgs,
+        'dryRun': bool(args.dry_run),
+        'results': results,
+    }
+    (work_root / 'domain_soft_skill_summary.json').write_text(
+        json.dumps(summary, indent=2) + '\n', encoding='utf-8'
+    )
+    print(json.dumps({k: v for k, v in summary.items() if k != 'results'}, indent=2))
+    return summary
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1056,7 +1226,38 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument('--max-eval-rows', type=int, default=64)
     pr.add_argument('--min-gain', type=float, default=1e-3)
     pr.add_argument('--force-publish', action='store_true')
+    pr.add_argument('--keep-intermediates', action='store_true', help='Keep store_scratch and unreferenced intermediate .nnt/.nzs files after publish')
     pr.add_argument('--dry-run', action='store_true')
+
+    prd = sub.add_parser('run-domain', help='Auto-scale continuous soft-skill RL across all eligible packages in a domain')
+    prd.add_argument('--domain', required=True)
+    prd.add_argument('--run-dir', action='append', required=True)
+    prd.add_argument('--checkpoint', required=True)
+    prd.add_argument('--base', default=None, help='Optional local Hugging Face base/tokenizer snapshot dir')
+    prd.add_argument('--work', required=True)
+    prd.add_argument('--eval-fraction', type=float, default=0.2)
+    prd.add_argument('--min-turn-reward', type=float, default=0.8)
+    prd.add_argument('--min-train-turns', type=int, default=4)
+    prd.add_argument('--min-eval-turns', type=int, default=1)
+    prd.add_argument('--max-chars', type=int, default=24000)
+    prd.add_argument('--strict-package-match', action='store_true')
+    prd.add_argument('--skip-existing', action='store_true', help='Skip packages that already carry published soft states')
+    prd.add_argument('--lora-rank', type=int, default=0)
+    prd.add_argument('--steps', type=int, default=12)
+    prd.add_argument('--batch-rows', type=int, default=4)
+    prd.add_argument('--lr', type=float, default=1e-3)
+    prd.add_argument('--prox-lambda', type=float, default=0.05)
+    prd.add_argument('--soft-prefix-share', type=float, default=0.5)
+    prd.add_argument('--soft-explore-std', type=float, default=0.02)
+    prd.add_argument('--rl-mode', choices=('grpo', 'rft'), default='grpo')
+    prd.add_argument('--device', default='cuda')
+    prd.add_argument('--dtype', default='bfloat16')
+    prd.add_argument('--store-scratch')
+    prd.add_argument('--max-eval-rows', type=int, default=64)
+    prd.add_argument('--min-gain', type=float, default=1e-3)
+    prd.add_argument('--force-publish', action='store_true')
+    prd.add_argument('--keep-intermediates', action='store_true')
+    prd.add_argument('--dry-run', action='store_true')
     return p
 
 
@@ -1070,6 +1271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         'evaluate': cmd_evaluate,
         'publish': cmd_publish,
         'run': cmd_run,
+        'run-domain': cmd_run_domain,
     }
     dispatch[args.command](args)
     return 0

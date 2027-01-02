@@ -3,7 +3,7 @@
  */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { output, usageError } from './args.js';
 import { checkProject, nodeProjectFiles } from '../compiler/node-project.js';
@@ -1861,13 +1861,15 @@ export async function evolveCommand(argv: string[]): Promise<number> {
 
   if (sub === 'soft-tune') {
     const dryRun = takeBool(args, '--dry-run');
+    const allPackages = takeBool(args, '--all-packages');
     const pkgFilter = takeFlag(args, '--package');
     const checkpoint = takeFlag(args, '--checkpoint');
+    const baseModel = takeFlag(args, '--base');
     const workDir = takeFlag(args, '--work');
     const loraRank = takeFlag(args, '--lora-rank') ?? '0';
     const proxLambda = takeFlag(args, '--prox-lambda') ?? '0.05';
     const rlMode = takeFlag(args, '--rl-mode') ?? 'grpo';
-    const steps = takeFlag(args, '--steps') ?? '40';
+    const steps = takeFlag(args, '--steps') ?? '12';
     const runDirs = takeMultiFlag(args, '--run-dir');
     assertNoUnknownFlags(args, sub);
     const domainDir = resolve(args[0] && !args[0].startsWith('-') ? args[0] : '.');
@@ -1899,7 +1901,9 @@ export async function evolveCommand(argv: string[]): Promise<number> {
     });
 
     // Without --run-dir/--checkpoint, report continuous soft-skill readiness across the domain.
-    if (!runDirs.length || !checkpoint || !pkgFilter) {
+    // When --run-dir and --checkpoint ARE supplied without --package (or with --all-packages),
+    // automatically scale across ALL eligible packages in the domain (`run-domain`).
+    if (!runDirs.length || !checkpoint) {
       const report = {
         mode: 'inspect',
         domainRoot: domainDir,
@@ -1907,7 +1911,7 @@ export async function evolveCommand(argv: string[]): Promise<number> {
         packagesWithSoftStates: packageStatus.filter((p) => p.softStateCount > 0).length,
         packages: pkgFilter ? packageStatus.filter((p) => p.package === pkgFilter) : packageStatus,
         nextStepHint:
-          'Pass --package <pkg> --run-dir <evolve-out> --checkpoint <ckpt.pt> --work <dir> [--dry-run] to run continuous Neuralese soft-skill RL.',
+          'Pass --run-dir <evolve-out> --checkpoint <ckpt.pt> [--package <pkg> | --all-packages] [--base <hf-dir>] [--work <dir>] [--dry-run] to run continuous Neuralese soft-skill RL.',
       };
       if (asJson) {
         output(JSON.stringify(report, null, 2), false);
@@ -1931,13 +1935,15 @@ export async function evolveCommand(argv: string[]): Promise<number> {
       || (existsSync(join(repoRoot, '.venv-neuralese', 'bin', 'python'))
         ? join(repoRoot, '.venv-neuralese', 'bin', 'python')
         : 'python3');
+    const useDomainBatch = allPackages || !pkgFilter;
     const pyArgs = [
       scriptPath,
-      'run',
+      useDomainBatch ? 'run-domain' : 'run',
       '--domain', domainDir,
-      '--package', pkgFilter,
+      ...(useDomainBatch ? [] : ['--package', pkgFilter!]),
       '--checkpoint', checkpoint,
-      '--work', resolve(workDir ?? join(tmpdir(), `natlang-soft-skill-${pkgFilter}`)),
+      ...(baseModel ? ['--base', resolve(baseModel)] : []),
+      '--work', resolve(workDir ?? join(tmpdir(), `natlang-soft-skill-${pkgFilter ?? basename(domainDir)}`)),
       '--lora-rank', loraRank,
       '--prox-lambda', proxLambda,
       '--rl-mode', rlMode,

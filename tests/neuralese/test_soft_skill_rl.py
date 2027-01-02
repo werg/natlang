@@ -348,3 +348,82 @@ def test_prepare_includes_root_skill_and_kernel_nl_and_plan_sets_soft_exploratio
     plan = json.loads(Path(plan_rep['planPath']).read_text())
     assert plan['exploration'] == {'soft_state_std': pytest.approx(0.03), 'keep_anchor': True}
 
+
+def test_run_domain_discovers_packages_skips_sparse_and_prunes_intermediates(tmp_path: Path) -> None:
+    dom = _make_fake_domain(tmp_path)
+    # Add a second package with zero matching turns under strict matching.
+    pkg2 = dom / 'packages' / 'empty-pkg'
+    pkg2.mkdir(parents=True)
+    (pkg2 / 'natlang.json').write_text(
+        json.dumps({
+            'schema': 'natlang.package/v2',
+            'name': 'empty-pkg',
+            'version': '0.1.0',
+            'include': ['SKILL.md'],
+            'domainPackage': {'domain': 'demo-domain', 'provides': ['noop'], 'skill': 'SKILL.md'},
+        }),
+        encoding='utf-8',
+    )
+    (pkg2 / 'SKILL.md').write_text('# Empty pkg\n', encoding='utf-8')
+
+    run_dir = tmp_path / 'run_dom'
+    run_dir.mkdir()
+    rows = [
+        {
+            'taskId': f't-dom-{i}',
+            'sourceGroup': f'g-dom-{i}',
+            'mountedPackages': ['demo-pkg'],
+            'passed': True,
+            'reward': 1.0,
+            'messages': [
+                {'role': 'user', 'content': f'Do domain task {i}'},
+                {'role': 'assistant', 'content': f'Solved domain task {i}'},
+            ],
+        }
+        for i in range(6)
+    ]
+    (run_dir / 'executor_trajectories.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf-8')
+
+    work = tmp_path / 'work_dom'
+    summary = soft_skill_rl.cmd_run_domain(
+        soft_skill_rl.build_parser().parse_args([
+            'run-domain',
+            '--domain', str(dom),
+            '--run-dir', str(run_dir),
+            '--checkpoint', '/fake/ckpt.pt',
+            '--work', str(work),
+            '--strict-package-match',
+            '--dry-run',
+        ])
+    )
+    assert summary['totalPackages'] == 2
+    assert summary['processedPackages'] == 1
+    assert summary['results'][0]['package'] == 'demo-pkg'
+    assert summary['skippedPackages'] == [
+        {'package': 'empty-pkg', 'reason': 'insufficient_turns', 'trainTurns': 0, 'evalTurns': 0}
+    ]
+    assert (work / 'domain_soft_skill_summary.json').is_file()
+
+    # Verify intermediate pruning deletes scratch + unreferenced .nnt/.nzs while preserving final state.
+    pkg_work = work / 'demo-pkg'
+    (pkg_work / 'store_scratch').mkdir(parents=True, exist_ok=True)
+    (pkg_work / 'store_scratch' / 'tmp.bin').write_bytes(b'x' * 1024)
+    (pkg_work / 'build' / 'states').mkdir(parents=True, exist_ok=True)
+    (pkg_work / 'build' / 'artifacts').mkdir(parents=True, exist_ok=True)
+    keep_sid = 'nzs1_' + 'a' * 52
+    drop_sid = 'nzs1_' + 'b' * 52
+    (pkg_work / 'build' / 'states' / f'{keep_sid}.nzs').write_bytes(b'keep-final')
+    (pkg_work / 'build' / 'states' / f'{drop_sid}.nzs').write_bytes(b'drop-step0')
+    (pkg_work / 'build' / 'artifacts' / 'nnt1_drop.nnt').write_bytes(b'drop-nnt')
+    (pkg_work / 'build' / 'result.json').write_text(
+        json.dumps({'softStates': [{'state': keep_sid}], 'artifacts': []}),
+        encoding='utf-8',
+    )
+    pruned = soft_skill_rl._prune_build_scratch_and_intermediates(pkg_work)
+    assert pruned['removedFiles'] == 3
+    assert not (pkg_work / 'store_scratch').exists()
+    assert (pkg_work / 'build' / 'states' / f'{keep_sid}.nzs').is_file()
+    assert not (pkg_work / 'build' / 'states' / f'{drop_sid}.nzs').exists()
+    assert not (pkg_work / 'build' / 'artifacts' / 'nnt1_drop.nnt').exists()
+
+
