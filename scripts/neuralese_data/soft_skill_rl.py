@@ -824,7 +824,7 @@ def cmd_evaluate(args: argparse.Namespace) -> dict[str, Any]:
                 nzs_path = build / 'states' / f'{sid}.nzs'
                 if not nzs_path.is_file():
                     raise FileNotFoundError(f'Missing soft state archive for evaluation: {nzs_path}') from exc
-                block = decode_native_state(nzs_path.read_bytes())
+                block, _ = decode_native_state(nzs_path.read_bytes())
                 eval_block = dataclasses.replace(block, derivation=None)
                 rec = engine.store.put_native_state(eval_block)
                 id_remap[sid] = rec.id
