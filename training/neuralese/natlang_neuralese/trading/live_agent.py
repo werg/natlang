@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import signal
@@ -32,11 +33,14 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from .catalog import PointInTimeCatalog
 from .compression import (
@@ -62,6 +66,7 @@ from .horizon_ledger import (
     PendingHorizonLedger,
     ShadowPortfolioGroupManager,
     build_lag_aware_grpo_batch,
+    detect_failure_clusters,
     export_settled_to_four_channel,
 )
 from .instruments import (
@@ -547,6 +552,9 @@ class ModelTradingPolicyDriver:
         default_horizon_seconds: float,
         strict_horizon: bool = False,
         reject_stale_quotes: bool = False,
+        risk_scale: float = 1.0,
+        pair_correlations: Mapping[tuple[str, str], float] | None = None,
+        auto_vol_brackets: bool = False,
     ) -> CandidateTradePlan:
         action = str(parsed.get("action") or "hold").strip().lower()
         def_h = max(300.0, float(default_horizon_seconds))
@@ -576,10 +584,21 @@ class ModelTradingPolicyDriver:
 
         eq = max(1.0, engine.equity())
         max_single_w = float(engine.rms.limits.max_single_position_weight)
+        eff_risk_scale = max(0.35, min(1.0, float(risk_scale)))
+        corr_map = pair_correlations or {}
         max_quote_ts = max((float(q.timestamp) for q in quotes.values()), default=0.0)
 
         def _is_quote_stale(q: MarketQuote) -> bool:
             return bool(reject_stale_quotes and max_quote_ts > 0.0 and (max_quote_ts - float(q.timestamp)) > 7200.0)
+
+        def _vol_calibrated_stops(q: MarketQuote) -> tuple[float, float]:
+            # Scale default bracket stop/target to instrument's realized horizon volatility
+            daily_v = max(0.006, min(0.12, float(q.daily_vol or 0.02)))
+            hor_days = max(0.15, horizon_s / 86400.0)
+            hor_v = daily_v * math.sqrt(hor_days)
+            sl = max(0.012, min(0.08, 1.5 * hor_v))
+            tp = max(0.025, min(0.16, 2.5 * hor_v))
+            return sl, tp
 
         orders: list[Order] = []
         bracket_specs: list[BracketOrderSpec] = []
@@ -612,6 +631,15 @@ class ModelTradingPolicyDriver:
             cur_qty = cur_pos.qty if cur_pos else 0.0
             is_reducing = (cur_qty > 0.0 and side == OrderSide.SELL) or (cur_qty < 0.0 and side == OrderSide.BUY)
             if not is_reducing:
+                # Apply smooth drawdown/vol throttle and anti-pile-up correlation dampening
+                corr_damp = 1.0
+                for held_sym, held_pos in engine.positions.items():
+                    if held_sym == sym or abs(held_pos.qty) <= 1e-12:
+                        continue
+                    same_dir = (held_pos.qty > 0.0 and side == OrderSide.BUY) or (held_pos.qty < 0.0 and side == OrderSide.SELL)
+                    if same_dir and corr_map.get((sym, held_sym), 0.0) >= 0.72:
+                        corr_damp = min(corr_damp, 0.60)
+                w_delta = w_delta * eff_risk_scale * corr_damp
                 # Clamp requested weight inside RMS single-name headroom to avoid accidental RMS rejection
                 cur_w = abs(cur_qty) * q.mid * spec.multiplier / eq
                 headroom_w = max(0.0, max_single_w * 0.96 - cur_w)
@@ -641,9 +669,16 @@ class ModelTradingPolicyDriver:
             sl_pct = abs(float(raw_sl)) if isinstance(raw_sl, (int, float)) and abs(float(raw_sl)) > 1e-6 else None
             tp_pct = abs(float(raw_tp)) if isinstance(raw_tp, (int, float)) and abs(float(raw_tp)) > 1e-6 else None
 
-            if ot_raw == "bracket" or sl_pct is not None or tp_pct is not None:
-                eff_sl = sl_pct if sl_pct is not None else (max(0.005, tp_pct * 0.5) if tp_pct is not None else 0.03)
-                eff_tp = tp_pct if tp_pct is not None else max(0.01, eff_sl * 2.0)
+            use_bracket = (
+                ot_raw == "bracket"
+                or sl_pct is not None
+                or tp_pct is not None
+                or (auto_vol_brackets and not is_reducing and ot_raw == "market")
+            )
+            if use_bracket:
+                vol_sl, vol_tp = _vol_calibrated_stops(q)
+                eff_sl = sl_pct if sl_pct is not None else (max(0.008, tp_pct * 0.5) if tp_pct is not None else vol_sl)
+                eff_tp = tp_pct if tp_pct is not None else max(vol_tp, eff_sl * 1.8)
                 if side == OrderSide.BUY:
                     sl_px = spec.round_price(q.mid * (1.0 - eff_sl))
                     tp_px = spec.round_price(q.mid * (1.0 + eff_tp))
@@ -826,6 +861,10 @@ class ModelTradingPolicyDriver:
         extra_playbook: str = "",
         strict_horizon: bool = False,
         reject_stale_quotes: bool = False,
+        open_theses: Mapping[str, Mapping[str, Any]] | None = None,
+        risk_scale: float = 1.0,
+        pair_correlations: Mapping[tuple[str, str], float] | None = None,
+        auto_vol_brackets: bool = False,
     ) -> list[CandidateTradePlan]:
         """Execute the NatLang ``.nl`` trading kernel and sample ``G`` candidate trade plans with RL capture."""
         retrieved_kb_ids = [str(h.get("recordId") or "") for h in compressed_state.lattice_hits if h.get("recordId")]
@@ -849,6 +888,7 @@ class ModelTradingPolicyDriver:
             )
             regime_json: dict[str, Any] = {}
             triage_json: dict[str, Any] = {}
+            audit_json: dict[str, Any] = {}
             # Stage 1: kernel/classifyMarketRegime.nl
             if self.nl_runtime.resolve_fn("kernel/classifyMarketRegime.nl") is not None:
                 try:
@@ -900,6 +940,39 @@ class ModelTradingPolicyDriver:
             elif not has_news_or_kb:
                 triage_json = {"catalysts": [], "filteredNoiseCount": 0, "supersededClaimsIgnored": 0}
 
+            # Stage 2.5: kernel/auditThesisInvalidation.nl (runs ONLY when the portfolio has active open positions!)
+            active_pos_lines: list[str] = []
+            for sym, pos in sorted(engine.positions.items()):
+                if abs(pos.qty) <= 1e-12:
+                    continue
+                mk = engine.mark_price(sym)
+                ret_pct = ((mk / max(1e-6, pos.avg_cost)) - 1.0) * (1.0 if pos.qty > 0 else -1.0) * 100.0
+                th = (open_theses or {}).get(sym) or {}
+                age_h = max(0.0, (compressed_state.timestamp - float(th.get("entry_ts", compressed_state.timestamp))) / 3600.0)
+                rem_h = (float(th.get("settle_ts", compressed_state.timestamp + horizon_val)) - compressed_state.timestamp) / 3600.0
+                active_pos_lines.append(
+                    f"- {sym}: qty={pos.qty:+.2f} entry={pos.avg_cost:.2f} mark={mk:.2f} pnl={ret_pct:+.2f}% "
+                    f"age={age_h:.1f}h rem={rem_h:+.1f}h tag={th.get('strategy_tag', 'open')} "
+                    f"thesis={str(th.get('thesis', 'n/a'))[:160]} invalidation={str(th.get('invalidation_condition', 'n/a'))[:120]}"
+                )
+            if active_pos_lines and self.nl_runtime.resolve_fn("kernel/auditThesisInvalidation.nl") is not None:
+                try:
+                    a_parsed, _, _, _, _ = self._invoke_nl_stage(
+                        "kernel/auditThesisInvalidation.nl",
+                        {
+                            "openPositionsWithOriginalThesis": "\n".join(active_pos_lines),
+                            "latestMarketAndNewsState": f"{mkt_summary[:4500]}\n\n{news_summary[:2500]}",
+                        },
+                        temperature=0.1,
+                        seed=base_seed + 37,
+                    )
+                    if a_parsed is not None:
+                        audit_json = a_parsed
+                    called_nl_fns.append("kernel/auditThesisInvalidation.nl")
+                    stage_graph_nodes.append({"kind": "nl_call", "function": "kernel/auditThesisInvalidation.nl", "ok": a_parsed is not None})
+                except (OSError, ValueError):
+                    pass
+
             routed_playbook = self._select_routed_playbook(
                 regime_json=regime_json,
                 triage_json=triage_json,
@@ -907,9 +980,12 @@ class ModelTradingPolicyDriver:
                 extra_playbook=extra_playbook,
             )
 
-            # Stage 3 inputs for kernel/constructTradePlan.nl — ALWAYS include full compressedMarketSummary + Lattice KB!
+            # Stage 3 inputs for kernel/constructTradePlan.nl — ALWAYS include full compressedMarketSummary + Lattice KB + open position audit!
+            anchor_text = f"{compressed_state.crisp_portfolio_anchor}\nTARGET_HORIZON_SECONDS: {horizon_val}"
+            if audit_json:
+                anchor_text += f"\nPOSITION_THESIS_AUDIT: {json.dumps(audit_json, ensure_ascii=False)[:1500]}"
             plan_inputs = {
-                "portfolioAnchor": f"{compressed_state.crisp_portfolio_anchor}\nTARGET_HORIZON_SECONDS: {horizon_val}",
+                "portfolioAnchor": anchor_text,
                 "compressedMarketSummary": mkt_summary,
                 "regimeAssessment": json.dumps(regime_json, ensure_ascii=False) if regime_json else f"regime_hint={compressed_state.regime_hint}",
                 "triagedCatalysts": json.dumps(triage_json, ensure_ascii=False) if triage_json else news_summary[:4000],
@@ -997,6 +1073,9 @@ class ModelTradingPolicyDriver:
                         default_horizon_seconds=default_horizon_seconds,
                         strict_horizon=strict_horizon,
                         reject_stale_quotes=reject_stale_quotes,
+                        risk_scale=risk_scale,
+                        pair_correlations=pair_correlations,
+                        auto_vol_brackets=auto_vol_brackets,
                     )
                 plan.sampling_logprobs = logprobs
                 plan.retrieved_kb_ids = list(retrieved_kb_ids)
@@ -1117,6 +1196,158 @@ def report_delayed_outcomes_to_lattice(
         except (OSError, ValueError):
             failed += 1
     return {"posted": posted, "failed": failed, "updated_entries": updated_entries}
+
+
+def run_cohort_reflection_cycle(
+    settled_decisions: Sequence[PendingHorizonDecision],
+    *,
+    compressor: MarketFirehoseCompressor,
+    policy_driver: ModelTradingPolicyDriver | None = None,
+    proposals_path: str | Path | None = None,
+    as_of_ts: float | None = None,
+    min_samples: int = 6,
+    already_reflected_keys: set[str] | None = None,
+) -> dict[str, Any]:
+    """Closed-loop cluster-triggered reflection: diagnose failure & winning cohorts and write regime-scoped lessons to Lattice KB.
+
+    - Invokes ``domains/trading/kernel/diagnoseSettledCohort.nl`` on statistically negative
+      ``(regime, horizon_bucket, strategy_tag)`` cohorts when ``policy_driver`` is available,
+      falling back to crisp statistical diagnosis offline.
+    - Distills statistically positive winning clusters too so proven edges are reinforced in Lattice KB.
+    - Appends proposed ``playbookEdits`` and ``crispHelperChanges`` to ``proposals_path`` for
+      walk-forward multi-regime admission gating.
+    """
+    train_settled = [
+        r for r in settled_decisions
+        if r.settled and r.settlement_result is not None and r.split == "train" and not r.is_anchor_hold
+    ]
+    ts = float(as_of_ts) if as_of_ts is not None else max((float(r.settled_ts or r.decision_ts) for r in train_settled), default=time.time())
+    seen = already_reflected_keys if already_reflected_keys is not None else set()
+
+    failure_clusters = detect_failure_clusters(train_settled, min_samples=max(3, int(min_samples)))
+    lessons_to_write: list[dict[str, Any]] = []
+    proposals_written = 0
+    diagnosed_clusters: list[dict[str, Any]] = []
+
+    # 1. Diagnose statistically negative failure cohorts via kernel/diagnoseSettledCohort.nl
+    for cl in failure_clusters:
+        ckey = f"fail|{cl.regime_tag}|{cl.horizon_bucket}|{cl.strategy_tag}|{cl.sample_count // max(3, int(min_samples))}"
+        if ckey in seen:
+            continue
+        seen.add(ckey)
+        cohort_recs = [
+            r for r in train_settled
+            if r.regime_tag == cl.regime_tag and r.horizon_bucket == cl.horizon_bucket and r.strategy_tag == cl.strategy_tag
+        ][-8:]
+        autopsy_lines = [
+            f"- {r.decision_id}: rew={float((r.settlement_result or {}).get('reward', 0.0)):+.3f} "
+            f"alpha={float((r.settlement_result or {}).get('excess_return', 0.0)):+.4f} "
+            f"dd={float(((r.settlement_result or {}).get('metrics') or {}).get('max_drawdown', 0.0)):.3f} "
+            f"cost={float((r.settlement_result or {}).get('cost_drag_ratio', 0.0))*1e4:.1f}bps"
+            for r in cohort_recs
+        ]
+        diag_json: dict[str, Any] | None = None
+        if policy_driver is not None and policy_driver.nl_runtime.resolve_fn("kernel/diagnoseSettledCohort.nl") is not None:
+            try:
+                parsed, _, _, _, _ = policy_driver._invoke_nl_stage(
+                    "kernel/diagnoseSettledCohort.nl",
+                    {
+                        "failureClusterSummary": json.dumps(cl.__dict__, ensure_ascii=False),
+                        "settledAutopsies": "\n".join(autopsy_lines),
+                        "currentDomainPlaybooks": policy_driver.default_playbook[:4000],
+                    },
+                    temperature=0.1,
+                    seed=int(ts) & 0x7FFFFFFF,
+                )
+                if isinstance(parsed, dict):
+                    diag_json = parsed
+            except (OSError, ValueError):
+                diag_json = None
+
+        if diag_json and isinstance(diag_json.get("regimeKbLessons"), list) and diag_json["regimeKbLessons"]:
+            for item in diag_json["regimeKbLessons"][:3]:
+                if isinstance(item, Mapping) and item.get("lesson"):
+                    lessons_to_write.append(
+                        {
+                            "regime": str(item.get("regime") or cl.regime_tag),
+                            "horizonBucket": str(item.get("horizonBucket") or cl.horizon_bucket),
+                            "lesson": str(item["lesson"]),
+                            "weight": 2.0,
+                            "observedLift": float(cl.mean_reward),
+                        }
+                    )
+        else:
+            lessons_to_write.append(
+                {
+                    "regime": cl.regime_tag,
+                    "horizonBucket": cl.horizon_bucket,
+                    "lesson": (
+                        f"AVOID/THROTTLE {cl.strategy_tag} in regime={cl.regime_tag} ({cl.horizon_bucket}): "
+                        f"n={cl.sample_count}, mean_reward={cl.mean_reward:+.3f}, win_rate={cl.win_rate:.0%}, t={cl.t_stat:.2f}. "
+                        "Require stronger edge hurdle, tighter vol-targeted sizing, or market-neutral hedge."
+                    ),
+                    "weight": 2.0,
+                    "observedLift": float(cl.mean_reward),
+                }
+            )
+
+        proposal = {
+            "schema": "natlang.trading.evolution-proposal/1",
+            "timestamp": ts,
+            "cluster": cl.__dict__,
+            "diagnosis": diag_json,
+            "status": "pending_walk_forward_gate",
+        }
+        diagnosed_clusters.append(proposal)
+        if proposals_path is not None:
+            p = Path(proposals_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(proposal, ensure_ascii=False) + "\n")
+            proposals_written += 1
+
+    # 2. Distill statistically positive winning clusters so proven edges are reinforced in Lattice KB
+    win_buckets: dict[tuple[str, str, str], list[PendingHorizonDecision]] = defaultdict(list)
+    for r in train_settled:
+        win_buckets[(r.regime_tag, r.horizon_bucket, r.strategy_tag)].append(r)
+    winning_clusters: list[dict[str, Any]] = []
+    for (reg, hb, strat), recs in sorted(win_buckets.items()):
+        if len(recs) < max(3, int(min_samples)):
+            continue
+        rews = np.asarray([float((r.settlement_result or {}).get("reward", 0.0)) for r in recs], dtype=np.float64)
+        mean_r = float(np.mean(rews))
+        std_r = float(np.std(rews, ddof=1)) if len(rews) > 1 else 0.0
+        se = std_r / math.sqrt(len(rews)) if std_r > 1e-12 else 0.0
+        t_stat = float(mean_r / se) if se > 1e-12 else (10.0 if mean_r > 0 else 0.0)
+        if mean_r >= 0.10 and t_stat >= 1.5:
+            wkey = f"win|{reg}|{hb}|{strat}|{len(recs) // max(3, int(min_samples))}"
+            if wkey in seen:
+                continue
+            seen.add(wkey)
+            winning_clusters.append({"regime": reg, "horizon_bucket": hb, "strategy_tag": strat, "n": len(recs), "mean_reward": round(mean_r, 4), "t_stat": round(t_stat, 2)})
+            lessons_to_write.append(
+                {
+                    "regime": reg,
+                    "horizonBucket": hb,
+                    "lesson": (
+                        f"FAVOR {strat} in regime={reg} ({hb}): proven positive edge "
+                        f"(n={len(recs)}, mean_reward={mean_r:+.3f}, win_rate={float(np.mean(rews > 0)):.0%}, t={t_stat:+.2f})."
+                    ),
+                    "weight": 2.1,
+                    "observedLift": mean_r,
+                }
+            )
+
+    kb_write = compressor.write_regime_lessons_to_lattice(lessons=lessons_to_write, as_of_ts=ts)
+    return {
+        "failure_clusters_diagnosed": len(diagnosed_clusters),
+        "winning_clusters_distilled": len(winning_clusters),
+        "lessons_generated": len(lessons_to_write),
+        "proposals_written": proposals_written,
+        "lattice_write": kb_write,
+        "diagnosed_clusters": diagnosed_clusters,
+        "winning_clusters": winning_clusters,
+    }
 
 
 def export_seesaw_lattice_dataset(
@@ -1338,6 +1569,10 @@ class TradingLiveDaemon:
         self.policy_version = int(self.store.get_kv("policy_version", 1))
         self.settlement_batch_counter = int(self.store.get_kv("settlement_batch_counter", 0))
         self.step_counter = int(self.store.get_kv("rl_step", 0))
+        self.open_theses: dict[str, dict[str, Any]] = dict(self.store.get_kv("open_theses", {}) or {})
+        self.reflected_cluster_keys: set[str] = set(self.store.get_kv("reflected_cluster_keys", []) or [])
+        self.reflection_every_settled: int = 12
+        self._settled_since_reflection: int = 0
         self.slippage_auditor = BrokerSlippageAuditor()
         self.archive_catalog = PointInTimeCatalog(self.work_dir / "live_archive_catalog.sqlite")
         self.telemetry = DaemonTelemetry(last_equity=self.engine.equity())
@@ -1590,16 +1825,51 @@ class TradingLiveDaemon:
             )
             self.telemetry.reconciliation_halted = self.guard.reconciliation_halted
 
-        # 3. Advance primary engine & all active shadow portfolios; settle mature horizons
+        # 3. Advance primary engine & all active shadow portfolios; unwind expired primary horizons; settle shadows
         self.engine.on_market_update(frame.quotes)
+        horizon_unwinds: list[dict[str, Any]] = []
+        if self.open_theses and not self.guard.reconciliation_halted:
+            for sym in list(self.open_theses.keys()):
+                pos = self.engine.positions.get(sym)
+                if pos is None or abs(pos.qty) <= 1e-12:
+                    self.open_theses.pop(sym, None)
+                    continue
+                th = self.open_theses[sym]
+                settle_ts = float(th.get("settle_ts", 0.0))
+                q_sym = frame.quotes.get(sym)
+                is_live_q = q_sym is not None and (frame.timestamp - float(q_sym.timestamp)) <= 7200.0
+                if settle_ts > 0.0 and frame.timestamp >= settle_ts and is_live_q:
+                    close_side = OrderSide.SELL if pos.qty > 0.0 else OrderSide.BUY
+                    close_ord = Order(
+                        symbol=sym,
+                        side=close_side,
+                        qty=abs(pos.qty),
+                        order_type=OrderType.MARKET,
+                        strategy_tag="horizon_unwind",
+                        thesis=f"Auto-unwind matured horizon ({th.get('strategy_tag', 'trade')})",
+                    )
+                    cid = f"unwind_{sym}_{int(frame.timestamp)}"
+                    res_u = self.guard.submit_idempotent(close_ord, client_order_id=cid, wall_now_ts=frame.timestamp)
+                    b_rec = self._route_order_to_broker(
+                        res_u,
+                        client_order_id=cid,
+                        now_ts=frame.timestamp,
+                        instruments=instruments,
+                    )
+                    horizon_unwinds.append({"symbol": sym, "qty": abs(pos.qty), "status": res_u.status.value, "broker": b_rec})
+                    if res_u.filled_qty >= abs(pos.qty) - 1e-6:
+                        self.open_theses.pop(sym, None)
+
         newly_settled = self.shadows.on_market_step(frame.quotes, frame.new_events)
         for dec in newly_settled:
             self.store.delete_engine(dec.decision_id)
 
+        reflection_report: dict[str, Any] | None = None
         if newly_settled:
             self.settlement_batch_counter += 1
             self.step_counter += 1
             self.telemetry.decisions_settled += len(newly_settled)
+            self._settled_since_reflection += len(newly_settled)
             export_settled_to_four_channel(newly_settled, self.work_dir / "four_channel")
             rl_packet = export_disaggregated_rl_packet(
                 newly_settled,
@@ -1622,6 +1892,17 @@ class TradingLiveDaemon:
                     namespace=self.compressor.namespace,
                 )
                 self.telemetry.kb_outcomes_posted += res_kb["posted"]
+            if self._settled_since_reflection >= self.reflection_every_settled:
+                self._settled_since_reflection = 0
+                reflection_report = run_cohort_reflection_cycle(
+                    self.ledger.settled(),
+                    compressor=self.compressor,
+                    policy_driver=self.policy_driver,
+                    proposals_path=self.work_dir / "evolution_proposals.jsonl",
+                    as_of_ts=frame.timestamp,
+                    min_samples=6,
+                    already_reflected_keys=self.reflected_cluster_keys,
+                )
 
         # 4. Compress market & news state + query Lattice KB + generate & persist live SFT readout rehearsal rows
         comp_state = self.compressor.compress_decision_state(
@@ -1631,10 +1912,16 @@ class TradingLiveDaemon:
             pit_scope=f"pit:{int(frame.timestamp)}",
             upcoming_catalysts_line=upcoming_catalysts_line,
             degraded_feeds=degraded_feeds,
+            option_catalog=self.archive_catalog,
         )
         ticker_text, feats = self.compressor.format_full_market_ticker(
             frame.quotes,
             instruments,
+            benchmark_symbol=self.benchmark_symbol,
+        )
+        risk_audit = self.compressor.compute_portfolio_risk_audit(
+            engine=self.engine,
+            features=feats,
             benchmark_symbol=self.benchmark_symbol,
         )
         news_text, news_items = self.compressor.format_news_firehose(now_ts=frame.timestamp)
@@ -1669,6 +1956,10 @@ class TradingLiveDaemon:
                     instruments=instruments,
                     default_horizon_seconds=self.default_horizon_seconds,
                     reject_stale_quotes=True,
+                    open_theses=self.open_theses,
+                    risk_scale=float(risk_audit["risk_scale"]),
+                    pair_correlations=risk_audit["pair_correlations"],
+                    auto_vol_brackets=True,
                 )
             elif self.fallback_proposer is not None:
                 candidates = self.fallback_proposer(
@@ -1680,11 +1971,16 @@ class TradingLiveDaemon:
                     horizon_seconds=self.default_horizon_seconds,
                 )
             if candidates:
+                eff_regime = (
+                    frame.regime_label
+                    if frame.regime_label and frame.regime_label not in ("unknown", "live")
+                    else self.compressor.infer_regime_from_features(feats, benchmark_symbol=self.benchmark_symbol)
+                )
                 opened_group_id, opened_decs = self.shadows.open_shadow_group(
                     base_engine=self.engine,
                     candidates=candidates,
                     policy_version=self.policy_version,
-                    regime_tag=frame.regime_label,
+                    regime_tag=eff_regime,
                     compressed_state_ref=comp_state.to_dict(),
                     include_hold_anchor=True,
                 )
@@ -1705,9 +2001,25 @@ class TradingLiveDaemon:
                 # Execute primary candidate (candidate 0) on the guarded live paper engine (orders + brackets + strategies)
                 primary_plan = candidates[0]
                 if not primary_plan.is_hold:
+                    def _record_open_thesis(sym_name: str, filled_order: Order) -> None:
+                        pos_now = self.engine.positions.get(sym_name)
+                        if pos_now is None or abs(pos_now.qty) <= 1e-12:
+                            self.open_theses.pop(sym_name, None)
+                            return
+                        if filled_order.filled_qty > 0.0:
+                            self.open_theses[sym_name] = {
+                                "entry_ts": frame.timestamp,
+                                "horizon_seconds": float(primary_plan.horizon_seconds),
+                                "settle_ts": frame.timestamp + float(primary_plan.horizon_seconds),
+                                "strategy_tag": primary_plan.strategy_tag,
+                                "thesis": primary_plan.thesis[:240],
+                                "entry_price": float(filled_order.avg_fill_price or pos_now.avg_cost),
+                            }
+
                     for idx_o, o in enumerate(primary_plan.orders):
                         cid = f"{opened_group_id}_p_{idx_o}"
                         res_o = self.guard.submit_idempotent(o, client_order_id=cid, wall_now_ts=frame.timestamp)
+                        _record_open_thesis(o.symbol, res_o)
                         b_rec = self._route_order_to_broker(
                             res_o,
                             client_order_id=cid,
@@ -1723,6 +2035,7 @@ class TradingLiveDaemon:
                             client_order_id=cid,
                             wall_now_ts=frame.timestamp,
                         )
+                        _record_open_thesis(brk.symbol, res_entry)
                         b_rec = self._route_order_to_broker(
                             res_entry,
                             client_order_id=cid,
@@ -1735,6 +2048,7 @@ class TradingLiveDaemon:
                     for idx_s, strat in enumerate(primary_plan.strategies):
                         leg_orders = self.engine.submit_multi_leg_strategy(strat)
                         for idx_l, lo in enumerate(leg_orders):
+                            _record_open_thesis(lo.symbol, lo)
                             cid = f"{opened_group_id}_ps_{idx_s}_{idx_l}"
                             b_rec = self._route_order_to_broker(
                                 lo,
@@ -1778,6 +2092,8 @@ class TradingLiveDaemon:
         self.store.put_kv("policy_version", self.policy_version, ts=frame.timestamp)
         self.store.put_kv("settlement_batch_counter", self.settlement_batch_counter, ts=frame.timestamp)
         self.store.put_kv("rl_step", self.step_counter, ts=frame.timestamp)
+        self.store.put_kv("open_theses", self.open_theses, ts=frame.timestamp)
+        self.store.put_kv("reflected_cluster_keys", sorted(self.reflected_cluster_keys), ts=frame.timestamp)
 
         self.telemetry.ticks_completed += 1
         self.telemetry.last_tick_ts = frame.timestamp
@@ -1799,6 +2115,9 @@ class TradingLiveDaemon:
             "sft_rows": len(sft_rows),
             "reconciliation_halted": self.guard.reconciliation_halted,
             "broker_submissions": broker_submissions,
+            "horizon_unwinds": horizon_unwinds,
+            "risk_scale": risk_audit["risk_scale"],
+            "reflection": reflection_report,
             "slippage_audit": self.slippage_auditor.summary(),
         }
 

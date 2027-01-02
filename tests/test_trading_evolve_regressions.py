@@ -652,6 +652,177 @@ def test_exposure_adjusted_alpha_reward_anti_hack_and_stale_quote_sizing_guards(
     assert infer_instrument_spec("XOM").sector == "energy"
 
 
+def test_risk_audit_corr_clusters_funding_options_thesis_audit_and_cohort_reflection(tmp_path: Path) -> None:
+    from natlang_neuralese.trading import (
+        OptionChainQuote,
+        run_cohort_reflection_cycle,
+    )
+    from natlang_neuralese.trading.horizon_ledger import PendingHorizonDecision
+
+    # 1. Verify CORR_CLUSTERS, FUNDING_CARRY, OPTIONS_VOL_SURFACE, and smooth risk_scale throttle
+    cat = PointInTimeCatalog(tmp_path / "opt_pit.sqlite")
+    t0 = 1_798_000_000.0
+    cat.ingest_option_chains([
+        OptionChainQuote(t0 + 17 * 3600.0, "NVDA", "NVDA_C_130", t0 + 35 * 86400.0, 130.0, "call", 5.0, 5.3, 5.15, implied_vol=0.48),
+        OptionChainQuote(t0 + 17 * 3600.0, "NVDA", "NVDA_P_120", t0 + 35 * 86400.0, 120.0, "put", 3.0, 3.3, 3.15, implied_vol=0.56),
+        OptionChainQuote(t0 + 17 * 3600.0, "NVDA", "NVDA_C_140", t0 + 35 * 86400.0, 140.0, "call", 2.0, 2.2, 2.10, implied_vol=0.45),
+    ])
+
+    eng = PaperExecutionEngine(initial_cash=100_000.0)
+    insts = {
+        "SPY": infer_instrument_spec("SPY"),
+        "NVDA": infer_instrument_spec("NVDA"),
+        "AMD": infer_instrument_spec("AMD"),
+        "BTC-PERP": infer_instrument_spec("BTC-PERP"),
+    }
+    for sp in insts.values():
+        eng.register_instrument(sp)
+
+    comp = MarketFirehoseCompressor()
+    last_frame = None
+    for step in range(18):
+        ts = t0 + step * 3600.0
+        # Make NVDA and AMD strongly co-move (high correlation cluster!)
+        shock = 0.012 if step % 3 == 0 else (-0.008 if step % 3 == 1 else 0.005)
+        spy_px = 500.0 * (1.0 + 0.001 * step)
+        nvda_px = 128.0 * (1.0 + 0.002 * step + shock)
+        amd_px = 150.0 * (1.0 + 0.002 * step + shock * 0.95)
+        btc_px = 50_000.0 * (1.0 + 0.001 * step)
+        qs = {
+            "SPY": MarketQuote("SPY", ts, spy_px, spy_px * 1.003, spy_px * 0.997, spy_px, 1_000_000.0),
+            "NVDA": MarketQuote("NVDA", ts, nvda_px, nvda_px * 1.01, nvda_px * 0.99, nvda_px, 800_000.0),
+            "AMD": MarketQuote("AMD", ts, amd_px, amd_px * 1.01, amd_px * 0.99, amd_px, 700_000.0),
+            "BTC-PERP": MarketQuote("BTC-PERP", ts, btc_px, btc_px * 1.005, btc_px * 0.995, btc_px, 500.0, funding_rate=0.0003),
+        }
+        eng.on_market_update(qs)
+        last_frame = ReplayFrame(step, ts, qs, (), "SPY", "unknown")
+        cstate = comp.compress_decision_state(frame=last_frame, engine=eng, instruments=insts, option_catalog=cat)
+
+    assert last_frame is not None
+    assert "PORTFOLIO_RISK_AUDIT" in cstate.crisp_portfolio_anchor
+    assert "CORR_CLUSTERS=" in cstate.crisp_portfolio_anchor
+    assert "FUNDING_CARRY:" in cstate.raw_market_ticker_text
+    assert "OPTIONS_VOL_SURFACE:" in cstate.raw_market_ticker_text
+
+    # 2. Correlation anti-pile-up + smooth risk_scale + auto_vol_brackets in _parse_plan_json
+    eng.submit_order(Order("NVDA", OrderSide.BUY, 80.0))  # open long NVDA
+    _, feats = comp.format_full_market_ticker(last_frame.quotes, insts, benchmark_symbol="SPY")
+    risk_audit = comp.compute_portfolio_risk_audit(engine=eng, features=feats, benchmark_symbol="SPY")
+    driver_plain = ModelTradingPolicyDriver(ModelEndpointConfig(base_url="http://127.0.0.1:9/v1"))
+    plan_corr = driver_plain._parse_plan_json(
+        parsed={
+            "action": "trade",
+            "strategyTag": "corr_test",
+            "horizonSeconds": 3600,
+            "orders": [{"symbol": "AMD", "side": "buy", "targetWeightDelta": 0.12, "orderType": "market"}],
+        },
+        engine=eng,
+        quotes=last_frame.quotes,
+        instruments=insts,
+        default_horizon_seconds=3600.0,
+        risk_scale=0.60,
+        pair_correlations=risk_audit["pair_correlations"],
+        auto_vol_brackets=True,
+    )
+    # Auto vol-calibrated bracket created AND scaled down by risk_scale (0.60) * corr_damp (0.60)!
+    assert len(plan_corr.bracket_specs) == 1
+    amd_notional = plan_corr.bracket_specs[0].qty * last_frame.quotes["AMD"].mid
+    assert amd_notional < 0.12 * eng.equity() * 0.55
+
+    # 3. Stage 2.5 auditThesisInvalidation.nl runs when positions are open + diagnoseSettledCohort.nl reflection writes lessons
+    seen_fns: list[str] = []
+
+    class _MockNLHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            sys_msg = str((body.get("messages") or [{}])[0].get("content") or "")
+            if "classifyMarketRegime.nl" in sys_msg:
+                seen_fns.append("regime")
+                out = {"regime": "bull_trend", "confidence": 0.8, "recommendedGrossCap": 1.5, "recommendedNetRange": [-0.3, 1.0], "favoredStrategies": ["event_catalyst"], "riskNotes": "ok"}
+            elif "auditThesisInvalidation.nl" in sys_msg:
+                seen_fns.append("audit")
+                out = {"actions": [{"symbol": "NVDA", "decision": "hold", "thesisIntact": True, "reason": "trend intact"}], "portfolioRiskSummary": "healthy"}
+            elif "diagnoseSettledCohort.nl" in sys_msg:
+                seen_fns.append("diagnose")
+                out = {
+                    "rootCauseCategory": "execution_slippage",
+                    "concreteFindings": ["Pairs edge eroded in low-vol regime"],
+                    "playbookEdits": ["Require z >= 2.2 in vol_crush"],
+                    "crispHelperChanges": [],
+                    "regimeKbLessons": [{"regime": "vol_crush", "horizonBucket": "swing_1d", "lesson": "Require z >= 2.2 before entering pairs in vol_crush."}],
+                }
+            else:
+                seen_fns.append("plan")
+                out = {"action": "hold", "strategyTag": "hold_after_audit", "horizonSeconds": 3600, "orders": [], "multiLegStrategies": [], "expectedNetAlphaBps": 0.0, "thesis": "ok", "invalidationCondition": "none"}
+            raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": json.dumps(out)}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockNLHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        driver = ModelTradingPolicyDriver(ModelEndpointConfig(base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1", model="mock"))
+        driver.sample_candidates(
+            num_candidates=1,
+            compressed_state=cstate,
+            engine=eng,
+            quotes=last_frame.quotes,
+            instruments=insts,
+            default_horizon_seconds=3600.0,
+            open_theses={"NVDA": {"entry_ts": t0, "settle_ts": t0 + 86400.0, "strategy_tag": "catalyst", "thesis": "AI demand"}},
+        )
+        assert "audit" in seen_fns
+        assert driver.nl_function_calls.get("kernel/auditThesisInvalidation.nl", 0) == 1
+
+        # Closed-loop cohort reflection on both a failure cluster and a winning cluster
+        settled_recs: list[PendingHorizonDecision] = []
+        for i in range(6):
+            settled_recs.append(
+                PendingHorizonDecision(
+                    decision_id=f"fail_{i}", shadow_group_id=f"gf_{i}", candidate_index=0, is_anchor_hold=False,
+                    decision_ts=t0 + i * 3600.0, horizon_seconds=86400.0, settle_ts=t0 + (i + 24) * 3600.0,
+                    horizon_bucket="swing_1d", policy_version=1, regime_tag="vol_crush", split="train",
+                    strategy_tag="cointegrated_pairs", settled=True, settled_ts=t0 + (i + 24) * 3600.0,
+                    settlement_result={"reward": -0.25 - 0.02 * (i % 3), "passed": False, "excess_return": -0.004, "cost_drag_ratio": 0.0005, "metrics": {"max_drawdown": 0.01}},
+                )
+            )
+            settled_recs.append(
+                PendingHorizonDecision(
+                    decision_id=f"win_{i}", shadow_group_id=f"gw_{i}", candidate_index=0, is_anchor_hold=False,
+                    decision_ts=t0 + i * 3600.0, horizon_seconds=86400.0, settle_ts=t0 + (i + 24) * 3600.0,
+                    horizon_bucket="swing_1d", policy_version=1, regime_tag="bull_trend", split="train",
+                    strategy_tag="event_catalyst", settled=True, settled_ts=t0 + (i + 24) * 3600.0,
+                    settlement_result={"reward": 0.42 + 0.03 * (i % 3), "passed": True, "excess_return": 0.008, "cost_drag_ratio": 0.0002, "metrics": {"max_drawdown": 0.003}},
+                )
+            )
+        proposals_file = tmp_path / "proposals.jsonl"
+        ref = run_cohort_reflection_cycle(
+            settled_recs,
+            compressor=comp,
+            policy_driver=driver,
+            proposals_path=proposals_file,
+            as_of_ts=t0 + 100_000.0,
+            min_samples=6,
+        )
+        assert "diagnose" in seen_fns
+        assert ref["failure_clusters_diagnosed"] == 1
+        assert ref["winning_clusters_distilled"] == 1
+        assert ref["lessons_generated"] >= 2
+        assert ref["proposals_written"] == 1
+        assert proposals_file.is_file()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_empty_trade_anti_hack_and_default_natlang_opsd_contract() -> None:
     """Empty action='trade' with zero deployed capital must NEVER beat HOLD, and OPSD exec SFT must default to NatLang."""
     from natlang_neuralese.trading.horizon_ledger import score_trading_horizon_outcome

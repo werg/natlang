@@ -656,10 +656,16 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
             engine=engine,
             instruments=instruments,
             pit_scope=f"pit:{int(frame.timestamp)}",
+            option_catalog=(cat if (catalog_db and anon is None) else None),
         )
         ticker_text, feats = compressor.format_full_market_ticker(
             frame.quotes,
             instruments,
+            benchmark_symbol=benchmark_symbol,
+        )
+        risk_audit = compressor.compute_portfolio_risk_audit(
+            engine=engine,
+            features=feats,
             benchmark_symbol=benchmark_symbol,
         )
         news_text, news_items = compressor.format_news_firehose(now_ts=frame.timestamp)
@@ -691,6 +697,8 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
                 instruments=instruments,
                 default_horizon_seconds=horizon_seconds,
                 strict_horizon=True,
+                risk_scale=float(risk_audit["risk_scale"]),
+                pair_correlations=risk_audit["pair_correlations"],
             )
         else:
             coint_pairs = compressor.find_cointegrated_pairs(
@@ -1048,6 +1056,35 @@ def cmd_repair_pit(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reflect(args: argparse.Namespace) -> int:
+    from natlang_neuralese.trading import run_cohort_reflection_cycle
+
+    ledger = PendingHorizonLedger(Path(args.ledger).resolve())
+    compressor = MarketFirehoseCompressor(lattice_sidecar_url=getattr(args, "lattice_url", None))
+    driver = (
+        ModelTradingPolicyDriver(
+            ModelEndpointConfig(
+                base_url=args.model_url,
+                model=args.model_name,
+                api_key=args.api_key or "",
+                temperature=0.1,
+            )
+        )
+        if getattr(args, "model_url", None)
+        else None
+    )
+    proposals_p = Path(args.proposals_out).resolve() if getattr(args, "proposals_out", None) else (Path(args.ledger).resolve().parent / "evolution_proposals.jsonl")
+    report = run_cohort_reflection_cycle(
+        ledger.settled(),
+        compressor=compressor,
+        policy_driver=driver,
+        proposals_path=proposals_p,
+        min_samples=int(args.min_samples),
+    )
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def cmd_opsd_hindsight(args: argparse.Namespace) -> int:
     from natlang_neuralese.trading import (
         PointInTimeCatalog,
@@ -1249,6 +1286,18 @@ def main(argv: list[str] | None = None) -> int:
     p_opsd.add_argument("--api-key", default="")
     p_opsd.add_argument("--temperature", type=float, default=0.7)
 
+    p_ref = sub.add_parser(
+        "reflect",
+        help="Run closed-loop cohort reflection (diagnoseSettledCohort.nl + winning cluster distillation) and write regime lessons to Lattice KB",
+    )
+    p_ref.add_argument("--ledger", required=True, help="Path to pending_horizons.jsonl")
+    p_ref.add_argument("--lattice-url", default=None, help="Optional Lattice KB sidecar URL")
+    p_ref.add_argument("--proposals-out", default=None, help="Optional evolution_proposals.jsonl output path")
+    p_ref.add_argument("--min-samples", type=int, default=6)
+    p_ref.add_argument("--model-url", default=None, help="Optional LLM endpoint for diagnoseSettledCohort.nl")
+    p_ref.add_argument("--model-name", default="lfm3-trading")
+    p_ref.add_argument("--api-key", default="")
+
     args = parser.parse_args(argv)
     if args.cmd == "bridges":
         return cmd_bridges(args)
@@ -1270,6 +1319,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_live_paper(args)
     if args.cmd == "opsd-hindsight":
         return cmd_opsd_hindsight(args)
+    if args.cmd == "reflect":
+        return cmd_reflect(args)
     return 1
 
 

@@ -398,6 +398,252 @@ class MarketFirehoseCompressor:
             lines.append("POSITIONS: " + " | ".join(pos_parts))
         return "\n".join(lines)
 
+    def compute_return_correlations(
+        self,
+        symbols: Sequence[str],
+        *,
+        lookback: int = 25,
+        high_corr_threshold: float = 0.72,
+    ) -> tuple[dict[tuple[str, str], float], list[tuple[list[str], float]]]:
+        """Compute strictly point-in-time pairwise return correlations and high-correlation clusters."""
+        valid: list[tuple[str, np.ndarray]] = []
+        for s in symbols:
+            hist = self._price_history.get(s)
+            if hist and len(hist) >= 8:
+                arr = np.asarray(hist[-(lookback + 1) :], dtype=np.float64)
+                rets = np.diff(arr) / np.maximum(1e-12, arr[:-1])
+                if len(rets) >= 6 and float(np.std(rets)) > 1e-10:
+                    valid.append((s, rets))
+        if len(valid) < 2:
+            return {}, []
+
+        # Cap to 20 most relevant symbols for O(1) latency
+        valid = valid[:20]
+        pair_corr: dict[tuple[str, str], float] = {}
+        adj: dict[str, set[str]] = defaultdict(set)
+        for i in range(len(valid)):
+            si, ri = valid[i]
+            for j in range(i + 1, len(valid)):
+                sj, rj = valid[j]
+                n = min(len(ri), len(rj))
+                if n < 6:
+                    continue
+                a, b = ri[-n:], rj[-n:]
+                sa, sb = float(np.std(a)), float(np.std(b))
+                if sa <= 1e-12 or sb <= 1e-12:
+                    continue
+                corr = float(np.corrcoef(a, b)[0, 1])
+                if not math.isfinite(corr):
+                    continue
+                pair_corr[(si, sj)] = corr
+                pair_corr[(sj, si)] = corr
+                if corr >= float(high_corr_threshold):
+                    adj[si].add(sj)
+                    adj[sj].add(si)
+
+        # Connected components of high-correlation symbols
+        visited: set[str] = set()
+        clusters: list[tuple[list[str], float]] = []
+        for node in sorted(adj.keys()):
+            if node in visited:
+                continue
+            comp: list[str] = []
+            stack = [node]
+            visited.add(node)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb in sorted(adj[cur]):
+                    if nb not in visited:
+                        visited.add(nb)
+                        stack.append(nb)
+            if len(comp) >= 2:
+                comp.sort()
+                corrs = [
+                    pair_corr[(comp[a], comp[b])]
+                    for a in range(len(comp))
+                    for b in range(a + 1, len(comp))
+                    if (comp[a], comp[b]) in pair_corr
+                ]
+                mean_c = float(np.mean(corrs)) if corrs else high_corr_threshold
+                clusters.append((comp, mean_c))
+        clusters.sort(key=lambda x: (-len(x[0]), -x[1]))
+        return pair_corr, clusters
+
+    def compute_portfolio_risk_audit(
+        self,
+        *,
+        engine: PaperExecutionEngine,
+        features: Mapping[str, Mapping[str, float]],
+        benchmark_symbol: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute smooth drawdown/volatility risk throttle, estimated portfolio beta, and correlation clusters."""
+        eq = max(1e-6, engine.equity())
+        hwm = max(eq, float(engine.high_water_mark))
+        cur_dd = max(0.0, (hwm - eq) / hwm)
+
+        # Short-vs-medium volatility expansion ratio across live universe
+        vol_ratios: list[float] = []
+        live_syms = [s for s, f in features.items() if f.get("is_stale", 0.0) < 0.5]
+        for s in live_syms[:16]:
+            hist = self._price_history.get(s)
+            if hist and len(hist) >= 14:
+                arr = np.asarray(hist[-21:], dtype=np.float64)
+                rets = np.diff(arr) / np.maximum(1e-12, arr[:-1])
+                if len(rets) >= 12:
+                    s_vol = float(np.std(rets[-5:], ddof=1))
+                    l_vol = float(np.std(rets, ddof=1))
+                    if l_vol > 1e-8:
+                        vol_ratios.append(s_vol / l_vol)
+        vol_expansion = float(np.median(vol_ratios)) if vol_ratios else 1.0
+
+        # Smooth pre-kill-switch risk scale in [0.35, 1.0]
+        dd_scale = 1.0 if cur_dd <= 0.02 else max(0.40, 1.0 - (cur_dd - 0.02) / 0.08)
+        vol_scale = 1.0 if vol_expansion <= 1.45 else max(0.50, 1.35 / vol_expansion)
+        risk_scale = round(max(0.35, min(1.0, dd_scale * vol_scale)), 3)
+
+        # Estimate realized portfolio beta vs benchmark from rolling return histories
+        est_beta = 0.0
+        bm_hist = self._price_history.get(benchmark_symbol or "") if benchmark_symbol else None
+        bm_rets = (
+            np.diff(np.asarray(bm_hist[-26:], dtype=np.float64)) / np.maximum(1e-12, np.asarray(bm_hist[-26:-1], dtype=np.float64))
+            if (bm_hist and len(bm_hist) >= 8)
+            else None
+        )
+        bm_var = float(np.var(bm_rets)) if (bm_rets is not None and len(bm_rets) >= 6) else 0.0
+        for sym, pos in engine.positions.items():
+            if abs(pos.qty) <= 1e-12:
+                continue
+            sp = engine.instruments.get(sym)
+            mult = float(sp.multiplier) if sp else 1.0
+            w = (pos.qty * engine.mark_price(sym) * mult) / eq
+            sym_hist = self._price_history.get(sym)
+            if bm_rets is not None and bm_var > 1e-12 and sym_hist and len(sym_hist) >= 8:
+                s_rets = np.diff(np.asarray(sym_hist[-26:], dtype=np.float64)) / np.maximum(1e-12, np.asarray(sym_hist[-26:-1], dtype=np.float64))
+                n = min(len(bm_rets), len(s_rets))
+                if n >= 6:
+                    cov = float(np.cov(s_rets[-n:], bm_rets[-n:], ddof=0)[0, 1])
+                    beta_i = max(-2.5, min(3.0, cov / max(1e-12, float(np.var(bm_rets[-n:])))))
+                    est_beta += w * beta_i
+                    continue
+            est_beta += w
+
+        focus_syms = list(dict.fromkeys([*engine.positions.keys(), *live_syms[:16]]))
+        pair_corr, corr_clusters = self.compute_return_correlations(focus_syms)
+        return {
+            "risk_scale": risk_scale,
+            "current_drawdown": cur_dd,
+            "vol_expansion_ratio": round(vol_expansion, 3),
+            "est_portfolio_beta": round(est_beta, 3),
+            "pair_correlations": pair_corr,
+            "high_corr_clusters": corr_clusters,
+        }
+
+    def format_options_vol_surface(
+        self,
+        *,
+        option_catalog: Any | None,
+        quotes: Mapping[str, MarketQuote],
+        features: Mapping[str, Mapping[str, float]],
+        as_of_ts: float,
+    ) -> str:
+        """Summarize point-in-time options IV vs realized vol and 25d put-call skew when chain data exists."""
+        if option_catalog is None or not hasattr(option_catalog, "query_option_chain_at"):
+            return ""
+        entries: list[str] = []
+        for sym in sorted(quotes.keys())[:12]:
+            f = features.get(sym)
+            if not f or f.get("is_stale", 0.0) >= 0.5:
+                continue
+            try:
+                chain = option_catalog.query_option_chain_at(sym, as_of_ts=as_of_ts)
+            except Exception:  # noqa: BLE001
+                continue
+            if not chain:
+                continue
+            spot = quotes[sym].mid
+            # Select front-month options with valid IV and 5..60 DTE
+            valid_opts = [
+                o for o in chain
+                if o.implied_vol is not None and o.implied_vol > 0.01 and (o.expiry_ts - as_of_ts) >= 5.0 * 86400.0
+            ]
+            if not valid_opts:
+                continue
+            atm = min(valid_opts, key=lambda o: (abs(o.expiry_ts - (as_of_ts + 30.0 * 86400.0)), abs(o.strike - spot)))
+            atm_iv = float(atm.implied_vol or 0.0)
+            rv = max(0.05, float(f.get("realized_vol", 0.20)))
+            iv_rv = atm_iv / rv
+            # Approximate OTM put vs OTM call skew around +/-5% moneyness
+            otm_puts = [o for o in valid_opts if o.option_right == "put" and 0.90 * spot <= o.strike <= 0.97 * spot]
+            otm_calls = [o for o in valid_opts if o.option_right == "call" and 1.03 * spot <= o.strike <= 1.10 * spot]
+            skew_str = ""
+            if otm_puts and otm_calls:
+                p_iv = float(np.mean([float(o.implied_vol) for o in otm_puts if o.implied_vol]))
+                c_iv = float(np.mean([float(o.implied_vol) for o in otm_calls if o.implied_vol]))
+                skew_str = f",skew={((p_iv - c_iv) * 100.0):+.1f}v"
+            entries.append(f"{sym}(ATM_IV={atm_iv:.0%},IV/RV={iv_rv:.2f}x{skew_str})")
+            if len(entries) >= 5:
+                break
+        return ("OPTIONS_VOL_SURFACE: " + " | ".join(entries)) if entries else ""
+
+    def write_regime_lessons_to_lattice(
+        self,
+        *,
+        lessons: Sequence[Mapping[str, Any]],
+        as_of_ts: float,
+    ) -> dict[str, Any]:
+        """Write distilled regime-scoped cohort reflection lessons into the Lattice KB sidecar."""
+        if not lessons:
+            return {"ok": False, "skipped": True, "written": 0}
+        entries: list[dict[str, Any]] = []
+        written_scopes: list[str] = []
+        for idx, item in enumerate(lessons):
+            regime = str(item.get("regime") or "unknown").strip().lower()
+            hb = str(item.get("horizonBucket") or item.get("horizon_bucket") or "all").strip().lower()
+            text = str(item.get("lesson") or "").strip()
+            if not text:
+                continue
+            scope = f"regime_lesson:{regime}"
+            written_scopes.append(scope)
+            self._record_written_scope(float(as_of_ts), scope)
+            rec_id = f"lesson_{regime}_{hb}_{int(as_of_ts)}_{idx}_{hashlib.sha256(text.encode('utf-8')).hexdigest()[:6]}"
+            entries.append(
+                {
+                    "recordId": rec_id,
+                    "scope": scope,
+                    "kind": "lesson",
+                    "text": f"[REGIME_LESSON|regime={regime}|horizon={hb}|auth=L4] {text}",
+                    "taskIds": [rec_id],
+                    "sourceGroups": [scope],
+                    "weight": float(item.get("weight", 1.8)),
+                    "uses": 0,
+                    "observedLift": float(item.get("observedLift", 0.0)),
+                    "createdAt": str(int(as_of_ts)),
+                    "updatedAt": str(int(as_of_ts)),
+                }
+            )
+        if not self.lattice_sidecar_url or not entries:
+            return {"ok": bool(entries), "skipped": not bool(self.lattice_sidecar_url), "written": 0, "local_scopes": sorted(set(written_scopes))}
+        try:
+            payload = json.dumps({
+                "namespace": self.namespace,
+                "entries": entries,
+                "removeIds": [],
+                "persist": True,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.lattice_sidecar_url}/v1/kb/write",
+                data=payload,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                result = dict(json.loads(resp.read().decode("utf-8")))
+                self.total_lattice_writes += int(result.get("written") or 0)
+                return result
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "skipped": True, "error": str(exc), "written": 0}
+
     def infer_regime_from_features(
         self,
         features: Mapping[str, Mapping[str, float]],
@@ -613,6 +859,19 @@ class MarketFirehoseCompressor:
                         for h in pair_hits[:4]
                     )
                 )
+
+            # 24/7 perpetual futures annualized funding-carry signals (receive funding when crowded)
+            carry_hits: list[tuple[float, str]] = []
+            for s in live_syms:
+                fbps = feats[s].get("funding_bps", 0.0)
+                if abs(fbps) >= 0.5:
+                    # 3 funding intervals/day * 365 days; positive funding -> shorts receive carry
+                    ann_pct = abs(fbps) * 1e-4 * 3.0 * 365.0 * 100.0
+                    side_lbl = "SHORT" if fbps > 0.0 else "LONG"
+                    carry_hits.append((ann_pct, f"{side_lbl} {s}(fund={fbps:+.1f}bps/8h,ann_carry={ann_pct:+.1f}%/yr)"))
+            if carry_hits:
+                carry_hits.sort(key=lambda x: x[0], reverse=True)
+                lines.append("FUNDING_CARRY: " + " | ".join(desc for _, desc in carry_hits[:4]))
 
         lines.append("SYM|LAST|R1|R5|R20|RS5|RS20|MOMZ|RVOL|IV|RSI|Z20|VOLZ|SP_BPS|DVOL_M|VTW|FUND_BPS|LAST_SPIKE|SESSION")
         # Sort LIVE symbols first by combined signal magnitude, then stale symbols
@@ -889,6 +1148,7 @@ class MarketFirehoseCompressor:
         pit_scope: str | None = None,
         upcoming_catalysts_line: str | None = None,
         degraded_feeds: Sequence[str] = (),
+        option_catalog: Any | None = None,
     ) -> CompressedMarketState:
         """Build the complete time-grounded constant-budget compressed state for ``frame.timestamp``."""
         superseded = self.observe_frame(frame)
@@ -908,11 +1168,34 @@ class MarketFirehoseCompressor:
             upcoming_catalysts_line=upcoming_catalysts_line,
             degraded_feeds=degraded_feeds,
         )
-        ticker_text, _ = self.format_full_market_ticker(
+        ticker_text, feats = self.format_full_market_ticker(
             frame.quotes,
             instruments,
             benchmark_symbol=frame.benchmark_symbol,
         )
+        risk_audit = self.compute_portfolio_risk_audit(
+            engine=engine,
+            features=feats,
+            benchmark_symbol=frame.benchmark_symbol,
+        )
+        corr_str = ""
+        if risk_audit["high_corr_clusters"]:
+            c_parts = [f"[{'/'.join(cl[:4])}:r={mc:.2f}]" for cl, mc in risk_audit["high_corr_clusters"][:3]]
+            corr_str = f" CORR_CLUSTERS={' '.join(c_parts)}"
+        anchor = (
+            f"{anchor}\n"
+            f"PORTFOLIO_RISK_AUDIT risk_scale={risk_audit['risk_scale']:.2f}x "
+            f"drawdown={risk_audit['current_drawdown']:.2%} vol_exp={risk_audit['vol_expansion_ratio']:.2f}x "
+            f"est_beta={risk_audit['est_portfolio_beta']:+.2f}{corr_str}"
+        )
+        vol_surface_line = self.format_options_vol_surface(
+            option_catalog=option_catalog,
+            quotes=frame.quotes,
+            features=feats,
+            as_of_ts=float(frame.timestamp),
+        )
+        if vol_surface_line:
+            ticker_text = f"{vol_surface_line}\n{ticker_text}"
         news_text, _ = self.format_news_firehose(now_ts=frame.timestamp)
 
         mkt_plan = self.build_view_plan(
@@ -929,9 +1212,14 @@ class MarketFirehoseCompressor:
         mkt_block_id = self._call_native_view_endpoint(ticker_text, MARKET_TICKER_VIEW_INSTRUCTIONS, self.market_view_budget_tokens)
         news_block_id = self._call_native_view_endpoint(news_text, NEWS_FIREHOSE_VIEW_INSTRUCTIONS, self.news_view_budget_tokens)
 
-        # Query background Lattice KB across all strictly past written scopes <= frame.timestamp (zero future leakage)
+        # Query background Lattice KB across all strictly past written scopes <= frame.timestamp (including regime lessons)
+        eff_regime = (
+            frame.regime_label
+            if frame.regime_label and frame.regime_label != "unknown"
+            else self.infer_regime_from_features(feats, benchmark_symbol=frame.benchmark_symbol)
+        )
         active_syms = sorted(frame.quotes.keys())[:10]
-        kb_query = f"regime={frame.regime_label} symbols={','.join(active_syms)} catalysts guidance macro"
+        kb_query = f"regime={eff_regime} symbols={','.join(active_syms)} catalysts guidance macro lessons"
         recall_scopes = self.pit_recall_scopes(as_of_ts=float(frame.timestamp), current_scope=scope)
         lattice_hits = self.query_lattice_sidecar(
             query=kb_query,

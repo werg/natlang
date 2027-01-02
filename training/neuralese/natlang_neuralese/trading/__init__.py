@@ -140,6 +140,7 @@ from .live_agent import (
     load_trading_domain_playbook,
     report_delayed_outcomes_to_lattice,
     report_delayed_outcomes_to_t3,
+    run_cohort_reflection_cycle,
 )
 from .live_feeds import (
     DEFAULT_ENTITY_GRAPH,
@@ -378,6 +379,7 @@ __all__ = [
     "report_delayed_outcomes_to_lattice",
     "report_delayed_outcomes_to_t3",
     "run_causal_best_trades_opsd_pipeline",
+    "run_cohort_reflection_cycle",
     "run_teacher_reasoning_rl_group",
     "sanitize_untrusted_news_text",
     "scan_best_trades_of_day",
