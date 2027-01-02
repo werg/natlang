@@ -549,7 +549,7 @@ def _fetch_bbh_families(
 
 def cmd_build(args: argparse.Namespace) -> dict[str, Any]:
     from transformers import AutoTokenizer
-    from natlang_neuralese.common.hashing import tokenizer_fingerprint as compute_tok_fp
+    from natlang_neuralese.data.text_corpus import tokenizer_fingerprint as compute_tok_fp
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
