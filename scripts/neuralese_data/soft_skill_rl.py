@@ -1112,6 +1112,13 @@ def cmd_run_domain(args: argparse.Namespace) -> dict[str, Any]:
             results.append({'package': pkg_id, 'dryRun': True, 'prepare': prep, 'plan': plan_rep})
             continue
         subprocess.run(plan_rep['buildCommand'], check=True)
+        # Reclaim build store_scratch and unreferenced intermediate step .nzs/.nnt files BEFORE
+        # launching cmd_evaluate so eval_store_scratch never stacks on top of intermediate states.
+        pre_pruned = (
+            _prune_build_scratch_and_intermediates(pkg_work)
+            if not getattr(args, 'keep_intermediates', False)
+            else {'removedFiles': 0, 'reclaimedBytes': 0}
+        )
         eval_path = pkg_work / 'eval_report.json'
         eval_rep = cmd_evaluate(argparse.Namespace(
             build=str(pkg_work / 'build'),
@@ -1131,11 +1138,15 @@ def cmd_run_domain(args: argparse.Namespace) -> dict[str, Any]:
             eval_report=str(eval_path),
             force=args.force_publish,
         ))
-        pruned = (
+        post_pruned = (
             _prune_build_scratch_and_intermediates(pkg_work)
             if not getattr(args, 'keep_intermediates', False)
             else {'removedFiles': 0, 'reclaimedBytes': 0}
         )
+        pruned = {
+            'removedFiles': pre_pruned['removedFiles'] + post_pruned['removedFiles'],
+            'reclaimedBytes': pre_pruned['reclaimedBytes'] + post_pruned['reclaimedBytes'],
+        }
         if pub_rep.get('published'):
             published_pkgs.append(pkg_id)
         results.append({
