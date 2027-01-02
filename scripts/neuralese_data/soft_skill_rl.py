@@ -799,15 +799,42 @@ def cmd_evaluate(args: argparse.Namespace) -> dict[str, Any]:
             store=store,
             training_state=False,
         )
-        import_archive(engine, [build / 'artifacts'], [build / 'states'])
+        import dataclasses
+        from natlang_neuralese.serve.store import decode_native_state
+
+        raw_arms: dict[str, dict[str, str] | None] = {
+            'text': None,
+            'primed': {k: rec['state'] for k, rec in init.items()},
+            'trained': dict(state.get('soft_states') or {}),
+        }
+        id_remap: dict[str, str] = {}
+        try:
+            import_archive(engine, [build / 'artifacts'], [build / 'states'])
+        except ValueError as exc:
+            if 'missing native dependency' not in str(exc):
+                raise
+            # Historical optimizer lineage artifacts were pruned; decode the exact eval `.nzs` tensors directly.
+            needed_ids = {
+                sid
+                for arm_map in raw_arms.values()
+                if isinstance(arm_map, dict)
+                for sid in arm_map.values()
+            }
+            for sid in sorted(needed_ids):
+                nzs_path = build / 'states' / f'{sid}.nzs'
+                if not nzs_path.is_file():
+                    raise FileNotFoundError(f'Missing soft state archive for evaluation: {nzs_path}') from exc
+                block = decode_native_state(nzs_path.read_bytes())
+                eval_block = dataclasses.replace(block, derivation=None)
+                rec = engine.store.put_native_state(eval_block)
+                id_remap[sid] = rec.id
         expected = {
             k: engine.native_identity[k]
             for k in ('checkpoint_sha256', 'tokenizer_fingerprint', 'embedding_weight_sha256', 'architecture')
         }
         arms = {
-            'text': None,
-            'primed': {k: rec['state'] for k, rec in init.items()},
-            'trained': dict(state.get('soft_states') or {}),
+            arm: (None if arm_map is None else {k: id_remap.get(sid, sid) for k, sid in arm_map.items()})
+            for arm, arm_map in raw_arms.items()
         }
         losses: dict[str, list[float]] = {arm: [] for arm in arms}
         engine.shared_model.eval()
