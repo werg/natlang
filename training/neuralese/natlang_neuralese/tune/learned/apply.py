@@ -211,7 +211,7 @@ class Context:
         program's root scope: free per-group coefficients from the learned initial values, ``steps`` Adam-preconditioned
         steps scaled by the learned per-coefficient step sizes, unavailable slots held at zero. Other scopes and
         every soft state run at their incoming values."""
-        from .meta_bank import INNER_FIT_LAW
+        from .meta_bank import INNER_FIT_LAW, meta_sgd
         from .views import MIXTURE_SCHEMA
         if (self.law or {}).get('law') != INNER_FIT_LAW:
             raise LearnedOptimizerError('this bank carries no meta-learned inner-fit law')
@@ -224,21 +224,25 @@ class Context:
         array = arrays[root]
         slots = torch.tensor(array.slots)
         mask = torch.tensor(array.available, dtype=torch.float32)[:, None]
-        init, step = law.artifact.tensors['init'][slots] * mask, law.artifact.tensors['log_step'][slots].exp()
-        a = init.clone().requires_grad_(True)
-        first, second = torch.zeros_like(init), torch.zeros_like(init)
+        init = law.artifact.tensors['init'][slots]
+        log_step = law.artifact.tensors['log_step'][slots]
         adapters = {s: array.adapter if s == root else self.incoming_adapters.get(s, self.placeholders[s]) for s in self.scopes}
-        def leaves():
-            return {array.adapter: self.bank.adapter_tensors(self.bank.composed_cores(array.slots, a * mask, offset=array.offset))}
-        states, history = self._states_of(None), []
-        for t in range(1, steps + 1):
-            a.grad = None
-            history.append(self.support.accumulate(adapters, leaves, states))
-            grad = a.grad if a.grad is not None else torch.zeros_like(a)
-            with torch.no_grad():
-                first.mul_(.9).add_(grad, alpha=.1)
-                second.mul_(.999).addcmul_(grad, grad, value=.001)
-                a.sub_(step * (first / (1 - .9 ** t)) / ((second / (1 - .999 ** t)).sqrt() + 1e-8))
+        states = self._states_of(None)
+        def support_pass(a):
+            def leaves():
+                return {array.adapter: self.bank.adapter_tensors(self.bank.composed_cores(array.slots, a * mask, offset=array.offset))}
+            return self.support.accumulate(adapters, leaves, states)
+        bounds = tuple(self.law.get('log_step_bounds') or (-10.0, 0.0))
+        a, _, history = meta_sgd(
+            init,
+            log_step,
+            steps,
+            support_pass,
+            grad_clip=float(self.law.get('inner_grad_clip', 1.0)),
+            prox_lambda=float(self.law.get('inner_prox_lambda', 0.01)),
+            log_step_bounds=bounds,
+            mask=mask,
+        )
         executed = (a * mask).detach()
         adapter = self.bank.compose_adapter(self.engine, self.bank.composed_cores(array.slots, executed, offset=array.offset)).id
         view = self.views[root]

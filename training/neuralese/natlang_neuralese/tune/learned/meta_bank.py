@@ -298,6 +298,11 @@ class MetaRecipe:
     layer_groups: int = 8         # coefficient groups: depth slices x matrix family (`bank.target_groups`)
     inner_steps: int = 12         # support passes per fit, identical for every fitting arm (matched compute)
     inner_lr: float = .05         # initial per-coefficient step for the random initialization (PCA derives its own)
+    inner_grad_clip: float = 1.0  # inner-loop Meta-SGD gradient norm clip (0 disables)
+    inner_prox_lambda: float = 0.01  # inner-loop proximal L2 pull toward a0 (trust region; 0 disables)
+    log_step_min: float = -10.0   # lower bound on learned log_step (prevents dead steps)
+    log_step_max: float = 0.0     # upper bound on learned log_step (prevents exp(log_step) explosion)
+    outer_grad_clip: float = 1.0  # per-group outer gradient norm clip across bank/basis/meta (0 disables)
     residual_rank: int = 2        # per-program residual core rank, fitted alongside (its own arm); 0: none
     residual_lr: float = 1e-2
     outer_lr_bank: float = 1e-2
@@ -327,6 +332,10 @@ class MetaRecipe:
             raise LearnedOptimizerError('init is pca or random; variance is a share in (0, 1]')
         if self.train_bank is not True or self.train_basis is not True:
             raise LearnedOptimizerError('bank meta-learning trains the bank and basis explicitly')
+        if self.inner_grad_clip < 0 or self.outer_grad_clip < 0 or self.inner_prox_lambda < 0:
+            raise LearnedOptimizerError('clip norms and proximal lambda must be nonnegative')
+        if self.log_step_min >= self.log_step_max:
+            raise LearnedOptimizerError('log_step_min must be strictly less than log_step_max')
 
     @property
     def fit_passes(self):
@@ -535,27 +544,70 @@ def _snapshot_leaves(bank):
     return _bank_leaves(bank, _TrainAll)
 
 
-def meta_sgd(a0, log_step, steps, support_pass, *, after_step=None):
+def meta_sgd(
+    a0,
+    log_step,
+    steps,
+    support_pass,
+    *,
+    after_step=None,
+    grad_clip=1.0,
+    prox_lambda=0.0,
+    log_step_bounds=(-10.0, 0.0),
+    mask=None,
+    rollback_on_diverge=True,
+):
     """The published inner-fit law (`INNER_FIT_LAW`): ``steps`` Adam-preconditioned steps on free per-group
-    coefficients from ``a0``, each scaled by ``exp(log_step)``. ``support_pass(a)`` runs the support loss with its
-    backward into ``a`` and returns the loss value. Returns the fitted coefficients (detached), the summed step
-    directions and the per-step support losses. Coefficients a pass masks out get a zero gradient and stay put."""
-    step = log_step.exp()
-    a = a0.detach().clone().requires_grad_(True)
+    coefficients from ``a0``, each scaled by bounded ``exp(clamp(log_step))``. ``support_pass(a)`` runs the support
+    loss with its backward into ``a`` and returns the loss value. Stabilized with inner gradient norm clipping,
+    optional proximal L2 pull toward ``a0``, non-finite gradient protection, and best-loss divergence rollback.
+    Returns ``(fitted_a_detached, summed_travel, support_loss_history)``."""
+    lo, hi = float(log_step_bounds[0]), float(log_step_bounds[1])
+    step = log_step.clamp(min=lo, max=hi).exp()
+    a_ref = a0.detach().clone()
+    if mask is not None:
+        a_ref = a_ref * mask
+    a = a_ref.clone().requires_grad_(True)
     first, second, travel = torch.zeros_like(a), torch.zeros_like(a), torch.zeros_like(a)
     history = []
+    best_loss = math.inf
+    best_a = a_ref.clone()
+    best_travel = torch.zeros_like(a)
     for t in range(1, steps + 1):
         a.grad = None
-        history.append(support_pass(a))
+        loss_val = float(support_pass(a))
+        history.append(loss_val)
+        if not math.isfinite(loss_val):
+            break
+        if loss_val <= best_loss:
+            best_loss = loss_val
+            best_a = a.detach().clone()
+            best_travel = travel.clone()
         grad = a.grad if a.grad is not None else torch.zeros_like(a)
+        if not torch.isfinite(grad).all():
+            break
         with torch.no_grad():
+            if prox_lambda and float(prox_lambda) > 0.0:
+                grad = grad + float(prox_lambda) * (a.detach() - a_ref)
+            if mask is not None:
+                grad = grad * mask
+            if grad_clip and float(grad_clip) > 0.0:
+                gnorm = float(grad.float().norm().item())
+                if gnorm > float(grad_clip):
+                    grad = grad * (float(grad_clip) / (gnorm + 1e-12))
             first.mul_(.9).add_(grad, alpha=.1)
             second.mul_(.999).addcmul_(grad, grad, value=.001)
             direction = (first / (1 - .9 ** t)) / ((second / (1 - .999 ** t)).sqrt() + 1e-8)
+            if mask is not None:
+                direction = direction * mask
             a.sub_(step * direction)
+            if mask is not None:
+                a.mul_(mask)
             travel.add_(direction)
         if after_step is not None:
             after_step()
+    if rollback_on_diverge and history and (not math.isfinite(history[-1]) or history[-1] > best_loss * 1.05 + 1e-6):
+        return best_a.detach(), best_travel, history
     return a.detach(), travel, history
 
 
@@ -667,11 +719,11 @@ class BankMetaLearner:
 
     def _rescale_meta(self, scales):
         """Components rescaled by ``s_k`` keep every composed update when their coefficients and steps scale by
-        ``1/s_k``."""
+        ``1/s_k`` (clamping ``log_step`` to its stability bounds)."""
         with torch.no_grad():
             scale = torch.tensor(scales, dtype=torch.float32)[:, None]
             self.meta['init'].div_(scale)
-            self.meta['log_step'].sub_(scale.log())
+            self.meta['log_step'].sub_(scale.log()).clamp_(min=self.recipe.log_step_min, max=self.recipe.log_step_max)
 
     def save(self):
         tensors = {'step': self.state['step'], 'optimizer': self.optimizer.state_dict(), 'rng': _rng_tensor(self.rng.getstate())}
@@ -724,8 +776,16 @@ class BankMetaLearner:
             'parameter-set', self.engine.native_identity,
             {key: value.detach().cpu().contiguous() for key, value in self.meta.items()}, bank.basis_artifact,
             {'scope': INNER_FIT_LAW, 'snapshot': manifest['snapshot']}))
-        manifest['inner_fit'] = {'law': INNER_FIT_LAW, 'tensors': law.id, 'steps': self.recipe.inner_steps,
-                                 'residual_rank': self.recipe.residual_rank, 'residual_lr': self.recipe.residual_lr}
+        manifest['inner_fit'] = {
+            'law': INNER_FIT_LAW,
+            'tensors': law.id,
+            'steps': self.recipe.inner_steps,
+            'inner_grad_clip': self.recipe.inner_grad_clip,
+            'inner_prox_lambda': self.recipe.inner_prox_lambda,
+            'log_step_bounds': [self.recipe.log_step_min, self.recipe.log_step_max],
+            'residual_rank': self.recipe.residual_rank,
+            'residual_lr': self.recipe.residual_lr,
+        }
         path = self.out / 'bank-manifest.json'
         path.write_text(json.dumps(manifest, indent=1, sort_keys=True))
         return manifest
@@ -803,8 +863,16 @@ class BankMetaLearner:
             loss = support.accumulate({SCOPE: self.placeholder}, lambda: self._tensors(a, factors, res), extra_leaves=extra)
             return loss
 
-        a, travel, history = meta_sgd(a0, log_step, self.recipe.inner_steps, support_pass,
-                                      after_step=optimizer.step if optimizer else None)
+        a, travel, history = meta_sgd(
+            a0,
+            log_step,
+            self.recipe.inner_steps,
+            support_pass,
+            after_step=optimizer.step if optimizer else None,
+            grad_clip=self.recipe.inner_grad_clip,
+            prox_lambda=self.recipe.inner_prox_lambda,
+            log_step_bounds=(self.recipe.log_step_min, self.recipe.log_step_max),
+        )
         return {'coefficients': a, 'travel': travel, 'history': history,
                 'residual': {n: (X.detach(), Y.detach()) for n, (X, Y) in res.items()} if res else None}
 
@@ -894,7 +962,8 @@ class BankMetaLearner:
             fitted = self.fit(support)
             query_loss, grad = self.query_backward(query, fitted['coefficients'])
             init_grad += grad / len(batch)
-            step_grad += grad * -fitted['travel'] * self.meta['log_step'].detach().exp() / len(batch)
+            bounded_step = self.meta['log_step'].detach().clamp(min=self.recipe.log_step_min, max=self.recipe.log_step_max).exp()
+            step_grad += grad * -fitted['travel'] * bounded_step / len(batch)
             records.append({'family': family, 'worlds': worlds, 'support_start': fitted['history'][0],
                             'support_fitted': fitted['history'][-1], 'query_fitted': query_loss,
                             'coefficient_norm': float(fitted['coefficients'].norm())})
@@ -912,17 +981,28 @@ class BankMetaLearner:
         self.meta['init'].grad, self.meta['log_step'].grad = init_grad, step_grad
         params = [p for group in self.optimizer.param_groups for p in group['params']]
         norms = {}
+        nonfinite = False
         for name, group in zip(('bank', 'basis', 'meta'), self.optimizer.param_groups):
             grads = [p.grad for p in group['params'] if p.grad is not None]
+            if any(not torch.isfinite(g).all() for g in grads):
+                nonfinite = True
             norms[name] = float(torch.sqrt(sum((g.float() ** 2).sum() for g in grads))) if grads else 0.
+            if not nonfinite and grads and self.recipe.outer_grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(group['params'], self.recipe.outer_grad_clip)
         before = [p.detach().clone() for p in params]
-        self.optimizer.step()
-        self._rescale_meta(restore_invariants(self.bank0, self.leaves))
+        if not nonfinite:
+            self.optimizer.step()
+            with torch.no_grad():
+                self.meta['log_step'].clamp_(min=self.recipe.log_step_min, max=self.recipe.log_step_max)
+            self._rescale_meta(restore_invariants(self.bank0, self.leaves))
+        else:
+            self.optimizer.zero_grad(set_to_none=True)
         update = float(torch.sqrt(sum(((p.detach() - b) ** 2).sum() for p, b in zip(params, before))))
         self.state['step'] += 1
         _release_cache()
         entry = {'step': self.state['step'], 'parent_sha256': self.state['parent_sha256'], 'families': records,
                  'regression_unexplained': regression, 'grad_norm': norms, 'update_norm': update,
+                 'skipped_nonfinite': nonfinite,
                  'step_size_mean': float(self.meta['log_step'].detach().exp().mean()),
                  'seconds': round(time.time() - started, 2),
                  'passes': len(batch) * (self.recipe.inner_steps + 1)}

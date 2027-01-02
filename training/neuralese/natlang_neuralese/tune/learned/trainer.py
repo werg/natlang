@@ -59,6 +59,8 @@ class OuterRecipe:
     cue: bool = True
     dropout: float = .1            # base dropout of available components per training step (0 disables)
     row_init: float = 4.           # initial component-row logit range against the decision state
+    grad_clip_norm: float = 1.0    # per-group gradient norm clip for writer/head/keys/bank (0 disables)
+    state_residual_alpha: float = 0.0  # 0.0: full rewrite; (0, 1]: residual blend incoming + alpha * (produced - incoming)
 
     @classmethod
     def from_json(cls, value):
@@ -70,6 +72,8 @@ class OuterRecipe:
             raise LearnedOptimizerError('objective weights name unknown terms')
         if not 0 <= recipe.dropout < 1:
             raise LearnedOptimizerError('dropout lies in [0, 1)')
+        if recipe.grad_clip_norm < 0 or not 0.0 <= recipe.state_residual_alpha <= 1.0:
+            raise LearnedOptimizerError('grad_clip_norm must be >= 0 and state_residual_alpha in [0, 1]')
         return recipe
 
     def as_json(self):
@@ -198,7 +202,19 @@ class OuterTrainer:
         return views
 
     def _writer_inputs(self, target, views):
-        writes = [StateWrite(w['key'], w['kind'], w['text'], w.get('extra_slots', 0)) for w in target['writes']]
+        incoming_map = target.get('incoming_states') or {}
+        alpha = float(self.recipe.state_residual_alpha)
+        writes = [
+            StateWrite(
+                w['key'],
+                w['kind'],
+                w['text'],
+                w.get('extra_slots', 0),
+                incoming_state=w.get('incoming_state') or incoming_map.get(w['key']),
+                residual_alpha=alpha,
+            )
+            for w in target['writes']
+        ]
         arrays = []
         for scope, view in views.items():
             keys = tuple(self.state['keys'][c] for c in view['componentIds']) if self.recipe.cue else (None,) * len(view['componentIds'])
@@ -369,22 +385,51 @@ class OuterTrainer:
         from ...model.native_artifact import NativeTensorArtifact
         from ...model.native_state_derivation import optimize_state
         engine, store, recipe = self.engine, self.engine.store, self.recipe
+        clip = float(getattr(recipe, 'grad_clip_norm', 1.0))
+
+        def _clip_tensor_dict(grad_map):
+            if not grad_map:
+                return grad_map, False
+            if any(not torch.isfinite(g).all() for g in grad_map.values()):
+                return {}, True
+            if clip > 0.0:
+                norm = math.sqrt(sum(float(g.float().pow(2).sum().item()) for g in grad_map.values()))
+                if norm > clip:
+                    scale = clip / (norm + 1e-12)
+                    return {k: g * scale for k, g in grad_map.items()}, False
+            return grad_map, False
+
         updated = {}
+        skipped_nonfinite = []
         grads = {k: v.grad for k, v in writer_values.items() if v.grad is not None}
-        if grads:
+        grads, writer_bad = _clip_tensor_dict(grads)
+        if writer_bad:
+            skipped_nonfinite.append('writer')
+        elif grads:
             gradient = NativeTensorArtifact('adapter-gradient', engine.native_identity,
                                             {k: g.detach().cpu() for k, g in grads.items()}, self.state['writer'])
             result = optimize_adapter(engine, gradient, dict(recipe.writer_optimizer), self.state['writer_optimizer'], self.owner)
             self.state['writer'], self.state['writer_optimizer'] = result['adapter']['id'], result['optimizer_state_id']
             self.state['writer_history'].append(self.state['writer'])
             updated['writer'] = True
-        if any(p.grad is not None for p in self.head.parameters()):
-            self.head_optimizer.step()
-            self.head_optimizer.zero_grad(set_to_none=True)
-            updated['head'] = True
+        head_params = [p for p in self.head.parameters() if p.grad is not None]
+        if head_params:
+            if any(not torch.isfinite(p.grad).all() for p in head_params):
+                self.head_optimizer.zero_grad(set_to_none=True)
+                skipped_nonfinite.append('head')
+            else:
+                if clip > 0.0:
+                    torch.nn.utils.clip_grad_norm_(head_params, clip)
+                self.head_optimizer.step()
+                self.head_optimizer.zero_grad(set_to_none=True)
+                updated['head'] = True
         key_moves = {}
         for state, (block, values) in live_keys.items():
             key_grads = {name: value.grad for name, value in values.items() if value.grad is not None}
+            key_grads, key_bad = _clip_tensor_dict(key_grads)
+            if key_bad:
+                skipped_nonfinite.append(f'key:{state}')
+                continue
             if not key_grads:
                 continue
             gradient = store.put_native_tensor_artifact(NativeTensorArtifact('state-gradient', engine.native_identity,
@@ -400,11 +445,19 @@ class OuterTrainer:
                 self.state['key_optimizers'][new] = optimizer_state
         if key_moves:
             updated['keys'] = len(key_moves)
-        if self.bank_optimizer is not None and any(p.grad is not None for group in self.bank_optimizer.param_groups for p in group['params']):
-            self.bank_optimizer.step()
-            self.bank_optimizer.zero_grad(set_to_none=True)
-            self.state['bank_dirty'] = True
-            updated['bank'] = True
+        if self.bank_optimizer is not None:
+            bank_params = [p for group in self.bank_optimizer.param_groups for p in group['params'] if p.grad is not None]
+            if bank_params:
+                if any(not torch.isfinite(p.grad).all() for p in bank_params):
+                    self.bank_optimizer.zero_grad(set_to_none=True)
+                    skipped_nonfinite.append('bank')
+                else:
+                    if clip > 0.0:
+                        torch.nn.utils.clip_grad_norm_(bank_params, clip)
+                    self.bank_optimizer.step()
+                    self.bank_optimizer.zero_grad(set_to_none=True)
+                    self.state['bank_dirty'] = True
+                    updated['bank'] = True
         self.state['step'] += 1
         self.state.update(epoch=epoch, position=position)
         for index in batch:
@@ -420,7 +473,8 @@ class OuterTrainer:
                                             if self.bank_optimizer is not None else None)
             if self.state['step'] % recipe.publish_every == 0 and self.state.get('bank_dirty'):
                 self.publish_bank()
-        record = {'step': self.state['step'], 'targets': records, 'updated': updated, 'head': self.head.identity()}
+        record = {'step': self.state['step'], 'targets': records, 'updated': updated, 'head': self.head.identity(),
+                  **({'skipped_nonfinite': skipped_nonfinite} if skipped_nonfinite else {})}
         self.state['losses'].append(record)
         self.state['rng'] = _capture_rng()
         return record

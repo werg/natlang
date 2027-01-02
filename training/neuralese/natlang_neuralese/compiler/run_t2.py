@@ -1165,22 +1165,32 @@ def _fo_maml_episode_step(engine, head, sites, site_calls, *, adapter_id, basis_
     with _frozen(head, basis_module):
         z_ref = z0.detach().float()
         z = z_ref.clone().requires_grad_(True)
+        best_sup = math.inf
+        best_z = z_ref.clone()
         for _ in range(int(inner_steps)):
             z.grad = None
-            for row in support:
+            sup_losses = [
                 site_loss(engine, head, sites.row(row), adapter_id=adapter_id, init_block=sites.block(row), z_slots=z,
                           basis_module=basis_module, apply_dropout=False, backward=True, scale=1. / len(support))
+                for row in support
+            ]
+            mean_sup = float(sum(sup_losses) / max(1, len(sup_losses)))
+            if not math.isfinite(mean_sup):
+                break
+            if mean_sup <= best_sup:
+                best_sup = mean_sup
+                best_z = z.detach().clone()
             if prox_lambda > 0.0:
                 (0.5 * float(prox_lambda) * (z - z_ref).pow(2).sum()).backward()
-            if z.grad is None:
+            if z.grad is None or not torch.isfinite(z.grad).all():
                 break
             torch.nn.utils.clip_grad_norm_([z], 1.0)
             z = (z.detach() - float(inner_lr) * z.grad).requires_grad_(True)
-        z_k = z.detach()
+        z_k = best_z if not torch.isfinite(z.detach()).all() else z.detach()
     z_meta = z0 + (z_k - z0.detach())
     q_loss = site_loss(engine, head, sites.row(query), adapter_id=adapter_id, init_block=block, z_slots=z_meta,
                        basis_module=basis_module, apply_dropout=False, backward=True, scale=scale)
-    if reptile_weight > 0.0:
+    if reptile_weight > 0.0 and math.isfinite(float(q_loss)):
         # the query backward (inside site_loss) freed z0's graph: the Reptile pull re-encodes the header (a small
         # encoder forward) rather than backpropagating through z0 twice (the first version raised here)
         z0_again = head.encode(init_block_values(block))[0]

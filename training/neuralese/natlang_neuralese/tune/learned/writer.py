@@ -35,6 +35,8 @@ class StateWrite:
     kind: str            # 'instruction' | 'skill'
     text: str            # the binding's current text: re-encoded in context
     extra_slots: int = 0
+    incoming_state: str | None = None  # optional incoming state id for residual blending
+    residual_alpha: float = 0.0        # 0.0: full contextual write (legacy); (0, 1]: incoming + alpha * (produced - incoming)
 
 
 @dataclass
@@ -50,6 +52,33 @@ class WriterResult:
     decision_hidden: dict = field(default_factory=dict)  # scope -> (width,)
     key_hidden: dict = field(default_factory=dict)       # scope -> (available slots, width) at each key's end
     receipt: dict = field(default_factory=dict)
+
+
+def residual_blend_block(incoming, produced, alpha):
+    """Differentiable residual state update ``incoming + alpha * (produced - incoming)`` when token IDs and layer
+    layouts align. Preserves identity as ``alpha -> 0`` instead of overwriting the entire soft state wholesale."""
+    from dataclasses import replace
+    a = float(alpha)
+    if not (0.0 < a <= 1.0):
+        return produced
+    if not torch.equal(incoming.token_ids.cpu(), produced.token_ids.cpu()) or len(incoming.layers) != len(produced.layers):
+        return produced
+    blended_layers = []
+    for inc_layer, prod_layer in zip(incoming.layers, produced.layers):
+        if inc_layer.get('kind') != prod_layer.get('kind'):
+            return produced
+        merged = {'kind': prod_layer['kind']}
+        for name, p_val in prod_layer.items():
+            if name == 'kind':
+                continue
+            i_val = inc_layer.get(name)
+            if isinstance(p_val, torch.Tensor) and isinstance(i_val, torch.Tensor) and p_val.shape == i_val.shape:
+                inc_t = i_val.detach().to(device=p_val.device, dtype=p_val.dtype)
+                merged[name] = inc_t + a * (p_val - inc_t)
+            else:
+                merged[name] = p_val
+        blended_layers.append(merged)
+    return replace(produced, layers=tuple(blended_layers), producer_kind=None)
 
 
 class Writer:
@@ -139,7 +168,12 @@ class Writer:
             body = self._text(escape_specials(write.text, engine.specials, nonce), nonce)
             produced = self._step(body + [self.extra_token] * write.extra_slots, cache, producing=True)
             cache = self._step([self.roles.produce_close], produced['cache'])['cache']
-            result.states[write.key] = self._capture_block([produced], write.text)
+            block = self._capture_block([produced], write.text)
+            if write.incoming_state and 0.0 < float(write.residual_alpha) <= 1.0:
+                inc_rec = engine.store.get_native_state(write.incoming_state)
+                if inc_rec is not None:
+                    block = residual_blend_block(inc_rec.block, block, write.residual_alpha)
+            result.states[write.key] = block
         for array in arrays:
             cache = self._array(array, cache, result, imports, state_overrides)
         result.receipt.update({'schema': WRITER_SCHEMA, 'cue': self.cue, 'imports': imports,

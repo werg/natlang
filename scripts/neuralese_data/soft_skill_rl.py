@@ -703,7 +703,7 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
         rl_mode=args.rl_mode,
         device=args.device,
         dtype=args.dtype,
-        store_scratch=args.store_scratch,
+        store_scratch=args.store_scratch or str(work / 'store_scratch'),
     )
     out_path = Path(args.out).resolve() if args.out else (work / 'soft_skill_plan.json')
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -920,7 +920,7 @@ def cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         rl_mode=args.rl_mode,
         device=args.device,
         dtype=args.dtype,
-        store_scratch=args.store_scratch,
+        store_scratch=args.store_scratch or str(work / 'store_scratch'),
     ))
     if args.dry_run:
         return {'dryRun': True, 'prepare': prep, 'plan': plan_rep}
