@@ -465,12 +465,12 @@ def test_rubric_scheduler_held_exclusion_and_cli_opt_outs(tmp_path: Path):
     seen_kinds = {k for k, _ in drawn}
     assert seen_kinds == {'repo_swe', 'program_authoring', 'delegation_steering', 'counterfactual_lift'}
 
-    # CLI defaults and opt-outs override positive values
+    # CLI defaults (clean RLVR: shaping off by default) and opt-ins/opt-outs
     args_def = trl.parse_args(['--work', str(tmp_path)])
     assert args_def.rubric_mix is None
-    assert args_def.concise_pass_bonus == pytest.approx(0.05)
-    assert args_def.idiomatic_bonus == pytest.approx(0.05)
-    assert args_def.budget_exhaustion_penalty == pytest.approx(0.10)
+    assert args_def.concise_pass_bonus == 0.0
+    assert args_def.idiomatic_bonus == 0.0
+    assert args_def.budget_exhaustion_penalty == 0.0
 
     args_optin = trl.parse_args([
         '--work', str(tmp_path),

@@ -1359,17 +1359,18 @@ def _episode_bloat_fraction(
 
     n_turns = float(_episode_turn_count(ep))
     peak_turn = float(_episode_peak_turn_tokens(ep))
-    tot_tokens = float(_episode_total_tokens(ep))
     comp_tokens = float(_episode_completion_tokens(ep))
     turn_frac = _clamp01((n_turns - eff_soft_turns) / turn_span) if n_turns > eff_soft_turns else 0.0
     if peak_turn > 0.0:
-        # When per-turn token counts are available, measure true context-window growth (peak single-turn
-        # prompt+completion tokens) rather than multiplying the static KV-cached system prompt by n_turns.
+        # Measure true single-turn context-window growth (peak single-turn prompt+completion tokens)
+        # rather than multiplying the static KV-cached Turn-0 system prompt by n_turns.
         eff_soft_peak = max(16_000.0, float(BLOATED_PASS_PEAK_TURN_TOKENS) * mult)
         peak_span = max(16_000.0, float(max(BLOATED_PASS_MAX_PEAK_TURN_TOKENS - BLOATED_PASS_PEAK_TURN_TOKENS, 24_000)) * mult)
         tok_frac = _clamp01((peak_turn - eff_soft_peak) / peak_span) if peak_turn > eff_soft_peak else 0.0
     else:
-        tok_frac = _clamp01((tot_tokens - eff_soft_tokens) / tok_span) if tot_tokens > eff_soft_tokens else 0.0
+        # When per-turn peaks are unavailable, never penalize summed static prompt tokens:
+        # fall back to completion_tokens (actual generated verbosity) only.
+        tok_frac = 0.0
     comp_frac = _clamp01((comp_tokens - eff_soft_comp) / comp_span) if comp_tokens > eff_soft_comp else 0.0
     return max(turn_frac, tok_frac, comp_frac)
 
@@ -1578,11 +1579,11 @@ def apply_tinker_reward_shaping(
     if bp_cap > 0.0 and passing:
         if failing:
             can_bloated_pass = any(bf > 0.0 for bf in bloat_frac_by_id.values())
-        elif is_all_pass_group:
+        elif is_all_pass_group and shape_all_pass:
             has_crisp = any(bf <= 0.0 for bf in bloat_frac_by_id.values())
             max_bf = max(bloat_frac_by_id.values(), default=0.0)
-            # Only fire on all-pass groups when a crisp sibling proves the task does not need bloated turns/context
-            # and the resulting contrast is material (>= 0.05 or full bp_cap if smaller).
+            # Only fire on all-pass groups when explicitly opted in via shape_all_pass=True so all-pass
+            # groups never manufacture artificial negative advantages on passing rollouts.
             can_bloated_pass = bool(has_crisp and max_bf > 0.0 and (bp_cap * max_bf) >= min(0.05, bp_cap * 0.5))
 
     # 1. Concise pass bonus (INTELLECT-4 Sec. 3.4.2 serving-cost tokens `n_out + 0.5 * n_new_in`, falling back

@@ -2732,13 +2732,39 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       reconcileBorderlineConsensus: reconcileBorderlineConsensusHelper,
     };
 
+    const verboseSystemPrompt = process.env.NATLANG_VERBOSE_SYSTEM_PROMPT === '1';
     const simBanner = simHost
       ? `## Mounted Simulated Enterprise Services (ready to call directly inside \`eval\` or via \`enterprise.<name>\`)\n${simHost.formatPlaybookSummary()}\n\n`
       : '';
-    const enrichedPlaybooks = `${simBanner}${bundle.combinedSkillText}`.trim();
-    const helperRecipeSection = procedureNames.length
-      ? `## Mounted Domain Helpers & Procedures (call directly inside \`eval\`)\n${procedureNames.slice(0, 48).map((s) => `- ${s}`).join('\n')}`
-      : '';
+    const rawPlaybooks = `${simBanner}${bundle.combinedSkillText}`.trim();
+    const compactPlaybookBudget = verboseSystemPrompt ? Infinity : 2600;
+    const enrichedPlaybooks =
+      rawPlaybooks.length > compactPlaybookBudget
+        ? `${rawPlaybooks.slice(0, compactPlaybookBudget).trimEnd()}\n... [truncated; call \`readSkill(pkg)\` for full playbook details]`
+        : rawPlaybooks;
+    const formatCompactHelperIndex = (sigs: readonly string[]): string => {
+      if (verboseSystemPrompt) {
+        return `## Mounted Domain Helpers & Procedures (call directly inside \`eval\`)\n${sigs.slice(0, 48).map((s) => `- ${s}`).join('\n')}`;
+      }
+      // Progressive-disclosure Turn-0 diet: keep Turn-0 context crisp (~1-2 KB instead of ~14 KB)
+      // while exposing every mounted symbol name and 1-line summary; full signatures remain inspectable via readSkill/eval.
+      const lines: string[] = [];
+      let used = 0;
+      const budget = 2200;
+      for (const sig of sigs.slice(0, 48)) {
+        const oneLine = sig.replace(/\s+/g, ' ').trim();
+        const clipped = oneLine.length > 110 ? `${oneLine.slice(0, 107)}...` : oneLine;
+        const entry = `- ${clipped}`;
+        if (used + entry.length + 1 > budget) {
+          lines.push(`- ... (+${sigs.length - lines.length} more mounted helpers; call \`readSkill(pkg)\` or inspect inside \`eval\`)`);
+          break;
+        }
+        lines.push(entry);
+        used += entry.length + 1;
+      }
+      return `## Mounted Domain Helpers & Procedures (call directly inside \`eval\`)\n${lines.join('\n')}`;
+    };
+    const helperRecipeSection = procedureNames.length ? formatCompactHelperIndex(procedureNames) : '';
     const retrievedExemplars = selectDiverseExemplars({
       domainRoot,
       mountedPackages: bundle.mountedNames,
@@ -2746,9 +2772,9 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
       taskFamily: task.taskFamily,
       excludeTaskId: task.id,
       excludeSourceGroup: task.sourceGroup,
-      topK: 3,
+      topK: verboseSystemPrompt ? 3 : 2,
     });
-    const exemplarSection = formatExemplarsSection(retrievedExemplars, 2200);
+    const exemplarSection = formatExemplarsSection(retrievedExemplars, verboseSystemPrompt ? 2200 : 1200);
     const executorSystemAddendum = [
       helperRecipeSection,
       enrichedPlaybooks ? `## Mounted Package Playbooks\n${enrichedPlaybooks}` : '',

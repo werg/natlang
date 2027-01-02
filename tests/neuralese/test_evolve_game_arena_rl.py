@@ -92,7 +92,7 @@ def test_load_game_arena_tasks_fail_closed_holdout_and_sanity(tmp_path: Path) ->
     with pytest.raises(FileNotFoundError):
         trl.load_game_arena_holdout_exclusions(holdout_path=tmp_path / "missing_holdout.json")
 
-    # Train loads all 200 train worlds across all 20 families and excludes holdout + sanity.
+    # Train loads all 260 train worlds across all 26 families and excludes holdout + sanity.
     tasks = trl.load_game_arena_tasks(
         [train_path, holdout_path, sanity_path],
         excluded=frozenset(),
@@ -100,11 +100,23 @@ def test_load_game_arena_tasks_fail_closed_holdout_and_sanity(tmp_path: Path) ->
         allow_sanity=False,
         seed=7,
     )
-    assert len(tasks) == 200
+    assert len(tasks) == 260
     families = {t["family"] for t in tasks}
-    assert len(families) == 20
+    assert len(families) == 26
     assert all(t["rubric_kind"] == "evolve_game_arena" for t in tasks)
     assert all(t["id"] not in holdout_excl for t in tasks)
+
+    # include_generalization=True additionally mixes multi-world generalization_train.json tasks.
+    tasks_with_gen = trl.load_game_arena_tasks(
+        [train_path, holdout_path, sanity_path],
+        excluded=frozenset(),
+        holdout_path=holdout_path,
+        allow_sanity=False,
+        include_generalization=True,
+        seed=7,
+    )
+    assert len(tasks_with_gen) > len(tasks)
+    assert all(t["id"] not in holdout_excl for t in tasks_with_gen)
 
     # Even if a holdout world is falsely relabeled split="train", fail-closed ID/group check drops it.
     holdout_rows = json.loads(holdout_path.read_text(encoding="utf-8"))
@@ -113,7 +125,7 @@ def test_load_game_arena_tasks_fail_closed_holdout_and_sanity(tmp_path: Path) ->
     forged_path.write_text(json.dumps(forged), encoding="utf-8")
     assert trl.load_game_arena_tasks([forged_path], excluded=frozenset(), holdout_path=holdout_path) == []
 
-    # Explicit allow_sanity=True loads all 20 sanity worlds (still excluding holdout).
+    # Explicit allow_sanity=True loads all 26 sanity worlds (still excluding holdout).
     sanity_tasks = trl.load_game_arena_tasks(
         [sanity_path, holdout_path],
         excluded=frozenset(),
@@ -121,7 +133,7 @@ def test_load_game_arena_tasks_fail_closed_holdout_and_sanity(tmp_path: Path) ->
         allow_sanity=True,
         seed=7,
     )
-    assert len(sanity_tasks) == 20
+    assert len(sanity_tasks) == 26
     assert all(t["original_split"] == "sanity" for t in sanity_tasks)
 
 

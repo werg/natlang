@@ -51,7 +51,7 @@ TINKER_OAI_BASE_URL = 'https://tinker.thinkingmachines.dev/services/tinker-prod/
 DEFAULT_MAX_SEQ_LEN = 61440  # Safely below the 65,536-token free-tier context cap.
 DEFAULT_TINKER_OP_TIMEOUT_S = 300.0  # Upper bound for any Tinker RPC future wait (prevents infinite HTTP/2 hangs).
 _THINK_CLOSE_MARKERS = ('</think>', '<|/think|>', '</thought>')
-RL_THINK_WEIGHT_DEFAULT = 0.20
+RL_THINK_WEIGHT_DEFAULT = 1.0
 
 _DATUM_KL_SCALES: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
 _DATUM_KL_SCALES_BY_ID: dict[int, tuple[Any, float]] = {}
@@ -737,7 +737,7 @@ def build_grpo_datums(
     merge_prefix_chains: bool = True,
     prompt_mean_loss: bool = False,
     episode_mean_loss: bool | None = None,
-    episode_mean_max_scale: float = 8.0,
+    episode_mean_max_scale: float = 2.0,
     tinker_mod: Any | None = None,
 ) -> tuple[list[Any], dict[str, int | float]]:
     """Group rollouts by ``(task_id, group_id)``, compute group-normalized advantages, and emit Tinker RL ``Datum``s.

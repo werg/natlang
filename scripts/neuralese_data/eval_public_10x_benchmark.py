@@ -333,6 +333,8 @@ def build_evolve_eval_command(
         str(tasks_path),
         "--no-architect",
         "--no-reference-executor",
+        "--causal-note-probe-rate",
+        "0",
         "--executor-temperature",
         str(executor_temperature),
         "--call-store",

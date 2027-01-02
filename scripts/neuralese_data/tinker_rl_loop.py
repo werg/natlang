@@ -63,6 +63,7 @@ from natlang_neuralese.distill.tinker_topk import (  # noqa: E402
     pack_raw_teacher_topk,
 )
 from natlang_neuralese.rl import curriculum as rl_curriculum  # noqa: E402
+from natlang_neuralese.rl.frontier_sampler import DomainBalancedFrontierSampler  # noqa: E402
 from natlang_neuralese.rl import hindsight as rl_hindsight  # noqa: E402
 from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
     COLLECTION_STEERING_OPEN,
@@ -3133,11 +3134,17 @@ const FAMILY_PACKAGES = {
   'orbital-megastructure': ['spatial-grand-strategy', 'swarm-delegation'],
   'nomad-steppe': ['spatial-grand-strategy', 'swarm-delegation'],
   'bio-lab-crisis': ['asymmetric-coalition-politics', 'swarm-delegation'],
-  'causal-alchemy-lab': ['market-and-colony-economy', 'swarm-delegation'],
-  'forensic-syndicate': ['stealth-and-info-warfare', 'swarm-delegation'],
-  'oracle-exchange': ['market-and-colony-economy', 'swarm-delegation'],
-  'byzantine-mesh': ['stealth-and-info-warfare', 'swarm-delegation'],
-  'treaty-tribunal': ['asymmetric-coalition-politics', 'swarm-delegation'],
+  'causal-alchemy-lab': ['scientific-causal-discovery', 'swarm-delegation'],
+  'forensic-syndicate': ['formal-deduction-and-consensus', 'swarm-delegation'],
+  'oracle-exchange': ['mechanism-design-and-negotiation', 'swarm-delegation'],
+  'byzantine-mesh': ['formal-deduction-and-consensus', 'swarm-delegation'],
+  'treaty-tribunal': ['mechanism-design-and-negotiation', 'swarm-delegation'],
+  'tactical-board-gauntlet': ['algorithmic-search-and-optimization', 'swarm-delegation'],
+  'foundry-scheduler': ['algorithmic-search-and-optimization', 'swarm-delegation'],
+  'bug-bounty-duel': ['formal-deduction-and-consensus', 'swarm-delegation'],
+  'drone-swarm-control': ['algorithmic-search-and-optimization', 'swarm-delegation'],
+  'spectrum-auction-house': ['mechanism-design-and-negotiation', 'swarm-delegation'],
+  'kepler-observatory': ['scientific-causal-discovery', 'swarm-delegation'],
 };
 const specs = [];
 for (const entry of batch) {
@@ -3403,6 +3410,7 @@ def load_game_arena_tasks(
     compose_engines: bool = False,
     composed_per_epoch: int = 0,
     compose_out_dir: str | os.PathLike[str] | None = None,
+    include_generalization: bool = False,
     epoch: int = 0,
     worker_mode: str = 'sim',
     node_bin: str | None = None,
@@ -3508,8 +3516,137 @@ def load_game_arena_tasks(
                 seen_ids.add(crow['id'])
                 rows.append(crow)
 
+    # Optionally mix multi-world generalization_train.json (~25% share) when training on train.json
+    # so RL doctrines must generalize across distinct worlds instead of overfitting single-world constants.
+    dom_path = Path(domain)
+    if not dom_path.is_absolute():
+        dom_path = (REPO / dom_path).resolve()
+    gen_train_path = dom_path / 'tasks' / 'generalization_train.json'
+    if bool(include_generalization) and not bool(allow_sanity) and gen_train_path.is_file() and rows:
+        loaded_paths_resolved = {
+            (Path(p) if Path(p).is_absolute() else (REPO / p)).resolve()
+            for p in (paths or ())
+        }
+        if gen_train_path.resolve() not in loaded_paths_resolved:
+            gen_added = 0
+            gen_cap = max(4, len(rows) // 3)
+            for src_path, raw in _iter_evolve_task_records([gen_train_path]):
+                if gen_added >= gen_cap:
+                    break
+                split_val = str(raw.get('split') or 'train').strip().lower()
+                if split_val != 'train':
+                    continue
+                meta = dict(raw.get('metadata')) if isinstance(raw.get('metadata'), Mapping) else {}
+                wids = meta.get('worldIds') if isinstance(meta.get('worldIds'), list) else []
+                wid = str(meta.get('worldId') or raw.get('worldId') or (wids[0] if wids else '')).strip()
+                if wid and not meta.get('worldId'):
+                    meta['worldId'] = wid
+                tid = str(raw.get('id') or '').strip()
+                src_group = str(raw.get('sourceGroup') or raw.get('source_group') or tid).strip()
+                task_family = str(raw.get('taskFamily') or meta.get('family') or 'game-arenas').strip()
+                if held_fams and task_family in held_fams:
+                    continue
+                check_tokens = {tok for tok in (tid, src_group, wid, f'game-arena:{wid}' if wid else '') if tok}
+                if not tid or tid in seen_ids or (check_tokens & eff_excluded) or _evolve_row_is_held(raw, eff_excluded):
+                    continue
+                seen_ids.add(tid)
+                spec = {
+                    k: v
+                    for k, v in raw.items()
+                    if k not in ('rubric_kind', 'rubric_family', 'evolve_spec', 'source_groups')
+                }
+                spec['id'] = tid
+                spec['domain'] = 'game-arenas'
+                spec['taskFamily'] = task_family
+                spec['sourceGroup'] = src_group
+                spec['split'] = 'train'
+                spec['sandbox'] = 'git'
+                spec['metadata'] = meta
+                src_dir = _resolve_evolve_path_field(spec.get('sourceDir'), src_path.parent)
+                if src_dir is not None:
+                    spec['sourceDir'] = src_dir
+                rows.append({
+                    **spec,
+                    'id': tid,
+                    'rubric_kind': 'evolve_game_arena',
+                    'family': task_family,
+                    'source_groups': sorted({src_group, tid, *(x for x in (wid,) if x)}),
+                    'evolve_spec': spec,
+                    'original_split': 'train',
+                    'collection': 'experimental/game-selfplay-arenas',
+                })
+                gen_added += 1
+
     random.Random(int(seed)).shuffle(rows)
     return rows
+
+
+def _game_arena_hof_family_dir(exp_dir: Path, family: str) -> Path:
+    safe_fam = re.sub(r'[^a-zA-Z0-9._-]+', '_', str(family or 'general')).strip('_') or 'general'
+    return Path(exp_dir) / 'hall_of_fame' / safe_fam
+
+
+def _record_game_arena_hof_champion(
+    exp_dir: Path,
+    family: str,
+    capture_dir: Path,
+    *,
+    reward: float,
+    world_id: str,
+    max_champions: int = 8,
+) -> Path | None:
+    """Persist a verified passing game-arena champion into the family Hall-of-Fame pool for --opponent-pool."""
+    doc_path = Path(capture_dir) / 'doctrine.ts'
+    if not doc_path.is_file():
+        return None
+    wd_path = Path(capture_dir) / 'worker_directives.json'
+    h = hashlib.sha256()
+    h.update(doc_path.read_bytes())
+    if wd_path.is_file():
+        h.update(b'\n---\n')
+        h.update(wd_path.read_bytes())
+    digest = h.hexdigest()[:12]
+    hof_dir = _game_arena_hof_family_dir(exp_dir, family)
+    hof_dir.mkdir(parents=True, exist_ok=True)
+    champ_dir = hof_dir / f'champ-{digest}'
+    champ_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(doc_path, champ_dir / 'doctrine.ts')
+    if wd_path.is_file():
+        shutil.copy2(wd_path, champ_dir / 'worker_directives.json')
+    meta_path = champ_dir / 'champion.json'
+    prev_reward = -1.0
+    if meta_path.is_file():
+        try:
+            prev_reward = float(json.loads(meta_path.read_text(encoding='utf-8')).get('reward', -1.0))
+        except Exception:
+            prev_reward = -1.0
+    write_json_durable(
+        meta_path,
+        {
+            'id': f'champ-{digest}',
+            'family': str(family),
+            'world_id': str(world_id),
+            'reward': round(max(float(reward), prev_reward), 6),
+            'updated_at': datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    # Prune to top-K highest-reward champions so opponent pool stays crisp and fast.
+    champs: list[tuple[float, Path]] = []
+    for child in sorted(hof_dir.iterdir()):
+        if not child.is_dir() or not (child / 'doctrine.ts').is_file():
+            continue
+        r_val = 0.0
+        mp = child / 'champion.json'
+        if mp.is_file():
+            try:
+                r_val = float(json.loads(mp.read_text(encoding='utf-8')).get('reward', 0.0))
+            except Exception:
+                r_val = 0.0
+        champs.append((r_val, child))
+    champs.sort(key=lambda pair: (-pair[0], pair[1].name))
+    for _r, stale in champs[max(1, int(max_champions)):]:
+        shutil.rmtree(stale, ignore_errors=True)
+    return champ_dir
 
 
 def _rewrite_game_arena_verifier_cmd(
@@ -3518,9 +3655,10 @@ def _rewrite_game_arena_verifier_cmd(
     worker_mode: str = 'sim',
     report_file: Path | None = None,
     capture_dir: Path | None = None,
+    opponent_pool_dir: Path | None = None,
     node_bin: str | None = None,
 ) -> list[str] | Any:
-    """Inject ``--worker``, ``--report-file``, and ``--capture-dir`` into a game-arena ``verifierCommand``."""
+    """Inject ``--worker``, ``--report-file``, ``--capture-dir``, and optional ``--opponent-pool`` into ``verifierCommand``."""
     if isinstance(raw_cmd, str):
         import shlex
 
@@ -3547,6 +3685,14 @@ def _rewrite_game_arena_verifier_cmd(
         _set_flag('--report-file', str(report_file))
     if capture_dir is not None:
         _set_flag('--capture-dir', str(capture_dir))
+    if opponent_pool_dir is not None and Path(opponent_pool_dir).is_dir():
+        has_champs = any(
+            (c / 'doctrine.ts').is_file()
+            for c in Path(opponent_pool_dir).iterdir()
+            if c.is_dir()
+        )
+        if has_champs:
+            _set_flag('--opponent-pool', str(opponent_pool_dir))
     return tokens
 
 
@@ -3581,6 +3727,7 @@ def _run_game_arena_peer_elo_tournament(
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ENGINE_BY_ID, findWorld } from './applications/selfplay-arenas/core/registry.mjs';
+import { composeEngine } from './applications/selfplay-arenas/core/mechanic-composer.mjs';
 import { loadFactionWorkspace, runMatch } from './applications/selfplay-arenas/core/harness.mjs';
 
 const cfg = JSON.parse(process.argv[1]);
@@ -3588,7 +3735,10 @@ let found = null;
 if (cfg.worldFile) {
   const payload = JSON.parse(readFileSync(resolve(cfg.worldFile), 'utf8'));
   const fam = payload.family || payload.world?.family;
-  const engine = ENGINE_BY_ID.get(fam);
+  let engine = ENGINE_BY_ID.get(fam);
+  if (!engine && payload.recipe) {
+    engine = composeEngine(payload.recipe, { seed: Number(payload.composeSeed || payload.world?.seed || 11) });
+  }
   const world = payload.world || payload;
   if (engine && world) found = { engine, world };
 } else {
@@ -3600,7 +3750,13 @@ if (!found) {
 }
 const { engine, world } = found;
 const factions = world.factions;
-const weakBase = engine.baselineCodebase(world, factions[0].id, 'weak_baseline');
+const targetFaction = factions.find((f) => f.id === cfg.factionId) || factions[0];
+const targetRole = targetFaction?.side || targetFaction?.role || null;
+const compatibleSlots = factions
+  .map((f, idx) => ({ f, idx }))
+  .filter(({ f }) => !targetRole || (f.side || f.role || null) === targetRole);
+const seatSlots = compatibleSlots.length > 0 ? compatibleSlots.map((x) => x.idx) : factions.map((_, i) => i);
+const weakBase = engine.baselineCodebase(world, targetFaction.id, 'weak_baseline');
 const loaded = cfg.candidates.map((c) => ({
   id: c.id,
   codebase: loadFactionWorkspace(c.dir, weakBase),
@@ -3608,34 +3764,69 @@ const loaded = cfg.candidates.map((c) => ({
 
 const matchStandings = [];
 for (const seed of cfg.seeds) {
-  // Seat valid evolved candidates head-to-head across faction slots, filling remaining seats with frozen anchors.
+  // Seat valid evolved candidates only in role-compatible slots (so asymmetric Blue SOC / Overlord
+  // doctrines never get slotted into Red APT / Hero Guild seats), filling remaining slots with frozen anchors.
   const nSlots = factions.length;
+  const nCompat = seatSlots.length;
   const nCands = loaded.length;
-  const rotCount = Math.max(1, Math.min(nCands, nSlots));
-  for (let offset = 0; offset < rotCount; offset++) {
-    const codebases = {};
-    const slotToCompetitor = {};
-    for (let s = 0; s < nSlots; s++) {
-      const f = factions[s];
-      if (s < nCands) {
-        const cand = loaded[(s + offset) % nCands];
-        codebases[f.id] = cand.codebase;
-        slotToCompetitor[f.id] = cand.id;
-      } else {
-        const anchorStyle = f.style || 'balanced';
-        codebases[f.id] = engine.baselineCodebase(world, f.id, anchorStyle);
-        slotToCompetitor[f.id] = `anchor:${cfg.family}:${anchorStyle}`;
+  if (nCompat === 1) {
+    // Strictly asymmetric single-seat role (e.g. Overlord vs Hero Guilds): evaluate each candidate
+    // symmetrically in that exact seat against identical frozen anchors on the same seed.
+    const seatIdx = seatSlots[0];
+    for (const cand of loaded) {
+      const codebases = {};
+      const slotToCompetitor = {};
+      for (let s = 0; s < nSlots; s++) {
+        const f = factions[s];
+        if (s === seatIdx) {
+          codebases[f.id] = cand.codebase;
+          slotToCompetitor[f.id] = cand.id;
+        } else {
+          const anchorStyle = f.style || 'balanced';
+          codebases[f.id] = engine.baselineCodebase(world, f.id, anchorStyle);
+          slotToCompetitor[f.id] = `anchor:${cfg.family}:${anchorStyle}`;
+        }
       }
+      const res = await runMatch(engine, world, { codebases, seed: Number(seed), workerMode: cfg.workerMode });
+      matchStandings.push(
+        res.standings.map((row) => ({
+          competitor_id: slotToCompetitor[row.factionId] || row.factionId,
+          score: Number(row.score || 0),
+          rank: Number(row.rank || nSlots),
+        })),
+      );
     }
-    // Use the exact same seed across all seat rotations so map/event randomness cancels symmetrically.
-    const res = await runMatch(engine, world, { codebases, seed: Number(seed), workerMode: cfg.workerMode });
-    matchStandings.push(
-      res.standings.map((row) => ({
-        competitor_id: slotToCompetitor[row.factionId] || row.factionId,
-        score: Number(row.score || 0),
-        rank: Number(row.rank || nSlots),
-      })),
-    );
+  } else {
+    const rotCount = Math.max(1, Math.min(nCands, nCompat));
+    for (let offset = 0; offset < rotCount; offset++) {
+      const codebases = {};
+      const slotToCompetitor = {};
+      const assigned = new Map();
+      for (let k = 0; k < Math.min(nCands, nCompat); k++) {
+        assigned.set(seatSlots[k], loaded[(k + offset) % nCands]);
+      }
+      for (let s = 0; s < nSlots; s++) {
+        const f = factions[s];
+        const cand = assigned.get(s);
+        if (cand) {
+          codebases[f.id] = cand.codebase;
+          slotToCompetitor[f.id] = cand.id;
+        } else {
+          const anchorStyle = f.style || 'balanced';
+          codebases[f.id] = engine.baselineCodebase(world, f.id, anchorStyle);
+          slotToCompetitor[f.id] = `anchor:${cfg.family}:${anchorStyle}`;
+        }
+      }
+      // Use the exact same seed across all seat rotations so map/event randomness cancels symmetrically.
+      const res = await runMatch(engine, world, { codebases, seed: Number(seed), workerMode: cfg.workerMode });
+      matchStandings.push(
+        res.standings.map((row) => ({
+          competitor_id: slotToCompetitor[row.factionId] || row.factionId,
+          score: Number(row.score || 0),
+          rank: Number(row.rank || nSlots),
+        })),
+      );
+    }
   }
 }
 process.stdout.write(JSON.stringify({ matches: matchStandings }));
@@ -4917,6 +5108,8 @@ class RubricBatchScheduler:
         curriculum_round_size: int = 4,
         weakness_replay: bool = True,
         weakness_replay_share: float = DEFAULT_WEAKNESS_REPLAY_SHARE,
+        domain_balanced_frontier: bool = True,
+        domain_weights: Mapping[str, float] | None = None,
         retire_saturated_after: int = rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER,
         adaptive_bucket_weights: bool = True,
         bucket_outcome_window: int = 8,
@@ -4956,6 +5149,9 @@ class RubricBatchScheduler:
         self.weakness_tracker = WeaknessReplayTracker(excluded=self.excluded)
         self.weakness_replay_draws: int = 0
         self.curriculum_breadth_draws: int = 0
+        # Unified domain-balanced Bernoulli-frontier sampler for evolve_swe & evolve_game_arena.
+        self.domain_balanced_frontier: bool = bool(domain_balanced_frontier)
+        self.frontier_sampler = DomainBalancedFrontierSampler(domain_weights=domain_weights)
 
         # Saturated-task auto-retirement (default: retire after 2 consecutive 100% all-pass draws; 0 disables).
         self.retire_saturated_after: int = max(0, int(retire_saturated_after))
@@ -5157,6 +5353,8 @@ class RubricBatchScheduler:
             self._curriculum_queues[bkind] = []
 
         weak_recorded = self.weakness_tracker.record_episodes(episodes, excluded=self.excluded, step=step)
+        if self.domain_balanced_frontier:
+            self.frontier_sampler.record_episodes(episodes)
         return {
             'updated_tasks': len(by_bucket_task),
             'touched_buckets': sorted(touched_buckets),
@@ -5310,6 +5508,27 @@ class RubricBatchScheduler:
             return None
         cap = self.bucket_max_epochs.get(kind)
         visits = self.task_visits.setdefault(kind, {})
+
+        # Unified domain-balanced Bernoulli-frontier selector for evolve_swe & evolve_game_arena:
+        # enforces domain balance (preventing single-domain hijacking) and weights parent families by 4p(1-p).
+        if self.domain_balanced_frontier and kind in ('evolve_swe', 'evolve_game_arena'):
+            retired_set = (
+                frozenset(self.retired_saturated_tasks)
+                if self.retire_saturated_after > 0
+                else frozenset()
+            )
+            picked_pair = self.frontier_sampler.select_candidate(
+                pool,
+                excluded=self.excluded,
+                retired=retired_set,
+                visits=visits,
+                cap=cap,
+                rng=self.rng,
+            )
+            if picked_pair is not None:
+                _p_idx, p_row = picked_pair
+                if self._consume_task_visit(kind, p_row):
+                    return dict(p_row) if not isinstance(p_row, dict) else p_row
 
         # Targeted weakness replay (Item 4): prioritize frontier-band sibling tasks (peaking at 25-75% fail rate).
         if (
@@ -5482,6 +5701,8 @@ class RubricBatchScheduler:
             'practice_since_breadth': {k: int(v) for k, v in self._practice_since_breadth.items() if v},
             'weakness_replay': bool(self.weakness_replay),
             'weakness_state': self.weakness_tracker.state_dict(),
+            'domain_balanced_frontier': bool(self.domain_balanced_frontier),
+            'frontier_sampler_state': self.frontier_sampler.state_dict(),
             'retire_saturated_after': int(self.retire_saturated_after),
             'consecutive_all_pass': {
                 str(tid): int(cnt) for tid, cnt in sorted(self.consecutive_all_pass.items()) if int(cnt) > 0
@@ -5558,6 +5779,9 @@ class RubricBatchScheduler:
         saved_weak = state.get('weakness_state')
         if isinstance(saved_weak, Mapping):
             self.weakness_tracker.load_state_dict(saved_weak)
+        saved_fs = state.get('frontier_sampler_state')
+        if isinstance(saved_fs, Mapping):
+            self.frontier_sampler.load_state_dict(saved_fs)
         if hindsight_bank is not None:
             saved_hb = state.get('hindsight_bank')
             if isinstance(saved_hb, Mapping):
@@ -7273,11 +7497,25 @@ def run_evolve_swe_group(
         game_capture_dir = attempt_dir / 'captured_workspace' if is_game_arena else None
         if is_game_arena and attempt_specs:
             orig_vcmd = attempt_specs[0].get('verifierCommand')
+            meta_for_hof = attempt_specs[0].get('metadata') if isinstance(attempt_specs[0].get('metadata'), Mapping) else {}
+            fam_for_hof = str(meta_for_hof.get('family') or attempt_specs[0].get('taskFamily') or 'game-arenas')
+            exp_root_for_hof: Path | None = None
+            if game_arena_experimental_dir is not None:
+                exp_root_for_hof = Path(game_arena_experimental_dir)
+            else:
+                try:
+                    import tinker_game_selfplay as tgs
+
+                    exp_root_for_hof = tgs.default_experimental_root()
+                except Exception:
+                    exp_root_for_hof = work_dir / 'experimental' / 'game-selfplay-arenas'
+            hof_pool_dir = _game_arena_hof_family_dir(exp_root_for_hof, fam_for_hof) if exp_root_for_hof is not None else None
             rewritten_vcmd = _rewrite_game_arena_verifier_cmd(
                 orig_vcmd,
                 worker_mode=game_arena_worker,
                 report_file=game_report_path,
                 capture_dir=game_capture_dir,
+                opponent_pool_dir=hof_pool_dir,
                 node_bin=str(node_bin),
             )
             attempt_specs[0]['verifierCommand'] = rewritten_vcmd
@@ -7396,6 +7634,7 @@ def run_evolve_swe_group(
             '--tasks', str(task_json_path),
             '--rl-capture',
             '--no-reference-executor',
+            '--causal-note-probe-rate', '0',
             '--consolidate-every', '0',
             '--sandbox', eff_sandbox,
             '--image', str(task_spec.get('dockerImage') or evolve_image),
@@ -7426,7 +7665,10 @@ def run_evolve_swe_group(
         stdout_text = ''
         stderr_text = ''
         returncode: int | None = None
-        if episode_semaphore is not None:
+        # Never let background privileged-hindsight retries acquire the primary RL episode_semaphore
+        # and steal scarce live rollout concurrency slots.
+        use_main_sem = episode_semaphore is not None and not force_privileged_hindsight
+        if use_main_sem:
             episode_semaphore.acquire()
         try:
             proc = subprocess_run_fn(
@@ -7445,7 +7687,7 @@ def run_evolve_swe_group(
             stdout_text = (exc.stdout.decode('utf-8', errors='replace') if isinstance(exc.stdout, bytes) else str(exc.stdout or ''))
             stderr_text = (exc.stderr.decode('utf-8', errors='replace') if isinstance(exc.stderr, bytes) else str(exc.stderr or ''))
         finally:
-            if episode_semaphore is not None:
+            if use_main_sem and episode_semaphore is not None:
                 episode_semaphore.release()
             proxy_turns, worker_turns = proxy.pop_episode_captures(ep_key)
 
@@ -7587,6 +7829,21 @@ def run_evolve_swe_group(
                 worker_mode=game_arena_worker,
                 node_bin=str(node_bin),
             )
+            # Persist verified passing doctrines into the family Hall-of-Fame pool for Fictitious Self-Play.
+            for s_idx in range(n_samples):
+                rep_hof = game_reports_by_idx.get(s_idx) or {}
+                cap_raw = results_by_idx[s_idx].get('game_capture_dir')
+                if bool(rep_hof.get('ok')) and cap_raw and Path(cap_raw).is_dir():
+                    try:
+                        _record_game_arena_hof_champion(
+                            game_exp_dir,
+                            fam_sp,
+                            Path(cap_raw),
+                            reward=float(rep_hof.get('reward') or 0.0),
+                            world_id=wid_sp,
+                        )
+                    except Exception:
+                        pass
 
     grpo_turns: list[dict[str, Any]] = []
     episodes_out: list[dict[str, Any]] = []
@@ -8583,6 +8840,14 @@ def build_opsd_twin_ce_datums(
         if is_repair:
             stats['repair_turns_used'] += 1
 
+    # Normalize CE weights by total action tokens across the batch so auxiliary CE loss cannot
+    # overwhelm RL policy-gradient steps when opted into (--train-opsd-twins).
+    total_ce_action_tokens = sum(sum(1 for w in sp['weights'] if w > 0.0) for sp in ce_specs)
+    if total_ce_action_tokens > 0:
+        norm_div = max(1.0, float(total_ce_action_tokens) / 32.0)
+        for sp in ce_specs:
+            sp['weights'] = [float(w) / norm_div if w > 0.0 else 0.0 for w in sp['weights']]
+
     _, ce_datums = tsd.specs_to_tinker_datums([], ce_specs, tinker_mod)
     stats['datums_built'] = len(ce_datums)
     return ce_datums, stats
@@ -9278,11 +9543,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    choices=('importance_sampling', 'gspo', 'ppo', 'cispo', 'stable_reinforce'))
     p.add_argument('--rl-think-weight', type=float, default=RL_THINK_WEIGHT_DEFAULT,
                    help='Per-token PG multiplier on thinking tokens with per-episode renormalization '
-                        '(default 0.20, 1.0 opts out; validated in [0.0, 1.0])')
+                        '(default 1.0 standard RLVR; validated in [0.0, 1.0])')
     p.add_argument('--lora-rank', type=int, default=64)
-    p.add_argument('--lr', type=float, default=1e-5)
-    p.add_argument('--lr-schedule', default='constant', choices=('constant', 'cosine', 'linear'),
-                   help='Learning-rate cooldown schedule across --max-steps (default constant; cosine/linear decay to --lr * --lr-min-ratio)')
+    p.add_argument('--lr', type=float, default=5e-6)
+    p.add_argument('--lr-schedule', default='cosine', choices=('constant', 'cosine', 'linear'),
+                   help='Learning-rate cooldown schedule across --max-steps (default cosine; decay to --lr * --lr-min-ratio)')
     p.add_argument('--lr-min-ratio', type=float, default=0.25,
                    help='Minimum LR floor as a fraction of --lr for cosine/linear --lr-schedule (default 0.25)')
     p.add_argument('--weight-decay', type=float, default=DEFAULT_WEIGHT_DECAY,
@@ -9293,9 +9558,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--kl-ref-sampler', default=None,
                    help='Optional explicit Tinker sampler path for KL reference policy (defaults to initial starting checkpoint when --kl-coef > 0)')
     p.add_argument('--grad-clip-norm', type=float, default=1.0)
-    p.add_argument('--group-size', type=int, default=4, help='Episodes sampled per task per step (default 4)')
-    p.add_argument('--tasks-per-step', type=int, default=4, help='Tasks rolled out per GRPO step (default 4)')
-    p.add_argument('--max-workers', type=int, default=8, help='Concurrent local Natlang episode workers')
+    p.add_argument('--group-size', type=int, default=8, help='Episodes sampled per task per step (default 8)')
+    p.add_argument('--tasks-per-step', type=int, default=6, help='Tasks rolled out per GRPO step (default 6)')
+    p.add_argument('--max-workers', type=int, default=16, help='Concurrent local Natlang episode workers')
     p.add_argument('--max-concurrent-episodes', type=int, default=None,
                    help='Global cap on simultaneously executing episode subprocesses across overlapping task groups '
                         '(default: --max-workers)')
@@ -9306,6 +9571,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         '--start-step (prevents preemption restarts from rewinding training; --no-auto-resume opts out)')
     p.add_argument('--scheduler-state', default=None,
                    help='Optional path to scheduler-state.json (defaults to <work>/scheduler-state.json on resume)')
+    p.add_argument('--seed-scheduler-state', default=None,
+                   help='Optional prior-wave scheduler-state.json whose retired tasks & family stats seed a fresh wave at --start-step 0')
     p.add_argument('--no-advance-scheduler', action='store_true', default=False,
                    help='Opt-out: when resuming with --start-step > 0 without scheduler-state.json, do not fast-forward cursors')
     p.add_argument('--save-state-every', type=int, default=5)
@@ -9335,27 +9602,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                         'is enabled (default 16, strictly clamped <= 20)')
     p.add_argument('--seed', type=int, default=101)
 
-    # Reward shaping (default-on with explicit opt-out switches)
+    # Reward shaping (clean RLVR default: pure exact-verifier reward with explicit opt-in switches)
     p.add_argument('--reward-mode', default='bounded-graded', choices=('bounded-graded', 'binary'))
     p.add_argument('--max-partial-credit', type=float, default=0.4)
-    p.add_argument('--concise-pass-bonus', type=float, default=0.05,
-                   help='Pass-only tie-breaker bonus for fewer calls & completion tokens (default 0.05; 0.0 or --no-concise-pass-bonus opts out)')
+    p.add_argument('--concise-pass-bonus', type=float, default=0.0,
+                   help='Optional pass-only tie-breaker bonus for fewer calls & completion tokens (default 0.0 clean RLVR)')
     p.add_argument('--no-concise-pass-bonus', action='store_true', default=False,
                    help='Explicit opt-out switch forcing concise-pass-bonus to 0.0')
     p.add_argument('--concise-all-pass', action='store_true', default=False,
                    help='Opt-in to apply concise pass bonus on all-pass groups (default: mixed pass+fail groups only)')
-    p.add_argument('--idiomatic-bonus', type=float, default=0.05,
-                   help='Pass-only capped bonus for idiomatic Natlang / Neuralese / sub-call usage (default 0.05; 0.0 or --no-idiomatic-bonus opts out)')
+    p.add_argument('--idiomatic-bonus', type=float, default=0.0,
+                   help='Optional pass-only capped bonus for idiomatic Natlang / Neuralese / sub-call usage (default 0.0 clean RLVR)')
     p.add_argument('--no-idiomatic-bonus', action='store_true', default=False,
                    help='Explicit opt-out switch forcing idiomatic-bonus to 0.0')
-    p.add_argument('--budget-exhaustion-penalty', type=float, default=0.10,
-                   help='Penalty subtracted from failing budget_exhaustion/repetition episodes in groups with >=1 '
-                        'non-exhausted episode (default 0.10; 0.0 opts out)')
+    p.add_argument('--budget-exhaustion-penalty', type=float, default=0.0,
+                   help='Optional penalty subtracted from failing budget_exhaustion/repetition episodes (default 0.0 clean RLVR)')
     p.add_argument('--no-budget-exhaustion-penalty', action='store_true', default=False,
                    help='Explicit opt-out switch forcing budget-exhaustion-penalty to 0.0')
-    p.add_argument('--bloated-pass-penalty', type=float, default=DEFAULT_BLOATED_PASS_PENALTY,
-                   help=f'Context-rot discount on rambling passing rollouts (>16 turns or >250k tokens; floor 0.85 '
-                        f'so pass strictly dominates fail; default {DEFAULT_BLOATED_PASS_PENALTY}; 0.0 opts out)')
+    p.add_argument('--bloated-pass-penalty', type=float, default=0.0,
+                   help='Optional context-rot discount on rambling passing rollouts (default 0.0 clean RLVR; opt-in e.g. 0.12)')
     p.add_argument('--no-bloated-pass-penalty', action='store_true', default=False,
                    help='Explicit opt-out switch forcing bloated-pass-penalty to 0.0')
 
@@ -9397,6 +9662,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                    help='Procedurally synthesize fresh anti-cheese-audited 5-axis composed game engines from the 1,024-recipe factory (64 recipes strictly held out)')
     p.add_argument('--game-arena-composed-per-epoch', type=int, default=4,
                    help='Number of novel composed engines synthesized when --game-arena-compose-engines is enabled (default 4)')
+    p.add_argument('--game-arena-include-generalization', action=argparse.BooleanOptionalAction, default=True,
+                   help='Mix multi-world generalization_train.json tasks alongside train.json in live game-arena RL '
+                        '(default: on; --no-game-arena-include-generalization opts out)')
     p.add_argument('--game-arena-allow-sanity', action='store_true', default=False,
                    help='Explicit opt-in ONLY for sanity.json smoke tests (never use for production training)')
     p.add_argument('--game-arena-experimental-dir', default=None,
@@ -9495,13 +9763,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--no-score-decisions', action='store_true', default=False,
                    help='Opt-out of Tinker compute_logprobs continuation scoring on /v1/natlang/score (enabled by default)')
 
-    # Integrated RL superpowers (DEFAULT-ON with explicit --no-* opt-outs)
+    # Integrated RL options (clean RLVR defaults: pure on-policy Dr. GRPO + domain-balanced frontier)
+    p.add_argument('--domain-balanced-frontier', action=argparse.BooleanOptionalAction, default=True,
+                   help='Use unified domain-balanced Bernoulli-variance frontier sampler for evolve_swe and '
+                        'evolve_game_arena (default: on; --no-domain-balanced-frontier opts out)')
+    p.add_argument('--domain-weights', default=None,
+                   help='Optional per-domain target weights for the domain-balanced frontier sampler '
+                        '(e.g. "software-engineering=3,data-analytics=1,legal-evidence=1,knowledge-operations=1" '
+                        'or JSON object; default equal weights across active domains)')
     p.add_argument('--curriculum-v2', action=argparse.BooleanOptionalAction, default=True,
                    help='Use Curriculum v2 family-frontier & rotating-breadth task selection across active buckets '
                         '(default: on; --no-curriculum-v2 opts out)')
-    p.add_argument('--train-opsd-twins', action=argparse.BooleanOptionalAction, default=True,
-                   help='Fold verified passing OPSD retry turns (answers_withheld=True, verified=True) into each step '
-                        'as masked action-NLL Tinker CE datums (default: on; --no-train-opsd-twins opts out)')
+    p.add_argument('--train-opsd-twins', action=argparse.BooleanOptionalAction, default=False,
+                   help='Opt-in: fold verified passing OPSD retry turns into each RL step as normalized CE datums '
+                        '(default: off to avoid unregularized CE spikes colliding with on-policy RL)')
     p.add_argument('--opsd-max-datums-per-step', type=int, default=DEFAULT_OPSD_MAX_DATUMS_PER_STEP,
                    help=f'Max live OPSD masked action-NLL CE datums folded per RL step '
                         f'(default {DEFAULT_OPSD_MAX_DATUMS_PER_STEP}; 0 disables)')
@@ -9514,14 +9789,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--adaptive-bucket-weights', action=argparse.BooleanOptionalAction, default=True,
                    help='Dynamically throttle rubric buckets whose recent groups are >=75%% all-pass saturated or '
                         '<=12.5%% any-pass dead ends (default: on; --no-adaptive-bucket-weights opts out)')
-    p.add_argument('--hindsight-hints', action=argparse.BooleanOptionalAction, default=True,
-                   help='Extract concise answer-withheld procedural hints from recently solved same-family tasks '
-                        'and inject them as privileged guidance on teacher/architect retries, stripped on student '
-                        'scoring (default: on; --no-hindsight-hints opts out)')
-    p.add_argument('--hindsight-opsd-retry', action=argparse.BooleanOptionalAction, default=True,
-                   help='On 0-pass frontier groups with available HindsightHintBank hints, run one privileged-hindsight '
-                        'OPSD retry pass whose verified clean turns feed OPSD CE datums without entering GRPO '
-                        '(default: on; --no-hindsight-opsd-retry opts out)')
+    p.add_argument('--hindsight-hints', action=argparse.BooleanOptionalAction, default=False,
+                   help='Opt-in: extract procedural hints from solved tasks for privileged retries (default: off)')
+    p.add_argument('--hindsight-opsd-retry', action=argparse.BooleanOptionalAction, default=False,
+                   help='Opt-in: run privileged-hindsight OPSD retry passes on 0-pass groups (default: off)')
     p.add_argument('--async-hindsight-opsd-retry', action=argparse.BooleanOptionalAction, default=True,
                    help='Run privileged-hindsight OPSD retries asynchronously in a background thread pool feeding the '
                         'next step evolve-opsd-twins.jsonl so 0s is added to step wall time (default: on; '
@@ -9535,10 +9806,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--prompt-mean-loss', action=argparse.BooleanOptionalAction, default=True,
                    help='INTELLECT-4 / Dr. GRPO prompt-mean 1/T_g weighting normalized to batch mean 1.0 and '
                         'centered r_i - mean(r_g) without std-dev division (default: on; --no-prompt-mean-loss opts out)')
-    p.add_argument('--episode-mean-loss', action=argparse.BooleanOptionalAction, default=True,
-                   help='Per-episode 1/T_e token normalization within each GRPO group so long rambling rollouts '
-                        'cannot dominate concise rollouts or inject positive length drift (default: on; '
-                        '--no-episode-mean-loss opts out)')
+    p.add_argument('--episode-mean-loss', action=argparse.BooleanOptionalAction, default=False,
+                   help='Opt-in: per-episode 1/T_e token normalization within each GRPO group (default: off to '
+                        'avoid upweighting short lucky/wrong trajectories over thorough multi-step solves)')
     p.add_argument('--retire-saturated-after', type=int, default=None,
                    help=f'Auto-retire a task_id after N consecutive 100%% all-pass draws so rollout compute stays '
                         f'focused on the learning frontier (default: 1 when --max-epochs 1, else '
@@ -10243,6 +10513,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             compose_engines=bool(getattr(args, 'game_arena_compose_engines', False)),
             composed_per_epoch=int(getattr(args, 'game_arena_composed_per_epoch', 4)),
             compose_out_dir=(work / 'composed-game-arenas'),
+            include_generalization=bool(getattr(args, 'game_arena_include_generalization', True)),
             epoch=int(args.start_step),
             worker_mode=str(getattr(args, 'game_arena_worker', 'sim')),
         )
@@ -10275,6 +10546,23 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         if int(args.max_epochs) > 0
         else {}
     )
+    raw_dw_arg = getattr(args, 'domain_weights', None)
+    parsed_domain_weights: dict[str, float] | None = None
+    if isinstance(raw_dw_arg, Mapping):
+        parsed_domain_weights = {str(k).strip().lower(): float(v) for k, v in raw_dw_arg.items() if str(k).strip()}
+    elif isinstance(raw_dw_arg, str) and raw_dw_arg.strip():
+        s_dw = raw_dw_arg.strip()
+        if s_dw.startswith('{'):
+            obj_dw = json.loads(s_dw)
+            parsed_domain_weights = {str(k).strip().lower(): float(v) for k, v in obj_dw.items() if str(k).strip()}
+        else:
+            parsed_domain_weights = {}
+            for part in s_dw.split(','):
+                if '=' in part:
+                    dk, dv = part.split('=', 1)
+                    if dk.strip():
+                        parsed_domain_weights[dk.strip().lower()] = float(dv.strip())
+
     scheduler = RubricBatchScheduler(
         buckets,
         rubric_mix,
@@ -10285,12 +10573,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         curriculum_round_size=max(4, int(args.tasks_per_step)),
         weakness_replay=bool(getattr(args, 'weakness_replay', True)),
         weakness_replay_share=float(getattr(args, 'weakness_replay_share', DEFAULT_WEAKNESS_REPLAY_SHARE)),
+        domain_balanced_frontier=bool(getattr(args, 'domain_balanced_frontier', True)),
+        domain_weights=parsed_domain_weights,
         retire_saturated_after=int(getattr(args, 'retire_saturated_after', rl_curriculum.DEFAULT_RETIRE_SATURATED_AFTER)),
         adaptive_bucket_weights=bool(getattr(args, 'adaptive_bucket_weights', True)),
         excluded=excluded,
     )
     hindsight_bank = HindsightHintBank(excluded=excluded)
     recorded_rollouts_path = work / 'recorded-rollouts.jsonl'
+    explicit_seed_sched = Path(args.seed_scheduler_state) if getattr(args, 'seed_scheduler_state', None) else None
     explicit_sched = Path(args.scheduler_state) if getattr(args, 'scheduler_state', None) else None
     step_sched_path = work / f'scheduler-state-{int(args.start_step):06d}.json'
     latest_sched_path = work / 'scheduler-state.json'
@@ -10306,8 +10597,28 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             scheduler.load_state_dict(sched_payload, hindsight_bank=hindsight_bank)
             scheduler_resumed_from = f'state:{cand_sched_path}'
         else:
-            # Never restore a scheduler ahead of (or behind) the resumed optimizer checkpoint!
-            if not bool(getattr(args, 'no_advance_scheduler', False)) and int(args.start_step) > 0:
+            # Never restore cursors/RNG ahead of a resumed checkpoint, BUT when starting a fresh wave
+            # at start_step == 0 from a prior wave's scheduler state, carry over retired saturated tasks
+            # and family frontier statistics so already-saturated tasks are not wasted again.
+            if int(args.start_step) == 0:
+                saved_retired = sched_payload.get('retired_saturated_tasks')
+                if isinstance(saved_retired, list):
+                    scheduler.retired_saturated_tasks.update(str(x) for x in saved_retired if x)
+                saved_cap = sched_payload.get('consecutive_all_pass')
+                if isinstance(saved_cap, Mapping):
+                    for tid, cnt in saved_cap.items():
+                        if int(cnt) > 0:
+                            scheduler.consecutive_all_pass[str(tid)] = int(cnt)
+                saved_fs = sched_payload.get('frontier_sampler_state')
+                if isinstance(saved_fs, Mapping):
+                    scheduler.frontier_sampler.load_state_dict(saved_fs)
+                saved_weak = sched_payload.get('weakness_state')
+                if isinstance(saved_weak, Mapping):
+                    scheduler.weakness_tracker.load_state_dict(saved_weak)
+                scheduler_resumed_from = (
+                    f'seeded_prior_wave:saved={saved_sched_step},retired={len(scheduler.retired_saturated_tasks)}'
+                )
+            elif not bool(getattr(args, 'no_advance_scheduler', False)) and int(args.start_step) > 0:
                 scheduler.advance(int(args.start_step) * int(args.tasks_per_step))
                 scheduler_resumed_from = (
                     f'step_mismatch_advanced:saved={saved_sched_step},start={int(args.start_step)}'
@@ -10316,9 +10627,25 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 scheduler_resumed_from = (
                     f'step_mismatch_ignored:saved={saved_sched_step},start={int(args.start_step)}'
                 )
-            # Still recover hindsight_bank hints if persisted in scheduler-state.json.
             if isinstance(sched_payload.get('hindsight_bank'), Mapping):
                 hindsight_bank.load_state_dict(sched_payload['hindsight_bank'])
+    elif explicit_seed_sched is not None and explicit_seed_sched.is_file():
+        seed_payload = json.loads(explicit_seed_sched.read_text(encoding='utf-8'))
+        saved_retired = seed_payload.get('retired_saturated_tasks')
+        if isinstance(saved_retired, list):
+            scheduler.retired_saturated_tasks.update(str(x) for x in saved_retired if x)
+        saved_cap = seed_payload.get('consecutive_all_pass')
+        if isinstance(saved_cap, Mapping):
+            for tid, cnt in saved_cap.items():
+                if int(cnt) > 0:
+                    scheduler.consecutive_all_pass[str(tid)] = int(cnt)
+        saved_fs = seed_payload.get('frontier_sampler_state')
+        if isinstance(saved_fs, Mapping):
+            scheduler.frontier_sampler.load_state_dict(saved_fs)
+        saved_weak = seed_payload.get('weakness_state')
+        if isinstance(saved_weak, Mapping):
+            scheduler.weakness_tracker.load_state_dict(saved_weak)
+        scheduler_resumed_from = f'seed_file:{explicit_seed_sched},retired={len(scheduler.retired_saturated_tasks)}'
     elif int(args.start_step) > 0 and not bool(getattr(args, 'no_advance_scheduler', False)):
         # No saved scheduler state at start_step yet: fast-forward past start_step so resuming with the same seed
         # and pool never replays the opening task schedule.
@@ -11249,6 +11576,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             to_cnt = sum(1 for e in student_eps if e['timed_out'])
             rubric_counts = Counter(str(e.get('rubric_kind') or 'natlang_grpo') for e in student_eps)
             rubric_passes = Counter(str(e.get('rubric_kind') or 'natlang_grpo') for e in student_eps if e['passed'])
+            from natlang_neuralese.rl.frontier_sampler import resolve_domain_and_family as _canon_dom_fam
+            domain_counts = Counter(_canon_dom_fam(e)[0] for e in student_eps)
+            domain_passes = Counter(_canon_dom_fam(e)[0] for e in student_eps if e['passed'])
             n_eps = max(1, len(student_eps))
             rec = {
                 'event': 'tinker_online_grpo_step',
@@ -11268,6 +11598,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'rubric_counts': dict(sorted(rubric_counts.items())),
                 'rubric_pass_rates': {
                     k: round(rubric_passes[k] / float(cnt), 4) for k, cnt in sorted(rubric_counts.items())
+                },
+                'domain_counts': dict(sorted(domain_counts.items())),
+                'domain_pass_rates': {
+                    k: round(domain_passes[k] / float(cnt), 4) for k, cnt in sorted(domain_counts.items())
                 },
                 'mean_reward': round(sum(float(e['reward']) for e in all_eps) / n_eps, 4),
                 'mean_concise_bonus': round(sum(float(e.get('concise_pass_bonus') or 0.0) for e in all_eps) / n_eps, 5),
