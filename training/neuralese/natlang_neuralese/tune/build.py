@@ -170,6 +170,24 @@ def persist_artifacts(engine, ids, directory, states=None):
             temporary.write_bytes(body)
             os.replace(temporary, path)
             remember(engine, ident, (path.resolve(), signature(path)))
+    return frozenset(seen)
+
+
+def prune_unreferenced_artifacts(keep_ids, directory):
+    """Remove intermediate `.nnt` artifacts no longer reachable from the latest saved state."""
+    if not directory.is_dir():
+        return 0
+    keep = set(keep_ids)
+    removed = 0
+    for path in directory.glob('*.nnt'):
+        if path.stem in keep:
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass
+    return removed
 
 
 def load_plan(path):
@@ -237,14 +255,24 @@ def main(argv=None):
                 extra.extend((snap.get('soft_states') or {}).values())
                 extra.extend((snap.get('soft_optimizer_states') or {}).values())
             return extra
-        save = lambda: (persist_artifacts(engine, [*trainer.state['node_artifacts'].values(), *trainer.state['optimizer_states'].values(),
-                                                   *family_artifacts,
-                                                   *trainer.state.get('soft_states', {}).values(),
-                                                   *trainer.state.get('soft_optimizer_states', {}).values(),
-                                                   *_snapshot_ids(trainer.state)],
-                                          out / 'artifacts', out / 'states'), _write(state_path, trainer.state))
-        state = json.loads(state_path.read_text()) if state_path.exists() else None
+        prune_intermediate = bool(plan.get('pruneUnreferencedArtifacts', not bool(plan.get('emitBoundaries'))))
         soft = {}
+        def save():
+            keep_ids = persist_artifacts(
+                engine,
+                [*trainer.state['node_artifacts'].values(), *trainer.state['optimizer_states'].values(),
+                 *family_artifacts,
+                 *trainer.state.get('soft_states', {}).values(),
+                 *trainer.state.get('soft_optimizer_states', {}).values(),
+                 *(record['state'] for record in soft.values() if isinstance(record, dict) and record.get('state')),
+                 *_snapshot_ids(trainer.state)],
+                out / 'artifacts',
+                out / 'states',
+            )
+            _write(state_path, trainer.state)
+            if prune_intermediate:
+                prune_unreferenced_artifacts(keep_ids, out / 'artifacts')
+        state = json.loads(state_path.read_text()) if state_path.exists() else None
         if plan.get('softStates'):
             # Plan §3.3: initialize once (in context, under the base = the zero-residual initial stack); a resumed run
             # reuses the recorded initial states rather than writing them again.
