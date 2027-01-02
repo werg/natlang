@@ -230,3 +230,21 @@ def test_frontier_sampler_reads_evolve_domain_weights_and_docker_terminal_family
     args = trl.parse_args(['--work', str(tmp_path), '--domain-weights', 'software-engineering=3,data-analytics=1'])
     assert args.domain_weights == 'software-engineering=3,data-analytics=1'
 
+    # 5. Diverse multi-domain pool prefixes map cleanly to distinct frontier families across all 4 domains
+    for tid, dom, exp_fam in (
+        ('div_cpp_001', 'software-engineering', 'polyglot_cpp'),
+        ('div_js_001', 'software-engineering', 'polyglot_js'),
+        ('div_ts_001', 'software-engineering', 'polyglot_ts'),
+        ('div_rust_001', 'software-engineering', 'polyglot_rust'),
+        ('div_go_001', 'software-engineering', 'polyglot_go'),
+        ('div_java_001', 'software-engineering', 'polyglot_java'),
+        ('div_git_001', 'software-engineering', 'dev_git'),
+        ('div_fin_001', 'data-analytics', 'da_dirty_finance'),
+        ('div_stat_001', 'data-analytics', 'da_stat_ab'),
+        ('div_legal_001', 'legal-evidence', 'le_contract_hierarchy'),
+        ('div_sci_001', 'legal-evidence', 'le_sci_synthesis'),
+        ('div_kops_inv_001', 'knowledge-operations', 'kops_invoicing'),
+    ):
+        assert resolve_domain_and_family({'id': tid, 'domain': dom}) == (dom, exp_fam)
+
+
