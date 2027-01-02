@@ -2238,12 +2238,14 @@ def _run_live_llm_reasoning_rollout(
         headers["Authorization"] = f"Bearer {api_key}"
 
     def _post(req_body: dict[str, Any]) -> dict[str, Any]:
+        import random as _random
         import time as _time
 
         stream_body = dict(req_body)
         stream_body["stream"] = True
         last_exc: Exception | None = None
-        for attempt in range(4):
+        max_attempts = 7
+        for attempt in range(max_attempts):
             req = urllib.request.Request(
                 endpoint,
                 data=json.dumps(stream_body).encode("utf-8"),
@@ -2261,15 +2263,25 @@ def _run_live_llm_reasoning_rollout(
                         return _assemble_sse_response(raw_bytes.splitlines(keepends=True))
                     return dict(json.loads(raw_bytes))
             except urllib.error.HTTPError as exc:
-                if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
+                if exc.code in (429, 500, 502, 503, 504) and attempt < (max_attempts - 1):
                     last_exc = exc
-                    _time.sleep(min(30.0, 5.0 * (2 ** attempt)))
+                    retry_after = 0.0
+                    try:
+                        ra_hdr = exc.headers.get("Retry-After") if exc.headers is not None else None
+                        if ra_hdr is not None:
+                            retry_after = float(str(ra_hdr).strip())
+                    except (TypeError, ValueError):
+                        retry_after = 0.0
+                    base_wait = min(90.0, 4.0 * (2 ** attempt))
+                    wait_s = min(120.0, max(retry_after, base_wait) + _random.uniform(0.5, 2.5))
+                    _time.sleep(wait_s)
                     continue
                 raise
             except (TimeoutError, OSError) as exc:
-                if attempt < 3:
+                if attempt < (max_attempts - 1):
                     last_exc = exc
-                    _time.sleep(min(30.0, 5.0 * (2 ** attempt)))
+                    wait_s = min(60.0, 4.0 * (2 ** attempt) + _random.uniform(0.25, 1.5))
+                    _time.sleep(wait_s)
                     continue
                 raise
         assert last_exc is not None

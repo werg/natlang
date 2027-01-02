@@ -69,6 +69,7 @@ from natlang_neuralese.rl.tinker_rubrics import (  # noqa: E402
     DEFAULT_BLOATED_PASS_PENALTY,
     DEFAULT_RUBRIC_MIX,
     HIGH_COMPLETION_ROT_TOKENS,
+    HIGH_PEAK_TURN_ROT_TOKENS,
     HIGH_TOKEN_ROT_TOKENS,
     RubricScore,
     TrajectoryRecorder,
@@ -134,8 +135,10 @@ DEFAULT_EVOLVE_MAX_EPOCHS = 1
 DEFAULT_OPSD_MAX_DATUMS_PER_STEP = 8
 DEFAULT_OPSD_ACTION_WEIGHT = 0.12
 DEFAULT_OPSD_MAX_EPISODE_TURNS = 16
-DEFAULT_OPSD_MAX_EPISODE_TOTAL_TOKENS = 220_000
-DEFAULT_OPSD_MAX_DATUMS_PER_TWIN = 2
+DEFAULT_OPSD_MAX_EPISODE_TOTAL_TOKENS = 600_000
+DEFAULT_OPSD_MAX_PEAK_TURN_TOKENS = 64_000
+DEFAULT_OPSD_MAX_EPISODE_COMPLETION_TOKENS = 16_000
+DEFAULT_OPSD_MAX_DATUMS_PER_TWIN = 3
 DEFAULT_KL_COEF = 0.02
 DEFAULT_KL_LOG_RATIO_CLIP = 5.0
 DEFAULT_WEIGHT_DECAY = 0.01
@@ -4395,7 +4398,7 @@ def _synthesize_group_diagnostic_hints(
             for t in reversed(turns):
                 if not isinstance(t, Mapping):
                     continue
-                msgs = t.get('messages') or t.get('context') or ()
+                msgs = t.get('messages') or t.get('prompt') or t.get('context') or ()
                 if not isinstance(msgs, list):
                     continue
                 for m in reversed(msgs):
@@ -4440,6 +4443,32 @@ def _synthesize_group_diagnostic_hints(
         }
         for d in diagnostics[:max_hints]
     ]
+
+
+def _combine_hindsight_retry_hints(
+    episodes: Sequence[Mapping[str, Any]],
+    family_hints: Sequence[Mapping[str, Any] | str] | None,
+    *,
+    max_total: int = 3,
+) -> list[dict[str, Any] | str]:
+    """Always prioritize concrete task-specific failure diagnostics from the 0-pass group, supplemented by
+    verified same-family workflow hints (never discarding task failure diagnostics when a family hint exists).
+    """
+    diag = _synthesize_group_diagnostic_hints(episodes, max_hints=min(2, max(1, int(max_total))))
+    out: list[dict[str, Any] | str] = []
+    seen: set[str] = set()
+    for item in [*diag, *list(family_hints or ())]:
+        txt = str(item.get('hint_text') if isinstance(item, Mapping) else item or '').strip()
+        if not txt:
+            continue
+        sig = txt.lower()[:96]
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(item)
+        if len(out) >= int(max_total):
+            break
+    return out
 
 
 class WeaknessReplayTracker:
@@ -6932,6 +6961,10 @@ class AsyncHindsightOpsdQueue:
         self._in_flight: set[Any] = set()
         self._completed_twins: list[dict[str, Any]] = []
         self._retries_passed = 0
+        self._submitted = 0
+        self._completed = 0
+        self._dropped_full = 0
+        self._errors = 0
         self._closed = False
 
     def submit(
@@ -6944,12 +6977,17 @@ class AsyncHindsightOpsdQueue:
     ) -> bool:
         with self._lock:
             if self._closed or len(self._in_flight) >= self._max_pending:
+                if not self._closed:
+                    self._dropped_full += 1
                 return False
+            self._submitted += 1
             failed_snap = [dict(ep) for ep in failed_episodes]
 
             def _worker() -> None:
                 try:
                     retry_ep = retry_fn()
+                    with self._lock:
+                        self._completed += 1
                     if not isinstance(retry_ep, Mapping) or not bool(retry_ep.get('passed')):
                         return
                     twins = collect_evolve_opsd_twins(
@@ -6963,6 +7001,8 @@ class AsyncHindsightOpsdQueue:
                         if twins:
                             self._completed_twins.extend(twins)
                 except Exception as exc:
+                    with self._lock:
+                        self._errors += 1
                     print(
                         json.dumps(
                             {
@@ -6988,6 +7028,16 @@ class AsyncHindsightOpsdQueue:
     def pending_count(self) -> int:
         with self._lock:
             return len(self._in_flight)
+
+    def stats_snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                'submitted': int(self._submitted),
+                'completed': int(self._completed),
+                'pending': len(self._in_flight),
+                'dropped_full': int(self._dropped_full),
+                'errors': int(self._errors),
+            }
 
     def drain_twins(self) -> tuple[list[dict[str, Any]], int]:
         with self._lock:
@@ -7751,6 +7801,14 @@ def run_evolve_swe_group(
         )
         p_toks = sum(int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ())) for t in rec_turns)
         c_toks = sum(int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ())) for t in rec_turns)
+        peak_turn_toks = max(
+            (
+                int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or ()))
+                + int(t.get('completion_tokens') or len(t.get('completion_token_ids') or ()))
+                for t in rec_turns
+            ),
+            default=0,
+        )
         high_turn_rot = bool(
             not raw_passed
             and not verified_t2_repair
@@ -7758,7 +7816,11 @@ def run_evolve_swe_group(
             and not critical_failure
             and (
                 len(rec_turns) >= 20
-                or (p_toks + c_toks) >= HIGH_TOKEN_ROT_TOKENS
+                or (
+                    peak_turn_toks >= HIGH_PEAK_TURN_ROT_TOKENS
+                    if peak_turn_toks > 0
+                    else (p_toks + c_toks) >= HIGH_TOKEN_ROT_TOKENS
+                )
                 or c_toks >= HIGH_COMPLETION_ROT_TOKENS
             )
         )
@@ -7963,11 +8025,7 @@ def run_evolve_swe_group(
         and not any(bool(ep.get('passed')) for ep in episodes_out)
         and task_id not in excluded
     ):
-        eff_retry_hints = (
-            list(hindsight_hints)
-            if hindsight_hints
-            else _synthesize_group_diagnostic_hints(episodes_out)
-        )
+        eff_retry_hints = _combine_hindsight_retry_hints(episodes_out, hindsight_hints, max_total=3)
         if eff_retry_hints:
             def _execute_evolve_hindsight_retry(*, async_mode: bool = False) -> dict[str, Any] | None:
                 async_dir = (work_dir / 'hindsight_opsd_async' / group_id) if async_mode else None
@@ -8138,11 +8196,28 @@ def collect_evolve_opsd_twins(
         if not passing or not failing:
             continue
         def _is_opsd_concise(ep: Mapping[str, Any]) -> int:
-            n_t = len(ep.get('turns') or ())
+            turns = list(ep.get('turns') or ())
+            n_t = len(turns)
+            peak_t = max(
+                (
+                    int(rt.get('prompt_tokens') or len(rt.get('prompt_token_ids') or ()))
+                    + int(rt.get('completion_tokens') or len(rt.get('completion_token_ids') or ()))
+                    for rt in turns
+                    if isinstance(rt, Mapping)
+                ),
+                default=0,
+            )
+            comp_t = sum(
+                int(rt.get('completion_tokens') or len(rt.get('completion_token_ids') or ()))
+                for rt in turns
+                if isinstance(rt, Mapping)
+            )
             tot = int(ep.get('total_tokens') or 0)
             ok_t = n_t <= DEFAULT_OPSD_MAX_EPISODE_TURNS
-            ok_tok = tot <= 0 or tot <= DEFAULT_OPSD_MAX_EPISODE_TOTAL_TOKENS
-            return 1 if (ok_t and ok_tok) else 0
+            ok_peak = peak_t <= 0 or peak_t <= DEFAULT_OPSD_MAX_PEAK_TURN_TOKENS
+            ok_comp = comp_t <= 0 or comp_t <= DEFAULT_OPSD_MAX_EPISODE_COMPLETION_TOKENS
+            ok_tot = tot <= 0 or tot <= DEFAULT_OPSD_MAX_EPISODE_TOTAL_TOKENS
+            return 1 if (ok_t and ok_peak and ok_comp and ok_tot) else 0
 
         best_pass = max(
             passing,
@@ -8265,6 +8340,8 @@ def build_opsd_twin_ce_datums(
     action_weight: float = DEFAULT_OPSD_ACTION_WEIGHT,
     max_episode_turns: int = DEFAULT_OPSD_MAX_EPISODE_TURNS,
     max_episode_total_tokens: int = DEFAULT_OPSD_MAX_EPISODE_TOTAL_TOKENS,
+    max_episode_peak_turn_tokens: int = DEFAULT_OPSD_MAX_PEAK_TURN_TOKENS,
+    max_episode_completion_tokens: int = DEFAULT_OPSD_MAX_EPISODE_COMPLETION_TOKENS,
     max_datums_per_twin: int = DEFAULT_OPSD_MAX_DATUMS_PER_TWIN,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
     tinker_mod: Any | None = None,
@@ -8327,6 +8404,26 @@ def build_opsd_twin_ce_datums(
 
         raw_retry = list(twin.get('verified_retry_turns') or ())
         if max_ep_turns > 0 and len(raw_retry) > max_ep_turns:
+            stats['skipped_bloated_twins'] += 1
+            continue
+        est_peak_turn = max(
+            (
+                int(rt.get('prompt_tokens') or len(rt.get('prompt_token_ids') or ()))
+                + int(rt.get('completion_tokens') or len(rt.get('completion_token_ids') or ()))
+                for rt in raw_retry
+                if isinstance(rt, Mapping)
+            ),
+            default=0,
+        )
+        est_comp_toks = sum(
+            int(rt.get('completion_tokens') or len(rt.get('completion_token_ids') or ()))
+            for rt in raw_retry
+            if isinstance(rt, Mapping)
+        )
+        if int(max_episode_peak_turn_tokens) > 0 and est_peak_turn > int(max_episode_peak_turn_tokens):
+            stats['skipped_bloated_twins'] += 1
+            continue
+        if int(max_episode_completion_tokens) > 0 and est_comp_toks > int(max_episode_completion_tokens):
             stats['skipped_bloated_twins'] += 1
             continue
         if int(max_episode_total_tokens) > 0:
@@ -9075,11 +9172,7 @@ def run_task_group(
         and not any(bool(ep.get('passed')) for ep in episodes_out)
         and task_id not in excluded
     ):
-        eff_retry_hints = (
-            list(hindsight_hints)
-            if hindsight_hints
-            else _synthesize_group_diagnostic_hints(episodes_out)
-        )
+        eff_retry_hints = _combine_hindsight_retry_hints(episodes_out, hindsight_hints, max_total=3)
         if eff_retry_hints:
             cases_jsonl_snapshot = (gdir / 'cases.jsonl').read_text(encoding='utf-8') if (gdir / 'cases.jsonl').is_file() else (json.dumps(dict(prepared_row)) + '\n')
 
@@ -11203,6 +11296,11 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 'hindsight_opsd_retries_passed': (
                     sum(1 for e in all_eps if bool(e.get('hindsight_privileged_retry')) and bool(e.get('passed')))
                     + int(async_retries_passed)
+                ),
+                **(
+                    {'hindsight_opsd_queue_stats': async_opsd_queue.stats_snapshot()}
+                    if async_opsd_queue is not None
+                    else {}
                 ),
                 'mean_calls': round(sum(int(e.get('model_calls') or 0) for e in all_eps) / n_eps, 2),
                 'mean_completion_tokens': round(sum(int(e.get('completion_tokens') or 0) for e in all_eps) / n_eps, 1),

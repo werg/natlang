@@ -976,3 +976,70 @@ def test_completion_token_rot_bloated_pass_reanchor_and_opsd_concise_selection()
     assert len(twins[0]['verified_retry_turns']) == 6
 
 
+def test_peak_turn_context_measurement_avoids_false_bloat_on_static_prefix_multiturn() -> None:
+    """A clean 10-turn episode with a 28k KV-cached static prompt (282k cumulative, 29k peak turn, 2k completion)
+    must NOT be penalized as bloated context rot, whereas genuine single-turn context growth (90k peak turn) IS penalized.
+    """
+    clean_10_turns = [{'prompt_tokens': 28_000, 'completion_tokens': 200} for _ in range(10)]
+    rot_6_turns = [{'prompt_tokens': 85_000, 'completion_tokens': 500} for _ in range(6)]
+    mixed = [
+        {
+            'passed': True,
+            'timed_out': False,
+            'rubric_kind': 'evolve_swe',
+            'reward': 1.0,
+            'model_calls': 10,
+            'prompt_tokens': 280_000,
+            'completion_tokens': 2_000,
+            'total_tokens': 282_000,
+            'turns': clean_10_turns,
+        },
+        {
+            'passed': True,
+            'timed_out': False,
+            'rubric_kind': 'evolve_swe',
+            'reward': 1.0,
+            'model_calls': 6,
+            'prompt_tokens': 510_000,
+            'completion_tokens': 3_000,
+            'total_tokens': 513_000,
+            'turns': rot_6_turns,
+        },
+        {
+            'passed': False,
+            'timed_out': False,
+            'rubric_kind': 'evolve_swe',
+            'outcome': 'task_failure',
+            'reward': 0.0,
+            'model_calls': 10,
+            'prompt_tokens': 280_000,
+            'completion_tokens': 2_000,
+            'total_tokens': 282_000,
+            'turns': clean_10_turns,
+        },
+        {
+            'passed': False,
+            'timed_out': False,
+            'rubric_kind': 'evolve_swe',
+            'outcome': 'task_failure',
+            'reward': 0.0,
+            'model_calls': 6,
+            'prompt_tokens': 450_000,
+            'completion_tokens': 3_000,
+            'total_tokens': 453_000,
+            'turns': [{'prompt_tokens': 75_000, 'completion_tokens': 500} for _ in range(6)],
+        },
+    ]
+    apply_tinker_reward_shaping(mixed, concise_pass_bonus=0.05, bloated_pass_penalty=0.12, budget_exhaustion_penalty=0.10)
+    # Clean 10-turn pass: zero bloat penalty and keeps concise_pass_bonus!
+    assert mixed[0]['bloated_pass_penalty'] == pytest.approx(0.0)
+    assert mixed[0]['concise_pass_bonus'] > 0.0
+    # Genuinely peak-turn-bloated pass (85.5k/turn > 56k): penalized!
+    assert mixed[1]['bloated_pass_penalty'] > 0.05
+    # Clean 10-turn failure (28.2k/turn < 64k): NOT hit with context-rot penalty!
+    assert mixed[2]['budget_exhaustion_penalty'] == pytest.approx(0.0)
+    # Genuinely context-bloated failure (75.5k/turn >= 64k): penalized!
+    assert mixed[3]['budget_exhaustion_penalty'] == pytest.approx(0.10)
+
+
+

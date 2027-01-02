@@ -1592,3 +1592,92 @@ def test_v23_parent_family_saturation_adaptive_buckets_backfill_and_lr_schedule(
     assert ce_st['skipped_bloated_twins'] == 1
 
 
+def test_opsd_ce_retains_clean_multiturn_twins_and_hindsight_combines_task_diagnostics():
+    tok = _WordTokenizer()
+    fake_tinker = _FakeTinkerMod()
+
+    # 1. Clean 10-turn SQL/coding twin (28k static prompt/turn -> 282k cumulative, 28.2k peak turn, 2k comp)
+    #    MUST be retained under default peak-turn & completion caps (NOT falsely dropped as bloated!).
+    clean_10_twin = {
+        'task_id': 'da_bird_clean_10',
+        'verified_retry_attempt_id': 'r_clean_10',
+        'source_group': 'sg_clean_10',
+        'split': 'train',
+        'answers_withheld': True,
+        'student_turns': [],
+        'verified_retry_turns': [
+            {
+                'verified': True,
+                'prompt_tokens': 28_000,
+                'completion_tokens': 200,
+                'prompt': [{'role': 'user', 'content': f'Solve step {i}'}],
+                'target': {'role': 'assistant', 'content': f'clean_action_{i}'},
+            }
+            for i in range(10)
+        ],
+    }
+    ce_d, ce_st = trl.build_opsd_twin_ce_datums(
+        [clean_10_twin], renderer=None, tokenizer=tok, tinker_mod=fake_tinker,
+    )
+    assert ce_st['skipped_bloated_twins'] == 0
+    assert ce_st['datums_built'] == trl.DEFAULT_OPSD_MAX_DATUMS_PER_TWIN == 3
+    assert len(ce_d) == 3
+
+    # 2. Genuinely peak-turn-bloated twin (72k single turn > 64k) IS still rejected!
+    peak_bloated_twin = {
+        **clean_10_twin,
+        'task_id': 'peak_bloated',
+        'verified_retry_attempt_id': 'r_peak_bloat',
+        'verified_retry_turns': [
+            {
+                'verified': True,
+                'prompt_tokens': 72_000,
+                'completion_tokens': 300,
+                'prompt': [{'role': 'user', 'content': 'Huge context dump'}],
+                'target': {'role': 'assistant', 'content': 'ok'},
+            },
+        ],
+    }
+    ce_b, st_b = trl.build_opsd_twin_ce_datums(
+        [peak_bloated_twin], renderer=None, tokenizer=tok, tinker_mod=fake_tinker,
+    )
+    assert ce_b == [] and st_b['skipped_bloated_twins'] == 1
+
+    # 3. _combine_hindsight_retry_hints ALWAYS keeps task-specific failure diagnostics from turns['prompt']
+    #    even when same-family workflow hints already exist in hindsight_bank!
+    failed_eps = [
+        {
+            'passed': False,
+            'outcome': 'task_failure',
+            'verifier_summary': 'AssertionError: expected 1 column, got 3',
+            'turns': [
+                {
+                    'prompt': [
+                        {'role': 'user', 'content': 'Write SQL'},
+                        {'role': 'tool', 'content': 'Error: near "GROUP": syntax error'},
+                    ],
+                }
+            ],
+        }
+    ]
+    family_hints = [{'hint_text': 'Family bird_sqlite verified workflow: eval -> write_file', 'answers_withheld': True}]
+    combined = trl._combine_hindsight_retry_hints(failed_eps, family_hints, max_total=3)
+    texts = [c['hint_text'] if isinstance(c, dict) else str(c) for c in combined]
+    assert len(combined) == 3
+    assert any('AssertionError: expected 1 column' in t for t in texts)
+    assert any('syntax error' in t for t in texts)
+    assert any('Family bird_sqlite verified workflow' in t for t in texts)
+
+    # 4. AsyncHindsightOpsdQueue exposes stats_snapshot observability
+    q = trl.AsyncHindsightOpsdQueue(max_workers=1, max_pending=2)
+    try:
+        assert q.submit(lambda: None, failed_episodes=[], step=1, checkpoint_path='ckpt') is True
+        tws, n_pass = q.shutdown(wait=True)
+        assert tws == [] and n_pass == 0
+        st = q.stats_snapshot()
+        assert st['submitted'] == 1 and st['completed'] == 1 and st['errors'] == 0
+    finally:
+        pass
+
+
+

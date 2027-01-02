@@ -1197,6 +1197,22 @@ def _episode_child_delegation_calls(ep: Mapping[str, Any], sig: IdiomaticSignals
     return max(from_sig, from_ep)
 
 
+def _episode_peak_turn_tokens(ep: Mapping[str, Any]) -> int:
+    """Extract peak single-turn context footprint (prompt + completion) across turns, or 0 if per-turn counts are absent."""
+    turns = ep.get('turns')
+    if not isinstance(turns, Sequence) or isinstance(turns, (str, bytes)) or not turns:
+        return 0
+    peak = 0
+    for t in turns:
+        if not isinstance(t, Mapping):
+            continue
+        pt = int(t.get('prompt_tokens') or len(t.get('prompt_token_ids') or t.get('prompt_ids') or ()))
+        ct = int(t.get('completion_tokens') or len(t.get('completion_token_ids') or t.get('completion_ids') or ()))
+        if pt + ct > peak:
+            peak = pt + ct
+    return peak
+
+
 def _episode_total_tokens(ep: Mapping[str, Any]) -> int:
     """Extract total token footprint (prompt + completion) for un-delegated bloat gating."""
     if ep.get('total_tokens') is not None:
@@ -1296,11 +1312,14 @@ BUDGET_EXHAUSTION_OUTCOMES = frozenset((
 LOOPING_FAILURE_REPEATED_ACTIONS = 4
 HIGH_TURN_ROT_TURNS = 20
 HIGH_TOKEN_ROT_TOKENS = 250_000
+HIGH_PEAK_TURN_ROT_TOKENS = 64_000
 HIGH_COMPLETION_ROT_TOKENS = 24_000
 BLOATED_PASS_TURNS = 12
 BLOATED_PASS_MAX_TURNS = 24
 BLOATED_PASS_TOKENS = 250_000
 BLOATED_PASS_MAX_TOKENS = 500_000
+BLOATED_PASS_PEAK_TURN_TOKENS = 56_000
+BLOATED_PASS_MAX_PEAK_TURN_TOKENS = 112_000
 BLOATED_PASS_COMPLETION_TOKENS = 10_000
 BLOATED_PASS_MAX_COMPLETION_TOKENS = 24_000
 BLOATED_PASS_REWARD_FLOOR = 0.85
@@ -1339,10 +1358,18 @@ def _episode_bloat_fraction(
     comp_span = max(2_000.0, float(max(BLOATED_PASS_MAX_COMPLETION_TOKENS - BLOATED_PASS_COMPLETION_TOKENS, 4_000)) * mult)
 
     n_turns = float(_episode_turn_count(ep))
+    peak_turn = float(_episode_peak_turn_tokens(ep))
     tot_tokens = float(_episode_total_tokens(ep))
     comp_tokens = float(_episode_completion_tokens(ep))
     turn_frac = _clamp01((n_turns - eff_soft_turns) / turn_span) if n_turns > eff_soft_turns else 0.0
-    tok_frac = _clamp01((tot_tokens - eff_soft_tokens) / tok_span) if tot_tokens > eff_soft_tokens else 0.0
+    if peak_turn > 0.0:
+        # When per-turn token counts are available, measure true context-window growth (peak single-turn
+        # prompt+completion tokens) rather than multiplying the static KV-cached system prompt by n_turns.
+        eff_soft_peak = max(16_000.0, float(BLOATED_PASS_PEAK_TURN_TOKENS) * mult)
+        peak_span = max(16_000.0, float(max(BLOATED_PASS_MAX_PEAK_TURN_TOKENS - BLOATED_PASS_PEAK_TURN_TOKENS, 24_000)) * mult)
+        tok_frac = _clamp01((peak_turn - eff_soft_peak) / peak_span) if peak_turn > eff_soft_peak else 0.0
+    else:
+        tok_frac = _clamp01((tot_tokens - eff_soft_tokens) / tok_span) if tot_tokens > eff_soft_tokens else 0.0
     comp_frac = _clamp01((comp_tokens - eff_soft_comp) / comp_span) if comp_tokens > eff_soft_comp else 0.0
     return max(turn_frac, tok_frac, comp_frac)
 
@@ -1488,7 +1515,11 @@ def apply_tinker_reward_shaping(
                 or bool(ep.get('timed_out'))
                 or _episode_repeated_actions(ep) >= LOOPING_FAILURE_REPEATED_ACTIONS
                 or _episode_turn_count(ep) >= HIGH_TURN_ROT_TURNS
-                or _episode_total_tokens(ep) >= HIGH_TOKEN_ROT_TOKENS
+                or (
+                    _episode_peak_turn_tokens(ep) >= HIGH_PEAK_TURN_ROT_TOKENS
+                    if _episode_peak_turn_tokens(ep) > 0
+                    else _episode_total_tokens(ep) >= HIGH_TOKEN_ROT_TOKENS
+                )
                 or _episode_completion_tokens(ep) >= HIGH_COMPLETION_ROT_TOKENS
             )
         ]

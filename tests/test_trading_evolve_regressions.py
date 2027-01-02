@@ -1157,3 +1157,68 @@ def test_dual_sleeve_scheduling_and_checkpoint_promotion_gate(tmp_path: Path) ->
     assert any("worst_regime_delta" in r for r in rej_bad["reasons"])
     assert any("max_drawdown" in r for r in rej_bad["reasons"])
     assert any("parse_failure_rate" in r for r in rej_bad["reasons"])
+
+    # 3. Verify OPSD teacher HTTP client retries past 4 repeated HTTP 429s with Retry-After (old cap=3 would drop!)
+    from natlang_neuralese.trading.opsd_hindsight import _run_live_llm_reasoning_rollout
+
+    attempts = {"n": 0}
+
+    class _RateLimitHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            attempts["n"] += 1
+            if attempts["n"] <= 4:
+                self.send_response(429)
+                self.send_header("Retry-After", "0")
+                self.end_headers()
+                self.wfile.write(b'{"error":"rate_limited"}')
+                return
+            out = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps({
+                                "reasoning": "Verified pre-entry catalyst.",
+                                "cited_source_ids": [],
+                                "actions": [],
+                            }),
+                        }
+                    }
+                ]
+            }
+            raw = json.dumps(out).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    rl_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RateLimitHandler)
+    rl_th = threading.Thread(target=rl_srv.serve_forever, daemon=True)
+    rl_th.start()
+    try:
+        cat_rl = PointInTimeCatalog(tmp_path / "rl_429.sqlite")
+        sb_rl = PointInTimeResearchSandbox(catalog=cat_rl, t_entry=1_750_000_000.0)
+        import unittest.mock as _mock
+
+        with _mock.patch("time.sleep", return_value=None):
+            _trace, r_txt, _acts, _cites, _lps = _run_live_llm_reasoning_rollout(
+                sandbox=sb_rl,
+                model_url=f"http://127.0.0.1:{rl_srv.server_address[1]}/v1",
+                model_name="mock-nim",
+                api_key="test",
+                temperature=0.2,
+                system_prompt="You are a researcher.",
+                user_prompt="PORTFOLIO_ANCHOR ts=1750000000",
+                max_turns=2,
+            )
+        assert attempts["n"] == 5
+        assert "Verified pre-entry catalyst" in r_txt
+    finally:
+        rl_srv.shutdown()
+        rl_srv.server_close()
