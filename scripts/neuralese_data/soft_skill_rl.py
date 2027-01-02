@@ -610,7 +610,8 @@ def build_soft_skill_plan_dict(
     store_scratch: str | None = None,
 ) -> dict[str, Any]:
     """Construct a valid `natlang_neuralese.tune.build` plan JSON for continuous soft-skill RL / RFT."""
-    binding_id = f'pkg:{domain}/{package_id}'
+    domain_name = Path(str(domain).rstrip('/\\')).name or str(domain)
+    binding_id = f'pkg:{domain_name}/{package_id}'
     raw_bytes = train_turns_path.read_bytes() if train_turns_path.is_file() else b''
     program_hash = hashlib.sha256(raw_bytes or binding_id.encode('utf-8')).hexdigest()
 

@@ -399,6 +399,9 @@ def test_run_domain_discovers_packages_skips_sparse_and_prunes_intermediates(tmp
     assert summary['totalPackages'] == 2
     assert summary['processedPackages'] == 1
     assert summary['results'][0]['package'] == 'demo-pkg'
+    # Verify absolute --domain path normalizes to canonical `pkg:demo-domain/demo-pkg` binding!
+    dom_plan = json.loads(Path(summary['results'][0]['plan']['planPath']).read_text(encoding='utf-8'))
+    assert dom_plan['manifest']['bindings'][0]['id'] == 'pkg:demo-domain/demo-pkg'
     assert summary['skippedPackages'] == [
         {'package': 'empty-pkg', 'reason': 'insufficient_turns', 'trainTurns': 0, 'evalTurns': 0}
     ]
