@@ -17,6 +17,7 @@ import {
   wrapDriverWithPackageMoERouting,
   type PackageMoERoute,
 } from '../calls/moe-routing.js';
+import { DEFAULT_COMPACTION_MAX_CHARS, windowOversizedText } from '../calls/compaction.js';
 import { checkProject } from '../compiler/node-project.js';
 import { natlangRuntime } from '../configured-runtime.js';
 import { namedModelEnvironment } from '../model/config.js';
@@ -1020,32 +1021,21 @@ async function acquireRuntime(
   };
 }
 
-const MAX_INLINE_TOOL_OUTPUT_CHARS = 8192;
-const INLINE_HEAD_CHARS = 4096;
-const INLINE_TAIL_CHARS = 3072;
+const MAX_INLINE_TOOL_OUTPUT_CHARS = DEFAULT_COMPACTION_MAX_CHARS;
 
 export function windowOversizedOutput(
   text: string,
   handleId: string,
   maxChars = MAX_INLINE_TOOL_OUTPUT_CHARS,
 ): { text: string; truncated: boolean; totalChars: number; handleId?: string } {
-  const totalChars = text.length;
-  if (totalChars <= maxChars) {
-    return { text, truncated: false, totalChars };
-  }
-  const head = text.slice(0, Math.min(INLINE_HEAD_CHARS, Math.floor(maxChars * 0.55)));
-  const tail = text.slice(-Math.min(INLINE_TAIL_CHARS, Math.floor(maxChars * 0.35)));
-  const omitted = totalChars - head.length - tail.length;
-  return {
-    text:
-      `${head}\n\n... [${omitted} chars omitted; total=${totalChars} chars saved in handle "${handleId}". ` +
-      `Inspect via eval: await compressOutput("${handleId}", "<what you need>") (uses Neuralese automatically on native servers, text otherwise), ` +
-      `env.sliceOutput("${handleId}", start, len), env.searchOutput("${handleId}", "pattern"), ` +
-      `or read/process full content directly in eval with read(...) / chunkedMapReduce] ...\n\n${tail}`,
-    truncated: true,
-    totalChars,
+  return windowOversizedText(
+    text,
     handleId,
-  };
+    maxChars,
+    `Inspect via eval: await compressOutput("${handleId}", "<what you need>") (uses Neuralese automatically on native servers, text otherwise), ` +
+      `env.sliceOutput("${handleId}", start, len), env.searchOutput("${handleId}", "pattern"), ` +
+      `or read/process full content directly in eval with read(...) / chunkedMapReduce`,
+  );
 }
 
 function containsNeuraleseRef(value: unknown, seen = new Set<object>()): boolean {

@@ -112,6 +112,7 @@ export function windowOversizedText(
   text: string,
   handleId: string,
   maxChars = DEFAULT_COMPACTION_MAX_CHARS,
+  inspectHint?: string,
 ): { text: string; truncated: boolean; totalChars: number; handleId?: string } {
   const totalChars = text.length;
   if (totalChars <= maxChars) {
@@ -120,10 +121,13 @@ export function windowOversizedText(
   const head = text.slice(0, Math.min(DEFAULT_WINDOW_HEAD_CHARS, Math.floor(maxChars * 0.55)));
   const tail = text.slice(-Math.min(DEFAULT_WINDOW_TAIL_CHARS, Math.floor(maxChars * 0.35)));
   const omitted = totalChars - head.length - tail.length;
+  const hint =
+    inspectHint ??
+    `Inspect via sliceOutput("${handleId}", start, len) or searchOutput("${handleId}", "pattern")`;
   return {
     text:
       `${head}\n\n... [${omitted} chars omitted; total=${totalChars} chars saved in handle "${handleId}". ` +
-      `Inspect via sliceOutput("${handleId}", start, len) or searchOutput("${handleId}", "pattern")] ...\n\n${tail}`,
+      `${hint}] ...\n\n${tail}`,
     truncated: true,
     totalChars,
     handleId,

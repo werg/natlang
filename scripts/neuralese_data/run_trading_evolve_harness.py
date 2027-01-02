@@ -592,7 +592,7 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
                 model=args.model_name,
                 api_key=args.api_key or "",
                 temperature=args.temperature,
-                use_natlang_pipeline=not bool(getattr(args, "flat_prompt", False)),
+                use_natlang_pipeline=True,
             )
         )
         if getattr(args, "model_url", None)
@@ -840,7 +840,7 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
         "split": replay_split,
         "anonymized": anon is not None,
         "model_backed": model_driver is not None,
-        "natlang_pipeline": (not bool(getattr(args, "flat_prompt", False))) if model_driver is not None else False,
+        "natlang_pipeline": model_driver is not None,
         "advance_primary": advance_primary,
         "groups_opened": groups_opened,
         "pending_remaining": len(ledger.pending()),
@@ -1162,7 +1162,6 @@ def cmd_promote_checkpoint(args: argparse.Namespace) -> int:
             num_candidates=int(args.num_candidates),
             split="holdout",
             advance_primary=True,
-            flat_prompt=False,
             no_auto_vol_brackets=False,
             no_reflect=True,
         )
@@ -1413,7 +1412,6 @@ def main(argv: list[str] | None = None) -> int:
     p_rl.add_argument("--num-candidates", type=int, default=3)
     p_rl.add_argument("--split", default="train", choices=["train", "holdout", "sanity"], help="Ledger split tag")
     p_rl.add_argument("--advance-primary", action="store_true", help="Execute candidate 0 on the primary portfolio to measure compounded walk-forward equity")
-    p_rl.add_argument("--flat-prompt", action="store_true", help="Use single-turn flat prompt instead of multi-stage NatLang .nl kernel")
     p_rl.add_argument("--no-auto-vol-brackets", action="store_true", help="Disable default volatility-calibrated brackets on directional market orders")
     p_rl.add_argument("--no-reflect", action="store_true", help="Disable automatic closed-loop cohort reflection at end of train replays")
 

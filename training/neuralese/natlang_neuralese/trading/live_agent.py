@@ -205,12 +205,9 @@ def parse_nl_function(nl_path: Path, *, domain_root: Path | None = None) -> Pars
 class NatLangFunctionRuntime:
     """Executes real NatLang ``.nl`` functions from ``domains/trading/``.
 
-    Supports two execution backends:
-      1. ``use_cli=True``: invokes the real TypeScript NatLang CLI (``node ts-host/bin/natlang.mjs call <file.nl> --json``)
-         pointed at the configured OpenAI-compatible server via ``NATLANG_SERVER`` / ``NATLANG_MODEL``.
-      2. ``use_cli=False`` (default for exact ``x_natlang_rl_capture`` token/logprob capture): compiles the ``.nl``
-         frontmatter contract + body into a typed JSON function call against the live endpoint while preserving
-         full ``prompt_ids``, ``completion_ids``, and ``sampling_logprobs``.
+    Compiles each ``.nl`` frontmatter contract + body into a typed JSON function call
+    against the live OpenAI-compatible / Tinker / native endpoint while preserving
+    exact ``prompt_ids``, ``completion_ids``, and ``sampling_logprobs`` capture.
     """
 
     def __init__(
@@ -221,16 +218,12 @@ class NatLangFunctionRuntime:
         model: str,
         api_key: str = "",
         timeout_s: float = 120.0,
-        use_cli: bool = False,
     ) -> None:
         self.domain_root = domain_root
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout_s = float(timeout_s)
-        self.use_cli = bool(use_cli)
-        self._repo_root = Path(__file__).resolve().parents[4]
-        self._natlang_bin = self._repo_root / "ts-host" / "bin" / "natlang.mjs"
         self._cache: dict[str, ParsedNatLangFunction] = {}
 
     def resolve_fn(self, rel_path: str) -> ParsedNatLangFunction | None:
@@ -242,35 +235,6 @@ class NatLangFunctionRuntime:
         parsed = parse_nl_function(full, domain_root=self.domain_root)
         self._cache[rel_path] = parsed
         return parsed
-
-    def invoke_via_cli(
-        self,
-        fn: ParsedNatLangFunction,
-        inputs: Mapping[str, Any],
-    ) -> dict[str, Any] | None:
-        """Invoke a ``.nl`` file through ``node ts-host/bin/natlang.mjs call <file.nl> --json``."""
-        if not self._natlang_bin.is_file():
-            return None
-        env = dict(os.environ)
-        env["NATLANG_SERVER"] = self.base_url
-        env["NATLANG_MODEL"] = self.model
-        if self.api_key:
-            env["OPENAI_API_KEY"] = self.api_key
-        try:
-            proc = subprocess.run(
-                ["node", str(self._natlang_bin), "call", str(fn.path), "--json"],
-                input=json.dumps(dict(inputs), ensure_ascii=False),
-                capture_output=True,
-                text=True,
-                timeout=max(10.0, self.timeout_s),
-                cwd=str(self.domain_root),
-                env=env,
-            )
-            if proc.returncode != 0:
-                return None
-            return _extract_json_object(proc.stdout)
-        except (OSError, subprocess.SubprocessError):
-            return None
 
     def build_nl_messages(
         self,
@@ -356,7 +320,6 @@ class ModelEndpointConfig:
     request_rl_capture: bool = True
     use_native_state_blocks: bool = True
     use_natlang_pipeline: bool = True
-    use_natlang_cli: bool = False
 
 
 class ModelTradingPolicyDriver:
@@ -378,7 +341,6 @@ class ModelTradingPolicyDriver:
             model=config.model,
             api_key=config.api_key,
             timeout_s=config.timeout_s,
-            use_cli=config.use_natlang_cli,
         )
         self.nl_function_calls: dict[str, int] = {}
         self.total_calls = 0
@@ -399,10 +361,6 @@ class ModelTradingPolicyDriver:
             return None, [], "", [], {}
         self.nl_function_calls[fn.rel_name] = self.nl_function_calls.get(fn.rel_name, 0) + 1
         messages = self.nl_runtime.build_nl_messages(fn, inputs)
-        if self.config.use_natlang_cli:
-            cli_out = self.nl_runtime.invoke_via_cli(fn, inputs)
-            if cli_out is not None:
-                return cli_out, messages, json.dumps(cli_out, ensure_ascii=False), [], {}
         self.total_calls += 1
         resp = self._call_chat_completion(messages, temperature=temperature, seed=seed)
         choice = (resp.get("choices") or [{}])[0]
