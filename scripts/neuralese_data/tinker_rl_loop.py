@@ -10470,8 +10470,25 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             saved_states.append(args.resume_state)
         elif args.resume_state and not args.prune_resume_state and auto_resume_info is None:
             saved_states = [p for p in saved_states if p != args.resume_state]
+        pinned_samplers_path = work / 'pinned_samplers.json'
+
+        def _read_pinned_samplers() -> set[str]:
+            if not pinned_samplers_path.is_file():
+                return set()
+            try:
+                raw = json.loads(pinned_samplers_path.read_text(encoding='utf-8'))
+                if isinstance(raw, list):
+                    return {str(x).strip() for x in raw if str(x).strip()}
+                if isinstance(raw, dict):
+                    vals = raw.get('pinned') or raw.get('samplers') or []
+                    return {str(x).strip() for x in vals if str(x).strip()}
+            except Exception:
+                pass
+            return set()
+
         if int(args.keep_checkpoints) >= 0 and len(saved_samplers) > 1:
-            _prune_old_checkpoints(rc, saved_samplers, keep=1)
+            startup_protected = set(prior_wave_protected) | _read_pinned_samplers()
+            _prune_old_checkpoints(rc, saved_samplers, keep=1, protected=startup_protected or None)
         cur_sampler_path = init_sampler_path
         cur_state_path = args.resume_state
 
@@ -10596,13 +10613,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
             def _do_prune_remote() -> None:
                 try:
+                    # Re-read pinned_samplers.json dynamically right before remote deletion so
+                    # any concurrent auto-promoter eval started after publish_recovery() is protected.
+                    live_protected = set(protected_ckpts) | _read_pinned_samplers()
                     retention = max(1, int(args.keep_checkpoints))
                     min_keep = 0 if milestones_copy else 1
                     sampler_retention = max(min_keep, int(keep_non_milestone_samplers))
-                    del_s = _prune_old_checkpoints(rc, samplers_copy, sampler_retention, protected=protected_ckpts or None)
-                    del_st = _prune_old_checkpoints(rc, states_copy, retention, protected=protected_ckpts or None)
-                    del_m = _prune_old_checkpoints(rc, milestones_copy, retention, protected=protected_ckpts or None)
-                    del_e = _prune_old_checkpoints(rc, externals_copy, retention, protected=protected_ckpts or None)
+                    del_s = _prune_old_checkpoints(rc, samplers_copy, sampler_retention, protected=live_protected or None)
+                    del_st = _prune_old_checkpoints(rc, states_copy, retention, protected=live_protected or None)
+                    del_m = _prune_old_checkpoints(rc, milestones_copy, retention, protected=live_protected or None)
+                    del_e = _prune_old_checkpoints(rc, externals_copy, retention, protected=live_protected or None)
                     deleted_all = set(del_s + del_st + del_m + del_e)
                     if deleted_all:
                         with ckpt_pruner.lock:

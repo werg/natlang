@@ -822,6 +822,7 @@ class LatticeDomainBank:
     cumulative_query_ms: float = 0.0
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    last_active_nodes: int = 0
     lock: threading.RLock = field(default_factory=threading.RLock)
 
     def active_nodes_summary(self) -> dict[str, Any]:
@@ -1254,9 +1255,18 @@ class LatticeKbSidecarEngine:
             shared_hits = self._global_shared_bank_hits
             store_resyncs = self._global_store_resyncs
         active_nodes_total = 0
+        busy_banks = 0
         for bank in banks:
-            with bank.lock:
-                active_nodes_total += bank.active_nodes_summary()["active_nodes"]
+            if bank.lock.acquire(blocking=False):
+                try:
+                    summary = bank.active_nodes_summary()
+                    bank.last_active_nodes = int(summary["active_nodes"])
+                    active_nodes_total += bank.last_active_nodes
+                finally:
+                    bank.lock.release()
+            else:
+                busy_banks += 1
+                active_nodes_total += int(getattr(bank, "last_active_nodes", 0))
         return {
             "ok": True,
             "status": "ok",
@@ -1276,6 +1286,7 @@ class LatticeKbSidecarEngine:
             "loaded_banks": len(banks),
             "persistent_banks": len(persistent_banks),
             "ephemeral_banks": len(ephemeral_banks),
+            "busy_banks": busy_banks,
             "max_banks": self.max_banks,
             "max_ephemeral_banks": self.max_ephemeral_banks,
             "active_nodes_total": active_nodes_total,
@@ -2401,13 +2412,36 @@ class LatticeKbSidecarEngine:
             store_resyncs = self._global_store_resyncs
         banks_summary: dict[str, Any] = {}
         active_nodes_total = 0
+        busy_banks = 0
         for ns, bank in items:
-            with bank.lock:
-                nodes = bank.active_nodes_summary()
-                active_nodes_total += nodes["active_nodes"]
+            if bank.lock.acquire(blocking=False):
+                try:
+                    nodes = bank.active_nodes_summary()
+                    bank.last_active_nodes = int(nodes["active_nodes"])
+                    active_nodes_total += bank.last_active_nodes
+                    banks_summary[ns] = {
+                        "pinned": bank.pinned,
+                        "ephemeral": bank.ephemeral,
+                        "busy": False,
+                        "entry_count": len(bank.entries),
+                        "kb_hit_rate": round(bank.kb_hit_rate(), 4),
+                        "avg_query_ms": round(bank.avg_query_ms(), 2),
+                        "total_queries": bank.total_queries,
+                        "total_writes": bank.total_writes,
+                        "total_merges": bank.total_merges,
+                        "store_resyncs": bank.store_resyncs,
+                        **nodes,
+                    }
+                finally:
+                    bank.lock.release()
+            else:
+                busy_banks += 1
+                cached_nodes = int(getattr(bank, "last_active_nodes", 0))
+                active_nodes_total += cached_nodes
                 banks_summary[ns] = {
                     "pinned": bank.pinned,
                     "ephemeral": bank.ephemeral,
+                    "busy": True,
                     "entry_count": len(bank.entries),
                     "kb_hit_rate": round(bank.kb_hit_rate(), 4),
                     "avg_query_ms": round(bank.avg_query_ms(), 2),
@@ -2415,7 +2449,7 @@ class LatticeKbSidecarEngine:
                     "total_writes": bank.total_writes,
                     "total_merges": bank.total_merges,
                     "store_resyncs": bank.store_resyncs,
-                    **nodes,
+                    "active_nodes": cached_nodes,
                 }
         return {
             "ok": True,
@@ -2424,6 +2458,7 @@ class LatticeKbSidecarEngine:
             "loaded_banks": len(banks_summary),
             "persistent_banks": persistent_count,
             "ephemeral_banks": ephemeral_count,
+            "busy_banks": busy_banks,
             "max_banks": self.max_banks,
             "max_ephemeral_banks": self.max_ephemeral_banks,
             "active_nodes_total": active_nodes_total,
