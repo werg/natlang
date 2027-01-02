@@ -936,11 +936,13 @@ def cmd_publish(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
-def _prune_build_scratch_and_intermediates(work: Path) -> dict[str, int]:
-    """Reclaim multi-GB store_scratch & unreferenced intermediate `.nnt`/`.nzs` files after evaluation.
+def _prune_build_scratch_and_intermediates(work: Path, *, keep_primed: bool = False) -> dict[str, int]:
+    """Reclaim multi-GB store_scratch & unreferenced intermediate `.nnt`/`.nzs` files.
 
     Preserves `build/result.json`, `eval_report.json`, and every final `.nzs` / `.nnt`
     referenced by `build/result.json` so accepted states remain inspectable and publishable.
+    When `keep_primed=True` (pre-evaluation prune), also preserves the initial primed `.nzs`
+    states referenced by `build/soft-init.json` so `cmd_evaluate` can score the `primed` arm.
     """
     removed_files = 0
     reclaimed_bytes = 0
@@ -969,6 +971,19 @@ def _prune_build_scratch_and_intermediates(work: Path) -> dict[str, int]:
                     keep_names.add(f'{aid}.nnt')
         except Exception:
             pass
+    if keep_primed:
+        init_path = build / 'soft-init.json'
+        if init_path.is_file():
+            try:
+                init_raw = json.loads(init_path.read_text(encoding='utf-8'))
+                if isinstance(init_raw, dict):
+                    for entry in init_raw.values():
+                        if isinstance(entry, dict):
+                            sid = str(entry.get('state') or '').strip()
+                            if sid:
+                                keep_names.add(f'{sid}.nzs')
+            except Exception:
+                pass
 
     for sub_name, suffix in (('states', '.nzs'), ('artifacts', '.nnt')):
         sub_dir = build / sub_name
@@ -1115,7 +1130,7 @@ def cmd_run_domain(args: argparse.Namespace) -> dict[str, Any]:
         # Reclaim build store_scratch and unreferenced intermediate step .nzs/.nnt files BEFORE
         # launching cmd_evaluate so eval_store_scratch never stacks on top of intermediate states.
         pre_pruned = (
-            _prune_build_scratch_and_intermediates(pkg_work)
+            _prune_build_scratch_and_intermediates(pkg_work, keep_primed=True)
             if not getattr(args, 'keep_intermediates', False)
             else {'removedFiles': 0, 'reclaimedBytes': 0}
         )
