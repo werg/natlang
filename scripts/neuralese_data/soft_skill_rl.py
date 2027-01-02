@@ -788,7 +788,8 @@ def cmd_evaluate(args: argparse.Namespace) -> dict[str, Any]:
         return report
 
     prepare_gpu(args.device)
-    with fit_store_context({'device': args.device}) as store:
+    eval_scratch = getattr(args, 'store_scratch', None) or str(build.parent / 'eval_store_scratch')
+    with fit_store_context({'device': args.device, 'store_scratch': eval_scratch}) as store:
         engine = load_native_engine(
             args.checkpoint,
             base=getattr(args, 'base', None),
