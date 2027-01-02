@@ -59,6 +59,13 @@ import {
 import { withMilestoneCollector, type MilestoneEvent } from '../runtime/milestones.js';
 import { copyDomainForCandidate } from './domain-copy.js';
 import type { DomainTaskSpec } from './domain-types.js';
+import { buildVerifiedExemplar, recordVerifiedExemplar } from './exemplar-bank.js';
+import {
+  archivePathForDomain,
+  loadParetoArchive,
+  registerArchiveCandidate,
+  saveParetoArchive,
+} from './pareto-archive.js';
 import type { AuditLogEntry } from './simulated-tools.js';
 import { evaluateRubric, type RubricEvaluation, type RubricSpec } from '../rubric/index.js';
 import {
@@ -1444,6 +1451,28 @@ export async function runLivingEvolutionStep(options: {
           }
         } catch { /* never fail a passing task on KB distillation */ }
       }
+      // DSPy BootstrapFewShot-style automatic verified exemplar capture (train-only, zero-spoiler).
+      try {
+        const primaryPkg = bundle.mountedNames.find((p) => p !== 'platform-linux-docker') ?? bundle.mountedNames[0];
+        if (primaryPkg) {
+          const ex = buildVerifiedExemplar({
+            domain: task.domain,
+            packageId: primaryPkg,
+            taskId: task.id,
+            taskFamily: task.taskFamily,
+            sourceGroup: task.sourceGroup,
+            prompt: task.prompt,
+            calledProcedures: initialRun.calledProcedures,
+            actions: initialRun.actions,
+            summary: summaryText,
+            verifierSummary: initialVerification.summary,
+            score: initialScore,
+            turns: costs.initialTurns || initialRun.turns || 1,
+            tokens: initialRun.tokens,
+          });
+          if (ex) recordVerifiedExemplar(domainRoot, ex);
+        }
+      } catch { /* never fail a passing task on exemplar capture */ }
     }
 
     // Export initial attempt (paired failure data is preserved even when a later repair succeeds!)
@@ -1692,6 +1721,50 @@ export async function runLivingEvolutionStep(options: {
           finalSummary = snap.secondSummary;
           finalRun = snap.secondRun;
           finalExercised = snap.secondExercised;
+        }
+        // Record admitted shared domain edits into the multi-task GEPA Pareto Archive
+        // and bootstrap a verified few-shot exemplar if the repaired run passed cleanly.
+        if (elig.canLearn && !snap.isLocalRepair && snap.changedFiles.length > 0) {
+          try {
+            const archPath = archivePathForDomain(domainRoot);
+            const curArch = loadParetoArchive(archPath, task.domain);
+            const parentIds = curArch.incumbentId ? [curArch.incumbentId] : [];
+            const nextArch = registerArchiveCandidate(curArch, {
+              id: `${task.id}:${snap.id}:${Date.now()}`,
+              parentIds,
+              createdAt: new Date().toISOString(),
+              summary: `${snap.roundTier ?? 'admitted'} edit on ${task.id} (+${snap.admittedLift.toFixed(3)})`,
+              changedFiles: [...snap.changedFiles],
+              perTaskScores: { [task.id]: snap.secondScore },
+              meanScore: snap.secondScore,
+              meanTurns: snap.secondRun.turns ?? 1,
+              meanTokens: snap.servingTokens ?? snap.secondRun.tokens ?? 0,
+            });
+            saveParetoArchive(archPath, nextArch);
+          } catch { /* never fail admitted candidate publication on archive bookkeeping */ }
+        }
+        if (elig.canLearn && elig.canExport && snap.studentImproved && snap.secondPassed) {
+          try {
+            const primaryPkg = snap.mountedNames.find((p) => p !== 'platform-linux-docker') ?? snap.mountedNames[0];
+            if (primaryPkg) {
+              const ex = buildVerifiedExemplar({
+                domain: task.domain,
+                packageId: primaryPkg,
+                taskId: task.id,
+                taskFamily: task.taskFamily,
+                sourceGroup: task.sourceGroup,
+                prompt: task.prompt,
+                calledProcedures: snap.secondRun.calledProcedures,
+                actions: snap.secondRun.actions,
+                summary: snap.secondRun.traceSummary ?? snap.secondSummary,
+                verifierSummary: snap.secondSummary,
+                score: snap.secondScore,
+                turns: snap.secondRun.turns ?? 1,
+                tokens: snap.secondRun.tokens,
+              });
+              if (ex) recordVerifiedExemplar(domainRoot, ex);
+            }
+          } catch { /* never fail admitted candidate on exemplar capture */ }
         }
       };
 

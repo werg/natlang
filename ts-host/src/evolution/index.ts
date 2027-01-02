@@ -141,3 +141,36 @@ export type {
   WalkForwardAdmissionReport,
   WalkForwardRegimeResult,
 } from './horizon-ledger.js';
+export {
+  EXEMPLAR_SCHEMA,
+  buildVerifiedExemplar,
+  formatExemplarsSection,
+  packageExemplarsPath,
+  readPackageExemplars,
+  recordVerifiedExemplar,
+  selectDiverseExemplars,
+} from './exemplar-bank.js';
+export type {
+  ExemplarCandidateInput,
+  VerifiedExemplar,
+} from './exemplar-bank.js';
+export {
+  PARETO_ARCHIVE_SCHEMA,
+  archivePathForDomain,
+  computeMeanScore,
+  computePerTaskParetoFrontier,
+  createEmptyParetoArchive,
+  evaluateMinibatchGate,
+  loadParetoArchive,
+  planComplementaryMerge,
+  registerArchiveCandidate,
+  saveParetoArchive,
+  selectGepaParent,
+  selectRegressionMinibatch,
+} from './pareto-archive.js';
+export type {
+  ArchiveCandidate,
+  ComplementaryMergePlan,
+  MinibatchGateResult,
+  ParetoArchiveState,
+} from './pareto-archive.js';

@@ -158,6 +158,21 @@ def _read_package_texts(domain_root: Path, package_id: str) -> tuple[str, dict[s
         skills_map[f'packages/{package_id}/SKILL.md'] = skill_text
     for rel, txt in nl_map.items():
         skills_map[f'packages/{package_id}/{rel}'] = txt
+    # Also include bootstrapped verified few-shot exemplars if present so continuous soft-skill RL
+    # compresses DSPy-style demonstrations directly into 0-context-token Neuralese soft states!
+    exemplars_path = pkg_dir / '.natlang' / 'exemplars.jsonl'
+    if exemplars_path.is_file():
+        ex_blocks: list[str] = []
+        for idx, rec in enumerate(_iter_jsonl(exemplars_path)):
+            if idx >= 4:
+                break
+            tsum = str(rec.get('taskSummary') or '').strip()
+            sdig = str(rec.get('strategyDigest') or '').strip()
+            vout = str(rec.get('verifiedOutcome') or '').strip()
+            if tsum and sdig:
+                ex_blocks.append(f'Example {idx + 1}: {tsum}\nStrategy: {sdig}\nOutcome: {vout}')
+        if ex_blocks:
+            skills_map[f'packages/{package_id}/.natlang/exemplars.jsonl'] = '\n\n'.join(ex_blocks)
     return primary_instructions, skills_map
 
 

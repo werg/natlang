@@ -57,6 +57,7 @@ import { untrusted } from '../runtime/surface.js';
 import { compactCaptures, trajectoryTurn } from '../runtime/trajectory.js';
 import type { InvocationTrace, ModelDriver, NatlangRuntime, NatlangRuntimeOptions } from '../runtime/runtime.js';
 import { discoverDomainPackages, matchDomainPackages, type MountedDomainBundle } from '../package/domain-packages.js';
+import { formatExemplarsSection, selectDiverseExemplars } from './exemplar-bank.js';
 import type { DomainArchitectFn, DomainConsolidatorFn, DomainExecutorFn } from './loop.js';
 import {
   createSimulatedEnterpriseToolHost,
@@ -2738,9 +2739,20 @@ export function createNatlangDomainExecutor(config: ModelRunnerConfig = {}): Dom
     const helperRecipeSection = procedureNames.length
       ? `## Mounted Domain Helpers & Procedures (call directly inside \`eval\`)\n${procedureNames.slice(0, 48).map((s) => `- ${s}`).join('\n')}`
       : '';
+    const retrievedExemplars = selectDiverseExemplars({
+      domainRoot,
+      mountedPackages: bundle.mountedNames,
+      queryPrompt: task.prompt,
+      taskFamily: task.taskFamily,
+      excludeTaskId: task.id,
+      excludeSourceGroup: task.sourceGroup,
+      topK: 3,
+    });
+    const exemplarSection = formatExemplarsSection(retrievedExemplars, 2200);
     const executorSystemAddendum = [
       helperRecipeSection,
       enrichedPlaybooks ? `## Mounted Package Playbooks\n${enrichedPlaybooks}` : '',
+      exemplarSection,
     ]
       .filter(Boolean)
       .join('\n\n');
