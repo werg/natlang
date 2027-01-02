@@ -97,30 +97,32 @@ class _FakeTinkerMod:
 def test_tinker_rl_and_exp0_sft_default_on_flags_and_opt_outs(tmp_path: Path):
     args = trl.parse_args(['--work', str(tmp_path)])
     assert args.curriculum_v2 is True
-    assert args.train_opsd_twins is True
+    assert args.domain_balanced_frontier is True
+    # Clean RLVR defaults: OPSD twin CE and hindsight hints are opt-in so pure on-policy RL stays uncontaminated.
+    assert args.train_opsd_twins is False
     assert args.opsd_max_datums_per_step == 8
     assert args.opsd_action_weight == pytest.approx(0.12)
-    assert args.hindsight_hints is True
+    assert args.hindsight_hints is False
     assert args.weakness_replay is True
     assert args.weakness_replay_share == pytest.approx(0.15)
 
-    opt_out = trl.parse_args([
+    opt_in_out = trl.parse_args([
         '--work', str(tmp_path),
         '--no-curriculum-v2',
-        '--no-train-opsd-twins',
+        '--train-opsd-twins',
         '--opsd-max-datums-per-step', '4',
         '--opsd-action-weight', '0.2',
-        '--no-hindsight-hints',
+        '--hindsight-hints',
         '--no-weakness-replay',
         '--weakness-replay-share', '0.0',
     ])
-    assert opt_out.curriculum_v2 is False
-    assert opt_out.train_opsd_twins is False
-    assert opt_out.opsd_max_datums_per_step == 4
-    assert opt_out.opsd_action_weight == pytest.approx(0.2)
-    assert opt_out.hindsight_hints is False
-    assert opt_out.weakness_replay is False
-    assert opt_out.weakness_replay_share == pytest.approx(0.0)
+    assert opt_in_out.curriculum_v2 is False
+    assert opt_in_out.train_opsd_twins is True
+    assert opt_in_out.opsd_max_datums_per_step == 4
+    assert opt_in_out.opsd_action_weight == pytest.approx(0.2)
+    assert opt_in_out.hindsight_hints is True
+    assert opt_in_out.weakness_replay is False
+    assert opt_in_out.weakness_replay_share == pytest.approx(0.0)
 
     sft_parser = exp0_sft.build_arg_parser()
     sft_def = sft_parser.parse_args([
@@ -168,6 +170,7 @@ def test_curriculum_v2_frontier_promotion_rotating_breadth_and_legacy_resume():
         seed=13,
         curriculum_v2=True,
         weakness_replay=False,
+        domain_balanced_frontier=False,
     )
     assert sched.curriculum_v2 is True
 
@@ -230,7 +233,7 @@ def test_curriculum_v2_frontier_promotion_rotating_breadth_and_legacy_resume():
     assert 'curriculum_stats' in saved_v2
     expected_next = [(k, r['id']) for k, r in sched.next_batch(6)]
 
-    resumed_v2 = trl.RubricBatchScheduler(buckets, mix, seed=13, curriculum_v2=True, weakness_replay=False)
+    resumed_v2 = trl.RubricBatchScheduler(buckets, mix, seed=13, curriculum_v2=True, weakness_replay=False, domain_balanced_frontier=False)
     assert resumed_v2.load_state_dict(saved_v2) == 5
     assert [(k, r['id']) for k, r in resumed_v2.next_batch(6)] == expected_next
 
@@ -1287,7 +1290,7 @@ def test_reference_kl_k3_grad_zero_expectation_clamping_and_episode_scale_invari
     ]
     datums, _ = tn.build_grpo_datums(
         rollouts, loss_fn='gspo', rl_think_weight=1.0,
-        prompt_mean_loss=True, episode_mean_loss=True, tinker_mod=tinker,
+        prompt_mean_loss=True, episode_mean_loss=True, episode_mean_max_scale=8.0, tinker_mod=tinker,
     )
     assert len(datums) == 2
     sc_short = tn.get_datum_kl_scale(datums[0])
@@ -1388,6 +1391,7 @@ def test_dapo_dynamic_spread_backfill_and_cap():
         seed=3,
         curriculum_v2=False,
         weakness_replay=False,
+        domain_balanced_frontier=False,
         bucket_max_epochs={'evolve_swe': 1},
     )
     initial = sched.next_batch(2)  # t0, t1

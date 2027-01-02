@@ -813,11 +813,19 @@ def test_v23_bloated_pass_penalty_token_rot_and_prompt_serving_cost():
     apply_tinker_reward_shaping(all_bloated, bloated_pass_penalty=0.08)
     assert [e['reward'] for e in all_bloated] == pytest.approx([1.0, 1.0])
 
+    # Default shape_all_pass=False leaves all-pass groups flat; opt-in shape_all_pass=True penalizes ONLY the bloated sibling.
+    crisp_vs_bloated_default = [
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 6, 'total_tokens': 70_000, 'turns': []},
+        {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 30, 'total_tokens': 500_000, 'turns': []},
+    ]
+    apply_tinker_reward_shaping(crisp_vs_bloated_default, bloated_pass_penalty=0.08)
+    assert [e['reward'] for e in crisp_vs_bloated_default] == pytest.approx([1.0, 1.0])
+
     crisp_vs_bloated = [
         {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 6, 'total_tokens': 70_000, 'turns': []},
         {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 30, 'total_tokens': 500_000, 'turns': []},
     ]
-    apply_tinker_reward_shaping(crisp_vs_bloated, bloated_pass_penalty=0.08)
+    apply_tinker_reward_shaping(crisp_vs_bloated, bloated_pass_penalty=0.08, shape_all_pass=True)
     assert crisp_vs_bloated[0]['reward'] == pytest.approx(1.0)
     assert crisp_vs_bloated[1]['reward'] == pytest.approx(0.92)
     assert crisp_vs_bloated[1]['bloated_pass_penalty'] == pytest.approx(0.08)
@@ -907,12 +915,12 @@ def test_completion_token_rot_bloated_pass_reanchor_and_opsd_concise_selection()
     assert mixed_ctok_rot[1]['reward'] == pytest.approx(-0.10)
     assert mixed_ctok_rot[2]['reward'] == pytest.approx(0.0)
 
-    # 2. All-pass crisp vs completion-bloated (10 turns, 22k ctok) clears all_pass_min_spread >= 0.05 with default 0.12!
+    # 2. All-pass crisp vs completion-bloated (10 turns, 22k ctok) clears all_pass_min_spread >= 0.05 when shape_all_pass=True!
     all_pass_ctok_bloat = [
         {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 6, 'completion_tokens': 1_800, 'total_tokens': 75_000, 'turns': []},
         {'passed': True, 'timed_out': False, 'rubric_kind': 'evolve_swe', 'reward': 1.0, 'model_calls': 10, 'completion_tokens': 22_000, 'total_tokens': 170_000, 'turns': []},
     ]
-    apply_tinker_reward_shaping(all_pass_ctok_bloat, bloated_pass_penalty=0.12)
+    apply_tinker_reward_shaping(all_pass_ctok_bloat, bloated_pass_penalty=0.12, shape_all_pass=True)
     assert all_pass_ctok_bloat[0]['reward'] == pytest.approx(1.0)
     assert all_pass_ctok_bloat[1]['bloated_pass_penalty'] >= 0.08
     assert all_pass_ctok_bloat[1]['reward'] >= 0.85
