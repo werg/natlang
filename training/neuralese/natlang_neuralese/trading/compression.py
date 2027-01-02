@@ -546,30 +546,43 @@ class MarketFirehoseCompressor:
         quotes: Mapping[str, MarketQuote],
         features: Mapping[str, Mapping[str, float]],
         as_of_ts: float,
+        option_symbol_map: Mapping[str, str] | None = None,
+        option_time_shift_seconds: float = 0.0,
+        option_price_scale_map: Mapping[str, float] | None = None,
     ) -> str:
-        """Summarize point-in-time options IV vs realized vol and 25d put-call skew when chain data exists."""
+        """Summarize point-in-time options IV vs realized vol and 25d put-call skew when chain data exists.
+
+        Supports anonymized replays via ``option_symbol_map`` (mapping anonymized alias -> real catalog symbol),
+        ``option_time_shift_seconds``, and ``option_price_scale_map`` while emitting strictly dimensionless
+        ratios (IV, IV/RV, skew) under the anonymized alias so zero real symbol/price identity ever leaks.
+        """
         if option_catalog is None or not hasattr(option_catalog, "query_option_chain_at"):
             return ""
+        raw_as_of = float(as_of_ts) - float(option_time_shift_seconds)
         entries: list[str] = []
         for sym in sorted(quotes.keys())[:12]:
             f = features.get(sym)
             if not f or f.get("is_stale", 0.0) >= 0.5:
                 continue
+            lookup_sym = (option_symbol_map or {}).get(sym, sym)
             try:
-                chain = option_catalog.query_option_chain_at(sym, as_of_ts=as_of_ts)
+                chain = option_catalog.query_option_chain_at(lookup_sym, as_of_ts=raw_as_of)
             except Exception:  # noqa: BLE001
                 continue
             if not chain:
                 continue
-            spot = quotes[sym].mid
+            # Use the catalog's own underlying_spot if present, or unscale anonymized spot cleanly
+            raw_spots = [float(o.underlying_spot) for o in chain if o.underlying_spot and o.underlying_spot > 0.0]
+            px_scale = max(1e-6, float((option_price_scale_map or {}).get(sym, 1.0)))
+            spot = float(np.median(raw_spots)) if raw_spots else (quotes[sym].mid / px_scale)
             # Select front-month options with valid IV and 5..60 DTE
             valid_opts = [
                 o for o in chain
-                if o.implied_vol is not None and o.implied_vol > 0.01 and (o.expiry_ts - as_of_ts) >= 5.0 * 86400.0
+                if o.implied_vol is not None and o.implied_vol > 0.01 and (o.expiry_ts - raw_as_of) >= 5.0 * 86400.0
             ]
             if not valid_opts:
                 continue
-            atm = min(valid_opts, key=lambda o: (abs(o.expiry_ts - (as_of_ts + 30.0 * 86400.0)), abs(o.strike - spot)))
+            atm = min(valid_opts, key=lambda o: (abs(o.expiry_ts - (raw_as_of + 30.0 * 86400.0)), abs(o.strike - spot)))
             atm_iv = float(atm.implied_vol or 0.0)
             rv = max(0.05, float(f.get("realized_vol", 0.20)))
             iv_rv = atm_iv / rv
@@ -1149,6 +1162,10 @@ class MarketFirehoseCompressor:
         upcoming_catalysts_line: str | None = None,
         degraded_feeds: Sequence[str] = (),
         option_catalog: Any | None = None,
+        option_symbol_map: Mapping[str, str] | None = None,
+        option_time_shift_seconds: float = 0.0,
+        option_price_scale_map: Mapping[str, float] | None = None,
+        microstructure_line: str | None = None,
     ) -> CompressedMarketState:
         """Build the complete time-grounded constant-budget compressed state for ``frame.timestamp``."""
         superseded = self.observe_frame(frame)
@@ -1193,9 +1210,13 @@ class MarketFirehoseCompressor:
             quotes=frame.quotes,
             features=feats,
             as_of_ts=float(frame.timestamp),
+            option_symbol_map=option_symbol_map,
+            option_time_shift_seconds=option_time_shift_seconds,
+            option_price_scale_map=option_price_scale_map,
         )
-        if vol_surface_line:
-            ticker_text = f"{vol_surface_line}\n{ticker_text}"
+        prefix_lines = [x for x in (vol_surface_line, (microstructure_line or "").strip()) if x]
+        if prefix_lines:
+            ticker_text = "\n".join(prefix_lines) + "\n" + ticker_text
         news_text, _ = self.format_news_firehose(now_ts=frame.timestamp)
 
         mkt_plan = self.build_view_plan(

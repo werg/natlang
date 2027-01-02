@@ -599,11 +599,24 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
         else None
     )
     advance_primary = bool(getattr(args, "advance_primary", False))
+    auto_vol_brackets = not bool(getattr(args, "no_auto_vol_brackets", False))
     replay_split = str(getattr(args, "split", "train") or "train")
+    option_symbol_map = (
+        {alias: real for real, alias in anon.symbol_map.items()}
+        if (catalog_db and anon is not None)
+        else None
+    )
+    option_price_scale_map = (
+        {alias: float(anon.price_scale.get(real, 1.0)) for real, alias in anon.symbol_map.items()}
+        if (catalog_db and anon is not None)
+        else None
+    )
+    option_time_shift = float(anon.time_shift_seconds) if (catalog_db and anon is not None) else 0.0
     primary_eq_series: list[float] = []
     primary_bm_series: list[float] = []
     primary_ts_series: list[float] = []
     primary_expiries: list[tuple[float, str, float]] = []  # (settle_ts, symbol, signed_qty)
+    primary_open_theses: dict[str, dict[str, Any]] = {}
 
     for frame, cas in frame_iter:
         for ca in cas:
@@ -656,7 +669,10 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
             engine=engine,
             instruments=instruments,
             pit_scope=f"pit:{int(frame.timestamp)}",
-            option_catalog=(cat if (catalog_db and anon is None) else None),
+            option_catalog=(cat if catalog_db else None),
+            option_symbol_map=option_symbol_map,
+            option_time_shift_seconds=option_time_shift,
+            option_price_scale_map=option_price_scale_map,
         )
         ticker_text, feats = compressor.format_full_market_ticker(
             frame.quotes,
@@ -697,8 +713,10 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
                 instruments=instruments,
                 default_horizon_seconds=horizon_seconds,
                 strict_horizon=True,
+                open_theses=(primary_open_theses if advance_primary else None),
                 risk_scale=float(risk_audit["risk_scale"]),
                 pair_correlations=risk_audit["pair_correlations"],
+                auto_vol_brackets=auto_vol_brackets,
             )
         else:
             coint_pairs = compressor.find_cointegrated_pairs(
@@ -731,10 +749,19 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
             if advance_primary and not candidates[0].is_hold and not engine.kill_switch_active:
                 primary_plan = candidates[0]
                 exp_at = frame.timestamp + float(primary_plan.horizon_seconds)
+                def _track_primary(sym_name: str, filled_ord: Order) -> None:
+                    if filled_ord.filled_qty > 0.0:
+                        primary_expiries.append((exp_at, sym_name, filled_ord.filled_qty if filled_ord.side == OrderSide.BUY else -filled_ord.filled_qty))
+                        primary_open_theses[sym_name] = {
+                            "entry_ts": frame.timestamp,
+                            "horizon_seconds": float(primary_plan.horizon_seconds),
+                            "settle_ts": exp_at,
+                            "strategy_tag": primary_plan.strategy_tag,
+                            "thesis": primary_plan.thesis[:240],
+                            "entry_price": float(filled_ord.avg_fill_price or engine.mark_price(sym_name)),
+                        }
                 for o in primary_plan.orders:
-                    res_o = engine.submit_order(o)
-                    if res_o.filled_qty > 0.0:
-                        primary_expiries.append((exp_at, res_o.symbol, res_o.filled_qty if res_o.side == OrderSide.BUY else -res_o.filled_qty))
+                    _track_primary(o.symbol, engine.submit_order(o))
                 for brk in primary_plan.bracket_specs:
                     res_e, _, _ = engine.submit_bracket_order(
                         symbol=brk.symbol,
@@ -747,12 +774,10 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
                         strategy_tag=brk.strategy_tag,
                         thesis=brk.thesis,
                     )
-                    if res_e.filled_qty > 0.0:
-                        primary_expiries.append((exp_at, res_e.symbol, res_e.filled_qty if res_e.side == OrderSide.BUY else -res_e.filled_qty))
+                    _track_primary(brk.symbol, res_e)
                 for strat in primary_plan.strategies:
                     for lo in engine.submit_multi_leg_strategy(strat):
-                        if lo.filled_qty > 0.0:
-                            primary_expiries.append((exp_at, lo.symbol, lo.filled_qty if lo.side == OrderSide.BUY else -lo.filled_qty))
+                        _track_primary(lo.symbol, lo)
 
     all_settled = ledger.settled()
     grpo_batch = build_lag_aware_grpo_batch(
@@ -776,6 +801,17 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
         if getattr(args, "t3_url", None)
         else None
     )
+    reflection_summary = None
+    if replay_split == "train" and not bool(getattr(args, "no_reflect", False)) and all_settled:
+        from natlang_neuralese.trading import run_cohort_reflection_cycle
+
+        reflection_summary = run_cohort_reflection_cycle(
+            all_settled,
+            compressor=compressor,
+            policy_driver=model_driver,
+            proposals_path=out_dir / "evolution_proposals.jsonl",
+            min_samples=max(4, args.min_cluster_samples),
+        )
 
     (out_dir / "grpo_batch.json").write_text(json.dumps(grpo_batch, indent=2), encoding="utf-8")
     (out_dir / "continual_mixed_stream.jsonl").write_text(
@@ -816,6 +852,13 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
         "active_mean_reward": round(sum(active_rews) / len(active_rews), 4) if active_rews else None,
         "hold_decisions": len(hold_settled),
         "hold_mean_reward": round(sum(hold_rews) / len(hold_rews), 4) if hold_rews else None,
+        "model_calls": int(model_driver.total_calls) if model_driver is not None else 0,
+        "parse_failures": int(model_driver.parse_failures) if model_driver is not None else 0,
+        "parse_failure_rate": (
+            round(float(model_driver.parse_failures) / max(1, int(model_driver.total_calls)), 4)
+            if model_driver is not None
+            else 0.0
+        ),
         **({"primary_portfolio_metrics": primary_metrics} if primary_metrics is not None else {}),
         "grpo_datums": grpo_batch["datum_count"],
         "grpo_groups": grpo_batch["group_count"],
@@ -823,6 +866,7 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
         "failure_clusters": [c.__dict__ for c in clusters],
         "four_channel_executor_path": str(four_ch_path),
         "disaggregated_rl_packet_path": str(rl_packet_path),
+        **({"reflection": reflection_summary} if reflection_summary is not None else {}),
         **({"t3_kb_outcomes": kb_post} if kb_post is not None else {}),
     }
     print(json.dumps(summary, indent=2))
@@ -831,6 +875,7 @@ def cmd_replay_rl(args: argparse.Namespace) -> int:
 
 def cmd_live_paper(args: argparse.Namespace) -> int:
     from natlang_neuralese.trading import (
+        AlpacaOptionsSnapshotClient,
         AlpacaVenueAdapter,
         FinnhubNewsClient,
         FREDMacroClient,
@@ -896,6 +941,7 @@ def cmd_live_paper(args: argparse.Namespace) -> int:
     submit_alpaca_paper = bool(getattr(args, "submit_alpaca_paper", False)) and alpaca.configured()
     broker_client: Any | None = alpaca if submit_alpaca_paper else None
 
+    raw_swing_h = float(getattr(args, "swing_horizon_seconds", 259200.0))
     daemon = TradingLiveDaemon(
         work_dir=out_dir,
         benchmark_symbol=benchmark_symbol,
@@ -907,6 +953,8 @@ def cmd_live_paper(args: argparse.Namespace) -> int:
         t3_server_url=getattr(args, "t3_url", None),
         num_shadow_candidates=getattr(args, "num_candidates", 3),
         default_horizon_seconds=float(getattr(args, "horizon_seconds", 14400.0)),
+        swing_horizon_seconds=(raw_swing_h if raw_swing_h > 0.0 else None),
+        swing_every_decisions=int(getattr(args, "swing_every_decisions", 4)),
         broker_client=broker_client,
         submit_live_broker_orders=submit_alpaca_paper,
         auto_adopt_broker_drift=bool(getattr(args, "auto_adopt_drift", False)),
@@ -950,12 +998,22 @@ def cmd_live_paper(args: argparse.Namespace) -> int:
     if alpaca.configured():
         orch.register_quote_source("alpaca_quotes", lambda: alpaca.fetch_latest_quotes(symbols))
         orch.register_news_source("alpaca_news", lambda: alpaca.fetch_news(symbols, limit=30))
+        opt_client = AlpacaOptionsSnapshotClient(api_key=alpaca.api_key, api_secret=alpaca.api_secret)
+        if opt_client.configured():
+            orch.register_option_source(
+                "alpaca_options",
+                lambda qs: opt_client.fetch_option_snapshots(
+                    symbols,
+                    spot_by_symbol={s: q.mid for s, q in qs.items()},
+                ),
+            )
     if use_crypto:
         crypto = PublicCryptoPerpClient()
         orch.register_quote_source(
             "binance_perps",
             lambda: crypto.fetch_perp_quotes(("BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "LINKUSDT")),
         )
+        orch.register_microstructure_formatter(crypto.format_microstructure_line)
     edgar = SECEdgarLiveFeed()
     orch.register_news_source("sec_edgar_8k", lambda: edgar.fetch_recent_filings("8-K", count=15))
     rss = MultiRSSFeedAggregator()
@@ -966,6 +1024,7 @@ def cmd_live_paper(args: argparse.Namespace) -> int:
     finnhub = FinnhubNewsClient()
     if finnhub.configured():
         orch.register_news_source("finnhub_news", finnhub.fetch_market_news)
+        orch.register_calendar_source("finnhub_earnings", lambda: finnhub.fetch_earnings_calendar(symbols))
 
     health_port = daemon.start_health_server(port=int(getattr(args, "health_port", 0))) if getattr(args, "health_port", None) is not None else None
     try:
@@ -1054,6 +1113,158 @@ def cmd_repair_pit(args: argparse.Namespace) -> int:
     report = repair_catalog_pit_timestamps(Path(args.db).resolve())
     print(json.dumps(report, indent=2))
     return 0
+
+
+def cmd_promote_checkpoint(args: argparse.Namespace) -> int:
+    """Evaluate candidate vs baseline trading checkpoints across multi-regime held-out windows and gate live promotion."""
+    import subprocess
+    from natlang_neuralese.trading import judge_trading_checkpoint_promotion
+
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Default multi-regime 2026 held-out windows (choppy Q1, trending Q2, pullback Q3, rally Q4)
+    raw_windows = list(args.window or ())
+    if not raw_windows:
+        raw_windows = [
+            "2026_q1_vol:2026-02-01:2026-02-25",
+            "2026_q2_trend:2026-05-01:2026-05-25",
+            "2026_q3_pullback:2026-09-01:2026-09-25",
+            "2026_q4_rally:2026-11-01:2026-11-25",
+        ]
+
+    def _run_window(label: str, model_url: str, model_name: str, win_tag: str, start_d: str, end_d: str) -> dict[str, Any]:
+        win_dir = out_dir / f"{label}_{win_tag}"
+        win_dir.mkdir(parents=True, exist_ok=True)
+        ns = argparse.Namespace(
+            out_dir=str(win_dir),
+            catalog_db=args.catalog_db,
+            start_date=start_d,
+            end_date=end_d,
+            benchmark_symbol=args.benchmark_symbol,
+            steps=int(args.steps_per_window),
+            bar_seconds=float(args.bar_seconds),
+            horizon_bars=int(args.horizon_bars),
+            decision_every=int(args.decision_every),
+            initial_cash=1_000_000.0,
+            policy_version=1,
+            max_policy_lag=32,
+            min_cluster_samples=6,
+            seed=int(args.seed),
+            no_anonymize=False,
+            native_server_url=None,
+            lattice_url=getattr(args, "lattice_url", None),
+            t3_url=None,
+            model_url=model_url,
+            model_name=model_name,
+            api_key=args.api_key or "",
+            temperature=float(args.temperature),
+            num_candidates=int(args.num_candidates),
+            split="holdout",
+            advance_primary=True,
+            flat_prompt=False,
+            no_auto_vol_brackets=False,
+            no_reflect=True,
+        )
+        # Capture JSON summary written by cmd_replay_rl
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cmd_replay_rl(ns)
+        return dict(json.loads(buf.getvalue()))
+
+    regime_results: list[dict[str, Any]] = []
+    for spec in raw_windows:
+        parts = spec.split(":")
+        if len(parts) != 3:
+            raise ValueError(f"--window expects TAG:START_DATE:END_DATE, got {spec!r}")
+        w_tag, s_d, e_d = parts
+        base_sum = _run_window("baseline", args.baseline_url, args.baseline_model, w_tag, s_d, e_d)
+        cand_sum = _run_window("candidate", args.candidate_url, args.candidate_model, w_tag, s_d, e_d)
+        cand_pm = cand_sum.get("primary_portfolio_metrics") or {}
+        regime_results.append(
+            {
+                "regime_tag": w_tag,
+                "start_date": s_d,
+                "end_date": e_d,
+                "baseline_reward": float(base_sum.get("settled_mean_reward", 0.0)),
+                "candidate_reward": float(cand_sum.get("settled_mean_reward", 0.0)),
+                "baseline_active_trades": int(base_sum.get("active_trades", 0)),
+                "candidate_active_trades": int(cand_sum.get("active_trades", 0)),
+                "candidate_active_pass_rate": float(cand_sum.get("active_pass_rate", 0.0)),
+                "candidate_max_drawdown": float(cand_pm.get("max_drawdown", 0.0)),
+                "candidate_primary_return": float(cand_pm.get("total_return", 0.0)),
+                "candidate_parse_failure_rate": float(cand_sum.get("parse_failure_rate", 0.0)),
+            }
+        )
+
+    receipt_path = out_dir / "promotion_receipt.json"
+    verdict = judge_trading_checkpoint_promotion(
+        regime_results,
+        baseline_label=args.baseline_model,
+        candidate_label=args.candidate_model,
+        min_aggregate_lift=float(args.min_lift),
+        max_single_regime_regression=float(args.max_regime_regression),
+        max_allowed_drawdown=float(args.max_drawdown),
+        min_active_trades=int(args.min_active_trades),
+        min_active_pass_rate=float(args.min_active_pass_rate),
+        num_trials=int(args.num_trials),
+        receipt_path=receipt_path,
+    )
+
+    if verdict["admitted"] and bool(getattr(args, "apply_live_proxy", False)) and getattr(args, "candidate_sampler_path", None):
+        import shlex
+
+        unit_name = str(args.live_proxy_unit or f"tinker-trading-proxy-{int(datetime.now(UTC).timestamp())}")
+        old_unit = str(args.stop_proxy_unit or "").strip()
+        if old_unit:
+            subprocess.run(["systemctl", "--user", "stop", old_unit], check=False)
+        repo_q = shlex.quote(str(REPO_ROOT))
+        py_q = shlex.quote(sys.executable)
+        pypath_q = shlex.quote(f"{REPO_ROOT / 'training' / 'neuralese'}:{REPO_ROOT}")
+        sampler_q = shlex.quote(str(args.candidate_sampler_path))
+        model_q = shlex.quote(str(args.candidate_model))
+        launch_cmd = [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "memory_ledger.py"),
+            "run",
+            "--unit",
+            unit_name,
+            "--class",
+            "service",
+            "--priority",
+            "high",
+            "--budget-gb",
+            "2",
+            "--no-resumable",
+            "--workdir",
+            str(REPO_ROOT),
+            "--",
+            "bash",
+            "-lc",
+            (
+                f"set -euo pipefail; cd {repo_q}; "
+                'export TINKER_API_KEY="${TINKER_API_KEY:-$(cat "$HOME/tinker")}"; '
+                f"export PYTHONPATH={pypath_q}; "
+                f"exec {py_q} -u scripts/neuralese_data/serve_tinker_openai.py "
+                f"--sampler-path {sampler_q} --model-label {model_q} "
+                f"--port {int(args.live_proxy_port)} --temperature 0.3 --top-p 0.95 --sample-timeout-s 240"
+            ),
+        ]
+        proc = subprocess.run(launch_cmd, capture_output=True, text=True, check=False)
+        verdict["live_proxy_rotation"] = {
+            "unit": unit_name,
+            "stopped_unit": old_unit or None,
+            "returncode": proc.returncode,
+            "stdout": proc.stdout[-400:],
+            "stderr": proc.stderr[-400:],
+        }
+        receipt_path.write_text(json.dumps(verdict, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    print(json.dumps(verdict, indent=2))
+    return 0 if verdict["admitted"] else 3
 
 
 def cmd_reflect(args: argparse.Namespace) -> int:
@@ -1203,6 +1414,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rl.add_argument("--split", default="train", choices=["train", "holdout", "sanity"], help="Ledger split tag")
     p_rl.add_argument("--advance-primary", action="store_true", help="Execute candidate 0 on the primary portfolio to measure compounded walk-forward equity")
     p_rl.add_argument("--flat-prompt", action="store_true", help="Use single-turn flat prompt instead of multi-stage NatLang .nl kernel")
+    p_rl.add_argument("--no-auto-vol-brackets", action="store_true", help="Disable default volatility-calibrated brackets on directional market orders")
+    p_rl.add_argument("--no-reflect", action="store_true", help="Disable automatic closed-loop cohort reflection at end of train replays")
 
     p_live = sub.add_parser("live-paper", help="Run continuous live paper trading & archival daemon across multi-source feeds")
     p_live.add_argument("--symbols", default="SPY,QQQ,NVDA,MSFT,AAPL,TLT,GLD")
@@ -1211,7 +1424,9 @@ def main(argv: list[str] | None = None) -> int:
     p_live.add_argument("--submit-alpaca-paper", action="store_true", help="Route accepted primary equity/ETF orders to Alpaca Paper REST API")
     p_live.add_argument("--reconcile-broker", action="store_true", help="Reconcile local OMS cash/positions against live Alpaca Paper account before entries")
     p_live.add_argument("--auto-adopt-drift", action="store_true", help="Automatically adopt broker cash/position snapshot when reconciliation detects drift")
-    p_live.add_argument("--horizon-seconds", type=float, default=14400.0, help="Default trade horizon in seconds")
+    p_live.add_argument("--horizon-seconds", type=float, default=14400.0, help="Default fast intraday sleeve horizon in seconds")
+    p_live.add_argument("--swing-horizon-seconds", type=float, default=259200.0, help="Multi-day swing sleeve horizon in seconds (0 disables swing sleeve)")
+    p_live.add_argument("--swing-every-decisions", type=int, default=4, help="Run the multi-day swing sleeve every N decision cycles when equities are live")
     p_live.add_argument("--decision-every-ticks", type=int, default=1, help="Open a new shadow GRPO decision group every N ticks")
     p_live.add_argument("--allow-heuristic-fallback", action="store_true", help="Use institutional heuristic proposer when --model-url is omitted")
     p_live.add_argument("--poll-seconds", type=float, default=60.0)
@@ -1298,6 +1513,39 @@ def main(argv: list[str] | None = None) -> int:
     p_ref.add_argument("--model-name", default="lfm3-trading")
     p_ref.add_argument("--api-key", default="")
 
+    p_prom = sub.add_parser(
+        "promote-checkpoint",
+        help="Multi-regime held-out walk-forward admission gate comparing candidate vs incumbent trading checkpoints",
+    )
+    p_prom.add_argument("--catalog-db", required=True, help="SQLite PointInTimeCatalog DB path")
+    p_prom.add_argument("--out-dir", required=True, help="Output directory for per-window evals and promotion_receipt.json")
+    p_prom.add_argument("--baseline-url", required=True, help="Incumbent model OpenAI-compatible URL")
+    p_prom.add_argument("--baseline-model", required=True, help="Incumbent model label")
+    p_prom.add_argument("--candidate-url", required=True, help="Candidate model OpenAI-compatible URL")
+    p_prom.add_argument("--candidate-model", required=True, help="Candidate model label")
+    p_prom.add_argument("--window", action="append", help="Held-out window TAG:START_DATE:END_DATE (repeatable)")
+    p_prom.add_argument("--benchmark-symbol", default="SPY")
+    p_prom.add_argument("--steps-per-window", type=int, default=120)
+    p_prom.add_argument("--bar-seconds", type=float, default=3600.0)
+    p_prom.add_argument("--horizon-bars", type=int, default=24)
+    p_prom.add_argument("--decision-every", type=int, default=12)
+    p_prom.add_argument("--num-candidates", type=int, default=2)
+    p_prom.add_argument("--temperature", type=float, default=0.3)
+    p_prom.add_argument("--api-key", default="")
+    p_prom.add_argument("--lattice-url", default=None)
+    p_prom.add_argument("--seed", type=int, default=42)
+    p_prom.add_argument("--min-lift", type=float, default=0.0)
+    p_prom.add_argument("--max-regime-regression", type=float, default=0.12)
+    p_prom.add_argument("--max-drawdown", type=float, default=0.12)
+    p_prom.add_argument("--min-active-trades", type=int, default=2)
+    p_prom.add_argument("--min-active-pass-rate", type=float, default=0.20)
+    p_prom.add_argument("--num-trials", type=int, default=1)
+    p_prom.add_argument("--apply-live-proxy", action="store_true", help="Rotate the live trading proxy via memory_ledger.py if admitted")
+    p_prom.add_argument("--candidate-sampler-path", default=None, help="Tinker sampler_weights path for --apply-live-proxy")
+    p_prom.add_argument("--live-proxy-port", type=int, default=18712)
+    p_prom.add_argument("--live-proxy-unit", default=None)
+    p_prom.add_argument("--stop-proxy-unit", default=None)
+
     args = parser.parse_args(argv)
     if args.cmd == "bridges":
         return cmd_bridges(args)
@@ -1321,6 +1569,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_opsd_hindsight(args)
     if args.cmd == "reflect":
         return cmd_reflect(args)
+    if args.cmd == "promote-checkpoint":
+        return cmd_promote_checkpoint(args)
     return 1
 
 

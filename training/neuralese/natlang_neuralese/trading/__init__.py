@@ -137,6 +137,7 @@ from .live_agent import (
     TradingLiveDaemon,
     export_disaggregated_rl_packet,
     export_seesaw_lattice_dataset,
+    judge_trading_checkpoint_promotion,
     load_trading_domain_playbook,
     report_delayed_outcomes_to_lattice,
     report_delayed_outcomes_to_t3,
@@ -144,6 +145,7 @@ from .live_agent import (
 )
 from .live_feeds import (
     DEFAULT_ENTITY_GRAPH,
+    AlpacaOptionsSnapshotClient,
     CatalystCalendar,
     EntityRecord,
     EntitySpilloverResolver,
@@ -228,6 +230,7 @@ __all__ = [
     "TRADING_SYSTEM_PROMPT",
     "ActionLikelihoodScore",
     "ActionLikelihoodScorer",
+    "AlpacaOptionsSnapshotClient",
     "AlpacaPaperClient",
     "AlpacaVenueAdapter",
     "AssetClass",
@@ -363,6 +366,7 @@ __all__ = [
     "hierarchical_risk_parity",
     "implied_volatility",
     "infer_instrument_spec",
+    "judge_trading_checkpoint_promotion",
     "ledoit_wolf_covariance",
     "load_fnspid_news_csv",
     "load_ohlcv_csv",

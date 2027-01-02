@@ -868,3 +868,292 @@ def test_empty_trade_anti_hack_and_default_natlang_opsd_contract() -> None:
     assert "kernel/constructTradePlan.nl" in row["messages"][0]["content"]
     payload = json.loads(row["messages"][-1]["content"])
     assert payload["expectedNetAlphaBps"] == 125.0
+
+
+def test_real_time_microstructure_options_calendar_and_anonymized_vol_surface(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+    from natlang_neuralese.trading import (
+        AlpacaOptionsSnapshotClient,
+        CatalystCalendar,
+        FinnhubNewsClient,
+        LiveFeedOrchestrator,
+        OptionChainQuote,
+        PublicCryptoPerpClient,
+    )
+
+    # 1. Default FOMC + 3rd-Friday monthly OpEx calendar population (wired into LiveFeedOrchestrator by default)
+    cal = CatalystCalendar()
+    added = cal.populate_default_macro_and_opex(start_year=2026, end_year=2027)
+    assert added >= 36  # 16 FOMC + 24 monthly OpEx
+    # Check 24h before 2026-06-17 FOMC
+    pre_fomc = datetime(2026, 6, 16, 18, 0, tzinfo=UTC).timestamp()
+    upcoming = cal.upcoming(now_ts=pre_fomc, horizon_hours=48.0)
+    assert any(u["kind"] == "fomc" for u in upcoming)
+    assert "FOMC(" in cal.format_anchor_line(now_ts=pre_fomc)
+    default_orch = LiveFeedOrchestrator(benchmark_symbol="SPY")
+    assert any(u["kind"] == "fomc" for u in default_orch.calendar.upcoming(now_ts=pre_fomc, horizon_hours=48.0))
+
+    # 2. Mock HTTP server for Binance perp microstructure (L2 imbalance + mark-index basis + OI delta),
+    #    Alpaca options snapshot client, and Finnhub earnings calendar
+    oi_counter = {"n": 0}
+    tomorrow = (datetime.now(UTC).date() + timedelta(days=2)).isoformat()
+
+    class _MockFeedsHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.startswith("/fapi/v1/premiumIndex"):
+                payload = {"symbol": "BTCUSDT", "markPrice": "90180.0", "indexPrice": "90000.0", "lastFundingRate": "0.00025"}
+            elif self.path.startswith("/fapi/v1/ticker/bookTicker"):
+                payload = {"symbol": "BTCUSDT", "bidPrice": "90175.0", "bidQty": "18.0", "askPrice": "90185.0", "askQty": "2.0"}
+            elif self.path.startswith("/fapi/v1/openInterest"):
+                oi_counter["n"] += 1
+                oi_val = 100_000.0 if oi_counter["n"] == 1 else 102_500.0
+                payload = {"symbol": "BTCUSDT", "openInterest": str(oi_val)}
+            elif self.path.startswith("/v1beta1/options/snapshots/NVDA"):
+                payload = {
+                    "snapshots": {
+                        "NVDA270618C00130000": {
+                            "latestQuote": {"bp": 6.0, "ap": 6.4},
+                            "latestTrade": {"p": 6.2},
+                            "impliedVolatility": 0.46,
+                            "greeks": {"delta": 0.51, "gamma": 0.02, "theta": -0.08, "vega": 0.14},
+                        },
+                        "NVDA270618P00120000": {
+                            "latestQuote": {"bp": 3.8, "ap": 4.2},
+                            "latestTrade": {"p": 4.0},
+                            "impliedVolatility": 0.54,
+                            "greeks": {"delta": -0.26, "gamma": 0.02, "theta": -0.06, "vega": 0.12},
+                        },
+                        "NVDA270618C00140000": {
+                            "latestQuote": {"bp": 2.4, "ap": 2.8},
+                            "latestTrade": {"p": 2.6},
+                            "impliedVolatility": 0.43,
+                            "greeks": {"delta": 0.25, "gamma": 0.01, "theta": -0.05, "vega": 0.10},
+                        },
+                    }
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockFeedsHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        crypto = PublicCryptoPerpClient(base_url=base)
+        q1 = crypto.fetch_perp_quotes(("BTCUSDT",))
+        q2 = crypto.fetch_perp_quotes(("BTCUSDT",))
+        assert "BTC-PERP" in q1 and "BTC-PERP" in q2
+        ms = crypto.latest_microstructure["BTC-PERP"]
+        assert ms["book_imbalance"] == 0.8  # (18 - 2) / 20
+        assert abs(ms["basis_bps"] - 20.0) < 0.2  # (90180 - 90000) / 90000 * 1e4
+        assert abs(ms["oi_change_pct"] - 2.5) < 0.05
+        ms_line = crypto.format_microstructure_line()
+        assert "CRYPTO_MICROSTRUCTURE:" in ms_line
+        assert "imb=+0.80" in ms_line and "basis=+20.0bps" in ms_line and "oi_d=+2.50%" in ms_line
+
+        opt_client = AlpacaOptionsSnapshotClient(api_key="test_k", api_secret="test_s", data_base=base)
+        opts = opt_client.fetch_option_snapshots(["NVDA"], spot_by_symbol={"NVDA": 130.0}, force=True)
+        assert len(opts) == 3
+        assert {o.option_right for o in opts} == {"call", "put"}
+        assert any(o.strike == 130.0 and o.implied_vol == 0.46 for o in opts)
+
+        # Wire all three into LiveFeedOrchestrator with archival catalog
+        arch = PointInTimeCatalog(tmp_path / "live_arch.sqlite")
+        orch = LiveFeedOrchestrator(benchmark_symbol="BTC-PERP", archive_catalog=arch)
+        orch.register_quote_source("binance", lambda: crypto.fetch_perp_quotes(("BTCUSDT",)))
+        orch.register_option_source("alpaca_opts", lambda _qs: opts)
+        orch.register_calendar_source(
+            "earnings",
+            lambda: [
+                type(cal._events[0])(
+                    catalyst_id=f"earnings_NVDA_{tomorrow}",
+                    event_ts=datetime.fromisoformat(f"{tomorrow}T21:00:00+00:00").timestamp(),
+                    kind="earnings",
+                    title="NVDA Earnings",
+                    symbols=("NVDA",),
+                    importance=0.92,
+                )
+            ],
+        )
+        orch.register_microstructure_formatter(crypto.format_microstructure_line)
+        _frame, diag = orch.poll_frame()
+        assert diag["option_quotes_ingested"] == 3
+        assert "CRYPTO_MICROSTRUCTURE:" in diag["microstructure_summary"]
+
+        # 3. Anonymized OPTIONS_VOL_SURFACE lookup + CRYPTO_MICROSTRUCTURE injection without leaking real ticker names!
+        t_real = 1_750_000_000.0
+        shift = 50_000_000.0
+        px_scale = 2.5
+        cat_anon = PointInTimeCatalog(tmp_path / "anon_opt.sqlite")
+        cat_anon.ingest_option_chains([
+            OptionChainQuote(t_real, "NVDA", "NVDA_C_130", t_real + 30 * 86400.0, 130.0, "call", 5.0, 5.2, 5.1, implied_vol=0.50),
+            OptionChainQuote(t_real, "NVDA", "NVDA_P_120", t_real + 30 * 86400.0, 120.0, "put", 3.0, 3.2, 3.1, implied_vol=0.58),
+            OptionChainQuote(t_real, "NVDA", "NVDA_C_140", t_real + 30 * 86400.0, 140.0, "call", 2.0, 2.2, 2.1, implied_vol=0.46),
+        ])
+        eng = PaperExecutionEngine(initial_cash=100_000.0)
+        insts = {"CORP_A": infer_instrument_spec("CORP_A")}
+        eng.register_instrument(insts["CORP_A"])
+        qs = {"CORP_A": MarketQuote("CORP_A", t_real + shift, 130.0 * px_scale, 131.0 * px_scale, 129.0 * px_scale, 130.0 * px_scale, 500_000.0)}
+        eng.on_market_update(qs)
+        comp = MarketFirehoseCompressor()
+        cstate = comp.compress_decision_state(
+            frame=ReplayFrame(0, t_real + shift, qs, (), "CORP_A", "bull_trend"),
+            engine=eng,
+            instruments=insts,
+            option_catalog=cat_anon,
+            option_symbol_map={"CORP_A": "NVDA"},
+            option_time_shift_seconds=shift,
+            option_price_scale_map={"CORP_A": px_scale},
+            microstructure_line=ms_line,
+        )
+        assert "OPTIONS_VOL_SURFACE:" in cstate.raw_market_ticker_text
+        assert "CORP_A(ATM_IV=50%" in cstate.raw_market_ticker_text
+        assert "skew=+12.0v" in cstate.raw_market_ticker_text
+        assert "NVDA" not in cstate.raw_market_ticker_text
+        assert "CRYPTO_MICROSTRUCTURE:" in cstate.raw_market_ticker_text
+
+        # Finnhub earnings calendar unconfigured returns empty cleanly
+        fh_empty = FinnhubNewsClient(api_key="")
+        assert fh_empty.fetch_earnings_calendar(["NVDA"]) == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_dual_sleeve_scheduling_and_checkpoint_promotion_gate(tmp_path: Path) -> None:
+    from natlang_neuralese.trading import judge_trading_checkpoint_promotion
+
+    # 1. Dual-sleeve scheduling in TradingLiveDaemon (intraday + swing every 4 cycles when equities LIVE; stands down when STALE)
+    seen_mandates: list[str] = []
+
+    class _SleeveHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            msgs = body.get("messages") or []
+            sys_msg = str(msgs[0].get("content") or "") if msgs else ""
+            user_str = str(msgs[1].get("content") or "") if len(msgs) > 1 else ""
+            if "classifyMarketRegime.nl" in sys_msg:
+                out = {"regime": "bull_trend", "confidence": 0.85, "recommendedGrossCap": 1.5, "recommendedNetRange": [-0.3, 1.0], "favoredStrategies": ["momentum"], "riskNotes": "ok"}
+            elif "auditThesisInvalidation.nl" in sys_msg:
+                out = {"actions": [], "portfolioRiskSummary": "ok"}
+            else:
+                if "SLEEVE_MANDATE: SWING" in user_str:
+                    seen_mandates.append("swing")
+                elif "SLEEVE_MANDATE: INTRADAY" in user_str:
+                    seen_mandates.append("intraday")
+                out = {
+                    "action": "trade",
+                    "strategyTag": "sleeve_trade",
+                    "horizonSeconds": 14400,
+                    "orders": [{"symbol": "NVDA", "side": "buy", "targetWeightDelta": 0.05, "orderType": "market"}],
+                    "multiLegStrategies": [],
+                    "expectedNetAlphaBps": 50.0,
+                    "thesis": "Sleeve test entry",
+                    "invalidationCondition": "Trend break",
+                }
+            raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": json.dumps(out)}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SleeveHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        driver = ModelTradingPolicyDriver(
+            ModelEndpointConfig(base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1", model="mock")
+        )
+        daemon = TradingLiveDaemon(
+            work_dir=tmp_path / "dual_sleeve",
+            benchmark_symbol="SPY",
+            initial_cash=100_000.0,
+            policy_driver=driver,
+            num_shadow_candidates=1,
+            default_horizon_seconds=14400.0,
+            swing_horizon_seconds=259200.0,
+            swing_every_decisions=3,
+        )
+        insts = {
+            "SPY": infer_instrument_spec("SPY"),
+            "NVDA": infer_instrument_spec("NVDA"),
+            "BTC-PERP": infer_instrument_spec("BTC-PERP"),
+        }
+        t0 = 1_798_800_000.0
+        sleeves: list[str] = []
+        for i in range(4):
+            ts = t0 + i * 3600.0
+            # Tick 0, 1, 2: live equities (tick 2 = cycle 3 -> SWING!); Tick 3: stale weekend equities (even if cycle 6, must stay intraday)
+            eq_ts = ts if i < 3 else (ts - 86400.0)
+            qs = {
+                "SPY": MarketQuote("SPY", eq_ts, 500.0 + i, 501.0 + i, 499.0 + i, 500.0 + i, 1_000_000.0),
+                "NVDA": MarketQuote("NVDA", eq_ts, 130.0 + i, 131.0 + i, 129.0 + i, 130.0 + i, 800_000.0),
+                "BTC-PERP": MarketQuote("BTC-PERP", ts, 90_000.0, 90_100.0, 89_900.0, 90_000.0, 500.0),
+            }
+            rep = daemon.process_tick(frame=ReplayFrame(i, ts, qs, (), "SPY", "live"), instruments=insts, open_new_group=True)
+            sleeves.append(rep["active_sleeve"])
+
+        assert sleeves == ["intraday", "intraday", "swing", "intraday"]
+        assert "swing" in seen_mandates and "intraday" in seen_mandates
+        assert daemon.open_theses["NVDA"]["sleeve"] == "swing"
+        # Persist and reload decision_cycle_counter across restarts
+        daemon2 = TradingLiveDaemon(work_dir=tmp_path / "dual_sleeve", benchmark_symbol="SPY")
+        assert daemon2.decision_cycle_counter == 4
+        assert daemon2.open_theses["NVDA"]["sleeve"] == "swing"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. Automated multi-regime walk-forward checkpoint promotion gate
+    good_regimes = [
+        {"regime_tag": "2026_q1_vol", "baseline_reward": -0.04, "candidate_reward": 0.08, "candidate_active_trades": 6, "candidate_active_pass_rate": 0.50, "candidate_max_drawdown": 0.02, "candidate_parse_failure_rate": 0.0},
+        {"regime_tag": "2026_q2_trend", "baseline_reward": 0.02, "candidate_reward": 0.14, "candidate_active_trades": 5, "candidate_active_pass_rate": 0.60, "candidate_max_drawdown": 0.03, "candidate_parse_failure_rate": 0.0},
+        {"regime_tag": "2026_q3_pullback", "baseline_reward": -0.02, "candidate_reward": 0.05, "candidate_active_trades": 4, "candidate_active_pass_rate": 0.50, "candidate_max_drawdown": 0.025, "candidate_parse_failure_rate": 0.0},
+    ]
+    receipt = tmp_path / "promotion_receipt.json"
+    ok_verdict = judge_trading_checkpoint_promotion(
+        good_regimes,
+        baseline_label="incumbent_v1",
+        candidate_label="candidate_v2",
+        min_aggregate_lift=0.05,
+        receipt_path=receipt,
+    )
+    assert ok_verdict["admitted"] is True
+    assert ok_verdict["aggregate_lift"] > 0.08
+    assert receipt.is_file() and json.loads(receipt.read_text(encoding="utf-8"))["admitted"] is True
+
+    # Reject HOLD-collapsed candidate even if mean reward looks slightly higher than a losing baseline!
+    hold_collapsed = [
+        {"regime_tag": "2026_q1_vol", "baseline_reward": -0.05, "candidate_reward": 0.0, "candidate_active_trades": 0, "candidate_active_pass_rate": 0.0, "candidate_max_drawdown": 0.0, "candidate_parse_failure_rate": 0.0},
+        {"regime_tag": "2026_q2_trend", "baseline_reward": -0.02, "candidate_reward": 0.0, "candidate_active_trades": 1, "candidate_active_pass_rate": 0.0, "candidate_max_drawdown": 0.0, "candidate_parse_failure_rate": 0.0},
+    ]
+    rej_hold = judge_trading_checkpoint_promotion(hold_collapsed, min_active_trades=3)
+    assert rej_hold["admitted"] is False
+    assert any("HOLD collapse" in r for r in rej_hold["reasons"])
+
+    # Reject candidate with severe single-regime regression or excessive drawdown or high parse failures
+    bad_regime = [
+        {"regime_tag": "2026_q1_vol", "baseline_reward": 0.0, "candidate_reward": 0.30, "candidate_active_trades": 5, "candidate_active_pass_rate": 0.80, "candidate_max_drawdown": 0.02, "candidate_parse_failure_rate": 0.0},
+        {"regime_tag": "2026_q2_trend", "baseline_reward": 0.05, "candidate_reward": -0.20, "candidate_active_trades": 5, "candidate_active_pass_rate": 0.20, "candidate_max_drawdown": 0.18, "candidate_parse_failure_rate": 0.25},
+    ]
+    rej_bad = judge_trading_checkpoint_promotion(bad_regime, max_single_regime_regression=0.12, max_allowed_drawdown=0.12, max_parse_failure_rate=0.10)
+    assert rej_bad["admitted"] is False
+    assert any("worst_regime_delta" in r for r in rej_bad["reasons"])
+    assert any("max_drawdown" in r for r in rej_bad["reasons"])
+    assert any("parse_failure_rate" in r for r in rej_bad["reasons"])

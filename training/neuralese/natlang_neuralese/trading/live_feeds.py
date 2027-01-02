@@ -40,10 +40,10 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, ClassVar
 
-from .catalog import PointInTimeCatalog
+from .catalog import OptionChainQuote, PointInTimeCatalog
 from .execution import MarketQuote
 from .feeds import NewsEvent, ReplayFrame, parse_rss_or_atom_xml
 
@@ -560,12 +560,63 @@ class ScheduledCatalyst:
 class CatalystCalendar:
     """Maintains scheduled binary events so the trader never holds blind short gamma into FOMC or earnings."""
 
+    # Scheduled Federal Reserve FOMC announcement dates (18:00/19:00 UTC) for 2026-2027
+    DEFAULT_FOMC_DATES: ClassVar[tuple[str, ...]] = (
+        "2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17",
+        "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09",
+        "2027-01-27", "2027-03-17", "2027-04-28", "2027-06-16",
+        "2027-07-28", "2027-09-15", "2027-10-27", "2027-12-08",
+    )
+
     def __init__(self, events: Sequence[ScheduledCatalyst] = ()) -> None:
         self._events: list[ScheduledCatalyst] = sorted(events, key=lambda e: e.event_ts)
+        self._seen_ids: set[str] = {e.catalyst_id for e in self._events}
 
     def add(self, ev: ScheduledCatalyst) -> None:
+        if ev.catalyst_id in self._seen_ids:
+            return
+        self._seen_ids.add(ev.catalyst_id)
         self._events.append(ev)
         self._events.sort(key=lambda e: e.event_ts)
+
+    def populate_default_macro_and_opex(self, *, start_year: int = 2026, end_year: int = 2027) -> int:
+        """Populate scheduled FOMC decision dates and 3rd-Friday monthly US Options Expirations (OpEx)."""
+        added = 0
+        for d_str in self.DEFAULT_FOMC_DATES:
+            yr = int(d_str[:4])
+            if start_year <= yr <= end_year:
+                dt = datetime.fromisoformat(f"{d_str}T18:00:00+00:00")
+                ev = ScheduledCatalyst(
+                    catalyst_id=f"fomc_{d_str}",
+                    event_ts=dt.timestamp(),
+                    kind="fomc",
+                    title=f"FOMC Policy Rate Decision ({d_str})",
+                    symbols=("SPY", "QQQ", "TLT", "GLD"),
+                    importance=0.95,
+                )
+                if ev.catalyst_id not in self._seen_ids:
+                    self.add(ev)
+                    added += 1
+        # Monthly US equity Options Expiration = 3rd Friday of each month (20:00 UTC)
+        for yr in range(start_year, end_year + 1):
+            for mo in range(1, 13):
+                first_day = date(yr, mo, 1)
+                # Friday is weekday 4
+                offset = (4 - first_day.weekday()) % 7
+                third_friday = first_day + timedelta(days=offset + 14)
+                dt = datetime(third_friday.year, third_friday.month, third_friday.day, 20, 0, tzinfo=UTC)
+                ev = ScheduledCatalyst(
+                    catalyst_id=f"opex_{third_friday.isoformat()}",
+                    event_ts=dt.timestamp(),
+                    kind="opex",
+                    title=f"Monthly US Options Expiration ({third_friday.isoformat()})",
+                    symbols=("SPY", "QQQ"),
+                    importance=0.80,
+                )
+                if ev.catalyst_id not in self._seen_ids:
+                    self.add(ev)
+                    added += 1
+        return added
 
     def upcoming(self, *, now_ts: float, horizon_hours: float = 48.0) -> list[dict[str, Any]]:
         cutoff = float(now_ts) + float(horizon_hours) * 3600.0
@@ -600,11 +651,13 @@ class CatalystCalendar:
 
 
 class PublicCryptoPerpClient:
-    """Zero-key public crypto spot/perp market data + funding rate + L2 book imbalance (Binance Futures REST)."""
+    """Zero-key public crypto spot/perp market data + funding rate + L2 book imbalance + basis + open interest."""
 
     def __init__(self, *, base_url: str = "https://fapi.binance.com", timeout_s: float = 8.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = float(timeout_s)
+        self._prev_open_interest: dict[str, float] = {}
+        self.latest_microstructure: dict[str, dict[str, float]] = {}
 
     def fetch_perp_quotes(self, symbols: Sequence[str] = ("BTCUSDT", "ETHUSDT")) -> dict[str, MarketQuote]:
         now = datetime.now(UTC).timestamp()
@@ -618,10 +671,40 @@ class PublicCryptoPerpClient:
             mark = float(prem.get("markPrice") or 0.0)
             if mark <= 0.0:
                 continue
+            index_px = float(prem.get("indexPrice") or mark)
             bid = float(book.get("bidPrice") or mark)
             ask = float(book.get("askPrice") or mark)
+            bid_qty = float(book.get("bidQty") or 0.0)
+            ask_qty = float(book.get("askQty") or 0.0)
             funding = float(prem.get("lastFundingRate") or 0.0)
             canon_sym = f"{sym[:-4]}-PERP" if sym.endswith("USDT") else sym
+
+            # Microstructure: top-of-book imbalance, mark-index basis (bps), and open-interest delta (%)
+            tot_q = bid_qty + ask_qty
+            imbalance = ((bid_qty - ask_qty) / tot_q) if tot_q > 1e-12 else 0.0
+            basis_bps = ((mark - index_px) / max(1e-9, index_px)) * 1e4
+            oi_val = 0.0
+            oi_delta_pct = 0.0
+            try:
+                with urllib.request.urlopen(f"{self.base_url}/fapi/v1/openInterest?symbol={sym}", timeout=min(4.0, self.timeout_s)) as resp:
+                    oi_data = json.loads(resp.read().decode("utf-8"))
+                oi_val = float(oi_data.get("openInterest") or 0.0)
+                prev_oi = self._prev_open_interest.get(canon_sym)
+                if prev_oi and prev_oi > 0.0 and oi_val > 0.0:
+                    oi_delta_pct = ((oi_val - prev_oi) / prev_oi) * 100.0
+                if oi_val > 0.0:
+                    self._prev_open_interest[canon_sym] = oi_val
+            except (OSError, ValueError):
+                pass
+
+            self.latest_microstructure[canon_sym] = {
+                "timestamp": now,
+                "book_imbalance": round(imbalance, 3),
+                "basis_bps": round(basis_bps, 2),
+                "open_interest": oi_val,
+                "oi_change_pct": round(oi_delta_pct, 3),
+                "funding_bps": round(funding * 1e4, 2),
+            }
             out[canon_sym] = MarketQuote(
                 symbol=canon_sym,
                 timestamp=now,
@@ -629,12 +712,122 @@ class PublicCryptoPerpClient:
                 high=max(mark, ask),
                 low=min(mark, bid),
                 close=mark,
-                volume=float(book.get("bidQty") or 100.0) + float(book.get("askQty") or 100.0),
+                volume=max(1.0, bid_qty + ask_qty),
                 bid=bid,
                 ask=ask,
                 daily_vol=0.035,
                 funding_rate=funding,
             )
+        return out
+
+    def format_microstructure_line(self) -> str:
+        """Compact summary of live crypto perp order-book imbalance, mark-index basis, and OI delta."""
+        if not self.latest_microstructure:
+            return ""
+        parts: list[str] = []
+        for sym, m in sorted(
+            self.latest_microstructure.items(),
+            key=lambda kv: abs(kv[1].get("book_imbalance", 0.0)) + 0.1 * abs(kv[1].get("basis_bps", 0.0)),
+            reverse=True,
+        )[:6]:
+            oi_str = f",oi_d={m['oi_change_pct']:+.2f}%" if abs(m.get("oi_change_pct", 0.0)) >= 0.01 else ""
+            parts.append(f"{sym}(imb={m['book_imbalance']:+.2f},basis={m['basis_bps']:+.1f}bps{oi_str})")
+        return ("CRYPTO_MICROSTRUCTURE: " + " | ".join(parts)) if parts else ""
+
+
+class AlpacaOptionsSnapshotClient:
+    """Fetches live US equity/ETF option chain snapshots (IV + Greeks) from Alpaca Market Data v1beta1."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        api_secret: str | None = None,
+        data_base: str = "https://data.alpaca.markets",
+        timeout_s: float = 10.0,
+        min_refresh_seconds: float = 900.0,
+    ) -> None:
+        self.api_key = api_key or os.environ.get("APCA_API_KEY_ID", "")
+        self.api_secret = api_secret or os.environ.get("APCA_API_SECRET_KEY", "")
+        self.data_base = data_base.rstrip("/")
+        self.timeout_s = float(timeout_s)
+        self.min_refresh_seconds = float(min_refresh_seconds)
+        self._last_poll_ts: float = 0.0
+
+    def configured(self) -> bool:
+        return bool(self.api_key and self.api_secret)
+
+    def fetch_option_snapshots(
+        self,
+        underlyings: Sequence[str],
+        *,
+        spot_by_symbol: Mapping[str, float] | None = None,
+        force: bool = False,
+    ) -> list[OptionChainQuote]:
+        if not self.configured():
+            return []
+        now = datetime.now(UTC).timestamp()
+        if not force and self._last_poll_ts > 0.0 and (now - self._last_poll_ts) < self.min_refresh_seconds:
+            return []
+        self._last_poll_ts = now
+        out: list[OptionChainQuote] = []
+        headers = {
+            "APCA-API-KEY-ID": self.api_key,
+            "APCA-API-SECRET-KEY": self.api_secret,
+            "Accept": "application/json",
+        }
+        # Regex parsing standard OCC option symbols (e.g. NVDA260619C00130000)
+        occ_re = re.compile(r"^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
+        for sym in list(underlyings)[:6]:
+            u = sym.strip().upper()
+            if not u or u.endswith("-PERP") or ".C." in u:
+                continue
+            url = f"{self.data_base}/v1beta1/options/snapshots/{urllib.parse.quote(u)}?limit=40"
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            snaps = payload.get("snapshots") if isinstance(payload, Mapping) else None
+            if not isinstance(snaps, Mapping):
+                continue
+            spot = (spot_by_symbol or {}).get(u)
+            for contract_sym, sdata in snaps.items():
+                if not isinstance(sdata, Mapping):
+                    continue
+                m = occ_re.match(str(contract_sym).upper())
+                if not m:
+                    continue
+                yy, mm, dd, cp, k_raw = int(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(5), int(m.group(6))
+                exp_ts = datetime(2000 + yy, mm, dd, 20, 0, tzinfo=UTC).timestamp()
+                strike = k_raw / 1000.0
+                lq = sdata.get("latestQuote") or {}
+                lt = sdata.get("latestTrade") or {}
+                gr = sdata.get("greeks") or {}
+                bid = float(lq.get("bp") or 0.0)
+                ask = float(lq.get("ap") or 0.0)
+                last = float(lt.get("p") or (0.5 * (bid + ask) if bid > 0 and ask > 0 else 0.0))
+                iv = sdata.get("impliedVolatility")
+                out.append(
+                    OptionChainQuote(
+                        timestamp=now,
+                        underlying=u,
+                        contract_symbol=str(contract_sym).upper(),
+                        expiry_ts=exp_ts,
+                        strike=strike,
+                        option_right="call" if cp == "C" else "put",
+                        bid=bid,
+                        ask=ask,
+                        last=last,
+                        implied_vol=None if iv is None else float(iv),
+                        delta=None if gr.get("delta") is None else float(gr["delta"]),
+                        gamma=None if gr.get("gamma") is None else float(gr["gamma"]),
+                        theta=None if gr.get("theta") is None else float(gr["theta"]),
+                        vega=None if gr.get("vega") is None else float(gr["vega"]),
+                        underlying_spot=None if spot is None else float(spot),
+                    )
+                )
         return out
 
 
@@ -731,6 +924,50 @@ class FinnhubNewsClient:
             )
         return events
 
+    def fetch_earnings_calendar(
+        self,
+        symbols: Sequence[str],
+        *,
+        days_ahead: int = 10,
+    ) -> list[ScheduledCatalyst]:
+        """Fetch upcoming earnings announcement dates for the active equity universe."""
+        if not self.configured():
+            return []
+        sym_set = {s.strip().upper() for s in symbols if s and not s.endswith("-PERP")}
+        if not sym_set:
+            return []
+        today = datetime.now(UTC).date()
+        end_d = today + timedelta(days=max(1, int(days_ahead)))
+        url = (
+            "https://finnhub.io/api/v1/calendar/earnings?"
+            + urllib.parse.urlencode({"from": today.isoformat(), "to": end_d.isoformat(), "token": self.api_key})
+        )
+        with urllib.request.urlopen(url, timeout=self.timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        out: list[ScheduledCatalyst] = []
+        for it in (data.get("earningsCalendar") or []) if isinstance(data, Mapping) else []:
+            sym = str(it.get("symbol") or "").strip().upper()
+            d_str = str(it.get("date") or "").strip()
+            if sym not in sym_set or not d_str:
+                continue
+            hour = str(it.get("hour") or "amc").lower()
+            hh = 13 if hour == "bmo" else 21
+            try:
+                dt = datetime.fromisoformat(f"{d_str}T{hh:02d}:00:00+00:00")
+            except ValueError:
+                continue
+            out.append(
+                ScheduledCatalyst(
+                    catalyst_id=f"earnings_{sym}_{d_str}",
+                    event_ts=dt.timestamp(),
+                    kind="earnings",
+                    title=f"{sym} Earnings Release ({d_str} {hour.upper()})",
+                    symbols=(sym,),
+                    importance=0.92,
+                )
+            )
+        return out
+
 
 class MultiRSSFeedAggregator:
     """Polls multiple RSS/Atom feeds (SEC XBRL filings, Federal Reserve, financial wires) with stdlib XML parsing."""
@@ -788,13 +1025,21 @@ class LiveFeedOrchestrator:
         self.benchmark_symbol = benchmark_symbol
         self.archive_catalog = archive_catalog
         self.entity_resolver = entity_resolver or EntitySpilloverResolver()
-        self.calendar = calendar or CatalystCalendar()
+        if calendar is not None:
+            self.calendar = calendar
+        else:
+            self.calendar = CatalystCalendar()
+            self.calendar.populate_default_macro_and_opex()
         self.quote_filter = quote_filter or QuoteSanityFilter()
         self.dedup = dedup_clusterer or NewsDeduplicationClusterer()
         self.health = health_monitor or FeedHealthMonitor()
         self.security_alerts: list[dict[str, Any]] = []
         self._quote_sources: list[tuple[str, Callable[[], Mapping[str, MarketQuote]]]] = []
         self._news_sources: list[tuple[str, Callable[[], Sequence[NewsEvent]]]] = []
+        self._option_sources: list[tuple[str, Callable[[Mapping[str, MarketQuote]], Sequence[OptionChainQuote]]]] = []
+        self._calendar_sources: list[tuple[str, Callable[[], Sequence[ScheduledCatalyst]]]] = []
+        self._microstructure_fns: list[Callable[[], str]] = []
+        self._last_calendar_refresh_ts: float = 0.0
         self._step_counter = 0
 
     def register_quote_source(self, name: str, fn: Callable[[], Mapping[str, MarketQuote]]) -> None:
@@ -802,6 +1047,27 @@ class LiveFeedOrchestrator:
 
     def register_news_source(self, name: str, fn: Callable[[], Sequence[NewsEvent]]) -> None:
         self._news_sources.append((name, fn))
+
+    def register_option_source(
+        self,
+        name: str,
+        fn: Callable[[Mapping[str, MarketQuote]], Sequence[OptionChainQuote]],
+    ) -> None:
+        self._option_sources.append((name, fn))
+
+    def register_calendar_source(
+        self,
+        name: str,
+        fn: Callable[[], Sequence[ScheduledCatalyst]],
+    ) -> None:
+        self._calendar_sources.append((name, fn))
+
+    def register_microstructure_formatter(self, fn: Callable[[], str]) -> None:
+        self._microstructure_fns.append(fn)
+
+    def format_microstructure_summary(self) -> str:
+        lines = [fn().strip() for fn in self._microstructure_fns if callable(fn)]
+        return "\n".join(x for x in lines if x)
 
     def sanitize_and_enrich_events(self, raw_events: Sequence[NewsEvent]) -> tuple[list[NewsEvent], dict[str, int]]:
         """Sanitize untrusted text against prompt injection, resolve entities/SEC items, and deduplicate/corroborate."""
@@ -898,6 +1164,31 @@ class LiveFeedOrchestrator:
         frame_ts = max((q.timestamp for q in clean_quotes.values()), default=wall)
 
         # Permanently archive live point-in-time observations for future replay & SFT/RL training!
+        option_quotes_ingested = 0
+        if self._option_sources and clean_quotes:
+            for name, fn in self._option_sources:
+                t0 = time.monotonic()
+                try:
+                    opt_rows = list(fn(clean_quotes))
+                    if opt_rows and self.archive_catalog is not None:
+                        option_quotes_ingested += self.archive_catalog.ingest_option_chains(opt_rows)
+                    self.health.record_success(name, now_ts=wall, items=len(opt_rows), latency_ms=(time.monotonic() - t0) * 1000.0)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self.health.record_error(name, now_ts=wall, error=str(exc))
+
+        # Refresh earnings/event calendar at most once every 6 hours
+        if self._calendar_sources and (wall - self._last_calendar_refresh_ts) >= 21600.0:
+            self._last_calendar_refresh_ts = wall
+            for name, fn in self._calendar_sources:
+                t0 = time.monotonic()
+                try:
+                    cal_evs = list(fn())
+                    for cev in cal_evs:
+                        self.calendar.add(cev)
+                    self.health.record_success(name, now_ts=wall, items=len(cal_evs), latency_ms=(time.monotonic() - t0) * 1000.0)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self.health.record_error(name, now_ts=wall, error=str(exc))
+
         if self.archive_catalog is not None:
             if clean_quotes:
                 self.archive_catalog.ingest_quotes(list(clean_quotes.values()))
@@ -916,9 +1207,11 @@ class LiveFeedOrchestrator:
         diagnostics = {
             "quotes_accepted": len(clean_quotes),
             "quotes_rejected": len(raw_quotes) - len(clean_quotes),
+            "option_quotes_ingested": option_quotes_ingested,
             "dedup_stats": dedup_stats,
             "security_alerts_total": len(self.security_alerts),
             "feed_health": self.health.summary(now_ts=frame_ts),
             "upcoming_catalysts": self.calendar.upcoming(now_ts=frame_ts),
+            "microstructure_summary": self.format_microstructure_summary(),
         }
         return frame, diagnostics

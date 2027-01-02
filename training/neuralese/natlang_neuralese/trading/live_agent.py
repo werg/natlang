@@ -865,6 +865,7 @@ class ModelTradingPolicyDriver:
         risk_scale: float = 1.0,
         pair_correlations: Mapping[tuple[str, str], float] | None = None,
         auto_vol_brackets: bool = False,
+        sleeve_mandate: str = "",
     ) -> list[CandidateTradePlan]:
         """Execute the NatLang ``.nl`` trading kernel and sample ``G`` candidate trade plans with RL capture."""
         retrieved_kb_ids = [str(h.get("recordId") or "") for h in compressed_state.lattice_hits if h.get("recordId")]
@@ -982,6 +983,8 @@ class ModelTradingPolicyDriver:
 
             # Stage 3 inputs for kernel/constructTradePlan.nl — ALWAYS include full compressedMarketSummary + Lattice KB + open position audit!
             anchor_text = f"{compressed_state.crisp_portfolio_anchor}\nTARGET_HORIZON_SECONDS: {horizon_val}"
+            if sleeve_mandate:
+                anchor_text += f"\n{sleeve_mandate}"
             if audit_json:
                 anchor_text += f"\nPOSITION_THESIS_AUDIT: {json.dumps(audit_json, ensure_ascii=False)[:1500]}"
             plan_inputs = {
@@ -1350,6 +1353,130 @@ def run_cohort_reflection_cycle(
     }
 
 
+def judge_trading_checkpoint_promotion(
+    regime_results: Sequence[Mapping[str, Any]],
+    *,
+    baseline_label: str = "incumbent",
+    candidate_label: str = "candidate",
+    min_aggregate_lift: float = 0.0,
+    max_single_regime_regression: float = 0.12,
+    max_allowed_drawdown: float = 0.12,
+    min_active_trades: int = 2,
+    min_active_pass_rate: float = 0.20,
+    max_parse_failure_rate: float = 0.10,
+    num_trials: int = 1,
+    min_deflated_sharpe_prob: float = 0.0,
+    receipt_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Gate promotion of a new trading model checkpoint on multi-regime held-out walk-forward performance.
+
+    Each element of ``regime_results`` holds metrics for one held-out regime window::
+        {
+            "regime_tag": "2026_q1_chop",
+            "baseline_reward": -0.08,
+            "candidate_reward": +0.06,
+            "baseline_active_trades": 6,
+            "candidate_active_trades": 8,
+            "candidate_active_pass_rate": 0.50,
+            "candidate_max_drawdown": 0.025,
+            "candidate_primary_return": 0.012,
+            "candidate_parse_failure_rate": 0.0,
+        }
+    """
+    from .catalog import deflated_sharpe_ratio
+
+    rows = [dict(r) for r in regime_results]
+    if not rows:
+        verdict = {
+            "schema": "natlang.trading.checkpoint-promotion/1",
+            "admitted": False,
+            "baseline_label": baseline_label,
+            "candidate_label": candidate_label,
+            "reasons": ["no held-out regime windows supplied"],
+            "per_regime": [],
+            "created_at": time.time(),
+        }
+        if receipt_path is not None:
+            p = Path(receipt_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(verdict, indent=2, ensure_ascii=False), encoding="utf-8")
+        return verdict
+
+    deltas: list[float] = []
+    base_rews: list[float] = []
+    cand_rews: list[float] = []
+    total_active = 0
+    weighted_active_pass = 0.0
+    max_dd = 0.0
+    max_parse_fail = 0.0
+    enriched: list[dict[str, Any]] = []
+
+    for r in rows:
+        br = float(r.get("baseline_reward", 0.0))
+        cr = float(r.get("candidate_reward", 0.0))
+        delta = cr - br
+        act_n = int(r.get("candidate_active_trades", 0))
+        act_pr = float(r.get("candidate_active_pass_rate", 0.0))
+        dd = float(r.get("candidate_max_drawdown", 0.0))
+        pf = float(r.get("candidate_parse_failure_rate", 0.0))
+        base_rews.append(br)
+        cand_rews.append(cr)
+        deltas.append(delta)
+        total_active += act_n
+        weighted_active_pass += act_n * act_pr
+        max_dd = max(max_dd, dd)
+        max_parse_fail = max(max_parse_fail, pf)
+        enriched.append({**r, "delta": round(delta, 5)})
+
+    mean_base = float(np.mean(base_rews))
+    mean_cand = float(np.mean(cand_rews))
+    agg_lift = mean_cand - mean_base
+    worst_delta = float(min(deltas))
+    agg_active_pass_rate = (weighted_active_pass / total_active) if total_active > 0 else 0.0
+    dsr_info = deflated_sharpe_ratio(deltas, num_trials=max(1, int(num_trials)))
+
+    reasons: list[str] = []
+    if agg_lift < float(min_aggregate_lift):
+        reasons.append(f"aggregate_lift {agg_lift:+.4f} < {min_aggregate_lift:+.4f}")
+    if worst_delta < -float(max_single_regime_regression):
+        reasons.append(f"worst_regime_delta {worst_delta:+.4f} < -{max_single_regime_regression:.4f}")
+    if max_dd > float(max_allowed_drawdown):
+        reasons.append(f"max_drawdown {max_dd:.4f} > {max_allowed_drawdown:.4f}")
+    if total_active < int(min_active_trades):
+        reasons.append(f"candidate_active_trades {total_active} < {min_active_trades} (possible HOLD collapse)")
+    if total_active > 0 and agg_active_pass_rate < float(min_active_pass_rate):
+        reasons.append(f"candidate_active_pass_rate {agg_active_pass_rate:.3f} < {min_active_pass_rate:.3f}")
+    if max_parse_fail > float(max_parse_failure_rate):
+        reasons.append(f"parse_failure_rate {max_parse_fail:.3f} > {max_parse_failure_rate:.3f}")
+    if float(min_deflated_sharpe_prob) > 0.0 and dsr_info["dsr"] < float(min_deflated_sharpe_prob):
+        reasons.append(f"deflated_sharpe_prob {dsr_info['dsr']:.3f} < {min_deflated_sharpe_prob:.3f}")
+
+    verdict = {
+        "schema": "natlang.trading.checkpoint-promotion/1",
+        "admitted": len(reasons) == 0,
+        "baseline_label": baseline_label,
+        "candidate_label": candidate_label,
+        "mean_baseline_reward": round(mean_base, 5),
+        "mean_candidate_reward": round(mean_cand, 5),
+        "aggregate_lift": round(agg_lift, 5),
+        "worst_regime_delta": round(worst_delta, 5),
+        "candidate_active_trades": total_active,
+        "candidate_active_pass_rate": round(agg_active_pass_rate, 4),
+        "max_drawdown_observed": round(max_dd, 5),
+        "max_parse_failure_rate": round(max_parse_fail, 4),
+        "deflated_sharpe_prob": round(float(dsr_info["dsr"]), 4),
+        "num_trials": int(num_trials),
+        "reasons": reasons if reasons else ["passed multi-regime walk-forward checkpoint admission gate"],
+        "per_regime": enriched,
+        "created_at": time.time(),
+    }
+    if receipt_path is not None:
+        p = Path(receipt_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(verdict, indent=2, ensure_ascii=False), encoding="utf-8")
+    return verdict
+
+
 def export_seesaw_lattice_dataset(
     sft_rows: Sequence[ReadoutSFTRow],
     out_dir: str | Path,
@@ -1514,6 +1641,8 @@ class TradingLiveDaemon:
         t3_server_url: str | None = None,
         num_shadow_candidates: int = 3,
         default_horizon_seconds: float = 14400.0,
+        swing_horizon_seconds: float | None = 259200.0,
+        swing_every_decisions: int = 4,
         broker_client: Any | None = None,
         submit_live_broker_orders: bool = False,
         auto_adopt_broker_drift: bool = False,
@@ -1526,6 +1655,12 @@ class TradingLiveDaemon:
         self.t3_server_url = t3_server_url
         self.num_shadow_candidates = max(1, int(num_shadow_candidates))
         self.default_horizon_seconds = float(default_horizon_seconds)
+        self.swing_horizon_seconds = (
+            float(swing_horizon_seconds)
+            if (swing_horizon_seconds is not None and float(swing_horizon_seconds) > 0.0)
+            else None
+        )
+        self.swing_every_decisions = max(2, int(swing_every_decisions))
         self.broker_client = broker_client
         self.submit_live_broker_orders = bool(submit_live_broker_orders)
         self.auto_adopt_broker_drift = bool(auto_adopt_broker_drift)
@@ -1569,6 +1704,7 @@ class TradingLiveDaemon:
         self.policy_version = int(self.store.get_kv("policy_version", 1))
         self.settlement_batch_counter = int(self.store.get_kv("settlement_batch_counter", 0))
         self.step_counter = int(self.store.get_kv("rl_step", 0))
+        self.decision_cycle_counter = int(self.store.get_kv("decision_cycle_counter", 0))
         self.open_theses: dict[str, dict[str, Any]] = dict(self.store.get_kv("open_theses", {}) or {})
         self.reflected_cluster_keys: set[str] = set(self.store.get_kv("reflected_cluster_keys", []) or [])
         self.reflection_every_settled: int = 12
@@ -1801,6 +1937,7 @@ class TradingLiveDaemon:
         open_new_group: bool = True,
         upcoming_catalysts_line: str | None = None,
         degraded_feeds: Sequence[str] = (),
+        microstructure_line: str | None = None,
     ) -> dict[str, Any]:
         """Run one atomic crash-safe live/replay daemon tick: lifecycle -> reconcile -> settle -> decide -> checkpoint."""
         for spec in instruments.values():
@@ -1913,6 +2050,7 @@ class TradingLiveDaemon:
             upcoming_catalysts_line=upcoming_catalysts_line,
             degraded_feeds=degraded_feeds,
             option_catalog=self.archive_catalog,
+            microstructure_line=microstructure_line,
         )
         ticker_text, feats = self.compressor.format_full_market_ticker(
             frame.quotes,
@@ -1943,9 +2081,40 @@ class TradingLiveDaemon:
         self.telemetry.sft_rows_generated += len(sft_rows)
 
         # 5. Sample candidate plans via real model driver (or fallback) and open shadow GRPO group
+        #    Supports dual-sleeve scheduling: fast intraday sleeve + multi-day swing sleeve when equities are LIVE.
         opened_group_id: str | None = None
+        active_sleeve = "intraday"
+        active_horizon_seconds = self.default_horizon_seconds
         broker_submissions: list[dict[str, Any]] = []
         if open_new_group and not self.guard.reconciliation_halted and not self.engine.kill_switch_active:
+            self.decision_cycle_counter += 1
+            live_equity_open = any(
+                feats.get(s, {}).get("is_stale", 0.0) < 0.5
+                and (instruments.get(s) or infer_instrument_spec(s)).asset_class in (AssetClass.EQUITY, AssetClass.ETF)
+                for s in frame.quotes
+            )
+            if (
+                self.swing_horizon_seconds is not None
+                and self.swing_horizon_seconds > self.default_horizon_seconds * 1.5
+                and live_equity_open
+                and (self.decision_cycle_counter % self.swing_every_decisions == 0)
+            ):
+                active_sleeve = "swing"
+                active_horizon_seconds = self.swing_horizon_seconds
+                sleeve_mandate = (
+                    f"SLEEVE_MANDATE: SWING ({round(active_horizon_seconds / 86400.0, 1)}d horizon) — "
+                    "focus on LIVE equities/ETFs cross-sectional relative strength (RS20/MOMZ), post-earnings drift, "
+                    "defined-risk options vol-surface trades, and multi-day sector pairs; avoid noisy short-horizon churn."
+                )
+            else:
+                active_sleeve = "intraday"
+                active_horizon_seconds = self.default_horizon_seconds
+                sleeve_mandate = (
+                    f"SLEEVE_MANDATE: INTRADAY ({round(active_horizon_seconds / 3600.0, 1)}h horizon) — "
+                    "focus on breaking authoritative catalysts, short-term mean reversion, cointegrated pairs, "
+                    "and 24/7 perpetual funding-carry / book-imbalance setups on LIVE instruments."
+                )
+
             candidates: list[CandidateTradePlan] = []
             if self.policy_driver is not None:
                 candidates = self.policy_driver.sample_candidates(
@@ -1954,12 +2123,13 @@ class TradingLiveDaemon:
                     engine=self.engine,
                     quotes=frame.quotes,
                     instruments=instruments,
-                    default_horizon_seconds=self.default_horizon_seconds,
+                    default_horizon_seconds=active_horizon_seconds,
                     reject_stale_quotes=True,
                     open_theses=self.open_theses,
                     risk_scale=float(risk_audit["risk_scale"]),
                     pair_correlations=risk_audit["pair_correlations"],
                     auto_vol_brackets=True,
+                    sleeve_mandate=sleeve_mandate,
                 )
             elif self.fallback_proposer is not None:
                 candidates = self.fallback_proposer(
@@ -1968,7 +2138,7 @@ class TradingLiveDaemon:
                     news_events=news_items,
                     instruments=instruments,
                     engine=self.engine,
-                    horizon_seconds=self.default_horizon_seconds,
+                    horizon_seconds=active_horizon_seconds,
                 )
             if candidates:
                 eff_regime = (
@@ -2011,6 +2181,7 @@ class TradingLiveDaemon:
                                 "entry_ts": frame.timestamp,
                                 "horizon_seconds": float(primary_plan.horizon_seconds),
                                 "settle_ts": frame.timestamp + float(primary_plan.horizon_seconds),
+                                "sleeve": active_sleeve,
                                 "strategy_tag": primary_plan.strategy_tag,
                                 "thesis": primary_plan.thesis[:240],
                                 "entry_price": float(filled_order.avg_fill_price or pos_now.avg_cost),
@@ -2092,6 +2263,7 @@ class TradingLiveDaemon:
         self.store.put_kv("policy_version", self.policy_version, ts=frame.timestamp)
         self.store.put_kv("settlement_batch_counter", self.settlement_batch_counter, ts=frame.timestamp)
         self.store.put_kv("rl_step", self.step_counter, ts=frame.timestamp)
+        self.store.put_kv("decision_cycle_counter", self.decision_cycle_counter, ts=frame.timestamp)
         self.store.put_kv("open_theses", self.open_theses, ts=frame.timestamp)
         self.store.put_kv("reflected_cluster_keys", sorted(self.reflected_cluster_keys), ts=frame.timestamp)
 
@@ -2109,6 +2281,8 @@ class TradingLiveDaemon:
             "timestamp": frame.timestamp,
             "equity": self.engine.equity(),
             "opened_group_id": opened_group_id,
+            "active_sleeve": active_sleeve,
+            "active_horizon_seconds": active_horizon_seconds,
             "newly_settled": len(newly_settled),
             "pending_horizons": len(self.ledger.pending()),
             "lattice_hits": len(comp_state.lattice_hits),
@@ -2168,6 +2342,7 @@ class TradingLiveDaemon:
                     open_new_group=(tick % max(1, int(decision_every_ticks)) == 0) and not degraded_quote_feeds,
                     upcoming_catalysts_line=cat_line,
                     degraded_feeds=degraded,
+                    microstructure_line=diag.get("microstructure_summary") or None,
                 )
                 rep["feed_diagnostics"] = diag
                 reports.append(rep)
